@@ -3,7 +3,7 @@ import alloc.vec.List
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
 import mettle_types.{ DataType, InlineHint, Pointee, ProductId, Scalar }
-import super.{ ActiveItem, CheckError, CheckPhase, Function, FunctionId, child, explicit_receiver, name, node, receiver_borrow_payload,
+import super.{ ActiveItem, CheckError, CheckPhase, Function, FunctionId, ModuleVisibility, child, explicit_receiver, item_visibility, name, node, receiver_borrow_payload,
     primitive_scalar, scalar_type, signature_syntax, ungroup, unsupported }
 
 copy enum ContractType { Concrete(Scalar), Argument(usize), Associated(usize) }
@@ -169,7 +169,7 @@ pub type AbstractReadMethod { pub declaration: NodeId; pub shape: MethodShape; p
 pub type Parent { pub contract: InterfaceId; pub arguments: List<usize>; pub span: Span }
 
 type Interface {
-    exported: bool
+    visibility: ModuleVisibility
     unsafe_interface: bool
     parameters: List<InterfaceParameter>
     parameter_names: Map<List<u8>, usize>
@@ -410,15 +410,12 @@ extend Table {
         self.declarations[index].sized_bound = sized
     }
 
-    pub mut fn declare(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem): (List<u8>, usize) throws CheckError {
+    pub mut fn declare(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem, has_parent: bool): (List<u8>, usize) throws CheckError {
         let item = node(parsed, declaration.id)
         var offset = declaration.offset
         let first = node(parsed, child(parsed, item, offset))
-        let exported = first.kind.is(NodeKind.Visibility)
-        if exported {
-            if read bytes[first.span.begin as usize..first.span.end as usize] != b"pub" { throw unsupported(first.span) }
-            offset += 1u32
-        }
+        let visibility = try item_visibility(bytes, parsed, first, has_parent, item.span)
+        if first.kind.is(NodeKind.Visibility) { offset += 1u32 }
         let modifier = node(parsed, child(parsed, item, offset))
         let unsafe_interface = modifier.kind.is(NodeKind.Modifier) &&
             read bytes[modifier.span.begin as usize..modifier.span.end as usize] == b"unsafe"
@@ -632,7 +629,7 @@ extend Table {
         if self.names.insert(spelling.as_slice().to_vec(), slot).is_present() {
             throw CheckError(CheckPhase.Name, item.span, "duplicate type")
         }
-        self.declarations.push(Interface(exported, unsafe_interface, take type_parameters, take generics, take methods, take typed_methods,
+        self.declarations.push(Interface(visibility, unsafe_interface, take type_parameters, take generics, take methods, take typed_methods,
             take abstract_methods,
             take consuming_methods, take generic_methods, take associated, take associated_families, take associated_bounds,
             Map<InstanceKey, usize>(), Map<InstanceKey, usize>(),
@@ -981,7 +978,7 @@ extend Table {
 
     pub fn has_interfaces(): bool { !self.declarations.is_empty() }
 
-    pub fn exported(index: usize): bool { self.declarations[index].exported }
+    pub fn visibility(index: usize): ModuleVisibility { self.declarations[index].visibility }
 
     pub fn require_bare(index: usize, span: Span): Unit throws CheckError {
         let parameters = read self.declarations[index].parameters

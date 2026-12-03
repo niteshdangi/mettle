@@ -220,7 +220,7 @@ pub copy enum Binding {
     ByteArrayArgument(bool, ProductId?), ByteSliceReborrow(usize, bool, ProductId?),
     FunctionAddress(FunctionId), IndirectCall(IndirectEffect), LoadField(ProductId, usize), RawWitnessCall(FunctionId, NodeId, usize),
     DirectCallbackArgument, DirectCallbackParameter(FunctionId),
-    CaptureCall(FunctionId, OutcomeType, bool), TaggedPattern(bool, usize?), TuplePattern, OptionalPattern(usize?), LetElse, TakeLocal(usize),
+    CaptureCall(FunctionId, OutcomeType, bool), UnwrapOutcome(OutcomeType), TaggedPattern(bool, usize?), TuplePattern, OptionalPattern(usize?), LetElse, TakeLocal(usize),
     TakeOwned(bool, usize), TakeTupleField(bool, usize, usize)
 }
 
@@ -483,9 +483,7 @@ extend NominalType {
         match self {
             NominalType.Product(id) => declarations[id.module_index].products[id.index].visibility,
             NominalType.Enumeration(id) => declarations[id.module_index].enumerations[id.index].visibility,
-            NominalType.Interface(id) => if declarations[id.module_index].interfaces.exported(id.index) {
-                ModuleVisibility.Public
-            } else { ModuleVisibility.Private },
+            NominalType.Interface(id) => declarations[id.module_index].interfaces.visibility(id.index),
             NominalType.Alias(id) => declarations[id.module_index].aliases[id.index].visibility,
             NominalType.Text => ModuleVisibility.Public
         }
@@ -515,7 +513,7 @@ copy type MacroLink { target: MacroId; exported: bool }
 
 copy type ImportItem { id: NodeId; offset: u32; exported: bool }
 copy type ConstantArrayElements { start: usize; count: usize; declaration: Span; static_storage: bool }
-copy enum ConstantType { Scalar(Scalar), StaticText(NodeId), StaticScalar(Scalar, usize), StaticAtomic(Scalar, usize), StaticOptionalCell(NodeId, usize) }
+copy enum ConstantType { Scalar(Scalar), StaticText(NodeId), StaticScalar(Scalar, usize), StaticAtomic(Scalar, usize), StaticOptionalCell(NodeId, usize), StaticProduct(NodeId, usize), Deferred(NodeId) }
 copy type Constant { module_index: usize; initializer: NodeId; ty: ConstantType; visibility: ModuleVisibility; elements: ConstantArrayElements? }
 
 extend ConstantType {
@@ -524,7 +522,8 @@ extend ConstantType {
             ConstantType.Scalar(scalar) | ConstantType.StaticScalar(scalar, _) => ValueType.Concrete(scalar),
             ConstantType.StaticText(_) => ValueType.StaticText,
             ConstantType.StaticAtomic(scalar, _) => ValueType.AtomicPlace(scalar),
-            ConstantType.StaticOptionalCell(_, _) => panic("owned optional cell is not a constant value")
+            ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct(_, _) | ConstantType.Deferred(_) =>
+                panic("deferred constant is not a scalar constant value")
         }
     }
 
@@ -8515,6 +8514,8 @@ fn value_expression<region r>(read context: Context<region r>, mut body: Body, i
                     present(ValueType.AtomicPlace(scalar))
                 } else if let ConstantType.StaticOptionalCell(_, _) = constant.ty {
                     throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of static storage")
+                } else if let ConstantType.StaticProduct(_, _) | ConstantType.Deferred(_) = constant.ty {
+                    throw unsupported(item.span)
                 } else if let present(elements) = constant.elements {
                     if let ArrayOperand.ReadArgument = array_operand, elements.static_storage &&
                         !body.required_constant && constant.ty.scalar().is(Scalar.U8) {
@@ -8971,17 +8972,32 @@ fn statement_expression<region r>(read context: Context<region r>, mut body: Bod
             body.propagating = true
             body.effect = none
             let result = try expression(context, mut body, child(parsed, item, 0u32), reachable, byte_view, false, expected_value)
-            let present(effect) = body.effect else {
+            let caught = body.effect
+            if let present(effect) = caught {
+                let declared = context.declarations[context.owner.module_index].functions[context.owner.index].error
+                if let present(error) = declared, error.is(effect) {} else {
+                    throw CheckError(CheckPhase.Effects, item.span, "propagated error must match the declared throws type")
+                }
+                body.propagating = outer
+                body.effect = previous
+                if outer { try body.add_effect(effect, item.span) }
+                result
+            } else if let present(ValueType.Outcome(outcome)) = result {
+                let effect = outcome.err.value_type()
+                let declared = context.declarations[context.owner.module_index].functions[context.owner.index].error
+                if let present(error) = declared, error.is(effect) {} else {
+                    throw CheckError(CheckPhase.Effects, item.span, "propagated error must match the declared throws type")
+                }
+                body.propagating = outer
+                body.effect = previous
+                if outer { try body.add_effect(effect, item.span) }
+                binding = present(Binding.UnwrapOutcome(outcome))
+                present(ValueType.from_data(outcome.ok.value_type()))
+            } else {
+                body.propagating = outer
+                body.effect = previous
                 throw CheckError(CheckPhase.Effects, item.span, "try/capture requires a typed throwing expression")
             }
-            let declared = context.declarations[context.owner.module_index].functions[context.owner.index].error
-            if let present(error) = declared, error.is(effect) {} else {
-                throw CheckError(CheckPhase.Effects, item.span, "propagated error must match the declared throws type")
-            }
-            body.propagating = outer
-            body.effect = previous
-            if outer { try body.add_effect(effect, item.span) }
-            result
         },
         _ => { throw unsupported(item.span) }
     }
@@ -10208,7 +10224,7 @@ fn collect(read sources: List<SourceModule>, index: usize, mut constants: List<C
             continue
         }
         if item.kind.is(NodeKind.Interface) {
-            let (identifier, slot) = try interface_table.declare(bytes, parsed, declaration)
+            let (identifier, slot) = try interface_table.declare(bytes, parsed, declaration, has_parent)
             if type_names.insert(take identifier, NominalType.Interface(interfaces.InterfaceId(index, slot))).is_present() {
                 throw CheckError(CheckPhase.Name, item.span, "duplicate type")
             }
@@ -10307,14 +10323,19 @@ fn collect(read sources: List<SourceModule>, index: usize, mut constants: List<C
                     static_count += 1usize
                     continue
                 }
-                if !annotation.kind.is(NodeKind.TypeName) { throw unsupported(annotation.span) }
-                let present(scalar) = primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]) else {
-                    throw unsupported(annotation.span)
+                if let present(scalar) = primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]),
+                    annotation.kind.is(NodeKind.TypeName) {
+                    if !scalar.has_scalar_storage() { throw unsupported(annotation.span) }
+                    constants.push(Constant(index, initializer, ConstantType.StaticScalar(scalar, static_count), visibility, none))
+                    static_count += 1usize
+                    continue
                 }
-                if !scalar.has_scalar_storage() { throw unsupported(annotation.span) }
-                constants.push(Constant(index, initializer, ConstantType.StaticScalar(scalar, static_count), visibility, none))
-                static_count += 1usize
-                continue
+                if annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypeApply) {
+                    constants.push(Constant(index, initializer, ConstantType.StaticProduct(child(parsed, item, offset + 1u32), static_count), visibility, none))
+                    static_count += 1usize
+                    continue
+                }
+                throw unsupported(annotation.span)
             }
             if annotation.kind.is(NodeKind.TypeArray) {
                 let element = node(parsed, child(parsed, annotation, 0u32))
@@ -10341,6 +10362,12 @@ fn collect(read sources: List<SourceModule>, index: usize, mut constants: List<C
             }
             if let present(pointee) = try static_read_pointee(bytes, parsed, annotation), pointee.kind.is(NodeKind.TypeName) {
                 constants.push(Constant(index, initializer, ConstantType.StaticText(child(parsed, item, offset + 1u32)), visibility, none))
+                continue
+            }
+            if annotation.kind.is(NodeKind.TypeTuple) ||
+                (annotation.kind.is(NodeKind.TypeName) && primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]).is_none()) ||
+                annotation.kind.is(NodeKind.TypeApply) {
+                constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none))
                 continue
             }
             let scalar = try scalar_type(bytes, annotation)
@@ -14881,7 +14908,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
     let no_type_arguments = List<GenericArgument>()
     var initializers = with_capacity<BodyFacts>(constant_items.len())
     for constant in constant_items.as_slice() {
-        if constant.elements.is_present() || (if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) = constant.ty { true } else { false }) {
+        if constant.elements.is_present() || (if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct(_, _) | ConstantType.Deferred(_) = constant.ty { true } else { false }) {
             initializers.push(BodyFacts(0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
             continue
         }

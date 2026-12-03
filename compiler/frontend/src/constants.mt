@@ -157,7 +157,7 @@ pub fn evaluate(read sources: List<SourceModule>, read declarations: List<Consta
     for index in 0usize..declarations.len() {
         if values[index].is_present() || completed_arrays.contains(index) { continue }
         let declaration = declarations[index]
-        if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) = declaration.ty { continue }
+        if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct(_, _) | ConstantType.Deferred(_) = declaration.ty { continue }
         if declaration.elements.is_present() {
             work.push(Work.EnterArray(index))
         } else {

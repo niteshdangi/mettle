@@ -5358,6 +5358,40 @@ fn main(): i32 {
                 rejected = run([tool, "check", str(path)], 1)
                 assert "error[unsafe]:" in rejected.stderr, rejected.stderr
             evidence["cases"].append({"name": "build-native-unsafe-interface-default"})
+        if selected("build-native-try-outcome"):
+            path = source("build-native-try-outcome", """\
+extern "C" { unsafe fn putchar(value: i32): i32; }
+type Guard {
+    tag: i32
+    drop { let _ = unsafe { putchar(self.tag) } }
+}
+fn produce(tag: i32, fail: bool): Guard throws i32 {
+    if fail { throw 7 }
+    Guard(tag)
+}
+fn forward(tag: i32, fail: bool): Guard throws i32 {
+    let outcome = capture produce(tag, fail)
+    try outcome
+}
+fn main(): i32 {
+    let a = match take capture forward(65, false) {
+        success(g) => g.tag,
+        failure(_) => 0
+    }
+    let b = match take capture forward(66, true) {
+        success(_) => 0,
+        failure(e) => e
+    }
+    if a == 65 && b == 7 { 42 } else { 1 }
+}
+""")
+            output = directory / "native-try-outcome"
+            for tool in (executable, native):
+                for profile in ("debug", "release"):
+                    run([tool, "build", str(path), "--profile", profile, "-o", str(output)], env=llvm_env)
+                    result = run([str(output)], 42)
+                    assert result.stdout == "A", result.stdout
+            evidence["cases"].append({"name": "build-native-try-outcome"})
         if selected("build-native-abort"):
             helper = ("fn abort(): Never { core.intrinsics.abort() }\n"
                       "fn forward(_code: i32): Never { abort() }\n"

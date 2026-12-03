@@ -154,7 +154,7 @@ copy enum Work {
     StaticArrayIndex(NodeId, usize), StaticArrayView(usize, Span), ArrayLiteral(NodeId), ArrayIndex(NodeId, bool), Return(Span), LeaveScope(usize, Span),
     SliceRange(bool, bool, bool, bool, Span),
     BytePointer(NodeId),
-    Borrow(MutArgument, Span), BorrowTemporary(Span), Raise(Span),
+    Borrow(MutArgument, Span), BorrowTemporary(Span), Raise(Span), UnwrapOutcome(OutcomeType, Span),
     ConstructOutcome(OutcomeType, bool, Span), BindPayload(usize, Span), BindOwnedPayload(usize?, usize, Span),
     BindTuplePattern(NodeId), BindOwnedTuplePattern(NodeId, usize),
     ConstructPresent(CopyPayload, Span), BlackBox(NodeId),
@@ -1268,8 +1268,14 @@ fn evaluate(mut builder: Builder, read sources: List<SourceModule>, read source:
         return
     }
     match item.kind {
-        NodeKind.Group | NodeKind.DefaultValue | NodeKind.Unsafe | NodeKind.Try | NodeKind.Capture =>
+        NodeKind.Group | NodeKind.DefaultValue | NodeKind.Unsafe | NodeKind.Capture =>
             builder.work.push(Work.Evaluate(child(parsed, item, 0))),
+        NodeKind.Try => {
+            if let present(Binding.UnwrapOutcome(outcome)) = fact.binding {
+                builder.work.push(Work.UnwrapOutcome(outcome, span))
+            }
+            builder.work.push(Work.Evaluate(child(parsed, item, 0)))
+        },
         NodeKind.Success | NodeKind.Failure => {
             let operand = child(parsed, item, 0usize)
             let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(span) }
@@ -1833,6 +1839,32 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
             Work.Raise(at) => {
                 let error = try builder.pop_value(at)
                 try builder.finish(error, true, at)
+            },
+            Work.UnwrapOutcome(outcome, at) => {
+                let input = try builder.pop_value(at)
+                let ok_ty = outcome.ok.value_type()
+                let err_ty = outcome.err.value_type()
+                let ok_owned = owns_value(checked, ok_ty)
+                let err_owned = owns_value(checked, err_ty)
+                let ok_root = if ok_owned { builder.new_root(ok_ty).root } else { none }
+                let err_root = if err_owned { builder.new_root(err_ty).root } else { none }
+                let ok_block = builder.continuation(if ok_owned { none } else { present(ok_ty) }, at)
+                let err_block = builder.continuation(if err_owned { none } else { present(err_ty) }, at)
+                let succeeded = builder.edge(ok_block)
+                let failed = builder.edge(err_block)
+                if let present(root) = input.root {
+                    builder.close(Terminator.SwitchOwnedOutcome(outcome, root, ok_root, err_root, take succeeded, take failed))
+                } else {
+                    builder.close(Terminator.SwitchOutcome(outcome, input.slot, take succeeded, take failed))
+                }
+                builder.enter(err_block)
+                let err_value = if let present(root) = err_root { Value(0usize, err_ty, present(root)) }
+                    else { try builder.pop_value(at) }
+                try builder.finish(err_value, true, at)
+                builder.enter(ok_block)
+                if let present(root) = ok_root {
+                    builder.values.push(Value(0usize, ok_ty, present(root)))
+                }
             },
             Work.ConstructOutcome(outcome, failed, at) => {
                 let operand = try builder.pop_value(at)
