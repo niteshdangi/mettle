@@ -5281,6 +5281,56 @@ fn main(): i32 {
                     run([tool, "build", str(path), "--profile", profile, "-o", str(output)], env=llvm_env)
                     run([str(output)], 42)
             evidence["cases"].append({"name": "build-native-generic-enum"})
+        if selected("build-native-owned-enum"):
+            path = source("build-native-owned-enum", """\
+extern "C" { unsafe fn putchar(value: i32): i32; }
+type Guard {
+    tag: i32
+    drop { let _ = unsafe { putchar(self.tag) } }
+}
+enum Resource { Open(Guard, i32); Closed }
+copy enum Poll<T> { Ready(T); Pending }
+
+fn make_resource(tag: i32, open: bool): Resource {
+    if open { Resource.Open(Guard(tag), 10) } else { Resource.Closed }
+}
+fn make_poll(tag: i32, ready: bool): Poll<Guard> {
+    if ready { Poll.Ready(Guard(tag)) } else { Poll.Pending }
+}
+fn run_let_else(ready: bool): i32 {
+    let Poll.Ready(g) = make_poll(68, ready) else { return 5 }
+    g.tag
+}
+fn main(): i32 {
+    let _ = make_resource(65, true)
+    let r1 = make_resource(66, true)
+    let a = match take r1 {
+        Resource.Open(g, n) => g.tag + n,
+        Resource.Closed => 0
+    }
+    let r2 = make_resource(67, true)
+    let b = match take r2 {
+        Resource.Closed => 0,
+        _ => 7
+    }
+    let c = run_let_else(true)
+    let d = run_let_else(false)
+    if a == 76 && b == 7 && c == 68 && d == 5 { 42 } else { 1 }
+}
+""")
+            output = directory / "native-owned-enum"
+            for tool in (executable, native):
+                for profile in ("debug", "release"):
+                    run([tool, "build", str(path), "--profile", profile, "-o", str(output)], env=llvm_env)
+                    result = run([str(output)], 42)
+                    assert result.stdout == "ABCD", result.stdout
+            program = path.read_text()
+            path.write_text(program.replace("let r2 = make_resource(67, true)",
+                "let _again = match take r1 { Resource.Open(g, n) => g.tag + n, Resource.Closed => 0 }\n    let r2 = make_resource(67, true)"))
+            for tool in (executable, native):
+                rejected = run([tool, "check", str(path)], 1)
+                assert "error[ownership]:" in rejected.stderr, rejected.stderr
+            evidence["cases"].append({"name": "build-native-owned-enum"})
         if selected("build-native-abort"):
             helper = ("fn abort(): Never { core.intrinsics.abort() }\n"
                       "fn forward(_code: i32): Never { abort() }\n"

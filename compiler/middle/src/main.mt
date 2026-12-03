@@ -74,7 +74,7 @@ copy enum Initialization { RequiresEntry, Initialized, Moved }
 fn successors(read terminator: Terminator): (usize?, usize?) {
     match terminator {
         Terminator.Jump(edge) => (present(edge.block), none),
-        Terminator.Branch(_, yes, no) | Terminator.SwitchOutcome(_, _, yes, no) | Terminator.SwitchOwnedOutcome(_, _, _, _, yes, no) | Terminator.SwitchOptional(_, _, yes, no) | Terminator.SwitchOwnedOptional(_, _, _, yes, no) | Terminator.BranchVariant(_, _, _, yes, no) | Terminator.BranchReadVariant(_, _, _, yes, no) | Terminator.BranchOptionalCell(_, _, yes, no) =>
+        Terminator.Branch(_, yes, no) | Terminator.SwitchOutcome(_, _, yes, no) | Terminator.SwitchOwnedOutcome(_, _, _, _, yes, no) | Terminator.SwitchOptional(_, _, yes, no) | Terminator.SwitchOwnedOptional(_, _, _, yes, no) | Terminator.BranchVariant(_, _, _, yes, no) | Terminator.BranchOwnedVariant(_, _, _, _, yes, no) | Terminator.BranchReadVariant(_, _, _, yes, no) | Terminator.BranchOptionalCell(_, _, yes, no) =>
             (present(yes.block), present(no.block)),
         Terminator.Invoke(_, _, normal, error, _) => (
             if let present(edge) = normal { present(edge.block) } else { none }, present(error.block)),
@@ -821,7 +821,7 @@ fn lower_match(mut builder: Builder, read parsed: Parsed, read expressions: Body
         return try lower_tagged_match(mut builder, parsed, expressions, item, input, joined, checked)
     }
     if let present(input) = input { builder.values.push(input) }
-    var arms = with_capacity<(NodeId, NodeId, usize, usize)>((item.children.end - item.children.begin - 1u32) as usize)
+    var arms = with_capacity<(NodeId, NodeId, usize, usize, List<usize?>, usize?)>((item.children.end - item.children.begin - 1u32) as usize)
     let mark = builder.locals.len()
     for position in (item.children.begin + 1u32)..item.children.end {
         let arm = parsed.nodes[parsed.children[position as usize].index as usize]
@@ -847,16 +847,16 @@ fn lower_match(mut builder: Builder, read parsed: Parsed, read expressions: Body
                         for _ in 0usize..fields { let _ = try builder.pop_value(arm.span) }
                         let edge = builder.edge(join)
                         builder.close(Terminator.Jump(take edge))
-                    } else { arms.push((child(parsed, arm, 1usize), pattern, target, fields)) }
+                    } else { arms.push((child(parsed, arm, 1usize), pattern, target, fields, List<usize?>(), none)) }
                     builder.enter(missed)
                 } else {
                     let target = if let present(join) = matched { join } else { builder.continuation(none, arm.span) }
                     let edge = builder.edge(target)
                     builder.close(Terminator.Jump(take edge))
-                    if !or_pattern { arms.push((child(parsed, arm, 1usize), pattern, target, 0usize)) }
+                    if !or_pattern { arms.push((child(parsed, arm, 1usize), pattern, target, 0usize, List<usize?>(), none)) }
                 }
             }
-            if let present(target) = matched { arms.push((child(parsed, arm, 1usize), pattern, target, 0usize)) }
+            if let present(target) = matched { arms.push((child(parsed, arm, 1usize), pattern, target, 0usize, List<usize?>(), none)) }
             if position + 1u32 == item.children.end && builder.blocks[builder.current].terminator.is_none() {
                 builder.close(Terminator.Abort)
             }
@@ -864,37 +864,63 @@ fn lower_match(mut builder: Builder, read parsed: Parsed, read expressions: Body
         }
         let input = try builder.pop_value(arm.span)
         let matched = builder.continuation(none, arm.span)
-        arms.push((child(parsed, arm, 1usize), pattern, matched, 0usize))
         let last = position + 1u32 == item.children.end
         if let present(fact) = expressions.expression(pattern), let present(Binding.PayloadPattern(ordinal, first)) = fact.binding {
             let present(owner) = fact.enumeration else { throw LoweringError.Inconsistent(arm.span) }
             let yes = builder.edge(matched)
             let end = parsed.nodes[pattern.index as usize].children.end
-            for position in first..end {
-                let id = parsed.children[position as usize]
-                let present(field) = expressions.expression(id) else { throw LoweringError.Inconsistent(arm.span) }
-                let present(ty) = value_type(field) else { throw LoweringError.Inconsistent(arm.span) }
-                builder.blocks[matched].parameters.push(ty)
+            let input_root = input.root
+            if let present(source_root) = input_root {
+                var owned_fields = List<usize?>()
+                for position in first..end {
+                    let id = parsed.children[position as usize]
+                    let present(field) = expressions.expression(id) else { throw LoweringError.Inconsistent(arm.span) }
+                    let present(ty) = value_type(field) else { throw LoweringError.Inconsistent(arm.span) }
+                    if owns_value(checked, ty) {
+                        owned_fields.push(builder.new_root(ty).root)
+                    } else {
+                        owned_fields.push(none)
+                        builder.blocks[matched].parameters.push(ty)
+                    }
+                }
+                if !last { builder.values.push(input) }
+                let missed = builder.continuation(none, arm.span)
+                let no = builder.edge(missed)
+                let saved_fields = owned_fields.as_slice().to_vec()
+                builder.close(Terminator.BranchOwnedVariant(owner, ordinal, source_root, take owned_fields, take yes, take no))
+                arms.push((child(parsed, arm, 1usize), pattern, matched, 0usize, take saved_fields, none))
+                builder.enter(missed)
+                if last { builder.close(Terminator.Abort) }
+            } else {
+                for position in first..end {
+                    let id = parsed.children[position as usize]
+                    let present(field) = expressions.expression(id) else { throw LoweringError.Inconsistent(arm.span) }
+                    let present(ty) = value_type(field) else { throw LoweringError.Inconsistent(arm.span) }
+                    builder.blocks[matched].parameters.push(ty)
+                }
+                let operand = input.slot
+                if !last { builder.values.push(input) }
+                let missed = builder.continuation(none, arm.span)
+                let no = builder.edge(missed)
+                builder.close(Terminator.BranchVariant(owner, ordinal, operand, take yes, take no))
+                arms.push((child(parsed, arm, 1usize), pattern, matched, 0usize, List<usize?>(), none))
+                builder.enter(missed)
+                if last { builder.close(Terminator.Abort) }
             }
-            let operand = input.slot
-            if !last { builder.values.push(input) }
-            let missed = builder.continuation(none, arm.span)
-            let no = builder.edge(missed)
-            builder.close(Terminator.BranchVariant(owner, ordinal, operand, take yes, take no))
-            builder.enter(missed)
-            if last { builder.close(Terminator.Abort) }
         } else if last {
             let edge = builder.edge(matched)
             builder.close(Terminator.Jump(take edge))
+            arms.push((child(parsed, arm, 1usize), pattern, matched, 0usize, List<usize?>(), input.root))
         } else {
             builder.values.push(input)
             let missed = builder.continuation(none, arm.span)
             try dispatch_pattern(mut builder, parsed, expressions, pattern, matched, missed)
+            arms.push((child(parsed, arm, 1usize), pattern, matched, 0usize, List<usize?>(), none))
             builder.enter(missed)
         }
     }
     if let present(block) = joined { builder.work.push(Work.Enter(block)) }
-    while let present((branch, pattern, block, prefix)) = arms.pop() {
+    while let present((branch, pattern, block, prefix, owned_fields, drop_root)) = arms.pop() {
         if let present(join) = joined { builder.work.push(Work.Jump(join)) }
         let payload = if let present(fact) = expressions.expression(pattern),
             let present(Binding.PayloadPattern(_, first)) = fact.binding { present(first) } else { none }
@@ -903,13 +929,19 @@ fn lower_match(mut builder: Builder, read parsed: Parsed, read expressions: Body
         if let present(first) = payload {
             let end = parsed.nodes[pattern.index as usize].children.end
             for position in first..end {
+                let offset = (position - first) as usize
                 let id = parsed.children[position as usize]
                 let at = parsed.nodes[id.index as usize].span
                 let present(field) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
-                builder.work.push(if let present(Binding.Local(slot)) = field.binding { Work.BindPayload(slot, at) }
-                    else { Work.Discard(at) })
+                let slot = if let present(Binding.Local(slot)) = field.binding { present(slot) } else { none }
+                if offset < owned_fields.len(), let present(root) = owned_fields[offset] {
+                    builder.work.push(Work.BindOwnedPayload(slot, root, at))
+                } else {
+                    builder.work.push(if let present(index) = slot { Work.BindPayload(index, at) } else { Work.Discard(at) })
+                }
             }
         }
+        if let present(root) = drop_root { builder.work.push(Work.DropRoot(root, parsed.nodes[pattern.index as usize].span)) }
         builder.work.push(if prefix == 0usize { Work.Enter(block) } else { Work.EnterReadArm(block, prefix) })
     }
 }
@@ -1194,7 +1226,9 @@ fn evaluate(mut builder: Builder, read sources: List<SourceModule>, read source:
     }
     if item.kind.is(NodeKind.Field), let present(Binding.ConstructVariant(ordinal)) = fact.binding {
         let present(owner) = fact.enumeration else { throw LoweringError.Inconsistent(span) }
-        builder.emit_value(Operation.ConstructVariant(owner, ordinal, List<usize>()), DataType.Enumeration(owner), span)
+        let ty = DataType.Enumeration(owner)
+        builder.emit_value(Operation.ConstructVariant(owner, ordinal, List<usize>()), ty, span)
+        if owns_value(checked, ty) { try builder.protect(ty, span) }
         return
     }
     if let present(Binding.Constant(_)) = fact.binding {
@@ -1927,24 +1961,58 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                                 let yes = builder.edge(matched_block)
                                 let no = builder.edge(else_target)
                                 let end = parsed.nodes[pattern_id.index as usize].children.end
-                                for position in first..end {
-                                    let child_id = parsed.children[position as usize]
-                                    let present(field) = expressions.expression(child_id) else { throw LoweringError.Inconsistent(at) }
-                                    let present(ty) = value_type(field) else { throw LoweringError.Inconsistent(at) }
-                                    builder.blocks[matched_block].parameters.push(ty)
+                                if let present(source_root) = value.root {
+                                    var owned_fields = List<usize?>()
+                                    for position in first..end {
+                                        let child_id = parsed.children[position as usize]
+                                        let present(field) = expressions.expression(child_id) else { throw LoweringError.Inconsistent(at) }
+                                        let present(ty) = value_type(field) else { throw LoweringError.Inconsistent(at) }
+                                        if owns_value(checked, ty) {
+                                            owned_fields.push(builder.new_root(ty).root)
+                                        } else {
+                                            owned_fields.push(none)
+                                            builder.blocks[matched_block].parameters.push(ty)
+                                        }
+                                    }
+                                    let saved_fields = owned_fields.as_slice().to_vec()
+                                    builder.close(Terminator.BranchOwnedVariant(owner, ordinal, source_root, take owned_fields, take yes, take no))
+                                    builder.work.push(Work.Unit(at))
+                                    for position in first..end {
+                                        let offset = (position - first) as usize
+                                        let child_id = parsed.children[position as usize]
+                                        let field_at = parsed.nodes[child_id.index as usize].span
+                                        let present(field) = expressions.expression(child_id) else { throw LoweringError.Inconsistent(field_at) }
+                                        let slot = if let present(Binding.Local(slot)) = field.binding { present(slot) } else { none }
+                                        if let present(root) = saved_fields[offset] {
+                                            builder.work.push(Work.BindOwnedPayload(slot, root, field_at))
+                                        } else {
+                                            builder.work.push(if let present(index) = slot { Work.BindPayload(index, field_at) } else { Work.Discard(field_at) })
+                                        }
+                                    }
+                                    builder.work.push(Work.Enter(matched_block))
+                                    builder.work.push(Work.Evaluate(else_block))
+                                    builder.work.push(Work.DropRoot(source_root, else_node.span))
+                                    builder.work.push(Work.Enter(else_target))
+                                } else {
+                                    for position in first..end {
+                                        let child_id = parsed.children[position as usize]
+                                        let present(field) = expressions.expression(child_id) else { throw LoweringError.Inconsistent(at) }
+                                        let present(ty) = value_type(field) else { throw LoweringError.Inconsistent(at) }
+                                        builder.blocks[matched_block].parameters.push(ty)
+                                    }
+                                    builder.close(Terminator.BranchVariant(owner, ordinal, value.slot, take yes, take no))
+                                    builder.work.push(Work.Unit(at))
+                                    for position in first..end {
+                                        let child_id = parsed.children[position as usize]
+                                        let field_at = parsed.nodes[child_id.index as usize].span
+                                        let present(field) = expressions.expression(child_id) else { throw LoweringError.Inconsistent(field_at) }
+                                        builder.work.push(if let present(Binding.Local(slot)) = field.binding { Work.BindPayload(slot, field_at) }
+                                            else { Work.Discard(field_at) })
+                                    }
+                                    builder.work.push(Work.Enter(matched_block))
+                                    builder.work.push(Work.Evaluate(else_block))
+                                    builder.work.push(Work.Enter(else_target))
                                 }
-                                builder.close(Terminator.BranchVariant(owner, ordinal, value.slot, take yes, take no))
-                                builder.work.push(Work.Unit(at))
-                                for position in first..end {
-                                    let child_id = parsed.children[position as usize]
-                                    let field_at = parsed.nodes[child_id.index as usize].span
-                                    let present(field) = expressions.expression(child_id) else { throw LoweringError.Inconsistent(field_at) }
-                                    builder.work.push(if let present(Binding.Local(slot)) = field.binding { Work.BindPayload(slot, field_at) }
-                                        else { Work.Discard(field_at) })
-                                }
-                                builder.work.push(Work.Enter(matched_block))
-                                builder.work.push(Work.Evaluate(else_block))
-                                builder.work.push(Work.Enter(else_target))
                             },
                             present(Binding.PatternVariant(bits)) => {
                                 let present(owner) = pattern.enumeration else { throw LoweringError.Inconsistent(at) }
@@ -2232,7 +2300,9 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                     },
                     present(Binding.ConstructVariant(ordinal)) => {
                         let present(owner) = fact.enumeration else { throw LoweringError.Inconsistent(item.span) }
-                        builder.emit_value(Operation.ConstructVariant(owner, ordinal, take arguments), DataType.Enumeration(owner), item.span)
+                        let ty = DataType.Enumeration(owner)
+                        builder.emit_value(Operation.ConstructVariant(owner, ordinal, take arguments), ty, item.span)
+                        if owns_value(checked, ty) { try builder.protect(ty, item.span) }
                     },
                     _ => { throw LoweringError.Inconsistent(item.span) }
                 }

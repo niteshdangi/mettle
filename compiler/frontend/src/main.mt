@@ -2722,14 +2722,19 @@ fn signature_header(read bytes: [u8], read parsed: Parsed,
     if count < offset + 3u32 + extra { throw unsupported(item.span) }
     let result_slot = offset + 2u32 + extra
     let result_candidate = node(parsed, child(parsed, item, result_slot))
-    let omitted_result = result_candidate.kind.is(NodeKind.Block) || result_candidate.kind.is(NodeKind.TypeEffect)
+    let omitted_result = result_candidate.kind.is(NodeKind.Block) || result_candidate.kind.is(NodeKind.TypeEffect) ||
+        result_candidate.kind.is(NodeKind.Constraints)
     let tail = result_slot + if omitted_result { 0u32 } else { 1u32 }
     if count < tail + 1u32 || (inherent && generic && !static_method) { throw unsupported(item.span) }
     let effect = node(parsed, child(parsed, item, tail))
     let error = if effect.kind.is(NodeKind.TypeEffect) {
         present(child(parsed, effect, 0u32))
     } else { none }
-    let body_offset = tail + if error.is_present() { 1u32 } else { 0u32 }
+    let after_effect = tail + if error.is_present() { 1u32 } else { 0u32 }
+    let constraints = if after_effect < count && node(parsed, child(parsed, item, after_effect)).kind.is(NodeKind.Constraints) {
+        present(child(parsed, item, after_effect))
+    } else { none }
+    let body_offset = after_effect + if constraints.is_present() { 1u32 } else { 0u32 }
     if count != body_offset + 1u32 { throw unsupported(item.span) }
     let body = child(parsed, item, body_offset)
     if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported(item.span) }
@@ -2785,7 +2790,7 @@ fn signature_header(read bytes: [u8], read parsed: Parsed,
                     throw unsupported(node(parsed, child(parsed, parameter, annotation + 1u32)).span)
                 }
             }
-            present(try generic_signature(bytes, parsed, generics, parameters, result, error, const_function))
+            present(try generic_signature(bytes, parsed, generics, parameters, result, error, const_function, constraints))
         }
     } else { none }
     (take identifier, FunctionHeader(declaration.id, body, result, take parameters, visibility, hint, unsafe_call,
@@ -2862,7 +2867,8 @@ fn dependent_pointer(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNo
 }
 
 fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode,
-    read parameters: List<NodeId>, result: NodeId, error: NodeId?, constant: bool): GenericSignature throws CheckError {
+    read parameters: List<NodeId>, result: NodeId, error: NodeId?, constant: bool,
+    constraints: NodeId? = none): GenericSignature throws CheckError {
     var regions = List<List<u8>>()
     var names = List<List<u8>>()
     var bounds = List<GenericBounds>()
@@ -2946,6 +2952,39 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
         bounds.push(GenericBounds(static_bound, unsized, GenericObligations.Unresolved(take nominal), callback))
     }
     if names.is_empty() { throw unsupported(generics.span) }
+    if let present(where_id) = constraints {
+        let clause = node(parsed, where_id)
+        for at in clause.children.begin..clause.children.end {
+            let entry = node(parsed, parsed.children[at as usize])
+            if !entry.kind.is(NodeKind.Constraint) || entry.children.end - entry.children.begin != 2u32 {
+                throw unsupported(entry.span)
+            }
+            let subject = node(parsed, child(parsed, entry, 0u32))
+            if subject.kind.is(NodeKind.Modifier) { continue }
+            let list = node(parsed, child(parsed, entry, 1u32))
+            if !list.kind.is(NodeKind.Bounds) { continue }
+            if let present(slot) = try generic_parameter(bytes, parsed, subject, names) {
+                for position in list.children.begin..list.children.end {
+                    let id = parsed.children[position as usize]
+                    let bound = node(parsed, id)
+                    let spelling = read bytes[bound.span.begin as usize..bound.span.end as usize]
+                    if spelling == b"Static" { bounds[slot].static_bound = present(id) }
+                    else if spelling == b"unsized" { bounds[slot].unsized = true }
+                    else {
+                        let existing = core.mem.replace(mut bounds[slot].nominal, GenericObligations.Unresolved(List<NodeId>()))
+                        bounds[slot].nominal = match take existing {
+                            GenericObligations.Unresolved(nominal) => {
+                                var list = take nominal
+                                list.push(id)
+                                GenericObligations.Unresolved(take list)
+                            },
+                            other => take other
+                        }
+                    }
+                }
+            }
+        }
+    }
     var types = with_capacity<GenericType>(parameters.len())
     var takes = with_capacity<bool>(parameters.len())
     for id in parameters.as_slice() {
@@ -3003,8 +3042,11 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
         } else if let present(scalar) = primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]) {
             GenericType.Scalar(scalar)
         } else if annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypePointer) ||
-            annotation.kind.is(NodeKind.TypeApply) {
-            GenericType.DeferredParameter(child(parsed, parameter, 1u32), false)
+            annotation.kind.is(NodeKind.TypeApply) || annotation.kind.is(NodeKind.TypeOptional) ||
+            annotation.kind.is(NodeKind.TypeTuple) || annotation.kind.is(NodeKind.TypeSources) ||
+            annotation.kind.is(NodeKind.TypeErased) || annotation.kind.is(NodeKind.TypePinned) ||
+            annotation.kind.is(NodeKind.TypeSlice) {
+            GenericType.DeferredParameter(annotation_id, false)
         } else { throw unsupported(annotation.span) }
         var owned = false
         if let present(mode) = parameter.operation {
@@ -3018,7 +3060,9 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
                     _ => { throw unsupported(span) }
                 }
             }
-            else if access == b"mut" && (annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypeApply)) {
+            else if access == b"mut" && (annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypeApply) ||
+                annotation.kind.is(NodeKind.TypeSources) || annotation.kind.is(NodeKind.TypeErased) ||
+                annotation.kind.is(NodeKind.TypePinned) || annotation.kind.is(NodeKind.TypeSlice)) {
                 ty = match ty {
                     GenericType.Parameter(index) => GenericType.MutParameter(index),
                     GenericType.Scalar(scalar) => {
@@ -3060,7 +3104,9 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
         if try contains_generic_parameter(bytes, parsed, annotation, names) { GenericType.TupleResult(result) }
         else { GenericType.DeferredResult(result) }
     } else if annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypePointer) ||
-        annotation.kind.is(NodeKind.TypeApply) ||
+        annotation.kind.is(NodeKind.TypeApply) || annotation.kind.is(NodeKind.TypeOptional) ||
+        annotation.kind.is(NodeKind.TypeOutcome) || annotation.kind.is(NodeKind.TypeSources) ||
+        annotation.kind.is(NodeKind.TypeErased) || annotation.kind.is(NodeKind.TypePinned) ||
         (try single_read_payload(bytes, parsed, annotation)).is_present() {
         GenericType.DeferredResult(result)
     }
@@ -3075,7 +3121,7 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
             present(GenericType.Parameter(index))
         } else if let present(scalar) = primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]) {
             present(GenericType.Scalar(scalar))
-        } else if annotation.kind.is(NodeKind.TypeName) {
+        } else if annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypeApply) {
             present(GenericType.DeferredResult(id))
         } else { throw unsupported(annotation.span) }
     } else { none }
@@ -6341,8 +6387,8 @@ fn pattern_variant<region r>(read context: Context<region r>, mut body: Body, id
         if fields.is_empty() { throw CheckError(CheckPhase.Type, item.span, "fieldless enum pattern cannot have payloads") }
         throw CheckError(CheckPhase.Type, item.span, "enum pattern has the wrong number of payload fields")
     }
-    let binding = if fields.is_empty() && !read_payload { Binding.PatternVariant(variant.discriminant_bits) } else {
-        if !bind_payload && !read_payload { throw unsupported(item.span) }
+    let binding = if fields.is_empty() && !read_payload && enumeration.copyable { Binding.PatternVariant(variant.discriminant_bits) } else {
+        if !fields.is_empty() && !bind_payload && !read_payload { throw unsupported(item.span) }
         var bound = Set<List<u8>>()
         for index in 0usize..fields.len() {
             let child_id = parsed.children[position as usize + index]
@@ -6590,7 +6636,7 @@ fn check_match<region r>(read context: Context<region r>, mut body: Body, id: No
         read bytes[access.begin as usize..access.end as usize] == b"read"
     }
     let input = if taking {
-        let value = try take_owned_place(context, mut body, scrutinee, scrutinee, reachable)
+        let value = try take_owned_place(context, mut body, scrutinee, scrutinee, reachable, true)
         if value.is_present() { value } else { try expression(context, mut body, scrutinee, reachable) }
     } else if read_payload {
         let operand = child(parsed, source, 0u32)
@@ -6618,8 +6664,9 @@ fn check_match<region r>(read context: Context<region r>, mut body: Body, id: No
         return try check_tagged_match(context, mut body, item, outcome.ok.value_type(), present(outcome.err.value_type()),
             reachable, byte_view, expected)
     }
-    if taking { throw unsupported(source.span) }
     let owner = try pattern_enum(input, node(parsed, scrutinee).span)
+    let owned_enum = !context.declarations[owner.module_index].enumerations[owner.index].copyable
+    if taking && !owned_enum { throw unsupported(source.span) }
     var remaining = context.declarations[owner.module_index].enumerations[owner.index].variants.len()
     var cover = Set<usize>()
     var result: ValueType? = none
@@ -8399,7 +8446,7 @@ fn value_expression<region r>(read context: Context<region r>, mut body: Body, i
                 if let present(owner) = try enum_owner(context, body, base_node, expected_enum) {
                     if body.required_constant { throw unsupported(item.span) }
                     let enumeration = read context.declarations[owner.module_index].enumerations[owner.index]
-                    if !enumeration.copyable || !enumeration.regions.is_empty() { throw unsupported(item.span) }
+                    if !enumeration.regions.is_empty() || (!enumeration.copyable && !enumeration.value_eligible) { throw unsupported(item.span) }
                     let member = node(parsed, child(parsed, item, 1u32))
                     let spelling = try name(bytes, parsed, member)
                     let present(index) = enumeration.variant_indices.get(spelling) else {
@@ -9341,7 +9388,7 @@ fn call_expression<region r>(read context: Context<region r>, mut body: Body, it
             let expected_enum = if let present(ValueType.Enumeration(id)) = expected_value { present(id) } else { none }
             if !is_value, !body.required_constant, let present(owner) = try enum_owner(context, body, receiver_node, expected_enum) {
                 let enumeration = read context.declarations[owner.module_index].enumerations[owner.index]
-                if !enumeration.copyable || !enumeration.regions.is_empty() || !enumeration.has_payloads {
+                if !enumeration.regions.is_empty() || !enumeration.has_payloads || (!enumeration.copyable && !enumeration.value_eligible) {
                     throw unsupported(callee.span)
                 }
                 let present(ordinal) = enumeration.variant_indices.get(try name(bytes, parsed, member)) else {
@@ -9355,7 +9402,11 @@ fn call_expression<region r>(read context: Context<region r>, mut body: Body, it
                 for index in 0usize..fields.len() {
                     let argument = child(parsed, arguments, index as u32)
                     let expected = ValueType.from_data(fields[index])
-                    let actual = try expression(context, mut body, argument, reachable && completes, false, false, present(expected))
+                    let actual = if context.owns_value(present(expected)) {
+                        try consuming_operand(context, mut body, argument, reachable && completes, present(expected))
+                    } else {
+                        try expression(context, mut body, argument, reachable && completes, false, false, present(expected))
+                    }
                     try require_type(mut body, actual, expected, node(parsed, argument).span)
                     completes = completes && actual.is_present()
                 }
@@ -12114,7 +12165,8 @@ fn signature_type(read sources: List<SourceModule>, read declarations: List<Decl
         },
         Pointee.Enumeration(id) => {
             let enumeration = read declarations[id.module_index].enumerations[id.index]
-            if !permits_aggregate || !enumeration.copyable || enumeration.variants.is_empty() {
+            if !permits_aggregate || enumeration.variants.is_empty() ||
+                (!enumeration.copyable && !(allow_owned && enumeration.value_eligible)) {
                 throw unsupported(annotation.span)
             }
             DataType.Enumeration(id)

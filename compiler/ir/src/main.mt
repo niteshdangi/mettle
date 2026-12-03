@@ -76,7 +76,8 @@ pub enum Terminator {
     SwitchOutcome(OutcomeType, usize, Edge, Edge), SwitchOptional(CopyPayload, usize, Edge, Edge),
     SwitchOwnedOutcome(OutcomeType, usize, usize?, usize?, Edge, Edge),
     SwitchOwnedOptional(CopyPayload, usize, usize, Edge, Edge),
-    BranchVariant(EnumId, usize, usize, Edge, Edge)
+    BranchVariant(EnumId, usize, usize, Edge, Edge),
+    BranchOwnedVariant(EnumId, usize, usize, List<usize?>, Edge, Edge),
     BranchReadVariant(EnumId, usize, usize, Edge, Edge),
     BranchOptionalCell(ProductId, usize, Edge, Edge)
 }
@@ -1401,6 +1402,36 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             try verify_edge_fields(function, values, live, yes, block.span, item.variants[variant].types.as_slice())
             try verify_edge(function, values, live, no, block.span)
         },
+        Terminator.BranchOwnedVariant(id, variant, source, fields, yes, no) => {
+            if !is_owned(program, DataType.Enumeration(id)) { throw InvalidIr(Violation.Ownership, block.span) }
+            let present(item) = enumeration(program, id) else { throw InvalidIr(Violation.Enumeration, block.span) }
+            if variant >= item.variants.len() || fields.len() != item.variants[variant].types.len() {
+                throw InvalidIr(Violation.Operand, block.span)
+            }
+            if !(try owned_root(function, source, block.span)).is(DataType.Enumeration(id)) {
+                throw InvalidIr(Violation.Ownership, block.span)
+            }
+            if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
+            var used = Set<usize>()
+            let _ = used.insert(source)
+            var copy_fields = List<DataType>()
+            for index in 0usize..fields.len() {
+                let field = item.variants[variant].types[index]
+                if is_owned(program, field) {
+                    let present(destination) = fields[index] else { throw InvalidIr(Violation.Ownership, block.span) }
+                    let seen = destination
+                    if !used.insert(seen) { throw InvalidIr(Violation.Ownership, block.span) }
+                    if !(try owned_root(function, destination, block.span)).is(field) {
+                        throw InvalidIr(Violation.Ownership, block.span)
+                    }
+                } else {
+                    if fields[index].is_present() { throw InvalidIr(Violation.Ownership, block.span) }
+                    copy_fields.push(field)
+                }
+            }
+            try verify_edge_fields(function, values, live, yes, block.span, copy_fields.as_slice())
+            try verify_edge(function, values, live, no, block.span)
+        },
         Terminator.BranchReadVariant(id, variant, value, yes, no) => {
             let present(item) = enumeration(program, id) else { throw InvalidIr(Violation.Enumeration, block.span) }
             if variant >= item.variants.len() || value >= values.len() || !values[value].is(DataType.ReadEnumPlace(id)) {
@@ -1655,6 +1686,7 @@ fn verify_owned_flow(read program: Program, read function: Function): Unit throw
         }
         var successors = List<(usize, List<(usize, OwnedAlias)>)>()
         var root_targets: (usize, usize?, usize?)? = none
+        var owned_variant_targets: (usize, usize, List<usize?>)? = none
         let span = block.span
         let exiting = match read block.terminator {
             Terminator.Return(value) | Terminator.Raise(value) => {
@@ -1739,6 +1771,20 @@ fn verify_owned_flow(read program: Program, read function: Function): Unit throw
                 successors.push(try owned_edge(function, yes, aliases, state, generations, span))
                 successors.push(try owned_edge(function, no, aliases, state, generations, span))
                 false
+            },
+            Terminator.BranchOwnedVariant(_, _, source, fields, yes, no) => {
+                try initialized(state, source, span)
+                for destination in fields.as_slice() {
+                    if let present(root) = destination { try verify_vacant_root(state, root, span) }
+                }
+                var yes_state = state.as_slice().to_vec()
+                yes_state[source] = 0u8
+                var yes_gens = generations.as_slice().to_vec()
+                yes_gens[source] = aliases.len()
+                successors.push(try owned_edge(function, yes, aliases, yes_state, yes_gens, span))
+                successors.push(try owned_edge(function, no, aliases, state, generations, span))
+                owned_variant_targets = present((yes.block, source, fields.as_slice().to_vec()))
+                false
             }
         }
         try require_no_values(values, span)
@@ -1771,13 +1817,27 @@ fn verify_owned_flow(read program: Program, read function: Function): Unit throw
             let changed = if input[successor].is_none() {
                 var incoming_state = state.as_slice().to_vec()
                 if let present(root) = initialized_root { incoming_state[root] = 1u8 }
+                if let present(target) = owned_variant_targets.as_view(), successor == target.0 {
+                    incoming_state[target.1] = 0u8
+                    for destination in target.2.as_slice() {
+                        if let present(root) = destination { incoming_state[root] = 1u8 }
+                    }
+                }
                 input[successor] = present(take incoming_state)
                 true
             } else {
                 let previous = input[successor].as_mut().or_panic()
                 var changed = false
                 for root in 0usize..state.len() {
-                    let incoming_state = if initialized_root == present(root) { 1u8 } else { state[root] }
+                    var incoming_state = if initialized_root == present(root) { 1u8 } else { state[root] }
+                    if let present(target) = owned_variant_targets.as_view(), successor == target.0 {
+                        if root == target.1 { incoming_state = 0u8 }
+                        else {
+                            for destination in target.2.as_slice() {
+                                if destination == present(root) { incoming_state = 1u8; break }
+                            }
+                        }
+                    }
                     if previous[root] != 2u8 && previous[root] != incoming_state {
                         previous[root] = 2u8
                         changed = true
@@ -1806,7 +1866,7 @@ fn successors(read terminator: Terminator): (usize?, usize?) {
             (present(yes.block), present(no.block)),
         Terminator.SwitchOwnedOutcome(_, _, _, _, yes, no) | Terminator.SwitchOwnedOptional(_, _, _, yes, no) =>
             (present(yes.block), present(no.block)),
-        Terminator.BranchVariant(_, _, _, yes, no) | Terminator.BranchReadVariant(_, _, _, yes, no) | Terminator.BranchOptionalCell(_, _, yes, no) =>
+        Terminator.BranchVariant(_, _, _, yes, no) | Terminator.BranchOwnedVariant(_, _, _, _, yes, no) | Terminator.BranchReadVariant(_, _, _, yes, no) | Terminator.BranchOptionalCell(_, _, yes, no) =>
             (present(yes.block), present(no.block)),
         Terminator.Invoke(_, _, normal, error, _) => (
             if let present(edge) = normal { present(edge.block) } else { none }, present(error.block)),
@@ -1905,7 +1965,7 @@ fn verify_cell_return_source(read program: Program, read function: Function, sou
             let argument = match read predecessor.terminator {
                 Terminator.Jump(edge) =>
                     if value < edge.arguments.len() { present(edge.arguments[value]) } else { none },
-                Terminator.Branch(_, yes, no) | Terminator.SwitchOutcome(_, _, yes, no) | Terminator.SwitchOptional(_, _, yes, no) | Terminator.SwitchOwnedOutcome(_, _, _, _, yes, no) | Terminator.SwitchOwnedOptional(_, _, _, yes, no) | Terminator.BranchVariant(_, _, _, yes, no) => {
+                Terminator.Branch(_, yes, no) | Terminator.SwitchOutcome(_, _, yes, no) | Terminator.SwitchOptional(_, _, yes, no) | Terminator.SwitchOwnedOutcome(_, _, _, _, yes, no) | Terminator.SwitchOwnedOptional(_, _, _, yes, no) | Terminator.BranchVariant(_, _, _, yes, no) | Terminator.BranchOwnedVariant(_, _, _, _, yes, no) => {
                     let edge = if yes.block == index { read yes } else { read no }
                     if value < edge.arguments.len() { present(edge.arguments[value]) } else { none }
                 },

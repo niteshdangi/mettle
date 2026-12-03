@@ -468,7 +468,7 @@ fn plan_blocks(read function: Function, checks: OverflowChecks): (List<BlockInfo
         match read function.blocks[id].terminator {
             Terminator.Return(_) | Terminator.Raise(_) | Terminator.Abort | Terminator.CallNever(_, _, _, _) => {},
             Terminator.Jump(edge) => blocks[edge.block].incoming.push(Incoming(id, false)),
-            Terminator.Branch(_, yes, no) | Terminator.SwitchOutcome(_, _, yes, no) | Terminator.SwitchOwnedOutcome(_, _, _, _, yes, no) | Terminator.SwitchOptional(_, _, yes, no) | Terminator.SwitchOwnedOptional(_, _, _, yes, no) | Terminator.BranchVariant(_, _, _, yes, no) | Terminator.BranchReadVariant(_, _, _, yes, no) | Terminator.BranchOptionalCell(_, _, yes, no) => {
+            Terminator.Branch(_, yes, no) | Terminator.SwitchOutcome(_, _, yes, no) | Terminator.SwitchOwnedOutcome(_, _, _, _, yes, no) | Terminator.SwitchOptional(_, _, yes, no) | Terminator.SwitchOwnedOptional(_, _, _, yes, no) | Terminator.BranchVariant(_, _, _, yes, no) | Terminator.BranchOwnedVariant(_, _, _, _, yes, no) | Terminator.BranchReadVariant(_, _, _, yes, no) | Terminator.BranchOptionalCell(_, _, yes, no) => {
                 blocks[yes.block].incoming.push(Incoming(id, false))
                 blocks[no.block].incoming.push(Incoming(id, true))
             },
@@ -498,7 +498,7 @@ fn append_incoming_value(mut out: String, read block: Block, source: usize, base
                 yes.arguments[index - fields]
             }
         },
-        Terminator.BranchVariant(_, _, _, yes, no) => {
+        Terminator.BranchVariant(_, _, _, yes, no) | Terminator.BranchOwnedVariant(_, _, _, _, yes, no) => {
             if !alternate && index >= yes.arguments.len() {
                 let field = index - yes.arguments.len()
                 append_format(mut out, f"%variant.field.{source}.{field}")
@@ -557,7 +557,7 @@ fn append_phis(mut out: String, read program: Program, read function: Function, 
                     append_format(mut out, f", %owned.success.{source} ]"),
                 Terminator.SwitchOptional(_, _, _, _) if !incoming.alternate =>
                     append_format(mut out, f", %optional.ready.{source} ]"),
-                Terminator.BranchVariant(_, _, _, _, _) | Terminator.BranchReadVariant(_, _, _, _, _) | Terminator.BranchOptionalCell(_, _, _, _) if !incoming.alternate =>
+                Terminator.BranchVariant(_, _, _, _, _) | Terminator.BranchOwnedVariant(_, _, _, _, _, _) | Terminator.BranchReadVariant(_, _, _, _, _) | Terminator.BranchOptionalCell(_, _, _, _) if !incoming.alternate =>
                     append_format(mut out, f", %variant.ready.{source} ]"),
                 _ => if let present(guard) = plan.last_guard {
                     append_format(mut out, f", %checked{guard} ]")
@@ -2312,6 +2312,40 @@ fn append_block<region r>(mut out: String, read program: Program, function: Func
                 append_value(mut out, value)
                 let field = variant.first + member
                 append_format(mut out, f", {field}\n")
+            }
+            append_format(mut out, f"  br label %b{succeeded}\n")
+        },
+        Terminator.BranchOwnedVariant(id, ordinal, source, fields, yes, no) => {
+            let variant = read enumeration(program, id).or_panic().variants[ordinal]
+            append_format(mut out, f"  %variant.tag.{block_id} = load i32, ptr %root{source}\n")
+            let failed = no.block
+            let succeeded = yes.block
+            append_format(mut out, f"  %variant.active.{block_id} = icmp eq i32 %variant.tag.{block_id}, {ordinal}\n")
+            append_format(mut out, f"  br i1 %variant.active.{block_id}, label %variant.ready.{block_id}, label %b{failed}\n")
+            append_format(mut out, f"variant.ready.{block_id}:\n")
+            append_format(mut out, f"  store i1 false, ptr %live{source}\n")
+            var copy_index = 0usize
+            for member in 0usize..variant.types.len() {
+                let field = variant.first + member
+                let ty = variant.types[member]
+                if let present(destination) = fields[member] {
+                    append_format(mut out, f"  %variant.src.{block_id}.{member} = getelementptr ")
+                    append_enum_type(mut out, id)
+                    append_format(mut out, f", ptr %root{source}, i32 0, i32 {field}\n  %variant.val.{block_id}.{member} = load ")
+                    append_data_type(mut out, program, ty)
+                    append_format(mut out, f", ptr %variant.src.{block_id}.{member}\n  store ")
+                    append_data_type(mut out, program, ty)
+                    append_format(mut out, f" %variant.val.{block_id}.{member}, ptr %root{destination}\n  store i1 true, ptr %live{destination}\n")
+                } else {
+                    if !ty.is_scalar(Scalar.Unit) {
+                        append_format(mut out, f"  %variant.src.{block_id}.{member} = getelementptr ")
+                        append_enum_type(mut out, id)
+                        append_format(mut out, f", ptr %root{source}, i32 0, i32 {field}\n  %variant.field.{block_id}.{copy_index} = load ")
+                        append_data_type(mut out, program, ty)
+                        append_format(mut out, f", ptr %variant.src.{block_id}.{member}\n")
+                    }
+                    copy_index += 1usize
+                }
             }
             append_format(mut out, f"  br label %b{succeeded}\n")
         },
