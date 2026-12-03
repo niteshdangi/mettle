@@ -1874,12 +1874,20 @@ fn product_header(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem
                 let spelling = try name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32)))
                 if parameter.operation.is_present() {
                     let operation = try operator_span(parsed, parameter)
-                    if !type_parameters.is_empty() || read bytes[operation.begin as usize..operation.end as usize] != b"region" ||
-                        parameter.children.end - parameter.children.begin != 1u32 { throw unsupported(parameter.span) }
-                    let index = regions.len()
-                    if regions.insert(take spelling, index).is_present() {
-                        throw CheckError(CheckPhase.Region, parameter.span, "duplicate region parameter")
-                    }
+                    let word = read bytes[operation.begin as usize..operation.end as usize]
+                    if word == b"region" {
+                        if !type_parameters.is_empty() || parameter.children.end - parameter.children.begin != 1u32 {
+                            throw unsupported(parameter.span)
+                        }
+                        let index = regions.len()
+                        if regions.insert(take spelling, index).is_present() {
+                            throw CheckError(CheckPhase.Region, parameter.span, "duplicate region parameter")
+                        }
+                    } else if word == b"const" {
+                        let count = parameter.children.end - parameter.children.begin
+                        if count < 2u32 || count > 3u32 { throw unsupported(parameter.span) }
+                        let _ = try scalar_type(bytes, node(parsed, child(parsed, parameter, 1u32)))
+                    } else { throw unsupported(parameter.span) }
                 } else {
                     for prior in type_parameters.as_slice() {
                         if prior.name.as_slice() == spelling.as_slice() {
@@ -2780,7 +2788,6 @@ fn signature_header(read bytes: [u8], read parsed: Parsed,
             region_binder = present(child(parsed, parameter, 0u32))
             none
         } else {
-            if const_function && error.is_present() { throw unsupported(effect.span) }
             if (inherent && unsafe_call) || tracking { throw unsupported(generics.span) }
             for id in parameters.as_slice() {
                 let parameter = node(parsed, id)
@@ -2878,15 +2885,21 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
         let identifier = try name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32)))
         if let present(operation) = parameter.operation {
             let marker = parsed.tokens[operation as usize].span
-            if count != 1u32 ||
-                read bytes[marker.begin as usize..marker.end as usize] != b"region" { throw unsupported(parameter.span) }
-            for existing in regions.as_slice() {
-                if existing.as_slice() == identifier.as_slice() {
-                    throw CheckError(CheckPhase.Name, parameter.span, "duplicate region parameter")
+            let word = read bytes[marker.begin as usize..marker.end as usize]
+            if word == b"region" {
+                if count != 1u32 { throw unsupported(parameter.span) }
+                for existing in regions.as_slice() {
+                    if existing.as_slice() == identifier.as_slice() {
+                        throw CheckError(CheckPhase.Name, parameter.span, "duplicate region parameter")
+                    }
                 }
-            }
-            regions.push(take identifier)
-            continue
+                regions.push(take identifier)
+                continue
+            } else if word == b"const" {
+                if count < 2u32 || count > 3u32 { throw unsupported(parameter.span) }
+                let _ = try scalar_type(bytes, node(parsed, child(parsed, parameter, 1u32)))
+                continue
+            } else { throw unsupported(parameter.span) }
         }
         if count > 2u32 { throw unsupported(parameter.span) }
         for existing in names.as_slice() {
@@ -3045,7 +3058,7 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
             annotation.kind.is(NodeKind.TypeApply) || annotation.kind.is(NodeKind.TypeOptional) ||
             annotation.kind.is(NodeKind.TypeTuple) || annotation.kind.is(NodeKind.TypeSources) ||
             annotation.kind.is(NodeKind.TypeErased) || annotation.kind.is(NodeKind.TypePinned) ||
-            annotation.kind.is(NodeKind.TypeSlice) {
+            annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypeArray) {
             GenericType.DeferredParameter(annotation_id, false)
         } else { throw unsupported(annotation.span) }
         var owned = false
@@ -3107,6 +3120,7 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
         annotation.kind.is(NodeKind.TypeApply) || annotation.kind.is(NodeKind.TypeOptional) ||
         annotation.kind.is(NodeKind.TypeOutcome) || annotation.kind.is(NodeKind.TypeSources) ||
         annotation.kind.is(NodeKind.TypeErased) || annotation.kind.is(NodeKind.TypePinned) ||
+        annotation.kind.is(NodeKind.TypeArray) ||
         (try single_read_payload(bytes, parsed, annotation)).is_present() {
         GenericType.DeferredResult(result)
     }
@@ -13487,9 +13501,6 @@ fn implement_typed_interface(read sources: List<SourceModule>, read declarations
         scopes.push(take shape.locals)
     }
     if methods.len() != contracts.len() {
-        if declarations[expected_owner].interfaces.is_unsafe(implementation.definition.index) {
-            throw unsupported(implementation.members.span)
-        }
         var entries = contracts.values()
         while let present(id) = entries.next() {
             let member = node(expected_source.syntax, *id)

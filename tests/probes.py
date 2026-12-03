@@ -5331,6 +5331,33 @@ fn main(): i32 {
                 rejected = run([tool, "check", str(path)], 1)
                 assert "error[ownership]:" in rejected.stderr, rejected.stderr
             evidence["cases"].append({"name": "build-native-owned-enum"})
+        if selected("build-native-unsafe-interface-default"):
+            path = source("build-native-unsafe-interface-default", """\
+unsafe interface RawStore {
+    unsafe fn load(offset: i32): i32;
+    unsafe fn load_twice(offset: i32): i32 {
+        unsafe { self.load(offset) + self.load(offset) }
+    }
+}
+copy type Store { base: i32 }
+unsafe extend Store implements RawStore {
+    unsafe fn load(offset: i32): i32 { self.base + offset }
+}
+fn main(): i32 {
+    let s = Store(20)
+    unsafe { s.load_twice(1) }
+}
+""")
+            output = directory / "native-unsafe-interface-default"
+            for tool in (executable, native):
+                for profile in ("debug", "release"):
+                    run([tool, "build", str(path), "--profile", profile, "-o", str(output)], env=llvm_env)
+                    run([str(output)], 42)
+            path.write_text(path.read_text().replace("unsafe { s.load_twice(1) }", "s.load_twice(1)"))
+            for tool in (executable, native):
+                rejected = run([tool, "check", str(path)], 1)
+                assert "error[unsafe]:" in rejected.stderr, rejected.stderr
+            evidence["cases"].append({"name": "build-native-unsafe-interface-default"})
         if selected("build-native-abort"):
             helper = ("fn abort(): Never { core.intrinsics.abort() }\n"
                       "fn forward(_code: i32): Never { abort() }\n"

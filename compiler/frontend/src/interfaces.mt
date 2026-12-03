@@ -258,7 +258,9 @@ extend Interface {
         read generics: Map<List<u8>, usize>): AbstractReadMethod throws CheckError {
         let member = node(parsed, declaration)
         let shape = try method_shape(bytes, parsed, member)
-        if shape.attributes != 0u32 || shape.unsafe_call || shape.receiver_mode as u32 != Receiver.Read as u32 ||
+        if shape.attributes != 0u32 || shape.unsafe_call ||
+            (shape.receiver_mode as u32 != Receiver.Read as u32 && shape.receiver_mode as u32 != Receiver.Mut as u32 &&
+                shape.receiver_mode as u32 != Receiver.Static as u32) ||
             shape.receiver_annotation.is_present() || shape.region_binder.is_present() || shape.type_binder.is_present() ||
             shape.error.is_present() || shape.constraints.is_present() {
             throw unsupported(member.span)
@@ -525,10 +527,7 @@ extend Table {
         var consuming_methods = Map<List<u8>, NodeId>()
         var generic_methods = Map<List<u8>, NodeId>()
         var abstract_methods = Map<List<u8>, AbstractReadMethod>()
-        if abstract_parameters && unsafe_interface {
-            throw unsupported(item.span)
-        }
-        abstract_parameters = abstract_parameters && associated.is_empty()
+        abstract_parameters = abstract_parameters && associated.is_empty() && !unsafe_interface
         var typed = unsafe_interface && generics.is_empty() && associated.is_empty()
         for family in associated_families.as_slice() { typed = typed || family }
         if !typed && generics.is_empty() {
@@ -581,16 +580,6 @@ extend Table {
                     }
                 }
                 if unsafe_interface && shape.region_binder.is_present() { throw unsupported(member.span) }
-                if unsafe_interface, let present(body) = shape.body {
-                    let block = node(parsed, body)
-                    let result = node(parsed, shape.result)
-                    if shape.error.is_present() || read bytes[result.span.begin as usize..result.span.end as usize] != b"bool" ||
-                        block.children.end - block.children.begin != 1u32 {
-                        throw unsupported(block.span)
-                    }
-                    let value = node(parsed, child(parsed, block, 0u32))
-                    if !value.kind.is(NodeKind.Boolean) || value.semicolon { throw unsupported(value.span) }
-                }
                 if typed_methods.insert(take shape.name, id).is_present() {
                     throw CheckError(CheckPhase.Name, member.span, "duplicate interface method")
                 }
@@ -931,15 +920,15 @@ extend Table {
     }
 
     pub fn safe_instance_method(target: ProductId, read method: List<u8>, span: Span,
-        consuming_only: bool): InstanceMethod? throws CheckError {
+        allow_consuming: bool): InstanceMethod? throws CheckError {
         let key = Target.Product(target).key(List<Pointee>().as_slice())
         var result: InstanceMethod? = none
         for definition_index in 0usize..self.declarations.len() {
             let definition = read self.declarations[definition_index]
-            if definition.unsafe_interface || !definition.parameters.is_empty() ||
+            if !definition.parameters.is_empty() ||
                 !definition.typed_methods.contains_key(method) { continue }
             let generic = definition.generic_methods.get(method)
-            if consuming_only != (generic.is_present() || definition.consuming_methods.contains_key(method)) { continue }
+            if !allow_consuming && (generic.is_present() || definition.consuming_methods.contains_key(method)) { continue }
             let instance = if let present(index) = definition.ordinary.get(key) { *index }
                 else if let present(index) = definition.fallbacks.get(key) { *index }
                 else { continue }
