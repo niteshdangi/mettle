@@ -347,6 +347,12 @@ pub type EnumVariant {
     pub types: List<DataType>
 }
 
+type EnumApplication {
+    origin: EnumId
+    arguments: List<TypeIdentity>
+    span: Span
+}
+
 pub type Enumeration {
     pub declaration: NodeId
     pub name: List<u8>
@@ -360,6 +366,8 @@ pub type Enumeration {
     pub value_eligible: bool
     pub regions: Map<List<u8>, usize>
     type_parameter: SyntaxNode?
+    parameters: List<ProductParameter>
+    application: EnumApplication?
 }
 
 pub type CheckedConstantArray {
@@ -560,6 +568,7 @@ type Declarations {
     parameter_owners: List<usize>
     products: List<ProductHeader>
     product_applications: Map<u32, ProductId>
+    enum_applications: Map<u32, EnumId>
     unary_product_instances: Map<(usize, (usize, usize, usize)), ProductId>
     binary_product_instances: Map<BinaryProductKey, ProductId>
     ref_cells: Map<(usize, usize, usize), ProductId>
@@ -1589,10 +1598,13 @@ fn product_pointee(read sources: List<SourceModule>, read declarations: List<Dec
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
     from: usize, self_type: ProductId?, annotation: SyntaxNode): Pointee throws CheckError {
     if annotation.kind.is(NodeKind.TypeApply) || annotation.kind.is(NodeKind.TypeTuple) {
-        let present(id) = declarations[from].product_applications.get(annotation.span.begin) else {
-            throw unsupported(annotation.span)
+        if let present(id) = declarations[from].product_applications.get(annotation.span.begin) {
+            return Pointee.Product(*id)
         }
-        return Pointee.Product(*id)
+        if let present(id) = declarations[from].enum_applications.get(annotation.span.begin) {
+            return Pointee.Enumeration(*id)
+        }
+        throw unsupported(annotation.span)
     }
     let source = source_file(sources, from)
     let parsed = read source.syntax
@@ -1625,7 +1637,7 @@ fn concrete_nominal(read declarations: List<Declarations>, target: NominalType, 
     }
     if let NominalType.Enumeration(id) = target {
         let item = read declarations[id.module_index].enumerations[id.index]
-        if item.type_parameter.is_present() || !item.regions.is_empty() { throw unsupported(span) }
+        if !item.parameters.is_empty() || !item.regions.is_empty() { throw unsupported(span) }
     }
     try target.pointee(span)
 }
@@ -2015,6 +2027,100 @@ type ProductApplications {
     pending: List<List<ProductHeader>>
     tuples: Map<List<(usize, usize, usize)>, ProductId>
     fields: List<(ProductId, usize)>
+    enum_indices: Map<(usize, usize, List<(usize, usize, usize)>), EnumId>
+    enum_pending: List<List<Enumeration>>
+    enum_variants: List<(EnumId, usize)>
+}
+
+fn intern_enum_application(read declarations: List<Declarations>, mut applications: ProductApplications,
+    origin: EnumId, take arguments: List<TypeIdentity>, span: Span, depth: usize): EnumId {
+    var keys = with_capacity<(usize, usize, usize)>(arguments.len())
+    for argument in arguments.as_slice() { keys.push(argument.key()) }
+    let key = (origin.module_index, origin.index, take keys)
+    if let present(existing) = applications.enum_indices.get(key) { return *existing }
+    let owner = origin.module_index
+    let slot = applications.enum_pending[owner].len()
+    let id = EnumId(owner, declarations[owner].enumerations.len() + slot)
+    let stored = id
+    let _ = applications.enum_indices.insert(take key, take stored)
+    let template = read declarations[owner].enumerations[origin.index]
+    var variants = with_capacity<EnumVariant>(template.variants.len())
+    for variant in template.variants.as_slice() {
+        variants.push(EnumVariant(variant.name.as_slice().to_vec(), variant.discriminant_bits, variant.fields, List<DataType>()))
+    }
+    var variant_indices = Map<List<u8>, usize>()
+    for ordinal in 0usize..variants.len() {
+        let _ = variant_indices.insert(variants[ordinal].name.as_slice().to_vec(), ordinal)
+    }
+    applications.enum_pending[owner].push(Enumeration(template.declaration, template.name.as_slice().to_vec(),
+        take variants, template.representation, template.copyable, template.visibility, take variant_indices,
+        template.has_payloads, none, !template.has_payloads && template.copyable && !template.variants.is_empty(),
+        Map<List<u8>, usize>(), none, List<ProductParameter>(),
+        present(EnumApplication(origin, take arguments, span))))
+    let queued = id
+    applications.enum_variants.push((queued, depth))
+    id
+}
+
+fn resolve_enum_application_variants(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
+    id: EnumId, depth: usize): Unit throws CheckError {
+    let owner = id.module_index
+    let slot = id.index - declarations[owner].enumerations.len()
+    var substitutions = Map<List<u8>, TypeIdentity>()
+    let definition = source_file(sources, owner)
+    let parsed = read definition.syntax
+    let origin = {
+        let application = applications.enum_pending[owner][slot].application.as_view().or_panic()
+        let template = read declarations[owner].enumerations[application.origin.index]
+        for index in 0usize..template.parameters.len() {
+            let argument = application.arguments[index]
+            let _ = substitutions.insert(template.parameters[index].name.as_slice().to_vec(), take argument)
+        }
+        application.origin
+    }
+    let variant_count = declarations[owner].enumerations[origin.index].variants.len()
+    var copyable = declarations[owner].enumerations[origin.index].copyable
+    for ordinal in 0usize..variant_count {
+        let range = declarations[owner].enumerations[origin.index].variants[ordinal].fields
+        var types = with_capacity<DataType>((range.end - range.begin) as usize)
+        for field_pos in range.begin..range.end {
+            let annotation = node(parsed, parsed.children[field_pos as usize])
+            let ty = if annotation.kind.is(NodeKind.TypePointer) {
+                let operator = try operator_span(parsed, annotation)
+                let access = if read definition.bytes[operator.begin as usize..operator.end as usize] == b"mut" {
+                    PointerAccess.Mut
+                } else { PointerAccess.Read }
+                let target = node(parsed, child(parsed, annotation, 0u32))
+                let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
+                    substitutions, TypeWork.Target(owner, target, TypeBindings.Outer, depth + 1usize, false))
+                DataType.Pointer(mettle_types.ThinPointer(access, pointee))
+            } else {
+                match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
+                    substitutions, TypeWork.Target(owner, annotation, TypeBindings.Outer, depth + 1usize, false)) {
+                    Pointee.Scalar(Scalar.Never) => { throw unsupported(annotation.span) },
+                    Pointee.Scalar(scalar) => DataType.Scalar(scalar),
+                    Pointee.Product(product) => {
+                        let base = declarations[product.module_index].products.len()
+                        let p_copy = if product.index < base { declarations[product.module_index].products[product.index].copyable }
+                            else { applications.pending[product.module_index][product.index - base].copyable }
+                        copyable = copyable && p_copy
+                        DataType.Product(product)
+                    },
+                    Pointee.Enumeration(enumeration) => {
+                        let base = declarations[enumeration.module_index].enumerations.len()
+                        let e_copy = if enumeration.index < base { declarations[enumeration.module_index].enumerations[enumeration.index].copyable }
+                            else { applications.enum_pending[enumeration.module_index][enumeration.index - base].copyable }
+                        copyable = copyable && e_copy
+                        DataType.Enumeration(enumeration)
+                    }
+                }
+            }
+            types.push(ty)
+        }
+        applications.enum_pending[owner][slot].variants[ordinal].types = take types
+    }
+    applications.enum_pending[owner][slot].copyable = copyable
 }
 
 fn ref_cell_header(read sources: List<SourceModule>, core: usize, payload: Pointee): ProductHeader {
@@ -2131,12 +2237,13 @@ fn resolve_application_fields(read sources: List<SourceModule>, mut declarations
 
 fn collect_application_roots(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
-    owner: usize, take roots: List<SyntaxNode>): Map<u32, ProductId> throws CheckError {
+    owner: usize, take roots: List<SyntaxNode>): (Map<u32, ProductId>, Map<u32, EnumId>) throws CheckError {
     let source = source_file(sources, owner)
     let parsed = read source.syntax
     let module_mounts = read mounts[sources[owner].package_index]
     let empty = Map<List<u8>, TypeIdentity>()
     var uses = Map<u32, ProductId>()
+    var enum_uses = Map<u32, EnumId>()
     var work = take roots
     work.reverse()
     while let present(annotation) = work.pop() {
@@ -2166,30 +2273,45 @@ fn collect_application_roots(read sources: List<SourceModule>, mut declarations:
                 }
             }
             if base.kind.is(NodeKind.TypeName),
-                let present(NominalType.Product(origin)) = try annotation_nominal(sources, declarations, module_mounts,
-                    libraries, owner, base),
-                !declarations[origin.module_index].products[origin.index].parameters.is_empty() {
-                let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
-                    mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
-                    panic("application must resolve to a product")
+                let present(target) = try annotation_nominal(sources, declarations, module_mounts,
+                    libraries, owner, base) {
+                if let NominalType.Product(origin) = target,
+                    !declarations[origin.module_index].products[origin.index].parameters.is_empty() {
+                    let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
+                        mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
+                        panic("application must resolve to a product")
+                    }
+                    let _ = uses.insert(annotation.span.begin, id)
+                    continue
                 }
-                let _ = uses.insert(annotation.span.begin, id)
-                continue
+                if let NominalType.Enumeration(origin) = target,
+                    !declarations[origin.module_index].enumerations[origin.index].parameters.is_empty() {
+                    let Pointee.Enumeration(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
+                        mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
+                        panic("enum application must resolve to an enumeration")
+                    }
+                    let _ = enum_uses.insert(annotation.span.begin, id)
+                    continue
+                }
             }
         }
         for position in annotation.children.begin..annotation.children.end {
             work.push(node(parsed, parsed.children[position as usize]))
         }
     }
-    uses
+    (take uses, take enum_uses)
 }
 
 fn collect_product_applications(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     read constants: List<Constant>): ProductApplications throws CheckError {
     var applications = ProductApplications(Map<(usize, usize, List<(usize, usize, usize)>), ProductId>(),
-        List<List<ProductHeader>>(), Map<List<(usize, usize, usize)>, ProductId>(), List<(ProductId, usize)>())
-    for _ in 0usize..sources.len() { applications.pending.push(List<ProductHeader>()) }
+        List<List<ProductHeader>>(), Map<List<(usize, usize, usize)>, ProductId>(), List<(ProductId, usize)>(),
+        Map<(usize, usize, List<(usize, usize, usize)>), EnumId>(), List<List<Enumeration>>(), List<(EnumId, usize)>())
+    for _ in 0usize..sources.len() {
+        applications.pending.push(List<ProductHeader>())
+        applications.enum_pending.push(List<Enumeration>())
+    }
     let empty = Map<List<u8>, TypeIdentity>()
     for owner in 0usize..declarations.len() {
         for index in 0usize..declarations[owner].aliases.len() {
@@ -2220,6 +2342,7 @@ fn collect_product_applications(read sources: List<SourceModule>, mut declaratio
             }
         }
         for enumeration in scope.enumerations.as_slice() {
+            if !enumeration.parameters.is_empty() { continue }
             for variant in enumeration.variants.as_slice() {
                 for position in variant.fields.begin..variant.fields.end {
                     roots.push(node(parsed, parsed.children[position as usize]))
@@ -2270,8 +2393,12 @@ fn collect_product_applications(read sources: List<SourceModule>, mut declaratio
             }
             if item.kind.is(NodeKind.Binding) {
                 let count = item.children.end - item.children.begin
-                if count == 3u32 { roots.push(node(parsed, child(parsed, item, 1u32))) }
+                let has_else = count >= 3u32 && node(parsed, child(parsed, item, count - 1u32)).kind.is(NodeKind.LetElse)
+                if (!has_else && count == 3u32) || (has_else && count == 4u32) {
+                    roots.push(node(parsed, child(parsed, item, 1u32)))
+                }
                 bodies.push(child(parsed, item, count - 1u32))
+                if has_else { bodies.push(child(parsed, item, count - 2u32)) }
                 continue
             }
             for position in item.children.begin..item.children.end {
@@ -2279,8 +2406,9 @@ fn collect_product_applications(read sources: List<SourceModule>, mut declaratio
                 bodies.push(nested)
             }
         }
-        let uses = try collect_application_roots(sources, mut declarations, mounts, libraries, mut applications, owner, take roots)
+        let (uses, enum_uses) = try collect_application_roots(sources, mut declarations, mounts, libraries, mut applications, owner, take roots)
         declarations[owner].product_applications = take uses
+        declarations[owner].enum_applications = take enum_uses
     }
     for owner in 0usize..sources.len() {
         let source = source_file(sources, owner)
@@ -2311,8 +2439,13 @@ fn collect_product_applications(read sources: List<SourceModule>, mut declaratio
             }
         }
     }
-    while let present((id, depth)) = applications.fields.pop() {
-        try resolve_application_fields(sources, mut declarations, mounts, libraries, mut applications, id, depth)
+    while !applications.fields.is_empty() || !applications.enum_variants.is_empty() {
+        while let present((id, depth)) = applications.fields.pop() {
+            try resolve_application_fields(sources, mut declarations, mounts, libraries, mut applications, id, depth)
+        }
+        while let present((id, depth)) = applications.enum_variants.pop() {
+            try resolve_enum_application_variants(sources, mut declarations, mounts, libraries, mut applications, id, depth)
+        }
     }
     for owner in 0usize..applications.pending.len() {
         let pending = core.mem.replace(mut applications.pending[owner], List<ProductHeader>())
@@ -2331,6 +2464,10 @@ fn collect_product_applications(read sources: List<SourceModule>, mut declaratio
                 }
             }
             declarations[owner].products.push(take header)
+        }
+        let enum_pending = core.mem.replace(mut applications.enum_pending[owner], List<Enumeration>())
+        for item in take enum_pending {
+            declarations[owner].enumerations.push(take item)
         }
     }
     take applications
@@ -2434,26 +2571,48 @@ fn enumeration(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem, h
     var first = item.children.begin + offset + 1u32
     var regions = Map<List<u8>, usize>()
     var type_parameter: SyntaxNode? = none
+    var type_parameters = List<ProductParameter>()
     if first < item.children.end {
         let parameters = node(parsed, parsed.children[first as usize])
         if parameters.kind.is(NodeKind.GenericParameters) {
             if explicit.is_present() { throw unsupported(parameters.span) }
             for position in parameters.children.begin..parameters.children.end {
                 let parameter = node(parsed, parsed.children[position as usize])
-                if type_parameter.is_present() { throw unsupported(parameter.span) }
-                if parameter.operation.is_none() {
-                    if copyable { throw unsupported(parameter.span) }
-                    type_parameter = present(parameter)
+                if let present(operation) = parameter.operation {
+                    let operation = parsed.tokens[operation as usize].span
+                    if !type_parameters.is_empty() || read bytes[operation.begin as usize..operation.end as usize] != b"region" ||
+                        parameter.children.end - parameter.children.begin != 1u32 { throw unsupported(parameter.span) }
+                    let spelling = try name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32)))
+                    let index = regions.len()
+                    if regions.insert(take spelling, index).is_present() {
+                        throw CheckError(CheckPhase.Region, parameter.span, "duplicate region parameter")
+                    }
                     continue
                 }
-                let operation = try operator_span(parsed, parameter)
-                if read bytes[operation.begin as usize..operation.end as usize] != b"region" ||
-                    parameter.children.end - parameter.children.begin != 1u32 { throw unsupported(parameter.span) }
                 let spelling = try name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32)))
-                let index = regions.len()
-                if regions.insert(take spelling, index).is_present() {
-                    throw CheckError(CheckPhase.Region, parameter.span, "duplicate region parameter")
+                for prior in type_parameters.as_slice() {
+                    if prior.name.as_slice() == spelling.as_slice() {
+                        throw CheckError(CheckPhase.Name, parameter.span, "duplicate generic type parameter")
+                    }
                 }
+                var bound: SyntaxNode? = none
+                var default_type: SyntaxNode? = none
+                var unsized = false
+                for index in (parameter.children.begin + 1u32)..parameter.children.end {
+                    let part = node(parsed, parsed.children[index as usize])
+                    if part.kind.is(NodeKind.Bounds) {
+                        bound = present(part)
+                        for at in part.children.begin..part.children.end {
+                            let item = node(parsed, parsed.children[at as usize])
+                            if read bytes[item.span.begin as usize..item.span.end as usize] == b"unsized" { unsized = true }
+                        }
+                    } else if part.kind.is(NodeKind.DefaultType) {
+                        default_type = present(node(parsed, child(parsed, part, 0u32)))
+                    } else { throw unsupported(part.span) }
+                }
+                if type_parameters.is_empty() { type_parameter = present(parameter) }
+                else { type_parameter = none }
+                type_parameters.push(ProductParameter(take spelling, bound, default_type, unsized))
             }
             first += 1u32
         }
@@ -2510,9 +2669,11 @@ fn enumeration(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem, h
         next = if bits == maximum { none } else { present(if bits == mask { 0u128 } else { bits + 1u128 }) }
     }
     if has_payloads, let present(span) = explicit_discriminant { throw unsupported(span) }
+    let single_template = if type_parameters.len() == 1usize && !regions.is_empty() && !copyable { type_parameter } else { none }
     Enumeration(declaration.id, try name(bytes, parsed, identifier), take variants, representation,
         copyable, visibility, take variant_indices, has_payloads, none,
-        copyable && !has_payloads && !empty && regions.is_empty(), take regions, type_parameter)
+        copyable && !has_payloads && !empty && regions.is_empty() && type_parameters.is_empty(),
+        take regions, single_template, take type_parameters, none)
 }
 
 fn item_visibility(read bytes: [u8], read parsed: Parsed, marker: SyntaxNode,
@@ -2857,7 +3018,7 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
                     _ => { throw unsupported(span) }
                 }
             }
-            else if access == b"mut" && annotation.kind.is(NodeKind.TypeName) {
+            else if access == b"mut" && (annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypeApply)) {
                 ty = match ty {
                     GenericType.Parameter(index) => GenericType.MutParameter(index),
                     GenericType.Scalar(scalar) => {
@@ -6091,16 +6252,18 @@ fn field_value_base<region r>(read context: Context<region r>, read body: Body, 
     context.resolve(body, spelling).is_present()
 }
 
-fn enum_owner<region r>(read context: Context<region r>, read body: Body, owner: SyntaxNode): EnumId? throws CheckError {
+fn enum_owner<region r>(read context: Context<region r>, read body: Body, owner: SyntaxNode,
+    expected: EnumId? = none): EnumId? throws CheckError {
     let parsed = read context.source.syntax
     let (scope, identifier) = if owner.kind.is(NodeKind.Field) {
         (try module_target(context, body, node(parsed, child(parsed, owner, 0u32)), owner.span),
             node(parsed, child(parsed, owner, 1u32)))
     } else { (context.owner.module_index, owner) }
-    try enum_type(context, scope, identifier)
+    try enum_type(context, scope, identifier, expected)
 }
 
-fn enum_type<region r>(read context: Context<region r>, scope: usize, identifier: SyntaxNode): EnumId? throws CheckError {
+fn enum_type<region r>(read context: Context<region r>, scope: usize, identifier: SyntaxNode,
+    expected: EnumId? = none): EnumId? throws CheckError {
     let spelling = try name(context.source.bytes.as_slice(), context.source.syntax, identifier)
     let declarations = read context.declarations[scope]
     let (target, visibility) = if let present(target) = declarations.type_names.get(spelling) {
@@ -6112,7 +6275,12 @@ fn enum_type<region r>(read context: Context<region r>, scope: usize, identifier
         if !visible_at(context.sources, scope, context.owner.module_index, visibility) {
             throw CheckError(CheckPhase.Name, identifier.span, "enum type is private")
         }
-        if context.declarations[id.module_index].enumerations[id.index].type_parameter.is_present() {
+        if !context.declarations[id.module_index].enumerations[id.index].parameters.is_empty() {
+            if let present(concrete) = expected,
+                let present(application) = context.declarations[concrete.module_index].enumerations[concrete.index].application.as_view(),
+                application.origin.is(id) {
+                return present(concrete)
+            }
             throw unsupported(identifier.span)
         }
         return present(id)
@@ -6155,7 +6323,7 @@ fn pattern_variant<region r>(read context: Context<region r>, mut body: Body, id
     let present(identifier) = path.pop() else { throw unsupported(item.span) }
     let scope = if path.is_empty() { context.owner.module_index }
         else { try module_path_target(context, path.as_slice(), item.span) }
-    let present(actual) = try enum_type(context, scope, identifier) else {
+    let present(actual) = try enum_type(context, scope, identifier, present(owner)) else {
         throw CheckError(CheckPhase.Name, identifier.span, "unknown enum type in pattern")
     }
     let enumeration = read context.declarations[actual.module_index].enumerations[actual.index]
@@ -8227,7 +8395,8 @@ fn value_expression<region r>(read context: Context<region r>, mut body: Body, i
                         }
                     }
                 }
-                if let present(owner) = try enum_owner(context, body, base_node) {
+                let expected_enum = if let present(ValueType.Enumeration(id)) = expected_value { present(id) } else { none }
+                if let present(owner) = try enum_owner(context, body, base_node, expected_enum) {
                     if body.required_constant { throw unsupported(item.span) }
                     let enumeration = read context.declarations[owner.module_index].enumerations[owner.index]
                     if !enumeration.copyable || !enumeration.regions.is_empty() { throw unsupported(item.span) }
@@ -9169,7 +9338,8 @@ fn call_expression<region r>(read context: Context<region r>, mut body: Body, it
                     let identifier = if qualified { node(parsed, child(parsed, receiver_node, 1u32)) } else { receiver_node }
                     (try constant_target(context, scope, try name(bytes, parsed, identifier), receiver_node.span)).is_present()
                 } else { false }
-            if !is_value, !body.required_constant, let present(owner) = try enum_owner(context, body, receiver_node) {
+            let expected_enum = if let present(ValueType.Enumeration(id)) = expected_value { present(id) } else { none }
+            if !is_value, !body.required_constant, let present(owner) = try enum_owner(context, body, receiver_node, expected_enum) {
                 let enumeration = read context.declarations[owner.module_index].enumerations[owner.index]
                 if !enumeration.copyable || !enumeration.regions.is_empty() || !enumeration.has_payloads {
                     throw unsupported(callee.span)
@@ -10127,7 +10297,7 @@ fn collect(read sources: List<SourceModule>, index: usize, mut constants: List<C
         parameters.push(take scope)
     }
     Declarations(List<Function>(), Map<(usize, u32), FunctionId>(), take headers, List<usize?>(), List<usize>(),
-        take products, Map<u32, ProductId>(), Map<(usize, (usize, usize, usize)), ProductId>(), Map<BinaryProductKey, ProductId>(),
+        take products, Map<u32, ProductId>(), Map<u32, EnumId>(), Map<(usize, (usize, usize, usize)), ProductId>(), Map<BinaryProductKey, ProductId>(),
         Map<(usize, usize, usize), ProductId>(),
         take enumerations, take aliases, take type_names, Map<u32, usize>(), List<CallableSignature>(), take names, take constant_names,
         take parameters, Map<List<u8>, Imported>(), take imports, take macros, take interface_table, take implementations,
@@ -10653,6 +10823,42 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
     var layout = ProductLayout.new()
     let _ = layout.append(item.representation.hosted_layout())
     var variants = with_capacity<List<DataType>>(item.variants.len())
+    if item.application.is_present() {
+        let span = node(source.syntax, item.declaration).span
+        for variant in item.variants.as_slice() {
+            var types = with_capacity<DataType>(variant.types.len())
+            for field in variant.types.as_slice() {
+                let field_type = match field {
+                    DataType.Scalar(scalar) => FieldType.Scalar(scalar),
+                    DataType.Product(target) => {
+                        if item.copyable && !declarations[target.module_index].products[target.index].copyable {
+                            throw CheckError(CheckPhase.Type, span, "Copy enum payload is not Copy")
+                        }
+                        if item.copyable && !layouts[target.module_index][target.index].value_eligible {
+                            throw unsupported(span)
+                        }
+                        FieldType.Product(target)
+                    },
+                    DataType.Enumeration(target) => {
+                        let payload = read declarations[target.module_index].enumerations[target.index]
+                        if item.copyable && !payload.copyable {
+                            throw CheckError(CheckPhase.Type, span, "Copy enum payload is not Copy")
+                        }
+                        if payload.variants.is_empty() { throw unsupported(span) }
+                        FieldType.Enumeration(target)
+                    },
+                    DataType.Pointer(pointer) => FieldType.ThinPointer(pointer.access, pointer.pointee),
+                    _ => { throw unsupported(span) }
+                }
+                let present(_) = layout.append(try field_layout(layouts, declarations, field_type, span)) else {
+                    throw CheckError(CheckPhase.Type, span, "enum size exceeds target address space")
+                }
+                types.push(field)
+            }
+            variants.push(take types)
+        }
+        return (layout.finish(), take variants)
+    }
     for variant in item.variants.as_slice() {
         let fields = variant.fields
         var types = with_capacity<DataType>((fields.end - fields.begin) as usize)
@@ -11055,7 +11261,7 @@ fn layout_products(read sources: List<SourceModule>, mut declarations: List<Decl
             if let present(parameter) = item.type_parameter {
                 try check_enum_template(sources, declarations, mounts[sources[module_index].package_index],
                     libraries, module_index, item, parameter)
-            } else if item.has_payloads {
+            } else if item.parameters.is_empty() && item.has_payloads {
                 work.push(LayoutWork.StartEnum(EnumId(module_index, index), node(parsed, item.declaration).span))
             }
             entered.push(false)
@@ -11105,6 +11311,23 @@ fn finish_product_layouts(read sources: List<SourceModule>, mut declarations: Li
                 }
                 enum_entered[id.module_index][id.index] = true
                 work.push(LayoutWork.FinishEnum(id))
+                if item.application.is_present() {
+                    for variant in item.variants.as_slice() {
+                        for field in variant.types.as_slice() {
+                            match field {
+                                DataType.Product(target) | DataType.Optional(mettle_types.CopyPayload.Product(target)) =>
+                                    work.push(LayoutWork.StartProduct(target, span)),
+                                DataType.Enumeration(target) => {
+                                    if declarations[target.module_index].enumerations[target.index].has_payloads {
+                                        work.push(LayoutWork.StartEnum(target, span))
+                                    }
+                                },
+                                _ => {}
+                            }
+                        }
+                    }
+                    continue
+                }
                 let source = source_file(sources, id.module_index)
                 let parsed = read source.syntax
                 let package_mounts = read mounts[sources[id.module_index].package_index]
@@ -11308,6 +11531,7 @@ copy enum TypeBindings { Empty, Outer, Local(usize) }
 
 copy type ApplicationFrame {
     origin: ProductId
+    is_enum: bool
     scope: usize
     actuals: SyntaxNode
     bindings: TypeBindings
@@ -11519,16 +11743,26 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
                         if alias_rhs { throw CheckError(CheckPhase.Name, base.span, "unresolved type alias target") }
                         throw unsupported(base.span)
                     }
-                    let NominalType.Product(origin) = target else { throw unsupported(base.span) }
-                    let header = read declarations[origin.module_index].products[origin.index]
-                    if header.parameters.is_empty() || !header.regions.is_empty() || header.c_layout { throw unsupported(base.span) }
+                    let (origin, is_enum, param_count) = match target {
+                        NominalType.Product(origin) => {
+                            let header = read declarations[origin.module_index].products[origin.index]
+                            if header.parameters.is_empty() || !header.regions.is_empty() || header.c_layout { throw unsupported(base.span) }
+                            (origin, false, header.parameters.len())
+                        },
+                        NominalType.Enumeration(origin) => {
+                            let header = read declarations[origin.module_index].enumerations[origin.index]
+                            if header.parameters.is_empty() || !header.regions.is_empty() { throw unsupported(base.span) }
+                            (ProductId(origin.module_index, origin.index), true, header.parameters.len())
+                        },
+                        _ => { throw unsupported(base.span) }
+                    }
                     let actuals = node(parsed, child(parsed, annotation, 1u32))
-                    if (actuals.children.end - actuals.children.begin) as usize > header.parameters.len() {
+                    if (actuals.children.end - actuals.children.begin) as usize > param_count {
                         throw CheckError(CheckPhase.Type, actuals.span, "excess generic type arguments")
                     }
                     let environment = environments.len()
-                    environments.push(ApplicationBindings(Map<List<u8>, TypeIdentity>(), with_capacity<TypeIdentity>(header.parameters.len())))
-                    work.push(TypeWork.Argument(ApplicationFrame(origin, scope, actuals, bindings, environment,
+                    environments.push(ApplicationBindings(Map<List<u8>, TypeIdentity>(), with_capacity<TypeIdentity>(param_count)))
+                    work.push(TypeWork.Argument(ApplicationFrame(origin, is_enum, scope, actuals, bindings, environment,
                         0usize, annotation.span, depth, alias_rhs)))
                 } else if annotation.kind.is(NodeKind.TypeName) {
                     if annotation.children.end - annotation.children.begin == 1u32 {
@@ -11584,18 +11818,27 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
                 values.push(Pointee.Product(intern_ref_cell(sources, mut declarations, mut applications, core, payload)))
             },
             TypeWork.Argument(frame) => {
-                let header = read declarations[frame.origin.module_index].products[frame.origin.index]
-                if frame.index == header.parameters.len() {
+                let parameters = if frame.is_enum {
+                    read declarations[frame.origin.module_index].enumerations[frame.origin.index].parameters
+                } else {
+                    read declarations[frame.origin.module_index].products[frame.origin.index].parameters
+                }
+                if frame.index == parameters.len() {
                     let environment = environments.pop().or_panic()
-                    values.push(Pointee.Product(intern_product_application(declarations, mut applications,
-                        frame.origin, take environment.arguments, frame.span, frame.depth)))
+                    if frame.is_enum {
+                        values.push(Pointee.Enumeration(intern_enum_application(declarations, mut applications,
+                            EnumId(frame.origin.module_index, frame.origin.index), take environment.arguments, frame.span, frame.depth)))
+                    } else {
+                        values.push(Pointee.Product(intern_product_application(declarations, mut applications,
+                            frame.origin, take environment.arguments, frame.span, frame.depth)))
+                    }
                 } else {
                     if frame.index < (frame.actuals.children.end - frame.actuals.children.begin) as usize {
                         let source = source_file(sources, frame.scope)
                         let parsed = read source.syntax
                         let actual = try generic_type_argument(parsed, child(parsed, frame.actuals, frame.index as u32))
                         if byte_slice_annotation(source.bytes.as_slice(), parsed, actual) {
-                            if !header.parameters[frame.index].unsized {
+                            if !parameters[frame.index].unsized {
                                 throw CheckError(CheckPhase.Type, actual.span, "generic type argument must be sized")
                             }
                             work.push(TypeWork.Bind(frame, present(TypeIdentity.Slice(Pointee.Scalar(Scalar.U8)))))
@@ -11604,7 +11847,7 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
                             work.push(TypeWork.Target(frame.scope, actual, frame.bindings, frame.depth + 1usize, frame.alias_rhs))
                         }
                     } else {
-                        let present(default_type) = header.parameters[frame.index].default_type else {
+                        let present(default_type) = parameters[frame.index].default_type else {
                             throw CheckError(CheckPhase.Type, frame.actuals.span, "missing generic type argument")
                         }
                         work.push(TypeWork.Bind(frame, none))
@@ -11616,7 +11859,11 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
             TypeWork.Bind(frame, resolved) => {
                 let argument = if let present(value) = resolved { value } else { TypeIdentity.Named(values.pop().or_panic()) }
                 let stored = argument
-                let parameter = read declarations[frame.origin.module_index].products[frame.origin.index].parameters[frame.index]
+                let parameter = if frame.is_enum {
+                    read declarations[frame.origin.module_index].enumerations[frame.origin.index].parameters[frame.index]
+                } else {
+                    read declarations[frame.origin.module_index].products[frame.origin.index].parameters[frame.index]
+                }
                 environments[frame.environment].arguments.push(argument)
                 let _ = environments[frame.environment].substitutions.insert(parameter.name.as_slice().to_vec(), take stored)
                 var next = frame

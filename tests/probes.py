@@ -5244,6 +5244,43 @@ fn main(): i32 {
                 rejected = run([tool, "check", str(path)], 1)
                 assert "error[type]:" in rejected.stderr, rejected.stderr
             evidence["cases"].append({"name": "build-native-let-else-and-unit-fn"})
+        if selected("build-native-generic-enum"):
+            path = source("build-native-generic-enum", """\
+copy enum Poll<T> { Ready(T); Pending }
+copy enum Flow<B, C = Unit> { Continue(C); Break(B) }
+
+fn make_poll(ready: bool): Poll<i32> {
+    if ready { Poll.Ready(30) } else { Poll.Pending }
+}
+fn make_flow(stop: bool): Flow<i32> {
+    if stop { Flow.Break(12) } else { Flow.Continue(()) }
+}
+fn make_flow_pair(stop: bool): Flow<i32, i32> {
+    if stop { Flow.Break(5) } else { Flow.Continue(7) }
+}
+fn main(): i32 {
+    let a = match make_poll(true) {
+        Poll.Ready(v) => v,
+        Poll.Pending => 0
+    }
+    let b = match make_poll(false) {
+        Poll.Ready(v) => v,
+        Poll.Pending => 1
+    }
+    let Flow.Break(c) = make_flow(true) else { return 2 }
+    let d = match make_flow_pair(false) {
+        Flow.Continue(v) => v,
+        Flow.Break(v) => v
+    }
+    if a == 30 && b == 1 && c == 12 && d == 7 { 42 } else { 1 }
+}
+""")
+            output = directory / "native-generic-enum"
+            for tool in (executable, native):
+                for profile in ("debug", "release"):
+                    run([tool, "build", str(path), "--profile", profile, "-o", str(output)], env=llvm_env)
+                    run([str(output)], 42)
+            evidence["cases"].append({"name": "build-native-generic-enum"})
         if selected("build-native-abort"):
             helper = ("fn abort(): Never { core.intrinsics.abort() }\n"
                       "fn forward(_code: i32): Never { abort() }\n"
