@@ -15,7 +15,25 @@ copy type Look { token: Token; index: usize; next: Position }
 copy type Anchor { token: usize; begin: u32 }
 copy type Checkpoint { pending: usize; nodes: usize; children: usize; depth: usize; suppressed: usize; generic_level: usize; header_level: usize?; async_body: bool }
 
+pub fn is_identifier(read bytes: [u8], token: Token): bool {
+    if token.kind.is(Kind.QuotedWord) { return true }
+    if !token.kind.is(Kind.Word) { return false }
+    let word = read bytes[token.span.begin as usize..token.span.end as usize]
+    !(word == b"fn" || word == b"let" || word == b"var" || word == b"if" || word == b"else"
+        || word == b"while" || word == b"loop" || word == b"return" || word == b"break" || word == b"continue"
+        || word == b"true" || word == b"false" || word == b"type" || word == b"copy" || word == b"enum"
+        || word == b"pub" || word == b"internal" || word == b"module" || word == b"import" || word == b"interface"
+        || word == b"read" || word == b"mut" || word == b"take" || word == b"const" || word == b"static"
+        || word == b"unsafe" || word == b"extern" || word == b"async" || word == b"await" || word == b"throws"
+        || word == b"throw" || word == b"try" || word == b"capture" || word == b"match" || word == b"for"
+        || word == b"in" || word == b"none" || word == b"present" || word == b"success" || word == b"failure"
+        || word == b"region" || word == b"where" || word == b"as" || word == b"alias" || word == b"union"
+        || word == b"heap" || word == b"shared" || word == b"local" || word == b"weak" || word == b"pinned" || word == b"_"
+        || word == b"init" || word == b"drop" || word == b"implements" || word == b"receiver" || word == b"label" || word == b"macro")
+}
+
 type Parser<region r> {
+    assemblies: read [u32] from r
     bytes: read [u8] from r
     source: u32
     position: Position
@@ -144,19 +162,6 @@ extend<region r> Parser<region r> {
         self.pending.truncate(mark)
         self.pending.push(take id)
     }
-    fn reserved(): bool {
-        (self.at("fn") || self.at("let") || self.at("var") || self.at("if") || self.at("else")
-            || self.at("while") || self.at("loop") || self.at("return") || self.at("break") || self.at("continue")
-            || self.at("true") || self.at("false") || self.at("type") || self.at("copy") || self.at("enum")
-            || self.at("pub") || self.at("internal") || self.at("module") || self.at("import") || self.at("interface")
-            || self.at("read") || self.at("mut") || self.at("take") || self.at("const") || self.at("static")
-            || self.at("unsafe") || self.at("extern") || self.at("async") || self.at("await") || self.at("throws")
-            || self.at("throw") || self.at("try") || self.at("capture") || self.at("match") || self.at("for")
-            || self.at("in") || self.at("none") || self.at("present") || self.at("success") || self.at("failure")
-            || self.at("region") || self.at("where") || self.at("as") || self.at("alias") || self.at("union")
-            || self.at("heap") || self.at("shared") || self.at("local") || self.at("weak") || self.at("pinned") || self.at("_")
-            || self.at("init") || self.at("drop") || self.at("implements") || self.at("receiver") || self.at("label") || self.at("macro"))
-    }
     mut fn name(discard: bool): Unit throws Failure {
         if !(self.name_token() || (discard && self.at("_"))) {
             try self.fail("expected a name", Phase.Parse)
@@ -167,7 +172,7 @@ extend<region r> Parser<region r> {
         try self.finish(NodeKind.Name, start, mark, none)
     }
     fn name_token(): bool {
-        self.look.token.kind.is(Kind.QuotedWord) || (self.look.token.kind.is(Kind.Word) && !self.reserved())
+        is_identifier(self.bytes, self.look.token)
     }
     mut fn followed_by_name(): bool {
         let position = self.position
@@ -993,8 +998,7 @@ extend<region r> Parser<region r> {
         }
         try self.finish(NodeKind.AssemblyOperand, start, mark, present(operation))
     }
-    mut fn assembly_arguments(): Unit throws Failure {
-        let start = self.anchor()
+    mut fn assembly_arguments(start: Anchor, mark: usize, operation: u32?): Unit throws Failure {
         try self.expect("(", "expected '('")
         self.suppressed += 1
         self.refresh()
@@ -1013,10 +1017,7 @@ extend<region r> Parser<region r> {
             if !self.consume(",") { break }
         }
         try self.close(")", "expected ')'")
-        self.newlines()
-        if !self.look.token.kind.is(Kind.End) { try self.fail("unexpected token after assembly arguments", Phase.Parse) }
-        try self.finish(NodeKind.Assembly, start, 0usize, none)
-        self.result.root = present(self.pending[0usize])
+        try self.finish(NodeKind.Assembly, start, mark, operation)
     }
     mut fn interpolation(): Unit throws Failure {
         let start = self.anchor()
@@ -1153,7 +1154,7 @@ extend<region r> Parser<region r> {
             }
             self.advance()
             try self.finish(literal, start, mark, present(operation))
-        } else if kind.is(Kind.QuotedWord) || (kind.is(Kind.Word) && !self.reserved()) { try self.name(false) }
+        } else if self.name_token() { try self.name(false) }
         else { try self.fail("expected an expression", Phase.Parse) }
         loop {
             if self.at(".") || self.at("?.") {
@@ -1195,8 +1196,14 @@ extend<region r> Parser<region r> {
             } else if self.at("<") && (try self.generic_application()) { try self.finish(NodeKind.GenericApply, start, mark, none) }
             else if self.at("!") {
                 self.advance()
-                try self.token_tree()
-                try self.finish(NodeKind.MacroInvocation, start, mark, present(operation))
+                let offset = self.look.token.span.begin
+                let position = self.assemblies.partition_point(fn(read at: u32): bool { at < offset })
+                if position < self.assemblies.len() && self.assemblies[position] == offset {
+                    try self.assembly_arguments(start, mark, present(operation))
+                } else {
+                    try self.token_tree()
+                    try self.finish(NodeKind.MacroInvocation, start, mark, present(operation))
+                }
             }
             else { break }
         }
@@ -1873,6 +1880,7 @@ extend<region r> Parser<region r> {
         try self.finish(NodeKind.Interface, start, mark, none)
     }
     mut fn extension(start: Anchor, mark: usize): Unit throws Failure {
+        let operation = self.look.index as u32
         try self.expect("extend", "expected 'extend'")
         if self.at("<") { try self.generic_parameters() }
         self.newlines()
@@ -1882,7 +1890,7 @@ extend<region r> Parser<region r> {
         else if self.continuation("implements") { try self.type_name(false) }
         try self.constraints()
         if !negative { try self.declaration_body(BodyContext.Extension) }
-        try self.finish(if negative { NodeKind.NegativeExtension } else { NodeKind.Extension }, start, mark, none)
+        try self.finish(if negative { NodeKind.NegativeExtension } else { NodeKind.Extension }, start, mark, present(operation))
         if negative { try self.end_item("expected a negative extension separator") }
     }
     mut fn associated(start: Anchor, mark: usize): Unit throws Failure {
@@ -2002,7 +2010,8 @@ extend<region r> Parser<region r> {
     }
 }
 
-fn parse_source(read bytes: [u8], source: u32, assembly: Span?, async_body: bool): Parsed {
+fn parse_source<region r>(read bytes: [u8] from r, source: u32, assembly: Span?, async_body: bool,
+    read assemblies: [u32] from r, type_fragment: bool = false): Parsed {
     let lexed = if let present(arguments) = assembly {
         if arguments.begin > arguments.end || arguments.end as usize > bytes.len() {
             var diagnostics = Diagnostics()
@@ -2021,23 +2030,51 @@ fn parse_source(read bytes: [u8], source: u32, assembly: Span?, async_body: bool
         range_tokens
     } else { tokenize(bytes, source) }
     let first = lexed.tokens[0usize]
-    var parser = Parser(read bytes, source, Position(0usize, 0u32), Look(first, 0usize, Position(0usize, 0u32)), 0u32, 0usize, 0usize, 0usize, 0usize, none, async_body, new<NodeId>(), new<u8>(), new<usize>(), new<u8>(), Parsed(lexed.tokens, new<SyntaxNode>(), new<NodeId>(), none, lexed.diagnostics))
+    var parser = Parser(read assemblies, read bytes, source, Position(0usize, 0u32), Look(first, 0usize, Position(0usize, 0u32)), 0u32, 0usize, 0usize, 0usize, 0usize, none, async_body, new<NodeId>(), new<u8>(), new<usize>(), new<u8>(), Parsed(lexed.tokens, new<SyntaxNode>(), new<NodeId>(), none, lexed.diagnostics))
     if parser.result.diagnostics.error_count == 0 {
         parser.refresh()
-        if assembly.is_present() {
-            if (capture parser.assembly_arguments()).is_failure() {
+        if type_fragment {
+            if (capture parser.type_name(true)).is_success() {
+                parser.newlines()
+                if parser.look.token.kind.is(Kind.End) { parser.result.root = present(parser.pending[0usize]) }
+            }
+        } else if assembly.is_present() {
+            let start = parser.anchor()
+            if (capture parser.assembly_arguments(start, 0usize, none)).is_failure() {
                 parser.result.nodes.clear()
                 parser.result.children.clear()
+            } else {
+                parser.newlines()
+                if parser.look.token.kind.is(Kind.End) { parser.result.root = present(parser.pending[0usize]) }
+                else {
+                    let _ = capture parser.fail("unexpected token after assembly arguments", Phase.Parse)
+                    parser.result.nodes.clear()
+                    parser.result.children.clear()
+                }
             }
         } else { let _ = capture parser.program() }
     }
     parser.result
 }
 
-pub fn parse(read bytes: [u8], source: u32): Parsed { parse_source(bytes, source, none, false) }
+pub fn parse(read bytes: [u8], source: u32): Parsed {
+    let assemblies = new<u32>()
+    parse_source(bytes, source, none, false, assemblies.as_slice())
+}
+
+pub fn parse_expanded(read bytes: [u8], source: u32, read assemblies: [u32]): Parsed {
+    parse_source(bytes, source, none, false, assemblies)
+}
 
 pub fn parse_assembly_arguments(read bytes: [u8], arguments: Span, async_body: bool): Parsed {
-    parse_source(bytes, arguments.source, present(arguments), async_body)
+    let assemblies = new<u32>()
+    parse_source(bytes, arguments.source, present(arguments), async_body, assemblies.as_slice())
+}
+
+pub fn is_type_fragment(read bytes: [u8], source: u32): bool {
+    let assemblies = new<u32>()
+    let parsed = parse_source(bytes, source, none, false, assemblies.as_slice(), true)
+    parsed.root.is_present() && parsed.diagnostics.error_count == 0usize
 }
 
 @test

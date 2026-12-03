@@ -124,7 +124,10 @@ metadata; `METTLE_PACKAGE_DIR` and the working directory name its package root,
 and `METTLE_OUT_DIR` remains that root's `target/mettle/out`.
 Host and target views are separate. Builds and clean serialize shared output
 slots with `target/mettle-package-work.lock`; generated files never become the
-authority for source identity or lock contents.
+authority for source identity or lock contents. After acquiring the lock, the
+Linux driver compares the descriptor and path's device/inode before using it.
+It passes a 256-byte, 8-byte-aligned buffer to `statx`, checks that the inode
+was returned, and reads only the Linux ABI's inode and device fields.
 
 Reuse follows section 2's host-execution contract, including the script binary,
 target/profile/features, declared input hashes/variables and generated-file hashes.
@@ -440,9 +443,12 @@ remain available; visibility and public reexports still control the package API.
 Locks contain the root followed by packages in deterministic identity order,
 with exact versions, source/commit identities, checksums, features and dependency
 IDs. The lock reader rejects unknown fields, duplicate package identities and
-references to absent identities. Lock updates use exclusively created sibling
-temporary files and atomic replacement, so concurrent planners cannot share or
-truncate another writer's staging file. `--locked`, `--offline` and `--frozen`
+references to absent identities. Lock updates use exclusively created temporary
+files in `.mettle-lock-stage` beside the lock and atomically replace it.
+Package tree checksums skip directories with that reserved name at any depth,
+so they cannot observe an in-progress lock update, even in a nested package.
+Other files, including `lock.mettle.tmp.*` outside that directory, retain their
+normal checksum treatment. `--locked`, `--offline` and `--frozen`
 retain their existing meanings.
 
 Dependency sources are local paths, configured registries, or Git identities.
@@ -522,7 +528,7 @@ generic bounds, macro results or ABI layout.
 | --- | --- |
 | mettle check | Resolve and check selected targets through ownership analysis of generic bodies; no specialization, so instantiation-only errors are reported by `build` |
 | mettle build | Check and emit selected artifacts with target/profile/lock metadata |
-| mettle run | Build one selected executable, then pass program arguments after `--` |
+| mettle run | Build one selected executable in a private temporary directory, pass program arguments after `--`, inherit standard streams, and propagate the exit status (`128 + signal` on signal termination) |
 | mettle test | Build and run selected tests/doctests with filtering and machine-readable results |
 | mettle bench | Run explicitly selected benchmark workloads; preserve raw measurements and configuration |
 | mettle fmt | Syntax-preserving formatting; `--check` reports drift without rewriting |

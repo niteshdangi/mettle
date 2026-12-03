@@ -1,36 +1,565 @@
-pub copy enum Scalar { Unit, Bool, I32, U8, U32, U64, Usize }
+import alloc.vec.List
+
+pub copy enum Scalar { Unit, Bool, I32, U8, U32, U64, Usize, I8, I16, I64, Isize, U16, Never, U128, I128, Char }
+
+pub copy enum AssemblyOperand { Input(usize), Output(usize) }
+pub copy enum AssemblyPiece { Byte(u8), Operand(AssemblyOperand, u8) }
+pub copy enum AssemblyRegister { General, Vector }
+extend AssemblyRegister {
+    pub fn accepts(scalar: Scalar): bool {
+        let width = scalar.integer_width()
+        width == 32u32 || (self.is_vector() && width == 128u32)
+    }
+
+    pub fn accepts_modifier(modifier: u8): bool {
+        modifier == 0u8 || match self {
+            AssemblyRegister.General => modifier == b'e',
+            AssemblyRegister.Vector => modifier == b'x'
+        }
+    }
+
+    pub fn is_vector(): bool {
+        match self { AssemblyRegister.Vector => true, AssemblyRegister.General => false }
+    }
+}
+pub copy type AssemblyOptions {
+    pub pure: bool
+    pub nomem: bool
+    pub nostack: bool
+    pub preserves_flags: bool
+}
+pub copy enum InlineHint { Default, Hint, Always, Never }
+
+pub type CSymbol { pub name: List<u8>; pub variadic: bool }
+
+extend CSymbol {
+    pub fn duplicate(): CSymbol { CSymbol(self.name.as_slice().to_vec(), self.variadic) }
+}
+
+pub fn hosted_c_symbol(read name: [u8]): bool {
+    let bytes = read name[..]
+    if bytes.is_empty() || bytes == b"main" || bytes == b"mettle_rt_main" || bytes == b"mettle_rt_panic" {
+        return false
+    }
+    for index in 0usize..name.len() {
+        let byte = name[index]
+        if !(byte == b'_' || (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') ||
+            (index != 0usize && byte >= b'0' && byte <= b'9')) { return false }
+    }
+    true
+}
+
+pub fn same_c_signature(left: DataType, read left_parameters: [DataType],
+    right: DataType, read right_parameters: [DataType]): bool {
+    if !left.is(right) || left_parameters.len() != right_parameters.len() { return false }
+    for index in 0usize..left_parameters.len() {
+        if !left_parameters[index].is(right_parameters[index]) { return false }
+    }
+    true
+}
 
 extend Scalar {
     pub fn integer_width(): u32 {
         match self {
             Scalar.I32 | Scalar.U32 => 32u32,
-            Scalar.U8 => 8u32,
-            Scalar.U64 | Scalar.Usize => 64u32,
-            Scalar.Unit | Scalar.Bool => 0u32
+            Scalar.I8 | Scalar.U8 => 8u32,
+            Scalar.I16 | Scalar.U16 => 16u32,
+            Scalar.I64 | Scalar.Isize | Scalar.U64 | Scalar.Usize => 64u32,
+            Scalar.I128 | Scalar.U128 => 128u32,
+            Scalar.Unit | Scalar.Bool | Scalar.Never | Scalar.Char => 0u32
         }
+    }
+
+    pub fn is_signed(): bool {
+        match self {
+            Scalar.I8 | Scalar.I16 | Scalar.I32 | Scalar.I64 | Scalar.Isize | Scalar.I128 => true,
+            _ => false
+        }
+    }
+
+    pub fn integer_mask(): u128 {
+        let width = self.integer_width()
+        if width == 0u32 { return 0u128 }
+        0xffffffffffffffffffffffffffffffffu128 >> (128u32 - width)
+    }
+
+    pub fn has_scalar_storage(): bool {
+        self.is(Scalar.Bool) || self.is(Scalar.Char) || self.integer_width() != 0u32
+    }
+
+    pub fn casts_to(target: Scalar): bool {
+        if target.is(Scalar.Char) { return self.is(Scalar.U8) }
+        target.integer_width() != 0u32 && (self.is(Scalar.Char) || self.integer_width() != 0u32)
+    }
+
+    pub fn numeric_storage_width(): u32 {
+        if self.is(Scalar.Char) { 32u32 } else { self.integer_width() }
     }
 }
 
 extend Scalar {
     pub fn is(other: Scalar): bool { (self as u32) == (other as u32) }
+
+    pub fn spelling(): read Text from static {
+        match self {
+            Scalar.Unit => "Unit",
+            Scalar.Bool => "bool",
+            Scalar.I8 => "i8",
+            Scalar.I16 => "i16",
+            Scalar.I32 => "i32",
+            Scalar.I64 => "i64",
+            Scalar.I128 => "i128",
+            Scalar.Isize => "isize",
+            Scalar.U8 => "u8",
+            Scalar.U16 => "u16",
+            Scalar.U32 => "u32",
+            Scalar.U64 => "u64",
+            Scalar.U128 => "u128",
+            Scalar.Usize => "usize",
+            Scalar.Char => "char",
+            Scalar.Never => "Never"
+        }
+    }
 }
 
 pub copy enum PointerAccess { Read, Mut }
 
-pub copy enum FieldType { Scalar(Scalar), ThinPointer(PointerAccess, Scalar) }
+pub copy enum AtomicOrdering { Relaxed, Release, Acquire, AcqRel, SeqCst }
+pub copy enum StaticInitializer { Scalar(Scalar, u128), AtomicNull(Scalar), EmptyOptionalCell(ProductId) }
+
+pub copy type ProductId { pub module_index: usize; pub index: usize }
+
+extend ProductId {
+    pub fn is(other: ProductId): bool { self.module_index == other.module_index && self.index == other.index }
+}
+
+pub copy type ThinPointer { pub access: PointerAccess; pub pointee: Pointee }
+
+extend ThinPointer {
+    pub fn is(other: ThinPointer): bool {
+        if self.access as u32 != other.access as u32 { return false }
+        match (self.pointee, other.pointee) {
+            (Pointee.Scalar(left), Pointee.Scalar(right)) => left.is(right),
+            (Pointee.Product(left), Pointee.Product(right)) => left.is(right),
+            (Pointee.Enumeration(left), Pointee.Enumeration(right)) => left.is(right),
+            _ => false
+        }
+    }
+
+    pub fn scalar(): Scalar? {
+        if let Pointee.Scalar(scalar) = self.pointee { present(scalar) } else { none }
+    }
+
+    pub fn is_scalar_pointee(expected: Scalar): bool {
+        if let present(scalar) = self.scalar() { scalar.is(expected) } else { false }
+    }
+}
+
+pub type CallableSignature {
+    pub parameters: alloc.vec.List<DataType>
+    pub result: Scalar
+    pub error: CopyPayload?
+}
+
+pub copy enum SliceElement { Byte, Product(ProductId) }
+extend SliceElement {
+    pub static fn from_pointee(pointee: Pointee): SliceElement? {
+        match pointee {
+            Pointee.Scalar(Scalar.U8) => present(SliceElement.Byte),
+            Pointee.Product(id) => present(SliceElement.Product(id)),
+            _ => none
+        }
+    }
+
+    pub fn value_type(): DataType {
+        match self {
+            SliceElement.Byte => DataType.Scalar(Scalar.U8),
+            SliceElement.Product(id) => DataType.Product(id)
+        }
+    }
+
+    pub fn is(other: SliceElement): bool { self.value_type().is(other.value_type()) }
+}
+
+pub copy enum SliceBacking { Static, Anonymous, Parameter(usize), Temporary(u32) }
+extend SliceBacking {
+    pub fn is(other: SliceBacking): bool {
+        match (self, other) {
+            (SliceBacking.Static, SliceBacking.Static) | (SliceBacking.Anonymous, SliceBacking.Anonymous) => true,
+            (SliceBacking.Parameter(a), SliceBacking.Parameter(b)) => a == b,
+            (SliceBacking.Temporary(a), SliceBacking.Temporary(b)) => a == b,
+            _ => false
+        }
+    }
+
+    pub fn accepts(actual: SliceBacking): bool {
+        match (self, actual) {
+            (SliceBacking.Temporary(_), _) | (_, SliceBacking.Temporary(_)) => self.is(actual),
+            (_, SliceBacking.Static) | (SliceBacking.Anonymous, _) => true,
+            _ => self.is(actual)
+        }
+    }
+
+    pub fn view(element: SliceElement): DataType {
+        match (element, self) {
+            (SliceElement.Byte, SliceBacking.Static) => DataType.StaticBytes,
+            (SliceElement.Byte, SliceBacking.Anonymous) => DataType.BorrowedBytes,
+            (SliceElement.Product(id), SliceBacking.Anonymous) => DataType.BorrowedProducts(id),
+            _ => DataType.TrackedSlice(element, self)
+        }
+    }
+
+    pub fn byte_view(writable: bool): DataType {
+        if writable { DataType.MutableBytes(self) } else { self.view(SliceElement.Byte) }
+    }
+}
+
+pub copy type ScalarArray { pub element: Scalar; pub count: usize }
+
+extend ScalarArray {
+    pub fn is(other: ScalarArray): bool { self.element.is(other.element) && self.count == other.count }
+
+    pub fn hosted_layout(): ObjectLayout? {
+        if !self.element.has_scalar_storage() { return none }
+        let element = self.element.hosted_layout()
+        if !element.array_fits(self.count) { return none }
+        present(ObjectLayout(element.size * self.count as u64, element.alignment))
+    }
+}
+
+pub copy enum DataType {
+    Scalar(Scalar), Product(ProductId), RegionProduct(ProductId, SliceBacking), ExclusiveByteDescriptor(ProductId, SliceBacking), Enumeration(EnumId),
+    Array(ScalarArray), ArrayPlace(ScalarArray), ReadArrayPlace(ScalarArray),
+    StaticBytes, BorrowedBytes, MutableBytes(SliceBacking), TrackedSlice(SliceElement, SliceBacking), BorrowedProducts(ProductId),
+    Pointer(ThinPointer), Callable(usize),
+    ScalarPlace(Scalar), ProductPlace(ProductId), ReadScalarPlace(Scalar), ReadProductPlace(ProductId), ReadEnumPlace(EnumId),
+    Outcome(OutcomeType), Optional(CopyPayload), StaticText, BorrowedText, NamedText(usize), ReadByteProduct(ProductId),
+    RawBytePointer(ProductId?), ByteSlicePointer(PointerAccess), ReadAtomicPointer(Scalar), AtomicOrdering,
+    ReadOptionalCell(ProductId), RawOptionalCell(ProductId)
+}
+
+pub copy enum CopyPayload { Scalar(Scalar), Product(ProductId), Enumeration(EnumId) }
+pub copy enum EffectPayload {
+    Scalar(Scalar), Product(ProductId), Enumeration(EnumId), Pointer(ThinPointer),
+    OptionalScalar(Scalar), OptionalProduct(ProductId), OptionalEnumeration(EnumId)
+}
+pub copy type OutcomeType { pub ok: EffectPayload; pub err: EffectPayload }
+
+extend CopyPayload {
+    pub fn value_type(): DataType {
+        match self {
+            CopyPayload.Scalar(scalar) => DataType.Scalar(scalar),
+            CopyPayload.Product(id) => DataType.Product(id),
+            CopyPayload.Enumeration(id) => DataType.Enumeration(id)
+        }
+    }
+    pub fn as_effect(optional: bool = false): EffectPayload {
+        match self {
+            CopyPayload.Scalar(scalar) => if optional { EffectPayload.OptionalScalar(scalar) } else { EffectPayload.Scalar(scalar) },
+            CopyPayload.Product(id) => if optional { EffectPayload.OptionalProduct(id) } else { EffectPayload.Product(id) },
+            CopyPayload.Enumeration(id) => if optional { EffectPayload.OptionalEnumeration(id) } else { EffectPayload.Enumeration(id) },
+        }
+    }
+}
+
+extend EffectPayload {
+    pub fn value_type(): DataType {
+        match self {
+            EffectPayload.Scalar(scalar) => DataType.Scalar(scalar),
+            EffectPayload.Product(id) => DataType.Product(id),
+            EffectPayload.Enumeration(id) => DataType.Enumeration(id),
+            EffectPayload.Pointer(pointer) => DataType.Pointer(pointer),
+            EffectPayload.OptionalScalar(scalar) => DataType.Optional(CopyPayload.Scalar(scalar)),
+            EffectPayload.OptionalProduct(id) => DataType.Optional(CopyPayload.Product(id)),
+            EffectPayload.OptionalEnumeration(id) => DataType.Optional(CopyPayload.Enumeration(id)),
+        }
+    }
+}
+
+extend OutcomeType {
+    pub fn is(other: OutcomeType): bool {
+        self.ok.value_type().is(other.ok.value_type()) && self.err.value_type().is(other.err.value_type())
+    }
+}
+
+extend DataType {
+    pub fn is(other: DataType): bool {
+        match (self, other) {
+            (DataType.Array(left), DataType.Array(right)) | (DataType.ArrayPlace(left), DataType.ArrayPlace(right)) | (DataType.ReadArrayPlace(left), DataType.ReadArrayPlace(right)) =>
+                left.is(right),
+            (DataType.Scalar(left), DataType.Scalar(right)) => left.is(right),
+            (DataType.ScalarPlace(left), DataType.ScalarPlace(right)) => left.is(right),
+            (DataType.ProductPlace(left), DataType.ProductPlace(right)) => left.is(right),
+            (DataType.ReadScalarPlace(left), DataType.ReadScalarPlace(right)) => left.is(right),
+            (DataType.ReadProductPlace(left), DataType.ReadProductPlace(right)) => left.is(right),
+            (DataType.ReadEnumPlace(left), DataType.ReadEnumPlace(right)) => left.is(right),
+            (DataType.ReadByteProduct(left), DataType.ReadByteProduct(right)) => left.is(right),
+            (DataType.RawBytePointer(left), DataType.RawBytePointer(right)) => match (left, right) {
+                (none, none) => true,
+                (present(a), present(b)) => a.is(b),
+                _ => false
+            },
+            (DataType.Product(left), DataType.Product(right)) => left.is(right),
+            (DataType.RegionProduct(left, a), DataType.RegionProduct(right, b)) => left.is(right) && a.is(b),
+            (DataType.ExclusiveByteDescriptor(left, a), DataType.ExclusiveByteDescriptor(right, b)) => left.is(right) && a.is(b),
+            (DataType.TrackedSlice(left, a), DataType.TrackedSlice(right, b)) => left.is(right) && a.is(b),
+            (DataType.Enumeration(left), DataType.Enumeration(right)) => left.is(right),
+            (DataType.StaticBytes, DataType.StaticBytes) => true,
+            (DataType.BorrowedBytes, DataType.BorrowedBytes) => true,
+            (DataType.MutableBytes(left), DataType.MutableBytes(right)) => left.is(right),
+            (DataType.StaticText, DataType.StaticText) | (DataType.BorrowedText, DataType.BorrowedText) => true,
+            (DataType.NamedText(left), DataType.NamedText(right)) => left == right,
+            (DataType.BorrowedProducts(left), DataType.BorrowedProducts(right)) => left.is(right),
+            (DataType.Callable(left), DataType.Callable(right)) => left == right,
+            (DataType.Pointer(left), DataType.Pointer(right)) => left.is(right),
+            (DataType.ReadAtomicPointer(left), DataType.ReadAtomicPointer(right)) => left.is(right),
+            (DataType.ReadOptionalCell(left), DataType.ReadOptionalCell(right)) => left.is(right),
+            (DataType.RawOptionalCell(left), DataType.RawOptionalCell(right)) => left.is(right),
+            (DataType.AtomicOrdering, DataType.AtomicOrdering) => true,
+            (DataType.ByteSlicePointer(left), DataType.ByteSlicePointer(right)) => left as u32 == right as u32,
+            (DataType.Outcome(left), DataType.Outcome(right)) => left.is(right),
+            (DataType.Optional(left), DataType.Optional(right)) => left.value_type().is(right.value_type()),
+            _ => false
+        }
+    }
+
+    pub fn scalar(): Scalar? {
+        if let DataType.Scalar(scalar) = self { present(scalar) } else { none }
+    }
+
+    pub fn slice(): (SliceElement, SliceBacking)? {
+        match self {
+            DataType.StaticBytes => present((SliceElement.Byte, SliceBacking.Static)),
+            DataType.BorrowedBytes => present((SliceElement.Byte, SliceBacking.Anonymous)),
+            DataType.BorrowedProducts(id) => present((SliceElement.Product(id), SliceBacking.Anonymous)),
+            DataType.TrackedSlice(element, backing) => present((element, backing)),
+            _ => none
+        }
+    }
+
+    pub fn region_backing(): SliceBacking? {
+        match self {
+            DataType.RegionProduct(_, backing) | DataType.ExclusiveByteDescriptor(_, backing) | DataType.MutableBytes(backing) => present(backing),
+            DataType.NamedText(index) => present(SliceBacking.Parameter(index)),
+            _ => if let present((_, backing)) = self.slice() { present(backing) } else { none }
+        }
+    }
+
+    pub fn temporary_site(): u32? {
+        if let present(SliceBacking.Temporary(site)) = self.region_backing() { present(site) } else { none }
+    }
+
+    pub fn region_parameter(): usize? {
+        if let present(SliceBacking.Parameter(index)) = self.region_backing() { present(index) } else { none }
+    }
+
+    pub fn call_backing(actual: DataType): SliceBacking? {
+        if let DataType.NamedText(_) = self { return actual.text_backing() }
+        if let DataType.RegionProduct(id, _) = self, let DataType.RegionProduct(found, backing) = actual {
+            return if id.is(found) { present(backing) } else { none }
+        }
+        if let present((element, _)) = self.slice(), let present((found, backing)) = actual.slice(), element.is(found) {
+            return present(backing)
+        }
+        none
+    }
+
+    pub fn with_backing(backing: SliceBacking): DataType? {
+        if let DataType.RegionProduct(id, _) = self { return present(DataType.RegionProduct(id, backing)) }
+        if let present((element, _)) = self.slice() { return present(backing.view(element)) }
+        if let DataType.NamedText(_) = self {
+            return match backing {
+                SliceBacking.Static => present(DataType.StaticText),
+                SliceBacking.Anonymous => present(DataType.BorrowedText),
+                SliceBacking.Parameter(index) => present(DataType.NamedText(index)),
+                SliceBacking.Temporary(_) => none
+            }
+        }
+        none
+    }
+
+    pub fn is_byte_view(): bool {
+        if let present((SliceElement.Byte, _)) = self.slice() { true } else { false }
+    }
+
+    pub fn slice_element(): DataType? {
+        if let DataType.MutableBytes(_) = self { return present(DataType.Scalar(Scalar.U8)) }
+        if let present((element, _)) = self.slice() { present(element.value_type()) } else { none }
+    }
+
+    pub fn accepts(actual: DataType): bool {
+        if let present((element, backing)) = self.slice(), let present((found, origin)) = actual.slice() {
+            return element.is(found) && backing.accepts(origin)
+        }
+        if let DataType.RegionProduct(id, backing) = self, let DataType.RegionProduct(found, origin) = actual {
+            return id.is(found) && backing.accepts(origin)
+        }
+        if let present(backing) = self.text_backing(), let present(origin) = actual.text_backing() {
+            return backing.accepts(origin)
+        }
+        self.is(actual)
+    }
+
+
+    pub fn text_backing(): SliceBacking? {
+        match self {
+            DataType.StaticText => present(SliceBacking.Static),
+            DataType.BorrowedText => present(SliceBacking.Anonymous),
+            DataType.NamedText(index) => present(SliceBacking.Parameter(index)),
+            _ => none
+        }
+    }
+
+    pub fn is_text(): bool { self.text_backing().is_present() }
+
+    pub fn is_effect_payload(): bool {
+        self.effect_payload().is_present()
+    }
+
+    pub fn effect_payload(): EffectPayload? {
+        if let DataType.Pointer(pointer) = self { return present(EffectPayload.Pointer(pointer)) }
+        if let DataType.Optional(payload) = self { return present(payload.as_effect(true)) }
+        if let present(payload) = self.copy_payload() { present(payload.as_effect()) } else { none }
+    }
+
+    pub fn is_effect_success(): bool {
+        self.is_effect_payload() || self.is_scalar(Scalar.Never)
+    }
+
+    pub fn copy_payload(): CopyPayload? {
+        match self {
+            DataType.Scalar(Scalar.Never) => none,
+            DataType.Scalar(scalar) => present(CopyPayload.Scalar(scalar)),
+            DataType.Product(id) => present(CopyPayload.Product(id)),
+            DataType.Enumeration(id) => present(CopyPayload.Enumeration(id)),
+            _ => none
+        }
+    }
+
+    pub fn as_place(): DataType? {
+        match self {
+            DataType.Array(array) => present(DataType.ArrayPlace(array)),
+            DataType.Scalar(scalar) => if scalar.has_scalar_storage() { present(DataType.ScalarPlace(scalar)) } else { none },
+            DataType.Product(id) => present(DataType.ProductPlace(id)),
+            _ => none
+        }
+    }
+
+    pub fn stored_type(): DataType? {
+        match self {
+            DataType.ArrayPlace(array) | DataType.ReadArrayPlace(array) => present(DataType.Array(array)),
+            DataType.ScalarPlace(scalar) | DataType.ReadScalarPlace(scalar) => present(DataType.Scalar(scalar)),
+            DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => present(DataType.Product(id)),
+            DataType.ReadEnumPlace(id) => present(DataType.Enumeration(id)),
+            _ => none
+        }
+    }
+
+    pub fn is_read_place(): bool {
+        match self {
+            DataType.ReadScalarPlace(_) | DataType.ReadProductPlace(_) | DataType.ReadEnumPlace(_) | DataType.ReadArrayPlace(_) => true,
+            _ => false
+        }
+    }
+
+    pub fn is_receiver_borrow(): bool {
+        match self {
+            DataType.ReadProductPlace(_) | DataType.ReadByteProduct(_) => true,
+            _ => false
+        }
+    }
+
+    pub fn as_read_place(): DataType? {
+        match self {
+            DataType.Array(array) => present(DataType.ReadArrayPlace(array)),
+            DataType.Scalar(scalar) => if scalar.has_scalar_storage() { present(DataType.ReadScalarPlace(scalar)) } else { none },
+            DataType.Product(id) => present(DataType.ReadProductPlace(id)),
+            DataType.Enumeration(id) => present(DataType.ReadEnumPlace(id)),
+            _ => none
+        }
+    }
+
+    pub fn is_scalar(expected: Scalar): bool {
+        if let DataType.Scalar(actual) = self { actual.is(expected) } else { false }
+    }
+
+    pub fn is_c_value(): bool {
+        match self {
+            DataType.Scalar(scalar) => !scalar.is(Scalar.Char) && scalar.integer_width() != 128u32,
+            DataType.Pointer(pointer) => pointer.scalar().is_present() && !pointer.is_scalar_pointee(Scalar.Char),
+            _ => false
+        }
+    }
+
+    pub fn is_c_vararg(): bool {
+        match self {
+            DataType.Scalar(scalar) => self.is_c_value() && scalar.has_scalar_storage(),
+            DataType.Pointer(_) => true,
+            _ => false
+        }
+    }
+}
+
+pub copy type EnumId { pub module_index: usize; pub index: usize }
+
+extend EnumId {
+    pub fn is(other: EnumId): bool { self.module_index == other.module_index && self.index == other.index }
+}
+
+pub copy enum EnumRepresentation { Uninhabited, Native, Integer(Scalar) }
+
+extend EnumRepresentation {
+    pub fn tag(): Scalar? {
+        match self {
+            EnumRepresentation.Uninhabited => none,
+            EnumRepresentation.Native => present(Scalar.I32),
+            EnumRepresentation.Integer(tag) => present(tag)
+        }
+    }
+
+    pub fn hosted_layout(): ObjectLayout {
+        if let present(tag) = self.tag() { tag.hosted_layout() } else { ObjectLayout(0u64, 1u64) }
+    }
+}
+
+pub copy enum Pointee { Scalar(Scalar), Product(ProductId), Enumeration(EnumId) }
+extend Pointee {
+    pub fn identity_key(tag: usize = 0usize): (usize, usize, usize) {
+        match self {
+            Pointee.Scalar(scalar) => (tag, scalar as usize, 0usize),
+            Pointee.Product(id) => (tag + 1usize, id.module_index, id.index),
+            Pointee.Enumeration(id) => (tag + 2usize, id.module_index, id.index)
+        }
+    }
+}
+
+pub copy enum TypeIdentity { Named(Pointee), Text, Slice(Pointee) }
+extend TypeIdentity {
+    pub fn key(): (usize, usize, usize) {
+        match self {
+            TypeIdentity.Named(value) => value.identity_key(),
+            TypeIdentity.Slice(value) => value.identity_key(3usize),
+            TypeIdentity.Text => (6usize, 0usize, 0usize)
+        }
+    }
+}
+
+pub copy enum FieldType {
+    Scalar(Scalar), ThinPointer(PointerAccess, Pointee), ByteSlicePointer(PointerAccess), Product(ProductId), Enumeration(EnumId), StaticBytes,
+    Optional(CopyPayload), StaticText, RegionSlice(Pointee, usize), MutableRegionBytes, ByteTail, Callable(usize), Array(ScalarArray)
+}
 
 pub copy type ObjectLayout {
     pub size: u64
     pub alignment: u64
 }
 
-extend FieldType {
+extend Scalar {
     pub fn hosted_layout(): ObjectLayout {
         let size = match self {
-            FieldType.ThinPointer(_, _) => 8u64,
-            FieldType.Scalar(Scalar.Unit) => 0u64,
-            FieldType.Scalar(Scalar.Bool) => 1u64,
-            FieldType.Scalar(scalar) => (scalar.integer_width() / 8u32) as u64
+            Scalar.Unit => 0u64,
+            Scalar.Bool => 1u64,
+            _ => (self.numeric_storage_width() / 8u32) as u64
         }
         ObjectLayout(size, if size == 0u64 { 1u64 } else { size })
     }
@@ -41,21 +570,39 @@ pub copy type ProductLayout {
     alignment: u64
 }
 
+const HOSTED_MAX_OBJECT_BYTES: u64 = 9223372036854775807u64
+
 extend ProductLayout {
     pub static fn new(): ProductLayout { ProductLayout(0u64, 1u64) }
 
-    pub mut fn append(field: FieldType): u64? {
-        let layout = field.hosted_layout()
+    pub mut fn append(layout: ObjectLayout): u64? {
+        let maximum = HOSTED_MAX_OBJECT_BYTES
+        if layout.alignment == 0u64 || layout.alignment > maximum ||
+            (layout.alignment & (layout.alignment - 1u64)) != 0u64 { return none }
         let offset = align_up(self.size, layout.alignment)
+        if offset > maximum || layout.size > maximum - offset { return none }
         let alignment = if self.alignment > layout.alignment { self.alignment } else { layout.alignment }
         let size = offset + layout.size
-        if align_up(size, alignment) > 9223372036854775807u64 { return none }
+        if align_up(size, alignment) > maximum { return none }
         self.size = size
         self.alignment = alignment
         present(offset)
     }
 
     pub fn finish(): ObjectLayout { ObjectLayout(align_up(self.size, self.alignment), self.alignment) }
+}
+
+extend ObjectLayout {
+    pub fn array_fits(count: usize): bool {
+        self.size == 0u64 || count as u64 <= HOSTED_MAX_OBJECT_BYTES / self.size
+    }
+
+    pub fn tagged_optional(): ObjectLayout? {
+        var layout = ProductLayout.new()
+        let _ = layout.append(Scalar.I32.hosted_layout())
+        let present(_) = layout.append(self) else { return none }
+        present(layout.finish())
+    }
 }
 
 fn align_up(value: u64, alignment: u64): u64 {

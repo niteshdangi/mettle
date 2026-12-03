@@ -17,6 +17,7 @@
 namespace mettle::packages {
 namespace {
 namespace fs = std::filesystem;
+constexpr auto lockStagingDirectory = ".mettle-lock-stage";
 
 std::optional<std::string> readFile(const fs::path &path) {
   std::ifstream stream(path, std::ios::binary);
@@ -44,6 +45,11 @@ std::optional<std::string> checksum(const fs::path &directory,
          end;
          it != end; ++it) {
       const auto name = it->path().filename().string();
+      if (name == lockStagingDirectory &&
+          fs::is_directory(it->symlink_status())) {
+        it.disable_recursion_pending();
+        continue;
+      }
       if (!legacy && it->is_symlink()) {
         auto target = fs::canonical(it->path()).lexically_relative(root);
         if (target.empty() || *target.begin() == "..") {
@@ -753,6 +759,24 @@ private:
   }
 
   bool write(const fs::path &path, const std::string &text) {
+    auto fail = [&](const std::string &action, std::error_code error) {
+      diagnostics.error("io", {},
+                        action + " " + path.generic_string() + ": " +
+                            error.message());
+      return false;
+    };
+    const auto staging = path.parent_path() / lockStagingDirectory;
+    std::error_code error;
+    fs::create_directory(staging, error);
+    if (error)
+      return fail("cannot create lock staging directory for", error);
+    const auto status = fs::symlink_status(staging, error);
+    if (error)
+      return fail("cannot inspect lock staging directory for", error);
+    if (!fs::is_directory(status))
+      return fail("cannot use lock staging directory for",
+                  std::make_error_code(std::errc::not_a_directory));
+
     struct Temporary {
       std::string path;
       int descriptor = -1;
@@ -764,14 +788,8 @@ private:
           fs::remove(path, ignored);
         }
       }
-    } temporary{path.string() + ".tmp.XXXXXX"};
+    } temporary{(staging / "lock.mettle.tmp.XXXXXX").string()};
     temporary.descriptor = mkstemp(temporary.path.data());
-    auto fail = [&](const std::string &action, std::error_code error) {
-      diagnostics.error("io", {},
-                        action + " " + path.generic_string() + ": " +
-                            error.message());
-      return false;
-    };
     if (temporary.descriptor < 0) {
       auto error = std::error_code(errno, std::generic_category());
       temporary.path.clear();
@@ -788,12 +806,11 @@ private:
                                                     std::generic_category()));
       offset += static_cast<std::size_t>(count);
     }
-    int status = close(temporary.descriptor);
+    int closed = close(temporary.descriptor);
     temporary.descriptor = -1;
-    if (status != 0)
+    if (closed != 0)
       return fail("cannot close",
                   std::error_code(errno, std::generic_category()));
-    std::error_code error;
     fs::rename(temporary.path, path, error);
     if (error)
       return fail("cannot update", error);

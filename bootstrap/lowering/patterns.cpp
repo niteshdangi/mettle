@@ -359,20 +359,24 @@ Builder::Value Builder::bindingPatternExpression(const Node &node) {
 void Builder::conditionChain(const Node &node, int yes, int no) {
   for (std::size_t i = 0; i < node.children.size(); ++i) {
     const auto &condition = *node.children[i];
-    int next = i + 1 == node.children.size() ? yes : block();
+    const bool last = i + 1 == node.children.size();
     if (condition.patterns.empty()) {
       auto value = use(expression(*condition.children[0]));
       if (!live())
         return;
+      int next = last ? yes : block();
       branch(*condition.children[0], value, next, no);
       current = next;
     } else {
       auto source = place(*condition.children[0]);
       if (!live())
         return;
-      patternTest(condition.patterns[0], source, next, no);
-      current = next;
+      int matched = block();
+      patternTest(condition.patterns[0], source, matched, no);
+      current = matched;
       patternBind(condition.patterns[0], source, ParameterMode::Read);
+      if (last)
+        jump(yes);
     }
   }
 }

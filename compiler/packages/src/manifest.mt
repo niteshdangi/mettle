@@ -8,10 +8,13 @@ import std.path.path_from_text
 import super.data.{ Data, DataError, Kind, Range }
 import super.version
 
-pub type Target { pub name: String; pub source: String; pub library: bool; pub span: Range }
+pub type Target { pub name: String; pub source: String; pub library: bool; pub emits: List<String>; pub span: Range }
+pub type MinimumVersion { pub version: version.Version; pub text: String; pub span: Range }
+pub type GitDependency { pub url: String; pub selector: String }
 pub type Dependency {
     pub name: String
     pub path: String?
+    pub git: GitDependency?
     pub requirements: List<String>
     pub span: Range
     pub features: List<String>
@@ -25,6 +28,7 @@ pub type Manifest {
     pub name: String
     pub version_text: String
     pub version: version.Version
+    pub minimum_version: MinimumVersion?
     pub span: Range
     pub targets: List<Target>
     pub dependencies: List<Dependency>
@@ -77,12 +81,13 @@ extend Data {
         if source.is_empty() || source.as_text().find_byte(0u8).is_present() {
             throw DataError(span, from_text("an entry must be a nonempty path without NUL bytes"))
         }
+        var emits = List<String>()
         if let present(index) = self.field(fields, "emit") {
             let array = self.nodes[index].kind.is(Kind.Array)
             var i = if array { index + 1 } else { index }
             let end = if array { self.nodes[index].next } else { index + 1 }
             if i == end { throw DataError(self.nodes[index].span, from_text("'emit' must not be empty")) }
-            var emits = Set<String>()
+            var seen = Set<String>()
             while i < end {
                 let emit = try self.string(i, "an emit format")
                 let text = emit.as_text()
@@ -92,11 +97,12 @@ extend Data {
                     let target_kind = kind.as_text()
                     throw DataError(self.nodes[i].span, format(f"emit format '{text}' is incompatible with '{target_kind}'"))
                 }
-                if !emits.insert(from_text(text)) { throw DataError(self.nodes[i].span, format(f"duplicate emit format '{text}'")) }
-                i += 1
+                if !seen.insert(from_text(text)) { throw DataError(self.nodes[i].span, format(f"duplicate emit format '{text}'")) }
+                emits.push(take emit)
+                i = self.nodes[i].next
             }
-        }
-        Target(from_text(name), take source, library, span)
+        } else { emits.push(if library { from_text("static") } else { from_text("executable") }) }
+        Target(from_text(name), take source, library, take emits, span)
     }
 
     fn targets(default_entry: bool): List<Target> throws DataError {
@@ -176,11 +182,14 @@ extend Data {
             var features = List<String>()
             var optional = false
             var default_features = true
+            var git: GitDependency? = none
             let path: String? = if node.kind.is(Kind.String) && (node.text.as_text().starts_with("./") ||
                 node.text.as_text().starts_with("../") || path_from_text(node.text.as_text()).is_absolute()) {
                 present(from_text(node.text.as_text()))
             } else if node.kind.is(Kind.Object) {
                 var f = i + 1
+                var selector = from_text("HEAD")
+                var selected = false
                 while f < node.next {
                     let field = read self.nodes[f]
                     let key = field.key.as_text()
@@ -196,15 +205,30 @@ extend Data {
                         if !field.kind.is(Kind.Boolean) { throw DataError(field.span, format(f"'{key}' must be a boolean")) }
                         let value = field.text.as_text() == "true"
                         if key == "optional" { optional = value } else { default_features = value }
-                    } else if key == "git" || key == "rev" || key == "tag" || key == "branch" {
-                        throw DataError(field.key_span, format(f"native package resolution does not yet support dependency '{key}'"))
+                    } else if key == "rev" || key == "tag" || key == "branch" {
+                        if selected { throw DataError(node.key_span, from_text("a git dependency may specify only one of 'rev', 'tag' or 'branch'")) }
+                        let value = try self.string(f, key)
+                        let revision = value.as_text()
+                        if revision.find_byte(0u8).is_present() { throw DataError(field.span, from_text("git selector contains a NUL byte")) }
+                        selector = format(f"{key}={revision}")
+                        selected = true
+                    } else if key == "git" {
+                        if !field.kind.is(Kind.String) { throw DataError(field.span, from_text("'git' must be a string")) }
                     } else if key != "path" { throw DataError(field.key_span, format(f"unknown key '{key}' in a dependency")) }
                     f = field.next
                 }
+                if let present(index) = self.field(i, "git") {
+                    let url = try self.string(index, "'git'")
+                    if url.is_empty() || url.as_text().find_byte(0u8).is_present() {
+                        throw DataError(self.nodes[index].span, from_text("'git' must be nonempty and contain no NUL bytes"))
+                    }
+                    git = present(GitDependency(take url, take selector))
+                } else if selected { throw DataError(node.key_span, from_text("'rev', 'tag' and 'branch' require 'git'")) }
                 if let present(p) = self.field(i, "path") {
+                    if git.is_present() { throw DataError(node.key_span, from_text("a dependency cannot specify both 'path' and 'git'")) }
                     present(try self.string(p, "'path'"))
                 } else {
-                    if requirements.is_empty() { throw DataError(node.key_span, format(f"dependency '{name}' needs a 'path' or a 'version' requirement")) }
+                    if requirements.is_empty() && git.is_none() { throw DataError(node.key_span, format(f"dependency '{name}' needs a 'path' or a 'version' requirement")) }
                     none
                 }
             } else {
@@ -216,7 +240,7 @@ extend Data {
                     throw DataError(node.span, from_text("dependency path contains a NUL byte"))
                 }
             }
-            result.push(Dependency(from_text(name), take path, take requirements, node.key_span, take features, default_features, optional))
+            result.push(Dependency(from_text(name), take path, take git, take requirements, node.key_span, take features, default_features, optional))
             i = node.next
         }
         result
@@ -392,10 +416,7 @@ pub fn decode(read data: Data, default_entry: bool): Manifest throws DataError {
     while i < root.next {
         let node = read data.nodes[i]
         let key = node.key.as_text()
-        if key == "mettle-version" {
-            throw DataError(node.key_span, format(f"native package resolution does not yet support '{key}'"))
-        }
-        if key != "name" && key != "version" && key != "description" && key != "kind" && key != "entry" &&
+        if key != "name" && key != "version" && key != "mettle-version" && key != "description" && key != "kind" && key != "entry" &&
             key != "emit" && key != "dependencies" && key != "dev-dependencies" && key != "registry" && key != "features" &&
             key != "build-dependencies" && key != "build" && key != "macros" {
             throw DataError(node.key_span, format(f"unknown key '{key}' in package.mettle"))
@@ -414,6 +435,14 @@ pub fn decode(read data: Data, default_entry: bool): Manifest throws DataError {
     let version_text = try data.string(index, "'version'")
     let text = version_text.as_text()
     let present(parsed) = version.parse(text) else { throw DataError(data.nodes[index].span, format(f"invalid SemVer version '{text}'")) }
+    let minimum = if let present(index) = data.field(0, "mettle-version") {
+        let value = try data.string(index, "'mettle-version'")
+        let location = data.nodes[index].span
+        let present(required) = version.parse(value.as_text()) else {
+            throw DataError(location, from_text("'mettle-version' must be a minimum compiler version in MAJOR.MINOR.PATCH form"))
+        }
+        present(MinimumVersion(take required, take value, location))
+    } else { none }
     let targets = try data.targets(default_entry)
     let dependencies = try data.dependencies("dependencies", package_name, parsed)
     let dev_dependencies = try data.dependencies("dev-dependencies", package_name, parsed)
@@ -425,6 +454,6 @@ pub fn decode(read data: Data, default_entry: bool): Manifest throws DataError {
         if dependency.optional { throw DataError(dependency.span, from_text("optional build-dependencies are not supported")) }
     }
     let (features, implicit) = try feature_actions(data, dependencies)
-    Manifest(take name, take version_text, take parsed, span, take targets, take dependencies, take dev_dependencies,
+    Manifest(take name, take version_text, take parsed, take minimum, span, take targets, take dependencies, take dev_dependencies,
         take build_dependencies, try data.build_script(), try data.macros(), take features, take implicit, try data.registry())
 }

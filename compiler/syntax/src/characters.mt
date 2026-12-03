@@ -9,9 +9,46 @@ fn hex(byte: u8): u32? {
 }
 
 pub fn constant_text(read literal: [u8], span: Span, mut diagnostics: Diagnostics, decode: bool): List<u8>? {
+    let present((value, _)) = take decode_text(literal, span, mut diagnostics, decode, false) else { return none }
+    present(take value)
+}
+
+pub fn text_literal(read literal: [u8], span: Span, mut diagnostics: Diagnostics): List<u8>? {
+    if literal.len() < 2 || literal[0usize] != b'"' || literal[literal.len() - 1usize] != b'"' {
+        diagnostics.report(Phase.Lex, span, "unterminated text literal")
+        return none
+    }
+    if literal.len() >= 3 && literal[0usize] == b'"' && literal[1usize] == b'"' && literal[2usize] == b'"' {
+        return decode_block(literal, false, span, mut diagnostics, true)
+    }
+    constant_text(literal, span, mut diagnostics, true)
+}
+
+pub fn byte_string(read literal: [u8], span: Span, mut diagnostics: Diagnostics): List<u8>? {
+    let present((value, _)) = take decode_byte_string(literal, span, mut diagnostics, true) else { return none }
+    present(take value)
+}
+
+pub fn byte_string_length(read literal: [u8], span: Span, mut diagnostics: Diagnostics): usize? {
+    if let present((_, length)) = decode_byte_string(literal, span, mut diagnostics, false) {
+        present(length)
+    } else { none }
+}
+
+fn decode_byte_string(read literal: [u8], span: Span, mut diagnostics: Diagnostics, decode: bool): (List<u8>, usize)? {
+    if literal.len() < 3usize || literal[0usize] != b'b' ||
+        literal[1usize] != b'"' || literal[literal.len() - 1usize] != b'"' {
+        diagnostics.report(Phase.Lex, span, "expected a byte string literal")
+        return none
+    }
+    decode_text(literal, span, mut diagnostics, decode, true)
+}
+
+fn decode_text(read literal: [u8], span: Span, mut diagnostics: Diagnostics, decode: bool, bytes: bool): (List<u8>, usize)? {
     var value = new<u8>()
-    var index = 1usize
+    var index = if bytes { 2usize } else { 1usize }
     let end = literal.len() - 1
+    var length = 0usize
     while index < end {
         var byte = literal[index]
         index += 1
@@ -22,6 +59,25 @@ pub fn constant_text(read literal: [u8], span: Span, mut diagnostics: Diagnostic
             }
             let escape = literal[index]
             index += 1
+            if escape == b'u' && !bytes {
+                let present(scalar) = unicode_escape(literal, end, mut index, span, mut diagnostics) else { return none }
+                let width = if scalar < 0x80u32 { 1u32 } else if scalar < 0x800u32 { 2u32 }
+                    else if scalar < 0x10000u32 { 3u32 } else { 4u32 }
+                if decode {
+                    if width == 1u32 { value.push(scalar as u8) }
+                    else {
+                        let prefix = (0xffu32 << (8u32 - width)) & 0xffu32
+                        var shift = (width - 1u32) * 6u32
+                        value.push((prefix | (scalar >> shift)) as u8)
+                        while shift != 0u32 {
+                            shift -= 6u32
+                            value.push((0x80u32 | ((scalar >> shift) & 0x3fu32)) as u8)
+                        }
+                    }
+                }
+                length += width as usize
+                continue
+            }
             byte = match escape {
                 b'\\' => b'\\', b'"' => b'"', b'n' => 10u8, b'r' => 13u8, b't' => 9u8, b'0' => 0u8,
                 b'x' => {
@@ -32,21 +88,27 @@ pub fn constant_text(read literal: [u8], span: Span, mut diagnostics: Diagnostic
                     let high = hex(literal[index])
                     let low = hex(literal[index + 1])
                     index += 2
-                    if let present(a) = high, let present(b) = low, a < 8u32 { (a * 16u32 + b) as u8 }
+                    if let present(a) = high, let present(b) = low, (bytes || a < 8u32) { (a * 16u32 + b) as u8 }
                     else {
-                        diagnostics.report(Phase.Lex, span, "text byte escape requires an ASCII value")
+                        if bytes { diagnostics.report(Phase.Lex, span, "byte escape requires two hexadecimal digits") }
+                        else { diagnostics.report(Phase.Lex, span, "text byte escape requires an ASCII value") }
                         return none
                     }
                 },
+                b'\'' => b'\'',
                 _ => {
                     diagnostics.report(Phase.Lex, span, "unsupported constant text escape")
                     return none
                 }
             }
+        } else if bytes && byte >= 128u8 {
+            diagnostics.report(Phase.Lex, span, "byte text must contain only ASCII characters")
+            return none
         }
         if decode { value.push(take byte) }
+        length += 1usize
     }
-    present(take value)
+    present((take value, length))
 }
 
 pub fn character_value(read literal: [u8], byte: bool, span: Span, mut diagnostics: Diagnostics): u32? {
@@ -135,7 +197,7 @@ pub fn validate_text(read literal: [u8], span: Span, mut diagnostics: Diagnostic
     let bytes = literal.len() != 0 && literal[0usize] == b'b'
     let start = if bytes { 1usize } else { 0usize }
     if literal.len() >= start + 3 && literal[start] == b'"' && literal[start + 1] == b'"' && literal[start + 2] == b'"' {
-        validate_block(read literal, bytes, span, mut diagnostics)
+        let _ = decode_block(read literal, bytes, span, mut diagnostics, false)
         return
     }
     if literal.len() < start + 2 || literal[start] != b'"' || literal[literal.len() - 1] != b'"' {
@@ -147,25 +209,26 @@ pub fn validate_text(read literal: [u8], span: Span, mut diagnostics: Diagnostic
 
 fn line_break(byte: u8): bool { byte == 10u8 || byte == 13u8 }
 
-fn validate_block(read literal: [u8], bytes: bool, span: Span, mut diagnostics: Diagnostics): Unit {
-    if bytes { diagnostics.report(Phase.Lex, span, "byte text blocks are reserved"); return }
+fn decode_block(read literal: [u8], bytes: bool, span: Span, mut diagnostics: Diagnostics, decode: bool): List<u8>? {
+    if bytes { diagnostics.report(Phase.Lex, span, "byte text blocks are reserved"); return none }
+    var value = new<u8>()
     let count = literal.len()
     if count < 6 || literal[count - 1] != b'"' || literal[count - 2] != b'"' || literal[count - 3] != b'"' {
         diagnostics.report(Phase.Lex, span, "unterminated text block")
-        return
+        return none
     }
     let end = count - 3
     var first = 3usize
     while first < end && !line_break(literal[first]) { first += 1 }
-    if first == end { diagnostics.report(Phase.Lex, span, "unterminated text block"); return }
+    if first == end { diagnostics.report(Phase.Lex, span, "unterminated text block"); return none }
     let crlf = literal[first] == 13u8 && first + 1 < end && literal[first + 1] == 10u8
     let content = if crlf { first + 2 } else { first + 1 }
     var last = end
     while last > content && !line_break(literal[last - 1]) { last -= 1 }
-    if last == content { return }
+    if last == content { return present(take value) }
     var scan = last
     while scan < end {
-        if literal[scan] != 32u8 && literal[scan] != 9u8 { diagnostics.report(Phase.Lex, span, "unterminated text block"); return }
+        if literal[scan] != 32u8 && literal[scan] != 9u8 { diagnostics.report(Phase.Lex, span, "unterminated text block"); return none }
         scan += 1
     }
     var content_end = last - 1
@@ -186,15 +249,50 @@ fn validate_block(read literal: [u8], bytes: bool, span: Span, mut diagnostics: 
             while cursor < stop {
                 if literal[cursor] != 32u8 && literal[cursor] != 9u8 {
                     diagnostics.report(Phase.Lex, span, "text block line is indented less than its closing \"\"\"")
-                    return
+                    return none
                 }
                 cursor += 1
             }
         }
+        if decode && indented {
+            for position in line + width..stop {
+                let byte = literal[position]
+                value.push(take byte)
+            }
+        }
         if stop == content_end { break }
+        if decode { value.push(10u8) }
         let pair = literal[stop] == 13u8 && stop + 1 < content_end && literal[stop + 1] == 10u8
         line = if pair { stop + 2 } else { stop + 1 }
     }
+    present(take value)
+}
+
+fn unicode_escape(read literal: [u8], end: usize, mut index: usize, span: Span, mut diagnostics: Diagnostics): u32? {
+    if index == end || literal[index] != b'{' {
+        diagnostics.report(Phase.Lex, span, "Unicode escape requires '\\u{hex}'")
+        return none
+    }
+    index += 1
+    let begin = index
+    var close = index
+    while close < end && literal[close] != b'}' { close += 1 }
+    if close == end {
+        diagnostics.report(Phase.Lex, span, "Unicode escape requires '\\u{hex}'")
+        return none
+    }
+    var valid = close > begin && close - begin <= 6
+    var value = 0u32
+    while valid && index < close {
+        match hex(literal[index]) { present(part) => { value = value * 16u32 + part }, none => { valid = false } }
+        index += 1
+    }
+    if !valid || value > 0x10ffffu32 || (value >= 0xd800u32 && value <= 0xdfffu32) {
+        diagnostics.report(Phase.Lex, span, "invalid Unicode scalar escape")
+        return none
+    }
+    index = close + 1
+    present(value)
 }
 
 pub fn validate_fragment(read literal: [u8], span: Span, mut diagnostics: Diagnostics): Unit {
@@ -229,23 +327,7 @@ fn validate_content(read literal: [u8], start: usize, end: usize, bytes: bool, s
             }
             index += 2
         } else if escape == b'u' && !bytes {
-            if index == end || literal[index] != b'{' { diagnostics.report(Phase.Lex, span, "Unicode escape requires '\\u{hex}'"); return }
-            index += 1
-            let begin = index
-            var close = index
-            while close < end && literal[close] != b'}' { close += 1 }
-            if close == end { diagnostics.report(Phase.Lex, span, "Unicode escape requires '\\u{hex}'"); return }
-            var valid = close > begin && close - begin <= 6
-            var value = 0u32
-            while valid && index < close {
-                match hex(literal[index]) { present(part) => { value = value * 16u32 + part }, none => { valid = false } }
-                index += 1
-            }
-            if !valid || value > 0x10ffffu32 || (value >= 0xd800u32 && value <= 0xdfffu32) {
-                diagnostics.report(Phase.Lex, span, "invalid Unicode scalar escape")
-                return
-            }
-            index = close + 1
+            if unicode_escape(literal, end, mut index, span, mut diagnostics).is_none() { return }
         } else { diagnostics.report(Phase.Lex, span, "invalid text escape"); return }
     }
 }

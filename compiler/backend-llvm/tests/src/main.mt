@@ -1,9 +1,9 @@
 import alloc.vec.{ List, from_array }
-import mettle_backend_llvm.{ LinkError, OverflowChecks, emit_ir, link_executable }
+import mettle_backend_llvm.{ CallerSite, LinkError, OverflowChecks, emit_ir, link_executable }
 import mettle_foundation.Span
-import mettle_ir.{ Arithmetic, Block, Comparison, Edge, Function, FunctionId, Instruction, Module,
+import mettle_ir.{ Arithmetic, Block, Comparison, Edge, Enumeration, Function, FunctionId, Instruction, Module, Product,
     Operation, Program, Terminator, verify }
-import mettle_types.Scalar
+import mettle_types.{ DataType, InlineHint, ProductId, Scalar, ScalarArray }
 import std.env
 import std.ffi.os_str_from_text
 import std.io
@@ -46,6 +46,7 @@ fn main(): i32 {
     if case.same(os_str_from_text("rem-min")) { return arithmetic(Arithmetic.Remainder, -2147483648, -1, checks) }
     if case.same(os_str_from_text("safe")) { return cross_module_checked(checks) }
     if case.same(os_str_from_text("cfg")) { return guarded_join(checks) }
+    if case.same(os_str_from_text("product-storage")) { return product_storage(checks) }
     1
 }
 
@@ -55,8 +56,60 @@ fn cross_module_checked(checks: OverflowChecks): i32 { emit_cross_module(5, -28,
 
 fn straight_line(take parameters: List<Scalar>, result: Scalar,
     take instructions: List<Instruction>, returned: usize, span: Span): Function {
-    Function(take parameters, result,
-        from_array([Block(List<Scalar>(), take instructions, Terminator.Return(returned), span)]), span)
+    var types = List<DataType>()
+    for parameter in take parameters { types.push(DataType.Scalar(parameter)) }
+    Function(take types, DataType.Scalar(result),
+        from_array([Block(List<DataType>(), take instructions, Terminator.Return(returned), span)]), span, InlineHint.Default, false, false, none, none, none,
+        List<mettle_ir.OwnedRoot>())
+}
+
+fn product_storage(checks: OverflowChecks): i32 {
+    let span = Span(1, 0, 1)
+    let id = ProductId(0usize, 0usize)
+    let array = ScalarArray(Scalar.I32, 2usize)
+    let fields = from_array([DataType.Array(array), DataType.Scalar(Scalar.I32)])
+    let products = from_array([present(Product(take fields, span, false, none, true, none))])
+    let make_blocks = from_array([
+        Block(List<DataType>(), from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.Parameter(1usize), span),
+            Instruction(Operation.RepeatArray(array, 0usize), span),
+            Instruction(Operation.InitializeResultField(id, 0usize, 2usize), span),
+            Instruction(Operation.Compare(Comparison.Greater, Scalar.I32, 1usize, 0usize), span)
+        ]), Terminator.Branch(4usize, Edge(1usize, List<usize>()), Edge(2usize, from_array([1usize]))), span),
+        Block(List<DataType>(), from_array([
+            Instruction(Operation.ReadResultField(id, 0usize), span),
+            Instruction(Operation.Integer(Scalar.Usize, 1u128), span),
+            Instruction(Operation.IndexArray(array, 0usize, 1usize, Scalar.Usize), span),
+            Instruction(Operation.LoadStorage(2usize), span),
+            Instruction(Operation.InitializeResultField(id, 1usize, 3usize), span),
+            Instruction(Operation.FinishResult, span)
+        ]), Terminator.Return(5usize), span),
+        Block(from_array([DataType.Scalar(Scalar.I32)]), from_array([
+            Instruction(Operation.InitializeResultField(id, 1usize, 0usize), span),
+            Instruction(Operation.FinishResult, span)
+        ]), Terminator.Return(2usize), span)
+    ])
+    let make = Function(from_array([DataType.Scalar(Scalar.I32), DataType.Scalar(Scalar.I32)]),
+        DataType.ProductPlace(id), take make_blocks,
+        span, InlineHint.Never, false, false, none, none, none, List<mettle_ir.OwnedRoot>())
+    let instructions = from_array([
+        Instruction(Operation.Integer(Scalar.I32, 19u128), span),
+        Instruction(Operation.Integer(Scalar.I32, 100u128), span),
+        Instruction(Operation.Call(FunctionId(0usize, 1usize), from_array([0usize, 1usize])), span),
+        Instruction(Operation.Integer(Scalar.I32, 50u128), span),
+        Instruction(Operation.Integer(Scalar.I32, 23u128), span),
+        Instruction(Operation.Call(FunctionId(0usize, 1usize), from_array([3usize, 4usize])), span),
+        Instruction(Operation.ProjectStorage(id, 1usize, 2usize), span),
+        Instruction(Operation.LoadStorage(6usize), span),
+        Instruction(Operation.ProjectStorage(id, 1usize, 5usize), span),
+        Instruction(Operation.LoadStorage(8usize), span),
+        Instruction(Operation.Arithmetic(Arithmetic.Add, Scalar.I32, 7usize, 9usize), span)
+    ])
+    let entry = straight_line(List<Scalar>(), Scalar.I32, take instructions, 10usize, span)
+    let modules = from_array([Module(from_array([take entry, take make]), take products, List<Enumeration?>())])
+    write_artifact(Program(take modules, present(FunctionId(0, 0)),
+        List<mettle_types.CallableSignature>(), List<mettle_ir.StaticArray>(), List<mettle_ir.StaticStorage>()), checks)
 }
 
 fn emit_cross_module(left: i32, bias: i32, checks: OverflowChecks): i32 {
@@ -65,7 +118,7 @@ fn emit_cross_module(left: i32, bias: i32, checks: OverflowChecks): i32 {
     entry_ops.push(Instruction(Operation.Boolean(true), span))
     entry_ops.push(Instruction(Operation.Call(FunctionId(1, 0), from_array([0usize])), span))
     entry_ops.push(Instruction(Operation.Call(FunctionId(1, 1), List<usize>()), span))
-    entry_ops.push(Instruction(Operation.Integer(Scalar.I32, left as u32 as u64), span))
+    entry_ops.push(Instruction(Operation.Integer(Scalar.I32, left as u32 as u128), span))
     entry_ops.push(Instruction(Operation.Integer(Scalar.I32, 2), span))
     entry_ops.push(Instruction(Operation.Call(FunctionId(1, 2), from_array([2usize, 3, 1, 4])), span))
 
@@ -78,7 +131,7 @@ fn emit_cross_module(left: i32, bias: i32, checks: OverflowChecks): i32 {
     scalar_ops.push(Instruction(Operation.Parameter(3), span))
     scalar_ops.push(Instruction(Operation.Arithmetic(Arithmetic.Add, Scalar.I32, 0, 1), span))
     scalar_ops.push(Instruction(Operation.Arithmetic(Arithmetic.Multiply, Scalar.I32, 2, 1), span))
-    scalar_ops.push(Instruction(Operation.Integer(Scalar.I32, bias as u32 as u64), span))
+    scalar_ops.push(Instruction(Operation.Integer(Scalar.I32, bias as u32 as u128), span))
     scalar_ops.push(Instruction(Operation.Arithmetic(Arithmetic.Subtract, Scalar.I32, 3, 4), span))
 
     var entry = List<Function>()
@@ -89,15 +142,16 @@ fn emit_cross_module(left: i32, bias: i32, checks: OverflowChecks): i32 {
     helpers.push(straight_line(from_array([Scalar.Unit, Scalar.I32, Scalar.Bool, Scalar.I32]),
         Scalar.I32, take scalar_ops, 5, span))
     var modules = List<Module>()
-    modules.push(Module(take entry))
-    modules.push(Module(take helpers))
+    modules.push(Module(take entry, List<Product?>(), List<Enumeration?>()))
+    modules.push(Module(take helpers, List<Product?>(), List<Enumeration?>()))
 
-    write_artifact(Program(take modules, present(FunctionId(0, 0))), checks)
+    write_artifact(Program(take modules, present(FunctionId(0, 0)),
+        List<mettle_types.CallableSignature>(), List<mettle_ir.StaticArray>(), List<mettle_ir.StaticStorage>()), checks)
 }
 
 fn write_artifact(take input: Program, checks: OverflowChecks): i32 {
     let program = (capture verify(take input)).or_panic()
-    let artifact = (capture emit_ir(program, checks)).or_panic()
+    let artifact = (capture emit_ir(program, checks, List<List<u8>>(), List<CallerSite>())).or_panic()
     var stdout = io.stdout()
     (capture stdout.write_all(artifact.as_bytes())).or_panic();
     (capture stdout.flush()).or_panic();
@@ -107,8 +161,8 @@ fn write_artifact(take input: Program, checks: OverflowChecks): i32 {
 fn arithmetic(operation: Arithmetic, left: i32, right: i32, checks: OverflowChecks): i32 {
     let span = Span(1, 0, 1)
     var entry_ops = List<Instruction>()
-    entry_ops.push(Instruction(Operation.Integer(Scalar.I32, left as u32 as u64), span))
-    entry_ops.push(Instruction(Operation.Integer(Scalar.I32, right as u32 as u64), span))
+    entry_ops.push(Instruction(Operation.Integer(Scalar.I32, left as u32 as u128), span))
+    entry_ops.push(Instruction(Operation.Integer(Scalar.I32, right as u32 as u128), span))
     entry_ops.push(Instruction(Operation.Call(FunctionId(1, 0), from_array([0usize, 1])), span))
     var helper_ops = List<Instruction>()
     helper_ops.push(Instruction(Operation.Parameter(0), span))
@@ -126,13 +180,14 @@ fn arithmetic(operation: Arithmetic, left: i32, right: i32, checks: OverflowChec
     entries.push(straight_line(List<Scalar>(), Scalar.I32, take entry_ops, 2, span))
     var helpers = List<Function>()
     helpers.push(straight_line(from_array([Scalar.I32, Scalar.I32]), Scalar.I32, take helper_ops, returned, span))
-    write_artifact(Program(from_array([Module(take entries), Module(take helpers)]),
-        present(FunctionId(0, 0))), checks)
+    write_artifact(Program(from_array([Module(take entries, List<Product?>(), List<Enumeration?>()),
+        Module(take helpers, List<Product?>(), List<Enumeration?>())]),
+        present(FunctionId(0, 0)), List<mettle_types.CallableSignature>(), List<mettle_ir.StaticArray>(), List<mettle_ir.StaticStorage>()), checks)
 }
 
 fn guarded_join(checks: OverflowChecks): i32 {
     let span = Span(1, 0, 1)
-    let start = Block(List<Scalar>(), from_array([
+    let start = Block(List<DataType>(), from_array([
         Instruction(Operation.Boolean(false), span),
         Instruction(Operation.Boolean(true), span),
         Instruction(Operation.Compare(Comparison.Less, Scalar.Bool, 0, 1), span),
@@ -140,22 +195,23 @@ fn guarded_join(checks: OverflowChecks): i32 {
         Instruction(Operation.Integer(Scalar.I32, 43), span),
         Instruction(Operation.Unit, span)
     ]), Terminator.Branch(2, Edge(1, from_array([3usize, 5])), Edge(2, from_array([4usize, 5]))), span)
-    let guarded = Block(from_array([Scalar.I32, Scalar.Unit]), from_array([
+    let guarded = Block(from_array([DataType.Scalar(Scalar.I32), DataType.Scalar(Scalar.Unit)]), from_array([
         Instruction(Operation.Integer(Scalar.I32, 2), span),
         Instruction(Operation.Arithmetic(Arithmetic.Add, Scalar.I32, 0, 2), span),
         Instruction(Operation.Integer(Scalar.I32, 1), span),
         Instruction(Operation.Arithmetic(Arithmetic.Divide, Scalar.I32, 3, 4), span),
         Instruction(Operation.Compare(Comparison.GreaterEqual, Scalar.Unit, 1, 1), span)
     ]), Terminator.Branch(6, Edge(3, from_array([5usize, 1])), Edge(2, from_array([0usize, 1]))), span)
-    let alternate = Block(from_array([Scalar.I32, Scalar.Unit]), List<Instruction>(),
+    let alternate = Block(from_array([DataType.Scalar(Scalar.I32), DataType.Scalar(Scalar.Unit)]), List<Instruction>(),
         Terminator.Jump(Edge(3, from_array([0usize, 1]))), span)
-    let junction = Block(from_array([Scalar.I32, Scalar.Unit]), from_array([
+    let junction = Block(from_array([DataType.Scalar(Scalar.I32), DataType.Scalar(Scalar.Unit)]), from_array([
         Instruction(Operation.Integer(Scalar.I32, 42), span),
         Instruction(Operation.Compare(Comparison.Less, Scalar.I32, 0, 2), span)
     ]), Terminator.Branch(3, Edge(1, from_array([0usize, 1])), Edge(4, from_array([0usize]))), span)
-    let exit = Block(from_array([Scalar.I32]), List<Instruction>(), Terminator.Return(0), span)
-    let function = Function(List<Scalar>(), Scalar.I32,
-        from_array([take start, take guarded, take alternate, take junction, take exit]), span)
-    write_artifact(Program(from_array([Module(from_array([take function]))]),
-        present(FunctionId(0, 0))), checks)
+    let exit = Block(from_array([DataType.Scalar(Scalar.I32)]), List<Instruction>(), Terminator.Return(0), span)
+    let function = Function(List<DataType>(), DataType.Scalar(Scalar.I32),
+        from_array([take start, take guarded, take alternate, take junction, take exit]), span, InlineHint.Default, false, false, none, none, none,
+        List<mettle_ir.OwnedRoot>())
+    write_artifact(Program(from_array([Module(from_array([take function]), List<Product?>(), List<Enumeration?>())]),
+        present(FunctionId(0, 0)), List<mettle_types.CallableSignature>(), List<mettle_ir.StaticArray>(), List<mettle_ir.StaticStorage>()), checks)
 }

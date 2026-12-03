@@ -120,7 +120,8 @@ pub fn matches(read requirement: Text, read candidate: Version): bool? {
         let count = p.components
         let order = compare(candidate, p.version)
         let before = before_release(candidate, next_prefix(core, count))
-        if !p.version.pre.is_empty() && compare_core(candidate.core, core) == 0 { prerelease = true }
+        let tagged_bound = !p.version.pre.is_empty() && (count == 3 || (op != ">" && op != "<=" && op != "="))
+        if tagged_bound && compare_core(candidate.core, core) == 0 { prerelease = true }
         if count == 0 && (op == "<" || op == ">" || op == "<=") { return none }
         let holds = if op == ">=" { order >= 0 }
             else if op == ">" { if count == 3 { order > 0 } else { !before } }
@@ -150,5 +151,7 @@ fn requirement_boundaries(): Unit {
     assert(matches("^0.1", next) == present(false), "incompatible minor release was accepted")
     assert(matches(">=0.1", prerelease) == present(false), "unrequested prerelease was accepted")
     assert(matches(">=0.2.0-rc.2, <0.2.0", prerelease) == present(true), "numeric prerelease order is incorrect")
+    let wildcard_candidate = parse("0.2.0-rc.1").or_panic()
+    assert(matches("=0.2.*-rc.1", wildcard_candidate) == present(false), "a partial equality qualified a prerelease")
     assert(matches("*,", release).is_none(), "empty comparator was accepted")
 }

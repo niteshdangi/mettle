@@ -8,7 +8,7 @@ import std.io.Reader
 import std.path.{ Path, PathBuf, new_path_buf }
 import super.data.{ Data, Range, parse }
 
-pub copy enum PackagePhase { Manifest, Package, Lock, Io }
+pub copy enum PackagePhase { Manifest, Package, Lock, Io, Feature }
 pub type PackageError {
     pub path: PathBuf
     pub begin: u32

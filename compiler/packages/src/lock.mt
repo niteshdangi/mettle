@@ -6,12 +6,12 @@ import core.text.Text
 import std.{ env, fs, io, process }
 import std.io.Writer
 import std.macros.format
-import std.path.Path
-import super.checksum.{ hash_tree, hash_legacy_tree }
+import std.path.{ Path, PathBuf }
+import super.checksum.{ LOCK_STAGING_DIRECTORY, hash_tree, hash_legacy_tree }
 import super.data.{ Data, DataError, Kind, Range }
 import super.graph.{ PackageGraph, ResolveOptions, resolve_locked, resolve_with }
 import super.inputs.{ PackageError, PackagePhase, error_at, io_result, read_data }
-import super.sha256.hex_digit
+import super.sha256.{ Sha256, hex_digit }
 import super.version
 
 type LockedPackage {
@@ -27,6 +27,20 @@ type LockedPackage {
 }
 
 pub type Lock { version: u32; packages: List<LockedPackage>; indices: Map<String, usize> }
+
+pub fn git_commit(read previous: Lock?, read name: Text, read prefix: Text, read selector: Text): String {
+    if let present(lock) = previous {
+        for package in lock.packages.as_slice() {
+            if package.name.as_text() != name { continue }
+            if let present(commit) = package.source.as_text().strip_prefix(read prefix) {
+                for recorded in package.git_selectors.as_slice() {
+                    if recorded.as_text() == selector { return from_text(commit) }
+                }
+            }
+        }
+    }
+    new()
+}
 
 pub fn preferred(read previous: Lock?): Map<String, List<version.Version>> {
     var versions = Map<String, List<version.Version>>()
@@ -146,17 +160,26 @@ pub fn load(read path: Path, locked: bool): Lock? throws PackageError {
 
 fn fresh(read graph: PackageGraph): Lock throws PackageError {
     var packages = List<LockedPackage>()
+    var checksums = Map<PathBuf, String>()
     for package in graph.packages.as_slice() {
-        let checksum = if package.source.as_text() == "root" { new() } else { try hash_tree(package.directory.as_path()) }
+        let checksum = if package.source.as_text() == "root" { new() }
+            else if let present(previous) = checksums.get(package.directory) { from_text(previous.as_text()) }
+            else {
+                let digest = try hash_tree(package.directory.as_path())
+                let _ = checksums.insert(package.directory.to_path_buf(), from_text(digest.as_text()))
+                take digest
+            }
         var features = List<String>()
         for feature in package.features.as_slice() { features.push(from_text(feature.as_text())) }
         var dependencies = List<String>()
         for edge in package.dependencies.as_slice() {
             dependencies.push(from_text(graph.packages[edge.package].identity.as_text()))
         }
+        var selectors = List<String>()
+        for selector in package.git_selectors.as_slice() { selectors.push(from_text(selector.as_text())) }
         packages.push(LockedPackage(from_text(package.name.as_text()), from_text(package.version.as_text()),
             from_text(package.identity.as_text()), from_text(package.source.as_text()), take checksum,
-            take features, take dependencies, List<String>(), Range(0, 0)))
+            take features, take dependencies, take selectors, Range(0, 0)))
     }
     {
         var entries = packages.as_mut_slice()
@@ -293,13 +316,15 @@ fn changes(read old: Lock, read current: Lock, read path: Path): PackageError {
             let after = describe_list(now.dependencies)
             detail.push_str(format(f"; package '{name}' dependencies change from {before} to {after}").as_text())
         }
-        if !then.git_selectors.is_empty() {
+        let different_selectors = then.git_selectors.as_slice() != now.git_selectors.as_slice()
+        if different_selectors {
             let before = describe_list(then.git_selectors)
-            detail.push_str(format(f"; package '{name}' Git selectors change from {before} to []").as_text())
+            let after = describe_list(now.git_selectors)
+            detail.push_str(format(f"; package '{name}' Git selectors change from {before} to {after}").as_text())
         }
         if span.is_none() && (then.name.as_text() != name || then.version.as_text() != version ||
             then.source.as_text() != now.source.as_text() || then.checksum.as_text() != now.checksum.as_text() ||
-            different_features || different_dependencies || !then.git_selectors.is_empty()) {
+            different_features || different_dependencies || different_selectors) {
             span = present(then.span)
         }
     }
@@ -323,6 +348,16 @@ fn stage_and_replace(take file: fs.File, read content: Text, read temporary: Pat
 
 fn publish(read root: Path, read path: Path, read content: Text): Unit throws PackageError {
     let start = Range(0, 0)
+    let staging = root.join(LOCK_STAGING_DIRECTORY)
+    if let failure(issue) = capture fs.create_dir(staging) {
+        if !issue.kind().is(io.ErrorKind.AlreadyExists) {
+            throw error_at(path, start, issue.message(), PackagePhase.Io)
+        }
+        let metadata = try io_result(take capture fs.symlink_metadata(staging), path, start, PackagePhase.Io)
+        if !metadata.is_dir() {
+            throw error_at(path, start, from_text("lock staging path is not a directory"), PackagePhase.Io)
+        }
+    }
     let pid = process.id()
     var nonce = 0u64
     var options = fs.open_options()
@@ -331,7 +366,7 @@ fn publish(read root: Path, read path: Path, read content: Text): Unit throws Pa
     options.set_mode(384u32)
     loop {
         let name = format(f"lock.mettle.tmp.{pid}.{nonce}")
-        let temporary = root.join(name.as_text())
+        let temporary = staging.join(name.as_text())
         let file = match take capture options.open(temporary) {
             success(handle) => take handle,
             failure(issue) => {
@@ -361,13 +396,14 @@ fn publish(read root: Path, read path: Path, read content: Text): Unit throws Pa
     }
 }
 
-pub fn reconcile(read graph: PackageGraph, read root: Path, read path: Path, take previous: Lock?, locked: bool): Unit throws PackageError {
+pub fn reconcile(read graph: PackageGraph, read root: Path, read path: Path, take previous: Lock?, locked: bool,
+        read entry: Text): String throws PackageError {
     let current = try fresh(graph)
     let text = serialize(current)
     if let present(old) = previous {
         for now in current.packages.as_slice() {
             let source = now.source.as_text()
-            if !source.starts_with("registry+") { continue }
+            if !source.starts_with("registry+") && !source.starts_with("git+") { continue }
             let id = now.id.as_text()
             let present(index) = old.indices.get(id) else { continue }
             let then = read old.packages[*index]
@@ -390,10 +426,18 @@ pub fn reconcile(read graph: PackageGraph, read root: Path, read path: Path, tak
             throw error_at(path, then.span, format(f"checksum mismatch for immutable package '{name}' {release}: the lock records {before} but its sources hash to {after}; either the package or lock.mettle was altered"), PackagePhase.Lock)
         }
         let old_text = serialize(old)
-        if old_text.as_text() == text.as_text() { return }
-        if locked { throw changes(old, current, path) }
-    }
-    try publish(root, path, text.as_text())
+        if old_text.as_text() != text.as_text() {
+            if locked { throw changes(old, current, path) }
+            try publish(root, path, text.as_text())
+        }
+    } else { try publish(root, path, text.as_text()) }
+    var hash = Sha256()
+    hash.update(text.as_bytes())
+    hash.update("\ntarget=".as_bytes())
+    hash.update(entry.as_bytes())
+    let digest = hash.finish()
+    let value = digest.as_text()
+    format(f"sha256:{value}")
 }
 
 @test
@@ -401,6 +445,39 @@ fn bootstrap_path_lock(): Unit throws PackageError {
     let graph = try resolve_locked(std.path.path_from_text("compiler/packages"), "main", true)
     assert(graph.packages[0].identity.as_text() == "mettle-packages@0.1.0|root|target", "root identity differs from bootstrap")
     assert(graph.packages[1].identity.as_text() == "mettle-foundation@0.1.0|path+../foundation|target", "path identity differs from bootstrap")
+}
+
+fn target_details(read root: Path): Unit throws PackageError {
+    let start = Range(0, 0)
+    let manifest = root.join("package.mettle")
+    let program = root.join("program.mt")
+    try io_result(capture fs.write(program, "fn main(): i32 { 0 }\n".as_bytes()), root, start, PackagePhase.Io)
+    let declarations = "name: \"fixture\"\nversion: \"0.1.0\"\nmettle-version: \"1.0.0\"\nentry {\n    main { path: \"program.mt\", emit: [\"ir\", \"llvm\"] }\n    other: \"program.mt\"\n}\n"
+    try io_result(capture fs.write(manifest, declarations.as_bytes()), root, start, PackagePhase.Io)
+    var options = ResolveOptions()
+    match take capture resolve_with(root, "main", options) {
+        success(_) => assert(false, "an older compiler resolved the package"),
+        failure(issue) => assert((issue.phase as u32) == (PackagePhase.Feature as u32) &&
+            issue.message.as_text() == "package 'fixture' requires Mettle 1.0.0 or newer; running compiler is 0.0.0",
+            "wrong minimum compiler version diagnostic")
+    }
+    options.compiler_version = from_text("1.0.0")
+    let plan = try resolve_with(root, "main", options)
+    assert(plan.emits.len() == 2 && plan.emits[0].as_text() == "ir" && plan.emits[1].as_text() == "llvm",
+        "the selected target lost its advertised output formats")
+    options.locked = true
+    let second = try resolve_with(root, "other", options)
+    assert(second.emits.len() == 1 && second.emits[0].as_text() == "executable", "the named target lost its default output")
+    let present(first_key) = plan.fingerprint else { panic("missing package plan fingerprint") }
+    let present(second_key) = second.fingerprint else { panic("missing alternate target fingerprint") }
+    assert(first_key.as_text() == "sha256:89a88093e6ab08b210561f6f1f4062732237b322be709a93a5442e78de0c2a26" &&
+        second_key.as_text() == "sha256:df603e9d9cb44b006df7ef067fbb4e3a39d1078370ce07ef50a8c6a7314faefb",
+        "target fingerprints differ from the frozen package planner")
+}
+
+@test
+fn selected_target_uses_emits_and_minimum_version(): Unit throws PackageError {
+    try with_fixture("target-details", target_details)
 }
 
 fn require_lock_failure(read root: Path, read reason: Text): Unit {
@@ -441,7 +518,14 @@ fn migration_fixture(read root: Path): Unit throws PackageError {
     let _ = try resolve_locked(app.as_path(), "main", false)
     let migrated = try io_result(take capture fs.read_to_string(path), root, start, PackagePhase.Io)
     assert(migrated.as_text() == initial.as_text(), "version 2 did not migrate to the bootstrap layout")
-    let extra = root.join("units/data.txt")
+    let staging = root.join("units/nested/.mettle-lock-stage")
+    try io_result(take capture fs.create_dir_all(staging), root, start, PackagePhase.Io)
+    let staged = staging.join("lock.mettle.tmp.repro")
+    try io_result(take capture fs.write(staged, "unpublished lock".as_bytes()), root, start, PackagePhase.Io)
+    let _ = try resolve_locked(app.as_path(), "main", true)
+    try io_result(take capture fs.remove_file(staged), root, start, PackagePhase.Io)
+    let _ = try resolve_locked(app.as_path(), "main", true)
+    let extra = root.join("units/nested/lock.mettle.tmp.repro")
     try io_result(take capture fs.write(extra, "new input".as_bytes()), root, start, PackagePhase.Io)
     require_lock_failure(app.as_path(), "package 'units' content changed")
     let unchanged = try io_result(take capture fs.read_to_string(path), root, start, PackagePhase.Io)
@@ -724,4 +808,104 @@ fn host_script_plan_is_dependency_first(): Unit throws PackageError {
     let scripts = read graph.build_scripts
     assert(scripts.len() == 2 && scripts[1].package == 0 && graph.packages[scripts[0].package].is_host,
         "host dependency script must precede the root script")
+}
+
+fn fixture_git(read repository: Path, read operation: Text, read argument: Text, read value: Text = ""): Unit throws PackageError {
+    var git = process.command_text("git")
+    git.current_dir(repository)
+    for option in ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"] {
+        git.arg_text(option)
+    }
+    git.arg_text(operation)
+    git.arg_text(argument)
+    if !value.is_empty() { git.arg_text(value) }
+    let output = try io_result(take capture git.output(), repository, Range(0, 0), PackagePhase.Package)
+    if !output.status.succeeded() {
+        let detail = alloc.string.from_utf8_lossy(output.stderr.as_slice())
+        let message = detail.as_text()
+        throw error_at(repository, Range(0, 0), format(f"fixture git command failed: {message}"), PackagePhase.Package)
+    }
+}
+
+fn require_git_failure(read app: Path, read options: ResolveOptions, read reason: Text): Unit {
+    match take capture resolve_with(app, "main", options) {
+        success(_) => assert(false, "Git resolution should have failed"),
+        failure(issue) => assert(issue.message.as_text().find(read reason).is_present(), "wrong Git resolution error")
+    }
+}
+
+fn git_fixture(read root: Path): Unit throws PackageError {
+    let start = Range(0, 0)
+    let fixture = std.path.path_from_text("tests/packages/driver-contracts/git-script")
+    for relative in ["app/package.mettle", "app/src/main.mt", "repository/package.mettle", "repository/src/main.mt",
+            "repository/build.mt", "repository/macros/git_value.mt", "repository/nested/helper/package.mettle",
+            "repository/nested/helper/src/main.mt", "repository/nested/helper/build.mt", "repository/spec.txt"] {
+        try fixture_file(root, fixture, relative)
+    }
+    let repository = root.join("repository")
+    let directory = repository.as_path()
+    let repository_manifest = repository.join("package.mettle")
+    let text = try io_result(take capture fs.read_to_string(repository_manifest), root, start, PackagePhase.Io)
+    let (before, after) = text.as_text().split_once("    outside { path: \"../outside\" }\n").or_panic()
+    var input = from_text(before)
+    input.push_str(after)
+    try io_result(take capture fs.write(repository_manifest, input.as_bytes()), root, start, PackagePhase.Io)
+    try fixture_git(directory, "init", "-b", "main")
+    try fixture_git(directory, "config", "user.name", "Mettle fixture")
+    try fixture_git(directory, "config", "user.email", "fixture@example.invalid")
+    try fixture_git(directory, "add", ".")
+    try fixture_git(directory, "commit", "-m", "first fixture revision")
+    try fixture_git(directory, "tag", "first")
+
+    let app = root.join("app")
+    let manifest = app.join("package.mettle")
+    let template = try io_result(take capture fs.read_to_string(manifest), root, start, PackagePhase.Io)
+    let (before, after) = template.as_text().split_once("__GIT_URL__").or_panic()
+    let url = repository.to_str().or_panic()
+    let quoted = format(f"{before}{url}{after}")
+    try io_result(take capture fs.write(manifest, quoted.as_bytes()), root, start, PackagePhase.Io)
+    var options = ResolveOptions()
+    options.cache_dir = present(root.join("cache"))
+    options.offline = true
+    require_git_failure(app.as_path(), options, "offline mode has no cached repository")
+    options.offline = false
+    let graph = try resolve_with(app.as_path(), "main", options)
+    let package = read graph.packages[graph.packages[0].dependencies[0].package]
+    let provenance = package.source.as_text()
+    assert(package.git_selectors.len() == 1 && package.git_selectors[0].as_text() == "branch=main", "branch selector was not tracked")
+    let expected = format(f"path+{provenance}/nested/helper")
+    assert(package.dependencies.len() == 2 && graph.packages[package.dependencies[0].package].source.as_text() == expected.as_text() &&
+        graph.packages[package.dependencies[1].package].source.as_text() == expected.as_text(), "nested host/target Git path depends on the cache location")
+    let origin = graph.git_origin(package.dependencies[0].package).or_panic()
+    let (_, commit) = provenance.rsplit_once("#").or_panic()
+    assert(origin.directory.as_path() == package.directory.as_path() && origin.commit.as_text() == commit &&
+        origin.source.as_text() == provenance, "nested package lost the owning Git checkout")
+    let lockfile = app.join("lock.mettle")
+    let initial = try io_result(take capture fs.read_to_string(lockfile), root, start, PackagePhase.Io)
+    assert(initial.as_text().find("git_selectors: [\"branch=main\"]").is_present(), "lock omitted Git selector provenance")
+
+    try io_result(take capture fs.write(repository.join("spec.txt"), "second revision".as_bytes()), root, start, PackagePhase.Io)
+    try fixture_git(directory, "add", "spec.txt")
+    try fixture_git(directory, "commit", "-m", "second fixture revision")
+    options.locked = true
+    require_git_failure(app.as_path(), options, "--locked forbids changing it")
+    options.offline = true
+    let frozen = try resolve_with(app.as_path(), "main", options)
+    assert(frozen.packages[frozen.packages[0].dependencies[0].package].source.as_text() == provenance,
+        "offline resolution used the updated branch rather than its locked commit")
+
+    let (before, after) = quoted.as_text().split_once("branch: \"main\"").or_panic()
+    let changed = format(f"{before}tag: \"first\"{after}")
+    try io_result(take capture fs.write(manifest, changed.as_bytes()), root, start, PackagePhase.Io)
+    require_git_failure(app.as_path(), options, "Git selectors change from [branch=main] to [tag=first]")
+    try io_result(take capture fs.write(manifest, quoted.as_bytes()), root, start, PackagePhase.Io)
+    try io_result(take capture fs.write(package.directory.join("untracked.txt"), "dirty".as_bytes()), root, start, PackagePhase.Io)
+    require_git_failure(app.as_path(), options, "cached checkout contains modified or untracked files")
+    let unchanged = try io_result(take capture fs.read_to_string(lockfile), root, start, PackagePhase.Io)
+    assert(unchanged.as_text() == initial.as_text(), "Git errors altered the lock")
+}
+
+@test
+fn git_revisions_lock_provenance_and_never_fetch_offline(): Unit throws PackageError {
+    try with_fixture("git", git_fixture)
 }

@@ -2,6 +2,7 @@ name: "mettle-driver"
 version: "0.1.0"
 dependencies {
     "mettle-backend-llvm": "../backend-llvm"
+    "mettle-editor": "../editor"
     "mettle-foundation": "../foundation"
     "mettle-packages": "../packages"
     "mettle-pipeline": "../pipeline"

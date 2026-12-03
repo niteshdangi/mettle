@@ -498,6 +498,18 @@ def lock_publication_isolated():
     invoke(["check", app])
     assert sentinel.read_bytes() == b"preserve another writer's output"
     expected = lock_of(app)
+    dependency = app.parent / "mathlib"
+    staging = dependency / ".mettle-lock-stage"
+    staging.mkdir(exist_ok=True)
+    staged = staging / "lock.mettle.tmp.repro"
+    staged.write_text("unpublished lock")
+    invoke(["check", app, "--locked"])
+    staged.unlink()
+    invoke(["check", app, "--locked"])
+    user_input = dependency / staged.name
+    user_input.write_text("ordinary package input")
+    invoke(["check", app, "--locked"], 1, "content changed")
+    user_input.unlink()
     (app / "lock.mettle").unlink()
     environment = {**os.environ, "METTLE_CACHE_DIR": str(evidence / "cache")}
     commands = [subprocess.Popen([str(mettle), "check", str(app)], env=environment,

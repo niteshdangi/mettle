@@ -539,10 +539,12 @@ member separators never change a function body's tail expression.
 Adjacent non-brace-terminated declarations/members require SEP or their explicit
 terminator; repetition in the list productions does not waive this separator rule.
 Generic type/const defaults may refer only to earlier parameters. Required
-parameters cannot follow defaulted parameters; region parameters precede the
-type/const parameters. Defaults select omitted arguments, not additional
-ownership permissions. Associated-type where clauses constrain each family
-instantiation and remain obligations on its definition and use.
+parameters cannot follow defaulted parameters. Region parameters may appear
+among type/const parameters. Nominal type applications follow declaration
+order; function applications bind region arguments and other generic
+arguments in their respective relative orders. Defaults select omitted
+arguments, not additional ownership permissions. Associated-type where clauses
+constrain each family instantiation and remain obligations on its definition and use.
 Default arguments and destructuring are disallowed on foreign declarations;
 varargs require at least one named fixed parameter and a compatible C ABI.
 Foreign definitions may name their final variadic cursor `args: ...`; it is not

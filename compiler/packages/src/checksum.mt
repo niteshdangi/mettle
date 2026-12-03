@@ -10,6 +10,8 @@ import super.sha256.Sha256
 import super.inputs.{ PackageError, PackagePhase, error_at, io_result }
 import super.data.Range
 
+pub const LOCK_STAGING_DIRECTORY: read Text from static = ".mettle-lock-stage"
+
 type SourceLink { relative: PathBuf; target: PathBuf }
 
 fn under(read root: Path, read path: Path): PathBuf throws PackageError {
@@ -47,6 +49,7 @@ fn hash(read root: Path, legacy: bool): String throws PackageError {
         let name = entry.file_name()
         let basename = name.as_os_str()
         let kind = try io_result(take capture entry.file_type(), location, start, PackagePhase.Package)
+        if kind.is_dir() && basename.same(os_str_from_text(LOCK_STAGING_DIRECTORY)) { continue }
         let linked = kind.is_symlink()
         let resolved = if linked && !legacy {
             let canonical = try io_result(take capture fs.canonicalize(location), location, start, PackagePhase.Package)

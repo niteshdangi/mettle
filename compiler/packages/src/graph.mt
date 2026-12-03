@@ -8,9 +8,11 @@ import std.{ fs, io }
 import std.macros.format
 import std.path.{ Path, PathBuf }
 import super.data.Range
+import super.git
 import super.inputs.{ PackageError, PackagePhase, error_at, io_result, read_data, relative_to }
 import super.lock
-import super.manifest.{ Manifest, Dependency, FeatureAction, Program, MacroDecl, decode }
+import super.manifest.{ Manifest, MinimumVersion, Dependency, FeatureAction, Program, MacroDecl, decode }
+import super.sha256.Sha256
 import super.version
 
 pub type DependencyEdge { pub name: String; pub package: usize; pub is_host: bool; span: Range }
@@ -25,13 +27,18 @@ pub type ResolvedPackage {
     pub is_host: bool
     pub dependencies: List<DependencyEdge>
     pub features: List<String>
+    pub git_selectors: List<String>
 }
 pub type PlannedScript { pub package: usize; pub source: PathBuf }
 pub type PlannedMacro { pub package: usize; pub name: String; pub source: PathBuf; pub api: u32 }
+pub type GitOrigin { pub directory: PathBuf; pub commit: String; pub source: String }
 pub type PackageGraph {
     pub packages: List<ResolvedPackage>
     pub build_scripts: List<PlannedScript>
     pub macros: List<PlannedMacro>
+    pub emits: List<String>
+    pub fingerprint: String?
+    git_roots: List<usize>
 }
 
 pub type ResolveOptions {
@@ -40,6 +47,9 @@ pub type ResolveOptions {
     pub locked: bool
     pub registries: List<PathBuf>
     pub include_dev: bool
+    pub offline: bool
+    pub cache_dir: PathBuf?
+    pub compiler_version: String
 }
 
 extend ResolveOptions {
@@ -49,13 +59,55 @@ extend ResolveOptions {
         self.locked = false
         self.registries = List<PathBuf>()
         self.include_dev = false
+        self.offline = false
+        self.cache_dir = none
+        self.compiler_version = from_text("0.0.0")
+    }
+}
+
+extend ResolvedPackage {
+    pub fn module_root(): String {
+        var hash = Sha256()
+        hash.update(self.identity.as_bytes())
+        let digest = hash.finish()
+        var name = from_text("mettle_pkg_")
+        for ch in self.name.as_text().chars() { name.push(if ch == '-' { '_' } else { ch }) }
+        name.push('_')
+        for ch in self.version.as_text().chars() {
+            name.push(if ch == '-' || ch == '+' || ch == '.' { '_' } else { ch })
+        }
+        name.push('_')
+        name.push_str(digest.as_text())
+        name
+    }
+}
+
+extend PackageGraph {
+    pub fn git_origin(package: usize): GitOrigin? {
+        let directory = self.packages[package].directory.as_path()
+        var best: usize? = none
+        var length = 0usize
+        for index in self.git_roots.as_slice() {
+            let candidate = read self.packages[index]
+            let root = candidate.directory.as_path()
+            if root.as_bytes().len() > length && directory.starts_with(root) {
+                best = present(index)
+                length = root.as_bytes().len()
+            }
+        }
+        let present(index) = best else { return none }
+        let origin = read self.packages[index]
+        let source = origin.source.as_text()
+        let (_, commit) = source.rsplit_once("#").or_panic()
+        present(GitOrigin(origin.directory.to_path_buf(), from_text(commit), from_text(source)))
     }
 }
 
 copy type Frame { index: usize; next: usize }
-type SelectedEntry { path: PathBuf?; is_library: bool }
+type SelectedEntry { path: PathBuf?; is_library: bool; emits: List<String> }
 type PackageFeatures {
     version: version.Version
+    minimum_version: MinimumVersion?
     dependencies: List<Dependency>
     selected: List<usize?>
     actions: Map<String, List<FeatureAction>>
@@ -76,6 +128,8 @@ type Solver {
     targets: List<PackageFeatures>
     target_paths: Map<PathBuf, usize>
     host_paths: Map<PathBuf, usize>
+    git_targets: Map<String, usize>
+    git_hosts: Map<String, usize>
     work: Deque<Request>
     include_dev: bool
 }
@@ -118,10 +172,14 @@ fn select_entry(read manifest: Manifest, read directory: Path, read entry: Text,
                 throw error(manifest_path.as_path(), target.span, format(f"source entry '{name}' is not a regular file"))
             }
             let canonical = try io_result(take capture fs.canonicalize(source_path), manifest_path.as_path(), target.span, PackagePhase.Package)
-            return SelectedEntry(present(take canonical), target.library)
+            var emits = List<String>()
+            if root {
+                for emit in target.emits.as_slice() { emits.push(from_text(emit.as_text())) }
+            }
+            return SelectedEntry(present(take canonical), target.library, take emits)
         }
     }
-    if !root && !manifest.macros.is_empty() { return SelectedEntry(none, false) }
+    if !root && !manifest.macros.is_empty() { return SelectedEntry(none, false, List<String>()) }
     let name = manifest.name.as_text()
     let reason = if !root { format(f"package '{name}' has no library entry") }
         else if entry.as_bytes() == "main".as_bytes() { format(f"package '{name}' has no source entry") }
@@ -164,8 +222,11 @@ fn plan(read root: Path, read entry: Text, read options: ResolveOptions, publish
     let lock_path = directory.join("lock.mettle")
     let recorded = if publish_lock { try lock.load(lock_path.as_path(), options.locked) } else { none }
     let preferred = lock.preferred(recorded)
-    let graph = try solve(directory, entry, options, preferred)
-    if publish_lock { try lock.reconcile(graph, directory, lock_path.as_path(), take recorded, options.locked) }
+    var graph = try solve(directory, entry, options, preferred, recorded)
+    if publish_lock {
+        let fingerprint = try lock.reconcile(graph, directory, lock_path.as_path(), take recorded, options.locked, entry)
+        graph.fingerprint = present(take fingerprint)
+    }
     graph
 }
 
@@ -194,10 +255,10 @@ extend Search {
 }
 
 fn solve(read directory: Path, read entry: Text, read options: ResolveOptions,
-        read preferred: Map<String, List<version.Version>>): PackageGraph throws PackageError {
+        read preferred: Map<String, List<version.Version>>, read recorded: lock.Lock?): PackageGraph throws PackageError {
     var search = Search(List<Choice>(), 0, false)
     loop {
-        match take capture attempt(directory, entry, options, preferred, mut search) {
+        match take capture attempt(directory, entry, options, preferred, recorded, mut search) {
             success(graph) => { return take graph },
             failure(issue) => {
                 if search.fatal || !search.advance() { throw take issue }
@@ -207,7 +268,7 @@ fn solve(read directory: Path, read entry: Text, read options: ResolveOptions,
 }
 
 fn attempt(read directory: Path, read entry: Text, read options: ResolveOptions,
-        read preferred: Map<String, List<version.Version>>, mut search: Search): PackageGraph throws PackageError {
+        read preferred: Map<String, List<version.Version>>, read recorded: lock.Lock?, mut search: Search): PackageGraph throws PackageError {
     let manifest = try load(directory)
     let source = try select_entry(manifest, directory, entry, true)
     var registries = List<PathBuf>()
@@ -215,8 +276,9 @@ fn attempt(read directory: Path, read entry: Text, read options: ResolveOptions,
     if let present(path) = manifest.registry { registries.push(directory.join(path.as_text())) }
     let manifest_path = directory.join("package.mettle")
     let span = manifest.span
-    var solver = Solver(PackageGraph(List<ResolvedPackage>(), List<PlannedScript>(), List<PlannedMacro>()),
-        List<PackageFeatures>(), Map<PathBuf, usize>(), Map<PathBuf, usize>(), new<Request>(), options.include_dev)
+    var solver = Solver(PackageGraph(List<ResolvedPackage>(), List<PlannedScript>(), List<PlannedMacro>(), List<String>(), none, List<usize>()),
+        List<PackageFeatures>(), Map<PathBuf, usize>(), Map<PathBuf, usize>(), Map<String, usize>(), Map<String, usize>(),
+        new<Request>(), options.include_dev)
     let _ = solver.target_paths.insert(directory.to_path_buf(), 0usize)
     let _ = solver.register(take manifest, directory.to_path_buf(), take source, from_text("root"), false)
     try solver.enable(0, feature_queue(options.features), options.default_features, manifest_path.as_path(), span)
@@ -225,13 +287,12 @@ fn attempt(read directory: Path, read entry: Text, read options: ResolveOptions,
             present(item) => take item,
             none => { break }
         }
-        try solver.resolve_edge(take request, registries, preferred, mut search)
+        try solver.resolve_edge(take request, registries, preferred, options, recorded, mut search)
     }
     let ordered = try solver.finish()
-    match take capture solver.plan_tools(ordered) {
-        success(_) => (),
-        failure(issue) => { search.fatal = true; throw take issue }
-    }
+    search.fatal = true
+    try solver.validate_versions(options.compiler_version.as_text())
+    try solver.plan_tools(ordered)
     take solver.graph
 }
 
@@ -312,6 +373,7 @@ fn enqueue_feature_edge(mut work: Deque<Request>, index: usize, slot: usize, hos
 extend Solver {
     mut fn register(take manifest: Manifest, take directory: PathBuf, take entry: SelectedEntry, take source: String, host: bool): usize {
         let index = self.graph.packages.len()
+        if index == 0 { self.graph.emits = take entry.emits }
         let name = manifest.name.as_text()
         let version_text = manifest.version_text.as_text()
         let source_text = source.as_text()
@@ -348,8 +410,8 @@ extend Solver {
         var selected = List<usize?>()
         selected.resize(dependencies.len() * 2, none)
         self.graph.packages.push(ResolvedPackage(take manifest.name, take manifest.version_text, take id, take source,
-            take directory, take entry.path, entry.is_library, host, List<DependencyEdge>(), List<String>()))
-        self.targets.push(PackageFeatures(take manifest.version, take dependencies, take selected, take manifest.features,
+            take directory, take entry.path, entry.is_library, host, List<DependencyEdge>(), List<String>(), List<String>()))
+        self.targets.push(PackageFeatures(take manifest.version, take manifest.minimum_version, take dependencies, take selected, take manifest.features,
             take manifest.implicit_features, Set<String>(), false, take manifest.build_script, take manifest.macros,
             Map<String, usize>(), Map<String, usize>()))
         index
@@ -388,7 +450,8 @@ extend Solver {
         }
     }
 
-    mut fn resolve_edge(take request: Request, read registries: List<PathBuf>, read preferred: Map<String, List<version.Version>>, mut search: Search): Unit throws PackageError {
+    mut fn resolve_edge(take request: Request, read registries: List<PathBuf>, read preferred: Map<String, List<version.Version>>,
+            read options: ResolveOptions, read recorded: lock.Lock?, mut search: Search): Unit throws PackageError {
         let owner = request.parent
         let slot = request.slot
         let host = request.host
@@ -403,6 +466,7 @@ extend Solver {
                 let name = from_text(dependency.name.as_text())
                 let defaults = dependency.default_features
                 let pending = feature_queue(dependency.features)
+                let git_selector = if let present(source) = dependency.git { present(from_text(source.selector.as_text())) } else { none }
                 let existing_edge = if host { self.targets[owner].host_aliases.get(name.as_text()) }
                     else { self.targets[owner].target_aliases.get(name.as_text()) }
                 let selected = match existing_edge {
@@ -415,8 +479,13 @@ extend Solver {
                         success(index) => index,
                         failure(issue) => { search.fatal = true; throw take issue }
                     }
+                } else if dependency.git.is_present() {
+                    match take capture self.activate_git(owner, slot, host, origin, span, options, recorded) {
+                        success(index) => index,
+                        failure(issue) => { search.fatal = true; throw take issue }
+                    }
                 } else {
-                    try self.activate_registry(owner, slot, host, origin, span, registries, preferred, selected, mut search)
+                    try self.activate_registry(owner, slot, host, origin, span, registries, preferred, selected, options.offline, mut search)
                 }
                 if let present(existing) = selected {
                     if existing != target {
@@ -428,6 +497,16 @@ extend Solver {
                     if host { let _ = self.targets[owner].host_aliases.insert(from_text(name.as_text()), edge) }
                     else { let _ = self.targets[owner].target_aliases.insert(from_text(name.as_text()), edge) }
                     self.graph.packages[owner].dependencies.push(DependencyEdge(take name, target, host, span))
+                }
+                match take git_selector {
+                    present(selector) => {
+                        var seen = false
+                        for existing in self.graph.packages[target].git_selectors.as_slice() {
+                            if existing.as_text() == selector.as_text() { seen = true; break }
+                        }
+                        if !seen { self.graph.packages[target].git_selectors.push(take selector) }
+                    },
+                    none => {}
                 }
                 self.targets[owner].selected[selection] = present(target)
                 try self.enable(target, take pending, defaults, origin, span)
@@ -464,30 +543,102 @@ extend Solver {
         let present(relative_text) = relative.to_str() else {
             throw error(origin, span, from_text("package path is not valid UTF-8"))
         }
+        let source_name = try self.path_source(directory.as_path(), relative_text, origin, span)
         let next = self.graph.packages.len()
         if host { let _ = self.host_paths.insert(directory.to_path_buf(), next) }
         else { let _ = self.target_paths.insert(directory.to_path_buf(), next) }
-        self.register(take child, take directory, take source, format(f"path+{relative_text}"), host)
+        self.register(take child, take directory, take source, take source_name, host)
+    }
+
+    fn path_source(read directory: Path, read relative_text: Text, read origin: Path, span: Range): String throws PackageError {
+        var best: usize? = none
+        var length = 0usize
+        for index in self.graph.git_roots.as_slice() {
+            let root = self.graph.packages[index].directory.as_path()
+            if root.as_bytes().len() > length && directory.starts_with(root) {
+                best = present(index)
+                length = root.as_bytes().len()
+            }
+        }
+        if let present(index) = best {
+            let root = read self.graph.packages[index]
+            let source = root.source.as_text()
+            let relative = relative_to(root.directory.as_path(), directory)
+            let present(path) = relative.to_str() else { throw error(origin, span, from_text("package path is not valid UTF-8")) }
+            return format(f"path+{source}/{path}")
+        }
+        format(f"path+{relative_text}")
+    }
+
+    mut fn activate_git(owner: usize, slot: usize, host: bool, read origin: Path, span: Range,
+            read options: ResolveOptions, read recorded: lock.Lock?): usize throws PackageError {
+        let dependency = read self.targets[owner].dependencies[slot]
+        if let present(spec) = dependency.git {
+            let name = dependency.name.as_text()
+            let url = spec.url.as_text()
+            let selector = spec.selector.as_text()
+            let prefix = format(f"git+{url}#")
+            let pinned_commit = if options.offline { lock.git_commit(recorded, name, prefix.as_text(), selector) } else { from_text("") }
+            let checkout = try git.checkout(options.cache_dir, options.offline, url, selector, pinned_commit.as_text(), origin, span)
+            let commit = checkout.commit.as_text()
+            let source = format(f"git+{url}#{commit}")
+            let existing = if host { self.git_hosts.get(source.as_text()) } else { self.git_targets.get(source.as_text()) }
+            if let present(index) = existing {
+                let actual = self.graph.packages[*index].name.as_text()
+                if actual != name { throw error(origin, span, format(f"git dependency '{name}' at '{url}' is the package '{actual}'")) }
+                if !satisfies(dependency, self.targets[*index].version) {
+                    throw error(origin, span, format(f"git dependency '{name}' does not satisfy its version requirement"))
+                }
+                return *index
+            }
+            let manifest = try load(checkout.directory.as_path())
+            let actual = manifest.name.as_text()
+            if actual != name { throw error(origin, span, format(f"git dependency '{name}' at '{url}' is the package '{actual}'")) }
+            if !satisfies(dependency, manifest.version) {
+                throw error(origin, span, format(f"git dependency '{name}' does not satisfy its version requirement"))
+            }
+            let entry = try select_entry(manifest, checkout.directory.as_path(), "main", false)
+            self.graph.git_roots.push(self.graph.packages.len())
+            let index = self.graph.packages.len()
+            if host { let _ = self.git_hosts.insert(from_text(source.as_text()), index) }
+            else { let _ = self.git_targets.insert(from_text(source.as_text()), index) }
+            return self.register(take manifest, take checkout.directory, take entry, take source, host)
+        }
+        panic("expected a Git dependency")
     }
 
     mut fn activate_registry(owner: usize, slot: usize, host: bool, read origin: Path, span: Range, read registries: List<PathBuf>,
-            read preferred: Map<String, List<version.Version>>, selected: usize?, mut search: Search): usize throws PackageError {
+            read preferred: Map<String, List<version.Version>>, selected: usize?, offline: bool, mut search: Search): usize throws PackageError {
         let dependency = read self.targets[owner].dependencies[slot]
         let name = dependency.name.as_text()
-        if registries.is_empty() { throw error(origin, span, format(f"package '{name}' was not found: no registry is configured")) }
-        var releases = match take capture registry_releases(self.graph.packages[0].directory.as_path(), registries, name, origin, span) {
+        let root = self.graph.packages[0].directory.as_path()
+        var releases = match take capture registry_releases(root, registries, name, origin, span) {
             success(items) => take items,
             failure(issue) => { search.fatal = true; throw take issue }
         }
+        if releases.is_empty() {
+            var reason = if registries.is_empty() {
+                from_text("no registry is configured (use registry { path: ... } in package.mettle or --registry DIR)")
+            } else { from_text("not present in the local registries") }
+            for path in registries.as_slice() {
+                let canonical = match take capture fs.canonicalize(path) {
+                    success(canonical) => take canonical,
+                    failure(_) => path.to_path_buf()
+                }
+                let location = if canonical.is_absolute() { relative_to(root, canonical.as_path()) } else { take canonical }
+                let shown = location.display()
+                reason.push_str(format(f" '{shown}'").as_text())
+            }
+            if offline { reason.push_str("; offline mode never fetches packages") }
+            else { reason.push_str("; fetching from remote registries is not implemented") }
+            let detail = reason.as_text()
+            throw error(origin, span, format(f"package '{name}' was not found: {detail}"))
+        }
         var preferred_releases = List<usize>()
         var fresh = List<usize>()
-        var conflict = false
-        var index = 0usize
-        while index < releases.len() {
-            let release = read releases[index]
+        for choice in 0usize..releases.len() {
+            let release = read releases[choice]
             let candidate = read release.manifest.version
-            let choice = index
-            index += 1
             if !satisfies(dependency, candidate) { continue }
             var pin = false
             if let present(versions) = preferred.get(name) {
@@ -496,6 +647,15 @@ extend Solver {
                 }
             }
             if release.yanked && !pin { continue }
+            if pin { preferred_releases.push(choice) } else { fresh.push(choice) }
+        }
+        var conflict = false
+        var available = List<usize>()
+        let pins = preferred_releases.len()
+        for index in 0usize..(pins + fresh.len()) {
+            let choice = if index < pins { preferred_releases[pins - index - 1] } else { fresh[index - pins] }
+            let release = read releases[choice]
+            let candidate = read release.manifest.version
             if let present(target) = selected {
                 let existing = read self.graph.packages[target]
                 if existing.source.as_text() == release.source.as_text() &&
@@ -514,19 +674,16 @@ extend Solver {
                 target += 1
             }
             if compatible { conflict = true; continue }
-            if pin { preferred_releases.push(choice) } else { fresh.push(choice) }
+            available.push(choice)
         }
-        let count = preferred_releases.len() + fresh.len()
+        let count = available.len()
         if count == 0 {
             let message = if selected.is_present() { format(f"conflicting requirements for dependency alias '{name}'") }
-                else if releases.is_empty() { format(f"package '{name}' was not found: not present in the local registries") }
                 else if conflict { format(f"no version of '{name}' satisfies all requirements") }
                 else { format(f"no available version of '{name}' satisfies its version requirement") }
             throw error(origin, span, take message)
         }
-        let at = search.select(count)
-        let choice = if at < preferred_releases.len() { preferred_releases[preferred_releases.len() - at - 1] }
-            else { fresh[at - preferred_releases.len()] }
+        let choice = available[search.select(count)]
         let release = releases.remove(choice)
         let entry = try select_entry(release.manifest, release.directory.as_path(), "main", false)
         self.register(take release.manifest, take release.directory, take entry, take release.source, host)
@@ -546,9 +703,31 @@ extend Solver {
             self.graph.packages[i].features.as_mut_slice().sort_unstable_by(fn(read a: String, read b: String): Ordering {
                 a.as_text().cmp(b.as_text())
             })
+            self.graph.packages[i].git_selectors.as_mut_slice().sort_unstable_by(fn(read a: String, read b: String): Ordering {
+                a.as_text().cmp(b.as_text())
+            })
             i += 1
         }
         try dependency_order(self.graph)
+    }
+
+    fn validate_versions(read spelling: Text): Unit throws PackageError {
+        let present(current) = version.parse(spelling) else {
+            let path = self.graph.packages[0].directory.join("package.mettle")
+            throw error(path.as_path(), Range(0, 0), from_text("compiler build has an invalid version"))
+        }
+        for index in 0usize..self.targets.len() {
+            if let present(required) = self.targets[index].minimum_version {
+                if version.compare(current, required.version) < 0 {
+                    let package = read self.graph.packages[index]
+                    let path = package.directory.join("package.mettle")
+                    let name = package.name.as_text()
+                    let release = required.text.as_text()
+                    throw error_at(path.as_path(), required.span,
+                        format(f"package '{name}' requires Mettle {release} or newer; running compiler is {spelling}"), PackagePhase.Feature)
+                }
+            }
+        }
     }
 
     mut fn plan_tools(read ordered: List<usize>): Unit throws PackageError {
