@@ -7,7 +7,7 @@ import super.{ source_file, Binding, BodyFacts, CheckError, CheckPhase, Constant
 
 pub fn supports(kind: NodeKind): bool {
     match kind {
-        NodeKind.Integer | NodeKind.Boolean | NodeKind.Character | NodeKind.Text | NodeKind.Name | NodeKind.Field => true,
+        NodeKind.Integer | NodeKind.Floating | NodeKind.Boolean | NodeKind.Character | NodeKind.Text | NodeKind.Name | NodeKind.Field => true,
         NodeKind.Group | NodeKind.Cast | NodeKind.Unary | NodeKind.Binary | NodeKind.Index => true,
         _ => false
     }
@@ -32,6 +32,38 @@ fn checked_signed_bits(scalar: Scalar, result: i128?, span: Span): u128 throws C
 fn binary(read spelling: [u8], left_type: Scalar, right_type: Scalar,
     left: u128, right: u128, span: Span): u128 throws CheckError {
     let operator = read spelling[..]
+    if left_type.is_float() {
+        if left_type.is(Scalar.F32) {
+            let a = f32.from_bits(left as u32)
+            let b = f32.from_bits(right as u32)
+            if operator == b"+" { return (a + b).to_bits() as u128 }
+            if operator == b"-" { return (a - b).to_bits() as u128 }
+            if operator == b"*" { return (a * b).to_bits() as u128 }
+            if operator == b"/" { return (a / b).to_bits() as u128 }
+            if operator == b"%" { return (a % b).to_bits() as u128 }
+            if operator == b"==" { return (a == b) as u128 }
+            if operator == b"!=" { return (a != b) as u128 }
+            if operator == b"<" { return (a < b) as u128 }
+            if operator == b"<=" { return (a <= b) as u128 }
+            if operator == b">" { return (a > b) as u128 }
+            if operator == b">=" { return (a >= b) as u128 }
+        } else {
+            let a = f64.from_bits(left as u64)
+            let b = f64.from_bits(right as u64)
+            if operator == b"+" { return (a + b).to_bits() as u128 }
+            if operator == b"-" { return (a - b).to_bits() as u128 }
+            if operator == b"*" { return (a * b).to_bits() as u128 }
+            if operator == b"/" { return (a / b).to_bits() as u128 }
+            if operator == b"%" { return (a % b).to_bits() as u128 }
+            if operator == b"==" { return (a == b) as u128 }
+            if operator == b"!=" { return (a != b) as u128 }
+            if operator == b"<" { return (a < b) as u128 }
+            if operator == b"<=" { return (a <= b) as u128 }
+            if operator == b">" { return (a > b) as u128 }
+            if operator == b">=" { return (a >= b) as u128 }
+        }
+        throw CheckError(CheckPhase.Feature, span, "unsupported operator in native required constant")
+    }
     if operator == b"&&" || operator == b"||" { return right }
     if operator == b"==" { return (left == right) as u128 }
     if operator == b"!=" { return (left != right) as u128 }
@@ -239,6 +271,10 @@ pub fn evaluate(read sources: List<SourceModule>, read declarations: List<Consta
                     if operator == b"!" {
                         operands.push(Value.Bits(if scalar.is(Scalar.Bool) { (bits == 0u128) as u128 }
                             else { bits ^ scalar.integer_mask() }))
+                    } else if scalar.is(Scalar.F32) {
+                        operands.push(Value.Bits(bits ^ 0x80000000u128))
+                    } else if scalar.is(Scalar.F64) {
+                        operands.push(Value.Bits(bits ^ 0x8000000000000000u128))
                     } else {
                         operands.push(Value.Bits(try checked_signed_bits(scalar, 0i128.checked_sub(signed_number(scalar, bits)), item.span)))
                     }
@@ -248,8 +284,27 @@ pub fn evaluate(read sources: List<SourceModule>, read declarations: List<Consta
                     let scalar = operand_type(expressions, parsed, item, 0u32)
                     let fact = expressions.expression(id)
                     let target = fact.or_panic().scalar.or_panic()
-                    let extended = if scalar.is_signed() { signed_number(scalar, bits) as u128 } else { bits }
-                    operands.push(Value.Bits(if target.is(Scalar.Char) { extended } else { extended & target.integer_mask() }))
+                    if scalar.is_float() || target.is_float() {
+                        let out = if scalar.is(Scalar.F32) && target.is(Scalar.F64) {
+                            (f32.from_bits(bits as u32) as f64).to_bits() as u128
+                        } else if scalar.is(Scalar.F64) && target.is(Scalar.F32) {
+                            (f64.from_bits(bits as u64) as f32).to_bits() as u128
+                        } else if scalar.is(target) {
+                            bits
+                        } else if target.is(Scalar.F32) {
+                            (if scalar.is_signed() { signed_number(scalar, bits) as f32 } else { bits as f32 }).to_bits() as u128
+                        } else if target.is(Scalar.F64) {
+                            (if scalar.is_signed() { signed_number(scalar, bits) as f64 } else { bits as f64 }).to_bits() as u128
+                        } else {
+                            let value = if scalar.is(Scalar.F32) { f32.from_bits(bits as u32) as f64 } else { f64.from_bits(bits as u64) }
+                            if target.is_signed() { (value as i128) as u128 & target.integer_mask() }
+                            else { (value as u128) & target.integer_mask() }
+                        }
+                        operands.push(Value.Bits(out))
+                    } else {
+                        let extended = if scalar.is_signed() { signed_number(scalar, bits) as u128 } else { bits }
+                        operands.push(Value.Bits(if target.is(Scalar.Char) { extended } else { extended & target.integer_mask() }))
+                    }
                 },
                 Work.ArrayIndex(_, _, target) => {
                     let at = node(parsed, child(parsed, item, 1u32)).span

@@ -27,6 +27,7 @@ pub enum Operation {
     ProjectStorage(ProductId, usize, usize), LoadField(ProductId, usize, usize), ProjectByteTail(ProductId, usize),
     ByteFromRef(usize), ByteTransmute(ProductId, usize), ByteReborrow(ProductId, usize),
     Arithmetic(Arithmetic, Scalar, usize, usize),
+    Float(Scalar, u64), Negate(Scalar, usize),
     TrailingZeros(Scalar, usize), WrappingSub(Scalar, usize, usize), WrappingAdd(Scalar, usize, usize),
     WrappingMul(Scalar, usize, usize), RotateRight(Scalar, usize, usize),
     Bitwise(Bitwise, Scalar, usize, usize),
@@ -580,6 +581,18 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 }
                 DataType.Scalar(scalar)
             },
+            Operation.Float(scalar, bits) => {
+                if !scalar.is_float() || (scalar.is(Scalar.F32) && bits > 0xffffffffu64) {
+                    throw InvalidIr(Violation.Operand, span)
+                }
+                DataType.Scalar(scalar)
+            },
+            Operation.Negate(scalar, operand) => {
+                if !scalar.is_float() || operand >= values.len() || !values[operand].is_scalar(scalar) {
+                    throw InvalidIr(Violation.Operand, span)
+                }
+                DataType.Scalar(scalar)
+            },
             Operation.TypeIdentity(identity) => {
                 let valid = match identity {
                     TypeIdentity.Named(Pointee.Product(id)) => nominal_product(program, id).is_present(),
@@ -955,7 +968,18 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 if let DataType.Array(_) = field { throw InvalidIr(Violation.Operand, span) }
                 field
             },
-            Operation.Arithmetic(_, scalar, left, right) | Operation.WrappingSub(scalar, left, right) | Operation.WrappingAdd(scalar, left, right) | Operation.WrappingMul(scalar, left, right) =>
+            Operation.Arithmetic(_, scalar, left, right) => {
+                if scalar.is_float() {
+                    if left >= values.len() || right >= values.len() ||
+                        !values[left].is_scalar(scalar) || !values[right].is_scalar(scalar) {
+                        throw InvalidIr(Violation.Operand, span)
+                    }
+                    DataType.Scalar(scalar)
+                } else {
+                    try verify_integer_operands(values, scalar, scalar, left, right, span)
+                }
+            },
+            Operation.WrappingSub(scalar, left, right) | Operation.WrappingAdd(scalar, left, right) | Operation.WrappingMul(scalar, left, right) =>
                 try verify_integer_operands(values, scalar, scalar, left, right, span),
             Operation.RotateRight(scalar, left, right) =>
                 try verify_integer_operands(values, scalar, Scalar.U32, left, right, span),
@@ -2350,6 +2374,7 @@ pub fn verify(take program: Program): VerifiedProgram throws InvalidIr {
             mettle_types.StaticInitializer.Scalar(scalar, bits) =>
                 if !scalar.has_scalar_storage() { false }
                 else if scalar.is(Scalar.Char) { valid_character(bits) }
+                else if scalar.is_float() { scalar.is(Scalar.F64) || bits <= 0xffffffffu128 }
                 else { bits <= (if scalar.is(Scalar.Bool) { 1u128 } else { scalar.integer_mask() }) },
             mettle_types.StaticInitializer.AtomicNull(pointee) => pointee.has_scalar_storage(),
             mettle_types.StaticInitializer.EmptyOptionalCell(payload) => is_owned(program, DataType.Product(payload))
@@ -2359,7 +2384,10 @@ pub fn verify(take program: Program): VerifiedProgram throws InvalidIr {
     for array in program.static_arrays.as_slice() {
         let element = array.element
         if !element.has_scalar_storage() { throw InvalidIr(Violation.Operand, array.span) }
-        let mask = if element.is(Scalar.Bool) { 1u128 } else { element.integer_mask() }
+        let mask = if element.is(Scalar.Bool) { 1u128 }
+            else if element.is(Scalar.F32) { 0xffffffffu128 }
+            else if element.is(Scalar.F64) { 0xffffffffffffffffu128 }
+            else { element.integer_mask() }
         for bits in array.values.as_slice() {
             let valid = if element.is(Scalar.Char) { valid_character(bits) } else { bits <= mask }
             if !valid {

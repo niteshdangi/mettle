@@ -5114,6 +5114,74 @@ fn main(): i32 {
                 rejected = run([tool, "check", str(path)], 1)
                 assert "error[effects]:" in rejected.stderr, rejected.stderr
             evidence["cases"].append({"name": "build-native-throwing-inherent-method"})
+        if selected("build-native-take-method"):
+            path = source("build-native-take-method", """\
+extern "C" { unsafe fn putchar(value: i32): i32; }
+type Token {
+    tag: i32
+    drop { let _ = unsafe { putchar(self.tag) } }
+}
+extend Token {
+    take fn into_tag(): i32 { self.tag }
+    static fn read_tag(read token: Token): i32 { token.tag }
+    static fn consume_tag(take token: Token): i32 { token.into_tag() }
+}
+fn borrowed(read t: Token): i32 { Token.read_tag(t) }
+fn main(): i32 {
+    let a = Token(65)
+    let seen = borrowed(a)
+    let x = a.into_tag()
+    let y = Token(66).into_tag()
+    let z = Token.consume_tag(Token(67))
+    if seen == 65 && x == 65 && y == 66 && z == 67 { 42 } else { 1 }
+}
+""")
+            output = directory / "native-take-method"
+            for tool in (executable, native):
+                for profile in ("debug", "release"):
+                    run([tool, "build", str(path), "--profile", profile, "-o", str(output)], env=llvm_env)
+                    result = run([str(output)], 42)
+                    assert result.stdout == "ABC", result.stdout
+            program = path.read_text()
+            for old, new in (
+                ("Token.read_tag(t)", "t.into_tag()"),
+                ("let x = a.into_tag()", "let x = a.into_tag()\n    let _again = a.into_tag()"),
+            ):
+                path.write_text(program.replace(old, new))
+                for tool in (executable, native):
+                    rejected = run([tool, "check", str(path)], 1)
+                    assert "error[ownership]:" in rejected.stderr, rejected.stderr
+            evidence["cases"].append({"name": "build-native-take-method"})
+        if selected("build-native-floats"):
+            path = source("build-native-floats", """\
+const HALF: f64 = 0.5
+const SCALE: f32 = 2.5f32
+static BIAS: f64 = -1.25
+
+fn mix(a: f64, b: f32): i32 {
+    let sum = a + (b as f64) * (SCALE as f64) + HALF + BIAS
+    let neg = -sum
+    let prod = (-neg) * 2.0
+    let rem = prod % 5.0
+    let ok_cmp = prod > 10.0 && rem >= 0.0 && !(a != a)
+    let nan = (0.0 / 0.0)
+    let nan_neq = nan != nan
+    let nan_sat = nan as i32
+    let hi_sat = 1.0e30 as i32
+    if ok_cmp && nan_neq && nan_sat == 0 && hi_sat == 2147483647 {
+        (prod as i32) + 27
+    } else { 1 }
+}
+fn main(): i32 {
+    mix(2.0, 2.5f32)
+}
+""")
+            output = directory / "native-floats"
+            for tool in (executable, native):
+                for profile in ("debug", "release"):
+                    run([tool, "build", str(path), "--profile", profile, "-o", str(output)], env=llvm_env)
+                    run([str(output)], 42)
+            evidence["cases"].append({"name": "build-native-floats"})
         if selected("build-native-abort"):
             helper = ("fn abort(): Never { core.intrinsics.abort() }\n"
                       "fn forward(_code: i32): Never { abort() }\n"

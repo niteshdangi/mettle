@@ -4,7 +4,7 @@ import alloc.vec.{ List, with_capacity }
 import alloc.vec_deque
 import alloc.vec_deque.Deque
 import core.iter.Iterator
-import core.text.Text
+import core.text.{ FromStr, Text, from_utf8_unchecked }
 import mettle_foundation.{ Diagnostics, Phase, Span }
 import mettle_syntax.{ IndexRange, Kind, NodeId, NodeKind, Parsed, SyntaxNode, byte_string_length, character_value }
 import mettle_syntax.macros.{ Expansion, ExpansionError, Edit, Origin, invocations }
@@ -48,7 +48,7 @@ extend Function {
 pub copy type DefaultArguments { pub first_parameter: usize; pub first_helper: usize }
 
 copy enum InherentOwner { Product(ProductId), Enumeration(EnumId) }
-copy type MethodReceiver { owner: InherentOwner; annotation: NodeId?; writable: bool }
+copy type MethodReceiver { owner: InherentOwner; annotation: NodeId?; access: interfaces.Receiver }
 
 type FunctionHeader {
     declaration: NodeId
@@ -82,8 +82,8 @@ extend GenericPayload {
     }
 }
 
-copy enum CallbackOutput { Parameter(usize), Scalar(Scalar) }
-copy type CallbackBound { output: CallbackOutput; taking: bool }
+copy enum CallbackOutput { Parameter(usize), Scalar(Scalar), Deferred(NodeId) }
+copy type CallbackBound { inputs: NodeId; output: CallbackOutput; taking: bool; mutable: bool }
 
 copy enum GenericType {
     Scalar(Scalar), Parameter(usize), ReadInterface(interfaces.InterfaceId), ReadProduct(ProductId), Product(ProductId),
@@ -1468,7 +1468,44 @@ fn primitive_scalar(read spelling: [u8]): Scalar? {
     if read spelling == b"bool" { present(Scalar.Bool) }
     else if read spelling == b"char" { present(Scalar.Char) }
     else if read spelling == b"Unit" { present(Scalar.Unit) }
+    else if read spelling == b"f32" { present(Scalar.F32) }
+    else if read spelling == b"f64" { present(Scalar.F64) }
     else { integer_type(spelling) }
+}
+
+fn floating_literal(read spelling: [u8], expected: ValueType?, span: Span): (Scalar, u64) throws CheckError {
+    var end = spelling.len()
+    var suffix: Scalar? = none
+    if end >= 3usize && spelling[end - 3usize] == b'f' {
+        if spelling[end - 2usize] == b'3' && spelling[end - 1usize] == b'2' {
+            suffix = present(Scalar.F32)
+            end -= 3usize
+        } else if spelling[end - 2usize] == b'6' && spelling[end - 1usize] == b'4' {
+            suffix = present(Scalar.F64)
+            end -= 3usize
+        }
+    }
+    let scalar = if let present(explicit) = suffix { explicit }
+        else if let present(ValueType.Concrete(Scalar.F32)) = expected { Scalar.F32 }
+        else { Scalar.F64 }
+    var clean = with_capacity<u8>(end)
+    for index in 0usize..end {
+        let byte = spelling[index]
+        if byte == b'_' { continue }
+        clean.push(byte)
+    }
+    let text = unsafe { from_utf8_unchecked(clean.as_slice()) }
+    if scalar.is(Scalar.F32) {
+        let success(value) = capture f32.(FromStr).from_str(text) else {
+            throw CheckError(CheckPhase.Lex, span, "invalid floating-point literal")
+        }
+        (Scalar.F32, value.to_bits() as u64)
+    } else {
+        let success(value) = capture f64.(FromStr).from_str(text) else {
+            throw CheckError(CheckPhase.Lex, span, "invalid floating-point literal")
+        }
+        (Scalar.F64, value.to_bits())
+    }
 }
 
 fn atomic_name(read sources: List<SourceModule>, read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
@@ -2503,6 +2540,7 @@ fn signature_header(read bytes: [u8], read parsed: Parsed,
     var const_function = false
     var static_method = false
     var mutable_method = false
+    var taking_method = false
     let inherent = owner.is_present()
     while offset < item.children.end - item.children.begin {
         let modifier = node(parsed, child(parsed, item, offset))
@@ -2510,8 +2548,9 @@ fn signature_header(read bytes: [u8], read parsed: Parsed,
         let spelling = read bytes[modifier.span.begin as usize..modifier.span.end as usize]
         if spelling == b"unsafe" && !unsafe_call { unsafe_call = true }
         else if spelling == b"const" && !const_function { const_function = true }
-        else if inherent && spelling == b"static" && !static_method && !mutable_method { static_method = true }
-        else if inherent && spelling == b"mut" && !mutable_method && !static_method { mutable_method = true }
+        else if inherent && spelling == b"static" && !static_method && !mutable_method && !taking_method { static_method = true }
+        else if inherent && spelling == b"mut" && !mutable_method && !static_method && !taking_method { mutable_method = true }
+        else if inherent && spelling == b"take" && !taking_method && !static_method && !mutable_method { taking_method = true }
         else { break }
         offset += 1u32
     }
@@ -2530,16 +2569,18 @@ fn signature_header(read bytes: [u8], read parsed: Parsed,
     let body = child(parsed, item, body_offset)
     if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported(item.span) }
     let list = node(parsed, child(parsed, item, offset + 1u32 + extra))
+    var receiver_access = if mutable_method { interfaces.Receiver.Mut }
+        else if taking_method { interfaces.Receiver.Take }
+        else { interfaces.Receiver.Read }
     let explicit = if inherent {
-        if let present((annotation, access)) = try explicit_receiver(bytes, parsed, list, static_method || mutable_method) {
-            if let interfaces.Receiver.Take = access { throw unsupported(node(parsed, annotation).span) }
-            mutable_method = access as u32 == interfaces.Receiver.Mut as u32
+        if let present((annotation, access)) = try explicit_receiver(bytes, parsed, list, static_method || mutable_method || taking_method) {
+            receiver_access = access
             present(annotation)
         } else { none }
     } else { none }
     let method_receiver = if let present(nominal) = owner {
         if static_method { none }
-        else { present(MethodReceiver(nominal, explicit, mutable_method)) }
+        else { present(MethodReceiver(nominal, explicit, receiver_access)) }
     } else { none }
     let (identifier, result, parameters, locals) = try signature_syntax(bytes, parsed, item, offset, extra,
         method_receiver.is_present(), explicit.is_present())
@@ -2554,12 +2595,6 @@ fn signature_header(read bytes: [u8], read parsed: Parsed,
             defaulted = true
         } else if defaulted {
             throw CheckError(CheckPhase.Type, parameter.span, "required parameters cannot follow defaulted parameters")
-        }
-    }
-    if static_method {
-        for id in parameters.as_slice() {
-            let parameter = node(parsed, id)
-            if parameter.operation.is_present() { throw unsupported(parameter.span) }
         }
     }
     var region_binder: NodeId? = none
@@ -2701,14 +2736,20 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
                 if bound.kind.is(NodeKind.TypeCallable) {
                     let arity = bound.children.end - bound.children.begin
                     if callback.is_present() || arity < 2u32 || arity > 3u32 { throw unsupported(bound.span) }
-                    let taking = arity == 3u32
-                    if taking {
+                    var taking = false
+                    var mutable = false
+                    if arity == 3u32 {
                         let mode = node(parsed, child(parsed, bound, 0u32)).span
-                        if read bytes[mode.begin as usize..mode.end as usize] != b"take" { throw unsupported(mode) }
+                        let word = read bytes[mode.begin as usize..mode.end as usize]
+                        if word == b"take" { taking = true }
+                        else if word == b"mut" { mutable = true }
+                        else { throw unsupported(mode) }
                     }
-                    let inputs = node(parsed, child(parsed, bound, arity - 2u32))
-                    let output = node(parsed, child(parsed, bound, arity - 1u32))
-                    if !inputs.kind.is(NodeKind.TypeParameters) || inputs.children.begin != inputs.children.end {
+                    let inputs_id = child(parsed, bound, arity - 2u32)
+                    let inputs = node(parsed, inputs_id)
+                    let output_id = child(parsed, bound, arity - 1u32)
+                    let output = node(parsed, output_id)
+                    if !inputs.kind.is(NodeKind.TypeParameters) {
                         throw unsupported(bound.span)
                     }
                     let result = if let present(slot) = try generic_parameter(bytes, parsed, output, names) {
@@ -2716,10 +2757,12 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
                             throw unsupported(output.span)
                         }
                         CallbackOutput.Parameter(slot)
+                    } else if let present(scalar) = primitive_scalar(read bytes[output.span.begin as usize..output.span.end as usize]) {
+                        CallbackOutput.Scalar(scalar)
                     } else {
-                        CallbackOutput.Scalar(try scalar_type(bytes, output))
+                        CallbackOutput.Deferred(output_id)
                     }
-                    callback = present(CallbackBound(result, taking))
+                    callback = present(CallbackBound(inputs_id, result, taking, mutable))
                     continue
                 }
                 if !bound.kind.is(NodeKind.TypeName) && !bound.kind.is(NodeKind.TypeApply) {
@@ -3426,7 +3469,8 @@ fn check_generic_value<region r>(read context: Context<region r>, read signature
                 if moved.find_local(spelling.as_slice()).is_none(), let present(slot) = parameters.get(spelling),
                     let GenericType.DirectCallback(_, callback) = signature.parameters[*slot] {
                     let args = node(parsed, child(parsed, item, 1u32))
-                    if args.children.begin != args.children.end {
+                    let expected_inputs = node(parsed, callback.inputs)
+                    if args.children.end - args.children.begin != expected_inputs.children.end - expected_inputs.children.begin {
                         throw CheckError(CheckPhase.Type, args.span, "function argument count does not match its parameters")
                     }
                     if callback.taking {
@@ -3437,7 +3481,8 @@ fn check_generic_value<region r>(read context: Context<region r>, read signature
                     }
                     return match callback.output {
                         CallbackOutput.Parameter(slot) => GenericType.Parameter(slot),
-                        CallbackOutput.Scalar(scalar) => GenericType.Scalar(scalar)
+                        CallbackOutput.Scalar(scalar) => GenericType.Scalar(scalar),
+                        CallbackOutput.Deferred(output) => GenericType.DeferredResult(output)
                     }
                 }
                 if moved.find_local(spelling.as_slice()).is_present() || parameters.contains_key(spelling) {
@@ -5508,6 +5553,10 @@ fn specialize_typed_call<region r>(read context: Context<region r>, mut body: Bo
             continue
         }
         if let GenericType.DirectCallback(slot, bound) = parameter {
+            let bound_inputs = node(source_file(context.sources, declaration.module_index).syntax, bound.inputs)
+            if bound_inputs.children.begin != bound_inputs.children.end || bound.mutable {
+                throw unsupported(span)
+            }
             let target = try direct_callback_argument(context, mut body, argument, bound.taking)
             let result = context.declarations[target.module_index].functions[target.index].result
             let identity = match result {
@@ -5523,6 +5572,8 @@ fn specialize_typed_call<region r>(read context: Context<region r>, mut body: Bo
                 inferred[output] = present(identity)
             } else if let CallbackOutput.Scalar(scalar) = bound.output, !result.is_scalar(scalar) {
                 throw CheckError(CheckPhase.Type, span, "callback result does not match the callable bound")
+            } else if let CallbackOutput.Deferred(_) = bound.output {
+                throw unsupported(span)
             }
             let callback = GenericArgument.DirectCallback(target)
             if let present(previous) = inferred[slot], previous.key() != callback.key() {
@@ -7879,7 +7930,7 @@ fn value_expression<region r>(read context: Context<region r>, mut body: Body, i
                     let value = try expression(context, mut body, child(parsed, item, 0), reachable)
                     if let present(actual) = value, actual.is_non_scalar() { throw unsupported(item.span) }
                     if let present(type_value) = value, let present(concrete) = body.integers.known(type_value),
-                        (concrete.is(Scalar.Unit) || concrete.is(Scalar.Char)) {
+                        (concrete.is(Scalar.Unit) || concrete.is(Scalar.Char) || concrete.is_float()) {
                         throw CheckError(CheckPhase.Type, item.span, "operation requires a resolved bool or integer type")
                     }
                     body.record(id, Fact(value, none, none))
@@ -7904,12 +7955,27 @@ fn value_expression<region r>(read context: Context<region r>, mut body: Body, i
                     body.record(part, Fact(value, none, none))
                 }
                 value
+            } else if literal.kind.is(NodeKind.Floating) {
+                let span = literal.span
+                let (scalar, raw_bits) = try floating_literal(read bytes[span.begin as usize..span.end as usize], expected_value, span)
+                let sign = if scalar.is(Scalar.F32) { 0x80000000u64 } else { 0x8000000000000000u64 }
+                let bits = raw_bits ^ sign
+                let value = present(ValueType.Concrete(scalar))
+                body.record(id, Fact(value, none, present(bits as u128)))
+                return value
             } else {
                 let value = try expression(context, mut body, child(parsed, item, 0), reachable)
                 if let present(actual) = value, actual.is_non_scalar() { throw unsupported(item.span) }
                 if value.is_present() { body.negations.push(NodeId(id.index)) }
                 value
             }
+        },
+        NodeKind.Floating => {
+            let span = item.span
+            let (scalar, bits) = try floating_literal(read bytes[span.begin as usize..span.end as usize], expected_value, span)
+            let value = present(ValueType.Concrete(scalar))
+            body.record(id, Fact(value, none, present(bits as u128)))
+            return value
         },
         NodeKind.Character => {
             let span = item.span
@@ -8057,7 +8123,7 @@ fn value_expression<region r>(read context: Context<region r>, mut body: Body, i
             if let present(actual) = source, actual.is_non_scalar() { throw unsupported(item.span) }
             let target = try context.declarations[context.owner.module_index].interfaces.scalar_annotation(
                 bytes, parsed, annotation)
-            if target.integer_width() == 0u32 && !target.is(Scalar.Char) { throw unsupported(item.span) }
+            if target.integer_width() == 0u32 && !target.is(Scalar.Char) && !target.is_float() { throw unsupported(item.span) }
             if let present(value) = source {
                 let scalar = body.integers.known(value).or(Scalar.I32)
                 if !scalar.casts_to(target) {
@@ -9168,11 +9234,23 @@ fn call_expression<region r>(read context: Context<region r>, mut body: Body, it
                     let input_type = function.parameters[0usize]
                     if let DataType.Product(_) = input_type {
                         if explicit.is_present() { throw unsupported(receiver_node.span) }
-                        if !context.owns_value(input) {
+                        if let present(ValueType.ReadProduct(_)) = input {
                             throw CheckError(CheckPhase.Ownership, receiver_node.span, "cannot move from a borrowed place")
                         }
-                        let moved = try take_owned_place(context, mut body, base, base, reachable, true)
-                        if moved.is_none() { throw unsupported(receiver_node.span) }
+                        if context.owns_value(input) {
+                            if placed.is_present() {
+                                let moved = try take_owned_place(context, mut body, base, base, reachable, true)
+                                if moved.is_none() { throw unsupported(receiver_node.span) }
+                            } else {
+                                value_receiver = true
+                            }
+                        } else {
+                            if let present(place) = placed.as_view() {
+                                try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared, false)
+                            }
+                            record_read_wrappers(mut body, parsed, base, receiver_id, input)
+                            value_receiver = true
+                        }
                     } else {
                         let reads = input_type.is_receiver_borrow()
                         if !reads, let present(LoanMode.Shared) = explicit {
@@ -9706,10 +9784,13 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, item: S
             if body.required_constant { return lhs }
             throw unsupported(operator)
         }
-        if let present(left) = lhs, let present(scalar) = body.integers.known(left), scalar.integer_width() == 0u32 {
+        let arithmetic = !shift && !bitwise
+        if let present(left) = lhs, let present(scalar) = body.integers.known(left),
+            scalar.integer_width() == 0u32 && !(arithmetic && scalar.is_float()) {
             throw CheckError(CheckPhase.Type, operator, message)
         }
-        if let present(right) = rhs, let present(scalar) = body.integers.known(right), scalar.integer_width() == 0u32 {
+        if let present(right) = rhs, let present(scalar) = body.integers.known(right),
+            scalar.integer_width() == 0u32 && !(arithmetic && scalar.is_float()) {
             throw CheckError(CheckPhase.Type, operator, message)
         }
         if let present(left) = lhs, let present(right) = rhs {
@@ -10390,7 +10471,7 @@ fn check_body<region r>(read context: Context<region r>, root: NodeId, expected:
     for id in take negations {
         let present(fact) = expressions[id.index as usize - begin] else { panic("missing checked negation") }
         let present(scalar) = fact.scalar else { panic("missing checked negation type") }
-        if !scalar.is_signed() {
+        if !scalar.is_signed() && !scalar.is_float() {
             throw CheckError(CheckPhase.Type, node(parsed, id).span, "operator is not available for this scalar type")
         }
     }
@@ -13516,12 +13597,17 @@ fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<D
             var parameters = with_capacity<DataType>(header.parameters.len() + (header.method_receiver.is_present() as usize))
             var format_parameters = List<usize>()
             if let present(method_receiver) = header.method_receiver {
+                let writable = if let interfaces.Receiver.Mut = method_receiver.access { true } else { false }
+                let taking = if let interfaces.Receiver.Take = method_receiver.access { true } else { false }
                 let receiver_type = match method_receiver.owner {
                     InherentOwner.Product(product) => {
                         let state = read layouts[product.module_index][product.index]
                         let byte_tail = has_byte_tail(state)
                         if !state.value_eligible && ((!byte_tail && !state.read_eligible) ||
-                            (byte_tail && method_receiver.writable) || header.unsafe_call) {
+                            (byte_tail && (writable || taking)) || header.unsafe_call) {
+                            throw unsupported(node(parsed, header.declaration).span)
+                        }
+                        if taking && !state.value_eligible && !owned_product_value(declarations, layouts, product) {
                             throw unsupported(node(parsed, header.declaration).span)
                         }
                         if let present(id) = method_receiver.annotation {
@@ -13531,11 +13617,12 @@ fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<D
                             if !owner.is(product) { throw unsupported(annotation.span) }
                         }
                         if byte_tail { DataType.ReadByteProduct(product) }
-                        else if method_receiver.writable { DataType.ProductPlace(product) }
+                        else if taking { DataType.Product(product) }
+                        else if writable { DataType.ProductPlace(product) }
                         else { DataType.ReadProductPlace(product) }
                     },
                     InherentOwner.Enumeration(enumeration) => {
-                        if method_receiver.writable { throw unsupported(node(parsed, header.declaration).span) }
+                        if writable { throw unsupported(node(parsed, header.declaration).span) }
                         if let present(id) = method_receiver.annotation {
                             let annotation = node(parsed, id)
                             if !annotation.kind.is(NodeKind.TypeName) ||
@@ -13709,7 +13796,8 @@ fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<D
             let annotation = node(parsed, header.result)
             let borrowed = if let present(method) = header.method_receiver,
                 let InherentOwner.Product(product) = method.owner,
-                !method.writable && !header.unsafe_call && header.error.is_none(),
+                let interfaces.Receiver.Read = method.access,
+                !header.unsafe_call && header.error.is_none(),
                 let present(payload) = try receiver_borrow_payload(bytes, parsed, annotation) {
                 let inner = node(parsed, payload)
                 if byte_slice_annotation(bytes, parsed, inner) {

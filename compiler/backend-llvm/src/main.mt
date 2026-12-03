@@ -90,9 +90,34 @@ fn llvm_type(scalar: Scalar): read Text from static {
         Scalar.I16 | Scalar.U16 => "i16",
         Scalar.I64 | Scalar.Isize | Scalar.U64 | Scalar.Usize => "i64",
         Scalar.I128 | Scalar.U128 => "i128",
+        Scalar.F32 => "float",
+        Scalar.F64 => "double",
         Scalar.Bool => "i1",
         Scalar.Unit | Scalar.Never => "void"
     }
+}
+
+fn llvm_float_name(scalar: Scalar): read Text from static {
+    if scalar.is(Scalar.F32) { "f32" } else { "f64" }
+}
+
+fn append_hex_u64(mut out: String, value: u64): Unit {
+    out.push_str("0x")
+    let hex = b"0123456789abcdef"
+    var shift = 60u32
+    loop {
+        let nibble = ((value >> shift) & 0xfu64) as usize
+        out.push(hex[nibble] as char)
+        if shift == 0u32 { break }
+        shift -= 4u32
+    }
+}
+
+fn append_float_constant(mut out: String, scalar: Scalar, bits: u128): Unit {
+    let double_bits = if scalar.is(Scalar.F32) {
+        (f32.from_bits(bits as u32) as f64).to_bits()
+    } else { bits as u64 }
+    append_hex_u64(mut out, double_bits)
 }
 
 fn append_format(mut out: String, message: format Message): Unit {
@@ -230,6 +255,20 @@ fn append_division(mut out: String, index: usize, operation: Arithmetic, scalar:
 
 fn append_arithmetic(mut out: String, index: usize, operation: Arithmetic, scalar: Scalar,
     left: Value, right: Value, checks: OverflowChecks): Unit {
+    if scalar.is_float() {
+        let opcode = match operation {
+            Arithmetic.Add => "fadd",
+            Arithmetic.Subtract => "fsub",
+            Arithmetic.Multiply => "fmul",
+            Arithmetic.Divide => "fdiv",
+            Arithmetic.Remainder => "frem"
+        }
+        let ty = llvm_type(scalar)
+        append_format(mut out, f"  %v{index} = {opcode} {ty} ")
+        append_operands(mut out, left, right)
+        out.push_str("\n")
+        return
+    }
     let opcode = match operation {
         Arithmetic.Add => "add",
         Arithmetic.Subtract => "sub",
@@ -302,6 +341,21 @@ fn unit_comparison(comparison: Comparison): bool {
 
 fn append_compare(mut out: String, index: usize, comparison: Comparison, scalar: Scalar,
     left: Value, right: Value): Unit {
+    let ty = llvm_type(scalar)
+    if scalar.is_float() {
+        let predicate: read Text = match comparison {
+            Comparison.Equal => "oeq",
+            Comparison.NotEqual => "une",
+            Comparison.Less => "olt",
+            Comparison.LessEqual => "ole",
+            Comparison.Greater => "ogt",
+            Comparison.GreaterEqual => "oge"
+        }
+        append_format(mut out, f"  %v{index} = fcmp {predicate} {ty} ")
+        append_operands(mut out, left, right)
+        out.push_str("\n")
+        return
+    }
     let signed = scalar.is_signed()
     let predicate: read Text = match comparison {
         Comparison.Equal => "eq",
@@ -311,7 +365,6 @@ fn append_compare(mut out: String, index: usize, comparison: Comparison, scalar:
         Comparison.Greater => if signed { "sgt" } else { "ugt" },
         Comparison.GreaterEqual => if signed { "sge" } else { "uge" }
     }
-    let ty = llvm_type(scalar)
     append_format(mut out, f"  %v{index} = icmp {predicate} {ty} ")
     append_operands(mut out, left, right)
     out.push_str("\n")
@@ -390,10 +443,12 @@ fn plan_blocks(read function: Function, checks: OverflowChecks): (List<BlockInfo
         var last_guard: usize? = none
         for index in 0usize..block.instructions.len() {
             match read block.instructions[index].operation {
-                Operation.Arithmetic(operation, _, _, _) => match (operation, checks) {
-                    (Arithmetic.Divide, _) | (Arithmetic.Remainder, _) | (_, OverflowChecks.On) =>
-                        { last_guard = present(base + index); arithmetic_panic = true },
-                    _ => {}
+                Operation.Arithmetic(operation, scalar, _, _) => if !scalar.is_float() {
+                    match (operation, checks) {
+                        (Arithmetic.Divide, _) | (Arithmetic.Remainder, _) | (_, OverflowChecks.On) =>
+                            { last_guard = present(base + index); arithmetic_panic = true },
+                        _ => {}
+                    }
                 },
                 Operation.Shift(_, _, _, _, _) => {
                     if let OverflowChecks.On = checks {
@@ -867,7 +922,7 @@ fn returns_construction(read function: Function, read block: Block, slot: usize)
 
 fn append_function<region r>(mut out: String, read program: Program, id: FunctionId,
     read function: Function, checks: OverflowChecks, mut callers: CallerArguments<region r>,
-    mut cttz_widths: Set<u32>, mut rotate_widths: Set<u32>, mut identities: Set<(usize, usize, usize)>, mut repeat_types: Set<u32>,
+    mut cttz_widths: Set<u32>, mut rotate_widths: Set<u32>, mut float_casts: Set<(u32, u32)>, mut identities: Set<(usize, usize, usize)>, mut repeat_types: Set<u32>,
     mut array_copy: bool, mut atomic_load: bool, mut atomic_compare_exchange: bool,
     mut cell_replacements: Set<(usize, usize)>): (bool, bool) throws EmitError {
     var storage = List<(usize, DataType)>()
@@ -957,6 +1012,18 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                     if rotate_widths.insert(scalar.integer_width()) {
                         let ty = llvm_type(scalar)
                         append_format(mut out, f"declare {ty} @llvm.fshr.{ty}({ty}, {ty}, {ty})\n")
+                    }
+                },
+                Operation.Cast(source, target, _) => {
+                    if source.is_float() && !target.is_float() {
+                        let key = (source as u32, target as u32)
+                        if float_casts.insert(key) {
+                            let from = llvm_type(source)
+                            let to = llvm_type(target)
+                            let src = llvm_float_name(source)
+                            let kind = if target.is_signed() { "si" } else { "ui" }
+                            append_format(mut out, f"declare {to} @llvm.fpto{kind}.sat.{to}.{src}({from})\n")
+                        }
                     }
                 },
                 _ => {}
@@ -1253,7 +1320,12 @@ fn append_array_global(mut out: String, index: usize, read array: mettle_ir.Stat
     for position in 0usize..length {
         if position != 0usize { out.push_str(", ") }
         let bits = elements[position]
-        append_format(mut out, f"{ty} {bits}")
+        if array.element.is_float() {
+            append_format(mut out, f"{ty} ")
+            append_float_constant(mut out, array.element, bits)
+        } else {
+            append_format(mut out, f"{ty} {bits}")
+        }
     }
     out.push_str("]\n")
 }
@@ -1857,15 +1929,42 @@ fn append_block<region r>(mut out: String, read program: Program, function: Func
                 append_shift(mut out, index, shift, scalar, count,
                     value_at(block, block_id, base, left), value_at(block, block_id, base, right), checks)
             },
+            Operation.Float(scalar, bits) => {
+                if scalar.is(Scalar.F32) {
+                    append_format(mut out, f"  %v{index} = bitcast i32 {bits} to float\n")
+                } else {
+                    append_format(mut out, f"  %v{index} = bitcast i64 {bits} to double\n")
+                }
+            },
+            Operation.Negate(scalar, operand) => {
+                let ty = llvm_type(scalar)
+                append_format(mut out, f"  %v{index} = fneg {ty} ")
+                append_value(mut out, value_at(block, block_id, base, operand))
+                out.push('\n')
+            },
             Operation.Cast(source, target, operand) => {
                 let from = llvm_type(source)
                 let to = llvm_type(target)
-                let opcode = if source.numeric_storage_width() > target.numeric_storage_width() { "trunc" }
-                    else if source.numeric_storage_width() == target.numeric_storage_width() { "bitcast" }
-                    else if source.is_signed() { "sext" } else { "zext" }
-                append_format(mut out, f"  %v{index} = {opcode} {from} ")
-                append_value(mut out, value_at(block, block_id, base, operand))
-                append_format(mut out, f" to {to}\n")
+                if source.is_float() && !target.is_float() {
+                    let kind = if target.is_signed() { "si" } else { "ui" }
+                    let src = llvm_float_name(source)
+                    append_format(mut out, f"  %v{index} = call {to} @llvm.fpto{kind}.sat.{to}.{src}({from} ")
+                    append_value(mut out, value_at(block, block_id, base, operand))
+                    out.push_str(")\n")
+                } else {
+                    let opcode = if source.is_float() && target.is_float() {
+                        if source.float_width() < target.float_width() { "fpext" }
+                        else if source.float_width() > target.float_width() { "fptrunc" }
+                        else { "bitcast" }
+                    } else if target.is_float() {
+                        if source.is_signed() { "sitofp" } else { "uitofp" }
+                    } else if source.numeric_storage_width() > target.numeric_storage_width() { "trunc" }
+                        else if source.numeric_storage_width() == target.numeric_storage_width() { "bitcast" }
+                        else if source.is_signed() { "sext" } else { "zext" }
+                    append_format(mut out, f"  %v{index} = {opcode} {from} ")
+                    append_value(mut out, value_at(block, block_id, base, operand))
+                    append_format(mut out, f" to {to}\n")
+                }
             },
             Operation.PointerAdd(scalar, pointer, offset) => {
                 let ty = if scalar.is(Scalar.Bool) { "i8" } else { llvm_type(scalar) }
@@ -2390,6 +2489,7 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
     }
     var cttz_widths = Set<u32>()
     var rotate_widths = Set<u32>()
+    var float_casts = Set<(u32, u32)>()
     var repeat_types = Set<u32>()
     var array_copy = false
     var atomic_load = false
@@ -2402,7 +2502,13 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
         match program.statics[index].initializer {
             mettle_types.StaticInitializer.Scalar(scalar, bits) => {
                 let ty = llvm_type(scalar)
-                append_format(mut out, f"@mettle.static.{index} = private constant {ty} {bits}\n")
+                if scalar.is_float() {
+                    append_format(mut out, f"@mettle.static.{index} = private constant {ty} ")
+                    append_float_constant(mut out, scalar, bits)
+                    out.push('\n')
+                } else {
+                    append_format(mut out, f"@mettle.static.{index} = private constant {ty} {bits}\n")
+                }
             },
             mettle_types.StaticInitializer.AtomicNull(_) =>
                 append_format(mut out, f"@mettle.static.{index} = private global ptr null, align 8\n"),
@@ -2454,7 +2560,7 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
                 continue
             }
             let (panics, aborts) = try append_function(mut out, program, FunctionId(module_index, index),
-                function, checks, mut callers, mut cttz_widths, mut rotate_widths, mut identities, mut repeat_types, mut array_copy,
+                function, checks, mut callers, mut cttz_widths, mut rotate_widths, mut float_casts, mut identities, mut repeat_types, mut array_copy,
                 mut atomic_load, mut atomic_compare_exchange, mut cell_replacements)
             can_panic = can_panic || panics
             can_abort = can_abort || aborts

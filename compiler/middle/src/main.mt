@@ -1202,6 +1202,8 @@ fn evaluate(mut builder: Builder, read sources: List<SourceModule>, read source:
         let present(bits) = fact.integer else { throw LoweringError.Inconsistent(span) }
         if scalar.is(Scalar.Bool) {
             builder.emit(Operation.Boolean(bits != 0u128), scalar, span)
+        } else if scalar.is_float() {
+            builder.emit(Operation.Float(scalar, bits as u64), scalar, span)
         } else {
             builder.emit(Operation.Integer(scalar, bits), scalar, span)
         }
@@ -1513,10 +1515,11 @@ fn evaluate(mut builder: Builder, read sources: List<SourceModule>, read source:
             if let present(base) = value_receiver { builder.work.push(Work.Evaluate(base)) }
             if let present(pointer) = raw_receiver { builder.work.push(Work.Evaluate(pointer)) }
         },
-        NodeKind.Integer | NodeKind.Character | NodeKind.Unary => {
+        NodeKind.Integer | NodeKind.Floating | NodeKind.Character | NodeKind.Unary => {
             if let present(bits) = fact.integer {
                 let present(scalar) = fact.scalar else { throw LoweringError.Inconsistent(span) }
-                builder.emit(Operation.Integer(scalar, bits), scalar, span)
+                if scalar.is_float() { builder.emit(Operation.Float(scalar, bits as u64), scalar, span) }
+                else { builder.emit(Operation.Integer(scalar, bits), scalar, span) }
             } else if item.kind.is(NodeKind.Unary) {
                 let spelling = try operator(source, item)
                 if spelling == b"-" { builder.work.push(Work.Negate(span)) }
@@ -1971,10 +1974,14 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
             Work.Negate(span) => {
                 let operand = try builder.pop_value(span)
                 let scalar = try operand.scalar(span)
-                if !scalar.is_signed() { throw LoweringError.Inconsistent(span) }
-                builder.emit(Operation.Integer(scalar, 0u128), scalar, span)
-                let zero = try builder.pop_value(span)
-                builder.emit(Operation.Arithmetic(Arithmetic.Subtract, scalar, zero.slot, operand.slot), scalar, span)
+                if scalar.is_float() {
+                    builder.emit(Operation.Negate(scalar, operand.slot), scalar, span)
+                } else {
+                    if !scalar.is_signed() { throw LoweringError.Inconsistent(span) }
+                    builder.emit(Operation.Integer(scalar, 0u128), scalar, span)
+                    let zero = try builder.pop_value(span)
+                    builder.emit(Operation.Arithmetic(Arithmetic.Subtract, scalar, zero.slot, operand.slot), scalar, span)
+                }
             },
             Work.Complement(span) => {
                 let operand = try builder.pop_value(span)

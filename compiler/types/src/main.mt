@@ -1,6 +1,6 @@
 import alloc.vec.List
 
-pub copy enum Scalar { Unit, Bool, I32, U8, U32, U64, Usize, I8, I16, I64, Isize, U16, Never, U128, I128, Char }
+pub copy enum Scalar { Unit, Bool, I32, U8, U32, U64, Usize, I8, I16, I64, Isize, U16, Never, U128, I128, Char, F32, F64 }
 
 pub copy enum AssemblyOperand { Input(usize), Output(usize) }
 pub copy enum AssemblyPiece { Byte(u8), Operand(AssemblyOperand, u8) }
@@ -66,7 +66,22 @@ extend Scalar {
             Scalar.I16 | Scalar.U16 => 16u32,
             Scalar.I64 | Scalar.Isize | Scalar.U64 | Scalar.Usize => 64u32,
             Scalar.I128 | Scalar.U128 => 128u32,
-            Scalar.Unit | Scalar.Bool | Scalar.Never | Scalar.Char => 0u32
+            Scalar.Unit | Scalar.Bool | Scalar.Never | Scalar.Char | Scalar.F32 | Scalar.F64 => 0u32
+        }
+    }
+
+    pub fn is_float(): bool {
+        match self {
+            Scalar.F32 | Scalar.F64 => true,
+            _ => false
+        }
+    }
+
+    pub fn float_width(): u32 {
+        match self {
+            Scalar.F32 => 32u32,
+            Scalar.F64 => 64u32,
+            _ => 0u32
         }
     }
 
@@ -84,16 +99,22 @@ extend Scalar {
     }
 
     pub fn has_scalar_storage(): bool {
-        self.is(Scalar.Bool) || self.is(Scalar.Char) || self.integer_width() != 0u32
+        self.is(Scalar.Bool) || self.is(Scalar.Char) || self.integer_width() != 0u32 || self.is_float()
     }
 
     pub fn casts_to(target: Scalar): bool {
         if target.is(Scalar.Char) { return self.is(Scalar.U8) }
+        if self.is_float() || target.is_float() {
+            return (self.is_float() || self.integer_width() != 0u32) &&
+                (target.is_float() || target.integer_width() != 0u32)
+        }
         target.integer_width() != 0u32 && (self.is(Scalar.Char) || self.integer_width() != 0u32)
     }
 
     pub fn numeric_storage_width(): u32 {
-        if self.is(Scalar.Char) { 32u32 } else { self.integer_width() }
+        if self.is(Scalar.Char) { 32u32 }
+        else if self.is_float() { self.float_width() }
+        else { self.integer_width() }
     }
 }
 
@@ -117,6 +138,8 @@ extend Scalar {
             Scalar.U128 => "u128",
             Scalar.Usize => "usize",
             Scalar.Char => "char",
+            Scalar.F32 => "f32",
+            Scalar.F64 => "f64",
             Scalar.Never => "Never"
         }
     }
