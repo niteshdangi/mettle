@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -90,6 +91,76 @@ class CacheEnvironmentTests(unittest.TestCase):
             self.assertIn("mettle: cache stored", overridden)
             self.assertNotIn("-byte budget", overridden)
             self.assertGreater(cache_bytes(), remaining)
+
+
+class ProbeRunnerTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(dir=OUTPUT)
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.environment = {**os.environ, "XDG_CACHE_HOME": str(self.root / "cache")}
+        self.environment.pop("METTLE_CACHE_DIR", None)
+        for name in ("bootstrap", "native"):
+            tool = self.root / name
+            tool.write_text(f"""#!{sys.executable}
+import os
+import signal
+import sys
+from pathlib import Path
+
+cache = Path(os.environ["METTLE_CACHE_DIR"])
+cache.mkdir(parents=True, exist_ok=True)
+owner = cache / "owner"
+name = Path(sys.argv[0]).name
+action = os.environ["PROBE_ACTION"]
+if action == "reuse" and not owner.exists():
+    sys.exit("existing cache was not reused")
+if owner.exists() and owner.read_text() != name:
+    sys.exit("incompatible caches were shared")
+owner.write_text(name)
+
+temporary = Path(os.environ["TMPDIR"])
+if (temporary / "interrupted").exists():
+    sys.exit("stale scratch was reused")
+if action == "interrupt":
+    (temporary / "interrupted").touch()
+    os.kill(os.getppid(), signal.SIGKILL)
+if action == "fail":
+    sys.exit("expected probe failure")
+""")
+            tool.chmod(0o700)
+
+    def run_probe(self, report, *options, action=""):
+        runner = Path(__file__).resolve().parents[1] / "tests" / "probes.py"
+        result = subprocess.run(
+            [sys.executable, str(runner), "selfhost-parser", str(self.root / "bootstrap"),
+             str(self.root / report), "--seed", str(self.root / "native"),
+             "--filter", "^check-scalar-test-attribute$", *options],
+            env={**self.environment, "PROBE_ACTION": action}, text=True, capture_output=True)
+        evidence = self.root / report / "selfhost-parser" / "evidence.json"
+        return result, json.loads(evidence.read_text()) if evidence.exists() else None
+
+    def test_repeat_reuses_cache_and_disposes_scratch(self):
+        result, first = self.run_probe("first")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result, second = self.run_probe("second", action="reuse")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        source = Path(second["commands"][0]["command"][2])
+        self.assertEqual(str(source), first["commands"][0]["command"][2])
+        self.assertFalse(source.exists())
+
+    def test_interruption_recovery_and_failure_artifacts(self):
+        result, _ = self.run_probe("interrupted", action="interrupt")
+        self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+        result, evidence = self.run_probe("failure", action="fail")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected probe failure", evidence["commands"][0]["stderr"])
+        self.assertFalse(Path(evidence["commands"][0]["command"][2]).exists())
+        result, evidence = self.run_probe("retained", "--keep-artifacts")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        source = Path(evidence["commands"][0]["command"][2])
+        self.assertEqual(source.parent, Path(evidence["artifacts"]))
+        self.assertTrue(source.is_file())
 
 
 class LibraryRunnerTests(unittest.TestCase):

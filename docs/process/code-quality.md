@@ -226,6 +226,12 @@ source command timings seed estimates when no unit history exists. Failures reta
 logs and elapsed time, and evidence is merged in stable case/profile order, not completion
 order. Case names are file names, hence unique. `tests/probes.py` keeps the checks that are not plain programs
 (token/syntax inspection, LLVM fast-math flags).
+The probe runner keeps `evidence.json` under the requested directory and mode.
+Changing the report directory does not create another cache. The runner reuses
+separate bootstrap and native caches, deletes scratch on exit, and clears
+abandoned scratch before rerunning a mode once its previous compiler process
+has stopped. Use `--keep-artifacts` to retain generated files next to the report,
+which records their directory.
 Negative cases (source and multi-file module) require the intended message, phase and
 exact line and column on one diagnostic, not merely somewhere in the output. Hosted panic expectations
 require SIGABRT, not an arbitrary fatal signal.

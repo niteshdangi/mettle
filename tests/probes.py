@@ -14,14 +14,17 @@
 """
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import platform
 import re
 import resource
+import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -34,15 +37,54 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def run_suite(mode, executable, directory, seed=None, case_filter=None, ucd_dir=None):
+def run_suite(mode, executable, directory, seed=None, case_filter=None, ucd_dir=None,
+              keep_artifacts=False):
+    report = Path(directory).resolve() / mode
+    configured_cache = os.environ.get("METTLE_CACHE_DIR")
+    if configured_cache:
+        bootstrap_cache = Path(configured_cache).resolve()
+        root = bootstrap_cache.with_name(bootstrap_cache.name + "-probes")
+    else:
+        cache_home = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+        checkout = hashlib.sha256(os.fsencode(ROOT.parent)).hexdigest()
+        root = (cache_home / "mettle-probes" / checkout).resolve()
+        bootstrap_cache = root / "bootstrap"
+    lane = root / mode
+    lane.mkdir(parents=True, exist_ok=True)
+    with (lane / "lease").open("a") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        report.mkdir(parents=True, exist_ok=True)
+        scratch = lane / "work"
+        if scratch.exists():
+            shutil.rmtree(scratch)
+        if keep_artifacts:
+            work = Path(tempfile.mkdtemp(prefix="artifacts-", dir=report))
+        else:
+            work = scratch
+            work.mkdir()
+        try:
+            temporary = work / "tmp"
+            temporary.mkdir()
+            environment = {**os.environ, "TMPDIR": str(temporary),
+                           "METTLE_CACHE_DIR": str(bootstrap_cache)}
+            _run_suite(mode, executable, work, report, environment, str(root / "native"),
+                       lease.fileno(), seed, case_filter, ucd_dir, keep_artifacts)
+        finally:
+            if not keep_artifacts:
+                shutil.rmtree(work)
+
+
+def _run_suite(mode, executable, directory, report, environment, native_cache, lease,
+               seed, case_filter, ucd_dir, keep_artifacts):
     executable = str(Path(executable).resolve())
-    directory = Path(directory) / mode
-    directory.mkdir(parents=True, exist_ok=True)
+    native_executable = str(Path(seed).resolve()) if seed else None
     evidence = {"scope": "Source regressions through the initial I06 machine boundary; not full language or release qualification",
                 "status": "in_progress", "mode": mode, "compiler_sha256": digest(executable),
                 "host": platform.platform(), "commands": [], "cases": []}
     if case_filter:
         evidence["case_filter"] = case_filter
+    if keep_artifacts:
+        evidence["artifacts"] = str(directory)
 
     def selected(name):
         return not case_filter or re.search(case_filter, name)
@@ -54,8 +96,12 @@ def run_suite(mode, executable, directory, seed=None, case_filter=None, ucd_dir=
         begin = time.perf_counter()
         if arguments[0] == executable and arguments[1:2] in (["build"], ["check"]):
             arguments = [*arguments, "--standalone"]
-        result = processes.run(arguments, text=True, capture_output=True, env=env, input=input_text,
-                                preexec_fn=constrain_memory if memory_limit else None)
+        child_env = {**environment, **(env or {})}
+        if arguments[0] == native_executable and native_executable != executable:
+            child_env["METTLE_CACHE_DIR"] = native_cache
+        result = processes.run(arguments, text=True, capture_output=True, env=child_env,
+                               input=input_text, pass_fds=(lease,),
+                               preexec_fn=constrain_memory if memory_limit else None)
         evidence["commands"].append({"command": list(map(str, arguments)),
                                     "exit_status": result.returncode,
                                     "elapsed_seconds": time.perf_counter() - begin,
@@ -910,7 +956,7 @@ def run_suite(mode, executable, directory, seed=None, case_filter=None, ucd_dir=
             evidence["cases"].append({"name": "package-scalar-check"})
         llvm = Path(os.environ.get("LLVM_BIN", ROOT.parent / ".tools" / "linux-x86_64" / "llvm" / "bin"))
         runtime = os.environ.get("METTLE_RUNTIME", str(Path(executable).parent / "libmettle_runtime.a"))
-        llvm_env = {**os.environ, "PATH": os.pathsep.join((str(llvm), os.environ.get("PATH", ""))),
+        llvm_env = {"PATH": os.pathsep.join((str(llvm), os.environ.get("PATH", ""))),
                     "METTLE_RUNTIME": runtime}
         if selected("package-file-module-visibility"):
             import shutil
@@ -2120,7 +2166,7 @@ fn main(): i32 {
             for tool, tool_options in ((executable, []), (native, ["--library-dir", str(library)])):
                 for profile in ("debug", "release"):
                     run([tool, "build", str(path), "--profile", profile, "-o", str(output), *tool_options], env=llvm_env)
-                    run([str(output)], 42, env={**os.environ, "LC_ALL": "C"})
+                    run([str(output)], 42, env={"LC_ALL": "C"})
             for declarations, expression, phase in (
                 ("copy type State { sum: i32 }\nfn update(mut a: State, mut b: State): i32 { a.sum + b.sum }",
                  "let ptr: fn(mut State, mut State): i32 = update; var state = State(21); ptr(mut state, mut state)", "ownership"),
@@ -6788,7 +6834,8 @@ fn main(): i32 { if sized("unsized") { 0 } else { 1 } }
                 def disposition(ignored=ignored):
                     signal.signal(signal.SIGPIPE, signal.SIG_IGN if ignored else signal.SIG_DFL)
                 child = subprocess.Popen([str(binary)], stdout=subprocess.PIPE,
-                                         stderr=subprocess.PIPE, preexec_fn=disposition)
+                                         stderr=subprocess.PIPE, preexec_fn=disposition,
+                                         env=environment, pass_fds=(lease,))
                 child.stdout.read(16)
                 child.stdout.close()
                 stderr = child.stderr.read()
@@ -6811,8 +6858,7 @@ fn main(): i32 { if sized("unsized") { 0 } else { 1 } }
         address_binary = directory / "asan-heap-overflow"
         run([executable, "build", str(address), "-o", str(address_binary),
              "--sanitize", "address"])
-        address_env = {**os.environ,
-                       "ASAN_OPTIONS": "halt_on_error=1:abort_on_error=0:exitcode=99"}
+        address_env = {"ASAN_OPTIONS": "halt_on_error=1:abort_on_error=0:exitcode=99"}
         report = run([str(address_binary)], expected=99, env=address_env)
         if "AddressSanitizer: heap-buffer-overflow" not in report.stderr:
             raise AssertionError("ASan did not report the emitted heap overflow")
@@ -6863,8 +6909,7 @@ fn main(): i32 { if sized("unsized") { 0 } else { 1 } }
         race_binary = directory / "tsan-data-race"
         run([executable, "build", str(race), "-o", str(race_binary),
              "--sanitize", "thread"])
-        race_env = {**os.environ,
-                    "TSAN_OPTIONS": "halt_on_error=1:abort_on_error=0:exitcode=99"}
+        race_env = {"TSAN_OPTIONS": "halt_on_error=1:abort_on_error=0:exitcode=99"}
         report = run([str(race_binary)], expected=99, env=race_env)
         if "ThreadSanitizer: data race" not in report.stderr:
             raise AssertionError("TSan did not report the emitted data race")
@@ -7096,7 +7141,7 @@ fn main(): i32 { if sized("unsized") { 0 } else { 1 } }
         if case_filter and not evidence["cases"]:
             raise ValueError("no cases match --filter")
         evidence["status"] = "passed"
-    except Exception as error:
+    except (Exception, KeyboardInterrupt) as error:
         evidence["status"] = "failed"
         evidence["error"] = str(error)
         raise
@@ -7104,7 +7149,7 @@ fn main(): i32 { if sized("unsized") { 0 } else { 1 } }
         evidence["child_peak_rss_high_water"] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
         evidence["rss_units"] = "bytes" if platform.system() == "Darwin" else "KiB"
         evidence["rss_scope"] = "cumulative child high-water mark, not isolated per-command memory"
-        (directory / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
+        (report / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
     print(f"{mode}: passed; {len(evidence['cases'])} retained cases, {len(evidence['commands'])} commands")
 
 
@@ -7117,6 +7162,8 @@ if __name__ == "__main__":
     parser.add_argument("--seed", help="compiled Mettle seed for selfhost probes")
     parser.add_argument("--filter", help="only selfhost lexer/parser cases whose name matches this regular expression")
     parser.add_argument("--ucd-dir", help="pinned Unicode 16.0.0 UCD directory for selfhost-unicode")
+    parser.add_argument("--keep-artifacts", action="store_true",
+                        help="retain this run's generated files next to its evidence.json")
     args = parser.parse_args()
     if args.mode.startswith("selfhost-") and not args.seed:
         parser.error(args.mode + " requires --seed")
@@ -7124,4 +7171,5 @@ if __name__ == "__main__":
         parser.error("--filter requires selfhost-parser or selfhost-lexer")
     if args.mode == "selfhost-unicode" and not args.ucd_dir:
         parser.error("selfhost-unicode requires --ucd-dir")
-    run_suite(args.mode, args.executable, args.directory, args.seed, args.filter, args.ucd_dir)
+    run_suite(args.mode, args.executable, args.directory, args.seed, args.filter, args.ucd_dir,
+              args.keep_artifacts)
