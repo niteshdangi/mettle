@@ -158,7 +158,7 @@ copy enum Work {
     ConstructOutcome(OutcomeType, bool, Span), BindPayload(usize, Span), BindOwnedPayload(usize?, usize, Span),
     BindTuplePattern(NodeId), BindOwnedTuplePattern(NodeId, usize),
     ConstructPresent(CopyPayload, Span), BlackBox(NodeId),
-    Unit(Span), Boolean(bool, Span), Discard(Span), Enter(usize), Jump(usize), MoveLocal(usize)
+    Unit(Span), Boolean(bool, Span), Discard(Span), DropRoot(usize, Span), Enter(usize), Jump(usize), MoveLocal(usize)
 }
 
 type Builder {
@@ -1571,7 +1571,11 @@ fn evaluate(mut builder: Builder, read sources: List<SourceModule>, read source:
             if let present(Binding.DiscardPlace) = fact.binding { builder.emit(Operation.Unit, Scalar.Unit, span) }
             else {
                 builder.work.push(Work.Bind(id))
-                builder.work.push(Work.Evaluate(parsed.children[(item.children.end - 1u32) as usize]))
+                let last = item.children.end - 1u32
+                let initializer = if parsed.nodes[parsed.children[last as usize].index as usize].kind.is(NodeKind.LetElse) {
+                    parsed.children[(last - 1u32) as usize]
+                } else { parsed.children[last as usize] }
+                builder.work.push(Work.Evaluate(initializer))
             }
         },
         NodeKind.Assign => {
@@ -1785,6 +1789,9 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 let value = try builder.pop_value(at)
                 builder.drop_value(value, at)
             },
+            Work.DropRoot(root, at) => {
+                builder.blocks[builder.current].instructions.push(Instruction(Operation.DropOwned(root), at))
+            },
             Work.LeaveScope(size, at) => builder.leave_scope(size, at, true),
             Work.Return(at) => {
                 try builder.finish_result(constructed, at)
@@ -1853,6 +1860,107 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                     present(Binding.TuplePattern) => {
                         let pattern = child(parsed, parsed.nodes[id.index as usize], 0usize)
                         try lower_tuple_pattern(mut builder, parsed, expressions, checked, pattern, value)
+                    },
+                    present(Binding.LetElse) => {
+                        let item = parsed.nodes[id.index as usize]
+                        let pattern_id = child(parsed, item, 0usize)
+                        let else_node = parsed.nodes[parsed.children[(item.children.end - 1u32) as usize].index as usize]
+                        let else_block = child(parsed, else_node, 0usize)
+                        let present(pattern) = expressions.expression(pattern_id) else { throw LoweringError.Inconsistent(at) }
+                        match pattern.binding {
+                            present(Binding.TaggedPattern(alternate, binding_index)) => {
+                                let (positive, negative) = match value.value_type {
+                                    DataType.Outcome(outcome) => (outcome.ok.value_type(), present(outcome.err.value_type())),
+                                    DataType.Optional(payload) => (payload.value_type(), none),
+                                    _ => throw LoweringError.Inconsistent(at)
+                                }
+                                let matched_payload = if alternate { negative } else { present(positive) }
+                                let unmatched_payload = if alternate { present(positive) } else { negative }
+                                let matched_root = if let present(ty) = matched_payload, owns_value(checked, ty) { builder.new_root(ty).root } else { none }
+                                let else_root = if let present(ty) = unmatched_payload, owns_value(checked, ty) { builder.new_root(ty).root } else { none }
+                                let matched_block = builder.continuation(if matched_root.is_present() { none } else { matched_payload }, at)
+                                let else_target = builder.continuation(if else_root.is_present() { none } else { unmatched_payload }, else_node.span)
+                                let matched_edge = builder.edge(matched_block)
+                                let else_edge = builder.edge(else_target)
+                                let (succeeded, failed, success_root, failure_root) = if alternate {
+                                    (take else_edge, take matched_edge, else_root, matched_root)
+                                } else {
+                                    (take matched_edge, take else_edge, matched_root, else_root)
+                                }
+                                match value.value_type {
+                                    DataType.Outcome(outcome) => {
+                                        if let present(root) = value.root {
+                                            builder.close(Terminator.SwitchOwnedOutcome(outcome, root, success_root, failure_root, take succeeded, take failed))
+                                        } else { builder.close(Terminator.SwitchOutcome(outcome, value.slot, take succeeded, take failed)) }
+                                    },
+                                    DataType.Optional(payload) => {
+                                        if let present(root) = value.root {
+                                            let present(destination) = success_root else { throw LoweringError.Inconsistent(at) }
+                                            builder.close(Terminator.SwitchOwnedOptional(payload, root, destination, take succeeded, take failed))
+                                        } else { builder.close(Terminator.SwitchOptional(payload, value.slot, take succeeded, take failed)) }
+                                    },
+                                    _ => throw LoweringError.Inconsistent(at)
+                                }
+                                builder.work.push(Work.Unit(at))
+                                if matched_payload.is_present() {
+                                    let subpattern = child(parsed, parsed.nodes[pattern_id.index as usize], 1usize)
+                                    let is_tuple = if let present(sub) = expressions.expression(subpattern),
+                                        let present(Binding.TuplePattern) = sub.binding { true } else { false }
+                                    if is_tuple {
+                                        if let present(index) = matched_root { builder.work.push(Work.BindOwnedTuplePattern(subpattern, index)) }
+                                        else { builder.work.push(Work.BindTuplePattern(subpattern)) }
+                                    } else {
+                                        builder.work.push(if let present(index) = matched_root { Work.BindOwnedPayload(binding_index, index, at) }
+                                            else if let present(index) = binding_index { Work.BindPayload(index, at) } else { Work.Discard(at) })
+                                    }
+                                }
+                                builder.work.push(Work.Enter(matched_block))
+                                builder.work.push(Work.Evaluate(else_block))
+                                if let present(index) = else_root { builder.work.push(Work.DropRoot(index, else_node.span)) }
+                                else if unmatched_payload.is_present() { builder.work.push(Work.Discard(else_node.span)) }
+                                builder.work.push(Work.Enter(else_target))
+                            },
+                            present(Binding.PayloadPattern(ordinal, first)) => {
+                                let present(owner) = pattern.enumeration else { throw LoweringError.Inconsistent(at) }
+                                let matched_block = builder.continuation(none, at)
+                                let else_target = builder.continuation(none, else_node.span)
+                                let yes = builder.edge(matched_block)
+                                let no = builder.edge(else_target)
+                                let end = parsed.nodes[pattern_id.index as usize].children.end
+                                for position in first..end {
+                                    let child_id = parsed.children[position as usize]
+                                    let present(field) = expressions.expression(child_id) else { throw LoweringError.Inconsistent(at) }
+                                    let present(ty) = value_type(field) else { throw LoweringError.Inconsistent(at) }
+                                    builder.blocks[matched_block].parameters.push(ty)
+                                }
+                                builder.close(Terminator.BranchVariant(owner, ordinal, value.slot, take yes, take no))
+                                builder.work.push(Work.Unit(at))
+                                for position in first..end {
+                                    let child_id = parsed.children[position as usize]
+                                    let field_at = parsed.nodes[child_id.index as usize].span
+                                    let present(field) = expressions.expression(child_id) else { throw LoweringError.Inconsistent(field_at) }
+                                    builder.work.push(if let present(Binding.Local(slot)) = field.binding { Work.BindPayload(slot, field_at) }
+                                        else { Work.Discard(field_at) })
+                                }
+                                builder.work.push(Work.Enter(matched_block))
+                                builder.work.push(Work.Evaluate(else_block))
+                                builder.work.push(Work.Enter(else_target))
+                            },
+                            present(Binding.PatternVariant(bits)) => {
+                                let present(owner) = pattern.enumeration else { throw LoweringError.Inconsistent(at) }
+                                builder.emit(Operation.EnumTest(owner, bits, value.slot), Scalar.Bool, at)
+                                let condition = try builder.pop_value(at)
+                                let matched_block = builder.continuation(none, at)
+                                let else_target = builder.continuation(none, else_node.span)
+                                builder.branch(condition.slot, matched_block, else_target)
+                                builder.work.push(Work.Unit(at))
+                                builder.work.push(Work.Enter(matched_block))
+                                builder.work.push(Work.Evaluate(else_block))
+                                builder.work.push(Work.Enter(else_target))
+                            },
+                            _ => { throw LoweringError.Inconsistent(at) }
+                        }
+                        continue
                     },
                     none => builder.drop_value(value, at),
                     _ => { throw LoweringError.Inconsistent(at) }

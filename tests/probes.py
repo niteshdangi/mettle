@@ -5182,6 +5182,68 @@ fn main(): i32 {
                     run([tool, "build", str(path), "--profile", profile, "-o", str(output)], env=llvm_env)
                     run([str(output)], 42)
             evidence["cases"].append({"name": "build-native-floats"})
+        if selected("build-native-let-else-and-unit-fn"):
+            path = source("build-native-let-else-and-unit-fn", """\
+extern "C" { unsafe fn putchar(value: i32): i32; }
+type Guard {
+    tag: i32
+    drop { let _ = unsafe { putchar(self.tag) } }
+}
+copy enum Shape { Empty, Pair(i32, i32) }
+unsafe fn emit_char(code: i32) {
+    let _ = putchar(code)
+}
+fn make_guard(tag: i32, fail: bool): Guard throws i32 {
+    if fail { throw 9 }
+    Guard(tag)
+}
+fn run_outcome(fail: bool): i32 {
+    let success(g) = capture make_guard(65, fail) else {
+        unsafe { emit_char(66) }
+        return 10
+    }
+    g.tag
+}
+fn run_optional(value: i32?): i32 {
+    let present(n) = value else { return 5 }
+    n + 1
+}
+fn run_enum(shape: Shape): i32 {
+    let Shape.Pair(a, b) = shape else { return 3 }
+    a + b
+}
+fn run_loop(): i32 {
+    var i = 0
+    var sum = 0
+    while i < 4 {
+        let item: i32? = if i < 3 { present(i + 1) } else { none }
+        let present(v) = item else { break }
+        sum = sum + v
+        i = i + 1
+    }
+    sum
+}
+fn main(): i32 {
+    let a = run_outcome(false)
+    let b = run_outcome(true)
+    let c = run_optional(present(4)) + run_optional(none)
+    let d = run_enum(Shape.Pair(2, 3)) + run_enum(Shape.Empty)
+    let e = run_loop()
+    if a == 65 && b == 10 && c == 10 && d == 8 && e == 6 { 42 } else { 1 }
+}
+""")
+            output = directory / "native-let-else"
+            for tool in (executable, native):
+                for profile in ("debug", "release"):
+                    run([tool, "build", str(path), "--profile", profile, "-o", str(output)], env=llvm_env)
+                    result = run([str(output)], 42)
+                    assert result.stdout == "AB", result.stdout
+            program = path.read_text()
+            path.write_text(program.replace("else { return 5 }", "else { 5 }"))
+            for tool in (executable, native):
+                rejected = run([tool, "check", str(path)], 1)
+                assert "error[type]:" in rejected.stderr, rejected.stderr
+            evidence["cases"].append({"name": "build-native-let-else-and-unit-fn"})
         if selected("build-native-abort"):
             helper = ("fn abort(): Never { core.intrinsics.abort() }\n"
                       "fn forward(_code: i32): Never { abort() }\n"

@@ -220,7 +220,7 @@ pub copy enum Binding {
     ByteArrayArgument(bool, ProductId?), ByteSliceReborrow(usize, bool, ProductId?),
     FunctionAddress(FunctionId), IndirectCall(IndirectEffect), LoadField(ProductId, usize), RawWitnessCall(FunctionId, NodeId, usize),
     DirectCallbackArgument, DirectCallbackParameter(FunctionId),
-    CaptureCall(FunctionId, OutcomeType, bool), TaggedPattern(bool, usize?), TuplePattern, OptionalPattern(usize?), TakeLocal(usize),
+    CaptureCall(FunctionId, OutcomeType, bool), TaggedPattern(bool, usize?), TuplePattern, OptionalPattern(usize?), LetElse, TakeLocal(usize),
     TakeOwned(bool, usize), TakeTupleField(bool, usize, usize)
 }
 
@@ -2555,10 +2555,14 @@ fn signature_header(read bytes: [u8], read parsed: Parsed,
         offset += 1u32
     }
     let count = item.children.end - item.children.begin
-    if count < offset + 4u32 { throw unsupported(item.span) }
+    if count < offset + 3u32 { throw unsupported(item.span) }
     let generic = node(parsed, child(parsed, item, offset + 1u32)).kind.is(NodeKind.GenericParameters)
     let extra = if generic { 1u32 } else { 0u32 }
-    let tail = offset + 3u32 + extra
+    if count < offset + 3u32 + extra { throw unsupported(item.span) }
+    let result_slot = offset + 2u32 + extra
+    let result_candidate = node(parsed, child(parsed, item, result_slot))
+    let omitted_result = result_candidate.kind.is(NodeKind.Block) || result_candidate.kind.is(NodeKind.TypeEffect)
+    let tail = result_slot + if omitted_result { 0u32 } else { 1u32 }
     if count < tail + 1u32 || (inherent && generic && !static_method) { throw unsupported(item.span) }
     let effect = node(parsed, child(parsed, item, tail))
     let error = if effect.kind.is(NodeKind.TypeEffect) {
@@ -2582,8 +2586,9 @@ fn signature_header(read bytes: [u8], read parsed: Parsed,
         if static_method { none }
         else { present(MethodReceiver(nominal, explicit, receiver_access)) }
     } else { none }
-    let (identifier, result, parameters, locals) = try signature_syntax(bytes, parsed, item, offset, extra,
+    let (identifier, parsed_result, parameters, locals) = try signature_syntax(bytes, parsed, item, offset, extra,
         method_receiver.is_present(), explicit.is_present())
+    let result = if omitted_result { body } else { parsed_result }
     var defaulted = false
     for id in parameters.as_slice() {
         let parameter = node(parsed, id)
@@ -2878,7 +2883,9 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
         takes.push(owned)
     }
     let annotation = node(parsed, result)
-    let result_type = if let present(index) = try generic_parameter(bytes, parsed, annotation, names) {
+    let result_type = if annotation.kind.is(NodeKind.Block) {
+        GenericType.Scalar(Scalar.Unit)
+    } else if let present(index) = try generic_parameter(bytes, parsed, annotation, names) {
         if bounds[index].callback.is_present() { throw unsupported(annotation.span) }
         if bounds[index].unsized {
             throw CheckError(CheckPhase.Type, annotation.span, "function result requires a sized type")
@@ -8424,17 +8431,71 @@ fn statement_expression<region r>(read context: Context<region r>, mut body: Bod
         NodeKind.Binding => {
             let pattern_id = child(parsed, item, 0u32)
             let pattern = node(parsed, pattern_id)
-            let wildcard = pattern.kind.is(NodeKind.PatternWildcard)
-            let tuple = pattern.kind.is(NodeKind.PatternTuple)
-            if !wildcard && !tuple && !pattern.kind.is(NodeKind.Name) { throw unsupported(pattern.span) }
             let count = item.children.end - item.children.begin
             let op = try operator_span(parsed, item)
             let writable = read bytes[op.begin as usize..op.end as usize] == b"var"
+            let has_else = count >= 3u32 && node(parsed, child(parsed, item, count - 1u32)).kind.is(NodeKind.LetElse)
+            if has_else {
+                if writable || count < 3u32 || count > 4u32 { throw unsupported(item.span) }
+                let else_node = node(parsed, child(parsed, item, count - 1u32))
+                let else_block = child(parsed, else_node, 0u32)
+                let initializer = child(parsed, item, count - 2u32)
+                let annotation = if count == 4u32 {
+                    let syntax = node(parsed, child(parsed, item, 1u32))
+                    let value = try signature_type(context.sources, context.declarations, context.layouts, context.mounts,
+                        context.libraries, context.owner.module_index, syntax, true, false, false, true)
+                    present(ValueType.from_data(value))
+                } else { none }
+                let view = if let present(expected) = annotation { expected.is_byte_view() } else { false }
+                let actual = try expression(context, mut body, initializer, reachable, view, false, annotation)
+                let scalar = if let present(expected) = annotation {
+                    try require_type(mut body, actual, expected, item.span)
+                    present(expected)
+                } else { actual }
+                let fallback = try expression(context, mut body, else_block, reachable && actual.is_present())
+                if fallback.is_present() {
+                    throw CheckError(CheckPhase.Type, node(parsed, else_block).span, "let-else fallback must diverge")
+                }
+                if let present(value) = scalar {
+                    match value {
+                        ValueType.Optional(payload) => {
+                            let arity = pattern.children.end - pattern.children.begin
+                            if !pattern.kind.is(NodeKind.PatternVariant) || arity == 0u32 { throw unsupported(pattern.span) }
+                            let tag = node(parsed, child(parsed, pattern, 0u32)).span
+                            let alternate = try optional_pattern(read bytes[tag.begin as usize..tag.end as usize], arity, pattern.span)
+                            let index = if !alternate {
+                                try bind_variant_payload(context, mut body, pattern, payload.value_type(), true)
+                            } else { none }
+                            body.record(pattern_id, Fact(none, present(Binding.TaggedPattern(alternate, index)), none))
+                        },
+                        ValueType.Outcome(outcome) => {
+                            let arity = pattern.children.end - pattern.children.begin
+                            if !pattern.kind.is(NodeKind.PatternVariant) || arity != 2u32 { throw unsupported(pattern.span) }
+                            let tag = node(parsed, child(parsed, pattern, 0u32)).span
+                            let spelling = read bytes[tag.begin as usize..tag.end as usize]
+                            if spelling != b"success" && spelling != b"failure" { throw unsupported(pattern.span) }
+                            let alternate = spelling == b"failure"
+                            let ty = if alternate { outcome.err.value_type() } else { outcome.ok.value_type() }
+                            let index = try bind_variant_payload(context, mut body, pattern, ty, true)
+                            body.record(pattern_id, Fact(none, present(Binding.TaggedPattern(alternate, index)), none))
+                        },
+                        ValueType.Enumeration(owner) => {
+                            let _ = try pattern_variant(context, mut body, pattern_id, owner, true, false)
+                        },
+                        _ => { throw unsupported(pattern.span) }
+                    }
+                    binding = present(Binding.LetElse)
+                }
+                let result = if actual.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+                body.record(id, Fact(result, binding, none))
+                return result
+            }
+            let wildcard = pattern.kind.is(NodeKind.PatternWildcard)
+            let tuple = pattern.kind.is(NodeKind.PatternTuple)
+            if !wildcard && !tuple && !pattern.kind.is(NodeKind.Name) { throw unsupported(pattern.span) }
             if tuple && writable { throw unsupported(pattern.span) }
             if count < 2u32 || count > 3u32 { throw unsupported(item.span) }
             let initializer = child(parsed, item, count - 1u32)
-            let initial = node(parsed, initializer)
-            if initial.kind.is(NodeKind.LetElse) { throw unsupported(initial.span) }
             let annotation = if count == 3u32 {
                 let syntax = node(parsed, child(parsed, item, 1u32))
                 if syntax.kind.is(NodeKind.TypeArray) {
@@ -13862,6 +13923,7 @@ fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<D
             } else { none }
             if header.region_binder.is_present() && region_source.is_none() { throw unsupported(annotation.span) }
             let result = if let present(product) = header.constructor { DataType.ProductPlace(product) }
+                else if annotation.kind.is(NodeKind.Block) { DataType.Scalar(Scalar.Unit) }
                 else if let present(result) = region_result { result }
                 else if let present(result) = borrowed { result }
                 else if let present(result) = named_borrow { result }
