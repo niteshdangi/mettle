@@ -172,13 +172,37 @@ copy enum SpecializedEffect { Plain, ConsumingReceiver, Propagate(DataType), Cap
 type Specialization { call: NodeId; declaration: FunctionDeclaration; arguments: SpecializationArguments; effect: SpecializedEffect }
 type DefinitionWork { id: FunctionId; arguments: List<GenericArgument> }
 copy type BinaryProductDemand { origin: ProductId; first: ProductId; second: ProductId; span: Span }
-enum ProductDemand { Binary(BinaryProductDemand), RefCell(usize, Pointee, Span), Tuple(usize, NodeId, List<Pointee>) }
+copy enum TupleComponent { Pointee(Pointee), Outcome(OutcomeType) }
+
+extend TupleComponent {
+    fn append_key(mut key: List<(usize, usize, usize)>): Unit {
+        match self {
+            TupleComponent.Pointee(value) => key.push(value.identity_key()),
+            TupleComponent.Outcome(outcome) => {
+                key.push((9usize, 0usize, 0usize))
+                key.push(outcome.ok.identity_key())
+                key.push(outcome.err.identity_key())
+            }
+        }
+    }
+
+    fn value_type(): ValueType {
+        match self {
+            TupleComponent.Pointee(Pointee.Scalar(scalar)) => ValueType.Concrete(scalar),
+            TupleComponent.Pointee(Pointee.Product(product)) => ValueType.Product(product),
+            TupleComponent.Pointee(Pointee.Enumeration(id)) => ValueType.Enumeration(id),
+            TupleComponent.Outcome(outcome) => ValueType.Outcome(outcome)
+        }
+    }
+}
+
+enum ProductDemand { Binary(BinaryProductDemand), RefCell(usize, Pointee, Span), Tuple(usize, NodeId, List<TupleComponent>) }
 copy type ClosureDemand { expression: NodeId; body: NodeId; result: DataType }
 alias BinaryProductKey = (usize, (usize, usize, usize), (usize, usize, usize))
 enum CheckedDefinition { Body(BodyFacts, usize, List<Specialization>), Product(ProductDemand), Closure(ClosureDemand) }
 
 pub copy enum Binding {
-    Function(FunctionId), ValueReceiverCall(FunctionId), ThrowingCall(FunctionId, DataType),
+    Function(FunctionId), ValueReceiverCall(FunctionId), ThrowingCall(FunctionId, DataType, bool),
     Parameter(usize), Local(usize), Loop(NodeId), Abort, BlackBox(NodeId), Constant(usize), DiscardPlace,
     ConstantText(usize, Span), StaticScalar(usize), StaticAtomic(usize), AtomicOrder(mettle_types.AtomicOrdering),
     AtomicLoad(NodeId), AtomicCompareExchange(NodeId),
@@ -196,8 +220,8 @@ pub copy enum Binding {
     ByteArrayArgument(bool, ProductId?), ByteSliceReborrow(usize, bool, ProductId?),
     FunctionAddress(FunctionId), IndirectCall(IndirectEffect), LoadField(ProductId, usize), RawWitnessCall(FunctionId, NodeId, usize),
     DirectCallbackArgument, DirectCallbackParameter(FunctionId),
-    CaptureCall(FunctionId, OutcomeType), TaggedPattern(bool, usize?), TuplePattern, OptionalPattern(usize?), TakeLocal(usize),
-    TakeOwned(bool, usize)
+    CaptureCall(FunctionId, OutcomeType, bool), TaggedPattern(bool, usize?), TuplePattern, OptionalPattern(usize?), TakeLocal(usize),
+    TakeOwned(bool, usize), TakeTupleField(bool, usize, usize)
 }
 
 pub copy enum IndirectEffect { Plain, Capture, Propagate(DataType) }
@@ -260,6 +284,16 @@ extend BodyFacts {
     pub fn has_place_takes(): bool { !self.taken_places.is_empty() }
     pub fn local_is_taken(index: usize): bool { self.taken_places.contains((false, index)) }
     pub fn parameter_is_taken(index: usize): bool { self.taken_places.contains((true, index)) }
+
+    pub fn split_tuple_places(): List<(bool, usize)> {
+        var result = List<(bool, usize)>()
+        for entry in self.expressions.as_slice() {
+            if let present(fact) = entry, let present(Binding.TakeTupleField(parameter, index, _)) = fact.binding {
+                result.push((parameter, index))
+            }
+        }
+        result
+    }
 
     mut fn resolve_constants(read values: List<constants.Value?>): Unit {
         for index in 0usize..self.expressions.len() {
@@ -1617,6 +1651,27 @@ fn static_read_pointee(read bytes: [u8], read parsed: Parsed, annotation: Syntax
     if read bytes[origin.span.begin as usize..origin.span.end as usize] == b"static" { present(pointee) } else { none }
 }
 
+fn field_effect_payload(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
+    from: usize, self_type: ProductId?, annotation: SyntaxNode): EffectPayload throws CheckError {
+    let parsed = read source_file(sources, from).syntax
+    if annotation.kind.is(NodeKind.TypeOptional) {
+        let inner = node(parsed, child(parsed, annotation, 0u32))
+        return match try product_pointee(sources, declarations, mounts, libraries, from, self_type, inner) {
+            Pointee.Scalar(Scalar.Never) => { throw unsupported(inner.span) },
+            Pointee.Scalar(scalar) => EffectPayload.OptionalScalar(scalar),
+            Pointee.Product(target) => EffectPayload.OptionalProduct(target),
+            Pointee.Enumeration(target) => EffectPayload.OptionalEnumeration(target)
+        }
+    }
+    match try product_pointee(sources, declarations, mounts, libraries, from, self_type, annotation) {
+        Pointee.Scalar(Scalar.Never) => { throw unsupported(annotation.span) },
+        Pointee.Scalar(scalar) => EffectPayload.Scalar(scalar),
+        Pointee.Product(target) => EffectPayload.Product(target),
+        Pointee.Enumeration(target) => EffectPayload.Enumeration(target)
+    }
+}
+
 fn product_field_type(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
     from: usize, self_type: ProductId?, annotation: SyntaxNode): FieldType throws CheckError {
@@ -1630,6 +1685,15 @@ fn product_field_type(read sources: List<SourceModule>, read declarations: List<
     if annotation.kind.is(NodeKind.TypeCallable) {
         let present(id) = declarations[from].callable_types.get(annotation.span.begin) else { throw unsupported(annotation.span) }
         return FieldType.Callable(*id)
+    }
+    if annotation.kind.is(NodeKind.TypeOutcome) {
+        let arguments = node(parsed, child(parsed, annotation, 1u32))
+        if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported(annotation.span) }
+        let ok_node = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
+        let err_node = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
+        let ok = try field_effect_payload(sources, declarations, mounts, libraries, from, self_type, ok_node)
+        let err = try field_effect_payload(sources, declarations, mounts, libraries, from, self_type, err_node)
+        return FieldType.Outcome(OutcomeType(ok, err))
     }
     if annotation.kind.is(NodeKind.TypeOptional) {
         let inner = node(parsed, child(parsed, annotation, 0u32))
@@ -1798,15 +1862,13 @@ fn product_header(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem
     let members = node(parsed, child(parsed, item, member_index))
     if !members.kind.is(NodeKind.Members) { throw unsupported(members.span) }
     var destructor: NodeId? = none
-    if !type_parameters.is_empty() {
-        for index in members.children.begin..members.children.end {
-            let id = parsed.children[index as usize]
-            let member = node(parsed, id)
-            if !member.kind.is(NodeKind.Destructor) { continue }
-            if copyable { throw CheckError(CheckPhase.Type, member.span, "a type with a destructor cannot be Copy") }
-            if destructor.is_present() { throw CheckError(CheckPhase.Name, member.span, "duplicate destructor") }
-            destructor = present(id)
-        }
+    for index in members.children.begin..members.children.end {
+        let id = parsed.children[index as usize]
+        let member = node(parsed, id)
+        if !member.kind.is(NodeKind.Destructor) { continue }
+        if copyable { throw CheckError(CheckPhase.Type, member.span, "a type with a destructor cannot be Copy") }
+        if destructor.is_present() { throw CheckError(CheckPhase.Name, member.span, "duplicate destructor") }
+        destructor = present(id)
     }
     ProductHeader(declaration.id, try name(bytes, parsed, identifier), members, take regions, take type_parameters,
         destructor, none, c_layout, copyable, visibility, none, none, 0u8)
@@ -1872,7 +1934,7 @@ fn product_fields(read sources: List<SourceModule>, read declarations: List<Decl
             if template { throw unsupported(field.span) }
             continue
         }
-        if template && field.kind.is(NodeKind.Destructor) {
+        if field.kind.is(NodeKind.Destructor) {
             continue
         }
         let (spelling, annotation, exported) = try product_member(bytes, parsed, field)
@@ -2461,7 +2523,6 @@ fn signature_header(read bytes: [u8], read parsed: Parsed,
     if count < tail + 1u32 || (inherent && generic && !static_method) { throw unsupported(item.span) }
     let effect = node(parsed, child(parsed, item, tail))
     let error = if effect.kind.is(NodeKind.TypeEffect) {
-        if inherent { throw unsupported(effect.span) }
         present(child(parsed, effect, 0u32))
     } else { none }
     let body_offset = tail + if error.is_present() { 1u32 } else { 0u32 }
@@ -3701,16 +3762,17 @@ fn bind_generic_pattern<region r>(read context: Context<region r>, mut moved: Ge
         if let GenericType.Parameter(_) = value { throw unsupported(pattern.span) }
         throw CheckError(CheckPhase.Type, pattern.span, "tuple pattern requires a tuple value")
     }
-    var entries = List<(NodeId, Pointee)>()
+    var entries = List<(NodeId, TupleComponent)>()
     var names = Set<List<u8>>()
-    try collect_tuple_pattern(context, id, Pointee.Product(product), mut entries, mut names)
+    try collect_tuple_pattern(context, id, TupleComponent.Pointee(Pointee.Product(product)), mut entries, mut names)
     for (binding, field) in entries.as_slice() {
         let leaf = node(parsed, binding)
         if !leaf.kind.is(NodeKind.Name) { continue }
         let ty = match field {
-            Pointee.Scalar(scalar) => GenericType.Scalar(scalar),
-            Pointee.Product(product) => GenericType.Product(product),
-            Pointee.Enumeration(id) => GenericType.Enumeration(id)
+            TupleComponent.Pointee(Pointee.Scalar(scalar)) => GenericType.Scalar(scalar),
+            TupleComponent.Pointee(Pointee.Product(product)) => GenericType.Product(product),
+            TupleComponent.Pointee(Pointee.Enumeration(id)) => GenericType.Enumeration(id),
+            TupleComponent.Outcome(_) => { throw unsupported(leaf.span) }
         }
         moved.bind(try name(context.source.bytes.as_slice(), parsed, leaf), ty)
     }
@@ -4913,7 +4975,59 @@ fn field_layout(read layouts: List<List<ProductState>>, read declarations: List<
                 throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
             }
             tagged
+        },
+        FieldType.Outcome(outcome) => {
+            let ok = try effect_payload_layout(layouts, declarations, outcome.ok, span)
+            let err = try effect_payload_layout(layouts, declarations, outcome.err, span)
+            let present(tagged) = ok.tagged_outcome(err) else {
+                throw CheckError(CheckPhase.Type, span, "Outcome size exceeds target address space")
+            }
+            tagged
         }
+    }
+}
+
+fn effect_payload_layout(read layouts: List<List<ProductState>>, read declarations: List<Declarations>,
+    payload: EffectPayload, span: Span): ObjectLayout throws CheckError {
+    match payload {
+        EffectPayload.Scalar(scalar) => scalar.hosted_layout(),
+        EffectPayload.Product(target) => {
+            let present(layout) = layouts[target.module_index][target.index].layout else {
+                throw CheckError(CheckPhase.Type, span, "Outcome payload must be sized")
+            }
+            layout
+        },
+        EffectPayload.Enumeration(target) => {
+            let item = read declarations[target.module_index].enumerations[target.index]
+            if !item.has_payloads { item.representation.hosted_layout() }
+            else {
+                let present(layout) = item.payload_layout else { throw unsupported(span) }
+                layout
+            }
+        },
+        EffectPayload.OptionalScalar(scalar) => {
+            let present(tagged) = scalar.hosted_layout().tagged_optional() else {
+                throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
+            }
+            tagged
+        },
+        EffectPayload.OptionalProduct(target) => {
+            let present(layout) = layouts[target.module_index][target.index].layout else {
+                throw CheckError(CheckPhase.Type, span, "optional payload must be sized")
+            }
+            let present(tagged) = layout.tagged_optional() else {
+                throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
+            }
+            tagged
+        },
+        EffectPayload.OptionalEnumeration(target) => {
+            let layout = declarations[target.module_index].enumerations[target.index].representation.hosted_layout()
+            let present(tagged) = layout.tagged_optional() else {
+                throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
+            }
+            tagged
+        },
+        EffectPayload.Pointer(_) => ObjectLayout(8u64, 8u64)
     }
 }
 
@@ -4969,6 +5083,19 @@ fn generic_tuple_component<region r>(read context: Context<region r>, owner: usi
         if generic.bounds[slot].callback.is_present() { throw unsupported(component.span) }
         return GenericType.Parameter(slot)
     }
+    if component.kind.is(NodeKind.TypeOutcome) {
+        let parsed = read source.syntax
+        let arguments = node(parsed, child(parsed, component, 1u32))
+        if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported(component.span) }
+        let ok_node = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
+        let err_node = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
+        if let present(slot) = try generic_parameter(source.bytes.as_slice(), parsed, ok_node, generic.names) {
+            let err = try signature_type(context.sources, context.declarations, context.layouts,
+                context.package_mounts[context.sources[owner].package_index], context.libraries, owner, err_node, true, false)
+            let present(err_payload) = err.effect_payload() else { throw unsupported(err_node.span) }
+            return GenericType.Outcome(slot, err_payload)
+        }
+    }
     match try signature_type(context.sources, context.declarations, context.layouts,
         context.package_mounts[context.sources[owner].package_index], context.libraries, owner, component, true, false) {
         DataType.Scalar(scalar) => GenericType.Scalar(scalar),
@@ -4983,21 +5110,32 @@ fn specialize_tuple_result<region r>(read context: Context<region r>, mut body: 
     let parsed = read source_file(context.sources, owner).syntax
     let tuple = node(parsed, id)
     let count = tuple.children.end - tuple.children.begin
-    var components = with_capacity<Pointee>(count as usize)
+    var components = with_capacity<TupleComponent>(count as usize)
     for index in 0u32..count {
         let component = node(parsed, child(parsed, tuple, index))
-        let required = try generic_tuple_component(context, owner, generic, component)
-        let ty = match substitute(required, arguments, context.layouts) {
-            present(DataType.Scalar(scalar)) => Pointee.Scalar(scalar),
+        let resolved = if component.kind.is(NodeKind.TypeOutcome) &&
+            !(try contains_generic_parameter(source_file(context.sources, owner).bytes.as_slice(), parsed, component, generic.names)) {
+            present(try signature_type(context.sources, context.declarations, context.layouts,
+                context.package_mounts[context.sources[owner].package_index], context.libraries, owner, component, true, false))
+        } else {
+            let required = try generic_tuple_component(context, owner, generic, component)
+            substitute(required, arguments, context.layouts)
+        }
+        let ty = match resolved {
+            present(DataType.Scalar(scalar)) => TupleComponent.Pointee(Pointee.Scalar(scalar)),
             present(DataType.Product(product)) => {
-                if !context.layouts[product.module_index][product.index].value_eligible { throw unsupported(component.span) }
-                Pointee.Product(product)
+                if !context.layouts[product.module_index][product.index].value_eligible &&
+                    !owned_product_value(context.declarations, context.layouts, product) {
+                    throw unsupported(component.span)
+                }
+                TupleComponent.Pointee(Pointee.Product(product))
             },
             present(DataType.Enumeration(id)) => {
                 let enumeration = read context.declarations[id.module_index].enumerations[id.index]
                 if !enumeration.copyable || !enumeration.value_eligible { throw unsupported(component.span) }
-                Pointee.Enumeration(id)
+                TupleComponent.Pointee(Pointee.Enumeration(id))
             },
+            present(DataType.Outcome(outcome)) => TupleComponent.Outcome(outcome),
             _ => { throw unsupported(component.span) }
         }
         components.push(ty)
@@ -5741,6 +5879,7 @@ fn value_field_type(field: FieldType, span: Span): ValueType throws CheckError {
             ValueType.from_data(SliceBacking.Anonymous.view(element))
         },
         FieldType.Optional(payload) => ValueType.Optional(payload),
+        FieldType.Outcome(outcome) => ValueType.Outcome(outcome),
         FieldType.Callable(id) => ValueType.Callable(id),
         FieldType.ByteSlicePointer(access) => ValueType.ByteSlicePointer(access),
         FieldType.ThinPointer(access, pointee) => match pointee {
@@ -5872,7 +6011,7 @@ fn checked_place<region r>(read context: Context<region r>, mut body: Body, id: 
             value.optional().is_none() && !value.is_text() &&
             !(read_only && static_bytes) {
             match value {
-                ValueType.Product(_) | ValueType.Array(_) => {},
+                ValueType.Product(_) | ValueType.Array(_) | ValueType.Outcome(_) => {},
                 ValueType.Enumeration(_) => { if !enum_place || !read_only { throw unsupported(projection.span) } },
                 ValueType.Concrete(scalar) => { if !scalar.has_scalar_storage() { throw unsupported(projection.span) } },
                 _ => { throw unsupported(projection.span) }
@@ -6016,8 +6155,8 @@ fn pattern_variant<region r>(read context: Context<region r>, mut body: Body, id
     present(ordinal)
 }
 
-fn collect_tuple_pattern<region r>(read context: Context<region r>, id: NodeId, ty: Pointee,
-    mut entries: List<(NodeId, Pointee)>, mut names: Set<List<u8>>): Unit throws CheckError {
+fn collect_tuple_pattern<region r>(read context: Context<region r>, id: NodeId, ty: TupleComponent,
+    mut entries: List<(NodeId, TupleComponent)>, mut names: Set<List<u8>>): Unit throws CheckError {
     let parsed = read context.source.syntax
     let pattern = node(parsed, id)
     if pattern.kind.is(NodeKind.PatternWildcard) { return }
@@ -6030,7 +6169,7 @@ fn collect_tuple_pattern<region r>(read context: Context<region r>, id: NodeId, 
         return
     }
     if !pattern.kind.is(NodeKind.PatternTuple) { throw unsupported(pattern.span) }
-    let Pointee.Product(product) = ty else {
+    let TupleComponent.Pointee(Pointee.Product(product)) = ty else {
         throw CheckError(CheckPhase.Type, pattern.span, "tuple pattern requires a tuple value")
     }
     let header = read context.declarations[product.module_index].products[product.index]
@@ -6038,7 +6177,9 @@ fn collect_tuple_pattern<region r>(read context: Context<region r>, id: NodeId, 
         throw CheckError(CheckPhase.Type, pattern.span, "tuple pattern requires a tuple value")
     }
     let layout = read context.layouts[product.module_index][product.index]
-    if !header.copyable || !layout.value_eligible { throw unsupported(pattern.span) }
+    if !layout.value_eligible && !owned_product_value(context.declarations, context.layouts, product) {
+        throw unsupported(pattern.span)
+    }
     if (pattern.children.end - pattern.children.begin) as usize != layout.fields.len() {
         throw CheckError(CheckPhase.Type, pattern.span, "pattern length does not match")
     }
@@ -6047,9 +6188,10 @@ fn collect_tuple_pattern<region r>(read context: Context<region r>, id: NodeId, 
         let element = child(parsed, pattern, index as u32)
         if node(parsed, element).kind.is(NodeKind.PatternWildcard) { continue }
         let value = match layout.fields[index].field_type {
-            FieldType.Scalar(scalar) => Pointee.Scalar(scalar),
-            FieldType.Product(product) => Pointee.Product(product),
-            FieldType.Enumeration(enum_id) => Pointee.Enumeration(enum_id),
+            FieldType.Scalar(scalar) => TupleComponent.Pointee(Pointee.Scalar(scalar)),
+            FieldType.Product(product) => TupleComponent.Pointee(Pointee.Product(product)),
+            FieldType.Enumeration(enum_id) => TupleComponent.Pointee(Pointee.Enumeration(enum_id)),
+            FieldType.Outcome(outcome) => TupleComponent.Outcome(outcome),
             _ => { throw unsupported(node(parsed, element).span) }
         }
         try collect_tuple_pattern(context, element, value, mut entries, mut names)
@@ -6060,16 +6202,12 @@ fn bind_copy_tuple_pattern<region r>(read context: Context<region r>, mut body: 
     product: ProductId): Unit throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
-    var entries = List<(NodeId, Pointee)>()
+    var entries = List<(NodeId, TupleComponent)>()
     var names = Set<List<u8>>()
-    try collect_tuple_pattern(context, id, Pointee.Product(product), mut entries, mut names)
+    try collect_tuple_pattern(context, id, TupleComponent.Pointee(Pointee.Product(product)), mut entries, mut names)
     for (element, ty) in entries.as_slice() {
         let pattern = node(parsed, element)
-        let value = present(match ty {
-            Pointee.Scalar(scalar) => ValueType.Concrete(scalar),
-            Pointee.Product(product) => ValueType.Product(product),
-            Pointee.Enumeration(enum_id) => ValueType.Enumeration(enum_id)
-        })
+        let value = present(ty.value_type())
         let binding = if pattern.kind.is(NodeKind.Name) {
             let slot = Binding.Local(body.local_count)
             body.local_count += 1usize
@@ -6669,18 +6807,68 @@ fn optional_cell_match<region r>(read context: Context<region r>, read body: Bod
     result
 }
 
+fn place_is_borrowed<region r>(read context: Context<region r>, read body: Body,
+    id: NodeId, read place: CheckedPlace): bool throws CheckError {
+    if place.path.root.parameter {
+        let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[place.path.root.index]
+        return parameter.stored_type().is_present()
+    }
+    let parsed = read context.source.syntax
+    var cursor = id
+    while node(parsed, cursor).kind.is(NodeKind.Field) || node(parsed, cursor).kind.is(NodeKind.Group) {
+        cursor = child(parsed, node(parsed, cursor), 0u32)
+    }
+    if node(parsed, cursor).kind.is(NodeKind.Name),
+        let present(entry) = context.resolve(body, try name(context.source.bytes.as_slice(), parsed, node(parsed, cursor))),
+        let present(ValueType.ReadProduct(_)) = entry.scalar { return true }
+    false
+}
+
+fn owned_tuple_field_place<region r>(read context: Context<region r>, read body: Body,
+    id: NodeId, read place: CheckedPlace): usize? throws CheckError {
+    if place.path.fields.len() != 1usize { return none }
+    let parsed = read context.source.syntax
+    let item = node(parsed, ungroup(parsed, id))
+    if !item.kind.is(NodeKind.Field) { return none }
+    let base = node(parsed, ungroup(parsed, child(parsed, item, 0u32)))
+    if !base.kind.is(NodeKind.Name) { return none }
+    let spelling = try name(context.source.bytes.as_slice(), parsed, base)
+    let present(entry) = context.resolve(body, spelling) else { return none }
+    let present(ValueType.Product(product)) = entry.scalar else { return none }
+    let header = read context.declarations[product.module_index].products[product.index]
+    if !header.members.kind.is(NodeKind.TypeTuple) || header.copyable { return none }
+    present(place.path.fields[0usize])
+}
+
 fn take_owned_place<region r>(read context: Context<region r>, mut body: Body,
     operand: NodeId, result: NodeId, reachable: bool, track_initialization: bool = false): ValueType? throws CheckError {
     let parsed = read context.source.syntax
     let source = node(parsed, ungroup(parsed, operand))
-    if body.required_constant || !source.kind.is(NodeKind.Name) { return none }
+    if body.required_constant || (!source.kind.is(NodeKind.Name) && !source.kind.is(NodeKind.Field)) { return none }
     let present(place) = try checked_place(context, mut body, operand) else {
-        let spelling = try name(context.source.bytes.as_slice(), parsed, source)
-        if let present(index) = try constant_target(context, context.owner.module_index, spelling, source.span),
-            let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) = context.constants[index].ty {
-            throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of static storage")
+        if source.kind.is(NodeKind.Name) {
+            let spelling = try name(context.source.bytes.as_slice(), parsed, source)
+            if let present(index) = try constant_target(context, context.owner.module_index, spelling, source.span),
+                let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) = context.constants[index].ty {
+                throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of static storage")
+            }
         }
         return none
+    }
+    if source.kind.is(NodeKind.Field) {
+        let present(member) = try owned_tuple_field_place(context, body, operand, place) else { return none }
+        let owned = context.owns_value(place.target.scalar)
+        if !owned {
+            let present(ValueType.Outcome(_)) = place.target.scalar else { return none }
+        }
+        let key = place.path.root
+        if try place_is_borrowed(context, body, operand, place) {
+            throw CheckError(CheckPhase.Ownership, source.span, "cannot move from a borrowed place")
+        }
+        let _ = body.taken_places.insert((key.parameter, key.index))
+        try body.check_unloaned(key, place.path.fields.as_slice(), source.span, reachable, LoanMode.Exclusive)
+        body.record(result, Fact(place.target.scalar, present(Binding.TakeTupleField(key.parameter, key.index, member)), none))
+        return place.target.scalar
     }
     if let present(ValueType.AtomicPlace(_)) = place.target.scalar {
         throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of borrowed atomic storage")
@@ -7503,7 +7691,9 @@ fn expression<region r>(read context: Context<region r>, mut body: Body, id: Nod
                 throw CheckError(CheckPhase.Type, item.span, "expected a tuple type")
             }
             let state = read context.layouts[product.module_index][product.index]
-            if !state.value_eligible { throw unsupported(item.span) }
+            if !state.value_eligible && !owned_product_value(context.declarations, context.layouts, product) {
+                throw unsupported(item.span)
+            }
             if (item.children.end - item.children.begin) as usize != state.fields.len() {
                 throw CheckError(CheckPhase.Type, item.span, "tuple element count does not match its type")
             }
@@ -7512,8 +7702,12 @@ fn expression<region r>(read context: Context<region r>, mut body: Body, id: Nod
                 let operand = child(parsed, item, index as u32)
                 let span = node(parsed, operand).span
                 let expected = try value_field_type(state.fields[index].field_type, span)
-                let actual = try expression(context, mut body, operand, reachable && completes, expected.is_byte_view(),
-                    false, present(expected))
+                let actual = if context.owns_value(present(expected)) {
+                    try consuming_operand(context, mut body, operand, reachable && completes, present(expected))
+                } else {
+                    try expression(context, mut body, operand, reachable && completes, expected.is_byte_view(),
+                        false, present(expected))
+                }
                 try require_type(mut body, actual, expected, span)
                 completes = completes && actual.is_present()
             }
@@ -7897,6 +8091,20 @@ fn value_expression<region r>(read context: Context<region r>, mut body: Body, i
                     return result
                 }
                 if let present(found) = try checked_place(context, mut body, id) {
+                    if let present(member) = try owned_tuple_field_place(context, body, id, found) {
+                        let owned = context.owns_value(found.target.scalar)
+                        let outcome = if let present(ValueType.Outcome(_)) = found.target.scalar { true } else { false }
+                        if owned || outcome {
+                            if try place_is_borrowed(context, body, id, found) {
+                                throw CheckError(CheckPhase.Ownership, item.span, "cannot move from a borrowed place")
+                            }
+                            let _ = body.taken_places.insert((found.path.root.parameter, found.path.root.index))
+                            try body.check_unloaned(found.path.root, found.path.fields.as_slice(), item.span, reachable, LoanMode.Exclusive)
+                            body.record(id, Fact(found.target.scalar,
+                                present(Binding.TakeTupleField(found.path.root.parameter, found.path.root.index, member)), none))
+                            return found.target.scalar
+                        }
+                    }
                     try body.check_unloaned(found.path.root, found.path.fields.as_slice(), item.span, reachable, LoanMode.Shared)
                     return found.target.scalar
                 }
@@ -7982,7 +8190,7 @@ fn value_expression<region r>(read context: Context<region r>, mut body: Body, i
                 if let present(ValueType.Product(id)) = found.scalar, !projecting,
                     context.declarations[id.module_index].constructors.contains_key(id.index) { throw unsupported(item.span) }
                 if context.owns_value(found.scalar) {
-                    throw CheckError(CheckPhase.Ownership, item.span, "an owned place must be moved with take")
+                    return try take_owned_place(context, mut body, id, id, reachable, true)
                 }
                 if !projecting, let present(ValueType.MutableBytes(_)) = found.scalar {
                     throw CheckError(CheckPhase.Ownership, item.span, "mutable byte slice requires a scoped reborrow")
@@ -8175,7 +8383,11 @@ fn statement_expression<region r>(read context: Context<region r>, mut body: Bod
             if !wildcard && !tuple { body.local_count += 1usize }
             let view = if let present(expected) = annotation { expected.is_byte_view() } else { false }
             let ignored = if wildcard { try checked_place(context, mut body, initializer) } else { none }
-            let actual = if let present(place) = take ignored {
+            let discard_place = if let present(place) = ignored.as_view() {
+                !context.owns_value(place.target.scalar) &&
+                    !(if let present(ValueType.Outcome(_)) = place.target.scalar { true } else { false })
+            } else { false }
+            let actual = if discard_place, let present(place) = take ignored {
                 binding = present(Binding.DiscardPlace)
                 place.target.scalar
             } else { try expression(context, mut body, initializer, reachable, view, false, annotation) }
@@ -8384,7 +8596,7 @@ fn statement_expression<region r>(read context: Context<region r>, mut body: Bod
             body.propagating = outer
             body.effect = previous
             let present(call) = body.expressions[operand.index as usize - body.first] else { throw unsupported(item.span) }
-            let captures = if let present(Binding.CaptureCall(_, _) | Binding.IndirectCall(IndirectEffect.Capture)) = call.binding {
+            let captures = if let present(Binding.CaptureCall(_, _, _) | Binding.IndirectCall(IndirectEffect.Capture)) = call.binding {
                 true
             } else if !body.specializations.is_empty() {
                 let pending = read body.specializations[body.specializations.len() - 1usize]
@@ -9414,14 +9626,14 @@ fn call_expression<region r>(read context: Context<region r>, mut body: Body, it
                 let present(err) = error.effect_payload() else { throw unsupported(item.span) }
                 let outcome = OutcomeType(ok, err)
                 let result = if completes { present(ValueType.Outcome(outcome)) } else { none }
-                body.record(id, Fact(result, present(Binding.CaptureCall(target, outcome)), none))
+                body.record(id, Fact(result, present(Binding.CaptureCall(target, outcome, value_receiver)), none))
                 return result
             }
             if !body.propagating {
                 throw CheckError(CheckPhase.Effects, item.span, "throwing call requires try or capture")
             }
             try body.add_effect(error, item.span)
-            binding = present(Binding.ThrowingCall(target, error))
+            binding = present(Binding.ThrowingCall(target, error, value_receiver))
         } else { binding = present(if value_receiver { Binding.ValueReceiverCall(target) } else { Binding.Function(target) }) }
         if signature.result.is(DataType.BorrowedBytes) && !projecting {
             if let present(expected) = expected_value {
@@ -10396,6 +10608,23 @@ fn ref_cell_instance(read declarations: List<Declarations>, owner: usize, argume
     present(*cell)
 }
 
+fn owned_effect_payload(read declarations: List<Declarations>, read layouts: List<List<ProductState>>,
+    payload: EffectPayload, structural: bool, mut seen: Set<(usize, usize)>, mut pending: List<ProductId>): bool {
+    match payload {
+        EffectPayload.Scalar(scalar) => !scalar.is(Scalar.Never),
+        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) => true,
+        EffectPayload.Product(target) => {
+            if layouts[target.module_index][target.index].value_eligible { true }
+            else if structural {
+                if seen.insert((target.module_index, target.index)) { pending.push(target) }
+                true
+            } else { false }
+        },
+        EffectPayload.Enumeration(target) => declarations[target.module_index].enumerations[target.index].copyable &&
+            declarations[target.module_index].enumerations[target.index].value_eligible
+    }
+}
+
 fn owned_product_value(read declarations: List<Declarations>, read layouts: List<List<ProductState>>, id: ProductId): bool {
     var pending = List<ProductId>()
     var seen = Set<(usize, usize)>()
@@ -10405,6 +10634,7 @@ fn owned_product_value(read declarations: List<Declarations>, read layouts: List
         let state = read layouts[product.module_index][product.index]
         if header.copyable || !state.read_eligible || state.layout.is_none() { return false }
         let structural = (header.application.is_present() && header.destructor.is_none()) ||
+            header.members.kind.is(NodeKind.TypeTuple) ||
             ref_cell_payload(declarations, layouts, product).is_present()
         for member in state.fields.as_slice() {
             let supported = match member.field_type {
@@ -10418,6 +10648,9 @@ fn owned_product_value(read declarations: List<Declarations>, read layouts: List
                         true
                     } else { false }
                 },
+                FieldType.Outcome(outcome) =>
+                    owned_effect_payload(declarations, layouts, outcome.ok, structural, mut seen, mut pending) &&
+                    owned_effect_payload(declarations, layouts, outcome.err, structural, mut seen, mut pending),
                 FieldType.Enumeration(target) => declarations[target.module_index].enumerations[target.index].copyable &&
                     declarations[target.module_index].enumerations[target.index].value_eligible,
                 _ => false
@@ -10471,14 +10704,15 @@ fn materialize_ref_cell(read sources: List<SourceModule>, mut declarations: List
 fn materialize_tuple(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
-    owner: usize, annotation: NodeId, read components: [Pointee]): Unit throws CheckError {
+    owner: usize, annotation: NodeId, read components: [TupleComponent]): Unit throws CheckError {
     let parsed = read source_file(sources, owner).syntax
     let tuple = node(parsed, annotation)
     let id = try intern_tuple(declarations, mut applications, parsed, owner, tuple, components)
     var header = applications.pending[owner].pop().or_panic()
+    let copyable = header.copyable
     let fields = core.mem.replace(mut header.tuple_fields, none).or_panic()
     declarations[owner].products.push(take header)
-    layouts[owner].push(ProductState(take fields, none, false, true, true, none))
+    layouts[owner].push(ProductState(take fields, none, false, copyable, true, none))
     var work = alloc.vec.from_array([LayoutWork.StartProduct(id, tuple.span)])
     var enum_entered = List<List<bool>>()
     try finish_product_layouts(sources, mut declarations, mounts, libraries, mut layouts, mut enum_entered, mut work)
@@ -10575,6 +10809,25 @@ fn prune_product_storage(mut states: List<List<ProductState>>, mut declarations:
                     },
                     FieldType.Enumeration(target) | FieldType.Optional(mettle_types.CopyPayload.Enumeration(target)) =>
                         add_storage_dependency(mut users, StorageGate.Enumeration(target), both, states, declarations),
+                    FieldType.Outcome(outcome) => {
+                        for arm in [outcome.ok, outcome.err] {
+                            match arm {
+                                EffectPayload.Product(target) => {
+                                    add_storage_dependency(mut users, StorageGate.Value(target),
+                                        StorageUser.Product(id, true, read_needs_value), states, declarations)
+                                    if !read_needs_value && state.read_eligible {
+                                        add_storage_dependency(mut users, StorageGate.Read(target),
+                                            StorageUser.Product(id, false, true), states, declarations)
+                                    }
+                                },
+                                EffectPayload.OptionalProduct(target) =>
+                                    add_storage_dependency(mut users, StorageGate.Value(target), both, states, declarations),
+                                EffectPayload.Enumeration(target) | EffectPayload.OptionalEnumeration(target) =>
+                                    add_storage_dependency(mut users, StorageGate.Enumeration(target), both, states, declarations),
+                                _ => {}
+                            }
+                        }
+                    },
                     _ => {}
                 }
             }
@@ -10641,14 +10894,15 @@ fn layout_products(read sources: List<SourceModule>, mut declarations: List<Decl
             let header = read declarations[module_index].products[index]
             let concrete_destructor = if let present(application) = header.application.as_view() {
                 application.destructor_body.is_present()
-            } else { false }
-            let layout_only = header.members.kind.is(NodeKind.TypeTuple) && !header.copyable
+            } else {
+                header.destructor.is_present() && header.parameters.is_empty() && header.regions.is_empty() && !header.c_layout
+            }
             if header.parameters.is_empty() {
                 work.push(LayoutWork.StartProduct(ProductId(module_index, index), node(parsed, header.declaration).span))
             }
             products.push(ProductState(take fields, none, false,
-                !layout_only && header.copyable && !header.c_layout && header.regions.len() <= 1usize && header.parameters.is_empty(),
-                !layout_only && !header.c_layout && header.regions.is_empty() && header.parameters.is_empty() &&
+                header.copyable && !header.c_layout && header.regions.len() <= 1usize && header.parameters.is_empty(),
+                !header.c_layout && header.regions.is_empty() && header.parameters.is_empty() &&
                     (header.destructor.is_none() || concrete_destructor),
                 none))
         }
@@ -10787,6 +11041,43 @@ fn finish_product_layouts(read sources: List<SourceModule>, mut declarations: Li
                     }
                     if let FieldType.Optional(_) = field_type, !target_state.value_eligible { throw unsupported(span) }
                 }
+                if let FieldType.Outcome(outcome) = field_type {
+                    var waiting = false
+                    for arm in [outcome.ok, outcome.err] {
+                        match arm {
+                            EffectPayload.Product(target) | EffectPayload.OptionalProduct(target) => {
+                                let target_state = read states[target.module_index][target.index]
+                                if has_byte_tail(target_state) { throw unsupported(span) }
+                                if target_state.layout.is_none() {
+                                    if !waiting { work.push(LayoutWork.Product(frame)) }
+                                    work.push(LayoutWork.StartProduct(target, span))
+                                    waiting = true
+                                } else {
+                                    if declarations[id.module_index].products[id.index].copyable &&
+                                        !declarations[target.module_index].products[target.index].copyable {
+                                        throw CheckError(CheckPhase.Type, span, "Copy product field is not Copy")
+                                    }
+                                    if let EffectPayload.OptionalProduct(_) = arm, !target_state.value_eligible {
+                                        throw unsupported(span)
+                                    }
+                                }
+                            },
+                            EffectPayload.Enumeration(target) | EffectPayload.OptionalEnumeration(target) => {
+                                let enumeration = read declarations[target.module_index].enumerations[target.index]
+                                if declarations[id.module_index].products[id.index].copyable && !enumeration.copyable {
+                                    throw CheckError(CheckPhase.Type, span, "Copy product field is not Copy")
+                                }
+                                if enumeration.has_payloads && enumeration.payload_layout.is_none() {
+                                    if !waiting { work.push(LayoutWork.Product(frame)) }
+                                    work.push(LayoutWork.StartEnum(target, span))
+                                    waiting = true
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
+                    if waiting { continue }
+                }
                 if let FieldType.Enumeration(target) = field_type {
                     let enumeration = read declarations[target.module_index].enumerations[target.index]
                     if declarations[id.module_index].products[id.index].copyable && !enumeration.copyable {
@@ -10807,6 +11098,9 @@ fn finish_product_layouts(read sources: List<SourceModule>, mut declarations: Li
                             !declarations[id.module_index].products[id.index].destructor.is_present(),
                         FieldType.StaticBytes | FieldType.StaticText | FieldType.Optional(_) | FieldType.Callable(_) | FieldType.ByteSlicePointer(_) => true,
                         FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8) | Pointee.Product(_)) => true,
+                        FieldType.Outcome(outcome) =>
+                            effect_payload_value_eligible(outcome.ok, states, declarations) &&
+                            effect_payload_value_eligible(outcome.err, states, declarations),
                         FieldType.RegionSlice(pointee, 0usize) => {
                             if states[id.module_index][id.index].region_field.is_present() ||
                                 SliceElement.from_pointee(pointee).is_none() { false }
@@ -10826,6 +11120,10 @@ fn finish_product_layouts(read sources: List<SourceModule>, mut declarations: Li
                 let readable = if declarations[id.module_index].products[id.index].destructor.is_present() {
                     eligible && if let FieldType.RegionSlice(_, _) = field_type { false } else { true }
                 } else if let present(target) = dependency { states[target.module_index][target.index].read_eligible }
+                    else if let FieldType.Outcome(outcome) = field_type {
+                        effect_payload_read_eligible(outcome.ok, states, declarations) &&
+                        effect_payload_read_eligible(outcome.err, states, declarations)
+                    }
                     else if let FieldType.RegionSlice(_, _) = field_type { false }
                     else if let FieldType.Array(_) = field_type { true }
                     else { eligible }
@@ -10883,9 +11181,32 @@ type ApplicationBindings {
     arguments: List<TypeIdentity>
 }
 
+fn effect_payload_value_eligible(payload: EffectPayload, read states: List<List<ProductState>>,
+    read declarations: List<Declarations>): bool {
+    match payload {
+        EffectPayload.Scalar(scalar) => !scalar.is(Scalar.Never),
+        EffectPayload.Product(target) => states[target.module_index][target.index].value_eligible,
+        EffectPayload.Enumeration(target) => declarations[target.module_index].enumerations[target.index].copyable &&
+            declarations[target.module_index].enumerations[target.index].value_eligible,
+        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) => true
+    }
+}
+
+fn effect_payload_read_eligible(payload: EffectPayload, read states: List<List<ProductState>>,
+    read declarations: List<Declarations>): bool {
+    match payload {
+        EffectPayload.Scalar(scalar) => !scalar.is(Scalar.Never),
+        EffectPayload.Product(target) => states[target.module_index][target.index].read_eligible,
+        EffectPayload.Enumeration(target) => declarations[target.module_index].enumerations[target.index].copyable &&
+            declarations[target.module_index].enumerations[target.index].value_eligible,
+        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) => true
+    }
+}
+
 copy enum TypeWork {
     EnterAlias(AliasId, usize), LeaveAlias(AliasId),
     Target(usize, SyntaxNode, TypeBindings, usize, bool), Tuple(usize, SyntaxNode),
+    PushTuplePointee, FinishTupleOutcome(Span, bool, bool),
     Argument(ApplicationFrame), Bind(ApplicationFrame, TypeIdentity?), RefCell(usize)
 }
 
@@ -10901,14 +11222,37 @@ fn tuple_field_name(index: usize): List<u8> {
     take digits
 }
 
-fn tuple_key(read components: [Pointee]): List<(usize, usize, usize)> {
+fn tuple_key(read components: [TupleComponent]): List<(usize, usize, usize)> {
     var key = with_capacity<(usize, usize, usize)>(components.len())
-    for component in components { key.push(component.identity_key()) }
+    for component in components { component.append_key(mut key) }
     key
 }
 
+fn effect_payload_copyable(read declarations: List<Declarations>, read applications: ProductApplications,
+    payload: EffectPayload): bool {
+    match payload {
+        EffectPayload.Product(id) => {
+            let base = declarations[id.module_index].products.len()
+            let header = if id.index < base { read declarations[id.module_index].products[id.index] }
+                else { read applications.pending[id.module_index][id.index - base] }
+            header.copyable
+        },
+        EffectPayload.Enumeration(id) => declarations[id.module_index].enumerations[id.index].copyable,
+        _ => true
+    }
+}
+
+fn effect_payload_from_pointee(value: Pointee, optional: bool, span: Span): EffectPayload throws CheckError {
+    match value {
+        Pointee.Scalar(Scalar.Never) => { throw unsupported(span) },
+        Pointee.Scalar(scalar) => if optional { EffectPayload.OptionalScalar(scalar) } else { EffectPayload.Scalar(scalar) },
+        Pointee.Product(id) => if optional { EffectPayload.OptionalProduct(id) } else { EffectPayload.Product(id) },
+        Pointee.Enumeration(id) => if optional { EffectPayload.OptionalEnumeration(id) } else { EffectPayload.Enumeration(id) }
+    }
+}
+
 fn intern_tuple(read declarations: List<Declarations>, mut applications: ProductApplications,
-    read parsed: Parsed, owner: usize, tuple: SyntaxNode, read components: [Pointee]): ProductId throws CheckError {
+    read parsed: Parsed, owner: usize, tuple: SyntaxNode, read components: [TupleComponent]): ProductId throws CheckError {
     let key = tuple_key(components)
     if let present(existing) = applications.tuples.get(key) { return *existing }
     let count = components.len()
@@ -10919,11 +11263,11 @@ fn intern_tuple(read declarations: List<Declarations>, mut applications: Product
         let component = components[index]
         if index != 0usize { name.extend_from_slice(b", ") }
         let field = match component {
-            Pointee.Scalar(scalar) => {
+            TupleComponent.Pointee(Pointee.Scalar(scalar)) => {
                 name.extend_from_slice(scalar.spelling().as_bytes())
                 FieldType.Scalar(scalar)
             },
-            Pointee.Product(id) => {
+            TupleComponent.Pointee(Pointee.Product(id)) => {
                 let base = declarations[id.module_index].products.len()
                 let header = if id.index < base { read declarations[id.module_index].products[id.index] }
                     else { read applications.pending[id.module_index][id.index - base] }
@@ -10934,11 +11278,18 @@ fn intern_tuple(read declarations: List<Declarations>, mut applications: Product
                 copyable = copyable && header.copyable
                 FieldType.Product(id)
             },
-            Pointee.Enumeration(id) => {
+            TupleComponent.Pointee(Pointee.Enumeration(id)) => {
                 let header = read declarations[id.module_index].enumerations[id.index]
                 name.extend_from_slice(header.name.as_slice())
                 copyable = copyable && header.copyable
                 FieldType.Enumeration(id)
+            },
+            TupleComponent.Outcome(outcome) => {
+                name.extend_from_slice(b"Outcome")
+                copyable = copyable &&
+                    effect_payload_copyable(declarations, applications, outcome.ok) &&
+                    effect_payload_copyable(declarations, applications, outcome.err)
+                FieldType.Outcome(outcome)
             }
         }
         fields.push(ProductField(tuple_field_name(index), field, 0u64, true,
@@ -10959,6 +11310,7 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
     read outer: Map<List<u8>, TypeIdentity>, first: TypeWork): Pointee throws CheckError {
     var work = List<TypeWork>()
     var values = List<Pointee>()
+    var tuple_components = List<TupleComponent>()
     var environments = List<ApplicationBindings>()
     work.push(first)
     while let present(step) = work.pop() {
@@ -10996,7 +11348,23 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
                     var position = annotation.children.end
                     while position > annotation.children.begin {
                         position -= 1u32
-                        work.push(TypeWork.Target(scope, node(parsed, parsed.children[position as usize]), bindings, depth, true))
+                        let member = node(parsed, parsed.children[position as usize])
+                        if member.kind.is(NodeKind.TypeOutcome) {
+                            let arguments = node(parsed, child(parsed, member, 1u32))
+                            if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported(member.span) }
+                            let ok_raw = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
+                            let err_raw = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
+                            let ok_opt = ok_raw.kind.is(NodeKind.TypeOptional)
+                            let err_opt = err_raw.kind.is(NodeKind.TypeOptional)
+                            let ok_target = if ok_opt { node(parsed, child(parsed, ok_raw, 0u32)) } else { ok_raw }
+                            let err_target = if err_opt { node(parsed, child(parsed, err_raw, 0u32)) } else { err_raw }
+                            work.push(TypeWork.FinishTupleOutcome(member.span, ok_opt, err_opt))
+                            work.push(TypeWork.Target(scope, err_target, bindings, depth, true))
+                            work.push(TypeWork.Target(scope, ok_target, bindings, depth, true))
+                        } else {
+                            work.push(TypeWork.PushTuplePointee)
+                            work.push(TypeWork.Target(scope, member, bindings, depth, true))
+                        }
                     }
                 } else if annotation.kind.is(NodeKind.TypeApply) {
                     if depth >= 128usize {
@@ -11050,12 +11418,23 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
                     values.push(try product_pointee(sources, declarations, package_mounts, libraries, scope, none, annotation))
                 }
             },
+            TypeWork.PushTuplePointee => {
+                let value = values.pop().or_panic()
+                tuple_components.push(TupleComponent.Pointee(value))
+            },
+            TypeWork.FinishTupleOutcome(span, ok_opt, err_opt) => {
+                let err_pointee = values.pop().or_panic()
+                let ok_pointee = values.pop().or_panic()
+                let ok = try effect_payload_from_pointee(ok_pointee, ok_opt, span)
+                let err = try effect_payload_from_pointee(err_pointee, err_opt, span)
+                tuple_components.push(TupleComponent.Outcome(OutcomeType(ok, err)))
+            },
             TypeWork.Tuple(scope, tuple) => {
                 let count = (tuple.children.end - tuple.children.begin) as usize
-                let mark = values.len() - count
+                let mark = tuple_components.len() - count
                 let id = try intern_tuple(declarations, mut applications, source_file(sources, scope).syntax,
-                    scope, tuple, read values.as_slice()[mark..])
-                values.truncate(mark)
+                    scope, tuple, read tuple_components.as_slice()[mark..])
+                tuple_components.truncate(mark)
                 values.push(Pointee.Product(id))
             },
             TypeWork.RefCell(core) => {
@@ -13399,7 +13778,7 @@ fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<D
                 else if let present(result) = borrowed { result }
                 else if let present(result) = named_borrow { result }
                 else { try signature_type(sources, declarations, layouts, module_mounts, libraries, module_index,
-                    annotation, !foreign && !header.unsafe_call, true, false, header.error.is_present()) }
+                    annotation, !foreign && !header.unsafe_call, true, false, !foreign && !header.unsafe_call) }
             if foreign && !result.is_c_value() { throw unsupported(annotation.span) }
             let error = if let present(id) = header.error {
                 let effect = node(parsed, id)
@@ -13511,8 +13890,12 @@ fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<D
         for index in 0usize..declarations[module_index].products.len() {
             let product = ProductId(module_index, index)
             let header = read declarations[module_index].products[index]
-            if let present(application) = header.application.as_view(), let present(body) = application.destructor_body,
-                let present(destructor) = header.destructor {
+            let destructor_body = if let present(application) = header.application.as_view() {
+                application.destructor_body
+            } else if header.parameters.is_empty(), let present(destructor) = header.destructor {
+                present(child(parsed, node(parsed, destructor), 0u32))
+            } else { none }
+            if let present(body) = destructor_body, let present(destructor) = header.destructor {
                 if !owned_product_value(declarations, layouts, product) { continue }
                 let id = FunctionId(module_index, functions.len())
                 var bindings = Map<List<u8>, usize>()
@@ -14138,8 +14521,8 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
             let binding = match effect {
                 SpecializedEffect.Plain => Binding.Function(target),
                 SpecializedEffect.ConsumingReceiver => Binding.ValueReceiverCall(target),
-                SpecializedEffect.Propagate(error) => Binding.ThrowingCall(target, error),
-                SpecializedEffect.Capture(outcome) => Binding.CaptureCall(target, outcome)
+                SpecializedEffect.Propagate(error) => Binding.ThrowingCall(target, error, false),
+                SpecializedEffect.Capture(outcome) => Binding.CaptureCall(target, outcome, false)
             }
             facts.set_call(call, binding)
         }
@@ -14663,7 +15046,7 @@ fn safe_interface_typed_witness_and_default(): Unit {
     var forwarding = 0usize
     for facts in checked.bodies.as_slice() {
         for expression in facts.expressions.as_slice() {
-            if let present(fact) = expression, let present(Binding.ThrowingCall(target, _)) = fact.binding {
+            if let present(fact) = expression, let present(Binding.ThrowingCall(target, _, _)) = fact.binding {
                 let called = node(parsed, checked.functions[target.index].body)
                 assert(read source[called.span.begin as usize..called.span.end as usize] == b"{ self.offset }",
                     "default must dispatch to the witness, not the inherent method")

@@ -5029,6 +5029,91 @@ fn main(): i32 {
                 rejected = run([tool, "check", str(path), *options], 1)
                 assert "error[type]:" in rejected.stderr and "Copy" in rejected.stderr, rejected.stderr
             evidence["cases"].append({"name": "build-native-ref-cell-storage"})
+        if selected("build-native-owned-tuple-outcome"):
+            path = source("build-native-owned-tuple-outcome", """\
+extern "C" { unsafe fn putchar(value: i32): i32; }
+type Handle {
+    tag: i32
+    drop { let _ = unsafe { putchar(self.tag) } }
+}
+fn fail_or_ok(fail: bool): Unit throws i32 {
+    if fail { throw 7 }
+}
+fn make_parts(tag: i32, fail: bool): (Handle, Outcome<Unit, i32>) {
+    (Handle(tag), capture fail_or_ok(fail))
+}
+fn main(): i32 {
+    let (h1, out1) = make_parts(65, false)
+    let ok1 = match out1 {
+        success(_) => 10,
+        failure(_) => 0
+    }
+    let parts = make_parts(66, true)
+    let _ = parts.1
+    let h2 = parts.0
+    let h3 = make_parts(67, false).0
+    let sum = ok1 + h1.tag + h2.tag + h3.tag
+    if sum == 208 { 42 } else { 1 }
+}
+""")
+            output = directory / "native-owned-tuple-outcome"
+            for tool in (executable, native):
+                for profile in ("debug", "release"):
+                    run([tool, "build", str(path), "--profile", profile, "-o", str(output)], env=llvm_env)
+                    result = run([str(output)], 42)
+                    assert result.stdout == "CBA", result.stdout
+            program = path.read_text()
+            path.write_text(program.replace("let h2 = parts.0", "let h2 = parts.0\n    let h2_dup = parts.0"))
+            for tool in (executable, native):
+                rejected = run([tool, "check", str(path)], 1)
+                assert "error[ownership]:" in rejected.stderr, rejected.stderr
+            evidence["cases"].append({"name": "build-native-owned-tuple-outcome"})
+        if selected("build-native-throwing-inherent-method"):
+            path = source("build-native-throwing-inherent-method", """\
+extern "C" { unsafe fn putchar(value: i32): i32; }
+type Guard {
+    tag: i32
+    drop { let _ = unsafe { putchar(self.tag) } }
+}
+extend Guard {
+    static fn make(tag: i32, fail: bool): Guard throws i32 {
+        let g = Guard(tag)
+        if fail { throw 9 }
+        g
+    }
+    fn step(delta: i32): i32 throws i32 {
+        if delta < 0 { throw -delta }
+        self.tag + delta
+    }
+}
+fn run_ok(): i32 throws i32 {
+    let g = try Guard.make(65, false)
+    try g.step(2)
+}
+fn main(): i32 {
+    let a = match capture run_ok() {
+        success(v) => v,
+        failure(_) => 0
+    }
+    let b = match take capture Guard.make(66, true) {
+        success(_) => 0,
+        failure(e) => e
+    }
+    if a == 67 && b == 9 { 42 } else { 1 }
+}
+""")
+            output = directory / "native-throwing-inherent-method"
+            for tool in (executable, native):
+                for profile in ("debug", "release"):
+                    run([tool, "build", str(path), "--profile", profile, "-o", str(output)], env=llvm_env)
+                    result = run([str(output)], 42)
+                    assert result.stdout == "AB", result.stdout
+            program = path.read_text()
+            path.write_text(program.replace("try g.step(2)", "g.step(2)"))
+            for tool in (executable, native):
+                rejected = run([tool, "check", str(path)], 1)
+                assert "error[effects]:" in rejected.stderr, rejected.stderr
+            evidence["cases"].append({"name": "build-native-throwing-inherent-method"})
         if selected("build-native-abort"):
             helper = ("fn abort(): Never { core.intrinsics.abort() }\n"
                       "fn forward(_code: i32): Never { abort() }\n"

@@ -155,7 +155,8 @@ copy enum Work {
     SliceRange(bool, bool, bool, bool, Span),
     BytePointer(NodeId),
     Borrow(MutArgument, Span), BorrowTemporary(Span), Raise(Span),
-    ConstructOutcome(OutcomeType, bool, Span), BindPayload(usize, Span), BindOwnedPayload(usize?, usize, Span), BindTuplePattern(NodeId),
+    ConstructOutcome(OutcomeType, bool, Span), BindPayload(usize, Span), BindOwnedPayload(usize?, usize, Span),
+    BindTuplePattern(NodeId), BindOwnedTuplePattern(NodeId, usize),
     ConstructPresent(CopyPayload, Span), BlackBox(NodeId),
     Unit(Span), Boolean(bool, Span), Discard(Span), Enter(usize), Jump(usize), MoveLocal(usize)
 }
@@ -170,6 +171,8 @@ type Builder {
     loops: List<LoopFrame>
     error_exit: usize?
     owned: List<OwnedRoot>
+    split_targets: Set<usize>
+    split_locals: Map<usize, usize>
 }
 
 extend Builder {
@@ -231,14 +234,37 @@ extend Builder {
         position
     }
 
-    mut fn bind(read expressions: BodyFacts, id: usize, value: Value, span: Span, tracked_parameter: bool = false): Unit throws LoweringError {
+    mut fn bind_raw(id: usize, value: Value, span: Span, tracks_initialization: bool): Unit throws LoweringError {
         if id >= self.local_indices.len() || self.local_indices[id].is_present() {
             throw LoweringError.Inconsistent(span)
         }
         self.local_indices[id] = present(self.locals.len())
-        let tracks_initialization = tracked_parameter || expressions.local_is_taken(id) || value.root.is_present()
         self.locals.push(LocalValue(id, value))
         if tracks_initialization { self.blocks[self.current].locals.push(LocalEvent.Initialize(id)) }
+    }
+
+    mut fn bind(read expressions: BodyFacts, id: usize, value: Value, span: Span, tracked_parameter: bool = false): Unit throws LoweringError {
+        let tracks_initialization = tracked_parameter || expressions.local_is_taken(id) || value.root.is_present()
+        try self.bind_raw(id, value, span, tracks_initialization)
+    }
+
+    mut fn bind_maybe_split(read expressions: BodyFacts, read checked: List<CheckedModule>, id: usize, value: Value, span: Span,
+        tracked_parameter: bool = false): Unit throws LoweringError {
+        if self.split_targets.contains(id) {
+            let DataType.Product(product) = value.value_type else { throw LoweringError.Inconsistent(span) }
+            let present(source_root) = value.root else { throw LoweringError.Inconsistent(span) }
+            let parts = try split_owned_product(mut self, checked, product, source_root, span)
+            let base = self.local_indices.len()
+            self.local_indices.resize(base + parts.len(), none)
+            let stored_base = base
+            let _ = self.split_locals.insert(id, stored_base)
+            for index in 0usize..parts.len() {
+                let part = parts[index]
+                try self.bind_raw(base + index, part, span, true)
+            }
+            return
+        }
+        try self.bind(expressions, id, value, span, tracked_parameter)
     }
 
     mut fn leave_scope(size: usize, span: Span, reachable: bool): Unit {
@@ -282,6 +308,7 @@ extend Builder {
     }
 
     mut fn consume_local(id: usize, span: Span): Value throws LoweringError {
+        if self.split_locals.contains_key(id) { throw LoweringError.Uninitialized(span) }
         let position = try self.local_position(id, span)
         let owner = self.locals[position].value
         self.blocks[self.current].locals.push(LocalEvent.Read(id, span))
@@ -567,15 +594,99 @@ fn lower_pattern_test(mut builder: Builder, read parsed: Parsed, read expression
     builder.enter(joined)
 }
 
-fn lower_tuple_pattern(mut builder: Builder, read parsed: Parsed, read expressions: BodyFacts, id: NodeId,
-    input: Value): Unit throws LoweringError {
+fn field_data_type(field: FieldType, span: Span): DataType throws LoweringError {
+    match field {
+        FieldType.Scalar(scalar) => DataType.Scalar(scalar),
+        FieldType.Array(array) => DataType.Array(array),
+        FieldType.Product(target) => DataType.Product(target),
+        FieldType.Enumeration(target) => DataType.Enumeration(target),
+        FieldType.StaticBytes => DataType.StaticBytes,
+        FieldType.StaticText => DataType.StaticText,
+        FieldType.RegionSlice(pointee, 0usize) => {
+            let present(element) = SliceElement.from_pointee(pointee) else { throw LoweringError.Inconsistent(span) }
+            SliceBacking.Anonymous.view(element)
+        },
+        FieldType.Optional(payload) => DataType.Optional(payload),
+        FieldType.Outcome(outcome) => DataType.Outcome(outcome),
+        FieldType.Callable(id) => DataType.Callable(id),
+        FieldType.ByteSlicePointer(access) => DataType.ByteSlicePointer(access),
+        FieldType.ThinPointer(access, pointee) => match pointee {
+            Pointee.Scalar(Scalar.U8) | Pointee.Product(_) => DataType.Pointer(mettle_types.ThinPointer(access, pointee)),
+            _ => { throw LoweringError.Inconsistent(span) }
+        },
+        _ => { throw LoweringError.Inconsistent(span) }
+    }
+}
+
+fn split_owned_product(mut builder: Builder, read checked: List<CheckedModule>, product: ProductId,
+    source_root: usize, span: Span): List<Value> throws LoweringError {
+    let fields = read checked[product.module_index].products[product.index].fields
+    var types = with_capacity<DataType>(fields.len())
+    var needs_borrow = false
+    for field in fields.as_slice() {
+        let ty = try field_data_type(field.field_type, span)
+        if !owns_value(checked, ty) { needs_borrow = true }
+        types.push(ty)
+    }
+    let borrowed = if needs_borrow {
+        builder.emit_value(Operation.BorrowOwned(source_root, false), DataType.ReadProductPlace(product), span)
+        present((try builder.pop_value(span)).slot)
+    } else { none }
+    var results = with_capacity<Value>(types.len())
+    var destinations = with_capacity<usize?>(types.len())
+    for index in 0usize..types.len() {
+        let ty = types[index]
+        if owns_value(checked, ty) {
+            let dest = builder.new_root(ty)
+            let dest_root = dest.root
+            destinations.push(dest_root)
+            results.push(dest)
+        } else {
+            let present(place) = borrowed else { throw LoweringError.Inconsistent(span) }
+            builder.emit_value(Operation.LoadField(product, index, place), ty, span)
+            let loaded = try builder.pop_value(span)
+            destinations.push(none)
+            results.push(loaded)
+        }
+    }
+    builder.blocks[builder.current].instructions.push(Instruction(Operation.SplitOwned(product, source_root, take destinations), span))
+    results
+}
+
+fn lower_tuple_pattern(mut builder: Builder, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
+    id: NodeId, input: Value): Unit throws LoweringError {
     let item = parsed.nodes[id.index as usize]
     let DataType.Product(product) = input.value_type else { throw LoweringError.Inconsistent(item.span) }
-    if input.root.is_present() { throw LoweringError.Inconsistent(item.span) }
     let present(pattern) = expressions.expression(id) else { throw LoweringError.Inconsistent(item.span) }
     let present(Binding.TuplePattern) = pattern.binding else { throw LoweringError.Inconsistent(item.span) }
     let present(ty) = value_type(pattern) else { throw LoweringError.Inconsistent(item.span) }
     if !ty.is(input.value_type) { throw LoweringError.Inconsistent(item.span) }
+    if let present(source_root) = input.root {
+        let parts = try split_owned_product(mut builder, checked, product, source_root, item.span)
+        for position in item.children.begin..item.children.end {
+            let index = (position - item.children.begin) as usize
+            let element = parsed.children[position as usize]
+            let condition = parsed.nodes[element.index as usize]
+            let value = parts[index]
+            if condition.kind.is(NodeKind.PatternWildcard) {
+                builder.drop_value(value, condition.span)
+                continue
+            }
+            let present(field) = expressions.expression(element) else { throw LoweringError.Inconsistent(condition.span) }
+            match field.binding {
+                present(Binding.Local(slot)) => {
+                    let stored = if expressions.local_is_addressed(slot) && value.root.is_none() {
+                        try builder.address(value, condition.span)
+                        try builder.pop_value(condition.span)
+                    } else { value }
+                    try builder.bind_maybe_split(expressions, checked, slot, stored, condition.span)
+                },
+                present(Binding.TuplePattern) => try lower_tuple_pattern(mut builder, parsed, expressions, checked, element, value),
+                _ => { throw LoweringError.Inconsistent(condition.span) }
+            }
+        }
+        return
+    }
     for position in item.children.begin..item.children.end {
         let element = parsed.children[position as usize]
         let condition = parsed.nodes[element.index as usize]
@@ -590,9 +701,9 @@ fn lower_tuple_pattern(mut builder: Builder, read parsed: Parsed, read expressio
                     try builder.address(value, condition.span)
                     try builder.pop_value(condition.span)
                 } else { value }
-                try builder.bind(expressions, slot, stored, condition.span)
+                try builder.bind_maybe_split(expressions, checked, slot, stored, condition.span)
             },
-            present(Binding.TuplePattern) => try lower_tuple_pattern(mut builder, parsed, expressions, element, value),
+            present(Binding.TuplePattern) => try lower_tuple_pattern(mut builder, parsed, expressions, checked, element, value),
             _ => { throw LoweringError.Inconsistent(condition.span) }
         }
     }
@@ -632,8 +743,9 @@ fn lower_tagged_match(mut builder: Builder, read parsed: Parsed, read expression
             let tuple = if let present(fact) = expressions.expression(subpattern),
                 let present(Binding.TuplePattern) = fact.binding { true } else { false }
             if tuple {
-                if root.is_present() || borrowed || binding_index.is_present() { throw LoweringError.Inconsistent(arm.span) }
-                builder.work.push(Work.BindTuplePattern(subpattern))
+                if borrowed || binding_index.is_present() { throw LoweringError.Inconsistent(arm.span) }
+                if let present(index) = root { builder.work.push(Work.BindOwnedTuplePattern(subpattern, index)) }
+                else { builder.work.push(Work.BindTuplePattern(subpattern)) }
             } else {
                 builder.work.push(if let present(index) = root { Work.BindOwnedPayload(binding_index, index, arm.span) }
                     else if let present(index) = binding_index { Work.BindPayload(index, arm.span) } else { Work.Discard(arm.span) })
@@ -882,12 +994,31 @@ fn storage_place(mut builder: Builder, read parsed: Parsed, read expressions: Bo
                 cursor = child(parsed, item, 0usize)
             },
             present(Binding.Local(slot)) => {
+                if let present(base) = builder.split_locals.get(slot) {
+                    let present((_, member, _, _)) = steps.pop() else { throw LoweringError.Unsupported(item.span) }
+                    let virtual_slot = *base + member
+                    let position = try builder.local_position(virtual_slot, item.span)
+                    let value = builder.locals[position].value
+                    if value.root.is_present() { builder.blocks[builder.current].locals.push(LocalEvent.Read(virtual_slot, item.span)) }
+                    break value
+                }
                 let position = try builder.local_position(slot, item.span)
                 let value = builder.locals[position].value
                 if value.root.is_present() { builder.blocks[builder.current].locals.push(LocalEvent.Read(slot, item.span)) }
                 break value
             },
-            present(Binding.Parameter(index)) => { break try parameter_value(mut builder, expressions, signature, index, item.span) },
+            present(Binding.Parameter(index)) => {
+                let id = signature.local_count + index
+                if let present(base) = builder.split_locals.get(id) {
+                    let present((_, member, _, _)) = steps.pop() else { throw LoweringError.Unsupported(item.span) }
+                    let virtual_slot = *base + member
+                    let position = try builder.local_position(virtual_slot, item.span)
+                    let value = builder.locals[position].value
+                    if value.root.is_present() { builder.blocks[builder.current].locals.push(LocalEvent.Read(virtual_slot, item.span)) }
+                    break value
+                }
+                break try parameter_value(mut builder, expressions, signature, index, item.span)
+            },
             _ => { throw LoweringError.Inconsistent(item.span) }
         }
     }
@@ -976,6 +1107,16 @@ fn evaluate(mut builder: Builder, read sources: List<SourceModule>, read source:
     }
     if let present(Binding.TakeOwned(parameter, index)) = fact.binding {
         let owner = try builder.consume_local(if parameter { signature.local_count + index } else { index }, span)
+        let value = try builder.take_value(owner, span)
+        let ty = value.value_type
+        builder.values.push(value)
+        if owner.root.is_present() { try builder.protect(ty, span) }
+        return
+    }
+    if let present(Binding.TakeTupleField(parameter, index, member)) = fact.binding {
+        let slot = if parameter { signature.local_count + index } else { index }
+        let present(base) = builder.split_locals.get(slot) else { throw LoweringError.Inconsistent(span) }
+        let owner = try builder.consume_local(*base + member, span)
         let value = try builder.take_value(owner, span)
         let ty = value.value_type
         builder.values.push(value)
@@ -1155,6 +1296,12 @@ fn evaluate(mut builder: Builder, read sources: List<SourceModule>, read source:
                 let at = parsed.nodes[subject.index as usize].span
                 let owner = try builder.consume_local(if parameter { signature.local_count + index } else { index }, at)
                 builder.values.push(owner)
+            } else if let present(Binding.TakeTupleField(parameter, index, member)) = input.binding {
+                let at = parsed.nodes[subject.index as usize].span
+                let slot = if parameter { signature.local_count + index } else { index }
+                let present(base) = builder.split_locals.get(slot) else { throw LoweringError.Inconsistent(at) }
+                let owner = try builder.consume_local(*base + member, at)
+                builder.values.push(owner)
             } else if let present(Binding.ReadMatchPlace(_) | Binding.ReadOptionalCell(_, _)) = input.binding {} else { builder.work.push(Work.Evaluate(subject)) }
         },
         NodeKind.Condition => {
@@ -1306,9 +1453,12 @@ fn evaluate(mut builder: Builder, read sources: List<SourceModule>, read source:
             let receiver_node = if callee.kind.is(NodeKind.Field) { present(child(parsed, callee, 0usize)) } else { none }
             let method_receiver = if let present(base) = receiver_node { expressions.mutable_argument(base) } else { none }
             let value_receiver = if let present(base) = receiver_node, let present(value) = expressions.expression(base),
-                let present(Binding.TakeOwned(_, _)) = value.binding { present(base) } else { none }
-            let value_receiver = if let present(Binding.ValueReceiverCall(_)) = fact.binding { receiver_node }
-                else { value_receiver }
+                let present(Binding.TakeOwned(_, _) | Binding.TakeTupleField(_, _, _)) = value.binding { present(base) } else { none }
+            let value_receiver = match fact.binding {
+                present(Binding.ValueReceiverCall(_)) => receiver_node,
+                present(Binding.ThrowingCall(_, _, true)) | present(Binding.CaptureCall(_, _, true)) => receiver_node,
+                _ => value_receiver
+            }
             let raw_receiver = if let present(Binding.RawWitnessCall(_, pointer, _)) = fact.binding { present(pointer) } else { none }
             let has_receiver = method_receiver.is_present() || value_receiver.is_present()
             var position = arguments.children.end
@@ -1483,7 +1633,28 @@ fn evaluate(mut builder: Builder, read sources: List<SourceModule>, read source:
                 builder.emit_value(Operation.LoadField(product, member, place.slot), result, span)
                 return
             }
-            if let present(Binding.ProjectPlace(_, _)) = fact.binding {
+            if let present(Binding.ProjectPlace(_, member)) = fact.binding {
+                let base_id = child(parsed, item, 0usize)
+                var base_node = base_id
+                while parsed.nodes[base_node.index as usize].kind.is(NodeKind.Group) {
+                    base_node = child(parsed, parsed.nodes[base_node.index as usize], 0usize)
+                }
+                if let present(base_fact) = expressions.expression(base_node) {
+                    let root_slot = match base_fact.binding {
+                        present(Binding.Local(slot)) => present(slot),
+                        present(Binding.Parameter(index)) => present(signature.local_count + index),
+                        _ => none
+                    }
+                    if let present(slot) = root_slot, let present(base) = builder.split_locals.get(slot) {
+                        let virtual_slot = *base + member
+                        let position = try builder.local_position(virtual_slot, span)
+                        let value = builder.locals[position].value
+                        if value.root.is_none() && value.value_type.stored_type().is_none() {
+                            builder.values.push(value)
+                            return
+                        }
+                    }
+                }
                 let place = try storage_place(mut builder, parsed, expressions, signature, id)
                 let loaded = try builder.load(place, span)
                 builder.values.push(loaded)
@@ -1506,14 +1677,18 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
     } else { none }
     var local_indices = List<usize?>()
     local_indices.resize(signature.local_count + signature.parameters.len(), none)
+    var split_targets = Set<usize>()
+    for (parameter, index) in expressions.split_tuple_places().as_slice() {
+        let _ = split_targets.insert(if parameter { signature.local_count + index } else { index })
+    }
     var builder = Builder(List<PendingBlock>(), 0usize, List<Value>(), List<LocalValue>(), take local_indices,
-        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>())
+        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), take split_targets, Map<usize, usize>())
     let _ = builder.add_block(List<DataType>(), span)
     for index in 0usize..signature.parameters.len() {
         let ty = signature.parameters[index]
         if owns_value(checked, ty) {
             let value = builder.new_root(ty, present(index))
-            try builder.bind(expressions, signature.local_count + index, value, span)
+            try builder.bind_maybe_split(expressions, checked, signature.local_count + index, value, span)
         } else if expressions.parameter_is_taken(index) {
             builder.emit_value(Operation.Parameter(index), ty, span)
             let value = try builder.pop_value(span)
@@ -1653,7 +1828,11 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
             },
             Work.BindTuplePattern(id) => {
                 let input = try builder.pop_value(parsed.nodes[id.index as usize].span)
-                try lower_tuple_pattern(mut builder, parsed, expressions, id, input)
+                try lower_tuple_pattern(mut builder, parsed, expressions, checked, id, input)
+            },
+            Work.BindOwnedTuplePattern(id, root) => {
+                let input = Value(0usize, builder.owned[root].value_type, present(root))
+                try lower_tuple_pattern(mut builder, parsed, expressions, checked, id, input)
             },
             Work.Bind(id) => {
                 let at = parsed.nodes[id.index as usize].span
@@ -1666,11 +1845,11 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                             try builder.address(value, at)
                             try builder.pop_value(at)
                         } else { value }
-                        try builder.bind(expressions, slot, stored, at)
+                        try builder.bind_maybe_split(expressions, checked, slot, stored, at)
                     },
                     present(Binding.TuplePattern) => {
                         let pattern = child(parsed, parsed.nodes[id.index as usize], 0usize)
-                        try lower_tuple_pattern(mut builder, parsed, expressions, pattern, value)
+                        try lower_tuple_pattern(mut builder, parsed, expressions, checked, pattern, value)
                     },
                     none => builder.drop_value(value, at),
                     _ => { throw LoweringError.Inconsistent(at) }
@@ -1854,7 +2033,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                     arguments[position] = raw.slot
                 }
                 match fact.binding {
-                    present(Binding.Function(target)) | present(Binding.ThrowingCall(target, _)) | present(Binding.CaptureCall(target, _)) => {
+                    present(Binding.Function(target)) | present(Binding.ThrowingCall(target, _, _)) | present(Binding.CaptureCall(target, _, _)) => {
                         let callee = read checked[target.module_index].functions[target.index]
                         if let present(plan) = callee.defaults {
                             if count < callee.parameters.len() {
@@ -1910,13 +2089,13 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                             builder.drop_roots(first_default, item.span, root)
                         } else { builder.close(Terminator.CallNever(id, take arguments, take variadic, item.span)) }
                     },
-                    present(Binding.ThrowingCall(target, error)) => {
+                    present(Binding.ThrowingCall(target, error, _)) => {
                         let result = value_type(fact)
                         let owned = if let present(ty) = result { owns_value(checked, ty) } else { false }
                         try builder.invoke(mettle_ir.InvokeTarget.Direct(FunctionId(target.module_index, target.index)), take arguments,
                             result, error, item.span, present(first_default), owned, owns_value(checked, error))
                     },
-                    present(Binding.CaptureCall(target, outcome)) => {
+                    present(Binding.CaptureCall(target, outcome, _)) => {
                         let ty = DataType.Outcome(outcome)
                         builder.emit_value(Operation.CaptureCall(FunctionId(target.module_index, target.index),
                             take arguments), ty, item.span)
@@ -2060,7 +2239,14 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 let present(Binding.Project(product, member)) = fact.binding else { throw LoweringError.Inconsistent(span) }
                 let present(result) = value_type(fact) else { throw LoweringError.Inconsistent(span) }
                 let base = try builder.pop_value(span)
-                if base.value_type.is(DataType.ReadByteProduct(product)) {
+                if let present(source_root) = base.root {
+                    let parts = try split_owned_product(mut builder, checked, product, source_root, span)
+                    for index in 0usize..parts.len() {
+                        if index != member { builder.drop_value(parts[index], span) }
+                    }
+                    let chosen = parts[member]
+                    builder.values.push(chosen)
+                } else if base.value_type.is(DataType.ReadByteProduct(product)) {
                     if member != 0usize || !result.is(DataType.BorrowedBytes) { throw LoweringError.Inconsistent(span) }
                     builder.emit_value(Operation.ProjectByteTail(product, base.slot), result, span)
                 } else if base.value_type.is_read_place() || base.value_type.is(DataType.ProductPlace(product)) {
@@ -2496,26 +2682,7 @@ pub fn lower(read sources: List<SourceModule>, read checked: List<CheckedModule>
             }
             var fields = with_capacity<DataType>(product.fields.len())
             for field in product.fields.as_slice() {
-                fields.push(match field.field_type {
-                    FieldType.Scalar(scalar) => DataType.Scalar(scalar),
-                    FieldType.Array(array) => DataType.Array(array),
-                    FieldType.Product(target) => DataType.Product(target),
-                    FieldType.Enumeration(target) => DataType.Enumeration(target),
-                    FieldType.StaticBytes => DataType.StaticBytes,
-                    FieldType.StaticText => DataType.StaticText,
-                    FieldType.RegionSlice(pointee, 0usize) => {
-                        let present(element) = SliceElement.from_pointee(pointee) else { throw LoweringError.Inconsistent(span) }
-                        SliceBacking.Anonymous.view(element)
-                    },
-                    FieldType.Optional(payload) => DataType.Optional(payload),
-                    FieldType.Callable(id) => DataType.Callable(id),
-                    FieldType.ByteSlicePointer(access) => DataType.ByteSlicePointer(access),
-                    FieldType.ThinPointer(access, pointee) => match pointee {
-                        Pointee.Scalar(Scalar.U8) | Pointee.Product(_) => DataType.Pointer(mettle_types.ThinPointer(access, pointee)),
-                        _ => { throw LoweringError.Inconsistent(span) }
-                    },
-                    _ => { throw LoweringError.Inconsistent(span) }
-                })
+                fields.push(try field_data_type(field.field_type, span))
             }
             let destructor = if let present(id) = product.destructor { present(FunctionId(id.module_index, id.index)) } else { none }
             products.push(present(Product(take fields, span, false, product.region_field, product.copyable, destructor)))

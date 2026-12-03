@@ -329,7 +329,7 @@ fn value_at(read block: Block, block_id: usize, base: usize, index: usize): Valu
             Operation.AtomicOrder(order) => { return Value.Integer(order as u32 as u128) },
             Operation.Boolean(flag) => { return Value.Boolean(flag) },
             Operation.NullPointer(_) => { return Value.NullPointer },
-            Operation.Unit | Operation.InlineAssembly(_) | Operation.StoreStorage(_, _) | Operation.InitOwned(_, _) | Operation.DropOwned(_) | Operation.ReplaceOptionalCell(_, _, _) => { return Value.Unit },
+            Operation.Unit | Operation.InlineAssembly(_) | Operation.StoreStorage(_, _) | Operation.InitOwned(_, _) | Operation.DropOwned(_) | Operation.SplitOwned(_, _, _) | Operation.ReplaceOptionalCell(_, _, _) => { return Value.Unit },
             Operation.BlackBox(ty, _) => {
                 if ty.is_scalar(Scalar.Unit) { return Value.Unit }
                 if let DataType.Array(_) = ty { return Value.Register(base + instruction) }
@@ -748,6 +748,17 @@ fn append_product_drop(mut out: String, read program: Program, id: ProductId, re
         let value = item.fields[member]
         if mettle_ir.is_owned(program, value) { fields.push((member, value)) }
     }
+    for (field, child) in fields.as_slice() {
+        if let DataType.Outcome(outcome) = child {
+            append_format(mut out, f"define internal void @mettle.drop.product.field.{owner}.{index}.{field}(ptr %object, i32 %unwinding) uwtable {{\nentry:\n")
+            append_outcome_drop(mut out, program, outcome)
+            out.push_str("done:\n  ret void\n}\n\n")
+        } else if let DataType.Optional(payload) = child {
+            append_format(mut out, f"define internal void @mettle.drop.product.field.{owner}.{index}.{field}(ptr %object, i32 %unwinding) uwtable {{\nentry:\n")
+            append_optional_drop(mut out, program, payload, 0usize)
+            out.push_str("done:\n  ret void\n}\n\n")
+        }
+    }
     append_guarded_drop(mut out, DataType.Product(id))
     out.push_str("define internal void ")
     append_drop_address(mut out, DataType.Product(id), false)
@@ -782,7 +793,9 @@ fn append_product_drop(mut out: String, read program: Program, id: ProductId, re
             append_format(mut out, f"{field} = getelementptr ")
             append_product_type(mut out, id)
             append_format(mut out, f", ptr %object, i32 0, i32 {field}\n  call void ")
-            append_drop_address(mut out, child, false)
+            if let DataType.Outcome(_) | DataType.Optional(_) = child {
+                append_format(mut out, f"@mettle.drop.product.field.{owner}.{index}.{field}")
+            } else { append_drop_address(mut out, child, false) }
             append_format(mut out, f"(ptr %field{field}, i32 %unwinding)\n")
         }
         if next < count { append_format(mut out, f"  br label %drop{next}\n") }
@@ -1534,6 +1547,20 @@ fn append_block<region r>(mut out: String, read program: Program, function: Func
             },
             Operation.BorrowOwned(_, _) => {},
             Operation.DropOwned(root) => append_root_drop(mut out, function, signature.owned[root].value_type, root, false),
+            Operation.SplitOwned(id, source, fields) => {
+                append_format(mut out, f"  store i1 false, ptr %live{source}\n")
+                let item = product(program, id).or_panic()
+                for member in 0usize..fields.len() {
+                    let present(destination) = fields[member] else { continue }
+                    append_format(mut out, f"  %split.{index}.{member}.src = getelementptr ")
+                    append_product_type(mut out, id)
+                    append_format(mut out, f", ptr %root{source}, i32 0, i32 {member}\n  %split.{index}.{member}.val = load ")
+                    append_data_type(mut out, program, item.fields[member])
+                    append_format(mut out, f", ptr %split.{index}.{member}.src\n  store ")
+                    append_data_type(mut out, program, item.fields[member])
+                    append_format(mut out, f" %split.{index}.{member}.val, ptr %root{destination}\n  store i1 true, ptr %live{destination}\n")
+                }
+            },
             Operation.ProjectStorage(id, member, operand) => {
                 append_format(mut out, f"  %v{index} = getelementptr ")
                 append_product_type(mut out, id)

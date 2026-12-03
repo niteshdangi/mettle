@@ -23,6 +23,7 @@ pub enum Operation {
     ConstructArray(ScalarArray, List<usize>), RepeatArray(ScalarArray, usize), IndexArray(ScalarArray, usize, usize, Scalar),
     IntegerBigEndianBytes(Scalar, usize),
     InitOwned(usize, usize), MoveOwned(usize), BorrowOwned(usize, bool), DropOwned(usize),
+    SplitOwned(ProductId, usize, List<usize?>),
     ProjectStorage(ProductId, usize, usize), LoadField(ProductId, usize, usize), ProjectByteTail(ProductId, usize),
     ByteFromRef(usize), ByteTransmute(ProductId, usize), ByteReborrow(ProductId, usize),
     Arithmetic(Arithmetic, Scalar, usize, usize),
@@ -742,6 +743,30 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 let _ = try owned_root(function, root, span)
                 DataType.Scalar(Scalar.Unit)
             },
+            Operation.SplitOwned(id, source, fields) => {
+                let present(item) = nominal_product(program, id) else { throw InvalidIr(Violation.Product, span) }
+                if item.copyable || item.byte_tail || item.region_field.is_present() || item.destructor.is_present() {
+                    throw InvalidIr(Violation.Ownership, span)
+                }
+                if !(try owned_root(function, source, span)).is(DataType.Product(id)) {
+                    throw InvalidIr(Violation.Ownership, span)
+                }
+                if fields.len() != item.fields.len() { throw InvalidIr(Violation.ArgumentCount, span) }
+                var used = Set<usize>()
+                let _ = used.insert(source)
+                for index in 0usize..fields.len() {
+                    let field = item.fields[index]
+                    if is_owned(program, field) {
+                        let present(destination) = fields[index] else { throw InvalidIr(Violation.Ownership, span) }
+                        let seen_root = destination
+                        if !used.insert(seen_root) { throw InvalidIr(Violation.Ownership, span) }
+                        if !(try owned_root(function, destination, span)).is(field) {
+                            throw InvalidIr(Violation.Ownership, span)
+                        }
+                    } else if fields[index].is_present() { throw InvalidIr(Violation.Ownership, span) }
+                }
+                DataType.Scalar(Scalar.Unit)
+            },
             Operation.LocalStorage(value, initial) => {
                 if is_owned(program, value) { throw InvalidIr(Violation.Ownership, span) }
                 let present(place) = value.as_place() else { throw InvalidIr(Violation.Operand, span) }
@@ -926,8 +951,9 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 let present(stored) = values[operand].stored_type() else { throw InvalidIr(Violation.Operand, span) }
                 if !stored.is(DataType.Product(id)) { throw InvalidIr(Violation.Operand, span) }
                 let field = item.fields[member]
-                if let DataType.Callable(_) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) = field { field }
-                else { throw InvalidIr(Violation.Operand, span) }
+                if is_owned(program, field) { throw InvalidIr(Violation.Ownership, span) }
+                if let DataType.Array(_) = field { throw InvalidIr(Violation.Operand, span) }
+                field
             },
             Operation.Arithmetic(_, scalar, left, right) | Operation.WrappingSub(scalar, left, right) | Operation.WrappingAdd(scalar, left, right) | Operation.WrappingMul(scalar, left, right) =>
                 try verify_integer_operands(values, scalar, scalar, left, right, span),
@@ -1505,6 +1531,18 @@ fn verify_owned_flow(read program: Program, read function: Function): Unit throw
                     try require_no_values(values, span)
                     state[root] = 0u8
                     generations[root] = slot
+                },
+                Operation.SplitOwned(_, source, fields) => {
+                    try require_no_values(values, span)
+                    try initialized(state, source, span)
+                    state[source] = 0u8
+                    generations[source] = slot
+                    for destination in fields.as_slice() {
+                        if let present(root) = destination {
+                            try verify_vacant_root(state, root, span)
+                            state[root] = 1u8
+                        }
+                    }
                 },
                 Operation.BlackBox(ty, operand) => {
                     if consumed.contains(operand) { throw InvalidIr(Violation.Ownership, span) }
@@ -2138,6 +2176,7 @@ fn verify_product_fields(read program: Program): Unit throws InvalidIr {
                     DataType.Pointer(pointer) => try verify_thin_pointer(program, pointer, root_item.span),
                     DataType.Callable(id) => try verify_callable(program, id, root_item.span),
                     DataType.Optional(payload) => try verify_payload(program, payload, root_item.span),
+                    DataType.Outcome(outcome) => try verify_outcome(program, outcome, root_item.span),
                     DataType.Enumeration(id) => {
                         if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, root_item.span) }
                     },
@@ -2186,8 +2225,14 @@ fn verify_value_storage(read program: Program, read layouts: List<List<LayoutFac
     }
 }
 
-fn append_field_layout(read program: Program, read layouts: List<List<LayoutFacts?>>, mut result: ProductLayout,
-    field: DataType, span: Span): bool throws InvalidIr {
+fn field_object_layout(read program: Program, read layouts: List<List<LayoutFacts?>>,
+    field: DataType, span: Span): (ObjectLayout, bool) throws InvalidIr {
+    if let DataType.Outcome(outcome) = field {
+        let (ok, ok_addr) = try field_object_layout(program, layouts, outcome.ok.value_type(), span)
+        let (err, err_addr) = try field_object_layout(program, layouts, outcome.err.value_type(), span)
+        let present(storage) = ok.tagged_outcome(err) else { throw InvalidIr(Violation.Product, span) }
+        return (storage, ok_addr || err_addr)
+    }
     let payload = if let DataType.Optional(payload) = field { payload.value_type() } else { field }
     var address_only = false
     let layout = match payload {
@@ -2210,6 +2255,12 @@ fn append_field_layout(read program: Program, read layouts: List<List<LayoutFact
     let present(storage) = (if let DataType.Optional(_) = field { layout.tagged_optional() } else { present(layout) }) else {
         throw InvalidIr(Violation.Product, span)
     }
+    (storage, address_only)
+}
+
+fn append_field_layout(read program: Program, read layouts: List<List<LayoutFacts?>>, mut result: ProductLayout,
+    field: DataType, span: Span): bool throws InvalidIr {
+    let (storage, address_only) = try field_object_layout(program, layouts, field, span)
     let present(_) = result.append(storage) else { throw InvalidIr(Violation.Product, span) }
     address_only
 }
@@ -2249,7 +2300,10 @@ fn verify_layouts(read program: Program): List<List<LayoutFacts?>> throws Invali
                         status[module_index][index] = 1u8
                         work.push((module_index, index, true))
                         for field in item.fields.as_slice() {
-                            if let present((child, field_slot)) = layout_node(program, field) { work.push((child, field_slot, false)) }
+                            if let DataType.Outcome(outcome) = field {
+                                if let present((child, field_slot)) = layout_node(program, outcome.ok.value_type()) { work.push((child, field_slot, false)) }
+                                if let present((child, field_slot)) = layout_node(program, outcome.err.value_type()) { work.push((child, field_slot, false)) }
+                            } else if let present((child, field_slot)) = layout_node(program, field) { work.push((child, field_slot, false)) }
                         }
                         continue
                     }

@@ -274,6 +274,21 @@ extend EffectPayload {
             EffectPayload.OptionalEnumeration(id) => DataType.Optional(CopyPayload.Enumeration(id)),
         }
     }
+
+    pub fn identity_key(): (usize, usize, usize) {
+        match self {
+            EffectPayload.Scalar(scalar) => (0usize, scalar as usize, 0usize),
+            EffectPayload.Product(id) => (1usize, id.module_index, id.index),
+            EffectPayload.Enumeration(id) => (2usize, id.module_index, id.index),
+            EffectPayload.Pointer(pointer) => {
+                let (tag, a, b) = pointer.pointee.identity_key(3usize + (pointer.access as usize) * 3usize)
+                (tag, a, b)
+            },
+            EffectPayload.OptionalScalar(scalar) => (9usize, scalar as usize, 0usize),
+            EffectPayload.OptionalProduct(id) => (10usize, id.module_index, id.index),
+            EffectPayload.OptionalEnumeration(id) => (11usize, id.module_index, id.index)
+        }
+    }
 }
 
 extend OutcomeType {
@@ -546,7 +561,7 @@ extend TypeIdentity {
 
 pub copy enum FieldType {
     Scalar(Scalar), ThinPointer(PointerAccess, Pointee), ByteSlicePointer(PointerAccess), Product(ProductId), Enumeration(EnumId), StaticBytes,
-    Optional(CopyPayload), StaticText, RegionSlice(Pointee, usize), MutableRegionBytes, ByteTail, Callable(usize), Array(ScalarArray)
+    Optional(CopyPayload), Outcome(OutcomeType), StaticText, RegionSlice(Pointee, usize), MutableRegionBytes, ByteTail, Callable(usize), Array(ScalarArray)
 }
 
 pub copy type ObjectLayout {
@@ -601,6 +616,14 @@ extend ObjectLayout {
         var layout = ProductLayout.new()
         let _ = layout.append(Scalar.I32.hosted_layout())
         let present(_) = layout.append(self) else { return none }
+        present(layout.finish())
+    }
+
+    pub fn tagged_outcome(err: ObjectLayout): ObjectLayout? {
+        var layout = ProductLayout.new()
+        let _ = layout.append(Scalar.Bool.hosted_layout())
+        let present(_) = layout.append(self) else { return none }
+        let present(_) = layout.append(err) else { return none }
         present(layout.finish())
     }
 }
