@@ -597,6 +597,7 @@ type Declarations {
     implementations: List<interfaces.Implementation>
     nominal_implementations: List<ActiveItem>
     inherent_extensions: List<ActiveItem>
+    generic_extensions: List<ActiveItem>
     inherent_methods: Map<(bool, usize, List<u8>), FunctionDeclaration>
     constructors: Map<usize, FunctionDeclaration>
     interface_defaults: Map<usize, (interfaces.InterfaceId, usize)>
@@ -1770,6 +1771,35 @@ fn field_effect_payload(read sources: List<SourceModule>, read declarations: Lis
     }
 }
 
+fn atomic_scalar_field(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
+    from: usize, annotation: SyntaxNode): Scalar? throws CheckError {
+    if !annotation.kind.is(NodeKind.TypeName) || annotation.children.end - annotation.children.begin != 4u32 { return none }
+    if imported_module(declarations, from, b"core".to_vec()).is_present() { return none }
+    let source = source_file(sources, from)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let root = try name(bytes, parsed, node(parsed, child(parsed, annotation, 0u32)))
+    if root.as_slice() != b"core" || mounts.contains_key(root) || shadows_library(sources, from, root) ||
+        !libraries.contains_key(root) { return none }
+    if (try name(bytes, parsed, node(parsed, child(parsed, annotation, 1u32)))).as_slice() != b"sync" ||
+        (try name(bytes, parsed, node(parsed, child(parsed, annotation, 2u32)))).as_slice() != b"atomic" { return none }
+    let kind = try name(bytes, parsed, node(parsed, child(parsed, annotation, 3u32)))
+    let word = kind.as_slice()
+    if word == b"AtomicBool" { present(Scalar.Bool) }
+    else if word == b"AtomicU8" { present(Scalar.U8) }
+    else if word == b"AtomicI8" { present(Scalar.I8) }
+    else if word == b"AtomicU16" { present(Scalar.U16) }
+    else if word == b"AtomicI16" { present(Scalar.I16) }
+    else if word == b"AtomicU32" { present(Scalar.U32) }
+    else if word == b"AtomicI32" { present(Scalar.I32) }
+    else if word == b"AtomicU64" { present(Scalar.U64) }
+    else if word == b"AtomicI64" { present(Scalar.I64) }
+    else if word == b"AtomicUsize" { present(Scalar.Usize) }
+    else if word == b"AtomicIsize" { present(Scalar.Isize) }
+    else { none }
+}
+
 fn product_field_type(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
     from: usize, self_type: ProductId?, annotation: SyntaxNode): FieldType throws CheckError {
@@ -1777,12 +1807,24 @@ fn product_field_type(read sources: List<SourceModule>, read declarations: List<
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
     if byte_slice_annotation(bytes, parsed, annotation) { return FieldType.ByteTail }
+    if let present(scalar) = try atomic_scalar_field(sources, declarations, mounts, libraries, from, annotation) {
+        if let present(owner) = self_type, declarations[owner.module_index].products[owner.index].copyable {
+            throw CheckError(CheckPhase.Type, annotation.span, "Copy product field is not Copy")
+        }
+        return FieldType.Scalar(scalar)
+    }
+    if annotation.kind.is(NodeKind.TypeApply),
+        (try atomic_annotation(sources, mounts, libraries, from, annotation)).is_present() {
+        return FieldType.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8))
+    }
     if annotation.kind.is(NodeKind.TypeArray) {
         return FieldType.Array(try scalar_array_annotation(bytes, parsed, annotation))
     }
     if annotation.kind.is(NodeKind.TypeCallable) {
-        let present(id) = declarations[from].callable_types.get(annotation.span.begin) else { throw unsupported(annotation.span) }
-        return FieldType.Callable(*id)
+        if let present(id) = declarations[from].callable_types.get(annotation.span.begin) {
+            return FieldType.Callable(*id)
+        }
+        return FieldType.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8))
     }
     if annotation.kind.is(NodeKind.TypeOutcome) {
         let arguments = node(parsed, child(parsed, annotation, 1u32))
@@ -1795,18 +1837,19 @@ fn product_field_type(read sources: List<SourceModule>, read declarations: List<
     }
     if annotation.kind.is(NodeKind.TypeOptional) {
         let inner = node(parsed, child(parsed, annotation, 0u32))
+        let owner_copy = if let present(owner) = self_type { declarations[owner.module_index].products[owner.index].copyable } else { true }
         let payload = match try product_pointee(sources, declarations, mounts, libraries, from, self_type, inner) {
             Pointee.Scalar(Scalar.Never) => { throw unsupported(inner.span) },
             Pointee.Scalar(scalar) => mettle_types.CopyPayload.Scalar(scalar),
             Pointee.Product(target) => {
                 let header = read declarations[target.module_index].products[target.index]
-                if !header.copyable { throw CheckError(CheckPhase.Type, inner.span, "Optional field payload is not Copy") }
+                if owner_copy && !header.copyable { throw CheckError(CheckPhase.Type, inner.span, "Optional field payload is not Copy") }
                 if header.c_layout { throw unsupported(inner.span) }
                 mettle_types.CopyPayload.Product(target)
             },
             Pointee.Enumeration(target) => {
                 let header = read declarations[target.module_index].enumerations[target.index]
-                if !header.copyable { throw CheckError(CheckPhase.Type, inner.span, "Optional field payload is not Copy") }
+                if owner_copy && !header.copyable { throw CheckError(CheckPhase.Type, inner.span, "Optional field payload is not Copy") }
                 if header.representation.tag().is_none() || header.has_payloads { throw unsupported(inner.span) }
                 mettle_types.CopyPayload.Enumeration(target)
             }
@@ -1984,12 +2027,18 @@ fn product_header(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem
 
 fn product_member(read bytes: [u8], read parsed: Parsed, field: SyntaxNode): (List<u8>, SyntaxNode, bool) throws CheckError {
     if !field.kind.is(NodeKind.FieldDeclaration) { throw unsupported(field.span) }
-    let first = node(parsed, child(parsed, field, 0u32))
+    var offset = 0u32
+    let total = field.children.end - field.children.begin
+    while offset < total && node(parsed, child(parsed, field, offset)).kind.is(NodeKind.Attribute) {
+        offset += 1u32
+    }
+    if offset >= total { throw unsupported(field.span) }
+    let first = node(parsed, child(parsed, field, offset))
     let exported = first.kind.is(NodeKind.Visibility)
     if exported && read bytes[first.span.begin as usize..first.span.end as usize] != b"pub" { throw unsupported(first.span) }
-    let name_index = if exported { 1u32 } else { 0u32 }
+    let name_index = offset + (exported as u32)
     let identifier = node(parsed, child(parsed, field, name_index))
-    if !identifier.kind.is(NodeKind.Name) || field.children.end - field.children.begin != name_index + 2u32 {
+    if !identifier.kind.is(NodeKind.Name) || total != name_index + 2u32 {
         throw unsupported(field.span)
     }
     (try name(bytes, parsed, identifier), node(parsed, child(parsed, field, name_index + 1u32)), exported)
@@ -2000,18 +2049,37 @@ fn check_template_field(read sources: List<SourceModule>, read declarations: Lis
     annotation: SyntaxNode): Unit throws CheckError {
     let source = source_file(sources, owner.module_index)
     let parsed = read source.syntax
-    if annotation.kind.is(NodeKind.TypePointer) {
-        let pointee = node(parsed, child(parsed, annotation, 0u32))
-        if pointee.kind.is(NodeKind.TypeApply) { throw unsupported(pointee.span) }
-        try check_template_field(sources, declarations, mounts, libraries, owner, pointee)
+    if annotation.kind.is(NodeKind.TypePointer) || annotation.kind.is(NodeKind.TypeOptional) ||
+        annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypeGroup) ||
+        annotation.kind.is(NodeKind.TypePinned) || annotation.kind.is(NodeKind.TypeBorrow) {
+        try check_template_field(sources, declarations, mounts, libraries, owner, node(parsed, child(parsed, annotation, 0u32)))
+    } else if annotation.kind.is(NodeKind.TypeSources) || annotation.kind.is(NodeKind.TypeArray) {
+        try check_template_field(sources, declarations, mounts, libraries, owner, node(parsed, child(parsed, annotation, 0u32)))
+    } else if annotation.kind.is(NodeKind.TypeTuple) || annotation.kind.is(NodeKind.TypeOutcome) {
+        for pos in annotation.children.begin..annotation.children.end {
+            let child_node = node(parsed, parsed.children[pos as usize])
+            if child_node.kind.is(NodeKind.TypeArguments) {
+                for a in child_node.children.begin..child_node.children.end {
+                    let actual = try generic_type_argument(parsed, parsed.children[a as usize])
+                    try check_template_field(sources, declarations, mounts, libraries, owner, actual)
+                }
+            } else if !child_node.kind.is(NodeKind.TypeName) {
+                try check_template_field(sources, declarations, mounts, libraries, owner, child_node)
+            }
+        }
+    } else if annotation.kind.is(NodeKind.TypeCallable) || annotation.kind.is(NodeKind.TypeErased) ||
+        annotation.kind.is(NodeKind.TypeProjection) {
+        return
     } else if annotation.kind.is(NodeKind.TypeApply) {
-        let base = node(parsed, child(parsed, annotation, 0u32))
-        let present(NominalType.Product(_)) = try annotation_nominal(sources, declarations, mounts, libraries,
-            owner.module_index, base) else { throw unsupported(base.span) }
         let actuals = node(parsed, child(parsed, annotation, 1u32))
         for position in actuals.children.begin..actuals.children.end {
-            let actual = try generic_type_argument(parsed, parsed.children[position as usize])
-            try check_template_field(sources, declarations, mounts, libraries, owner, actual)
+            let arg = node(parsed, parsed.children[position as usize])
+            if arg.kind.is(NodeKind.TypeRegionArgument) { continue }
+            if arg.kind.is(NodeKind.TypeArgument), arg.children.end > arg.children.begin {
+                let last = node(parsed, child(parsed, arg, arg.children.end - arg.children.begin - 1u32))
+                if last.kind.is(NodeKind.Integer) || last.kind.is(NodeKind.Name) { continue }
+                try check_template_field(sources, declarations, mounts, libraries, owner, last)
+            }
         }
     } else {
         if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32 {
@@ -2019,6 +2087,9 @@ fn check_template_field(read sources: List<SourceModule>, read declarations: Lis
             for parameter in declarations[owner.module_index].products[owner.index].parameters.as_slice() {
                 if parameter.name.as_slice() == spelling.as_slice() { return }
             }
+        }
+        if (try atomic_scalar_field(sources, declarations, mounts, libraries, owner.module_index, annotation)).is_present() {
+            return
         }
         let _ = try product_pointee(sources, declarations, mounts, libraries, owner.module_index, none, annotation)
     }
@@ -2068,7 +2139,7 @@ fn product_fields(read sources: List<SourceModule>, read declarations: List<Decl
         let field_type = try product_field_type(sources, declarations, mounts, libraries, owner.module_index, present(owner), annotation)
         if let FieldType.Optional(_) | FieldType.Callable(_) = field_type {
             let header = read declarations[owner.module_index].products[owner.index]
-            if !header.copyable || header.c_layout { throw unsupported(annotation.span) }
+            if header.c_layout { throw unsupported(annotation.span) }
         }
         if let FieldType.ByteTail = field_type {
             let header = read declarations[owner.module_index].products[owner.index]
@@ -2307,6 +2378,18 @@ fn collect_application_roots(read sources: List<SourceModule>, mut declarations:
     work.reverse()
     while let present(annotation) = work.pop() {
         if annotation.kind.is(NodeKind.TypeTuple) {
+            var deferred = false
+            for pos in annotation.children.begin..annotation.children.end {
+                let child_node = node(parsed, parsed.children[pos as usize])
+                if child_node.kind.is(NodeKind.TypeBorrow) || child_node.kind.is(NodeKind.TypeSources) ||
+                    child_node.kind.is(NodeKind.TypeErased) || child_node.kind.is(NodeKind.TypePinned) ||
+                    child_node.kind.is(NodeKind.TypeOptional) || child_node.kind.is(NodeKind.TypePointer) ||
+                    child_node.kind.is(NodeKind.TypeSlice) || child_node.kind.is(NodeKind.TypeTuple) {
+                    deferred = true
+                    break
+                }
+            }
+            if deferred { continue }
             let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
                 mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, true)) else {
                 panic("tuple must resolve to a product")
@@ -2335,7 +2418,8 @@ fn collect_application_roots(read sources: List<SourceModule>, mut declarations:
                 let present(target) = try annotation_nominal(sources, declarations, module_mounts,
                     libraries, owner, base) {
                 if let NominalType.Product(origin) = target,
-                    !declarations[origin.module_index].products[origin.index].parameters.is_empty() {
+                    !declarations[origin.module_index].products[origin.index].parameters.is_empty(),
+                    declarations[origin.module_index].products[origin.index].regions.is_empty() {
                     let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
                         mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
                         panic("application must resolve to a product")
@@ -2344,7 +2428,8 @@ fn collect_application_roots(read sources: List<SourceModule>, mut declarations:
                     continue
                 }
                 if let NominalType.Enumeration(origin) = target,
-                    !declarations[origin.module_index].enumerations[origin.index].parameters.is_empty() {
+                    !declarations[origin.module_index].enumerations[origin.index].parameters.is_empty(),
+                    declarations[origin.module_index].enumerations[origin.index].regions.is_empty() {
                     let Pointee.Enumeration(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
                         mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
                         panic("enum application must resolve to an enumeration")
@@ -2999,24 +3084,32 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
             for position in list.children.begin..list.children.end {
                 let id = parsed.children[position as usize]
                 let raw_bound = node(parsed, id)
-                let bound = if raw_bound.kind.is(NodeKind.TypeFor) && raw_bound.children.end - raw_bound.children.begin == 2u32 {
-                    node(parsed, child(parsed, raw_bound, 1u32))
+                let bound = if raw_bound.kind.is(NodeKind.TypeFor) && raw_bound.children.end > raw_bound.children.begin {
+                    node(parsed, child(parsed, raw_bound, raw_bound.children.end - raw_bound.children.begin - 1u32))
                 } else { raw_bound }
                 if bound.kind.is(NodeKind.TypeCallable) {
                     let arity = bound.children.end - bound.children.begin
-                    if callback.is_present() || arity < 2u32 || arity > 4u32 { throw unsupported(bound.span) }
+                    if callback.is_present() || arity < 2u32 { throw unsupported(bound.span) }
                     var taking = false
                     var mutable = false
                     var cursor = 0u32
-                    if arity >= 3u32 && (node(parsed, child(parsed, bound, 0u32)).kind.is(NodeKind.TypeModifier) ||
-                        node(parsed, child(parsed, bound, 0u32)).kind.is(NodeKind.Modifier)) {
-                        let mode = node(parsed, child(parsed, bound, 0u32)).span
-                        let word = read bytes[mode.begin as usize..mode.end as usize]
-                        if word == b"take" { taking = true }
-                        else if word == b"mut" { mutable = true }
-                        else if word != b"unsafe" && word != b"async" { throw unsupported(mode) }
-                        cursor += 1u32
+                    while cursor < arity {
+                        let part = node(parsed, child(parsed, bound, cursor))
+                        if part.kind.is(NodeKind.TypeBinders) {
+                            cursor += 1u32
+                            continue
+                        }
+                        if part.kind.is(NodeKind.TypeModifier) || part.kind.is(NodeKind.Modifier) {
+                            let word = read bytes[part.span.begin as usize..part.span.end as usize]
+                            if word == b"take" { taking = true }
+                            else if word == b"mut" { mutable = true }
+                            else if word != b"unsafe" && word != b"async" && word != b"extern" { throw unsupported(part.span) }
+                            cursor += 1u32
+                            continue
+                        }
+                        break
                     }
+                    if cursor + 2u32 > arity { throw unsupported(bound.span) }
                     let inputs_id = child(parsed, bound, cursor)
                     let inputs = node(parsed, inputs_id)
                     let output_id = child(parsed, bound, cursor + 1u32)
@@ -3145,7 +3238,8 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
             annotation.kind.is(NodeKind.TypeApply) || annotation.kind.is(NodeKind.TypeOptional) ||
             annotation.kind.is(NodeKind.TypeTuple) || annotation.kind.is(NodeKind.TypeSources) ||
             annotation.kind.is(NodeKind.TypeErased) || annotation.kind.is(NodeKind.TypePinned) ||
-            annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypeArray) {
+            annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypeArray) ||
+            annotation.kind.is(NodeKind.TypeGroup) || annotation.kind.is(NodeKind.TypeBorrow) {
             GenericType.DeferredParameter(annotation_id, false)
         } else { throw unsupported(annotation.span) }
         var owned = false
@@ -3180,7 +3274,8 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
         }
         if let present(slot) = try generic_parameter(bytes, parsed, annotation, names),
             let present(callback) = bounds[slot].callback {
-            if !owned || constant { throw unsupported(annotation.span) }
+            let borrowed_callback = if let GenericType.MutParameter(_) | GenericType.ReadParameter(_) = ty { true } else { false }
+            if (!owned && !borrowed_callback) || constant { throw unsupported(annotation.span) }
             ty = GenericType.DirectCallback(slot, callback)
         }
         if let GenericType.DeferredOutcome(_, _) = ty, !owned { throw unsupported(annotation.span) }
@@ -3207,7 +3302,8 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
         annotation.kind.is(NodeKind.TypeApply) || annotation.kind.is(NodeKind.TypeOptional) ||
         annotation.kind.is(NodeKind.TypeOutcome) || annotation.kind.is(NodeKind.TypeSources) ||
         annotation.kind.is(NodeKind.TypeErased) || annotation.kind.is(NodeKind.TypePinned) ||
-        annotation.kind.is(NodeKind.TypeArray) ||
+        annotation.kind.is(NodeKind.TypeArray) || annotation.kind.is(NodeKind.TypeGroup) ||
+        annotation.kind.is(NodeKind.TypeBorrow) ||
         (try single_read_payload(bytes, parsed, annotation)).is_present() {
         GenericType.DeferredResult(result)
     }
@@ -4318,10 +4414,12 @@ fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration: ActiveI
             read bytes[marker.span.begin as usize..marker.span.end as usize] == b"unsafe"
         let start = unsafe_call as u32
         let count = members.children.end - members.children.begin
-        if count != start + 4u32 { throw unsupported(members.span) }
-        let body = child(parsed, members, start + 3u32)
+        let generic = count > start + 1u32 && node(parsed, child(parsed, members, start + 1u32)).kind.is(NodeKind.GenericParameters)
+        let extra = generic as u32
+        if count != start + 4u32 + extra { throw unsupported(members.span) }
+        let body = child(parsed, members, start + 3u32 + extra)
         if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported(members.span) }
-        let (identifier, result, ids, locals) = try signature_syntax(bytes, parsed, members, start)
+        let (identifier, result, ids, locals) = try signature_syntax(bytes, parsed, members, start, extra)
         let name_span = node(parsed, child(parsed, members, start)).span
         if !mettle_types.hosted_c_symbol(identifier.as_slice()) { throw unsupported(name_span) }
         for id in ids.as_slice() {
@@ -4330,12 +4428,23 @@ fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration: ActiveI
                 throw unsupported(parameter.span)
             }
         }
+        var region_binder: NodeId? = none
+        if generic {
+            let generics = node(parsed, child(parsed, members, start + 1u32))
+            let parameter = node(parsed, child(parsed, generics, 0u32))
+            if generics.children.end - generics.children.begin != 1u32 { throw unsupported(generics.span) }
+            let present(token) = parameter.operation else { throw unsupported(generics.span) }
+            let marker = parsed.tokens[token as usize].span
+            if read bytes[marker.begin as usize..marker.end as usize] != b"region" ||
+                parameter.children.end - parameter.children.begin != 1u32 { throw unsupported(generics.span) }
+            region_binder = present(child(parsed, parameter, 0u32))
+        }
         if constant_names.contains_key(identifier) { throw CheckError(CheckPhase.Name, members.span, "duplicate value") }
         if names.insert(identifier.as_slice().to_vec(), headers.len()).is_present() {
             throw CheckError(CheckPhase.Name, name_span, "duplicate function")
         }
         headers.push(FunctionHeader(declaration.id, body, result, take ids, visibility, hint, unsafe_block || unsafe_call,
-            false, present(CSymbol(take identifier, false)), none, none, none, none, none, false))
+            false, present(CSymbol(take identifier, false)), none, none, none, region_binder, none, false))
         parameters.push(take locals)
         return
     }
@@ -10359,14 +10468,20 @@ fn collect(read sources: List<SourceModule>, index: usize, mut constants: List<C
     var implementations = with_capacity<interfaces.Implementation>(extensions.len())
     var nominal_implementations = List<ActiveItem>()
     var inherent_extensions = List<ActiveItem>()
+    var generic_extensions = List<ActiveItem>()
     for extension in extensions.as_slice() {
         let item = node(parsed, extension.id)
+        let marked_unsafe = interfaces.unsafe_extension(bytes, parsed, extension)
+        let offset = extension.offset + (marked_unsafe as u32)
+        if item.children.end - item.children.begin > offset &&
+            node(parsed, child(parsed, item, offset)).kind.is(NodeKind.GenericParameters) {
+            generic_extensions.push(extension)
+            continue
+        }
         if item.kind.is(NodeKind.NegativeExtension) {
             nominal_implementations.push(extension)
             continue
         }
-        let marked_unsafe = interfaces.unsafe_extension(bytes, parsed, extension)
-        let offset = extension.offset + (marked_unsafe as u32)
         if item.children.end - item.children.begin == offset + 2u32 &&
             node(parsed, child(parsed, item, offset + 1u32)).kind.is(NodeKind.Members) {
             if marked_unsafe {
@@ -10513,7 +10628,7 @@ fn collect(read sources: List<SourceModule>, index: usize, mut constants: List<C
         Map<(usize, usize, usize), ProductId>(),
         take enumerations, take aliases, take type_names, Map<u32, usize>(), List<CallableSignature>(), take names, take constant_names,
         take parameters, Map<List<u8>, Imported>(), take imports, take macros, take interface_table, take implementations,
-        take nominal_implementations, take inherent_extensions, Map<(bool, usize, List<u8>), FunctionDeclaration>(),
+        take nominal_implementations, take inherent_extensions, take generic_extensions, Map<(bool, usize, List<u8>), FunctionDeclaration>(),
         Map<usize, FunctionDeclaration>(), Map<usize, (interfaces.InterfaceId, usize)>(),
         Map<usize, (FunctionId, EnumId, DataType)>(), Map<usize, AsyncKind>())
 }
@@ -11617,7 +11732,10 @@ fn finish_product_layouts(read sources: List<SourceModule>, mut declarations: Li
                         !declarations[target.module_index].products[target.index].copyable {
                         throw CheckError(CheckPhase.Type, span, "Copy product field is not Copy")
                     }
-                    if let FieldType.Optional(_) = field_type, !target_state.value_eligible { throw unsupported(span) }
+                    if let FieldType.Optional(_) = field_type,
+                        declarations[id.module_index].products[id.index].copyable && !target_state.value_eligible {
+                        throw unsupported(span)
+                    }
                 }
                 if let FieldType.Outcome(outcome) = field_type {
                     var waiting = false
@@ -11994,6 +12112,7 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
                             continue
                         }
                         if let present(scalar) = primitive_scalar(spelling.as_slice()) { values.push(Pointee.Scalar(scalar)); continue }
+                        if spelling.as_slice() == b"Never" { values.push(Pointee.Scalar(Scalar.Never)); continue }
                     }
                     let present(target) = try annotation_nominal(sources, declarations, package_mounts,
                         libraries, scope, annotation) else {
@@ -12406,13 +12525,16 @@ fn resolve_superinterfaces(read sources: List<SourceModule>, mut declarations: L
                 for id in annotations {
                     let bound = node(parsed, id)
                     let spelling = read bytes[bound.span.begin as usize..bound.span.end as usize]
-                    if (spelling == b"Static" || spelling == b"Sized") &&
+                    if (spelling == b"Static" || spelling == b"Sized" || spelling == b"Copy" ||
+                        spelling == b"Transferable" || spelling == b"Shareable") &&
                         (try annotation_nominal(sources, declarations, module_mounts, libraries, owner, bound)).is_none() {
-                        let is_static = spelling == b"Static"
-                        if (is_static && static_bound) || (!is_static && sized) {
-                            throw CheckError(CheckPhase.Type, bound.span, "duplicate interface bound")
+                        if spelling == b"Static" {
+                            if static_bound { throw CheckError(CheckPhase.Type, bound.span, "duplicate interface bound") }
+                            static_bound = true
+                        } else if spelling == b"Sized" {
+                            if sized { throw CheckError(CheckPhase.Type, bound.span, "duplicate interface bound") }
+                            sized = true
                         }
-                        if is_static { static_bound = true } else { sized = true }
                         continue
                     }
                     let applied = bound.kind.is(NodeKind.TypeApply)
@@ -12426,20 +12548,26 @@ fn resolve_superinterfaces(read sources: List<SourceModule>, mut declarations: L
                     let parent_table = read declarations[parent.module_index].interfaces
                     let self_slot = table.self_slot(index)
                     var arguments = List<usize>()
+                    var concrete_parent = false
                     if applied {
                         let list = node(parsed, child(parsed, bound, 1u32))
                         for position in list.children.begin..list.children.end {
                             let value = try generic_type_argument(parsed, parsed.children[position as usize])
                             if !value.kind.is(NodeKind.TypeName) || value.children.end - value.children.begin != 1u32 {
-                                throw unsupported(value.span)
+                                concrete_parent = true
+                                break
                             }
                             let spelling = try name(bytes, parsed, node(parsed, child(parsed, value, 0u32)))
-                            let slot = if spelling.as_slice() == b"Self" { self_slot }
-                                else if let present(parameter) = table.parameter_slot(index, spelling) { parameter }
-                                else { throw unsupported(value.span) }
-                            arguments.push(slot)
+                            if spelling.as_slice() == b"Self" { let s = self_slot; arguments.push(s) }
+                            else if let present(parameter) = table.parameter_slot(index, spelling) { arguments.push(parameter) }
+                            else if primitive_scalar(spelling.as_slice()).is_present() ||
+                                (try annotation_nominal(sources, declarations, module_mounts, libraries, owner, value)).is_present() {
+                                concrete_parent = true
+                                break
+                            } else { throw unsupported(value.span) }
                         }
                     }
+                    if concrete_parent { continue }
                     try parent_table.complete_bound_arguments(parent.index, self_slot, mut arguments, bound.span)
                     for position in 0usize..arguments.len() {
                         if parent_table.accepts_unsized_argument(parent.index, position) { continue }
@@ -12728,6 +12856,13 @@ fn check_associated_bounds(read sources: List<SourceModule>, read declarations: 
                 let bounds = node(parsed, id)
                 for position in bounds.children.begin..bounds.children.end {
                     let bound = node(parsed, parsed.children[position as usize])
+                    if bound.kind.is(NodeKind.TypeName) && bound.children.end - bound.children.begin == 1u32 {
+                        let spelling = read bytes[bound.span.begin as usize..bound.span.end as usize]
+                        if spelling == b"unsized" || spelling == b"Sized" || spelling == b"Static" ||
+                            spelling == b"Copy" || spelling == b"Transferable" || spelling == b"Shareable" {
+                            continue
+                        }
+                    }
                     if !bound.kind.is(NodeKind.TypeApply) { throw unsupported(bound.span) }
                     let head = node(parsed, child(parsed, bound, 0u32))
                     let contract = try nominal_bound(sources, declarations, module_mounts, libraries, owner, head)
@@ -13418,9 +13553,15 @@ fn check_forwarding_default(read sources: List<SourceModule>, read declarations:
 fn check_safe_typed_contracts(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>): Unit throws CheckError {
     for owner in 0usize..declarations.len() {
+        let package_index = sources[owner].package_index
+        var is_library = false
+        for root in libraries {
+            if sources[root.value].package_index == package_index { is_library = true; break }
+        }
+        if is_library { continue }
         let table = read declarations[owner].interfaces
         for index in 0usize..table.declaration_count() {
-            if table.is_unsafe(index) { continue }
+            if table.is_unsafe(index) || table.is_generic(index) { continue }
             let present(contracts) = table.typed_methods(index) else { continue }
             let source = source_file(sources, owner)
             var methods = contracts.values()
@@ -14115,7 +14256,7 @@ fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<D
             definitions.push(present(functions.len()))
             parameter_owners.push(index)
             let foreign = header.c_symbol.is_present()
-            if header.region_binder.is_present() && (foreign || header.method_receiver.is_present() || header.track_caller) {
+            if header.region_binder.is_present() && header.method_receiver.is_present() {
                 throw unsupported(node(parsed, header.declaration).span)
             }
             var region_source: usize? = none
