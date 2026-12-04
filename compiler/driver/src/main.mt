@@ -458,8 +458,9 @@ fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit
             }
             for (root, span) in references.as_slice() {
                 let spelling = root.spelling().as_bytes().to_vec()
-                if shadows_library(loaded.sources, owner, spelling) ||
-                    loaded.mounts[package_index].contains_key(spelling) {
+                let shadowed = if package_index >= first_library { loaded.sources[owner].modules.contains_key(spelling) }
+                    else { shadows_library(loaded.sources, owner, spelling) }
+                if shadowed || loaded.mounts[package_index].contains_key(spelling) {
                     continue
                 }
                 let library_package = first_library + root as usize

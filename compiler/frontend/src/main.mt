@@ -4758,11 +4758,20 @@ pub fn shadows_library(read sources: List<SourceModule>, from: usize, read spell
     sources[from].modules.contains_key(spelling) || root_module(sources, from, spelling).is_present()
 }
 
+fn is_library_module(read sources: List<SourceModule>, read libraries: Map<List<u8>, usize>, from: usize): bool {
+    var root = from
+    while let present(parent) = sources[root].parent { root = parent }
+    if let present(index) = libraries.get(b"core".to_vec()), *index == root { return true }
+    if let present(index) = libraries.get(b"alloc".to_vec()), *index == root { return true }
+    if let present(index) = libraries.get(b"std".to_vec()), *index == root { return true }
+    false
+}
+
 fn mounted_module(read sources: List<SourceModule>, from: usize, read mounts: Map<List<u8>, usize>,
     read libraries: Map<List<u8>, usize>, read spelling: List<u8>): usize? {
     if let present(index) = mounts.get(spelling) { return present(*index) }
     if sources[from].modules.contains_key(spelling) { return none }
-    if library_root(spelling.as_slice()).is_present() {
+    if library_root(spelling.as_slice()).is_present() && !is_library_module(sources, libraries, from) {
         if let present(link) = root_module(sources, from, spelling) { return present(link.index) }
     }
     if let present(index) = libraries.get(spelling) { return present(*index) }
@@ -12009,7 +12018,12 @@ fn effect_payload_copyable(read declarations: List<Declarations>, read applicati
                 else { read applications.pending[id.module_index][id.index - base] }
             header.copyable
         },
-        EffectPayload.Enumeration(id) => declarations[id.module_index].enumerations[id.index].copyable,
+        EffectPayload.Enumeration(id) => {
+            let base = declarations[id.module_index].enumerations.len()
+            let header = if id.index < base { read declarations[id.module_index].enumerations[id.index] }
+                else { read applications.enum_pending[id.module_index][id.index - base] }
+            header.copyable
+        },
         _ => true
     }
 }
@@ -12051,7 +12065,9 @@ fn intern_tuple(read declarations: List<Declarations>, mut applications: Product
                 FieldType.Product(id)
             },
             TupleComponent.Pointee(Pointee.Enumeration(id)) => {
-                let header = read declarations[id.module_index].enumerations[id.index]
+                let base = declarations[id.module_index].enumerations.len()
+                let header = if id.index < base { read declarations[id.module_index].enumerations[id.index] }
+                    else { read applications.enum_pending[id.module_index][id.index - base] }
                 name.extend_from_slice(header.name.as_slice())
                 copyable = copyable && header.copyable
                 FieldType.Enumeration(id)
@@ -12863,6 +12879,7 @@ fn register_nominal_implementations(read sources: List<SourceModule>, mut declar
                 continue
             }
             if item.children.end - item.children.begin != offset + 3u32 { throw unsupported(item.span) }
+            if annotation.kind.is(NodeKind.TypeSlice) { continue }
             if annotation.kind.is(NodeKind.TypeName),
                 let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, owner, annotation) {
                 continue
@@ -12914,9 +12931,13 @@ fn register_nominal_implementations(read sources: List<SourceModule>, mut declar
                     continue
                 }
                 let annotation = node(parsed, id)
-                let ty = if let interfaces.Target.Scalar(scalar) = target,
-                    read bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Self" { Pointee.Scalar(scalar) }
-                    else { try product_pointee(sources, declarations, module_mounts, libraries, owner, receiver_product, annotation) }
+                let ty = if read bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Self" {
+                    match target {
+                        interfaces.Target.Scalar(scalar) => Pointee.Scalar(scalar),
+                        interfaces.Target.Product(product) => Pointee.Product(product),
+                        interfaces.Target.Enumeration(id) => Pointee.Enumeration(id)
+                    }
+                } else { try product_pointee(sources, declarations, module_mounts, libraries, owner, receiver_product, annotation) }
                 if declarations[definition.module_index].interfaces.associated_is_family(definition.index, slot) {
                     if let Pointee.Product(id) = ty {
                         let header = read declarations[id.module_index].products[id.index]

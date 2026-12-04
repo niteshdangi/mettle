@@ -41,7 +41,7 @@ packages: [
         version: "0.1.0"
         id: "mettle-frontend@0.1.0|path+../frontend|target"
         source: "path+../frontend"
-        checksum: "sha256-tree-2:fcfee194ac101faa95a8dfbeae5caa3de7fb74c204fe3cda739970f2005ff75f"
+        checksum: "sha256-tree-2:edb7b5ab080b58da7d11568e2bd92206ca81759ddb8469c5bf40219bcf330a52"
         features: []
         dependencies: ["mettle-foundation@0.1.0|path+../foundation|target", "mettle-syntax@0.1.0|path+../syntax|target", "mettle-types@0.1.0|path+../types|target"]
     }
