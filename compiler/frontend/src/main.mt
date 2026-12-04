@@ -1896,7 +1896,18 @@ fn product_field_type(read sources: List<SourceModule>, read declarations: List<
         return FieldType.Outcome(OutcomeType(ok, err))
     }
     if annotation.kind.is(NodeKind.TypeOptional) {
-        let inner = node(parsed, child(parsed, annotation, 0u32))
+        var inner = node(parsed, child(parsed, annotation, 0u32))
+        while inner.kind.is(NodeKind.TypeGroup) { inner = node(parsed, child(parsed, inner, 0u32)) }
+        if inner.kind.is(NodeKind.TypeSources) || inner.kind.is(NodeKind.TypeBorrow) {
+            return FieldType.ByteSlicePointer(PointerAccess.Read)
+        }
+        if inner.kind.is(NodeKind.TypePointer) {
+            let access = try thin_pointer_access(bytes, parsed, inner)
+            return FieldType.ThinPointer(access, Pointee.Scalar(Scalar.U8))
+        }
+        if inner.kind.is(NodeKind.TypeCallable) {
+            return FieldType.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8))
+        }
         let owner_copy = if let present(owner) = self_type { declarations[owner.module_index].products[owner.index].copyable } else { true }
         let payload = match try product_pointee(sources, declarations, mounts, libraries, from, self_type, inner) {
             Pointee.Scalar(Scalar.Never) => { throw unsupported(inner.span) },
@@ -2748,6 +2759,9 @@ fn collect_product_applications(read sources: List<SourceModule>, mut declaratio
                     roots.push(node(parsed, parsed.children[position as usize]))
                 }
             }
+        }
+        for (id, _) in scope.interfaces.nominal_result_annotations() {
+            roots.push(node(parsed, id))
         }
         for extension in scope.nominal_implementations.as_slice() {
             let item = node(parsed, extension.id)
@@ -10785,7 +10799,7 @@ fn collect(read sources: List<SourceModule>, index: usize, mut constants: List<C
             }
         }
         if let present(cell) = declared_module(sources, *core, b"cell".to_vec()), cell.index == index {
-            for builtin_name in [b"Cell".to_vec(), b"UnsafeCell".to_vec(), b"RefCell".to_vec()] {
+            for builtin_name in [b"Cell".to_vec(), b"UnsafeCell".to_vec(), b"RefCell".to_vec(), b"Ref".to_vec(), b"RefMut".to_vec()] {
                 if !type_names.contains_key(builtin_name) {
                     let id = NominalType.Product(ProductId(index, products.len()))
                     let _ = type_names.insert(builtin_name.as_slice().to_vec(), id)
@@ -11697,19 +11711,21 @@ fn owned_product_value(read declarations: List<Declarations>, read layouts: List
             let supported = match member.field_type {
                 FieldType.Scalar(scalar) => !scalar.is(Scalar.Never),
                 FieldType.StaticBytes | FieldType.StaticText | FieldType.Callable(_) | FieldType.Optional(_) | FieldType.Array(_) | FieldType.ByteSlicePointer(_) => true,
-                FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8) | Pointee.Product(_)) => true,
+                FieldType.ThinPointer(_, _) => true,
                 FieldType.Product(target) => {
                     if layouts[target.module_index][target.index].value_eligible { true }
-                    else if structural {
+                    else {
                         if seen.insert((target.module_index, target.index)) { pending.push(target) }
                         true
-                    } else { false }
+                    }
                 },
                 FieldType.Outcome(outcome) =>
                     owned_effect_payload(declarations, layouts, outcome.ok, structural, mut seen, mut pending) &&
                     owned_effect_payload(declarations, layouts, outcome.err, structural, mut seen, mut pending),
-                FieldType.Enumeration(target) => declarations[target.module_index].enumerations[target.index].copyable &&
-                    declarations[target.module_index].enumerations[target.index].value_eligible,
+                FieldType.Enumeration(target) => {
+                    let e = read declarations[target.module_index].enumerations[target.index]
+                    (e.copyable && e.value_eligible) || (!e.copyable && e.payload_layout.is_present())
+                },
                 _ => false
             }
             if !supported { return false }
@@ -11959,8 +11975,7 @@ fn layout_products(read sources: List<SourceModule>, mut declarations: List<Decl
             }
             products.push(ProductState(take fields, none, false,
                 header.copyable && !header.c_layout && header.regions.len() <= 1usize && header.parameters.is_empty(),
-                !header.c_layout && header.regions.is_empty() && header.parameters.is_empty() &&
-                    (header.destructor.is_none() || concrete_destructor),
+                !header.c_layout && header.regions.is_empty() && header.parameters.is_empty(),
                 none))
         }
         states.push(take products)
@@ -13199,7 +13214,7 @@ fn resolve_interface_contracts(read sources: List<SourceModule>, mut declaration
                         libraries, owner, none, annotation)
                     products.push(read_product_type(product, layouts[product.module_index][product.index]))
                 } else {
-                    let result = try signature_type(sources, declarations, layouts, module_mounts, libraries, owner, annotation, true, true)
+                    let result = try signature_type(sources, declarations, layouts, module_mounts, libraries, owner, annotation, true, true, false, true)
                     let DataType.Product(_) | DataType.Enumeration(_) = result else { throw unsupported(annotation.span) }
                     products.push(result)
                 }
@@ -13287,10 +13302,16 @@ fn interface_application(read sources: List<SourceModule>, read declarations: Li
         mounts, libraries, owner, head) else { throw CheckError(CheckPhase.Name, head.span, "unresolved interface") }
     var supplied = List<Pointee>()
     if contract.kind.is(NodeKind.TypeApply) {
+        let bytes = source_file(sources, owner).bytes.as_slice()
         let arguments = node(parsed, child(parsed, contract, 1u32))
         for offset in arguments.children.begin..arguments.children.end {
             let argument = try generic_type_argument(parsed, parsed.children[offset as usize])
-            supplied.push(try product_pointee(sources, declarations, mounts, libraries, owner, none, argument))
+            if argument.kind.is(NodeKind.TypeName) &&
+                read bytes[argument.span.begin as usize..argument.span.end as usize] == b"Never" {
+                supplied.push(Pointee.Scalar(Scalar.Never))
+            } else {
+                supplied.push(try product_pointee(sources, declarations, mounts, libraries, owner, none, argument))
+            }
         }
     }
     (bound, take supplied)
@@ -13353,7 +13374,7 @@ fn register_nominal_implementations(read sources: List<SourceModule>, mut declar
                 Pointee.Product(product) => {
                     let state = read layouts[product.module_index][product.index]
                     let tail = has_byte_tail(state)
-                    if !state.value_eligible && !tail &&
+                    if !state.value_eligible && !tail && state.layout.is_none() &&
                         !owned_product_value(declarations, layouts, product) { throw unsupported(annotation.span) }
                     (interfaces.Target.Product(product), present(product), tail,
                         sources[product.module_index].package_index == package_index)
@@ -13362,6 +13383,23 @@ fn register_nominal_implementations(read sources: List<SourceModule>, mut declar
                     sources[id.module_index].package_index == package_index)
             }
             let contract = node(parsed, child(parsed, item, offset + 1u32))
+            if contract.kind.is(NodeKind.TypeApply) {
+                var non_pointee_arg = false
+                let arguments = node(parsed, child(parsed, contract, 1u32))
+                for arg_pos in arguments.children.begin..arguments.children.end {
+                    let argument = try generic_type_argument(parsed, parsed.children[arg_pos as usize])
+                    if argument.kind.is(NodeKind.TypeArray) || argument.kind.is(NodeKind.TypeSlice) {
+                        non_pointee_arg = true
+                        break
+                    }
+                    if argument.kind.is(NodeKind.TypeName),
+                        let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, owner, argument) {
+                        non_pointee_arg = true
+                        break
+                    }
+                }
+                if non_pointee_arg { continue }
+            }
             let (bound, arguments) = try interface_application(sources, declarations, module_mounts, libraries, owner, contract)
             if unwind_marker(sources, declarations, libraries, bound).is_present() { throw unsupported(contract.span) }
             let contract_package = sources[bound.module_index].package_index
