@@ -1707,6 +1707,14 @@ fn product_pointee(read sources: List<SourceModule>, read declarations: List<Dec
         }
         throw unsupported(annotation.span)
     }
+    if annotation.kind.is(NodeKind.TypeName) {
+        if let present(id) = declarations[from].product_applications.get(annotation.span.begin) {
+            return Pointee.Product(*id)
+        }
+        if let present(scalar) = try atomic_scalar_field(sources, declarations, mounts, libraries, from, annotation) {
+            return Pointee.Scalar(scalar)
+        }
+    }
     let source = source_file(sources, from)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
@@ -1848,6 +1856,7 @@ fn atomic_scalar_field(read sources: List<SourceModule>, read declarations: List
     else if word == b"AtomicI64" { present(Scalar.I64) }
     else if word == b"AtomicUsize" { present(Scalar.Usize) }
     else if word == b"AtomicIsize" { present(Scalar.Isize) }
+    else if word == b"Ordering" { present(Scalar.I32) }
     else { none }
 }
 
@@ -2154,6 +2163,7 @@ fn product_fields(read sources: List<SourceModule>, read declarations: List<Decl
     let bytes = source.bytes.as_slice()
     let header = read declarations[owner.module_index].products[owner.index]
     let members = header.members
+    if members.kind.is(NodeKind.Module) { return List<ProductField>() }
     let template = !header.parameters.is_empty()
     var names = Set<List<u8>>()
     var fields = List<ProductField>()
@@ -2494,6 +2504,14 @@ fn resolve_application_fields(read sources: List<SourceModule>, mut declarations
         take application.arguments, take fields, application.span, destructor_body))
 }
 
+fn all_default_parameters(read parameters: List<ProductParameter>): bool {
+    if parameters.is_empty() { return false }
+    for parameter in parameters.as_slice() {
+        if parameter.default_type.is_none() { return false }
+    }
+    true
+}
+
 fn collect_application_roots(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
     owner: usize, take roots: List<SyntaxNode>): (Map<u32, ProductId>, Map<u32, EnumId>) throws CheckError {
@@ -2563,6 +2581,21 @@ fn collect_application_roots(read sources: List<SourceModule>, mut declarations:
                         panic("enum application must resolve to an enumeration")
                     }
                     let _ = enum_uses.insert(annotation.span.begin, id)
+                    continue
+                }
+            }
+        }
+        if annotation.kind.is(NodeKind.TypeName) {
+            if (try atomic_scalar_field(sources, declarations, module_mounts, libraries, owner, annotation)).is_present() { continue }
+            if let present(NominalType.Product(origin)) = try annotation_nominal(sources, declarations, module_mounts,
+                libraries, owner, annotation) {
+                let header = read declarations[origin.module_index].products[origin.index]
+                if all_default_parameters(header.parameters) && header.regions.is_empty() && !header.c_layout {
+                    let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
+                        mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
+                        panic("default application must resolve to a product")
+                    }
+                    let _ = uses.insert(annotation.span.begin, id)
                     continue
                 }
             }
@@ -12083,6 +12116,7 @@ copy type ApplicationFrame {
     is_enum: bool
     scope: usize
     actuals: SyntaxNode
+    actual_count: usize
     bindings: TypeBindings
     environment: usize
     index: usize
@@ -12356,12 +12390,13 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
                         _ => { throw unsupported(base.span) }
                     }
                     let actuals = node(parsed, child(parsed, annotation, 1u32))
-                    if (actuals.children.end - actuals.children.begin) as usize > param_count {
+                    let supplied_count = (actuals.children.end - actuals.children.begin) as usize
+                    if supplied_count > param_count {
                         throw CheckError(CheckPhase.Type, actuals.span, "excess generic type arguments")
                     }
                     let environment = environments.len()
                     environments.push(ApplicationBindings(Map<List<u8>, TypeIdentity>(), with_capacity<TypeIdentity>(param_count)))
-                    work.push(TypeWork.Argument(ApplicationFrame(origin, is_enum, scope, actuals, bindings, environment,
+                    work.push(TypeWork.Argument(ApplicationFrame(origin, is_enum, scope, actuals, supplied_count, bindings, environment,
                         0usize, annotation.span, depth, alias_rhs)))
                 } else if annotation.kind.is(NodeKind.TypeName) {
                     if annotation.children.end - annotation.children.begin == 1u32 {
@@ -12382,17 +12417,29 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
                         if let present(scalar) = primitive_scalar(spelling.as_slice()) { values.push(Pointee.Scalar(scalar)); continue }
                         if spelling.as_slice() == b"Never" { values.push(Pointee.Scalar(Scalar.Never)); continue }
                     }
+                    if let present(scalar) = try atomic_scalar_field(sources, declarations, package_mounts, libraries, scope, annotation) {
+                        values.push(Pointee.Scalar(scalar))
+                        continue
+                    }
                     let present(target) = try annotation_nominal(sources, declarations, package_mounts,
                         libraries, scope, annotation) else {
-                        if let present(scalar) = try atomic_scalar_field(sources, declarations, package_mounts, libraries, scope, annotation) {
-                            values.push(Pointee.Scalar(scalar))
-                            continue
-                        }
                         if alias_rhs { throw CheckError(CheckPhase.Name, annotation.span, "unresolved type alias target") }
                         throw unsupported(annotation.span)
                     }
                     if let NominalType.Alias(id) = target {
                         work.push(TypeWork.EnterAlias(id, depth))
+                    } else if let NominalType.Product(origin) = target,
+                        all_default_parameters(declarations[origin.module_index].products[origin.index].parameters) &&
+                        declarations[origin.module_index].products[origin.index].regions.is_empty() &&
+                        !declarations[origin.module_index].products[origin.index].c_layout {
+                        if depth >= 128usize {
+                            throw CheckError(CheckPhase.Limit, annotation.span, "generic type expansion limit exceeded")
+                        }
+                        let param_count = declarations[origin.module_index].products[origin.index].parameters.len()
+                        let environment = environments.len()
+                        environments.push(ApplicationBindings(Map<List<u8>, TypeIdentity>(), with_capacity<TypeIdentity>(param_count)))
+                        work.push(TypeWork.Argument(ApplicationFrame(origin, false, scope, annotation, 0usize, bindings, environment,
+                            0usize, annotation.span, depth, alias_rhs)))
                     } else { values.push(try concrete_nominal(declarations, target, annotation.span)) }
                 } else {
                     values.push(try product_pointee(sources, declarations, package_mounts, libraries, scope, none, annotation))
@@ -12445,7 +12492,7 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
                             frame.origin, take environment.arguments, frame.span, frame.depth)))
                     }
                 } else {
-                    if frame.index < (frame.actuals.children.end - frame.actuals.children.begin) as usize {
+                    if frame.index < frame.actual_count {
                         let source = source_file(sources, frame.scope)
                         let parsed = read source.syntax
                         let actual = try generic_type_argument(parsed, child(parsed, frame.actuals, frame.index as u32))
@@ -14753,14 +14800,14 @@ fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<D
                 }
                 if !foreign && (!header.unsafe_call || header.region_binder.is_present()) && (access == b"read" || access == b"take") &&
                     (annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypeApply)) {
-                    let nominal = if annotation.kind.is(NodeKind.TypeName) {
+                    let nominal = if let present(product) = declarations[module_index].product_applications.get(annotation.span.begin) {
+                        present(NominalType.Product(*product))
+                    } else if annotation.kind.is(NodeKind.TypeName) {
                         let resolved = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, annotation)
                         if let present(NominalType.Alias(id)) = resolved,
                             let AliasState.Resolved(Pointee.Product(product)) = declarations[id.module_index].aliases[id.index].state {
                             present(NominalType.Product(product))
                         } else { resolved }
-                    } else if let present(product) = declarations[module_index].product_applications.get(annotation.span.begin) {
-                        present(NominalType.Product(*product))
                     } else { none }
                     if access == b"read", let present(NominalType.Text) = nominal {
                         parameters.push(DataType.BorrowedText)
