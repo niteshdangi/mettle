@@ -4,7 +4,7 @@ import mettle_ir.VerifiedProgram
 import mettle_frontend as frontend
 import mettle_middle.{ check_initialization, lower }
 
-pub import mettle_frontend.{ CheckError, CheckPhase, LibraryRoot, ModuleLink, ModuleVisibility, SourceFile, SourceModule, TestFunction, source_file, active_items, expand_modules, module_declarations, library_references, prepare_test_functions, refresh_inline_items, shadows_library }
+pub import mettle_frontend.{ CheckError, CheckPhase, LibraryRoot, ModuleLink, ModuleVisibility, SourceFile, SourceModule, TestFunction, source_file, active_items, expand_modules, imported_module_candidates, module_declarations, library_references, prepare_test_functions, refresh_inline_items, shadows_library }
 pub import mettle_middle.LoweringError
 
 pub copy enum CompileError { Check(CheckError), Lower(LoweringError) }

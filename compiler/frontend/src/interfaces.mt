@@ -2,13 +2,13 @@ import alloc.hash_map.Map
 import alloc.vec.List
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
-import mettle_types.{ DataType, InlineHint, Pointee, ProductId, Scalar }
+import mettle_types.{ DataType, EnumId, InlineHint, Pointee, ProductId, Scalar }
 import super.{ ActiveItem, CheckError, CheckPhase, Function, FunctionId, ModuleVisibility, child, explicit_receiver, item_visibility, name, node, receiver_borrow_payload,
     primitive_scalar, scalar_type, signature_syntax, ungroup, unsupported }
 
 copy enum ContractType { Concrete(Scalar), Argument(usize), Associated(usize) }
 copy enum ContractResult { Value(ContractType), Nominal(usize), ReceiverBorrow(usize) }
-pub copy enum Target { Scalar(Scalar), Product(ProductId) }
+pub copy enum Target { Scalar(Scalar), Product(ProductId), Enumeration(EnumId) }
 pub copy type InterfaceId { pub module_index: usize; pub index: usize }
 
 pub fn same_associated_type(left: Pointee, right: Pointee): bool {
@@ -16,13 +16,14 @@ pub fn same_associated_type(left: Pointee, right: Pointee): bool {
     let (right_kind, right_owner, right_index) = right.identity_key()
     left_kind == right_kind && left_owner == right_owner && left_index == right_index
 }
-alias InstanceKey = (bool, usize, usize, List<(usize, usize, usize)>)
+alias InstanceKey = (u8, usize, usize, List<(usize, usize, usize)>)
 
 extend Target {
     pub fn pointee(): Pointee {
         match self {
             Target.Scalar(scalar) => Pointee.Scalar(scalar),
-            Target.Product(id) => Pointee.Product(id)
+            Target.Product(id) => Pointee.Product(id),
+            Target.Enumeration(id) => Pointee.Enumeration(id)
         }
     }
 
@@ -30,8 +31,9 @@ extend Target {
         var values = List<(usize, usize, usize)>()
         for argument in arguments { values.push(argument.identity_key()) }
         match self {
-            Target.Scalar(scalar) => (false, scalar as usize, 0usize, take values),
-            Target.Product(id) => (true, id.module_index, id.index, take values)
+            Target.Scalar(scalar) => (0u8, scalar as usize, 0usize, take values),
+            Target.Product(id) => (1u8, id.module_index, id.index, take values),
+            Target.Enumeration(id) => (2u8, id.module_index, id.index, take values)
         }
     }
 }
@@ -249,7 +251,7 @@ extend Interface {
             let parameter = self.parameters[index]
             if index == arguments.len() && parameter.self_default { arguments.push(target.pointee()) }
             if index < arguments.len() && (parameter.unsized_allowed || parameter.self_default) {
-                if let Pointee.Scalar(scalar) = arguments[index], !scalar.has_scalar_storage() && !scalar.is(Scalar.Unit) {
+                if let Pointee.Scalar(scalar) = arguments[index], !scalar.has_scalar_storage() && !scalar.is(Scalar.Unit) && !scalar.is(Scalar.Never) {
                     throw unsupported(span)
                 }
             }
@@ -1010,14 +1012,14 @@ extend Table {
             let instance = if definition.abstract_methods.contains_key(method) {
                 var match_index: usize? = none
                 for entry in definition.ordinary {
-                    if entry.key.0 || entry.key.1 != target as usize { continue }
+                    if entry.key.0 != 0u8 || entry.key.1 != target as usize { continue }
                     if match_index.is_present() {
                         throw CheckError(CheckPhase.Feature, span, "native applied receiver methods require a unique witness")
                     }
                     match_index = present(entry.value)
                 }
                 for entry in definition.fallbacks {
-                    if entry.key.0 || entry.key.1 != target as usize || definition.ordinary.contains_key(entry.key) { continue }
+                    if entry.key.0 != 0u8 || entry.key.1 != target as usize || definition.ordinary.contains_key(entry.key) { continue }
                     if match_index.is_present() {
                         throw CheckError(CheckPhase.Feature, span, "native applied receiver methods require a unique witness")
                     }

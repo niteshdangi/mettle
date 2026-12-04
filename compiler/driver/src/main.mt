@@ -13,7 +13,7 @@ import mettle_syntax.macros.Origin
 import mettle_syntax.reference_kind
 import mettle_foundation.{ Phase, Diagnostics, SOURCE_BYTES, Span, invalid_utf8 }
 import mettle_packages.{ ClearError, PackageError, PackageGraph, PackagePhase, ResolveOptions, ResolvedPackage, cache_root, clear_store, resolve_with }
-import mettle_pipeline.{ CheckError, CheckPhase, CompileError, LibraryRoot, LoweringError, ModuleLink, SourceFile, SourceModule, active_items, check_modules, compile_modules, expand_modules, library_references, module_declarations, prepare_test_functions, refresh_inline_items, shadows_library, source_file }
+import mettle_pipeline.{ CheckError, CheckPhase, CompileError, LibraryRoot, LoweringError, ModuleLink, ModuleVisibility, SourceFile, SourceModule, active_items, check_modules, compile_modules, expand_modules, imported_module_candidates, library_references, module_declarations, prepare_test_functions, refresh_inline_items, shadows_library, source_file }
 import mettle_syntax.inspect.{ InspectionError, project, project_recovered }
 import mettle_backend_llvm.{ CallerSite, LinkError, OverflowChecks, caller_spans, compile_object, emit_ir, link_executable }
 
@@ -418,6 +418,35 @@ fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit
             }
             let present((module_source, expansion)) = try load_module(source.as_path(), index, package_index, present(owner), features, debug_assertions) else { return false }
             let _ = loaded.sources[owner].modules.insert(take declaration.name, ModuleLink(index, declaration.visibility))
+            loaded.paths.push(ModulePath(take source, take directory, take expansion))
+            loaded.sources.push(take module_source)
+        }
+        let implicit_candidates = imported_module_candidates(loaded.sources, owner)
+        for (target_owner, candidate_name, candidate_span) in take implicit_candidates {
+            if loaded.sources[target_owner].modules.contains_key(candidate_name) ||
+                loaded.mounts[loaded.sources[target_owner].package_index].contains_key(candidate_name) { continue }
+            let directory = loaded.paths[target_owner].children.join(path.path_buf_from_bytes(candidate_name.as_slice()))
+            var filename = candidate_name.as_slice().to_vec()
+            filename.extend_from_slice(b".mt")
+            let flat = loaded.paths[target_owner].children.join(path.path_buf_from_bytes(filename.as_slice()))
+            let nested = directory.join("module.mt")
+            let flat_exists = try regular_source(flat.as_path())
+            let nested_exists = try regular_source(nested.as_path())
+            if !flat_exists && !nested_exists { continue }
+            if flat_exists && nested_exists {
+                let _ = try report_module_error(loaded, target_owner,
+                    CheckError(CheckPhase.Name, candidate_span, "external module matches both source paths"))
+                return false
+            }
+            let source = try fs.canonicalize(if flat_exists { flat.as_path() } else { nested.as_path() })
+            if seen.insert(source.to_path_buf(), ()).is_present() { continue }
+            let index = loaded.sources.len()
+            let target_pkg = loaded.sources[target_owner].package_index
+            let target_features = if target_pkg < packages.len() { read packages[target_pkg].features }
+                else if packages.is_empty() && target_pkg == 0usize { read standalone_features }
+                else { read no_features }
+            let present((module_source, expansion)) = try load_module(source.as_path(), index, target_pkg, present(target_owner), target_features, debug_assertions) else { return false }
+            let _ = loaded.sources[target_owner].modules.insert(take candidate_name, ModuleLink(index, ModuleVisibility.Private))
             loaded.paths.push(ModulePath(take source, take directory, take expansion))
             loaded.sources.push(take module_source)
         }
