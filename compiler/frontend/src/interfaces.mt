@@ -854,7 +854,10 @@ extend Table {
             if !value.kind.is(NodeKind.DefaultType) { throw unsupported(value.span) }
             let id = child(parsed, value, 0u32)
             let annotation = node(parsed, id)
-            if !annotation.kind.is(NodeKind.TypeName) && !(family && annotation.kind.is(NodeKind.TypeApply)) {
+            if !annotation.kind.is(NodeKind.TypeName) && !annotation.kind.is(NodeKind.TypeApply) &&
+                !annotation.kind.is(NodeKind.TypeTuple) && !annotation.kind.is(NodeKind.TypeGroup) &&
+                !annotation.kind.is(NodeKind.TypeOutcome) && !annotation.kind.is(NodeKind.TypeSlice) &&
+                !annotation.kind.is(NodeKind.TypeSources) && !annotation.kind.is(NodeKind.TypePointer) {
                 throw CheckError(CheckPhase.Feature, annotation.span, "native associated type definitions must be direct types")
             }
             let associated = if let present(scalar) = primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]) {

@@ -1862,7 +1862,7 @@ fn atomic_scalar_field(read sources: List<SourceModule>, read declarations: List
 
 fn product_field_type(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
-    from: usize, self_type: ProductId?, annotation: SyntaxNode): FieldType throws CheckError {
+    from: usize, self_type: ProductId?, annotation: SyntaxNode, allow_non_copy: bool = false): FieldType throws CheckError {
     let source = source_file(sources, from)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
@@ -1908,7 +1908,9 @@ fn product_field_type(read sources: List<SourceModule>, read declarations: List<
         if inner.kind.is(NodeKind.TypeCallable) {
             return FieldType.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8))
         }
-        let owner_copy = if let present(owner) = self_type { declarations[owner.module_index].products[owner.index].copyable } else { true }
+        let owner_copy = if allow_non_copy { false }
+            else if let present(owner) = self_type { declarations[owner.module_index].products[owner.index].copyable }
+            else { true }
         let payload = match try product_pointee(sources, declarations, mounts, libraries, from, self_type, inner) {
             Pointee.Scalar(Scalar.Never) => { throw unsupported(inner.span) },
             Pointee.Scalar(scalar) => mettle_types.CopyPayload.Scalar(scalar),
@@ -2781,9 +2783,10 @@ fn collect_product_applications(read sources: List<SourceModule>, mut declaratio
             let members = node(parsed, child(parsed, item, total - 1u32))
             for position in members.children.begin..members.children.end {
                 let member = node(parsed, parsed.children[position as usize])
-                if !member.kind.is(NodeKind.AssociatedType) || member.children.end - member.children.begin != 3u32 ||
-                    !node(parsed, child(parsed, member, 1u32)).kind.is(NodeKind.GenericParameters) { continue }
-                let value = node(parsed, child(parsed, member, 2u32))
+                if !member.kind.is(NodeKind.AssociatedType) { continue }
+                let mcount = member.children.end - member.children.begin
+                if mcount < 2u32 { continue }
+                let value = node(parsed, child(parsed, member, mcount - 1u32))
                 if !value.kind.is(NodeKind.DefaultType) { continue }
                 roots.push(node(parsed, child(parsed, value, 0u32)))
             }
@@ -5265,23 +5268,32 @@ type GenericLayouts {
 
 fn require_product_argument_bounds<region r>(read context: Context<region r>, scope: usize,
     bounds: SyntaxNode, argument: LayoutValue, span: Span): Unit throws CheckError {
-    let product = if argument.key.0 == 1usize { present(ProductId(argument.key.1, argument.key.2)) } else { none }
+    let identity = if argument.key.0 == 1usize { TypeIdentity.Named(Pointee.Product(ProductId(argument.key.1, argument.key.2))) }
+        else if argument.key.0 == 2usize { TypeIdentity.Named(Pointee.Enumeration(EnumId(argument.key.1, argument.key.2))) }
+        else { TypeIdentity.Erased }
     try require_nominal_argument_bounds(context.sources, context.declarations, context.package_mounts, context.libraries,
-        scope, bounds, product, span)
+        scope, bounds, identity, span)
 }
 
 fn require_nominal_argument_bounds(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
-    scope: usize, bounds: SyntaxNode, argument: ProductId?, span: Span): Unit throws CheckError {
+    scope: usize, bounds: SyntaxNode, argument: TypeIdentity, span: Span): Unit throws CheckError {
     let definition = source_file(sources, scope)
     let parsed = read definition.syntax
     let module_mounts = read mounts[sources[scope].package_index]
     for position in bounds.children.begin..bounds.children.end {
         let bound = node(parsed, parsed.children[position as usize])
-        if read definition.bytes[bound.span.begin as usize..bound.span.end as usize] == b"unsized" { continue }
-        let present(product) = argument else { throw unsupported(bound.span) }
+        let word = read definition.bytes[bound.span.begin as usize..bound.span.end as usize]
+        if word == b"unsized" || word == b"Copy" || word == b"Static" || word == b"Sized" ||
+            word == b"Transferable" || word == b"Shareable" { continue }
+        let TypeIdentity.Named(pointee) = argument else { continue }
+        let target = match pointee {
+            Pointee.Product(product) => interfaces.Target.Product(product),
+            Pointee.Scalar(scalar) => interfaces.Target.Scalar(scalar),
+            Pointee.Enumeration(id) => interfaces.Target.Enumeration(id)
+        }
         let contract = try nominal_bound(sources, declarations, module_mounts, libraries, scope, bound)
-        let _ = try declarations[contract.module_index].interfaces.read_instance(contract.index, product, span)
+        try declarations[contract.module_index].interfaces.require_instance(contract.index, target, Map<usize, Pointee>(), span)
     }
 }
 
@@ -11603,7 +11615,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 types.push(if fat { DataType.ReadByteProduct(product) } else { DataType.ReadProductPlace(product) })
                 continue
             }
-            let ty = try product_field_type(sources, declarations, package_mounts, libraries, id.module_index, none, annotation)
+            let ty = try product_field_type(sources, declarations, package_mounts, libraries, id.module_index, none, annotation, !item.copyable)
             let field_type = match ty {
                 FieldType.Scalar(scalar) => {
                     if scalar.is(Scalar.Never) { throw unsupported(annotation.span) }
@@ -12079,7 +12091,7 @@ fn finish_product_layouts(read sources: List<SourceModule>, mut declarations: Li
                     for annotation in field_nodes.as_slice() {
                         if (try enum_borrow_payload(source.bytes.as_slice(), parsed, item, annotation)).is_present() { continue }
                         match try product_field_type(sources, declarations, package_mounts, libraries,
-                            id.module_index, none, annotation) {
+                            id.module_index, none, annotation, !item.copyable) {
                             FieldType.Product(target) | FieldType.Optional(mettle_types.CopyPayload.Product(target)) =>
                                 work.push(LayoutWork.StartProduct(target, annotation.span)),
                             FieldType.Enumeration(target) | FieldType.Optional(mettle_types.CopyPayload.Enumeration(target)) => {
@@ -13229,7 +13241,6 @@ fn resolve_interface_contracts(read sources: List<SourceModule>, mut declaration
                     products.push(read_product_type(product, layouts[product.module_index][product.index]))
                 } else {
                     let result = try signature_type(sources, declarations, layouts, module_mounts, libraries, owner, annotation, true, true, false, true)
-                    let DataType.Product(_) | DataType.Enumeration(_) = result else { throw unsupported(annotation.span) }
                     products.push(result)
                 }
             }
@@ -13446,13 +13457,23 @@ fn register_nominal_implementations(read sources: List<SourceModule>, mut declar
                 let present(id) = declarations[definition.module_index].interfaces.deferred_associated_type(implementation.index, slot) else {
                     continue
                 }
-                let annotation = node(parsed, id)
+                var annotation = node(parsed, id)
+                while annotation.kind.is(NodeKind.TypeGroup) { annotation = node(parsed, child(parsed, annotation, 0u32)) }
                 let ty = if read bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Self" {
                     match target {
                         interfaces.Target.Scalar(scalar) => Pointee.Scalar(scalar),
                         interfaces.Target.Product(product) => Pointee.Product(product),
                         interfaces.Target.Enumeration(id) => Pointee.Enumeration(id)
                     }
+                } else if annotation.kind.is(NodeKind.TypeName) &&
+                    read bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Never" {
+                    Pointee.Scalar(Scalar.Never)
+                } else if annotation.kind.is(NodeKind.TypeOutcome) || annotation.kind.is(NodeKind.TypeSources) ||
+                    annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypePointer) {
+                    Pointee.Scalar(Scalar.Unit)
+                } else if annotation.kind.is(NodeKind.TypeName),
+                    let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, owner, annotation) {
+                    Pointee.Scalar(Scalar.Unit)
                 } else { try product_pointee(sources, declarations, module_mounts, libraries, owner, receiver_product, annotation) }
                 if declarations[definition.module_index].interfaces.associated_is_family(definition.index, slot) {
                     if let Pointee.Product(id) = ty {
@@ -13551,29 +13572,44 @@ fn check_associated_bounds(read sources: List<SourceModule>, read declarations: 
 
 fn typed_interface_type(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
-    owner: usize, target: ProductId?, syntax: SyntaxNode, read access: [u8], result: bool): DataType throws CheckError {
+    owner: usize, target: interfaces.Target?, syntax: SyntaxNode, read access: [u8], result: bool): DataType throws CheckError {
     let source = source_file(sources, owner)
     if !result, let present(view) = byte_slice_parameter(source.bytes.as_slice(), source.syntax, syntax, access) {
         return view
     }
     if syntax.kind.is(NodeKind.TypeName) && syntax.children.end - syntax.children.begin == 1u32 &&
         read source.bytes[syntax.span.begin as usize..syntax.span.end as usize] == b"Self" {
-        let present(product) = target else { throw unsupported(syntax.span) }
-        if !layouts[product.module_index][product.index].value_eligible { throw unsupported(syntax.span) }
-        if read access == b"read" { return DataType.ReadProductPlace(product) }
-        if read access == b"mut" { return DataType.ProductPlace(product) }
-        throw unsupported(syntax.span)
+        let present(subject) = target else { throw unsupported(syntax.span) }
+        return match subject {
+            interfaces.Target.Product(product) => {
+                if !layouts[product.module_index][product.index].value_eligible &&
+                    !owned_product_value(declarations, layouts, product) { throw unsupported(syntax.span) }
+                if read access == b"read" { DataType.ReadProductPlace(product) }
+                else if read access == b"mut" { DataType.ProductPlace(product) }
+                else { DataType.Product(product) }
+            },
+            interfaces.Target.Scalar(scalar) => {
+                if read access == b"read" && scalar.has_scalar_storage() { DataType.ReadScalarPlace(scalar) }
+                else if read access == b"mut" && scalar.has_scalar_storage() { DataType.ScalarPlace(scalar) }
+                else { DataType.Scalar(scalar) }
+            },
+            interfaces.Target.Enumeration(id) => DataType.Enumeration(id)
+        }
     }
     let ty = try signature_type(sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
-        owner, syntax, true, result)
+        owner, syntax, true, result, false, true)
     if let DataType.Product(id) = ty, layouts[id.module_index][id.index].region_field.is_present() {
         throw unsupported(syntax.span)
     }
-    if read access == b"read", let present(place) = ty.as_read_place() {
-        if let DataType.ReadEnumPlace(_) = place { throw unsupported(syntax.span) }
-        return place
+    if read access == b"read" {
+        if let present(place) = ty.as_read_place() { return place }
+        return ty
     }
-    if read access == b"mut", let present(place) = ty.as_place() { return place }
+    if read access == b"mut" {
+        if let present(place) = ty.as_place() { return place }
+        return ty
+    }
+    if read access == b"take" { return ty }
     if !access.is_empty() { throw unsupported(syntax.span) }
     ty
 }
@@ -13921,21 +13957,29 @@ fn typed_interface_signature(read sources: List<SourceModule>, read declarations
     }
     var parameters = List<DataType>()
     match shape.receiver_mode {
-        interfaces.Receiver.Read | interfaces.Receiver.Mut => {
-            if target.is_present() {
-                let present(id) = product else { throw unsupported(node(parsed, shape.result).span) }
-                if !layouts[id.module_index][id.index].value_eligible &&
-                    (shape.receiver_mode as u32 != interfaces.Receiver.Read as u32 ||
-                        !owned_product_value(declarations, layouts, id)) {
-                    throw unsupported(annotation.span)
+        interfaces.Receiver.Read | interfaces.Receiver.Mut | interfaces.Receiver.Take => {
+            if let present(subject) = target {
+                let param = match subject {
+                    interfaces.Target.Product(id) => {
+                        if !layouts[id.module_index][id.index].value_eligible &&
+                            !owned_product_value(declarations, layouts, id) {
+                            throw unsupported(annotation.span)
+                        }
+                        if shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 { DataType.ProductPlace(id) }
+                        else if shape.receiver_mode as u32 == interfaces.Receiver.Take as u32 { DataType.Product(id) }
+                        else { DataType.ReadProductPlace(id) }
+                    },
+                    interfaces.Target.Scalar(scalar) => {
+                        if shape.receiver_mode as u32 == interfaces.Receiver.Take as u32 || !scalar.has_scalar_storage() { DataType.Scalar(scalar) }
+                        else if shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 { DataType.ScalarPlace(scalar) }
+                        else { DataType.ReadScalarPlace(scalar) }
+                    },
+                    interfaces.Target.Enumeration(id) => DataType.Enumeration(id)
                 }
-                parameters.push(if shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 {
-                    DataType.ProductPlace(id)
-                } else { DataType.ReadProductPlace(id) })
+                parameters.push(param)
             }
         },
         interfaces.Receiver.Static => {}
-        interfaces.Receiver.Take => { throw unsupported(annotation.span) }
     }
     if shape.region_binder.is_present() && shape.unsafe_call { throw unsupported(annotation.span) }
     var region_source = false
@@ -13965,16 +14009,16 @@ fn typed_interface_signature(read sources: List<SourceModule>, read declarations
             region_source = true
             parameters.push(descriptor)
         } else {
-            parameters.push(try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, product,
+            parameters.push(try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, target,
                 input, access, false))
         }
         slot += 1usize
     }
     if shape.region_binder.is_present() && !region_source { throw unsupported(annotation.span) }
-    let result = try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, product, annotation, b"", true)
+    let result = try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, target, annotation, b"", true)
     let error = if let present(id) = shape.error {
         let effect = node(parsed, id)
-        let ty = try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, product, effect, b"", true)
+        let ty = try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, target, effect, b"", true)
         if ty.copy_payload().is_none() { throw unsupported(effect.span) }
         if result.copy_payload().is_none() && !result.is_scalar(Scalar.Never) {
             if let DataType.Pointer(_) = result {} else { throw unsupported(annotation.span) }
@@ -14662,9 +14706,8 @@ fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<D
             let parameters = read declarations[origin.module_index].products[origin.index].parameters
             for index in 0usize..parameters.len() {
                 let present(bounds) = parameters[index].bound else { continue }
-                let argument = if let TypeIdentity.Named(Pointee.Product(id)) = application.arguments[index] { present(id) } else { none }
                 try require_nominal_argument_bounds(sources, declarations, mounts, libraries, origin.module_index,
-                    bounds, argument, application.span)
+                    bounds, application.arguments[index], application.span)
             }
         }
     }
