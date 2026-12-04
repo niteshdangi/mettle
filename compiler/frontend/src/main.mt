@@ -2794,6 +2794,7 @@ fn collect_product_applications(read sources: List<SourceModule>, mut declaratio
         var bodies = List<NodeId>()
         for extension in scope.inherent_extensions.as_slice() {
             let item = node(parsed, extension.id)
+            roots.push(node(parsed, child(parsed, item, extension.offset)))
             let members = node(parsed, child(parsed, item, extension.offset + 1u32))
             for position in members.children.begin..members.children.end {
                 let id = parsed.children[position as usize]
@@ -13360,6 +13361,12 @@ fn register_nominal_implementations(read sources: List<SourceModule>, mut declar
             if item.kind.is(NodeKind.NegativeExtension) {
                 if item.children.end - item.children.begin != offset + 2u32 { throw unsupported(item.span) }
                 let contract = node(parsed, child(parsed, item, offset + 1u32))
+                if contract.kind.is(NodeKind.TypeName) && contract.children.end - contract.children.begin == 1u32 {
+                    let marker = read bytes[contract.span.begin as usize..contract.span.end as usize]
+                    if marker == b"Transferable" || marker == b"Shareable" || marker == b"Copy" || marker == b"Sized" {
+                        continue
+                    }
+                }
                 let bound = try nominal_bound(sources, declarations, module_mounts, libraries, owner, contract)
                 let present(marker) = unwind_marker(sources, declarations, libraries, bound) else { throw unsupported(item.span) }
                 if marked_unsafe {
@@ -13373,7 +13380,7 @@ fn register_nominal_implementations(read sources: List<SourceModule>, mut declar
                     throw CheckError(CheckPhase.Type, item.span, "unwind marker declaration must belong to the type's package")
                 }
                 let header = mut declarations[product.module_index].products[product.index]
-                if header.application.is_present() || !header.parameters.is_empty() || !header.regions.is_empty() ||
+                if header.application.is_present() || !header.parameters.is_empty() ||
                     header.members.kind.is(NodeKind.TypeTuple) { throw unsupported(annotation.span) }
                 let bit = marker.bit()
                 if (header.unwind_denials & bit) != 0u8 {
@@ -13384,6 +13391,9 @@ fn register_nominal_implementations(read sources: List<SourceModule>, mut declar
             }
             if item.children.end - item.children.begin != offset + 3u32 { throw unsupported(item.span) }
             if annotation.kind.is(NodeKind.TypeSlice) { continue }
+            if (try atomic_scalar_field(sources, declarations, module_mounts, libraries, owner, annotation)).is_present() {
+                continue
+            }
             if annotation.kind.is(NodeKind.TypeName),
                 let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, owner, annotation) {
                 continue
@@ -14759,7 +14769,10 @@ fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<D
             }
             let (owner_module, owner_kind, owner_index) = owner.identity()
             let target_module = if owner_kind == 2u8 { module_index } else { owner_module }
-            if owner_kind != 2u8 && sources[owner_module].package_index != package_index { throw unsupported(annotation.span) }
+            let cross_package_application = if let InherentOwner.Product(product) = owner {
+                declarations[product.module_index].products[product.index].application.is_present()
+            } else { false }
+            if owner_kind != 2u8 && !cross_package_application && sources[owner_module].package_index != package_index { throw unsupported(annotation.span) }
             let members = node(parsed, child(parsed, item, extension.offset + 1u32))
             for position in members.children.begin..members.children.end {
                 let id = parsed.children[position as usize]
@@ -15241,7 +15254,7 @@ fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<D
                         annotation, header.region_binder, region_source)
                 }
             } else { none }
-            if header.region_binder.is_present() && region_source.is_none() { throw unsupported(annotation.span) }
+            if header.region_binder.is_present() && region_source.is_none() && header.method_receiver.is_none() { throw unsupported(annotation.span) }
             let result = if let present(product) = header.constructor { DataType.ProductPlace(product) }
                 else if annotation.kind.is(NodeKind.Block) { DataType.Scalar(Scalar.Unit) }
                 else if let present(result) = region_result { result }
@@ -15253,7 +15266,7 @@ fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<D
             let error = if let present(id) = header.error {
                 let effect = node(parsed, id)
                 let resolved = try signature_type(sources, declarations, layouts, module_mounts, libraries, module_index,
-                    effect, !header.unsafe_call, true, false, true)
+                    effect, true, true, false, true)
                 if !resolved.is_effect_payload() { throw unsupported(effect.span) }
                 if !result.is_effect_payload() && !result.is_scalar(Scalar.Never) { throw unsupported(annotation.span) }
                 present(resolved)
