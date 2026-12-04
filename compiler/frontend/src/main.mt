@@ -2519,6 +2519,22 @@ fn resolve_application_fields(read sources: List<SourceModule>, mut declarations
                     Pointee.Enumeration(enumeration) => FieldType.Optional(mettle_types.CopyPayload.Enumeration(enumeration))
                 }
             }
+        } else if let present((pointee, _)) = try sourced_borrow(definition.bytes.as_slice(), definition.syntax, annotation, b"read") {
+            let is_text = if pointee.kind.is(NodeKind.TypeName),
+                let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts[sources[owner].package_index], libraries, owner, pointee) {
+                true
+            } else { false }
+            if pointee.kind.is(NodeKind.TypeSlice) || pointee.kind.is(NodeKind.TypeErased) || is_text {
+                FieldType.ByteSlicePointer(PointerAccess.Read)
+            } else {
+                FieldType.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8))
+            }
+        } else if let present((pointee, _)) = try sourced_borrow(definition.bytes.as_slice(), definition.syntax, annotation, b"mut") {
+            if pointee.kind.is(NodeKind.TypeSlice) || pointee.kind.is(NodeKind.TypeErased) {
+                FieldType.ByteSlicePointer(PointerAccess.Mut)
+            } else {
+                FieldType.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8))
+            }
         } else if annotation.kind.is(NodeKind.TypeArray) {
             FieldType.Array(try scalar_array_annotation(definition.bytes.as_slice(), definition.syntax, annotation))
         } else if annotation.kind.is(NodeKind.TypeCallable) {
@@ -2614,8 +2630,7 @@ fn collect_application_roots(read sources: List<SourceModule>, mut declarations:
                 let present(target) = try annotation_nominal(sources, declarations, module_mounts,
                     libraries, owner, base) {
                 if let NominalType.Product(origin) = target,
-                    !declarations[origin.module_index].products[origin.index].parameters.is_empty(),
-                    declarations[origin.module_index].products[origin.index].regions.is_empty() {
+                    !declarations[origin.module_index].products[origin.index].parameters.is_empty() {
                     let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
                         mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
                         panic("application must resolve to a product")
@@ -2624,8 +2639,7 @@ fn collect_application_roots(read sources: List<SourceModule>, mut declarations:
                     continue
                 }
                 if let NominalType.Enumeration(origin) = target,
-                    !declarations[origin.module_index].enumerations[origin.index].parameters.is_empty(),
-                    declarations[origin.module_index].enumerations[origin.index].regions.is_empty() {
+                    !declarations[origin.module_index].enumerations[origin.index].parameters.is_empty() {
                     let Pointee.Enumeration(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
                         mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
                         panic("enum application must resolve to an enumeration")
@@ -12452,18 +12466,31 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
                     let (origin, is_enum, param_count) = match target {
                         NominalType.Product(origin) => {
                             let header = read declarations[origin.module_index].products[origin.index]
-                            if header.parameters.is_empty() || !header.regions.is_empty() || header.c_layout { throw unsupported(base.span) }
+                            if header.parameters.is_empty() && !header.regions.is_empty() {
+                                values.push(Pointee.Product(origin))
+                                continue
+                            }
+                            if header.parameters.is_empty() || header.c_layout { throw unsupported(base.span) }
                             (origin, false, header.parameters.len())
                         },
                         NominalType.Enumeration(origin) => {
                             let header = read declarations[origin.module_index].enumerations[origin.index]
-                            if header.parameters.is_empty() || !header.regions.is_empty() { throw unsupported(base.span) }
+                            if header.parameters.is_empty() && !header.regions.is_empty() {
+                                values.push(Pointee.Enumeration(origin))
+                                continue
+                            }
+                            if header.parameters.is_empty() { throw unsupported(base.span) }
                             (ProductId(origin.module_index, origin.index), true, header.parameters.len())
                         },
                         _ => { throw unsupported(base.span) }
                     }
                     let actuals = node(parsed, child(parsed, annotation, 1u32))
-                    let supplied_count = (actuals.children.end - actuals.children.begin) as usize
+                    var supplied_count = 0usize
+                    for pos in actuals.children.begin..actuals.children.end {
+                        if !node(parsed, parsed.children[pos as usize]).kind.is(NodeKind.TypeRegionArgument) {
+                            supplied_count += 1usize
+                        }
+                    }
                     if supplied_count > param_count {
                         throw CheckError(CheckPhase.Type, actuals.span, "excess generic type arguments")
                     }
@@ -12568,8 +12595,21 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
                     if frame.index < frame.actual_count {
                         let source = source_file(sources, frame.scope)
                         let parsed = read source.syntax
-                        let actual = try generic_type_argument(parsed, child(parsed, frame.actuals, frame.index as u32))
-                        if byte_slice_annotation(source.bytes.as_slice(), parsed, actual) ||
+                        var seen_type = 0usize
+                        var arg_id = child(parsed, frame.actuals, 0u32)
+                        for pos in frame.actuals.children.begin..frame.actuals.children.end {
+                            let candidate = parsed.children[pos as usize]
+                            if node(parsed, candidate).kind.is(NodeKind.TypeRegionArgument) { continue }
+                            if seen_type == frame.index {
+                                arg_id = candidate
+                                break
+                            }
+                            seen_type += 1usize
+                        }
+                        let actual = try generic_type_argument(parsed, arg_id)
+                        if actual.kind.is(NodeKind.TypeSources) || actual.kind.is(NodeKind.TypeBorrow) {
+                            work.push(TypeWork.Bind(frame, present(TypeIdentity.Pointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8)))))
+                        } else if byte_slice_annotation(source.bytes.as_slice(), parsed, actual) ||
                             actual.kind.is(NodeKind.TypeSlice) {
                             if !parameters[frame.index].unsized {
                                 throw CheckError(CheckPhase.Type, actual.span, "generic type argument must be sized")
