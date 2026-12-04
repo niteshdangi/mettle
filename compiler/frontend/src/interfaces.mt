@@ -902,7 +902,7 @@ extend Table {
         for index in members.children.begin..members.children.end {
             let id = parsed.children[index as usize]
             let member = node(parsed, id)
-            if member.kind.is(NodeKind.AssociatedType) { continue }
+            if member.kind.is(NodeKind.AssociatedType) || member.kind.is(NodeKind.Constant) { continue }
             let (has_receiver, method, result, ids, locals) = try method_signature(bytes, parsed, member, true)
             let body = child(parsed, member, member.children.end - member.children.begin - 1u32)
             if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported(member.span) }
@@ -950,7 +950,9 @@ extend Table {
                     throw CheckError(CheckPhase.Type, member.span, "method signature does not match the interface")
                 }
                 if borrowed {
-                    let present(place) = actual.as_read_place() else { throw unsupported(parameter.span) }
+                    let place = if let present(place) = actual.as_read_place() { place }
+                        else if let DataType.Enumeration(_) | DataType.Scalar(Scalar.Never) = actual { actual }
+                        else { throw unsupported(parameter.span) }
                     parameters.push(place)
                 } else { parameters.push(actual) }
             }

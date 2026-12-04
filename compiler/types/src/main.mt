@@ -524,7 +524,7 @@ extend DataType {
     pub fn is_c_value(): bool {
         match self {
             DataType.Scalar(scalar) => !scalar.is(Scalar.Char) && scalar.integer_width() != 128u32,
-            DataType.Pointer(pointer) => pointer.scalar().is_present() && !pointer.is_scalar_pointee(Scalar.Char),
+            DataType.Pointer(pointer) => !pointer.is_scalar_pointee(Scalar.Char),
             _ => false
         }
     }
@@ -571,7 +571,7 @@ extend Pointee {
     }
 }
 
-pub copy enum TypeIdentity { Named(Pointee), Text, Slice(Pointee), Optional(Pointee), Pointer(PointerAccess, Pointee) }
+pub copy enum TypeIdentity { Named(Pointee), Text, Slice(Pointee), Optional(Pointee), Pointer(PointerAccess, Pointee), Erased }
 extend TypeIdentity {
     pub fn key(): (usize, usize, usize) {
         match self {
@@ -579,7 +579,8 @@ extend TypeIdentity {
             TypeIdentity.Slice(value) => value.identity_key(3usize),
             TypeIdentity.Text => (6usize, 0usize, 0usize),
             TypeIdentity.Optional(value) => value.identity_key(7usize),
-            TypeIdentity.Pointer(access, value) => value.identity_key(if let PointerAccess.Mut = access { 10usize } else { 13usize })
+            TypeIdentity.Pointer(access, value) => value.identity_key(if let PointerAccess.Mut = access { 10usize } else { 13usize }),
+            TypeIdentity.Erased => (16usize, 0usize, 0usize)
         }
     }
 }

@@ -1119,6 +1119,7 @@ fn storage_place(mut builder: Builder, read parsed: Parsed, read expressions: Bo
 fn type_name_bytes(read checked: List<CheckedModule>, identity: TypeIdentity): List<u8> {
     let pointee = match identity {
         TypeIdentity.Text => { return b"Text".to_vec() },
+        TypeIdentity.Erased => { return b"any".to_vec() },
         TypeIdentity.Named(value) | TypeIdentity.Slice(value) | TypeIdentity.Optional(value) | TypeIdentity.Pointer(_, value) => value
     }
     let spelling = match pointee {
