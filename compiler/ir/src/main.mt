@@ -24,6 +24,8 @@ pub enum Operation {
     IntegerBigEndianBytes(Scalar, usize),
     InitOwned(usize, usize), MoveOwned(usize), BorrowOwned(usize, bool), DropOwned(usize),
     SplitOwned(ProductId, usize, List<usize?>),
+    StoreOptionalField(ProductId, usize, usize, usize?), BorrowOptionalField(ProductId, usize, usize),
+    DropOptionalField(ProductId, usize, usize),
     ProjectStorage(ProductId, usize, usize), LoadField(ProductId, usize, usize), ProjectByteTail(ProductId, usize),
     ByteFromRef(usize), ByteTransmute(ProductId, usize), ByteReborrow(ProductId, usize),
     Arithmetic(Arithmetic, Scalar, usize, usize),
@@ -779,6 +781,37 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                         }
                     } else if fields[index].is_present() { throw InvalidIr(Violation.Ownership, span) }
                 }
+                DataType.Scalar(Scalar.Unit)
+            },
+            Operation.StoreOptionalField(id, member, place, operand) => {
+                let present(item) = product(program, id) else { throw InvalidIr(Violation.Product, span) }
+                if place >= values.len() || member >= item.fields.len() || !values[place].is(DataType.ProductPlace(id)) {
+                    throw InvalidIr(Violation.Operand, span)
+                }
+                let DataType.Optional(payload) = item.fields[member] else { throw InvalidIr(Violation.Operand, span) }
+                if let present(value) = operand {
+                    if value >= values.len() || !values[value].is(payload.value_type()) {
+                        throw InvalidIr(Violation.Operand, span)
+                    }
+                }
+                DataType.Scalar(Scalar.Unit)
+            },
+            Operation.BorrowOptionalField(id, member, place) => {
+                let present(item) = product(program, id) else { throw InvalidIr(Violation.Product, span) }
+                if place >= values.len() || member >= item.fields.len() || !values[place].is(DataType.ProductPlace(id)) {
+                    throw InvalidIr(Violation.Operand, span)
+                }
+                let DataType.Optional(CopyPayload.Product(target)) = item.fields[member] else {
+                    throw InvalidIr(Violation.Operand, span)
+                }
+                DataType.ProductPlace(target)
+            },
+            Operation.DropOptionalField(id, member, place) => {
+                let present(item) = product(program, id) else { throw InvalidIr(Violation.Product, span) }
+                if place >= values.len() || member >= item.fields.len() || !values[place].is(DataType.ProductPlace(id)) {
+                    throw InvalidIr(Violation.Operand, span)
+                }
+                let DataType.Optional(_) = item.fields[member] else { throw InvalidIr(Violation.Operand, span) }
                 DataType.Scalar(Scalar.Unit)
             },
             Operation.LocalStorage(value, initial) => {
@@ -1665,7 +1698,17 @@ fn verify_owned_flow(read program: Program, read function: Function): Unit throw
                     }
                     try require_no_values(values, span)
                 },
-                Operation.ProjectStorage(_, _, base) | Operation.ByteArrayView(_, _, base, _, _) | Operation.ByteSliceReborrow(_, base, _, _) | Operation.SliceRange(base, _, _, _, _) | Operation.SliceIndex(base, _, _, _, true) => {
+                Operation.StoreOptionalField(_, _, place, operand) => {
+                    try verify_owned_alias(aliases, state, generations, place, span)
+                    if let present(value) = operand {
+                        if consumed.contains(value) { throw InvalidIr(Violation.Ownership, span) }
+                        if values.remove(value) { let _ = consumed.insert(value) }
+                    }
+                },
+                Operation.DropOptionalField(_, _, place) => {
+                    try verify_owned_alias(aliases, state, generations, place, span)
+                },
+                Operation.BorrowOptionalField(_, _, base) | Operation.ProjectStorage(_, _, base) | Operation.ByteArrayView(_, _, base, _, _) | Operation.ByteSliceReborrow(_, base, _, _) | Operation.SliceRange(base, _, _, _, _) | Operation.SliceIndex(base, _, _, _, true) => {
                     try require_no_values(values, span)
                     try verify_owned_alias(aliases, state, generations, base, span)
                     origin = aliases[base]
@@ -1678,7 +1721,7 @@ fn verify_owned_flow(read program: Program, read function: Function): Unit throw
                     try require_no_values(values, span)
                     try verify_owned_alias(aliases, state, generations, base, span)
                 },
-                Operation.Parameter(_) => {},
+                Operation.Parameter(_) | Operation.Integer(_, _) | Operation.Float(_, _) | Operation.Boolean(_) | Operation.Unit | Operation.NullPointer(_) => {},
                 _ => try require_no_values(values, span)
             }
             if owned { let _ = values.insert(slot) }
@@ -2259,7 +2302,7 @@ fn verify_product_fields(read program: Program): Unit throws InvalidIr {
                     DataType.Scalar(_) | DataType.Array(_) | DataType.StaticBytes | DataType.StaticText | DataType.ByteSlicePointer(_) => {},
                     DataType.Pointer(pointer) => try verify_thin_pointer(program, pointer, root_item.span),
                     DataType.Callable(id) => try verify_callable(program, id, root_item.span),
-                    DataType.Optional(payload) => try verify_payload(program, payload, root_item.span),
+                    DataType.Optional(payload) => try verify_payload(program, payload, root_item.span, !root_item.copyable),
                     DataType.Outcome(outcome) => try verify_outcome(program, outcome, root_item.span),
                     DataType.Enumeration(id) => {
                         if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, root_item.span) }
@@ -2411,7 +2454,10 @@ fn verify_layouts(read program: Program): List<List<LayoutFacts?>> throws Invali
                         work.push((module_index, index, true))
                         for variant in item.variants.as_slice() {
                             for field in variant.types.as_slice() {
-                                if let present((child, field_slot)) = layout_node(program, field) { work.push((child, field_slot, false)) }
+                                if let DataType.Outcome(outcome) = field {
+                                    if let present((child, field_slot)) = layout_node(program, outcome.ok.value_type()) { work.push((child, field_slot, false)) }
+                                    if let present((child, field_slot)) = layout_node(program, outcome.err.value_type()) { work.push((child, field_slot, false)) }
+                                } else if let present((child, field_slot)) = layout_node(program, field) { work.push((child, field_slot, false)) }
                             }
                         }
                         continue
@@ -2499,7 +2545,8 @@ pub fn verify(take program: Program): VerifiedProgram throws InvalidIr {
                                 let present(scalar) = pointer.scalar() else { throw InvalidIr(Violation.Enumeration, item.span) }
                                 if !scalar.has_scalar_storage() { throw InvalidIr(Violation.Enumeration, item.span) }
                             },
-                            DataType.Optional(payload) => try verify_payload(program, payload, item.span),
+                            DataType.Optional(payload) => try verify_payload(program, payload, item.span, !item.copyable),
+                            DataType.Outcome(outcome) => try verify_outcome(program, outcome, item.span),
                             DataType.Product(target) => {
                                 if product(program, target).is_none() { throw InvalidIr(Violation.Product, item.span) }
                             },

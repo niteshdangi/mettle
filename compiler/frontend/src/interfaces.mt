@@ -103,6 +103,7 @@ pub fn method_shape(read bytes: [u8], read parsed: Parsed, item: SyntaxNode): Me
         if !part.kind.is(NodeKind.Modifier) { break }
         let spelling = read bytes[part.span.begin as usize..part.span.end as usize]
         if spelling == b"unsafe" && !unsafe_call { unsafe_call = true }
+        else if spelling == b"const" {}
         else if (spelling == b"mut" || spelling == b"static" || spelling == b"take") &&
             receiver_mode as u32 == Receiver.Read as u32 {
             receiver_mode = if spelling == b"mut" { Receiver.Mut }
@@ -114,18 +115,20 @@ pub fn method_shape(read bytes: [u8], read parsed: Parsed, item: SyntaxNode): Me
     let prefix = node(parsed, child(parsed, item, offset + 1u32))
     let generic = prefix.kind.is(NodeKind.GenericParameters)
     let (region_binder, type_binder) = if generic {
-        if prefix.children.end - prefix.children.begin != 1u32 { throw unsupported(prefix.span) }
-        let id = child(parsed, prefix, 0u32)
-        let parameter = node(parsed, id)
-        if let present(token) = parameter.operation {
-            let marker = parsed.tokens[token as usize].span
-            if parameter.children.end - parameter.children.begin != 1u32 ||
-                read bytes[marker.begin as usize..marker.end as usize] != b"region" { throw unsupported(prefix.span) }
-            (present(child(parsed, parameter, 0u32)), none)
-        } else {
-            if receiver_mode as u32 != Receiver.Take as u32 || unsafe_call { throw unsupported(prefix.span) }
-            (none, present(id))
-        }
+        let param_count = prefix.children.end - prefix.children.begin
+        if param_count == 1u32 {
+            let id = child(parsed, prefix, 0u32)
+            let parameter = node(parsed, id)
+            if let present(token) = parameter.operation {
+                let marker = parsed.tokens[token as usize].span
+                if read bytes[marker.begin as usize..marker.end as usize] == b"region" &&
+                    parameter.children.end - parameter.children.begin == 1u32 {
+                    (present(child(parsed, parameter, 0u32)), none)
+                } else { (none, none) }
+            } else {
+                (none, present(id))
+            }
+        } else { (none, none) }
     } else { (none, none) }
     let extra = generic as u32
     if count < offset + 3u32 + extra { throw unsupported(item.span) }
@@ -246,7 +249,9 @@ extend Interface {
             let parameter = self.parameters[index]
             if index == arguments.len() && parameter.self_default { arguments.push(target.pointee()) }
             if index < arguments.len() && (parameter.unsized_allowed || parameter.self_default) {
-                if let Pointee.Scalar(scalar) = arguments[index], !scalar.has_scalar_storage() { throw unsupported(span) }
+                if let Pointee.Scalar(scalar) = arguments[index], !scalar.has_scalar_storage() && !scalar.is(Scalar.Unit) {
+                    throw unsupported(span)
+                }
             }
         }
         if self.parameters.len() != arguments.len() {
@@ -268,10 +273,12 @@ extend Interface {
         var parameters = List<usize>()
         for id in shape.parameters.as_slice() {
             let parameter = node(parsed, id)
-            let present(operation) = parameter.operation else { throw unsupported(parameter.span) }
-            let span = parsed.tokens[operation as usize].span
-            if read bytes[span.begin as usize..span.end as usize] != b"read" ||
-                parameter.children.end - parameter.children.begin != 2u32 { throw unsupported(parameter.span) }
+            if parameter.children.end - parameter.children.begin != 2u32 { throw unsupported(parameter.span) }
+            if let present(operation) = parameter.operation {
+                let span = parsed.tokens[operation as usize].span
+                let mode = read bytes[span.begin as usize..span.end as usize]
+                if mode != b"read" && mode != b"mut" && mode != b"take" { throw unsupported(parameter.span) }
+            }
             let annotation = node(parsed, child(parsed, parameter, 1u32))
             let spelling = try name(bytes, parsed, try type_identifier(parsed, annotation))
             if spelling.as_slice() == b"Self" { parameters.push(generics.len()) }
@@ -431,7 +438,13 @@ extend Table {
         if parameter_list.kind.is(NodeKind.GenericParameters) {
             for index in parameter_list.children.begin..parameter_list.children.end {
                 let parameter = node(parsed, parsed.children[index as usize])
-                if parameter.operation.is_present() { throw unsupported(parameter.span) }
+                if let present(operation) = parameter.operation {
+                    let marker = parsed.tokens[operation as usize].span
+                    if read bytes[marker.begin as usize..marker.end as usize] != b"region" {
+                        throw unsupported(parameter.span)
+                    }
+                    continue
+                }
                 let parameter_name = node(parsed, child(parsed, parameter, 0u32))
                 let spelling = try name(bytes, parsed, parameter_name)
                 let position = generics.len()
@@ -525,7 +538,8 @@ extend Table {
         var generic_methods = Map<List<u8>, NodeId>()
         var abstract_methods = Map<List<u8>, AbstractReadMethod>()
         abstract_parameters = abstract_parameters && associated.is_empty() && !unsafe_interface
-        var typed = unsafe_interface && generics.is_empty() && associated.is_empty()
+        var typed = (unsafe_interface && generics.is_empty() && associated.is_empty()) ||
+            (!generics.is_empty() && !abstract_parameters)
         for family in associated_families.as_slice() { typed = typed || family }
         if !typed && generics.is_empty() {
             for index in members.children.begin..members.children.end {
@@ -538,14 +552,38 @@ extend Table {
                             let present((_, Receiver.Take)) = try explicit_receiver(bytes, parsed, part, false) {
                             typed = true
                         }
+                        if part.kind.is(NodeKind.Block) || part.kind.is(NodeKind.GenericParameters) ||
+                            part.kind.is(NodeKind.TypeOptional) || part.kind.is(NodeKind.TypeOutcome) ||
+                            part.kind.is(NodeKind.TypeTuple) || part.kind.is(NodeKind.TypeSources) ||
+                            part.kind.is(NodeKind.TypeApply) || part.kind.is(NodeKind.TypeErased) ||
+                            part.kind.is(NodeKind.TypePinned) ||
+                            (part.kind.is(NodeKind.Modifier) && {
+                                let modifier = read bytes[part.span.begin as usize..part.span.end as usize]
+                                modifier == b"mut" || modifier == b"take" || modifier == b"static"
+                            }) {
+                            typed = true
+                        }
                         continue
                     }
                     if part.kind.is(NodeKind.TypeEffect) || part.kind.is(NodeKind.Block) ||
-                        part.kind.is(NodeKind.GenericParameters) ||
-                        (part.kind.is(NodeKind.Parameters) && (try explicit_receiver(bytes, parsed, part, false)).is_present()) ||
+                        part.kind.is(NodeKind.GenericParameters) || part.kind.is(NodeKind.TypeApply) ||
+                        part.kind.is(NodeKind.TypeOptional) || part.kind.is(NodeKind.TypeOutcome) ||
+                        part.kind.is(NodeKind.TypeTuple) || part.kind.is(NodeKind.TypeSources) ||
+                        part.kind.is(NodeKind.TypeErased) || part.kind.is(NodeKind.TypePinned) ||
+                        (part.kind.is(NodeKind.Parameters) && {
+                            var complex = (try explicit_receiver(bytes, parsed, part, false)).is_present()
+                            for p in part.children.begin..part.children.end {
+                                let param = node(parsed, parsed.children[p as usize])
+                                if param.children.end - param.children.begin >= 2u32,
+                                    node(parsed, child(parsed, param, param.children.end - param.children.begin - 1u32)).kind.is(NodeKind.TypeApply) {
+                                    complex = true
+                                }
+                            }
+                            complex
+                        }) ||
                         (part.kind.is(NodeKind.Modifier) && {
                             let modifier = read bytes[part.span.begin as usize..part.span.end as usize]
-                            modifier == b"mut" || modifier == b"take"
+                            modifier == b"mut" || modifier == b"take" || modifier == b"static" || modifier == b"unsafe"
                         }) {
                         typed = true
                     }
@@ -555,7 +593,7 @@ extend Table {
         for index in members.children.begin..members.children.end {
             let id = parsed.children[index as usize]
             let member = node(parsed, id)
-            if member.kind.is(NodeKind.AssociatedType) { continue }
+            if member.kind.is(NodeKind.AssociatedType) || member.kind.is(NodeKind.Constant) { continue }
             if abstract_parameters {
                 let method = try Interface.abstract_read_method(bytes, parsed, id, generics)
                 let spelling = method.shape.name.as_slice().to_vec()

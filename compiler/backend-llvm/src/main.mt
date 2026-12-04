@@ -382,7 +382,7 @@ fn value_at(read block: Block, block_id: usize, base: usize, index: usize): Valu
             Operation.AtomicOrder(order) => { return Value.Integer(order as u32 as u128) },
             Operation.Boolean(flag) => { return Value.Boolean(flag) },
             Operation.NullPointer(_) => { return Value.NullPointer },
-            Operation.Unit | Operation.InlineAssembly(_) | Operation.StoreStorage(_, _) | Operation.InitOwned(_, _) | Operation.DropOwned(_) | Operation.SplitOwned(_, _, _) | Operation.ReplaceOptionalCell(_, _, _) => { return Value.Unit },
+            Operation.Unit | Operation.InlineAssembly(_) | Operation.StoreStorage(_, _) | Operation.InitOwned(_, _) | Operation.DropOwned(_) | Operation.SplitOwned(_, _, _) | Operation.StoreOptionalField(_, _, _, _) | Operation.DropOptionalField(_, _, _) | Operation.ReplaceOptionalCell(_, _, _) => { return Value.Unit },
             Operation.BlackBox(ty, _) => {
                 if ty.is_scalar(Scalar.Unit) { return Value.Unit }
                 if let DataType.Array(_) = ty { return Value.Register(base + instruction) }
@@ -1619,6 +1619,54 @@ fn append_block<region r>(mut out: String, read program: Program, function: Func
             },
             Operation.BorrowOwned(_, _) => {},
             Operation.DropOwned(root) => append_root_drop(mut out, function, signature.owned[root].value_type, root, false),
+            Operation.StoreOptionalField(id, member, place, operand) => {
+                let ty = product(program, id).or_panic().fields[member]
+                let DataType.Optional(payload) = ty else { core.panic.panic("missing verified optional field") }
+                append_format(mut out, f"  %opt.dst.{index} = getelementptr ")
+                append_product_type(mut out, id)
+                out.push_str(", ptr ")
+                append_value(mut out, value_at(block, block_id, base, place))
+                append_format(mut out, f", i32 0, i32 {member}\n")
+                if let present(value) = operand {
+                    let inner = payload.value_type()
+                    if !inner.is_scalar(Scalar.Unit) {
+                        append_format(mut out, f"  %opt.pay.{index} = getelementptr ")
+                        append_data_type(mut out, program, ty)
+                        append_format(mut out, f", ptr %opt.dst.{index}, i32 0, i32 1\n  store ")
+                        append_data_type(mut out, program, inner)
+                        out.push_str(" ")
+                        append_value(mut out, value_at(block, block_id, base, value))
+                        append_format(mut out, f", ptr %opt.pay.{index}\n")
+                    }
+                    append_format(mut out, f"  store i32 1, ptr %opt.dst.{index}\n")
+                } else {
+                    append_format(mut out, f"  store i32 0, ptr %opt.dst.{index}\n")
+                }
+            },
+            Operation.BorrowOptionalField(id, member, place) => {
+                let ty = product(program, id).or_panic().fields[member]
+                append_format(mut out, f"  %opt.ref.{index} = getelementptr ")
+                append_product_type(mut out, id)
+                out.push_str(", ptr ")
+                append_value(mut out, value_at(block, block_id, base, place))
+                append_format(mut out, f", i32 0, i32 {member}\n  %v{index} = getelementptr ")
+                append_data_type(mut out, program, ty)
+                append_format(mut out, f", ptr %opt.ref.{index}, i32 0, i32 1\n")
+            },
+            Operation.DropOptionalField(id, member, place) => {
+                let owner = id.module_index
+                let p_index = id.index
+                append_format(mut out, f"  %opt.drop.{index} = getelementptr ")
+                append_product_type(mut out, id)
+                out.push_str(", ptr ")
+                append_value(mut out, value_at(block, block_id, base, place))
+                append_format(mut out, f", i32 0, i32 {member}\n")
+                let ty = product(program, id).or_panic().fields[member]
+                if mettle_ir.is_owned(program, ty) {
+                    append_format(mut out, f"  call void @mettle.drop.product.field.{owner}.{p_index}.{member}(ptr %opt.drop.{index}, i32 0)\n")
+                }
+                append_format(mut out, f"  store i32 0, ptr %opt.drop.{index}\n")
+            },
             Operation.SplitOwned(id, source, fields) => {
                 append_format(mut out, f"  store i1 false, ptr %live{source}\n")
                 let item = product(program, id).or_panic()

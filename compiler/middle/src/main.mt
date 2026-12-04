@@ -1,13 +1,13 @@
 import alloc.hash_map.{ Map, Set }
 import alloc.vec.{ List, with_capacity }
 import mettle_foundation.{ Diagnostics, Span }
-import mettle_frontend.{ Binding, BodyFacts, CheckedModule, Expression, IntegerMethod, ModuleLink, MutArgument, SourceFile, SourceModule, source_file }
+import mettle_frontend.{ AsyncKind, Binding, BodyFacts, CheckedModule, Expression, IntegerMethod, ModuleLink, MutArgument, SourceFile, SourceModule, source_file }
 import mettle_frontend as frontend
 import mettle_ir.{ ArrayArgument, Assembly, Arithmetic, Bitwise, Block, Comparison, Edge, Function, FunctionId, Instruction,
     Enumeration, InvalidIr, Module, Operation, OwnedRoot, Product, Program, Shift, StaticArray, StaticId, StaticStorage,
     Terminator, VariantFields, VerifiedProgram, verify }
 import mettle_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode, byte_string, text_literal }
-import mettle_types.{ AssemblyRegister, CopyPayload, DataType, EffectPayload, FieldType, InlineHint, OutcomeType, Pointee, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeIdentity }
+import mettle_types.{ AssemblyRegister, CopyPayload, DataType, EffectPayload, EnumId, FieldType, InlineHint, OutcomeType, Pointee, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeIdentity }
 
 pub copy enum LoweringError { Inconsistent(Span), Unsupported(Span), Invalid(InvalidIr), Uninitialized(Span) }
 
@@ -154,11 +154,31 @@ copy enum Work {
     StaticArrayIndex(NodeId, usize), StaticArrayView(usize, Span), ArrayLiteral(NodeId), ArrayIndex(NodeId, bool), Return(Span), LeaveScope(usize, Span),
     SliceRange(bool, bool, bool, bool, Span),
     BytePointer(NodeId),
-    Borrow(MutArgument, Span), BorrowTemporary(Span), Raise(Span), UnwrapOutcome(OutcomeType, Span),
+    Borrow(MutArgument, Span), BorrowTemporary(Span), Raise(Span), UnwrapOutcome(Span), Await(NodeId),
     ConstructOutcome(OutcomeType, bool, Span), BindPayload(usize, Span), BindOwnedPayload(usize?, usize, Span),
     BindTuplePattern(NodeId), BindOwnedTuplePattern(NodeId, usize),
     ConstructPresent(CopyPayload, Span), BlackBox(NodeId),
     Unit(Span), Boolean(bool, Span), Discard(Span), DropRoot(usize, Span), Enter(usize), Jump(usize), MoveLocal(usize)
+}
+
+type CoroutinePlan {
+    fields: List<DataType>
+    param_count: usize
+    local_fields: Map<usize, usize>
+    await_fields: Map<u32, usize>
+    await_order: List<u32>
+}
+
+type AsyncState {
+    coro_id: ProductId
+    poll_enum: EnumId
+    body_error: DataType?
+    body_result: DataType
+    param_count: usize
+    local_count: usize
+    plan: CoroutinePlan
+    await_indices: Map<u32, usize>
+    resumes: List<usize>
 }
 
 type Builder {
@@ -173,6 +193,7 @@ type Builder {
     owned: List<OwnedRoot>
     split_targets: Set<usize>
     split_locals: Map<usize, usize>
+    async_state: AsyncState?
 }
 
 extend Builder {
@@ -323,6 +344,33 @@ extend Builder {
     }
 
     mut fn finish(value: Value, raised: bool, span: Span): Unit throws LoweringError {
+        if let present(coro) = self.async_state.as_view() {
+            let coro_id = coro.coro_id
+            let poll_enum = coro.poll_enum
+            let body_error = coro.body_error
+            let body_result = coro.body_result
+            self.drop_roots(0usize, span, value.root)
+            self.emit_value(Operation.Parameter(0usize), DataType.ProductPlace(coro_id), span)
+            let self_param = try self.pop_value(span)
+            self.emit_value(Operation.ProjectStorage(coro_id, 0usize, self_param.slot), DataType.ScalarPlace(Scalar.I32), span)
+            let state_ptr = try self.pop_value(span)
+            self.emit(Operation.Integer(Scalar.I32, 0xfffffffeu128), Scalar.I32, span)
+            let done_code = try self.pop_value(span)
+            try self.store(state_ptr, done_code, span)
+            let output = try self.take_value(value, span)
+            let payload_slot = if let present(err_ty) = body_error {
+                let present(ok_payload) = body_result.effect_payload() else { throw LoweringError.Inconsistent(span) }
+                let present(err_payload) = err_ty.effect_payload() else { throw LoweringError.Inconsistent(span) }
+                let outcome = OutcomeType(ok_payload, err_payload)
+                self.emit_value(Operation.ConstructOutcome(outcome, raised, output.slot), DataType.Outcome(outcome), span)
+                (try self.pop_value(span)).slot
+            } else { output.slot }
+            self.emit_value(Operation.ConstructVariant(poll_enum, 0usize, alloc.vec.from_array([payload_slot])),
+                DataType.Enumeration(poll_enum), span)
+            let ready = try self.pop_value(span)
+            self.close(Terminator.Return(ready.slot))
+            return
+        }
         self.drop_roots(0usize, span, value.root)
         let output = try self.take_value(value, span)
         self.close(if raised { Terminator.Raise(output.slot) } else { Terminator.Return(output.slot) })
@@ -338,10 +386,11 @@ extend Builder {
         } else { try self.finish(value, false, span) }
     }
 
-    mut fn read_value(value: Value, span: Span): Value throws LoweringError {
+    mut fn read_value(value: Value, span: Span, writable: bool = false): Value throws LoweringError {
         if let present(root) = value.root {
-            let present(place) = value.value_type.as_read_place() else { throw LoweringError.Unsupported(span) }
-            self.emit_value(Operation.BorrowOwned(root, false), place, span)
+            let projected = if writable { value.value_type.as_place() } else { value.value_type.as_read_place() }
+            let present(place) = projected else { throw LoweringError.Unsupported(span) }
+            self.emit_value(Operation.BorrowOwned(root, writable), place, span)
             try self.pop_value(span)
         } else { value }
     }
@@ -1271,9 +1320,13 @@ fn evaluate(mut builder: Builder, read sources: List<SourceModule>, read source:
         NodeKind.Group | NodeKind.DefaultValue | NodeKind.Unsafe | NodeKind.Capture =>
             builder.work.push(Work.Evaluate(child(parsed, item, 0))),
         NodeKind.Try => {
-            if let present(Binding.UnwrapOutcome(outcome)) = fact.binding {
-                builder.work.push(Work.UnwrapOutcome(outcome, span))
+            if let present(Binding.UnwrapOutcome) = fact.binding {
+                builder.work.push(Work.UnwrapOutcome(span))
             }
+            builder.work.push(Work.Evaluate(child(parsed, item, 0)))
+        },
+        NodeKind.Await => {
+            builder.work.push(Work.Await(id))
             builder.work.push(Work.Evaluate(child(parsed, item, 0)))
         },
         NodeKind.Success | NodeKind.Failure => {
@@ -1714,41 +1767,489 @@ fn evaluate(mut builder: Builder, read sources: List<SourceModule>, read source:
     }
 }
 
+fn emit_zero_value(mut builder: Builder, read checked: List<CheckedModule>, ty: DataType, span: Span): Value throws LoweringError {
+    match ty {
+        DataType.Scalar(Scalar.Unit) => { builder.emit(Operation.Unit, Scalar.Unit, span); try builder.pop_value(span) },
+        DataType.Scalar(Scalar.Bool) => { builder.emit(Operation.Boolean(false), Scalar.Bool, span); try builder.pop_value(span) },
+        DataType.Scalar(scalar) => {
+            if scalar.is_float() { builder.emit(Operation.Float(scalar, 0u64), scalar, span) }
+            else { builder.emit(Operation.Integer(scalar, 0u128), scalar, span) }
+            try builder.pop_value(span)
+        },
+        DataType.Pointer(pointer) => { builder.emit_value(Operation.NullPointer(pointer), ty, span); try builder.pop_value(span) },
+        DataType.Optional(payload) => { builder.emit_value(Operation.ConstructOptional(payload, none), ty, span); try builder.pop_value(span) },
+        DataType.Product(id) => {
+            let fields = read checked[id.module_index].products[id.index].fields
+            var args = with_capacity<usize>(fields.len())
+            for field in fields.as_slice() {
+                let ft = try field_data_type(field.field_type, span)
+                let v = try emit_zero_value(mut builder, checked, ft, span)
+                args.push(v.slot)
+            }
+            builder.emit_value(Operation.Construct(id, take args), ty, span)
+            try builder.pop_value(span)
+        },
+        _ => { throw LoweringError.Unsupported(span) }
+    }
+}
+
+fn plan_coroutine_product(read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
+    read body_params: List<DataType>): CoroutinePlan throws LoweringError {
+    var fields = List<DataType>()
+    fields.push(DataType.Scalar(Scalar.I32))
+    for ty in body_params.as_slice() {
+        fields.push(ty)
+    }
+    var local_fields = Map<usize, usize>()
+    var await_fields = Map<u32, usize>()
+    var await_order = List<u32>()
+    let first = expressions.first_node()
+    let count = expressions.expression_count()
+    for offset in 0usize..count {
+        let id = NodeId((first + offset) as u32)
+        let present(fact) = expressions.expression(id) else { continue }
+        match fact.binding {
+            present(Binding.Local(slot)) => {
+                if !local_fields.contains_key(slot) {
+                    let item = parsed.nodes[id.index as usize]
+                    let ty_opt = if item.kind.is(NodeKind.Binding) {
+                        let init_id = parsed.children[(item.children.end - 1u32) as usize]
+                        if let present(init_fact) = expressions.expression(init_id) { value_type(init_fact) } else { none }
+                    } else { value_type(fact) }
+                    if let present(ty) = ty_opt, !owns_value(checked, ty), !ty.is_scalar(Scalar.Unit) {
+                        let field_idx = fields.len()
+                        fields.push(ty)
+                        let s = slot
+                        let _ = local_fields.insert(s, field_idx)
+                    }
+                }
+            },
+            present(Binding.Await(_, fut_id)) => {
+                let field_idx = fields.len()
+                fields.push(DataType.Optional(CopyPayload.Product(fut_id)))
+                let node_idx = id.index
+                let _ = await_fields.insert(node_idx, field_idx)
+                await_order.push(id.index)
+            },
+            _ => {}
+        }
+    }
+    CoroutinePlan(take fields, body_params.len(), take local_fields, take await_fields, take await_order)
+}
+
+fn lower_async_constructor(read plan: CoroutinePlan, coro_id: ProductId, read signature: frontend.Function,
+    read checked: List<CheckedModule>, span: Span): Function throws LoweringError {
+    var builder = Builder(List<PendingBlock>(), 0usize, List<Value>(), List<LocalValue>(), List<usize?>(),
+        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), Set<usize>(), Map<usize, usize>(), none)
+    let _ = builder.add_block(List<DataType>(), span)
+    var args = with_capacity<usize>(plan.fields.len())
+    builder.emit(Operation.Integer(Scalar.I32, 0u128), Scalar.I32, span)
+    args.push((try builder.pop_value(span)).slot)
+    for index in 0usize..signature.parameters.len() {
+        builder.emit_value(Operation.Parameter(index), signature.parameters[index], span)
+        args.push((try builder.pop_value(span)).slot)
+    }
+    for index in (1usize + signature.parameters.len())..plan.fields.len() {
+        let zero = try emit_zero_value(mut builder, checked, plan.fields[index], span)
+        args.push(zero.slot)
+    }
+    builder.emit_value(Operation.Construct(coro_id, take args), DataType.Product(coro_id), span)
+    let constructed = try builder.pop_value(span)
+    builder.close(Terminator.Return(constructed.slot))
+    var blocks = List<Block>()
+    for pending in take builder.blocks {
+        let present(terminator) = take pending.terminator else { throw LoweringError.Inconsistent(pending.span) }
+        blocks.push(Block(take pending.parameters, take pending.instructions, take terminator, pending.span))
+    }
+    var parameters = with_capacity<DataType>(signature.parameters.len())
+    for parameter in signature.parameters.as_slice() { parameters.push(parameter) }
+    Function(take parameters, signature.result, take blocks, span, signature.inline_hint, false,
+        signature.unsafe_call, none, none, none, take builder.owned)
+}
+
+fn init_async_entry(mut builder: Builder, read expressions: BodyFacts, read signature: frontend.Function,
+    take plan: CoroutinePlan, coro_id: ProductId, poll_enum: EnumId, body_error: DataType?,
+    take body_params: List<DataType>, body_result: DataType, span: Span): Unit throws LoweringError {
+    let start_block = builder.add_block(List<DataType>(), span)
+    var resumes = with_capacity<usize>(plan.await_order.len())
+    var await_indices = Map<u32, usize>()
+    for k in 0usize..plan.await_order.len() {
+        let node_idx = plan.await_order[k]
+        let _ = await_indices.insert(node_idx, k)
+        resumes.push(builder.add_block(List<DataType>(), span))
+    }
+    builder.emit_value(Operation.Parameter(0usize), DataType.ProductPlace(coro_id), span)
+    let self_param = try builder.pop_value(span)
+    builder.emit_value(Operation.LoadField(coro_id, 0usize, self_param.slot), DataType.Scalar(Scalar.I32), span)
+    var current_state = (try builder.pop_value(span)).slot
+    builder.emit_value(Operation.ProjectStorage(coro_id, 0usize, self_param.slot), DataType.ScalarPlace(Scalar.I32), span)
+    let state_ptr = try builder.pop_value(span)
+    builder.emit(Operation.Integer(Scalar.I32, 0xffffffffu128), Scalar.I32, span)
+    let running = try builder.pop_value(span)
+    try builder.store(state_ptr, running, span)
+    let total_cases = 1usize + resumes.len()
+    for case_idx in 0usize..total_cases {
+        let target = if case_idx == 0usize { start_block } else { resumes[case_idx - 1usize] }
+        let has_more = case_idx + 1usize < total_cases
+        let next_params = if has_more { alloc.vec.from_array([DataType.Scalar(Scalar.I32)]) } else { List<DataType>() }
+        let next_dispatch = builder.add_block(take next_params, span)
+        let next_args = if has_more { alloc.vec.from_array([current_state]) } else { List<usize>() }
+        builder.emit(Operation.Integer(Scalar.I32, case_idx as u128), Scalar.I32, span)
+        let expected_code = try builder.pop_value(span)
+        builder.emit(Operation.Compare(Comparison.Equal, Scalar.I32, current_state, expected_code.slot), Scalar.Bool, span)
+        let cond = try builder.pop_value(span)
+        builder.close(Terminator.Branch(cond.slot, Edge(target, List<usize>()), Edge(next_dispatch, take next_args)))
+        builder.current = next_dispatch
+        builder.values.clear()
+        current_state = 0usize
+    }
+    builder.close(Terminator.Abort)
+    builder.current = start_block
+    builder.values.clear()
+    builder.emit_value(Operation.Parameter(0usize), DataType.ProductPlace(coro_id), span)
+    let start_self = try builder.pop_value(span)
+    for p in 0usize..body_params.len() {
+        let ty = body_params[p]
+        builder.emit_value(Operation.LoadField(coro_id, 1usize + p, start_self.slot), ty, span)
+        let val = try builder.pop_value(span)
+        try builder.bind(expressions, signature.local_count + p, val, span, false)
+    }
+    builder.async_state = present(AsyncState(coro_id, poll_enum, body_error, body_result,
+        body_params.len(), signature.local_count, take plan, take await_indices, take resumes))
+}
+
+fn lower_unwrap_outcome(mut builder: Builder, read checked: List<CheckedModule>, at: Span): Unit throws LoweringError {
+    let input = try builder.pop_value(at)
+    let DataType.Outcome(outcome) = input.value_type else { throw LoweringError.Inconsistent(at) }
+    let ok_ty = outcome.ok.value_type()
+    let err_ty = outcome.err.value_type()
+    let ok_owned = owns_value(checked, ok_ty)
+    let err_owned = owns_value(checked, err_ty)
+    let ok_root = if ok_owned { builder.new_root(ok_ty).root } else { none }
+    let err_root = if err_owned { builder.new_root(err_ty).root } else { none }
+    let ok_block = builder.continuation(if ok_owned { none } else { present(ok_ty) }, at)
+    let err_block = builder.continuation(if err_owned { none } else { present(err_ty) }, at)
+    let succeeded = builder.edge(ok_block)
+    let failed = builder.edge(err_block)
+    if let present(root) = input.root {
+        builder.close(Terminator.SwitchOwnedOutcome(outcome, root, ok_root, err_root, take succeeded, take failed))
+    } else {
+        builder.close(Terminator.SwitchOutcome(outcome, input.slot, take succeeded, take failed))
+    }
+    builder.enter(err_block)
+    let err_value = if let present(root) = err_root { Value(0usize, err_ty, present(root)) }
+        else { try builder.pop_value(at) }
+    try builder.finish(err_value, true, at)
+    builder.enter(ok_block)
+    if let present(root) = ok_root {
+        builder.values.push(Value(0usize, ok_ty, present(root)))
+    }
+}
+
+fn lower_await(mut builder: Builder, read parsed: Parsed, read expressions: BodyFacts,
+    read checked: List<CheckedModule>, id: NodeId): Unit throws LoweringError {
+    let at = parsed.nodes[id.index as usize].span
+    let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
+    let present(Binding.Await(child_poll, child_fut)) = fact.binding else {
+        throw LoweringError.Inconsistent(at)
+    }
+    let DataType.Enumeration(child_poll_enum) = checked[child_poll.module_index].functions[child_poll.index].result else {
+        throw LoweringError.Inconsistent(at)
+    }
+    let output_ty = checked[child_poll_enum.module_index].enumerations[child_poll_enum.index].variants[0usize].types[0usize]
+    let inner_val = try builder.pop_value(at)
+    if !builder.values.is_empty() { throw LoweringError.Unsupported(at) }
+    let present(coro_view) = builder.async_state.as_view() else { throw LoweringError.Inconsistent(at) }
+    let coro_id = coro_view.coro_id
+    let poll_enum = coro_view.poll_enum
+    let present(await_field_ref) = coro_view.plan.await_fields.get(id.index) else { throw LoweringError.Inconsistent(at) }
+    let await_field = *await_field_ref
+    let present(await_k_ref) = coro_view.await_indices.get(id.index) else { throw LoweringError.Inconsistent(at) }
+    let await_k = *await_k_ref
+    let resume_block = coro_view.resumes[await_k]
+    let local_count = coro_view.local_count
+    let param_count = coro_view.param_count
+    let inner_raw = try builder.take_value(inner_val, at)
+    builder.emit_value(Operation.Parameter(0usize), DataType.ProductPlace(coro_id), at)
+    let self_param = try builder.pop_value(at)
+    builder.blocks[builder.current].instructions.push(Instruction(
+        Operation.StoreOptionalField(coro_id, await_field, self_param.slot, present(inner_raw.slot)), at))
+    for pos in 0usize..builder.locals.len() {
+        let local_id = builder.locals[pos].id
+        let local_val = builder.locals[pos].value
+        if local_val.root.is_present() { throw LoweringError.Unsupported(at) }
+        let field_slot = if local_id >= local_count && local_id < local_count + param_count {
+            present(1usize + (local_id - local_count))
+        } else if let present(coro) = builder.async_state.as_view(), let present(f) = coro.plan.local_fields.get(local_id) {
+            present(*f)
+        } else { none }
+        let present(field) = field_slot else { continue }
+        let stored_val = try builder.load(local_val, at)
+        if stored_val.value_type.is_scalar(Scalar.Unit) { continue }
+        let present(place_ty) = stored_val.value_type.as_place() else { continue }
+        builder.emit_value(Operation.ProjectStorage(coro_id, field, self_param.slot), place_ty, at)
+        let dst = try builder.pop_value(at)
+        try builder.store(dst, stored_val, at)
+    }
+    builder.close(Terminator.Jump(Edge(resume_block, List<usize>())))
+    builder.current = resume_block
+    builder.values.clear()
+    builder.emit_value(Operation.Parameter(0usize), DataType.ProductPlace(coro_id), at)
+    let resume_self = try builder.pop_value(at)
+    builder.emit_value(Operation.BorrowOptionalField(coro_id, await_field, resume_self.slot),
+        DataType.ProductPlace(child_fut), at)
+    let inner_ptr = try builder.pop_value(at)
+    let poll_ty = DataType.Enumeration(child_poll_enum)
+    builder.emit_value(Operation.Call(FunctionId(child_poll.module_index, child_poll.index),
+        alloc.vec.from_array([inner_ptr.slot])), poll_ty, at)
+    let poll_val = try builder.pop_value(at)
+    let out_owned = owns_value(checked, output_ty)
+    let ready_root = if out_owned { builder.new_root(output_ty).root } else { none }
+    let ready_params = if out_owned { List<DataType>() } else { alloc.vec.from_array([output_ty]) }
+    let ready_block = builder.add_block(take ready_params, at)
+    let pending_block = builder.add_block(List<DataType>(), at)
+    if owns_value(checked, poll_ty) {
+        let poll_root = builder.new_root(poll_ty)
+        let present(pr) = poll_root.root else { throw LoweringError.Inconsistent(at) }
+        builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(pr, poll_val.slot), at))
+        builder.close(Terminator.BranchOwnedVariant(child_poll_enum, 0usize, pr,
+            alloc.vec.from_array([ready_root]), Edge(ready_block, List<usize>()), Edge(pending_block, List<usize>())))
+        builder.current = pending_block
+        builder.blocks[builder.current].instructions.push(Instruction(Operation.DropOwned(pr), at))
+    } else {
+        builder.close(Terminator.BranchVariant(child_poll_enum, 0usize, poll_val.slot,
+            Edge(ready_block, List<usize>()), Edge(pending_block, List<usize>())))
+        builder.current = pending_block
+    }
+    builder.values.clear()
+    builder.emit_value(Operation.Parameter(0usize), DataType.ProductPlace(coro_id), at)
+    let pend_self = try builder.pop_value(at)
+    builder.emit_value(Operation.ProjectStorage(coro_id, 0usize, pend_self.slot), DataType.ScalarPlace(Scalar.I32), at)
+    let pend_state_ptr = try builder.pop_value(at)
+    builder.emit(Operation.Integer(Scalar.I32, (await_k + 1usize) as u128), Scalar.I32, at)
+    let next_state = try builder.pop_value(at)
+    try builder.store(pend_state_ptr, next_state, at)
+    builder.emit_value(Operation.ConstructVariant(poll_enum, 1usize, List<usize>()),
+        DataType.Enumeration(poll_enum), at)
+    let pending_val = try builder.pop_value(at)
+    builder.close(Terminator.Return(pending_val.slot))
+    builder.current = ready_block
+    builder.values.clear()
+    let ready_val = if let present(root) = ready_root {
+        Value(0usize, output_ty, present(root))
+    } else {
+        Value(0usize, output_ty, none)
+    }
+    builder.emit_value(Operation.Parameter(0usize), DataType.ProductPlace(coro_id), at)
+    let ready_self = try builder.pop_value(at)
+    builder.blocks[builder.current].instructions.push(Instruction(
+        Operation.DropOptionalField(coro_id, await_field, ready_self.slot), at))
+    for pos in 0usize..builder.locals.len() {
+        let local_id = builder.locals[pos].id
+        let local_val = builder.locals[pos].value
+        if local_val.root.is_present() { continue }
+        let field_slot = if local_id >= local_count && local_id < local_count + param_count {
+            present(1usize + (local_id - local_count))
+        } else if let present(coro) = builder.async_state.as_view(), let present(f) = coro.plan.local_fields.get(local_id) {
+            present(*f)
+        } else { none }
+        let present(field) = field_slot else { continue }
+        if let present(inner_ty) = local_val.value_type.stored_type() {
+            if inner_ty.is_scalar(Scalar.Unit) { continue }
+            builder.emit_value(Operation.LoadField(coro_id, field, ready_self.slot), inner_ty, at)
+            let loaded = try builder.pop_value(at)
+            try builder.address(loaded, at)
+            builder.locals[pos].value = try builder.pop_value(at)
+        } else {
+            if local_val.value_type.is_scalar(Scalar.Unit) { continue }
+            builder.emit_value(Operation.LoadField(coro_id, field, ready_self.slot), local_val.value_type, at)
+            builder.locals[pos].value = try builder.pop_value(at)
+        }
+    }
+    builder.values.push(ready_val)
+}
+
+fn lower_let_else(mut builder: Builder, read parsed: Parsed, read expressions: BodyFacts,
+    read checked: List<CheckedModule>, id: NodeId, value: Value, at: Span): Unit throws LoweringError {
+    let item = parsed.nodes[id.index as usize]
+    let pattern_id = child(parsed, item, 0usize)
+    let else_node = parsed.nodes[parsed.children[(item.children.end - 1u32) as usize].index as usize]
+    let else_block = child(parsed, else_node, 0usize)
+    let present(pattern) = expressions.expression(pattern_id) else { throw LoweringError.Inconsistent(at) }
+    match pattern.binding {
+        present(Binding.TaggedPattern(alternate, binding_index)) => {
+            let (positive, negative) = match value.value_type {
+                DataType.Outcome(outcome) => (outcome.ok.value_type(), present(outcome.err.value_type())),
+                DataType.Optional(payload) => (payload.value_type(), none),
+                _ => throw LoweringError.Inconsistent(at)
+            }
+            let matched_payload = if alternate { negative } else { present(positive) }
+            let unmatched_payload = if alternate { present(positive) } else { negative }
+            let matched_root = if let present(ty) = matched_payload, owns_value(checked, ty) { builder.new_root(ty).root } else { none }
+            let else_root = if let present(ty) = unmatched_payload, owns_value(checked, ty) { builder.new_root(ty).root } else { none }
+            let matched_block = builder.continuation(if matched_root.is_present() { none } else { matched_payload }, at)
+            let else_target = builder.continuation(if else_root.is_present() { none } else { unmatched_payload }, else_node.span)
+            let matched_edge = builder.edge(matched_block)
+            let else_edge = builder.edge(else_target)
+            let (succeeded, failed, success_root, failure_root) = if alternate {
+                (take else_edge, take matched_edge, else_root, matched_root)
+            } else {
+                (take matched_edge, take else_edge, matched_root, else_root)
+            }
+            match value.value_type {
+                DataType.Outcome(outcome) => {
+                    if let present(root) = value.root {
+                        builder.close(Terminator.SwitchOwnedOutcome(outcome, root, success_root, failure_root, take succeeded, take failed))
+                    } else { builder.close(Terminator.SwitchOutcome(outcome, value.slot, take succeeded, take failed)) }
+                },
+                DataType.Optional(payload) => {
+                    if let present(root) = value.root {
+                        let present(destination) = success_root else { throw LoweringError.Inconsistent(at) }
+                        builder.close(Terminator.SwitchOwnedOptional(payload, root, destination, take succeeded, take failed))
+                    } else { builder.close(Terminator.SwitchOptional(payload, value.slot, take succeeded, take failed)) }
+                },
+                _ => throw LoweringError.Inconsistent(at)
+            }
+            builder.work.push(Work.Unit(at))
+            if matched_payload.is_present() {
+                let subpattern = child(parsed, parsed.nodes[pattern_id.index as usize], 1usize)
+                let is_tuple = if let present(sub) = expressions.expression(subpattern),
+                    let present(Binding.TuplePattern) = sub.binding { true } else { false }
+                if is_tuple {
+                    if let present(index) = matched_root { builder.work.push(Work.BindOwnedTuplePattern(subpattern, index)) }
+                    else { builder.work.push(Work.BindTuplePattern(subpattern)) }
+                } else {
+                    builder.work.push(if let present(index) = matched_root { Work.BindOwnedPayload(binding_index, index, at) }
+                        else if let present(index) = binding_index { Work.BindPayload(index, at) } else { Work.Discard(at) })
+                }
+            }
+            builder.work.push(Work.Enter(matched_block))
+            builder.work.push(Work.Evaluate(else_block))
+            if let present(index) = else_root { builder.work.push(Work.DropRoot(index, else_node.span)) }
+            else if unmatched_payload.is_present() { builder.work.push(Work.Discard(else_node.span)) }
+            builder.work.push(Work.Enter(else_target))
+        },
+        present(Binding.PayloadPattern(ordinal, first)) => {
+            let present(owner) = pattern.enumeration else { throw LoweringError.Inconsistent(at) }
+            let matched_block = builder.continuation(none, at)
+            let else_target = builder.continuation(none, else_node.span)
+            let yes = builder.edge(matched_block)
+            let no = builder.edge(else_target)
+            let end = parsed.nodes[pattern_id.index as usize].children.end
+            if let present(source_root) = value.root {
+                var owned_fields = List<usize?>()
+                for position in first..end {
+                    let child_id = parsed.children[position as usize]
+                    let present(field) = expressions.expression(child_id) else { throw LoweringError.Inconsistent(at) }
+                    let present(ty) = value_type(field) else { throw LoweringError.Inconsistent(at) }
+                    if owns_value(checked, ty) {
+                        owned_fields.push(builder.new_root(ty).root)
+                    } else {
+                        owned_fields.push(none)
+                        builder.blocks[matched_block].parameters.push(ty)
+                    }
+                }
+                let saved_fields = owned_fields.as_slice().to_vec()
+                builder.close(Terminator.BranchOwnedVariant(owner, ordinal, source_root, take owned_fields, take yes, take no))
+                builder.work.push(Work.Unit(at))
+                for position in first..end {
+                    let offset = (position - first) as usize
+                    let child_id = parsed.children[position as usize]
+                    let field_at = parsed.nodes[child_id.index as usize].span
+                    let present(field) = expressions.expression(child_id) else { throw LoweringError.Inconsistent(field_at) }
+                    let slot = if let present(Binding.Local(slot)) = field.binding { present(slot) } else { none }
+                    if let present(root) = saved_fields[offset] {
+                        builder.work.push(Work.BindOwnedPayload(slot, root, field_at))
+                    } else {
+                        builder.work.push(if let present(index) = slot { Work.BindPayload(index, field_at) } else { Work.Discard(field_at) })
+                    }
+                }
+                builder.work.push(Work.Enter(matched_block))
+                builder.work.push(Work.Evaluate(else_block))
+                builder.work.push(Work.DropRoot(source_root, else_node.span))
+                builder.work.push(Work.Enter(else_target))
+            } else {
+                for position in first..end {
+                    let child_id = parsed.children[position as usize]
+                    let present(field) = expressions.expression(child_id) else { throw LoweringError.Inconsistent(at) }
+                    let present(ty) = value_type(field) else { throw LoweringError.Inconsistent(at) }
+                    builder.blocks[matched_block].parameters.push(ty)
+                }
+                builder.close(Terminator.BranchVariant(owner, ordinal, value.slot, take yes, take no))
+                builder.work.push(Work.Unit(at))
+                for position in first..end {
+                    let child_id = parsed.children[position as usize]
+                    let field_at = parsed.nodes[child_id.index as usize].span
+                    let present(field) = expressions.expression(child_id) else { throw LoweringError.Inconsistent(field_at) }
+                    builder.work.push(if let present(Binding.Local(slot)) = field.binding { Work.BindPayload(slot, field_at) }
+                        else { Work.Discard(field_at) })
+                }
+                builder.work.push(Work.Enter(matched_block))
+                builder.work.push(Work.Evaluate(else_block))
+                builder.work.push(Work.Enter(else_target))
+            }
+        },
+        present(Binding.PatternVariant(bits)) => {
+            let present(owner) = pattern.enumeration else { throw LoweringError.Inconsistent(at) }
+            builder.emit(Operation.EnumTest(owner, bits, value.slot), Scalar.Bool, at)
+            let condition = try builder.pop_value(at)
+            let matched_block = builder.continuation(none, at)
+            let else_target = builder.continuation(none, else_node.span)
+            builder.branch(condition.slot, matched_block, else_target)
+            builder.work.push(Work.Unit(at))
+            builder.work.push(Work.Enter(matched_block))
+            builder.work.push(Work.Evaluate(else_block))
+            builder.work.push(Work.Enter(else_target))
+        },
+        _ => { throw LoweringError.Inconsistent(at) }
+    }
+}
+
 fn lower_function(read sources: List<SourceModule>, owner: usize, read expressions: BodyFacts, read signature: frontend.Function,
-    read checked: List<CheckedModule>, read arrays: Map<usize, usize>): Function throws LoweringError {
+    read checked: List<CheckedModule>, read arrays: Map<usize, usize>,
+    take async_setup: (CoroutinePlan, ProductId, EnumId, DataType?, List<DataType>, DataType)? = none): Function throws LoweringError {
     let source = source_file(sources, owner)
     let parsed = read source.syntax
     let span = parsed.nodes[signature.body.index as usize].span
     let constructed = if signature.result_source.is_none(), let DataType.ProductPlace(id) = signature.result {
         present(id)
     } else { none }
+    let param_slots = if let present(setup) = async_setup.as_view() { setup.4.len() } else { signature.parameters.len() }
     var local_indices = List<usize?>()
-    local_indices.resize(signature.local_count + signature.parameters.len(), none)
+    local_indices.resize(signature.local_count + param_slots, none)
     var split_targets = Set<usize>()
     for (parameter, index) in expressions.split_tuple_places().as_slice() {
         let _ = split_targets.insert(if parameter { signature.local_count + index } else { index })
     }
     var builder = Builder(List<PendingBlock>(), 0usize, List<Value>(), List<LocalValue>(), take local_indices,
-        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), take split_targets, Map<usize, usize>())
+        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), take split_targets, Map<usize, usize>(), none)
     let _ = builder.add_block(List<DataType>(), span)
-    for index in 0usize..signature.parameters.len() {
-        let ty = signature.parameters[index]
-        if owns_value(checked, ty) {
-            let value = builder.new_root(ty, present(index))
-            try builder.bind_maybe_split(expressions, checked, signature.local_count + index, value, span)
-        } else if expressions.parameter_is_taken(index) {
-            builder.emit_value(Operation.Parameter(index), ty, span)
-            let value = try builder.pop_value(span)
-            try builder.bind(expressions, signature.local_count + index, value, span, true)
+    match take async_setup {
+        present((plan, coro_id, poll_enum, body_error, body_params, body_result)) => {
+            try init_async_entry(mut builder, expressions, signature, take plan, coro_id, poll_enum,
+                body_error, take body_params, body_result, span)
+        },
+        none => {
+            for index in 0usize..signature.parameters.len() {
+                let ty = signature.parameters[index]
+                if owns_value(checked, ty) {
+                    let value = builder.new_root(ty, present(index))
+                    try builder.bind_maybe_split(expressions, checked, signature.local_count + index, value, span)
+                } else if expressions.parameter_is_taken(index) {
+                    builder.emit_value(Operation.Parameter(index), ty, span)
+                    let value = try builder.pop_value(span)
+                    try builder.bind(expressions, signature.local_count + index, value, span, true)
+                }
+            }
+            for index in 0usize..signature.parameters.len() {
+                if !expressions.parameter_is_addressed(index) { continue }
+                builder.emit_value(Operation.Parameter(index), signature.parameters[index], span)
+                let input = try builder.pop_value(span)
+                try builder.address(input, span)
+                let place = try builder.pop_value(span)
+                try builder.bind(expressions, signature.local_count + index, place, span)
+            }
         }
-    }
-    for index in 0usize..signature.parameters.len() {
-        if !expressions.parameter_is_addressed(index) { continue }
-        builder.emit_value(Operation.Parameter(index), signature.parameters[index], span)
-        let input = try builder.pop_value(span)
-        try builder.address(input, span)
-        let place = try builder.pop_value(span)
-        try builder.bind(expressions, signature.local_count + index, place, span)
     }
     let parameter_locals = builder.locals.len()
     builder.work.push(Work.Evaluate(signature.body))
@@ -1781,7 +2282,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                         if expressions.local_is_taken(id) || place.root.is_present() {
                             builder.blocks[builder.current].locals.push(LocalEvent.Read(id, operand))
                         }
-                        let address = try builder.read_value(place, at)
+                        let address = try builder.read_value(place, at, expressions.local_is_addressed(id))
                         builder.values.push(address)
                     },
                     MutArgument.Parameter(index) => {
@@ -1840,32 +2341,8 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 let error = try builder.pop_value(at)
                 try builder.finish(error, true, at)
             },
-            Work.UnwrapOutcome(outcome, at) => {
-                let input = try builder.pop_value(at)
-                let ok_ty = outcome.ok.value_type()
-                let err_ty = outcome.err.value_type()
-                let ok_owned = owns_value(checked, ok_ty)
-                let err_owned = owns_value(checked, err_ty)
-                let ok_root = if ok_owned { builder.new_root(ok_ty).root } else { none }
-                let err_root = if err_owned { builder.new_root(err_ty).root } else { none }
-                let ok_block = builder.continuation(if ok_owned { none } else { present(ok_ty) }, at)
-                let err_block = builder.continuation(if err_owned { none } else { present(err_ty) }, at)
-                let succeeded = builder.edge(ok_block)
-                let failed = builder.edge(err_block)
-                if let present(root) = input.root {
-                    builder.close(Terminator.SwitchOwnedOutcome(outcome, root, ok_root, err_root, take succeeded, take failed))
-                } else {
-                    builder.close(Terminator.SwitchOutcome(outcome, input.slot, take succeeded, take failed))
-                }
-                builder.enter(err_block)
-                let err_value = if let present(root) = err_root { Value(0usize, err_ty, present(root)) }
-                    else { try builder.pop_value(at) }
-                try builder.finish(err_value, true, at)
-                builder.enter(ok_block)
-                if let present(root) = ok_root {
-                    builder.values.push(Value(0usize, ok_ty, present(root)))
-                }
-            },
+            Work.UnwrapOutcome(at) => { try lower_unwrap_outcome(mut builder, checked, at) },
+            Work.Await(id) => { try lower_await(mut builder, parsed, expressions, checked, id) },
             Work.ConstructOutcome(outcome, failed, at) => {
                 let operand = try builder.pop_value(at)
                 let operand = try builder.take_value(operand, at)
@@ -1916,7 +2393,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
                 match fact.binding {
                     present(Binding.Local(slot)) => {
-                        let addressable = if let DataType.ProductPlace(_) = value.value_type { false } else { true }
+                        let addressable = if let DataType.ProductPlace(_) = value.value_type { false } else { value.root.is_none() }
                         let stored = if expressions.local_is_addressed(slot) && addressable {
                             try builder.address(value, at)
                             try builder.pop_value(at)
@@ -1928,138 +2405,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                         try lower_tuple_pattern(mut builder, parsed, expressions, checked, pattern, value)
                     },
                     present(Binding.LetElse) => {
-                        let item = parsed.nodes[id.index as usize]
-                        let pattern_id = child(parsed, item, 0usize)
-                        let else_node = parsed.nodes[parsed.children[(item.children.end - 1u32) as usize].index as usize]
-                        let else_block = child(parsed, else_node, 0usize)
-                        let present(pattern) = expressions.expression(pattern_id) else { throw LoweringError.Inconsistent(at) }
-                        match pattern.binding {
-                            present(Binding.TaggedPattern(alternate, binding_index)) => {
-                                let (positive, negative) = match value.value_type {
-                                    DataType.Outcome(outcome) => (outcome.ok.value_type(), present(outcome.err.value_type())),
-                                    DataType.Optional(payload) => (payload.value_type(), none),
-                                    _ => throw LoweringError.Inconsistent(at)
-                                }
-                                let matched_payload = if alternate { negative } else { present(positive) }
-                                let unmatched_payload = if alternate { present(positive) } else { negative }
-                                let matched_root = if let present(ty) = matched_payload, owns_value(checked, ty) { builder.new_root(ty).root } else { none }
-                                let else_root = if let present(ty) = unmatched_payload, owns_value(checked, ty) { builder.new_root(ty).root } else { none }
-                                let matched_block = builder.continuation(if matched_root.is_present() { none } else { matched_payload }, at)
-                                let else_target = builder.continuation(if else_root.is_present() { none } else { unmatched_payload }, else_node.span)
-                                let matched_edge = builder.edge(matched_block)
-                                let else_edge = builder.edge(else_target)
-                                let (succeeded, failed, success_root, failure_root) = if alternate {
-                                    (take else_edge, take matched_edge, else_root, matched_root)
-                                } else {
-                                    (take matched_edge, take else_edge, matched_root, else_root)
-                                }
-                                match value.value_type {
-                                    DataType.Outcome(outcome) => {
-                                        if let present(root) = value.root {
-                                            builder.close(Terminator.SwitchOwnedOutcome(outcome, root, success_root, failure_root, take succeeded, take failed))
-                                        } else { builder.close(Terminator.SwitchOutcome(outcome, value.slot, take succeeded, take failed)) }
-                                    },
-                                    DataType.Optional(payload) => {
-                                        if let present(root) = value.root {
-                                            let present(destination) = success_root else { throw LoweringError.Inconsistent(at) }
-                                            builder.close(Terminator.SwitchOwnedOptional(payload, root, destination, take succeeded, take failed))
-                                        } else { builder.close(Terminator.SwitchOptional(payload, value.slot, take succeeded, take failed)) }
-                                    },
-                                    _ => throw LoweringError.Inconsistent(at)
-                                }
-                                builder.work.push(Work.Unit(at))
-                                if matched_payload.is_present() {
-                                    let subpattern = child(parsed, parsed.nodes[pattern_id.index as usize], 1usize)
-                                    let is_tuple = if let present(sub) = expressions.expression(subpattern),
-                                        let present(Binding.TuplePattern) = sub.binding { true } else { false }
-                                    if is_tuple {
-                                        if let present(index) = matched_root { builder.work.push(Work.BindOwnedTuplePattern(subpattern, index)) }
-                                        else { builder.work.push(Work.BindTuplePattern(subpattern)) }
-                                    } else {
-                                        builder.work.push(if let present(index) = matched_root { Work.BindOwnedPayload(binding_index, index, at) }
-                                            else if let present(index) = binding_index { Work.BindPayload(index, at) } else { Work.Discard(at) })
-                                    }
-                                }
-                                builder.work.push(Work.Enter(matched_block))
-                                builder.work.push(Work.Evaluate(else_block))
-                                if let present(index) = else_root { builder.work.push(Work.DropRoot(index, else_node.span)) }
-                                else if unmatched_payload.is_present() { builder.work.push(Work.Discard(else_node.span)) }
-                                builder.work.push(Work.Enter(else_target))
-                            },
-                            present(Binding.PayloadPattern(ordinal, first)) => {
-                                let present(owner) = pattern.enumeration else { throw LoweringError.Inconsistent(at) }
-                                let matched_block = builder.continuation(none, at)
-                                let else_target = builder.continuation(none, else_node.span)
-                                let yes = builder.edge(matched_block)
-                                let no = builder.edge(else_target)
-                                let end = parsed.nodes[pattern_id.index as usize].children.end
-                                if let present(source_root) = value.root {
-                                    var owned_fields = List<usize?>()
-                                    for position in first..end {
-                                        let child_id = parsed.children[position as usize]
-                                        let present(field) = expressions.expression(child_id) else { throw LoweringError.Inconsistent(at) }
-                                        let present(ty) = value_type(field) else { throw LoweringError.Inconsistent(at) }
-                                        if owns_value(checked, ty) {
-                                            owned_fields.push(builder.new_root(ty).root)
-                                        } else {
-                                            owned_fields.push(none)
-                                            builder.blocks[matched_block].parameters.push(ty)
-                                        }
-                                    }
-                                    let saved_fields = owned_fields.as_slice().to_vec()
-                                    builder.close(Terminator.BranchOwnedVariant(owner, ordinal, source_root, take owned_fields, take yes, take no))
-                                    builder.work.push(Work.Unit(at))
-                                    for position in first..end {
-                                        let offset = (position - first) as usize
-                                        let child_id = parsed.children[position as usize]
-                                        let field_at = parsed.nodes[child_id.index as usize].span
-                                        let present(field) = expressions.expression(child_id) else { throw LoweringError.Inconsistent(field_at) }
-                                        let slot = if let present(Binding.Local(slot)) = field.binding { present(slot) } else { none }
-                                        if let present(root) = saved_fields[offset] {
-                                            builder.work.push(Work.BindOwnedPayload(slot, root, field_at))
-                                        } else {
-                                            builder.work.push(if let present(index) = slot { Work.BindPayload(index, field_at) } else { Work.Discard(field_at) })
-                                        }
-                                    }
-                                    builder.work.push(Work.Enter(matched_block))
-                                    builder.work.push(Work.Evaluate(else_block))
-                                    builder.work.push(Work.DropRoot(source_root, else_node.span))
-                                    builder.work.push(Work.Enter(else_target))
-                                } else {
-                                    for position in first..end {
-                                        let child_id = parsed.children[position as usize]
-                                        let present(field) = expressions.expression(child_id) else { throw LoweringError.Inconsistent(at) }
-                                        let present(ty) = value_type(field) else { throw LoweringError.Inconsistent(at) }
-                                        builder.blocks[matched_block].parameters.push(ty)
-                                    }
-                                    builder.close(Terminator.BranchVariant(owner, ordinal, value.slot, take yes, take no))
-                                    builder.work.push(Work.Unit(at))
-                                    for position in first..end {
-                                        let child_id = parsed.children[position as usize]
-                                        let field_at = parsed.nodes[child_id.index as usize].span
-                                        let present(field) = expressions.expression(child_id) else { throw LoweringError.Inconsistent(field_at) }
-                                        builder.work.push(if let present(Binding.Local(slot)) = field.binding { Work.BindPayload(slot, field_at) }
-                                            else { Work.Discard(field_at) })
-                                    }
-                                    builder.work.push(Work.Enter(matched_block))
-                                    builder.work.push(Work.Evaluate(else_block))
-                                    builder.work.push(Work.Enter(else_target))
-                                }
-                            },
-                            present(Binding.PatternVariant(bits)) => {
-                                let present(owner) = pattern.enumeration else { throw LoweringError.Inconsistent(at) }
-                                builder.emit(Operation.EnumTest(owner, bits, value.slot), Scalar.Bool, at)
-                                let condition = try builder.pop_value(at)
-                                let matched_block = builder.continuation(none, at)
-                                let else_target = builder.continuation(none, else_node.span)
-                                builder.branch(condition.slot, matched_block, else_target)
-                                builder.work.push(Work.Unit(at))
-                                builder.work.push(Work.Enter(matched_block))
-                                builder.work.push(Work.Evaluate(else_block))
-                                builder.work.push(Work.Enter(else_target))
-                            },
-                            _ => { throw LoweringError.Inconsistent(at) }
-                        }
+                        try lower_let_else(mut builder, parsed, expressions, checked, id, value, at)
                         continue
                     },
                     none => builder.drop_value(value, at),
@@ -2856,6 +3202,18 @@ pub fn lower(read sources: List<SourceModule>, read checked: List<CheckedModule>
             if entry.is_present() { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
             entry = present(FunctionId(index, selected))
         }
+        var coro_plans = Map<usize, CoroutinePlan>()
+        for function in 0usize..facts.functions.len() {
+            if let present(kind) = facts.async_functions.get(function) {
+                match kind {
+                    AsyncKind.Poll(coro_id, _, _, body_params, _) => {
+                        let plan = try plan_coroutine_product(source.syntax, facts.bodies[function], checked, body_params)
+                        let _ = coro_plans.insert(coro_id.index, take plan)
+                    },
+                    _ => {}
+                }
+            }
+        }
         var functions = List<Function>()
         for function in 0usize..facts.functions.len() {
             let signature = read facts.functions[function]
@@ -2873,11 +3231,35 @@ pub fn lower(read sources: List<SourceModule>, read checked: List<CheckedModule>
             if body_index >= source.syntax.nodes.len() {
                 throw LoweringError.Inconsistent(Span(0, 0, 0))
             }
+            if let present(kind) = facts.async_functions.get(function) {
+                match kind {
+                    AsyncKind.Constructor(coro_id, _) => {
+                        let present(plan) = coro_plans.get(coro_id.index) else { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
+                        functions.push(try lower_async_constructor(plan, coro_id, signature, checked,
+                            source.syntax.nodes[body_index].span))
+                    },
+                    AsyncKind.Poll(coro_id, poll_enum, body_error, body_params, body_result) => {
+                        let plan = try plan_coroutine_product(source.syntax, facts.bodies[function], checked, body_params)
+                        var copied_params = with_capacity<DataType>(body_params.len())
+                        for p in body_params.as_slice() { copied_params.push(p) }
+                        functions.push(try lower_function(sources, index, facts.bodies[function], signature, checked, arrays,
+                            present((take plan, coro_id, poll_enum, body_error, take copied_params, body_result))))
+                    }
+                }
+                continue
+            }
             functions.push(try lower_function(sources, index, facts.bodies[function], signature, checked, arrays))
         }
         var products = with_capacity<Product?>(facts.products.len())
-        for product in facts.products.as_slice() {
+        for product_idx in 0usize..facts.products.len() {
+            let product = read facts.products[product_idx]
             let span = source.syntax.nodes[product.declaration.index as usize].span
+            if let present(plan) = coro_plans.get(product_idx) {
+                var copied_fields = with_capacity<DataType>(plan.fields.len())
+                for f in plan.fields.as_slice() { copied_fields.push(f) }
+                products.push(present(Product(take copied_fields, span, false, none, false, none)))
+                continue
+            }
             if product.generic_template {
                 products.push(none)
                 continue

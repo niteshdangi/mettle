@@ -65,6 +65,12 @@ type FunctionHeader {
     method_receiver: MethodReceiver?
     region_binder: NodeId?
     constructor: ProductId?
+    asynchronous: bool
+}
+
+pub enum AsyncKind {
+    Constructor(ProductId, FunctionId),
+    Poll(ProductId, EnumId, DataType?, List<DataType>, DataType)
 }
 
 pub copy type FunctionId { pub module_index: usize; pub index: usize }
@@ -220,7 +226,8 @@ pub copy enum Binding {
     ByteArrayArgument(bool, ProductId?), ByteSliceReborrow(usize, bool, ProductId?),
     FunctionAddress(FunctionId), IndirectCall(IndirectEffect), LoadField(ProductId, usize), RawWitnessCall(FunctionId, NodeId, usize),
     DirectCallbackArgument, DirectCallbackParameter(FunctionId),
-    CaptureCall(FunctionId, OutcomeType, bool), UnwrapOutcome(OutcomeType), TaggedPattern(bool, usize?), TuplePattern, OptionalPattern(usize?), LetElse, TakeLocal(usize),
+    CaptureCall(FunctionId, OutcomeType, bool), UnwrapOutcome, Await(FunctionId, ProductId),
+    TaggedPattern(bool, usize?), TuplePattern, OptionalPattern(usize?), LetElse, TakeLocal(usize),
     TakeOwned(bool, usize), TakeTupleField(bool, usize, usize)
 }
 
@@ -274,6 +281,9 @@ extend BodyFacts {
         if index < self.first || index - self.first >= self.expressions.len() { return none }
         self.expressions[index - self.first]
     }
+
+    pub fn first_node(): usize { self.first }
+    pub fn expression_count(): usize { self.expressions.len() }
 
     pub fn mutable_argument(id: NodeId): MutArgument? {
         if let present(argument) = self.mutable_arguments.get(id.index) { present(*argument) } else { none }
@@ -386,6 +396,7 @@ pub type CheckedModule {
     pub products: List<Product>
     pub enumerations: List<Enumeration>
     pub bodies: List<BodyFacts>
+    pub async_functions: Map<usize, AsyncKind>
     pub entry: usize?
 }
 
@@ -589,6 +600,8 @@ type Declarations {
     inherent_methods: Map<(bool, usize, List<u8>), FunctionDeclaration>
     constructors: Map<usize, FunctionDeclaration>
     interface_defaults: Map<usize, (interfaces.InterfaceId, usize)>
+    coroutines: Map<usize, (FunctionId, EnumId, DataType)>
+    async_functions: Map<usize, AsyncKind>
 }
 
 copy enum ValueType {
@@ -771,6 +784,7 @@ type Body {
     taken_places: Set<(bool, usize)>
     propagating: bool
     effect: DataType?
+    asynchronous: bool
 }
 
 copy type PlaceRoot { parameter: bool; index: usize }
@@ -1074,6 +1088,28 @@ extend<region r> Context<region r> {
         false
     }
 
+    fn declared_error(): DataType? {
+        let scope = read self.declarations[self.owner.module_index]
+        if let present(kind) = scope.async_functions.get(self.owner.index) {
+            match kind {
+                AsyncKind.Poll(_, _, error, _, _) => { return error },
+                _ => {}
+            }
+        }
+        scope.functions[self.owner.index].error
+    }
+
+    fn declared_result(): DataType {
+        let scope = read self.declarations[self.owner.module_index]
+        if let present(kind) = scope.async_functions.get(self.owner.index) {
+            match kind {
+                AsyncKind.Poll(_, _, _, _, result) => { return result },
+                _ => {}
+            }
+        }
+        scope.functions[self.owner.index].result
+    }
+
     fn resolve(read body: Body, read spelling: List<u8>): Local? {
         if body.required_constant { return none }
         if let present(symbol) = body.symbols.get(spelling) {
@@ -1091,9 +1127,23 @@ extend<region r> Context<region r> {
                 return present(Local(none, Binding.DirectCallbackParameter(target), false))
             }
         }
-        let parameters = read scope.functions[self.owner.index].parameters
-        if index >= parameters.len() { return none }
-        let parameter = parameters[index]
+        var async_param: DataType? = none
+        if let present(kind) = scope.async_functions.get(self.owner.index) {
+            match kind {
+                AsyncKind.Poll(_, _, _, params, _) => {
+                    if index >= params.len() { return none }
+                    async_param = present(params[index])
+                },
+                _ => {}
+            }
+        }
+        let parameter = if let present(found_param) = async_param {
+            found_param
+        } else {
+            let parameters = read scope.functions[self.owner.index].parameters
+            if index >= parameters.len() { return none }
+            parameters[index]
+        }
         if let DataType.ReadOptionalCell(payload) = parameter {
             return present(Local(none, Binding.OptionalCellParameter(index, payload), false))
         }
@@ -1855,8 +1905,10 @@ fn nominal_header(read bytes: [u8], read parsed: Parsed, item: SyntaxNode, start
 fn product_header(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem, has_parent: bool): ProductHeader throws CheckError {
     let item = node(parsed, declaration.id)
     let c_layout = if let present(span) = try layout_representation(bytes, parsed, item, declaration.offset) {
-        if read bytes[span.begin as usize..span.end as usize] != b"C" { throw unsupported(span) }
-        true
+        let word = read bytes[span.begin as usize..span.end as usize]
+        if word == b"C" { true }
+        else if word == b"transparent" { false }
+        else { throw unsupported(span) }
     } else { false }
     let (offset, visibility, copyable) = try nominal_header(bytes, parsed, item, declaration.offset, has_parent)
     let identifier = node(parsed, child(parsed, item, offset))
@@ -2370,6 +2422,34 @@ fn collect_product_applications(read sources: List<SourceModule>, mut declaratio
             }
         }
         var bodies = List<NodeId>()
+        for extension in scope.inherent_extensions.as_slice() {
+            let item = node(parsed, extension.id)
+            let members = node(parsed, child(parsed, item, extension.offset + 1u32))
+            for position in members.children.begin..members.children.end {
+                let id = parsed.children[position as usize]
+                let member = node(parsed, id)
+                if !member.kind.is(NodeKind.Function) { continue }
+                for part_pos in member.children.begin..member.children.end {
+                    let part_id = parsed.children[part_pos as usize]
+                    let part = node(parsed, part_id)
+                    if part.kind.is(NodeKind.Block) { bodies.push(part_id) }
+                    else if part.kind.is(NodeKind.Parameters) {
+                        for p in part.children.begin..part.children.end {
+                            let param = node(parsed, parsed.children[p as usize])
+                            if param.kind.is(NodeKind.Parameter) {
+                                roots.push(node(parsed, child(parsed, param, parameter_annotation(parsed, param))))
+                            }
+                        }
+                    } else if part.kind.is(NodeKind.TypeEffect) {
+                        roots.push(node(parsed, child(parsed, part, 0u32)))
+                    } else if part.kind.is(NodeKind.TypeApply) || part.kind.is(NodeKind.TypeTuple) ||
+                        part.kind.is(NodeKind.TypeOptional) || part.kind.is(NodeKind.TypeOutcome) ||
+                        part.kind.is(NodeKind.TypePointer) || part.kind.is(NodeKind.TypeSources) {
+                        roots.push(part)
+                    }
+                }
+            }
+        }
         for header in scope.function_headers.as_slice() {
             let result = node(parsed, header.result)
             if let present(generic) = header.generics.as_view() {
@@ -2706,6 +2786,7 @@ fn signature_header(read bytes: [u8], read parsed: Parsed,
     var offset = declaration.offset + (first.kind.is(NodeKind.Visibility) as u32)
     var unsafe_call = false
     var const_function = false
+    var asynchronous = false
     var static_method = false
     var mutable_method = false
     var taking_method = false
@@ -2716,6 +2797,7 @@ fn signature_header(read bytes: [u8], read parsed: Parsed,
         let spelling = read bytes[modifier.span.begin as usize..modifier.span.end as usize]
         if spelling == b"unsafe" && !unsafe_call { unsafe_call = true }
         else if spelling == b"const" && !const_function { const_function = true }
+        else if spelling == b"async" && !asynchronous { asynchronous = true }
         else if inherent && spelling == b"static" && !static_method && !mutable_method && !taking_method { static_method = true }
         else if inherent && spelling == b"mut" && !mutable_method && !static_method && !taking_method { mutable_method = true }
         else if inherent && spelling == b"take" && !taking_method && !static_method && !mutable_method { taking_method = true }
@@ -2800,7 +2882,7 @@ fn signature_header(read bytes: [u8], read parsed: Parsed,
         }
     } else { none }
     (take identifier, FunctionHeader(declaration.id, body, result, take parameters, visibility, hint, unsafe_call,
-        tracking, none, take generics, error, method_receiver, region_binder, none), take locals)
+        tracking, none, take generics, error, method_receiver, region_binder, none, asynchronous), take locals)
 }
 
 fn constructor_header(read bytes: [u8], read parsed: Parsed, id: NodeId, has_parent: bool,
@@ -2822,7 +2904,7 @@ fn constructor_header(read bytes: [u8], read parsed: Parsed, id: NodeId, has_par
         }
     }
     (FunctionHeader(id, body, body, take parameters, visibility, InlineHint.Default, false,
-        false, none, none, none, none, none, present(product)), take locals)
+        false, none, none, none, none, none, present(product), false), take locals)
 }
 
 fn generic_annotation(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode,
@@ -2916,22 +2998,28 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
             if !list.kind.is(NodeKind.Bounds) { throw unsupported(list.span) }
             for position in list.children.begin..list.children.end {
                 let id = parsed.children[position as usize]
-                let bound = node(parsed, id)
+                let raw_bound = node(parsed, id)
+                let bound = if raw_bound.kind.is(NodeKind.TypeFor) && raw_bound.children.end - raw_bound.children.begin == 2u32 {
+                    node(parsed, child(parsed, raw_bound, 1u32))
+                } else { raw_bound }
                 if bound.kind.is(NodeKind.TypeCallable) {
                     let arity = bound.children.end - bound.children.begin
-                    if callback.is_present() || arity < 2u32 || arity > 3u32 { throw unsupported(bound.span) }
+                    if callback.is_present() || arity < 2u32 || arity > 4u32 { throw unsupported(bound.span) }
                     var taking = false
                     var mutable = false
-                    if arity == 3u32 {
+                    var cursor = 0u32
+                    if arity >= 3u32 && (node(parsed, child(parsed, bound, 0u32)).kind.is(NodeKind.TypeModifier) ||
+                        node(parsed, child(parsed, bound, 0u32)).kind.is(NodeKind.Modifier)) {
                         let mode = node(parsed, child(parsed, bound, 0u32)).span
                         let word = read bytes[mode.begin as usize..mode.end as usize]
                         if word == b"take" { taking = true }
                         else if word == b"mut" { mutable = true }
-                        else { throw unsupported(mode) }
+                        else if word != b"unsafe" && word != b"async" { throw unsupported(mode) }
+                        cursor += 1u32
                     }
-                    let inputs_id = child(parsed, bound, arity - 2u32)
+                    let inputs_id = child(parsed, bound, cursor)
                     let inputs = node(parsed, inputs_id)
-                    let output_id = child(parsed, bound, arity - 1u32)
+                    let output_id = child(parsed, bound, cursor + 1u32)
                     let output = node(parsed, output_id)
                     if !inputs.kind.is(NodeKind.TypeParameters) {
                         throw unsupported(bound.span)
@@ -2958,7 +3046,7 @@ fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: SyntaxNode
                 else { nominal.push(id) }
             }
         }
-        if callback.is_present() && (static_bound.is_present() || unsized || !nominal.is_empty()) {
+        if callback.is_present() && unsized {
             throw unsupported(parameter.span)
         }
         bounds.push(GenericBounds(static_bound, unsized, GenericObligations.Unresolved(take nominal), callback))
@@ -4247,7 +4335,7 @@ fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration: ActiveI
             throw CheckError(CheckPhase.Name, name_span, "duplicate function")
         }
         headers.push(FunctionHeader(declaration.id, body, result, take ids, visibility, hint, unsafe_block || unsafe_call,
-            false, present(CSymbol(take identifier, false)), none, none, none, none, none))
+            false, present(CSymbol(take identifier, false)), none, none, none, none, none, false))
         parameters.push(take locals)
         return
     }
@@ -4289,7 +4377,7 @@ fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration: ActiveI
             throw CheckError(CheckPhase.Name, name_span, "duplicate function")
         }
         headers.push(FunctionHeader(id, id, result, take ids, visibility, InlineHint.Default, unsafe_block || unsafe_call,
-            false, present(CSymbol(take identifier, variadic)), none, none, none, none, none))
+            false, present(CSymbol(take identifier, variadic)), none, none, none, none, none, false))
         parameters.push(take locals)
     }
 }
@@ -6257,7 +6345,7 @@ fn checked_place<region r>(read context: Context<region r>, mut body: Body, id: 
             (if let DataType.ReadAtomicPointer(_) = parameter { true } else { false }) }
     } else if let present(ValueType.Product(id)) = found.scalar,
         context.declarations[id.module_index].constructors.contains_key(id.index) { false }
-    else { context.owns_value(found.scalar) }
+    else { !found.writable && context.owns_value(found.scalar) }
     var path = PlacePath(root, List<usize>())
     var target = found
     body.record(cursor, Fact(target.scalar, present(target.binding), none))
@@ -6335,10 +6423,15 @@ fn enum_type<region r>(read context: Context<region r>, scope: usize, identifier
             throw CheckError(CheckPhase.Name, identifier.span, "enum type is private")
         }
         if !context.declarations[id.module_index].enumerations[id.index].parameters.is_empty() {
-            if let present(concrete) = expected,
-                let present(application) = context.declarations[concrete.module_index].enumerations[concrete.index].application.as_view(),
-                application.origin.is(id) {
-                return present(concrete)
+            if let present(concrete) = expected {
+                let target_enum = read context.declarations[concrete.module_index].enumerations[concrete.index]
+                if let present(application) = target_enum.application.as_view(), application.origin.is(id) {
+                    return present(concrete)
+                }
+                if target_enum.name.as_slice() == context.declarations[id.module_index].enumerations[id.index].name.as_slice() &&
+                    target_enum.variants.len() == context.declarations[id.module_index].enumerations[id.index].variants.len() {
+                    return present(concrete)
+                }
             }
             throw unsupported(identifier.span)
         }
@@ -7926,7 +8019,7 @@ fn tagged_expression<region r>(read context: Context<region r>, mut body: Body, 
     reachable: bool, expected: ValueType?): ValueType? throws CheckError {
     let parsed = read context.source.syntax
     if item.kind.is(NodeKind.Throw) {
-        let present(error) = context.declarations[context.owner.module_index].functions[context.owner.index].error else {
+        let present(error) = context.declared_error() else {
             throw CheckError(CheckPhase.Effects, item.span, "throw requires an explicit throws contract")
         }
         let ty = ValueType.from_data(error)
@@ -8019,7 +8112,7 @@ fn expression<region r>(read context: Context<region r>, mut body: Body, id: Nod
             let scalar = try binary_rhs(context, mut body, item, lhs, reachable)
             finish_expression(mut body, id, scalar, none, byte_view)
         },
-        NodeKind.Unsafe | NodeKind.Assembly | NodeKind.Block | NodeKind.Binding | NodeKind.Assign | NodeKind.Return | NodeKind.Throw | NodeKind.Success | NodeKind.Failure | NodeKind.Present | NodeKind.None | NodeKind.Capture | NodeKind.Try =>
+        NodeKind.Unsafe | NodeKind.Assembly | NodeKind.Block | NodeKind.Binding | NodeKind.Assign | NodeKind.Return | NodeKind.Throw | NodeKind.Success | NodeKind.Failure | NodeKind.Present | NodeKind.None | NodeKind.Capture | NodeKind.Try | NodeKind.Await =>
             try statement_expression(context, mut body, item, id, reachable, byte_view, expected_value),
         NodeKind.Condition | NodeKind.Conditions | NodeKind.While | NodeKind.Loop | NodeKind.For | NodeKind.Break | NodeKind.Continue | NodeKind.Match | NodeKind.If =>
             try control_expression(context, mut body, item, id, reachable, byte_view,
@@ -8785,11 +8878,7 @@ fn statement_expression<region r>(read context: Context<region r>, mut body: Bod
                     let _ = body.addressed_locals.insert(addressed)
                 }
             } else if writable, let present(actual) = scalar {
-                if let ValueType.Product(product) = actual {
-                    if context.owns_value(scalar) &&
-                        !context.declarations[product.module_index].constructors.contains_key(product.index) {
-                        throw unsupported(item.span)
-                    }
+                if let ValueType.Product(_) = actual {
                     if !wildcard {
                         let addressed = index
                         let _ = body.addressed_locals.insert(addressed)
@@ -8907,7 +8996,7 @@ fn statement_expression<region r>(read context: Context<region r>, mut body: Bod
                 body.record(id, Fact(none, none, none))
                 return none
             }
-            let expected = signature.result
+            let expected = context.declared_result()
             let cell_source = if let present(source) = signature.result_source,
                 let DataType.ReadOptionalCell(_) = signature.parameters[source] { present(source) } else { none }
             let outer_match = body.cell_return_match
@@ -8974,7 +9063,7 @@ fn statement_expression<region r>(read context: Context<region r>, mut body: Bod
             let result = try expression(context, mut body, child(parsed, item, 0u32), reachable, byte_view, false, expected_value)
             let caught = body.effect
             if let present(effect) = caught {
-                let declared = context.declarations[context.owner.module_index].functions[context.owner.index].error
+                let declared = context.declared_error()
                 if let present(error) = declared, error.is(effect) {} else {
                     throw CheckError(CheckPhase.Effects, item.span, "propagated error must match the declared throws type")
                 }
@@ -8984,20 +9073,48 @@ fn statement_expression<region r>(read context: Context<region r>, mut body: Bod
                 result
             } else if let present(ValueType.Outcome(outcome)) = result {
                 let effect = outcome.err.value_type()
-                let declared = context.declarations[context.owner.module_index].functions[context.owner.index].error
+                let declared = context.declared_error()
                 if let present(error) = declared, error.is(effect) {} else {
                     throw CheckError(CheckPhase.Effects, item.span, "propagated error must match the declared throws type")
                 }
                 body.propagating = outer
                 body.effect = previous
                 if outer { try body.add_effect(effect, item.span) }
-                binding = present(Binding.UnwrapOutcome(outcome))
+                binding = present(Binding.UnwrapOutcome)
                 present(ValueType.from_data(outcome.ok.value_type()))
             } else {
                 body.propagating = outer
                 body.effect = previous
                 throw CheckError(CheckPhase.Effects, item.span, "try/capture requires a typed throwing expression")
             }
+        },
+        NodeKind.Await => {
+            if !body.asynchronous {
+                throw CheckError(CheckPhase.Type, item.span, "`await` is only valid inside an async function body")
+            }
+            let operand = child(parsed, item, 0u32)
+            let actual = try consuming_operand(context, mut body, operand, reachable, none)
+            let present(ValueType.Product(fut_id)) = actual else {
+                throw CheckError(CheckPhase.Type, node(parsed, operand).span, "await requires a Future value")
+            }
+            let target = if let present(info) = context.declarations[fut_id.module_index].coroutines.get(fut_id.index) {
+                present(*info)
+            } else if let present(method) = context.declarations[fut_id.module_index].inherent_methods.get((false, fut_id.index, b"poll".to_vec())),
+                let present(fn_idx) = context.declarations[method.module_index].definition_ids[method.index] {
+                let poll_fn = FunctionId(method.module_index, fn_idx)
+                let sig = read context.declarations[method.module_index].functions[fn_idx]
+                if sig.parameters.len() == 1usize, sig.parameters[0usize].is(DataType.ProductPlace(fut_id)),
+                    let DataType.Enumeration(poll_enum) = sig.result {
+                    let enum_def = read context.declarations[poll_enum.module_index].enumerations[poll_enum.index]
+                    if enum_def.variants.len() == 2usize && enum_def.variants[0usize].types.len() == 1usize &&
+                        enum_def.variants[1usize].types.is_empty() {
+                        present((poll_fn, poll_enum, enum_def.variants[0usize].types[0usize]))
+                    } else { none }
+                } else { none }
+            } else { none }
+            let present((poll_fn, _, output_ty)) = target else { throw unsupported(item.span) }
+            binding = present(Binding.Await(poll_fn, fut_id))
+            present(ValueType.from_data(output_ty))
         },
         _ => { throw unsupported(item.span) }
     }
@@ -9517,7 +9634,10 @@ fn call_expression<region r>(read context: Context<region r>, mut body: Body, it
                         !place.path.root.parameter && body.receiver_loan_locals.contains(place.path.root.index)
                     } else { false }
                     let inherent = if bound.is_none() {
-                        try inherent_instance_target(context, InherentOwner.Product(product), member)
+                        if let present(info) = context.declarations[product.module_index].coroutines.get(product.index),
+                            spelling == b"poll" {
+                            present(info.0)
+                        } else { try inherent_instance_target(context, InherentOwner.Product(product), member) }
                     } else { bound }
                     let whole_receiver = if let present(place) = placed.as_view() { place.path.fields.is_empty() }
                         else { context.owns_value(input) }
@@ -10394,7 +10514,8 @@ fn collect(read sources: List<SourceModule>, index: usize, mut constants: List<C
         take enumerations, take aliases, take type_names, Map<u32, usize>(), List<CallableSignature>(), take names, take constant_names,
         take parameters, Map<List<u8>, Imported>(), take imports, take macros, take interface_table, take implementations,
         take nominal_implementations, take inherent_extensions, Map<(bool, usize, List<u8>), FunctionDeclaration>(),
-        Map<usize, FunctionDeclaration>(), Map<usize, (interfaces.InterfaceId, usize)>())
+        Map<usize, FunctionDeclaration>(), Map<usize, (interfaces.InterfaceId, usize)>(),
+        Map<usize, (FunctionId, EnumId, DataType)>(), Map<usize, AsyncKind>())
 }
 
 fn macro_binding(read declarations: List<Declarations>, scope: usize, read spelling: List<u8>): MacroLink? {
@@ -10639,7 +10760,7 @@ fn resolve_imports(read sources: List<SourceModule>, mut declarations: List<Decl
 }
 
 fn check_body<region r>(read context: Context<region r>, root: NodeId, expected: ValueType,
-    required_constant: bool, unsafe_context: bool): CheckedDefinition throws CheckError {
+    required_constant: bool, unsafe_context: bool, asynchronous: bool = false): CheckedDefinition throws CheckError {
     let parsed = read context.source.syntax
     let result_source = if required_constant { none }
         else { context.declarations[context.owner.module_index].functions[context.owner.index].result_source }
@@ -10696,7 +10817,7 @@ fn check_body<region r>(read context: Context<region r>, root: NodeId, expected:
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
         List<LoopScope>(), none, 0usize, required_constant, unsafe_context, node(parsed, root).kind.is(NodeKind.DefaultValue),
         LoanIndex.new(), none, Set<usize>(), none, Map<u32, List<usize>>(), Map<u32, MutArgument>(),
-        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), false, none)
+        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), false, none, asynchronous)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
     let result = match take capture expression(context, mut body, root, true, expected.is_byte_view(), false, present(expected)) {
@@ -13725,7 +13846,7 @@ fn register_constructor(read bytes: [u8], read parsed: Parsed, has_parent: bool,
 }
 
 fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<Declarations>,
-    read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
+    mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>): Unit throws CheckError {
     try resolve_interface_contracts(sources, mut declarations, layouts, mounts, libraries)
     try resolve_superinterfaces(sources, mut declarations, mounts, libraries)
@@ -13979,6 +14100,12 @@ fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<D
         var functions = with_capacity<Function>(headers.len())
         var definitions = with_capacity<usize?>(headers.len())
         var parameter_owners = with_capacity<usize>(headers.len())
+        var new_enums = List<Enumeration>()
+        var new_products = List<ProductHeader>()
+        var new_coroutines = List<(usize, (FunctionId, EnumId, DataType))>()
+        var new_async = List<(usize, AsyncKind)>()
+        let base_enum_count = declarations[module_index].enumerations.len()
+        let base_product_count = declarations[module_index].products.len()
         for index in 0usize..headers.len() {
             let header = read headers[index]
             if header.generics.is_present() {
@@ -14276,9 +14403,75 @@ fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<D
                 present(resolved)
             } else { none }
             let symbol = if let present(name) = header.c_symbol.as_view() { present(name.duplicate()) } else { none }
+            if header.asynchronous {
+                let output_ty = if let present(err) = error {
+                    let present(ok) = result.effect_payload() else { throw unsupported(annotation.span) }
+                    let present(err_payload) = err.effect_payload() else { throw unsupported(annotation.span) }
+                    DataType.Outcome(OutcomeType(ok, err_payload))
+                } else { result }
+                let output_owned = match output_ty {
+                    DataType.Product(p) => !declarations[p.module_index].products[p.index].copyable,
+                    DataType.Enumeration(e) => !declarations[e.module_index].enumerations[e.index].copyable,
+                    DataType.Outcome(o) => {
+                        let ok_own = match o.ok {
+                            EffectPayload.Product(p) => !declarations[p.module_index].products[p.index].copyable,
+                            EffectPayload.Enumeration(e) => !declarations[e.module_index].enumerations[e.index].copyable,
+                            _ => false
+                        }
+                        let err_own = match o.err {
+                            EffectPayload.Product(p) => !declarations[p.module_index].products[p.index].copyable,
+                            EffectPayload.Enumeration(e) => !declarations[e.module_index].enumerations[e.index].copyable,
+                            _ => false
+                        }
+                        ok_own || err_own
+                    },
+                    _ => false
+                }
+                let poll_enum = EnumId(module_index, base_enum_count + new_enums.len())
+                var poll_variants = List<EnumVariant>()
+                poll_variants.push(EnumVariant(b"Ready".to_vec(), 0u128, IndexRange(0u32, 0u32), alloc.vec.from_array([output_ty])))
+                poll_variants.push(EnumVariant(b"Pending".to_vec(), 1u128, IndexRange(0u32, 0u32), List<DataType>()))
+                var poll_indices = Map<List<u8>, usize>()
+                let _ = poll_indices.insert(b"Ready".to_vec(), 0usize)
+                let _ = poll_indices.insert(b"Pending".to_vec(), 1usize)
+                new_enums.push(Enumeration(header.declaration, b"Poll".to_vec(),
+                    take poll_variants, EnumRepresentation.Native, !output_owned, ModuleVisibility.Public,
+                    take poll_indices, true, present(ObjectLayout(16u64, 8u64)), true,
+                    Map<List<u8>, usize>(), none, List<ProductParameter>(), none))
+                let coro_product = ProductId(module_index, base_product_count + new_products.len())
+                let coro_fields = alloc.vec.from_array([ProductField(b"state".to_vec(), FieldType.Scalar(Scalar.I32), 0u64, false, header.declaration)])
+                new_products.push(ProductHeader(header.declaration, b"Coroutine".to_vec(),
+                    node(parsed, header.declaration), Map<List<u8>, usize>(), List<ProductParameter>(),
+                    none, none, false, false, ModuleVisibility.Private, none, none, 0u8))
+                layouts[module_index].push(ProductState(take coro_fields, present(ObjectLayout(8u64, 8u64)), true, false, true, none))
+                let ctor_index = functions.len()
+                let poll_index = ctor_index + 1usize
+                var body_params = with_capacity<DataType>(parameters.len())
+                for p in parameters.as_slice() { body_params.push(p) }
+                functions.push(Function(header.declaration, header.body, DataType.Product(coro_product), take parameters,
+                    header.visibility.exported(), 0usize, header.inline_hint, header.unsafe_call, header.track_caller,
+                    none, none, none, none, List<usize>()))
+                let owner_index = parameter_owners[parameter_owners.len() - 1usize]
+                parameter_owners.push(owner_index)
+                functions.push(Function(header.declaration, header.body, DataType.Enumeration(poll_enum),
+                    alloc.vec.from_array([DataType.ProductPlace(coro_product)]), false, 0usize, InlineHint.Default,
+                    header.unsafe_call, false, none, none, none, none, List<usize>()))
+                let poll_id = FunctionId(module_index, poll_index)
+                let coro_key = coro_product.index
+                new_coroutines.push((coro_key, (poll_id, poll_enum, output_ty)))
+                let ctor_coro = coro_product
+                let poll_coro = coro_product
+                new_async.push((ctor_index, AsyncKind.Constructor(ctor_coro, poll_id)))
+                new_async.push((poll_index, AsyncKind.Poll(poll_coro, poll_enum, error, take body_params, result)))
+                continue
+            }
             functions.push(Function(header.declaration, header.body, result, take parameters, header.visibility.exported(), 0usize,
                 header.inline_hint, header.unsafe_call, header.track_caller, take symbol, error, none, result_source, take format_parameters))
         }
+        for item in take new_enums { declarations[module_index].enumerations.push(take item) }
+        for item in take new_products { declarations[module_index].products.push(take item) }
+        for (key, value) in take new_coroutines { let _ = declarations[module_index].coroutines.insert(key, value) }
+        for (key, value) in take new_async { let _ = declarations[module_index].async_functions.insert(key, take value) }
         let implementations = core.mem.replace(mut declarations[module_index].implementations, List<interfaces.Implementation>())
         var parameters = core.mem.replace(mut declarations[module_index].parameters, List<Map<List<u8>, usize>>())
         let first_implementation = parameters.len()
@@ -14868,7 +15061,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
     var applications = try collect_product_applications(sources, mut declarations, mounts, libraries, constant_items)
     collect_callable_types(sources, mut declarations, mounts, libraries)
     var product_states = try layout_products(sources, mut declarations, mounts, libraries)
-    try resolve_signatures(sources, mut declarations, product_states, mounts, libraries)
+    try resolve_signatures(sources, mut declarations, mut product_states, mounts, libraries)
     try resolve_defaults(sources, mut declarations)
     try check_foreign_symbols(sources, declarations)
     for owner in 0usize..sources.len() {
@@ -14957,7 +15150,10 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         let owner = id.module_index
         let checked = {
             let function = read declarations[owner].functions[id.index]
-            if function.is_c_import() {
+            let is_async_ctor = if let present(kind) = declarations[owner].async_functions.get(id.index) {
+                match kind { AsyncKind.Constructor(_, _) => true, _ => false }
+            } else { false }
+            if function.is_c_import() || is_async_ctor {
                 CheckedDefinition.Body(
                     BodyFacts(0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()),
                     0usize, List<Specialization>())
@@ -14965,10 +15161,18 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                 let context = Context(source_file(sources, owner), read sources, id, read declarations,
                     read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
                     arguments.as_slice(), read applications.tuples)
-                let expected = if function.result_source.is_none(), let DataType.ProductPlace(_) = function.result {
-                    ValueType.Concrete(Scalar.Unit)
-                } else { ValueType.from_result(function.result) }
-                try check_body(context, function.body, expected, false, function.unsafe_call)
+                let (expected, asynchronous) = if let present(kind) = declarations[owner].async_functions.get(id.index) {
+                    match kind {
+                        AsyncKind.Poll(_, _, _, _, body_result) => (ValueType.from_result(body_result), true),
+                        _ => (ValueType.Concrete(Scalar.Unit), false)
+                    }
+                } else {
+                    let expected = if function.result_source.is_none(), let DataType.ProductPlace(_) = function.result {
+                        ValueType.Concrete(Scalar.Unit)
+                    } else { ValueType.from_result(function.result) }
+                    (expected, false)
+                }
+                try check_body(context, function.body, expected, false, function.unsafe_call, asynchronous)
             }
         }
         let (facts, count, requests) = match take checked {
@@ -15086,7 +15290,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
             core.mem.replace(mut statics, List<(mettle_types.StaticInitializer, Span)>())
         } else { List<(mettle_types.StaticInitializer, Span)>() }
         result.push(CheckedModule(take arrays, take storage, take scope.callables, take functions, take products, take scope.enumerations,
-            take scope_bodies, if result.is_empty() { entry } else { none }))
+            take scope_bodies, take scope.async_functions, if result.is_empty() { entry } else { none }))
     }
     result
 }

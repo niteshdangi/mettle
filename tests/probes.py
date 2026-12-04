@@ -5392,6 +5392,87 @@ fn main(): i32 {
                     result = run([str(output)], 42)
                     assert result.stdout == "A", result.stdout
             evidence["cases"].append({"name": "build-native-try-outcome"})
+        if selected("build-native-async-await"):
+            path = source("build-native-async-await", """\
+extern "C" { unsafe fn putchar(value: i32): i32; }
+copy enum Poll<T> { Ready(T); Pending }
+type Count { left: i32 }
+extend Count {
+    mut fn poll(): Poll<i32> {
+        if self.left == 0 { Poll.Ready(10) } else {
+            self.left = self.left - 1
+            Poll.Pending
+        }
+    }
+}
+async fn add(a: i32, b: i32): i32 {
+    let base = 5
+    var acc = a
+    let x = await Count(2)
+    acc = acc + x + base
+    let y = await Count(1)
+    acc + y + b
+}
+async fn nested(): i32 {
+    let v = await add(1, 2)
+    v + 14
+}
+async fn lazy_log(ch: i32): i32 {
+    let _ = unsafe { putchar(ch) }
+    7
+}
+async fn checked_async(fail: bool): i32 throws i32 {
+    let x = await Count(1)
+    if fail { throw 9 }
+    x + 3
+}
+fn main(): i32 {
+    var f = nested()
+    var pending = 0
+    var result = 0
+    while true {
+        match f.poll() {
+            Poll.Ready(v) => { result = v; break },
+            Poll.Pending => { pending = pending + 1 }
+        }
+    }
+    var lazy = lazy_log(66)
+    let _ = unsafe { putchar(65) }
+    let b = match lazy.poll() {
+        Poll.Ready(v) => v,
+        Poll.Pending => 0
+    }
+    var ok_f = checked_async(false)
+    var ok_val = 0
+    while true {
+        match ok_f.poll() {
+            Poll.Ready(out) => {
+                ok_val = match out { success(v) => v, failure(_) => 0 }
+                break
+            },
+            Poll.Pending => {}
+        }
+    }
+    var err_f = checked_async(true)
+    var err_val = 0
+    while true {
+        match err_f.poll() {
+            Poll.Ready(out) => {
+                err_val = match out { success(_) => 0, failure(e) => e }
+                break
+            },
+            Poll.Pending => {}
+        }
+    }
+    if result == 42 && pending == 3 && b == 7 && ok_val == 13 && err_val == 9 { 42 } else { 1 }
+}
+""")
+            output = directory / "native-async-await"
+            for profile in ("debug", "release"):
+                run([native, "build", str(path), "--profile", profile, "-o", str(output)], env=llvm_env)
+                result = run([str(output)], 42)
+                assert result.stdout == "AB", result.stdout
+            evidence["cases"].append({"name": "build-native-async-await"})
         if selected("build-native-abort"):
             helper = ("fn abort(): Never { core.intrinsics.abort() }\n"
                       "fn forward(_code: i32): Never { abort() }\n"
