@@ -178,7 +178,7 @@ copy enum SpecializedEffect { Plain, ConsumingReceiver, Propagate(DataType), Cap
 type Specialization { call: NodeId; declaration: FunctionDeclaration; arguments: SpecializationArguments; effect: SpecializedEffect }
 type DefinitionWork { id: FunctionId; arguments: List<GenericArgument> }
 copy type BinaryProductDemand { origin: ProductId; first: ProductId; second: ProductId; span: Span }
-copy enum TupleComponent { Pointee(Pointee), Outcome(OutcomeType) }
+copy enum TupleComponent { Pointee(Pointee), Outcome(OutcomeType), Optional(mettle_types.CopyPayload), Pointer(PointerAccess, Pointee) }
 
 extend TupleComponent {
     fn append_key(mut key: List<(usize, usize, usize)>): Unit {
@@ -188,6 +188,17 @@ extend TupleComponent {
                 key.push((9usize, 0usize, 0usize))
                 key.push(outcome.ok.identity_key())
                 key.push(outcome.err.identity_key())
+            },
+            TupleComponent.Optional(payload) => {
+                key.push((10usize, 0usize, 0usize))
+                key.push(match payload {
+                    mettle_types.CopyPayload.Scalar(scalar) => Pointee.Scalar(scalar).identity_key(),
+                    mettle_types.CopyPayload.Product(product) => Pointee.Product(product).identity_key(),
+                    mettle_types.CopyPayload.Enumeration(id) => Pointee.Enumeration(id).identity_key()
+                })
+            },
+            TupleComponent.Pointer(access, pointee) => {
+                key.push(pointee.identity_key(if let PointerAccess.Mut = access { 11usize } else { 14usize }))
             }
         }
     }
@@ -197,7 +208,9 @@ extend TupleComponent {
             TupleComponent.Pointee(Pointee.Scalar(scalar)) => ValueType.Concrete(scalar),
             TupleComponent.Pointee(Pointee.Product(product)) => ValueType.Product(product),
             TupleComponent.Pointee(Pointee.Enumeration(id)) => ValueType.Enumeration(id),
-            TupleComponent.Outcome(outcome) => ValueType.Outcome(outcome)
+            TupleComponent.Outcome(outcome) => ValueType.Outcome(outcome),
+            TupleComponent.Optional(payload) => ValueType.Optional(payload),
+            TupleComponent.Pointer(access, pointee) => ValueType.Pointer(mettle_types.ThinPointer(access, pointee))
         }
     }
 }
@@ -2375,23 +2388,26 @@ fn resolve_application_fields(read sources: List<SourceModule>, mut declarations
                 TypeIdentity.Named(Pointee.Scalar(scalar)) => FieldType.Scalar(scalar),
                 TypeIdentity.Named(Pointee.Product(product)) => FieldType.Product(product),
                 TypeIdentity.Named(Pointee.Enumeration(enumeration)) => FieldType.Enumeration(enumeration),
+                TypeIdentity.Optional(pointee) => FieldType.Optional(try copy_payload_from_pointee(pointee, application.span)),
+                TypeIdentity.Pointer(access, pointee) => FieldType.ThinPointer(access, pointee),
                 TypeIdentity.Slice(_) | TypeIdentity.Text => FieldType.Scalar(Scalar.Unit)
             }
         } else { FieldType.Scalar(Scalar.Unit) }
         fields.push(ProductField(b"value".to_vec(), payload, 0u64, false, header.declaration))
         if header.name.as_slice() == b"MaybeUninit" && !application.arguments.is_empty() {
             let copyable = match application.arguments[0usize] {
-                TypeIdentity.Named(Pointee.Scalar(_)) => true,
-                TypeIdentity.Named(Pointee.Product(product)) => {
+                TypeIdentity.Named(Pointee.Scalar(_)) | TypeIdentity.Pointer(_, _) => true,
+                TypeIdentity.Named(Pointee.Product(product)) | TypeIdentity.Optional(Pointee.Product(product)) => {
                     let base = declarations[product.module_index].products.len()
                     if product.index < base { declarations[product.module_index].products[product.index].copyable }
                     else { applications.pending[product.module_index][product.index - base].copyable }
                 },
-                TypeIdentity.Named(Pointee.Enumeration(enumeration)) => {
+                TypeIdentity.Named(Pointee.Enumeration(enumeration)) | TypeIdentity.Optional(Pointee.Enumeration(enumeration)) => {
                     let base = declarations[enumeration.module_index].enumerations.len()
                     if enumeration.index < base { declarations[enumeration.module_index].enumerations[enumeration.index].copyable }
                     else { applications.enum_pending[enumeration.module_index][enumeration.index - base].copyable }
                 },
+                TypeIdentity.Optional(Pointee.Scalar(_)) => true,
                 TypeIdentity.Slice(_) | TypeIdentity.Text => false
             }
             applications.pending[owner][slot].copyable = copyable
@@ -2416,8 +2432,10 @@ fn resolve_application_fields(read sources: List<SourceModule>, mut declarations
             if let present(argument) = substitutions.get(spelling.to_vec()) {
                 match *argument {
                     TypeIdentity.Slice(_) | TypeIdentity.Text => FieldType.ByteSlicePointer(access),
-                    TypeIdentity.Named(pointee) => FieldType.ThinPointer(access, pointee)
+                    TypeIdentity.Named(pointee) | TypeIdentity.Optional(pointee) | TypeIdentity.Pointer(_, pointee) => FieldType.ThinPointer(access, pointee)
                 }
+            } else if target.kind.is(NodeKind.TypeSlice) {
+                FieldType.ByteSlicePointer(access)
             } else {
                 let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
                     substitutions, TypeWork.Target(owner, target, TypeBindings.Outer, depth + 1usize, false))
@@ -2425,17 +2443,38 @@ fn resolve_application_fields(read sources: List<SourceModule>, mut declarations
             }
         } else if annotation.kind.is(NodeKind.TypeOptional) {
             let inner = node(definition.syntax, child(definition.syntax, annotation, 0u32))
-            match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
-                substitutions, TypeWork.Target(owner, inner, TypeBindings.Outer, depth + 1usize, false)) {
-                Pointee.Scalar(Scalar.Never) => { throw unsupported(inner.span) },
-                Pointee.Scalar(scalar) => FieldType.Optional(mettle_types.CopyPayload.Scalar(scalar)),
-                Pointee.Product(product) => FieldType.Optional(mettle_types.CopyPayload.Product(product)),
-                Pointee.Enumeration(enumeration) => FieldType.Optional(mettle_types.CopyPayload.Enumeration(enumeration))
+            if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32,
+                let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, inner, 0u32))))) {
+                match *argument {
+                    TypeIdentity.Named(pointee) | TypeIdentity.Optional(pointee) => FieldType.Optional(try copy_payload_from_pointee(pointee, inner.span)),
+                    TypeIdentity.Pointer(access, pointee) => FieldType.ThinPointer(access, pointee),
+                    TypeIdentity.Slice(_) | TypeIdentity.Text => { throw unsupported(inner.span) }
+                }
+            } else {
+                match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
+                    substitutions, TypeWork.Target(owner, inner, TypeBindings.Outer, depth + 1usize, false)) {
+                    Pointee.Scalar(Scalar.Never) => { throw unsupported(inner.span) },
+                    Pointee.Scalar(scalar) => FieldType.Optional(mettle_types.CopyPayload.Scalar(scalar)),
+                    Pointee.Product(product) => FieldType.Optional(mettle_types.CopyPayload.Product(product)),
+                    Pointee.Enumeration(enumeration) => FieldType.Optional(mettle_types.CopyPayload.Enumeration(enumeration))
+                }
             }
+        } else if annotation.kind.is(NodeKind.TypeArray) {
+            FieldType.Array(try scalar_array_annotation(definition.bytes.as_slice(), definition.syntax, annotation))
         } else if annotation.kind.is(NodeKind.TypeCallable) {
             FieldType.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8))
         } else if let present(scalar) = try atomic_scalar_field(sources, declarations, mounts[sources[owner].package_index], libraries, owner, annotation) {
             FieldType.Scalar(scalar)
+        } else if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32,
+            let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, annotation, 0u32))))) {
+            match *argument {
+                TypeIdentity.Named(Pointee.Scalar(scalar)) => FieldType.Scalar(scalar),
+                TypeIdentity.Named(Pointee.Product(product)) => FieldType.Product(product),
+                TypeIdentity.Named(Pointee.Enumeration(enumeration)) => FieldType.Enumeration(enumeration),
+                TypeIdentity.Optional(pointee) => FieldType.Optional(try copy_payload_from_pointee(pointee, annotation.span)),
+                TypeIdentity.Pointer(access, pointee) => FieldType.ThinPointer(access, pointee),
+                TypeIdentity.Slice(_) | TypeIdentity.Text => { throw unsupported(annotation.span) }
+            }
         } else {
             match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
                 substitutions, TypeWork.Target(owner, annotation, TypeBindings.Outer, depth + 1usize, false)) {
@@ -2473,8 +2512,7 @@ fn collect_application_roots(read sources: List<SourceModule>, mut declarations:
                 let child_node = node(parsed, parsed.children[pos as usize])
                 if child_node.kind.is(NodeKind.TypeBorrow) || child_node.kind.is(NodeKind.TypeSources) ||
                     child_node.kind.is(NodeKind.TypeErased) || child_node.kind.is(NodeKind.TypePinned) ||
-                    child_node.kind.is(NodeKind.TypeOptional) || child_node.kind.is(NodeKind.TypePointer) ||
-                    child_node.kind.is(NodeKind.TypeSlice) || child_node.kind.is(NodeKind.TypeTuple) {
+                    child_node.kind.is(NodeKind.TypeSlice) {
                     deferred = true
                     break
                 }
@@ -4352,7 +4390,7 @@ fn bind_generic_pattern<region r>(read context: Context<region r>, mut moved: Ge
             TupleComponent.Pointee(Pointee.Scalar(scalar)) => GenericType.Scalar(scalar),
             TupleComponent.Pointee(Pointee.Product(product)) => GenericType.Product(product),
             TupleComponent.Pointee(Pointee.Enumeration(id)) => GenericType.Enumeration(id),
-            TupleComponent.Outcome(_) => { throw unsupported(leaf.span) }
+            TupleComponent.Outcome(_) | TupleComponent.Optional(_) | TupleComponent.Pointer(_, _) => { throw unsupported(leaf.span) }
         }
         moved.bind(try name(context.source.bytes.as_slice(), parsed, leaf), ty)
     }
@@ -5738,6 +5776,8 @@ fn specialize_tuple_result<region r>(read context: Context<region r>, mut body: 
                 TupleComponent.Pointee(Pointee.Enumeration(id))
             },
             present(DataType.Outcome(outcome)) => TupleComponent.Outcome(outcome),
+            present(DataType.Optional(payload)) => TupleComponent.Optional(payload),
+            present(DataType.Pointer(pointer)) => TupleComponent.Pointer(pointer.access, pointer.pointee),
             _ => { throw unsupported(component.span) }
         }
         components.push(ty)
@@ -6812,6 +6852,8 @@ fn collect_tuple_pattern<region r>(read context: Context<region r>, id: NodeId, 
             FieldType.Product(product) => TupleComponent.Pointee(Pointee.Product(product)),
             FieldType.Enumeration(enum_id) => TupleComponent.Pointee(Pointee.Enumeration(enum_id)),
             FieldType.Outcome(outcome) => TupleComponent.Outcome(outcome),
+            FieldType.Optional(payload) => TupleComponent.Optional(payload),
+            FieldType.ThinPointer(access, pointee) => TupleComponent.Pointer(access, pointee),
             _ => { throw unsupported(node(parsed, element).span) }
         }
         try collect_tuple_pattern(context, element, value, mut entries, mut names)
@@ -12079,8 +12121,8 @@ fn effect_payload_read_eligible(payload: EffectPayload, read states: List<List<P
 copy enum TypeWork {
     EnterAlias(AliasId, usize), LeaveAlias(AliasId),
     Target(usize, SyntaxNode, TypeBindings, usize, bool), Tuple(usize, SyntaxNode),
-    PushTuplePointee, FinishTupleOutcome(Span, bool, bool),
-    Argument(ApplicationFrame), Bind(ApplicationFrame, TypeIdentity?), RefCell(usize)
+    PushTuplePointee, PushTupleOptional(Span), PushTuplePointer(PointerAccess), FinishTupleOutcome(Span, bool, bool),
+    Argument(ApplicationFrame), Bind(ApplicationFrame, TypeIdentity?), BindOptional(ApplicationFrame), BindPointer(ApplicationFrame, PointerAccess), RefCell(usize)
 }
 
 fn tuple_field_name(index: usize): List<u8> {
@@ -12120,6 +12162,15 @@ fn effect_payload_copyable(read declarations: List<Declarations>, read applicati
     }
 }
 
+fn copy_payload_from_pointee(value: Pointee, span: Span): mettle_types.CopyPayload throws CheckError {
+    match value {
+        Pointee.Scalar(Scalar.Never) => { throw unsupported(span) },
+        Pointee.Scalar(scalar) => mettle_types.CopyPayload.Scalar(scalar),
+        Pointee.Product(id) => mettle_types.CopyPayload.Product(id),
+        Pointee.Enumeration(id) => mettle_types.CopyPayload.Enumeration(id)
+    }
+}
+
 fn effect_payload_from_pointee(value: Pointee, optional: bool, span: Span): EffectPayload throws CheckError {
     match value {
         Pointee.Scalar(Scalar.Never) => { throw unsupported(span) },
@@ -12149,7 +12200,7 @@ fn intern_tuple(read declarations: List<Declarations>, mut applications: Product
                 let base = declarations[id.module_index].products.len()
                 let header = if id.index < base { read declarations[id.module_index].products[id.index] }
                     else { read applications.pending[id.module_index][id.index - base] }
-                if header.members.kind.is(NodeKind.TypeTuple) || !header.regions.is_empty() {
+                if !header.regions.is_empty() {
                     throw unsupported(node(parsed, child(parsed, tuple, index as u32)).span)
                 }
                 name.extend_from_slice(header.name.as_slice())
@@ -12170,6 +12221,27 @@ fn intern_tuple(read declarations: List<Declarations>, mut applications: Product
                     effect_payload_copyable(declarations, applications, outcome.ok) &&
                     effect_payload_copyable(declarations, applications, outcome.err)
                 FieldType.Outcome(outcome)
+            },
+            TupleComponent.Optional(payload) => {
+                name.extend_from_slice(b"Optional")
+                copyable = copyable && match payload {
+                    mettle_types.CopyPayload.Scalar(_) => true,
+                    mettle_types.CopyPayload.Product(id) => {
+                        let base = declarations[id.module_index].products.len()
+                        if id.index < base { declarations[id.module_index].products[id.index].copyable }
+                        else { applications.pending[id.module_index][id.index - base].copyable }
+                    },
+                    mettle_types.CopyPayload.Enumeration(id) => {
+                        let base = declarations[id.module_index].enumerations.len()
+                        if id.index < base { declarations[id.module_index].enumerations[id.index].copyable }
+                        else { applications.enum_pending[id.module_index][id.index - base].copyable }
+                    }
+                }
+                FieldType.Optional(payload)
+            },
+            TupleComponent.Pointer(access, pointee) => {
+                name.extend_from_slice(b"ptr")
+                FieldType.ThinPointer(access, pointee)
             }
         }
         fields.push(ProductField(tuple_field_name(index), field, 0u64, true,
@@ -12221,9 +12293,9 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
                 if let present((core, payload)) = try ref_cell_application(sources, declarations, package_mounts, libraries, scope, annotation) {
                     work.push(TypeWork.RefCell(core))
                     work.push(TypeWork.Target(scope, payload, bindings, depth, alias_rhs))
-                } else if annotation.kind.is(NodeKind.TypeGroup) && alias_rhs {
-                    work.push(TypeWork.Target(scope, node(parsed, child(parsed, annotation, 0u32)), bindings, depth, true))
-                } else if annotation.kind.is(NodeKind.TypeTuple) && alias_rhs {
+                } else if annotation.kind.is(NodeKind.TypeGroup) {
+                    work.push(TypeWork.Target(scope, node(parsed, child(parsed, annotation, 0u32)), bindings, depth, alias_rhs))
+                } else if annotation.kind.is(NodeKind.TypeTuple) {
                     work.push(TypeWork.Tuple(scope, annotation))
                     var position = annotation.children.end
                     while position > annotation.children.begin {
@@ -12241,6 +12313,19 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
                             work.push(TypeWork.FinishTupleOutcome(member.span, ok_opt, err_opt))
                             work.push(TypeWork.Target(scope, err_target, bindings, depth, true))
                             work.push(TypeWork.Target(scope, ok_target, bindings, depth, true))
+                        } else if member.kind.is(NodeKind.TypeOptional) {
+                            let inner = node(parsed, child(parsed, member, 0u32))
+                            work.push(TypeWork.PushTupleOptional(member.span))
+                            work.push(TypeWork.Target(scope, inner, bindings, depth, true))
+                        } else if member.kind.is(NodeKind.TypePointer) {
+                            let access = try thin_pointer_access(source.bytes.as_slice(), parsed, member)
+                            let pointee = node(parsed, child(parsed, member, 0u32))
+                            work.push(TypeWork.PushTuplePointer(access))
+                            if pointee.kind.is(NodeKind.TypeSlice) {
+                                values.push(Pointee.Scalar(Scalar.U8))
+                            } else {
+                                work.push(TypeWork.Target(scope, pointee, bindings, depth, true))
+                            }
                         } else {
                             work.push(TypeWork.PushTuplePointee)
                             work.push(TypeWork.Target(scope, member, bindings, depth, true))
@@ -12317,6 +12402,14 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
                 let value = values.pop().or_panic()
                 tuple_components.push(TupleComponent.Pointee(value))
             },
+            TypeWork.PushTupleOptional(span) => {
+                let value = values.pop().or_panic()
+                tuple_components.push(TupleComponent.Optional(try copy_payload_from_pointee(value, span)))
+            },
+            TypeWork.PushTuplePointer(access) => {
+                let value = values.pop().or_panic()
+                tuple_components.push(TupleComponent.Pointer(access, value))
+            },
             TypeWork.FinishTupleOutcome(span, ok_opt, err_opt) => {
                 let err_pointee = values.pop().or_panic()
                 let ok_pointee = values.pop().or_panic()
@@ -12374,6 +12467,21 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
                                 throw CheckError(CheckPhase.Type, actual.span, "generic type argument must be sized")
                             }
                             work.push(TypeWork.Bind(frame, present(TypeIdentity.Text)))
+                        } else if actual.kind.is(NodeKind.TypeOptional) {
+                            let inner = node(parsed, child(parsed, actual, 0u32))
+                            work.push(TypeWork.BindOptional(frame))
+                            work.push(TypeWork.Target(frame.scope, inner, frame.bindings, frame.depth + 1usize, frame.alias_rhs))
+                        } else if actual.kind.is(NodeKind.TypePointer) {
+                            let access = try thin_pointer_access(source.bytes.as_slice(), parsed, actual)
+                            let pointee = node(parsed, child(parsed, actual, 0u32))
+                            if pointee.kind.is(NodeKind.TypeSlice) {
+                                work.push(TypeWork.Bind(frame, present(TypeIdentity.Pointer(access, Pointee.Scalar(Scalar.U8)))))
+                            } else {
+                                work.push(TypeWork.BindPointer(frame, access))
+                                work.push(TypeWork.Target(frame.scope, pointee, frame.bindings, frame.depth + 1usize, frame.alias_rhs))
+                            }
+                        } else if actual.kind.is(NodeKind.TypeCallable) {
+                            work.push(TypeWork.Bind(frame, present(TypeIdentity.Pointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8)))))
                         } else {
                             work.push(TypeWork.Bind(frame, none))
                             work.push(TypeWork.Target(frame.scope, actual, frame.bindings, frame.depth + 1usize, frame.alias_rhs))
@@ -12390,6 +12498,34 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
             },
             TypeWork.Bind(frame, resolved) => {
                 let argument = if let present(value) = resolved { value } else { TypeIdentity.Named(values.pop().or_panic()) }
+                let stored = argument
+                let parameter = if frame.is_enum {
+                    read declarations[frame.origin.module_index].enumerations[frame.origin.index].parameters[frame.index]
+                } else {
+                    read declarations[frame.origin.module_index].products[frame.origin.index].parameters[frame.index]
+                }
+                environments[frame.environment].arguments.push(argument)
+                let _ = environments[frame.environment].substitutions.insert(parameter.name.as_slice().to_vec(), take stored)
+                var next = frame
+                next.index += 1usize
+                work.push(TypeWork.Argument(next))
+            },
+            TypeWork.BindOptional(frame) => {
+                let argument = TypeIdentity.Optional(values.pop().or_panic())
+                let stored = argument
+                let parameter = if frame.is_enum {
+                    read declarations[frame.origin.module_index].enumerations[frame.origin.index].parameters[frame.index]
+                } else {
+                    read declarations[frame.origin.module_index].products[frame.origin.index].parameters[frame.index]
+                }
+                environments[frame.environment].arguments.push(argument)
+                let _ = environments[frame.environment].substitutions.insert(parameter.name.as_slice().to_vec(), take stored)
+                var next = frame
+                next.index += 1usize
+                work.push(TypeWork.Argument(next))
+            },
+            TypeWork.BindPointer(frame, access) => {
+                let argument = TypeIdentity.Pointer(access, values.pop().or_panic())
                 let stored = argument
                 let parameter = if frame.is_enum {
                     read declarations[frame.origin.module_index].enumerations[frame.origin.index].parameters[frame.index]

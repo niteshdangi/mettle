@@ -571,13 +571,15 @@ extend Pointee {
     }
 }
 
-pub copy enum TypeIdentity { Named(Pointee), Text, Slice(Pointee) }
+pub copy enum TypeIdentity { Named(Pointee), Text, Slice(Pointee), Optional(Pointee), Pointer(PointerAccess, Pointee) }
 extend TypeIdentity {
     pub fn key(): (usize, usize, usize) {
         match self {
             TypeIdentity.Named(value) => value.identity_key(),
             TypeIdentity.Slice(value) => value.identity_key(3usize),
-            TypeIdentity.Text => (6usize, 0usize, 0usize)
+            TypeIdentity.Text => (6usize, 0usize, 0usize),
+            TypeIdentity.Optional(value) => value.identity_key(7usize),
+            TypeIdentity.Pointer(access, value) => value.identity_key(if let PointerAccess.Mut = access { 10usize } else { 13usize })
         }
     }
 }
