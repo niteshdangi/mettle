@@ -1910,7 +1910,6 @@ fn product_field_type(read sources: List<SourceModule>, read declarations: List<
             Pointee.Enumeration(target) => {
                 let header = read declarations[target.module_index].enumerations[target.index]
                 if owner_copy && !header.copyable { throw CheckError(CheckPhase.Type, inner.span, "Optional field payload is not Copy") }
-                if header.representation.tag().is_none() || header.has_payloads { throw unsupported(inner.span) }
                 mettle_types.CopyPayload.Enumeration(target)
             }
         }
@@ -1919,19 +1918,29 @@ fn product_field_type(read sources: List<SourceModule>, read declarations: List<
     if let present((pointee, origin)) = try sourced_borrow(bytes, parsed, annotation, b"mut") {
         let present(owner) = self_type else { throw unsupported(annotation.span) }
         let header = read declarations[owner.module_index].products[owner.index]
-        if !byte_slice_annotation(bytes, parsed, pointee) || header.regions.len() != 1usize {
-            throw unsupported(annotation.span)
-        }
         if !header.regions.contains_key(try name(bytes, parsed, origin)) {
             throw CheckError(CheckPhase.Region, origin.span, "unknown region or view source")
         }
         if header.copyable {
             throw CheckError(CheckPhase.Type, annotation.span, "a Copy product cannot store an exclusive view")
         }
-        if header.c_layout || header.members.children.end - header.members.children.begin != 1u32 {
-            throw unsupported(annotation.span)
+        if byte_slice_annotation(bytes, parsed, pointee) && header.regions.len() == 1usize &&
+            !header.c_layout && header.members.children.end - header.members.children.begin == 1u32 {
+            return FieldType.MutableRegionBytes
         }
-        return FieldType.MutableRegionBytes
+        if pointee.kind.is(NodeKind.TypeSlice) || pointee.kind.is(NodeKind.TypeErased) {
+            return FieldType.ByteSlicePointer(PointerAccess.Mut)
+        }
+        if pointee.kind.is(NodeKind.TypeName),
+            let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, from, pointee) {
+            return FieldType.ByteSlicePointer(PointerAccess.Mut)
+        }
+        if pointee.kind.is(NodeKind.TypeApply),
+            declarations[from].product_applications.get(pointee.span.begin).is_none() &&
+            declarations[from].enum_applications.get(pointee.span.begin).is_none() {
+            return FieldType.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8))
+        }
+        return FieldType.ThinPointer(PointerAccess.Mut, try product_pointee(sources, declarations, mounts, libraries, from, self_type, pointee))
     }
     if let present((pointee, origin)) = try sourced_borrow(bytes, parsed, annotation, b"read") {
         if read bytes[origin.span.begin as usize..origin.span.end as usize] == b"static" {
@@ -1940,14 +1949,29 @@ fn product_field_type(read sources: List<SourceModule>, read declarations: List<
                 let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, from, pointee) {
                 return FieldType.StaticText
             }
-        } else if let present(owner) = self_type, pointee.kind.is(NodeKind.TypeSlice) {
+        } else if let present(owner) = self_type {
             let header = read declarations[owner.module_index].products[owner.index]
             let region_name = try name(bytes, parsed, origin)
             let present(binder) = header.regions.get(region_name) else {
                 throw CheckError(CheckPhase.Region, annotation.span, "unknown region or view source")
             }
-            let element = node(parsed, child(parsed, pointee, 0u32))
-            return FieldType.RegionSlice(try product_pointee(sources, declarations, mounts, libraries, from, self_type, element), *binder)
+            if pointee.kind.is(NodeKind.TypeSlice) {
+                let element = node(parsed, child(parsed, pointee, 0u32))
+                return FieldType.RegionSlice(try product_pointee(sources, declarations, mounts, libraries, from, self_type, element), *binder)
+            }
+            if pointee.kind.is(NodeKind.TypeErased) {
+                return FieldType.ByteSlicePointer(PointerAccess.Read)
+            }
+            if pointee.kind.is(NodeKind.TypeName),
+                let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, from, pointee) {
+                return FieldType.ByteSlicePointer(PointerAccess.Read)
+            }
+            if pointee.kind.is(NodeKind.TypeApply),
+                declarations[from].product_applications.get(pointee.span.begin).is_none() &&
+                declarations[from].enum_applications.get(pointee.span.begin).is_none() {
+                return FieldType.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8))
+            }
+            return FieldType.ThinPointer(PointerAccess.Read, try product_pointee(sources, declarations, mounts, libraries, from, self_type, pointee))
         }
     }
     if !annotation.kind.is(NodeKind.TypePointer) {
@@ -1963,6 +1987,13 @@ fn product_field_type(read sources: List<SourceModule>, read declarations: List<
         PointerAccess.Mut
     } else { PointerAccess.Read }
     let pointee = node(parsed, child(parsed, annotation, 0u32))
+    if pointee.kind.is(NodeKind.TypeSlice) || pointee.kind.is(NodeKind.TypeErased) {
+        return FieldType.ByteSlicePointer(access)
+    }
+    if pointee.kind.is(NodeKind.TypeName),
+        let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, from, pointee) {
+        return FieldType.ByteSlicePointer(access)
+    }
     FieldType.ThinPointer(access, try product_pointee(sources, declarations, mounts, libraries, from, self_type, pointee))
 }
 
@@ -2151,6 +2182,10 @@ fn check_template_field(read sources: List<SourceModule>, read declarations: Lis
         if (try atomic_scalar_field(sources, declarations, mounts, libraries, owner.module_index, annotation)).is_present() {
             return
         }
+        if annotation.kind.is(NodeKind.TypeName) {
+            if read source.bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Never" { return }
+            if let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, owner.module_index, annotation) { return }
+        }
         let _ = try product_pointee(sources, declarations, mounts, libraries, owner.module_index, none, annotation)
     }
 }
@@ -2190,7 +2225,6 @@ fn product_fields(read sources: List<SourceModule>, read declarations: List<Decl
                 if header.copyable {
                     throw CheckError(CheckPhase.Type, annotation.span, "a Copy product cannot store an exclusive view")
                 }
-                if !pointee.kind.is(NodeKind.TypeName) { throw unsupported(pointee.span) }
                 try check_template_field(sources, declarations, mounts, libraries, owner, pointee)
                 continue
             }
@@ -5609,9 +5643,10 @@ fn field_layout(read layouts: List<List<ProductState>>, read declarations: List<
         },
         FieldType.ThinPointer(_, pointee) => {
             if let Pointee.Product(target) = pointee, has_byte_tail(layouts[target.module_index][target.index]) {
-                throw unsupported(span)
+                ObjectLayout(16u64, 8u64)
+            } else {
+                ObjectLayout(8u64, 8u64)
             }
-            ObjectLayout(8u64, 8u64)
         },
         FieldType.Callable(_) => ObjectLayout(8u64, 8u64),
         FieldType.StaticBytes | FieldType.StaticText | FieldType.RegionSlice(_, _) | FieldType.MutableRegionBytes | FieldType.ByteSlicePointer(_) =>
@@ -5635,8 +5670,11 @@ fn field_layout(read layouts: List<List<ProductState>>, read declarations: List<
         FieldType.Optional(payload) => {
             let data = match payload {
                 mettle_types.CopyPayload.Scalar(scalar) => scalar.hosted_layout(),
-                mettle_types.CopyPayload.Enumeration(target) =>
-                    declarations[target.module_index].enumerations[target.index].representation.hosted_layout(),
+                mettle_types.CopyPayload.Enumeration(target) => {
+                    let item = read declarations[target.module_index].enumerations[target.index]
+                    if !item.has_payloads { item.representation.hosted_layout() }
+                    else { let layout = item.payload_layout; layout.or_panic() }
+                },
                 mettle_types.CopyPayload.Product(target) => {
                     let present(layout) = layouts[target.module_index][target.index].layout else {
                         throw CheckError(CheckPhase.Type, span, "optional payload must be sized")
@@ -11896,7 +11934,7 @@ fn finish_product_layouts(read sources: List<SourceModule>, mut declarations: Li
                             match field {
                                 DataType.Product(target) | DataType.Optional(mettle_types.CopyPayload.Product(target)) =>
                                     work.push(LayoutWork.StartProduct(target, span)),
-                                DataType.Enumeration(target) => {
+                                DataType.Enumeration(target) | DataType.Optional(mettle_types.CopyPayload.Enumeration(target)) => {
                                     if declarations[target.module_index].enumerations[target.index].has_payloads {
                                         work.push(LayoutWork.StartEnum(target, span))
                                     }
@@ -11918,7 +11956,7 @@ fn finish_product_layouts(read sources: List<SourceModule>, mut declarations: Li
                             id.module_index, none, annotation) {
                             FieldType.Product(target) | FieldType.Optional(mettle_types.CopyPayload.Product(target)) =>
                                 work.push(LayoutWork.StartProduct(target, annotation.span)),
-                            FieldType.Enumeration(target) => {
+                            FieldType.Enumeration(target) | FieldType.Optional(mettle_types.CopyPayload.Enumeration(target)) => {
                                 if declarations[target.module_index].enumerations[target.index].has_payloads {
                                     work.push(LayoutWork.StartEnum(target, annotation.span))
                                 }
@@ -12025,7 +12063,7 @@ fn finish_product_layouts(read sources: List<SourceModule>, mut declarations: Li
                     }
                     if waiting { continue }
                 }
-                if let FieldType.Enumeration(target) = field_type {
+                if let FieldType.Enumeration(target) | FieldType.Optional(mettle_types.CopyPayload.Enumeration(target)) = field_type {
                     let enumeration = read declarations[target.module_index].enumerations[target.index]
                     if declarations[id.module_index].products[id.index].copyable && !enumeration.copyable {
                         throw CheckError(CheckPhase.Type, span, "Copy product field is not Copy")
@@ -12507,6 +12545,9 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
                                 throw CheckError(CheckPhase.Type, actual.span, "generic type argument must be sized")
                             }
                             work.push(TypeWork.Bind(frame, present(TypeIdentity.Text)))
+                        } else if let present(scalar) = try atomic_scalar_field(sources, declarations,
+                            mounts[sources[frame.scope].package_index], libraries, frame.scope, actual) {
+                            work.push(TypeWork.Bind(frame, present(TypeIdentity.Named(Pointee.Scalar(scalar)))))
                         } else if actual.kind.is(NodeKind.TypeName),
                             let present(NominalType.Text) = try annotation_nominal(sources, declarations,
                                 mounts[sources[frame.scope].package_index], libraries, frame.scope, actual) {
