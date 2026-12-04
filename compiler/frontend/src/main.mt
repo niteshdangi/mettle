@@ -11696,7 +11696,7 @@ fn owned_product_value(read declarations: List<Declarations>, read layouts: List
         for member in state.fields.as_slice() {
             let supported = match member.field_type {
                 FieldType.Scalar(scalar) => !scalar.is(Scalar.Never),
-                FieldType.StaticBytes | FieldType.StaticText | FieldType.Callable(_) | FieldType.Optional(_) => true,
+                FieldType.StaticBytes | FieldType.StaticText | FieldType.Callable(_) | FieldType.Optional(_) | FieldType.Array(_) | FieldType.ByteSlicePointer(_) => true,
                 FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8) | Pointee.Product(_)) => true,
                 FieldType.Product(target) => {
                     if layouts[target.module_index][target.index].value_eligible { true }
@@ -12185,7 +12185,7 @@ fn finish_product_layouts(read sources: List<SourceModule>, mut declarations: Li
                         FieldType.Scalar(scalar) => !scalar.is(Scalar.Never),
                         FieldType.Enumeration(target) => declarations[target.module_index].enumerations[target.index].value_eligible &&
                             !declarations[id.module_index].products[id.index].destructor.is_present(),
-                        FieldType.StaticBytes | FieldType.StaticText | FieldType.Optional(_) | FieldType.Callable(_) | FieldType.ByteSlicePointer(_) => true,
+                        FieldType.StaticBytes | FieldType.StaticText | FieldType.Optional(_) | FieldType.Callable(_) | FieldType.ByteSlicePointer(_) | FieldType.Array(_) => true,
                         FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8) | Pointee.Product(_)) => true,
                         FieldType.Outcome(outcome) =>
                             effect_payload_value_eligible(outcome.ok, states, declarations) &&
@@ -12662,7 +12662,19 @@ fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: Lis
                             seen_type += 1usize
                         }
                         let actual = try generic_type_argument(parsed, arg_id)
-                        if actual.kind.is(NodeKind.TypeSources) || actual.kind.is(NodeKind.TypeBorrow) {
+                        let substituted = if actual.kind.is(NodeKind.TypeName) && actual.children.end - actual.children.begin == 1u32 {
+                            let spelling = try name(source.bytes.as_slice(), parsed, node(parsed, child(parsed, actual, 0u32)))
+                            match frame.bindings {
+                                TypeBindings.Empty => none,
+                                TypeBindings.Outer => if let present(value) = outer.get(spelling) { present(*value) } else { none },
+                                TypeBindings.Local(index) => if let present(value) = environments[index].substitutions.get(spelling) {
+                                    present(*value)
+                                } else { none }
+                            }
+                        } else { none }
+                        if let present(value) = substituted {
+                            work.push(TypeWork.Bind(frame, present(value)))
+                        } else if actual.kind.is(NodeKind.TypeSources) || actual.kind.is(NodeKind.TypeBorrow) {
                             work.push(TypeWork.Bind(frame, present(TypeIdentity.Pointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8)))))
                         } else if byte_slice_annotation(source.bytes.as_slice(), parsed, actual) ||
                             actual.kind.is(NodeKind.TypeSlice) {
