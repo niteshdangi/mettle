@@ -2142,7 +2142,6 @@ fn product_member(read bytes: [u8], read parsed: Parsed, field: SyntaxNode): (Li
     if offset >= total { throw unsupported(field.span) }
     let first = node(parsed, child(parsed, field, offset))
     let exported = first.kind.is(NodeKind.Visibility)
-    if exported && read bytes[first.span.begin as usize..first.span.end as usize] != b"pub" { throw unsupported(first.span) }
     let name_index = offset + (exported as u32)
     let identifier = node(parsed, child(parsed, field, name_index))
     if !identifier.kind.is(NodeKind.Name) || total != name_index + 2u32 {
@@ -2333,9 +2332,40 @@ fn resolve_enum_application_variants(read sources: List<SourceModule>, mut decla
                     PointerAccess.Mut
                 } else { PointerAccess.Read }
                 let target = node(parsed, child(parsed, annotation, 0u32))
+                if target.kind.is(NodeKind.TypeSlice) {
+                    DataType.ByteSlicePointer(access)
+                } else {
+                    let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
+                        substitutions, TypeWork.Target(owner, target, TypeBindings.Outer, depth + 1usize, false))
+                    DataType.Pointer(mettle_types.ThinPointer(access, pointee))
+                }
+            } else if annotation.kind.is(NodeKind.TypeOptional) {
+                let inner = node(parsed, child(parsed, annotation, 0u32))
                 let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
-                    substitutions, TypeWork.Target(owner, target, TypeBindings.Outer, depth + 1usize, false))
-                DataType.Pointer(mettle_types.ThinPointer(access, pointee))
+                    substitutions, TypeWork.Target(owner, inner, TypeBindings.Outer, depth + 1usize, false))
+                DataType.Optional(try copy_payload_from_pointee(pointee, inner.span))
+            } else if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32,
+                let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), parsed, node(parsed, child(parsed, annotation, 0u32))))) {
+                match *argument {
+                    TypeIdentity.Named(Pointee.Scalar(scalar)) => DataType.Scalar(scalar),
+                    TypeIdentity.Named(Pointee.Product(product)) => {
+                        let base = declarations[product.module_index].products.len()
+                        let p_copy = if product.index < base { declarations[product.module_index].products[product.index].copyable }
+                            else { applications.pending[product.module_index][product.index - base].copyable }
+                        copyable = copyable && p_copy
+                        DataType.Product(product)
+                    },
+                    TypeIdentity.Named(Pointee.Enumeration(enumeration)) => {
+                        let base = declarations[enumeration.module_index].enumerations.len()
+                        let e_copy = if enumeration.index < base { declarations[enumeration.module_index].enumerations[enumeration.index].copyable }
+                            else { applications.enum_pending[enumeration.module_index][enumeration.index - base].copyable }
+                        copyable = copyable && e_copy
+                        DataType.Enumeration(enumeration)
+                    },
+                    TypeIdentity.Optional(pointee) => DataType.Optional(try copy_payload_from_pointee(pointee, annotation.span)),
+                    TypeIdentity.Pointer(access, pointee) => DataType.Pointer(mettle_types.ThinPointer(access, pointee)),
+                    TypeIdentity.Slice(_) | TypeIdentity.Text => { throw unsupported(annotation.span) }
+                }
             } else {
                 match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
                     substitutions, TypeWork.Target(owner, annotation, TypeBindings.Outer, depth + 1usize, false)) {
@@ -2639,7 +2669,8 @@ fn collect_application_roots(read sources: List<SourceModule>, mut declarations:
                     continue
                 }
                 if let NominalType.Enumeration(origin) = target,
-                    !declarations[origin.module_index].enumerations[origin.index].parameters.is_empty() {
+                    !declarations[origin.module_index].enumerations[origin.index].parameters.is_empty(),
+                    declarations[origin.module_index].enumerations[origin.index].regions.is_empty() {
                     let Pointee.Enumeration(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
                         mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
                         panic("enum application must resolve to an enumeration")
@@ -11516,8 +11547,20 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
     for variant in item.variants.as_slice() {
         let fields = variant.fields
         var types = with_capacity<DataType>((fields.end - fields.begin) as usize)
+        var field_nodes = List<SyntaxNode>()
         for field in fields.begin..fields.end {
-            let annotation = node(source.syntax, source.syntax.children[field as usize])
+            let entry = node(source.syntax, source.syntax.children[field as usize])
+            if entry.kind.is(NodeKind.Members) {
+                for member_pos in entry.children.begin..entry.children.end {
+                    let member = node(source.syntax, source.syntax.children[member_pos as usize])
+                    let (_, field_annotation, _) = try product_member(source.bytes.as_slice(), source.syntax, member)
+                    field_nodes.push(field_annotation)
+                }
+            } else {
+                field_nodes.push(entry)
+            }
+        }
+        for annotation in field_nodes.as_slice() {
             if let present(pointee) = try enum_borrow_payload(source.bytes.as_slice(), source.syntax, item, annotation) {
                 let is_text = if pointee.kind.is(NodeKind.TypeName),
                     let present(NominalType.Text) = try annotation_nominal(sources, declarations, package_mounts, libraries, id.module_index, pointee) {
@@ -11998,8 +12041,20 @@ fn finish_product_layouts(read sources: List<SourceModule>, mut declarations: Li
                 let parsed = read source.syntax
                 let package_mounts = read mounts[sources[id.module_index].package_index]
                 for variant in item.variants.as_slice() {
+                    var field_nodes = List<SyntaxNode>()
                     for field in variant.fields.begin..variant.fields.end {
-                        let annotation = node(parsed, parsed.children[field as usize])
+                        let entry = node(parsed, parsed.children[field as usize])
+                        if entry.kind.is(NodeKind.Members) {
+                            for member_pos in entry.children.begin..entry.children.end {
+                                let member = node(parsed, parsed.children[member_pos as usize])
+                                let (_, field_annotation, _) = try product_member(source.bytes.as_slice(), parsed, member)
+                                field_nodes.push(field_annotation)
+                            }
+                        } else {
+                            field_nodes.push(entry)
+                        }
+                    }
+                    for annotation in field_nodes.as_slice() {
                         if (try enum_borrow_payload(source.bytes.as_slice(), parsed, item, annotation)).is_present() { continue }
                         match try product_field_type(sources, declarations, package_mounts, libraries,
                             id.module_index, none, annotation) {
