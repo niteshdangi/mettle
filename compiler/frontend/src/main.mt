@@ -1669,7 +1669,7 @@ fn optional_cell_annotation(read sources: List<SourceModule>, read mounts: Map<L
     let arguments = node(parsed, child(parsed, annotation, 1u32))
     if arguments.children.end - arguments.children.begin != 1u32 { throw unsupported(arguments.span) }
     let optional = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
-    if !optional.kind.is(NodeKind.TypeOptional) { throw unsupported(optional.span) }
+    if !optional.kind.is(NodeKind.TypeOptional) { return none }
     present(child(parsed, optional, 0u32))
 }
 
@@ -1975,6 +1975,22 @@ fn product_field_type(read sources: List<SourceModule>, read declarations: List<
         }
     }
     if !annotation.kind.is(NodeKind.TypePointer) {
+        if annotation.kind.is(NodeKind.TypeApply),
+            declarations[from].product_applications.get(annotation.span.begin).is_none() &&
+            declarations[from].enum_applications.get(annotation.span.begin).is_none() {
+            let base = node(parsed, child(parsed, annotation, 0u32))
+            if base.kind.is(NodeKind.TypeName),
+                let present(target) = try annotation_nominal(sources, declarations, mounts, libraries, from, base) {
+                if let NominalType.Product(origin) = target,
+                    declarations[origin.module_index].products[origin.index].parameters.is_empty() {
+                    return FieldType.Product(origin)
+                }
+                if let NominalType.Enumeration(origin) = target,
+                    declarations[origin.module_index].enumerations[origin.index].parameters.is_empty() {
+                    return FieldType.Enumeration(origin)
+                }
+            }
+        }
         return match try product_pointee(sources, declarations, mounts, libraries, from, self_type, annotation) {
             Pointee.Scalar(scalar) => FieldType.Scalar(scalar),
             Pointee.Product(target) => FieldType.Product(target),
@@ -2173,7 +2189,7 @@ fn check_template_field(read sources: List<SourceModule>, read declarations: Lis
             }
         }
     } else {
-        if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32 {
+        if annotation.kind.is(NodeKind.TypeName) && annotation.children.end > annotation.children.begin {
             let spelling = try name(source.bytes.as_slice(), parsed, node(parsed, child(parsed, annotation, 0u32)))
             for parameter in declarations[owner.module_index].products[owner.index].parameters.as_slice() {
                 if parameter.name.as_slice() == spelling.as_slice() { return }
@@ -11465,6 +11481,13 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                         FieldType.Enumeration(target)
                     },
                     DataType.Pointer(pointer) => FieldType.ThinPointer(pointer.access, pointer.pointee),
+                    DataType.ByteSlicePointer(access) => FieldType.ByteSlicePointer(access),
+                    DataType.Optional(payload) => FieldType.Optional(payload),
+                    DataType.Array(array) => FieldType.Array(array),
+                    DataType.Outcome(outcome) => FieldType.Outcome(outcome),
+                    DataType.StaticText => FieldType.StaticText,
+                    DataType.StaticBytes => FieldType.StaticBytes,
+                    DataType.Callable(id) => FieldType.Callable(id),
                     _ => { throw unsupported(span) }
                 }
                 let present(_) = layout.append(try field_layout(layouts, declarations, field_type, span)) else {
@@ -11482,6 +11505,17 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
         for field in fields.begin..fields.end {
             let annotation = node(source.syntax, source.syntax.children[field as usize])
             if let present(pointee) = try enum_borrow_payload(source.bytes.as_slice(), source.syntax, item, annotation) {
+                let is_text = if pointee.kind.is(NodeKind.TypeName),
+                    let present(NominalType.Text) = try annotation_nominal(sources, declarations, package_mounts, libraries, id.module_index, pointee) {
+                    true
+                } else { false }
+                if pointee.kind.is(NodeKind.TypeSlice) || pointee.kind.is(NodeKind.TypeErased) || is_text {
+                    let present(_) = layout.append(ObjectLayout(16u64, 8u64)) else {
+                        throw CheckError(CheckPhase.Type, annotation.span, "enum size exceeds target address space")
+                    }
+                    types.push(DataType.ByteSlicePointer(PointerAccess.Read))
+                    continue
+                }
                 let target = try product_pointee(sources, declarations, package_mounts, libraries, id.module_index, none, pointee)
                 let Pointee.Product(product) = target else { throw unsupported(pointee.span) }
                 let fat = has_byte_tail(layouts[product.module_index][product.index])
@@ -11516,15 +11550,16 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 },
                 FieldType.Optional(payload) => {
                     if let mettle_types.CopyPayload.Product(target) = payload,
-                        !layouts[target.module_index][target.index].value_eligible { throw unsupported(annotation.span) }
+                        item.copyable && !layouts[target.module_index][target.index].value_eligible { throw unsupported(annotation.span) }
                     DataType.Optional(payload)
                 },
                 FieldType.StaticText => DataType.StaticText,
                 FieldType.StaticBytes => DataType.StaticBytes,
-                FieldType.ThinPointer(access, Pointee.Scalar(scalar)) => {
-                    if !scalar.has_scalar_storage() { throw unsupported(annotation.span) }
-                    DataType.Pointer(mettle_types.ThinPointer(access, Pointee.Scalar(scalar)))
-                },
+                FieldType.ThinPointer(access, pointee) => DataType.Pointer(mettle_types.ThinPointer(access, pointee)),
+                FieldType.ByteSlicePointer(access) => DataType.ByteSlicePointer(access),
+                FieldType.Array(array) => DataType.Array(array),
+                FieldType.Outcome(outcome) => DataType.Outcome(outcome),
+                FieldType.Callable(callable_id) => DataType.Callable(callable_id),
                 _ => { throw unsupported(annotation.span) }
             }
             let present(_) = layout.append(try field_layout(layouts, declarations, ty, annotation.span)) else {
