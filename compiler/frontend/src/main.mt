@@ -2364,6 +2364,43 @@ fn resolve_application_fields(read sources: List<SourceModule>, mut declarations
         header.members
     }
     var fields = List<ProductField>()
+    if members.kind.is(NodeKind.Module) {
+        let application = applications.pending[owner][slot].application.as_view().or_panic()
+        let header = read declarations[owner].products[application.origin.index]
+        if header.name.as_slice() == b"RefCell" {
+            fields.push(ProductField(b"borrow".to_vec(), FieldType.Scalar(Scalar.Isize), 0u64, false, header.declaration))
+        }
+        let payload = if !application.arguments.is_empty() {
+            match application.arguments[0usize] {
+                TypeIdentity.Named(Pointee.Scalar(scalar)) => FieldType.Scalar(scalar),
+                TypeIdentity.Named(Pointee.Product(product)) => FieldType.Product(product),
+                TypeIdentity.Named(Pointee.Enumeration(enumeration)) => FieldType.Enumeration(enumeration),
+                TypeIdentity.Slice(_) | TypeIdentity.Text => FieldType.Scalar(Scalar.Unit)
+            }
+        } else { FieldType.Scalar(Scalar.Unit) }
+        fields.push(ProductField(b"value".to_vec(), payload, 0u64, false, header.declaration))
+        if header.name.as_slice() == b"MaybeUninit" && !application.arguments.is_empty() {
+            let copyable = match application.arguments[0usize] {
+                TypeIdentity.Named(Pointee.Scalar(_)) => true,
+                TypeIdentity.Named(Pointee.Product(product)) => {
+                    let base = declarations[product.module_index].products.len()
+                    if product.index < base { declarations[product.module_index].products[product.index].copyable }
+                    else { applications.pending[product.module_index][product.index - base].copyable }
+                },
+                TypeIdentity.Named(Pointee.Enumeration(enumeration)) => {
+                    let base = declarations[enumeration.module_index].enumerations.len()
+                    if enumeration.index < base { declarations[enumeration.module_index].enumerations[enumeration.index].copyable }
+                    else { applications.enum_pending[enumeration.module_index][enumeration.index - base].copyable }
+                },
+                TypeIdentity.Slice(_) | TypeIdentity.Text => false
+            }
+            applications.pending[owner][slot].copyable = copyable
+        }
+        let application = core.mem.replace(mut applications.pending[owner][slot].application, none).or_panic()
+        applications.pending[owner][slot].application = present(ProductApplication(application.origin,
+            take application.arguments, take fields, application.span, none))
+        return
+    }
     for position in members.children.begin..members.children.end {
         let field_id = definition.syntax.children[position as usize]
         let field = node(definition.syntax, field_id)
@@ -2664,15 +2701,27 @@ fn collect_product_applications(read sources: List<SourceModule>, mut declaratio
             let methods = declarations[bound.module_index].interfaces.consuming_methods(bound.index)
             if methods.is_empty() { continue }
             let annotation = node(parsed, child(parsed, item, offset))
-            let Pointee.Product(receiver_type) = try product_pointee(
-                sources, declarations, package_mounts, libraries, owner, none, annotation) else { throw unsupported(annotation.span) }
             let definition = source_file(sources, bound.module_index)
+            var receiver_type: ProductId? = none
             var entries = methods.values()
             while let present(method) = entries.next() {
                 let shape = try interfaces.method_shape(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, *method))
                 let result = node(definition.syntax, shape.result)
                 if !result.kind.is(NodeKind.TypeApply) || !shape.parameters.is_empty() ||
                     shape.type_binder.is_present() || shape.receiver_annotation.is_none() { continue }
+                let resolved_receiver = if let present(existing) = receiver_type {
+                    existing
+                } else {
+                    if annotation.kind.is(NodeKind.TypeSlice) { break }
+                    if annotation.kind.is(NodeKind.TypeName) &&
+                        read source.bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Never" { break }
+                    if annotation.kind.is(NodeKind.TypeName),
+                        let present(NominalType.Text) = try annotation_nominal(sources, declarations, package_mounts, libraries, owner, annotation) { break }
+                    let Pointee.Product(resolved) = try product_pointee(
+                        sources, declarations, package_mounts, libraries, owner, none, annotation) else { break }
+                    receiver_type = present(resolved)
+                    resolved
+                }
                 let base = node(definition.syntax, child(definition.syntax, result, 0u32))
                 if let present(NominalType.Product(origin)) = try annotation_nominal(sources, declarations,
                     mounts[sources[bound.module_index].package_index], libraries, bound.module_index, base) {
@@ -2682,7 +2731,7 @@ fn collect_product_applications(read sources: List<SourceModule>, mut declaratio
                 }
                 let origin = try consuming_result_origin(sources, declarations, mounts, libraries, bound.module_index, shape)
                 let _ = intern_product_application(declarations, mut applications, origin,
-                    alloc.vec.from_array([TypeIdentity.Named(Pointee.Product(receiver_type))]), result.span, 0usize)
+                    alloc.vec.from_array([TypeIdentity.Named(Pointee.Product(resolved_receiver))]), result.span, 0usize)
             }
         }
     }
@@ -10548,6 +10597,49 @@ fn collect(read sources: List<SourceModule>, index: usize, mut constants: List<C
             continue
         }
         values.push(declaration)
+    }
+    if let present(core) = libraries.get(b"core".to_vec()), let present(root_id) = parsed.root {
+        let root_node = node(parsed, root_id)
+        if let present(marker) = declared_module(sources, *core, b"marker".to_vec()), marker.index == index {
+            let name = b"PhantomPinned".to_vec()
+            if !type_names.contains_key(name) {
+                let id = NominalType.Product(ProductId(index, products.len()))
+                let _ = type_names.insert(name.as_slice().to_vec(), id)
+                products.push(ProductHeader(root_id, take name, root_node, Map<List<u8>, usize>(),
+                    List<ProductParameter>(), none, none, false, false, ModuleVisibility.Public, none,
+                    present(List<ProductField>()), 0u8))
+            }
+        }
+        if let present(cell) = declared_module(sources, *core, b"cell".to_vec()), cell.index == index {
+            for builtin_name in [b"Cell".to_vec(), b"UnsafeCell".to_vec(), b"RefCell".to_vec()] {
+                if !type_names.contains_key(builtin_name) {
+                    let id = NominalType.Product(ProductId(index, products.len()))
+                    let _ = type_names.insert(builtin_name.as_slice().to_vec(), id)
+                    let params = alloc.vec.from_array([ProductParameter(b"T".to_vec(), none, none, true)])
+                    products.push(ProductHeader(root_id, builtin_name.as_slice().to_vec(), root_node, Map<List<u8>, usize>(),
+                        take params, none, none, false, false, ModuleVisibility.Public, none, none, 0u8))
+                }
+            }
+            for builtin_name in [b"BorrowError".to_vec(), b"BorrowMutError".to_vec()] {
+                if !type_names.contains_key(builtin_name) {
+                    let id = NominalType.Product(ProductId(index, products.len()))
+                    let _ = type_names.insert(builtin_name.as_slice().to_vec(), id)
+                    products.push(ProductHeader(root_id, builtin_name.as_slice().to_vec(), root_node, Map<List<u8>, usize>(),
+                        List<ProductParameter>(), none, none, false, true, ModuleVisibility.Public, none,
+                        present(List<ProductField>()), 0u8))
+                }
+            }
+        }
+        if let present(mem) = declared_module(sources, *core, b"mem".to_vec()), mem.index == index {
+            let name = b"MaybeUninit".to_vec()
+            if !type_names.contains_key(name) {
+                let id = NominalType.Product(ProductId(index, products.len()))
+                let _ = type_names.insert(name.as_slice().to_vec(), id)
+                let params = alloc.vec.from_array([ProductParameter(b"T".to_vec(), none, none, false)])
+                products.push(ProductHeader(root_id, take name, root_node, Map<List<u8>, usize>(),
+                    take params, none, none, false, false, ModuleVisibility.Public, none, none, 0u8))
+            }
+        }
     }
     var implementations = with_capacity<interfaces.Implementation>(extensions.len())
     var nominal_implementations = List<ActiveItem>()
