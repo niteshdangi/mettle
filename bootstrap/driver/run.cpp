@@ -1502,13 +1502,22 @@ int build(const Options &requested,
           packageSources[identity].empty())
         splitPackages = false;
     }
+  std::set<std::string> nativeIdentities;
+  for (const auto &obj : nativeObjects)
+    nativeIdentities.insert(obj.identity);
   if (splitPackages) {
     for (const auto &owner : irProgram.functionPackages)
-      if (!owner.empty() && !packagesById.contains(owner))
+      if (!owner.empty() && !packagesById.contains(owner) &&
+          !nativeIdentities.contains(owner)) {
         splitPackages = false;
+        break;
+      }
     for (const auto &owner : irProgram.staticPackages)
-      if (!owner.empty() && !packagesById.contains(owner))
+      if (!owner.empty() && !packagesById.contains(owner) &&
+          !nativeIdentities.contains(owner)) {
         splitPackages = false;
+        break;
+      }
   }
   auto unstableRootReference = [&](int index) {
     if (index < 0 ||

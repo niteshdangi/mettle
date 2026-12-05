@@ -35,6 +35,16 @@ bool LoweringContext::indirect(Type valueType) {
       .emplace(valueType.index(), layout(valueType).size > indirectThreshold)
       .first->second;
 }
+bool LoweringContext::needsDrop(Type valueType) {
+  if (valueType.index() < builtinTypeCount)
+    return false;
+  if (auto found = dropsNeeded.find(valueType.index());
+      found != dropsNeeded.end())
+    return found->second;
+  return dropsNeeded
+      .emplace(valueType.index(), program.types->needsDrop(valueType))
+      .first->second;
+}
 Type LoweringContext::fieldType(Type owner, unsigned field) {
   const auto &record = program.types->product(owner);
   return record.kind == AggregateKind::Array ? record.components[0]
@@ -390,7 +400,8 @@ unsigned CleanupFrame::addNode(const cleanup::Plan &sourcePlan, int place,
     planNodes[place] = index;
   for (unsigned i = 0; i < planned.fields.size(); ++i) {
     auto childPath = path;
-    childPath.push_back(i);
+    childPath.push_back(
+        sourcePlan.places[planned.fields[i]].place.fields.back().index);
     auto child = addNode(sourcePlan, planned.fields[i], root,
                          static_cast<int>(index), std::move(childPath));
     nodes[index].children.push_back(child);
@@ -581,7 +592,7 @@ CleanupFrame::CleanupFrame(LoweringContext &lowering,
       const auto &local = source.locals[place.root];
       if (instruction.op == ir::Op::Declare && place.fields.empty() &&
           local.storage == StorageDuration::Automatic &&
-          lowering.program.types->needsDrop(local.type)) {
+          lowering.needsDrop(local.type)) {
         fresh[place.root].clear();
         continue;
       }
@@ -612,7 +623,7 @@ CleanupFrame::CleanupFrame(LoweringContext &lowering,
         continue;
       const auto value = instructions[i - (adjacent ? 2 : 1)].result;
       if (value == store.operands[0] && value.access == ir::Access::Owned &&
-          lowering.program.types->needsDrop(value.type))
+          lowering.needsDrop(value.type))
         unstaged[value.id] = true;
     }
   }
@@ -638,7 +649,7 @@ CleanupFrame::CleanupFrame(LoweringContext &lowering,
     for (const auto &instruction : block.instructions)
       if (instruction.result.access == ir::Access::Owned &&
           instruction.result.id >= 0 && !unstaged[instruction.result.id] &&
-          lowering.program.types->needsDrop(instruction.result.type)) {
+          lowering.needsDrop(instruction.result.type)) {
         pendingSource.locals.push_back(
             {"pending",
              instruction.result.type,
@@ -669,7 +680,7 @@ CleanupFrame::CleanupFrame(LoweringContext &lowering,
       auto type = *projectedType(*lowering.program.types,
                                  source.locals[instruction.place.root].type,
                                  instruction.place.fields);
-      if (!lowering.program.types->needsDrop(type))
+      if (!lowering.needsDrop(type))
         continue;
       unsigned destination = planNodes[plan.indices.at(instruction.place)];
       auto pointer = addField(lowering.builder.getPtrTy());
@@ -922,6 +933,8 @@ void CleanupFrame::initialize(unsigned node, llvm::Value *initialized) {
   builder.CreateStore(initialized, field(nodes[node].flag));
   if (nodes[node].relocation >= 0)
     builder.CreateStore(builder.getFalse(), field(nodes[node].relocatedFlag));
+  if (nodes[node].children.empty())
+    return;
   if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(initialized);
       constant && constant->isZero()) {
     for (auto child : nodes[node].children)
@@ -935,14 +948,24 @@ void CleanupFrame::initialize(unsigned node, llvm::Value *initialized) {
   }
   const auto &sum = lowering.program.types->product(nodes[node].type);
   auto *tag = lowering.enumTag(nodes[node].type, nodeAddress(node));
-  if (!nodes[node].children.empty())
-    initialize(nodes[node].children[0], initialized);
-  for (std::size_t variant = 0; variant < sum.variants.size(); ++variant)
-    for (auto field : sum.variants[variant].fields)
-      initialize(nodes[node].children[field],
-                 builder.CreateAnd(
-                     initialized,
-                     builder.CreateICmpEQ(tag, builder.getInt32(variant))));
+  for (auto child : nodes[node].children) {
+    unsigned fieldIndex = nodes[child].path.back();
+    if (fieldIndex == 0) {
+      initialize(child, initialized);
+      continue;
+    }
+    for (std::size_t variant = 0; variant < sum.variants.size(); ++variant) {
+      const auto &variantFields = sum.variants[variant].fields;
+      if (std::find(variantFields.begin(), variantFields.end(), fieldIndex) !=
+          variantFields.end()) {
+        initialize(child,
+                   builder.CreateAnd(
+                       initialized,
+                       builder.CreateICmpEQ(tag, builder.getInt32(variant))));
+        break;
+      }
+    }
+  }
 }
 
 void CleanupFrame::updateParents(unsigned node) {
@@ -1000,10 +1023,339 @@ llvm::Value *CleanupFrame::hasLiveDrop(unsigned node) {
   return live;
 }
 
+llvm::Function *LoweringContext::dropGlue(Type valueType) {
+  if (auto found = dropGlues.find(valueType.index()); found != dropGlues.end())
+    return found->second;
+  auto saved = builder.saveIP();
+  auto *fnType = llvm::FunctionType::get(
+      builder.getVoidTy(), {builder.getPtrTy(), builder.getInt32Ty()}, false);
+  auto *fn = llvm::Function::Create(
+      fnType, llvm::GlobalValue::InternalLinkage,
+      "mettle.drop." + std::to_string(valueType.index()), &module);
+  dropGlues.emplace(valueType.index(), fn);
+  auto *entry = llvm::BasicBlock::Create(context, "entry", fn);
+  builder.SetInsertPoint(entry);
+  auto *addr = fn->getArg(0);
+  auto *unwinding = fn->getArg(1);
+  const auto &types = *program.types;
+  if (!needsDrop(valueType)) {
+    builder.CreateRetVoid();
+    builder.restoreIP(saved);
+    return fn;
+  }
+  const bool isProd = types.isProduct(valueType);
+  const bool isCoroutine =
+      isProd && types.product(valueType).kind == AggregateKind::Coroutine;
+  const bool isVarArgs =
+      isProd && types.product(valueType).kind == AggregateKind::VarArgs;
+  const bool isSlice = types.isSlice(valueType);
+  const bool skipFields =
+      !isProd || isVarArgs || isCoroutine ||
+      types.product(valueType).kind == AggregateKind::Uninit ||
+      types.product(valueType).kind == AggregateKind::ManualDrop;
+  const NativeCleanup nativeAction =
+      isVarArgs ? NativeCleanup::VaListEnd
+                : (isProd ? types.product(valueType).nativeCleanup
+                          : NativeCleanup::None);
+  const int destructor = isProd ? types.product(valueType).destructor : -1;
+
+  struct Step {
+    bool isDropGlue;
+    std::function<void(llvm::Value *unw, llvm::BasicBlock *normalDest,
+                       llvm::BasicBlock *unwindDest)>
+        emit;
+  };
+  auto emitCallOrInvoke =
+      [&](llvm::FunctionCallee callee, llvm::ArrayRef<llvm::Value *> args,
+          llvm::BasicBlock *normalDest, llvm::BasicBlock *unwindDest) {
+        if (unwindDest)
+          builder.CreateInvoke(callee, normalDest, unwindDest, args);
+        else {
+          builder.CreateCall(callee, args);
+          if (normalDest)
+            builder.CreateBr(normalDest);
+        }
+      };
+  auto makeFieldStep = [&](unsigned fieldIdx) -> Step {
+    Type ftype = fieldType(valueType, fieldIdx);
+    auto *childGlue = dropGlue(ftype);
+    std::uint64_t falign = alignment(valueType);
+    std::uint64_t offset = fieldOffset(valueType, fieldIdx);
+    if (offset)
+      falign = std::min(falign, offset & (~offset + 1));
+    bool needReloc = falign < alignment(ftype);
+    return Step{
+        true, [=, this](llvm::Value *unw, llvm::BasicBlock *normalDest,
+                        llvm::BasicBlock *unwindDest) {
+          llvm::Value *fptr = fieldPointer(addr, valueType, fieldIdx);
+          if (needReloc) {
+            auto *aligned = temporary(ftype);
+            builder.CreateMemCpy(aligned, aligned->getAlign(), fptr,
+                                 llvm::Align(falign), layout(ftype).size);
+            fptr = aligned;
+          }
+          emitCallOrInvoke(childGlue, {fptr, unw}, normalDest, unwindDest);
+        }};
+  };
+  auto emitSteps = [&](const std::vector<Step> &steps) {
+    if (steps.empty()) {
+      builder.CreateRetVoid();
+      return;
+    }
+    if (freestanding) {
+      for (const auto &step : steps)
+        step.emit(unwinding, nullptr, nullptr);
+      builder.CreateRetVoid();
+      return;
+    }
+    if (steps.size() == 1 && steps[0].isDropGlue) {
+      steps[0].emit(unwinding, nullptr, nullptr);
+      builder.CreateRetVoid();
+      return;
+    }
+    auto *pointer = builder.getPtrTy();
+    auto *excType =
+        llvm::StructType::get(context, {pointer, builder.getInt32Ty()});
+    if (!fn->hasPersonalityFn())
+      fn->setPersonalityFn(llvm::cast<llvm::Constant>(
+          module
+              .getOrInsertFunction(
+                  "__gxx_personality_v0",
+                  llvm::FunctionType::get(builder.getInt32Ty(), true))
+              .getCallee()));
+    auto *excSlot = temporary(excType);
+    std::size_t m = steps.size();
+    std::vector<llvm::BasicBlock *> normal(m + 1);
+    for (std::size_t i = 0; i < m; ++i)
+      normal[i] = llvm::BasicBlock::Create(context, "step", fn);
+    normal[m] = llvm::BasicBlock::Create(context, "done", fn);
+    auto *abortDirect = llvm::BasicBlock::Create(context, "abort.direct", fn);
+    llvm::BasicBlock *abortLpad = nullptr;
+    std::vector<llvm::BasicBlock *> unw(m, nullptr);
+    llvm::BasicBlock *unwDone = nullptr;
+    if (m > 1) {
+      abortLpad = llvm::BasicBlock::Create(context, "abort.lpad", fn);
+      for (std::size_t i = 1; i < m; ++i)
+        unw[i] = llvm::BasicBlock::Create(context, "unw", fn);
+      unwDone = llvm::BasicBlock::Create(context, "unw.done", fn);
+    }
+    builder.CreateBr(normal[0]);
+    for (std::size_t i = 0; i < m; ++i) {
+      auto *lpad = llvm::BasicBlock::Create(context, "lpad", fn);
+      builder.SetInsertPoint(normal[i]);
+      steps[i].emit(unwinding, normal[i + 1], lpad);
+      builder.SetInsertPoint(lpad);
+      auto *exc = builder.CreateLandingPad(excType, 0);
+      exc->setCleanup(true);
+      auto *already = builder.CreateICmpNE(unwinding, builder.getInt32(0));
+      if (i + 1 == m) {
+        auto *rethrow = llvm::BasicBlock::Create(context, "rethrow", fn);
+        builder.CreateCondBr(already, abortDirect, rethrow);
+        builder.SetInsertPoint(rethrow);
+        builder.CreateResume(exc);
+      } else {
+        auto *beginUnw = llvm::BasicBlock::Create(context, "begin.unw", fn);
+        builder.CreateCondBr(already, abortDirect, beginUnw);
+        builder.SetInsertPoint(beginUnw);
+        builder.CreateStore(exc, excSlot);
+        builder.CreateCall(
+            runtime("mettle_rt_unwind_begin", builder.getVoidTy(), {}));
+        builder.CreateBr(unw[i + 1]);
+      }
+    }
+    if (m > 1) {
+      for (std::size_t i = 1; i < m; ++i) {
+        builder.SetInsertPoint(unw[i]);
+        steps[i].emit(builder.getInt32(1), i + 1 < m ? unw[i + 1] : unwDone,
+                      abortLpad);
+      }
+      builder.SetInsertPoint(unwDone);
+      builder.CreateCall(
+          runtime("mettle_rt_unwind_end", builder.getVoidTy(), {}));
+      builder.CreateResume(builder.CreateLoad(excType, excSlot));
+      builder.SetInsertPoint(abortLpad);
+      builder.CreateLandingPad(excType, 1)
+          ->addClause(llvm::ConstantPointerNull::get(pointer));
+      builder.CreateCall(
+          runtime("mettle_rt_unwind_failed", builder.getVoidTy(), {}));
+      builder.CreateUnreachable();
+    }
+    builder.SetInsertPoint(abortDirect);
+    builder.CreateCall(
+        runtime("mettle_rt_unwind_failed", builder.getVoidTy(), {}));
+    builder.CreateUnreachable();
+    builder.SetInsertPoint(normal[m]);
+    builder.CreateRetVoid();
+  };
+
+  if (nativeAction == NativeCleanup::RefRelease ||
+      nativeAction == NativeCleanup::RefMutRelease) {
+    auto *counter = load(types.product(valueType).fields[0].type, addr,
+                         llvm::Align(alignment(valueType)));
+    auto *count = builder.CreateLoad(builder.getInt64Ty(), counter);
+    builder.CreateStore(nativeAction == NativeCleanup::RefRelease
+                            ? builder.CreateSub(count, builder.getInt64(1))
+                            : builder.CreateAdd(count, builder.getInt64(1)),
+                        counter);
+  } else if (nativeAction == NativeCleanup::VaListEnd) {
+    builder.CreateCall(
+        llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::vaend,
+                                                {builder.getPtrTy()}),
+        {addr});
+  }
+
+  std::vector<Step> prefixSteps;
+  if (isCoroutine) {
+    auto *coroUnwind = coroutine(valueType).unwind();
+    prefixSteps.push_back(Step{
+        false, [=](llvm::Value *unw, llvm::BasicBlock *normalDest,
+                   llvm::BasicBlock *unwindDest) {
+          emitCallOrInvoke(coroUnwind, {addr, unw}, normalDest, unwindDest);
+        }});
+  }
+  if (destructor >= 0) {
+    auto parameter = program.functions[destructor].locals[0].type;
+    auto *dtorFn = functions[destructor];
+    prefixSteps.push_back(Step{
+        false, [=, this](llvm::Value * /*unw*/, llvm::BasicBlock *normalDest,
+                         llvm::BasicBlock *unwindDest) {
+          llvm::Value *self = addr;
+          if (types.isProduct(parameter) &&
+              types.product(parameter).kind == AggregateKind::Pin) {
+            auto *storage = temporary(parameter);
+            builder.CreateStore(construct(parameter, {self}), storage);
+            self = storage;
+          }
+          emitCallOrInvoke(dtorFn, {self}, normalDest, unwindDest);
+        }});
+  }
+  if (isSlice) {
+    auto element = types.slice(valueType).element;
+    auto foundDrop =
+        std::find_if(program.dynamicDropFunctions.begin(),
+                     program.dynamicDropFunctions.end(),
+                     [&](const auto &e) { return e.first == element; });
+    if (foundDrop != program.dynamicDropFunctions.end()) {
+      auto *dynFn = functions.at(static_cast<std::size_t>(foundDrop->second));
+      prefixSteps.push_back(Step{
+          false, [=, this](llvm::Value * /*unw*/, llvm::BasicBlock *normalDest,
+                           llvm::BasicBlock *unwindDest) {
+            auto *handle = builder.CreateAlignedLoad(viewType(valueType), addr,
+                                                     llvm::Align(1));
+            auto *data = builder.CreateExtractValue(handle, 0);
+            auto *count = builder.CreateExtractValue(handle, 1);
+            emitCallOrInvoke(dynFn, {data, count}, normalDest, unwindDest);
+          }});
+    }
+  }
+
+  if (!skipFields && types.isSum(valueType)) {
+    const auto &sum = types.product(valueType);
+    std::vector<std::pair<unsigned, std::vector<unsigned>>> droppableVariants;
+    for (unsigned v = 0; v < sum.variants.size(); ++v) {
+      std::vector<unsigned> fs;
+      for (auto fieldIdx : sum.variants[v].fields)
+        if (needsDrop(sum.fields[fieldIdx].type))
+          fs.push_back(fieldIdx);
+      if (!fs.empty())
+        droppableVariants.push_back({v, std::move(fs)});
+    }
+    if (droppableVariants.empty()) {
+      emitSteps(prefixSteps);
+      builder.restoreIP(saved);
+      return fn;
+    }
+    llvm::Function *payloadFn = nullptr;
+    if (!prefixSteps.empty()) {
+      payloadFn = llvm::Function::Create(
+          fnType, llvm::GlobalValue::InternalLinkage,
+          "mettle.drop.payload." + std::to_string(valueType.index()), &module);
+      prefixSteps.push_back(Step{
+          true, [=](llvm::Value *unw, llvm::BasicBlock *normalDest,
+                    llvm::BasicBlock *unwindDest) {
+            emitCallOrInvoke(payloadFn, {addr, unw}, normalDest, unwindDest);
+          }});
+      emitSteps(prefixSteps);
+      auto *pEntry = llvm::BasicBlock::Create(context, "entry", payloadFn);
+      builder.SetInsertPoint(pEntry);
+      fn = payloadFn;
+      addr = payloadFn->getArg(0);
+      unwinding = payloadFn->getArg(1);
+    }
+    auto *tag = enumTag(valueType, addr);
+    auto *done = llvm::BasicBlock::Create(context, "sum.done", fn);
+    auto *sw = builder.CreateSwitch(tag, done, droppableVariants.size());
+    for (const auto &[v, fs] : droppableVariants) {
+      auto *vbb =
+          llvm::BasicBlock::Create(context, "v." + std::to_string(v), fn);
+      sw->addCase(builder.getInt32(v), vbb);
+      builder.SetInsertPoint(vbb);
+      std::vector<Step> vsteps;
+      vsteps.reserve(fs.size());
+      for (auto fieldIdx : fs)
+        vsteps.push_back(makeFieldStep(fieldIdx));
+      emitSteps(vsteps);
+    }
+    builder.SetInsertPoint(done);
+    builder.CreateRetVoid();
+    builder.restoreIP(saved);
+    return dropGlues.at(valueType.index());
+  }
+
+  if (!skipFields) {
+    const auto &fields = types.product(valueType).fields;
+    for (unsigned i = 0; i < fields.size(); ++i)
+      if (needsDrop(fields[i].type))
+        prefixSteps.push_back(makeFieldStep(i));
+  }
+  emitSteps(prefixSteps);
+  builder.restoreIP(saved);
+  return fn;
+}
+
 void CleanupFrame::drop(unsigned node) {
   auto &builder = lowering.builder;
   const auto &entry = nodes[node];
   const auto &types = *lowering.program.types;
+  const bool useGlue =
+      entry.children.empty() && lowering.needsDrop(entry.type) &&
+      (!types.isProduct(entry.type) ||
+       entry.destructor == types.product(entry.type).destructor);
+  if (useGlue) {
+    auto *function = builder.GetInsertBlock()->getParent();
+    auto *destroy =
+        llvm::BasicBlock::Create(lowering.context, "drop", function);
+    auto *next = llvm::BasicBlock::Create(lowering.context, "next", function);
+    builder.CreateCondBr(
+        builder.CreateLoad(builder.getInt1Ty(), field(entry.flag)), destroy,
+        next);
+    builder.SetInsertPoint(destroy);
+    if (entry.relocation >= 0) {
+      auto *relocate =
+          llvm::BasicBlock::Create(lowering.context, "relocate", function);
+      auto *ready =
+          llvm::BasicBlock::Create(lowering.context, "aligned", function);
+      builder.CreateCondBr(
+          builder.CreateLoad(builder.getInt1Ty(), field(entry.relocatedFlag)),
+          ready, relocate);
+      builder.SetInsertPoint(relocate);
+      builder.CreateMemCpy(
+          field(entry.relocation), llvm::Align(lowering.alignment(entry.type)),
+          nodeAddress(node), llvm::Align(1), lowering.layout(entry.type).size);
+      builder.CreateStore(builder.getTrue(), field(entry.relocatedFlag));
+      builder.CreateBr(ready);
+      builder.SetInsertPoint(ready);
+    }
+    builder.CreateStore(builder.getFalse(), field(entry.flag));
+    auto *unwinding = function->arg_size() > 1
+                          ? static_cast<llvm::Value *>(function->getArg(1))
+                          : builder.getInt32(0);
+    builder.CreateCall(lowering.dropGlue(entry.type),
+                       {nodeAddress(node), unwinding});
+    builder.CreateBr(next);
+    builder.SetInsertPoint(next);
+    return;
+  }
   const bool coroutine =
       types.isProduct(entry.type) &&
       types.product(entry.type).kind == AggregateKind::Coroutine;
@@ -1128,6 +1480,27 @@ llvm::Function *CleanupFrame::dropCallback(unsigned node) {
 
 void CleanupFrame::callDrop(unsigned node, llvm::Value *unwinding) {
   auto &builder = lowering.builder;
+  const auto &entry = nodes[node];
+  const auto &types = *lowering.program.types;
+  if (entry.children.empty() && entry.relocation < 0 &&
+      lowering.needsDrop(entry.type) &&
+      (!types.isProduct(entry.type) ||
+       entry.destructor == types.product(entry.type).destructor)) {
+    auto *function = builder.GetInsertBlock()->getParent();
+    auto *destroy =
+        llvm::BasicBlock::Create(lowering.context, "drop", function);
+    auto *next = llvm::BasicBlock::Create(lowering.context, "next", function);
+    builder.CreateCondBr(
+        builder.CreateLoad(builder.getInt1Ty(), field(entry.flag)), destroy,
+        next);
+    builder.SetInsertPoint(destroy);
+    builder.CreateStore(builder.getFalse(), field(entry.flag));
+    builder.CreateCall(lowering.dropGlue(entry.type),
+                       {nodeAddress(node), unwinding});
+    builder.CreateBr(next);
+    builder.SetInsertPoint(next);
+    return;
+  }
   if (lowering.freestanding) {
     builder.CreateCall(dropCallback(node), {frame, unwinding});
     return;

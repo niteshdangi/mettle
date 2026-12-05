@@ -18,6 +18,8 @@ struct LoweringContext {
   std::unordered_map<std::uint32_t, llvm::StructType *> products;
   std::unordered_map<std::uint32_t, ObjectLayout> layouts{};
   std::unordered_map<std::uint32_t, bool> indirects{};
+  std::unordered_map<std::uint32_t, bool> dropsNeeded{};
+  std::unordered_map<std::uint32_t, llvm::Function *> dropGlues{};
   bool freestanding = false;
   std::vector<llvm::GlobalVariable *> statics{};
   // The persistent frame of a coroutine state's body.
@@ -29,6 +31,7 @@ struct LoweringContext {
   // in stack temporaries instead of first-class LLVM values.
   static constexpr std::uint64_t indirectThreshold = 1024;
   bool indirect(Type type);
+  bool needsDrop(Type type);
   llvm::Type *layoutType(Type type);
   llvm::Type *type(Type type);
   llvm::Type *storageType(Type type);
@@ -55,6 +58,7 @@ struct LoweringContext {
   llvm::FunctionCallee runtime(llvm::StringRef name, llvm::Type *result,
                                llvm::ArrayRef<llvm::Type *> parameters);
   llvm::Function *callback(const llvm::Twine &name, bool cleanup = false);
+  llvm::Function *dropGlue(Type valueType);
 };
 
 // All addresses used by unwind callbacks refer to the wrapper's frame, never

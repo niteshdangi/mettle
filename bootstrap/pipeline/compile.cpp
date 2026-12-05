@@ -565,14 +565,31 @@ public:
                              diagnostics);
     lowering::erasedAdapters(program, *types, checked->interfaceDatabase());
     program.functionPackages.resize(program.functions.size());
-    // Declaration-only normalization of a type is fixed per function.
     std::map<std::pair<const ir::Function *, Type>, Type> declared;
+    std::map<std::tuple<const ir::Function *, Type,
+                        std::vector<std::pair<Type, Type>>>,
+             Type>
+        boundDeclared;
     auto normalize = [&](Type type, std::span<const TypeBinding> bindings,
                          const ir::Function &function) {
-      if (bindings.empty())
-        if (auto known = declared.find({&function, type});
-            known != declared.end())
+      if (type.index() < builtinTypeCount)
+        return type;
+      const ir::Function *keyFn = (function.interfaceBounds.empty() &&
+                                   function.genericEqualities.empty())
+                                      ? nullptr
+                                      : &function;
+      std::vector<std::pair<Type, Type>> keyBindings;
+      if (bindings.empty()) {
+        if (auto known = declared.find({keyFn, type}); known != declared.end())
           return known->second;
+      } else {
+        keyBindings.reserve(bindings.size());
+        for (const auto &b : bindings)
+          keyBindings.emplace_back(b.parameter, b.argument);
+        if (auto known = boundDeclared.find({keyFn, type, keyBindings});
+            known != boundDeclared.end())
+          return known->second;
+      }
       std::vector<interfaces::Obligation> assumptions;
       for (auto [subject, interface] : function.interfaceBounds)
         assumptions.push_back({subject, interface});
@@ -586,7 +603,10 @@ public:
       auto normalized =
           types->eraseRegions(declarations.normalize(type, substitutions, {}));
       if (bindings.empty())
-        declared.emplace(std::pair{&function, type}, normalized);
+        declared.emplace(std::pair{keyFn, type}, normalized);
+      else
+        boundDeclared.emplace(std::tuple{keyFn, type, std::move(keyBindings)},
+                              normalized);
       return normalized;
     };
     // Bodies imported unchanged from the checked library were verified and

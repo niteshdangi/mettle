@@ -2,12 +2,49 @@
 #include "support/limits.h"
 #include <algorithm>
 #include <functional>
+#include <set>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace mettle::cleanup {
 Plan plan(const ir::Function &function, const TypeStore &types) {
   Plan result;
   result.scopes.resize(function.scopes.size());
+  std::set<Place> subProjected;
+  if (function.constructorSelfSlot >= 0)
+    subProjected.insert({function.constructorSelfSlot, {}});
+  for (const auto &block : function.blocks)
+    for (const auto &instruction : block.instructions) {
+      if (instruction.place.root < 0 || instruction.place.fields.empty())
+        continue;
+      switch (instruction.op) {
+      case ir::Op::Move:
+      case ir::Op::Store:
+      case ir::Op::DropPlace:
+      case ir::Op::Declare:
+      case ir::Op::ArrayTake:
+      case ir::Op::StorageWrite: {
+        Place prefix{instruction.place.root, {}};
+        subProjected.insert(prefix);
+        for (std::size_t k = 0; k + 1 < instruction.place.fields.size(); ++k) {
+          prefix.fields.push_back(instruction.place.fields[k]);
+          subProjected.insert(prefix);
+        }
+        break;
+      }
+      default:
+        break;
+      }
+    }
+  std::unordered_map<std::uint32_t, bool> dropCache;
+  auto needsDrop = [&](Type t) {
+    if (t.index() < builtinTypeCount)
+      return false;
+    auto [it, inserted] = dropCache.try_emplace(t.index(), false);
+    if (inserted)
+      it->second = types.needsDrop(t);
+    return it->second;
+  };
   std::function<int(const Place &, Type, bool)> add = [&](const Place &place,
                                                           Type type,
                                                           bool indirect) {
@@ -28,12 +65,14 @@ Plan plan(const ir::Function &function, const TypeStore &types) {
     if (types.isProduct(type) &&
         types.product(type).kind == AggregateKind::VarArgs)
       result.places[id].nativeAction = NativeCleanup::VaListEnd;
-    if (types.isProduct(type) &&
-        types.product(type).kind != AggregateKind::VarArgs &&
+    if (subProjected.contains(place) && types.isProduct(type) &&
+        needsDrop(type) && types.product(type).kind != AggregateKind::VarArgs &&
         types.product(type).kind != AggregateKind::Uninit &&
         types.product(type).kind != AggregateKind::ManualDrop) {
       const auto &fields = types.product(type).fields;
       for (std::size_t i = 0; i < fields.size(); ++i) {
+        if (!needsDrop(fields[i].type) && types.product(type).destructor < 0)
+          continue;
         auto child = place;
         child.fields.push_back(
             Projection::field(static_cast<std::uint32_t>(i)));

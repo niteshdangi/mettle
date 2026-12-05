@@ -1396,8 +1396,60 @@ private:
       }
     }
     function.regionSignature = regionSignature;
-    for (auto &block : function.blocks)
-      for (auto &instruction : block.instructions) {
+    bool initSafe = arguments.empty() && !function.coroutine;
+    bool reuseSafe = initSafe;
+    std::vector<std::pair<std::size_t, std::size_t>> callEdges;
+    if (initSafe && index < source.functions.size()) {
+      const auto &orig = source.functions[index];
+      if (orig.blocks.size() != function.blocks.size() ||
+          orig.locals.size() != function.locals.size()) {
+        initSafe = false;
+        reuseSafe = false;
+      } else {
+        for (std::size_t b = 0; b < orig.blocks.size() && initSafe; ++b) {
+          if (orig.blocks[b].instructions.size() !=
+              function.blocks[b].instructions.size()) {
+            initSafe = false;
+            reuseSafe = false;
+            break;
+          }
+          for (std::size_t ii = 0; ii < orig.blocks[b].instructions.size();
+               ++ii) {
+            const auto &oi = orig.blocks[b].instructions[ii];
+            const auto &fi = function.blocks[b].instructions[ii];
+            if (oi.op != fi.op ||
+                (fi.op == ir::Op::IndirectCall &&
+                 fi.target.type != fi.indirectType) ||
+                (fi.op == ir::Op::Machine && (fi.text == "coroutine.start" ||
+                                              fi.text == "coroutine.resume"))) {
+              initSafe = false;
+              reuseSafe = false;
+              break;
+            }
+            if (oi.interfaceMethod >= 0) {
+              if (types->containsViews(fi.result.type, true))
+                reuseSafe = false;
+              else {
+                for (const auto &op : fi.operands)
+                  if (types->containsViews(op.type, true)) {
+                    reuseSafe = false;
+                    break;
+                  }
+              }
+            }
+          }
+        }
+      }
+    } else {
+      initSafe = false;
+      reuseSafe = false;
+    }
+    const std::size_t origBlocks = function.blocks.size();
+    const std::size_t origLocals = function.locals.size();
+    for (std::size_t b = 0; b < function.blocks.size(); ++b)
+      for (std::size_t ii = 0; ii < function.blocks[b].instructions.size();
+           ++ii) {
+        auto &instruction = function.blocks[b].instructions[ii];
         if (instruction.op == ir::Op::IndirectCall &&
             instruction.target.type != instruction.indirectType) {
           instruction.callee =
@@ -1419,14 +1471,45 @@ private:
           continue;
         }
         if (instruction.callee >= 0) {
+          auto oldCallee = static_cast<std::size_t>(instruction.callee);
+          const bool wasInterface =
+              reuseSafe && index < source.functions.size() &&
+              b < source.functions[index].blocks.size() &&
+              ii < source.functions[index].blocks[b].instructions.size() &&
+              source.functions[index]
+                      .blocks[b]
+                      .instructions[ii]
+                      .interfaceMethod >= 0;
           instruction.callee =
-              instance(static_cast<std::size_t>(instruction.callee),
-                       instruction.typeArguments, instruction.span);
+              instance(oldCallee, instruction.typeArguments, instruction.span);
           instruction.typeArguments.clear();
+          if (reuseSafe && instruction.callee >= 0)
+            callEdges.emplace_back(
+                wasInterface ? std::numeric_limits<std::size_t>::max()
+                             : oldCallee,
+                static_cast<std::size_t>(instruction.callee));
         }
       }
     neutralizeEmptyValues(function);
     expandArrays(function, *types);
+    if (function.blocks.size() != origBlocks ||
+        function.locals.size() != origLocals) {
+      initSafe = false;
+      reuseSafe = false;
+    }
+    if (arguments.empty()) {
+      if (result.sourceFunctions.size() <= static_cast<std::size_t>(id)) {
+        result.sourceFunctions.resize(static_cast<std::size_t>(id) + 1);
+        result.sourceInitSafe.resize(static_cast<std::size_t>(id) + 1, false);
+        result.sourceReuseSafe.resize(static_cast<std::size_t>(id) + 1, false);
+        result.sourceCallEdges.resize(static_cast<std::size_t>(id) + 1);
+      }
+      result.sourceFunctions[id] = index;
+      result.sourceInitSafe[id] = initSafe;
+      result.sourceReuseSafe[id] = reuseSafe;
+      if (reuseSafe)
+        result.sourceCallEdges[id] = std::move(callEdges);
+    }
     result.functions.edit(id) = std::move(function);
     return id;
   }

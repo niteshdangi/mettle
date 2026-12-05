@@ -2,12 +2,14 @@
 #include "analysis/origins.h"
 #include "support/limits.h"
 #include <algorithm>
+#include <atomic>
 #include <iterator>
 #include <map>
 #include <optional>
 #include <ranges>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -685,43 +687,72 @@ loans(const ir::Program &program, Diagnostics &diagnostics,
             source && *source < previous->effects.size() &&
             *source < previous->analyzed.size() && previous->analyzed[*source])
           declared[f] = true;
+    std::vector<bool> candidate(program.functions.size(), false);
+    std::vector<std::vector<std::pair<std::size_t, std::size_t>>>
+        candidateEdges(program.functions.size());
+    std::vector<std::size_t> candidateSrc(program.functions.size(), 0);
     if (prepared && previous &&
         previous->effects.size() == prepared->functions.size()) {
       for (std::size_t f = 0; f < program.functions.size(); ++f) {
         if ((isTrusted(f) && program.deferredFunctionIndex(f)) || declared[f])
           continue;
         const auto &function = program.functions[f];
-        reusable[f] = f < prepared->functions.size() &&
-                      f < previous->analyzed.size() && previous->analyzed[f] &&
-                      function == prepared->functions[f] &&
-                      std::none_of(
-                          function.locals.begin(), function.locals.end(),
-                          [](const auto &local) {
-                            return local.storage == StorageDuration::Static;
-                          });
-        for (const auto &block : function.blocks)
-          for (const auto &instruction : block.instructions)
-            if (instruction.callee >= 0)
-              dependents.at(instruction.callee).insert(f);
-      }
-      std::vector<std::size_t> changed;
-      for (std::size_t f = 0; f < reusable.size(); ++f)
-        if (!reusable[f])
-          changed.push_back(f);
-      while (!changed.empty()) {
-        auto f = changed.back();
-        changed.pop_back();
-        for (auto dependent : dependents[f])
-          if (reusable[dependent]) {
-            reusable[dependent] = false;
-            changed.push_back(dependent);
+        if (f < program.sourceReuseSafe.size() && program.sourceReuseSafe[f] &&
+            f < program.sourceFunctions.size() && program.sourceFunctions[f]) {
+          std::size_t src = *program.sourceFunctions[f];
+          if (src < prepared->functions.size() &&
+              src < previous->analyzed.size() && previous->analyzed[src] &&
+              std::none_of(
+                  function.locals.begin(), function.locals.end(),
+                  [](const auto &local) {
+                    return local.storage == StorageDuration::Static;
+                  })) {
+            const auto &edges = program.sourceCallEdges[f];
+            bool edgesOk = true;
+            for (auto [oldC, newC] : edges)
+              if (newC >= program.functions.size() ||
+                  (oldC != std::numeric_limits<std::size_t>::max() &&
+                   (oldC >= previous->effects.size() ||
+                    !previous->effects[oldC]))) {
+                edgesOk = false;
+                break;
+              }
+            if (edgesOk) {
+              candidate[f] = true;
+              candidateSrc[f] = src;
+              candidateEdges[f] = edges;
+              summaries.share(f, previous->effects[src]);
+              for (auto [oldC, newC] : candidateEdges[f])
+                dependents[newC].insert(f);
+            }
           }
-      }
-      for (std::size_t f = 0; f < reusable.size(); ++f)
-        if (reusable[f]) {
+        } else if (f < prepared->functions.size() &&
+                   f < previous->analyzed.size() && previous->analyzed[f] &&
+                   function == prepared->functions[f] &&
+                   std::none_of(
+                       function.locals.begin(), function.locals.end(),
+                       [](const auto &local) {
+                         return local.storage == StorageDuration::Static;
+                       })) {
+          candidate[f] = true;
+          candidateSrc[f] = f;
           summaries.share(f, previous->effects[f]);
-          ++result.reusedFunctions;
+          for (const auto &block : function.blocks)
+            for (const auto &instruction : block.instructions)
+              if (instruction.callee >= 0) {
+                candidateEdges[f].emplace_back(
+                    static_cast<std::size_t>(instruction.callee),
+                    static_cast<std::size_t>(instruction.callee));
+                dependents[static_cast<std::size_t>(instruction.callee)].insert(
+                    f);
+              }
         }
+        if (!candidate[f])
+          for (const auto &block : function.blocks)
+            for (const auto &instruction : block.instructions)
+              if (instruction.callee >= 0)
+                dependents.at(instruction.callee).insert(f);
+      }
     }
     for (std::size_t f = 0; f < declared.size(); ++f)
       if (declared[f]) {
@@ -729,72 +760,145 @@ loans(const ir::Program &program, Diagnostics &diagnostics,
         summaries.share(f, previous->effects[*program.declarationSources[f]]);
         summaries.setBodied(f, true);
       }
-    // Analyzing callees before callers lets most summaries settle on the first
-    // visit instead of re-running every caller after each callee changes.
     const auto rank = calleeFirstRank(program);
     std::set<std::pair<std::size_t, std::size_t>> pending;
     std::vector<bool> scheduled(program.functions.size(), false);
     if (loadEffects)
       summaries.persisted([&](std::size_t f) -> std::optional<FunctionEffects> {
-        if (!isTrusted(f) || reusable[f] || scheduled[f])
+        if (!isTrusted(f) || reusable[f] || candidate[f] || scheduled[f])
           return std::nullopt;
         return loadEffects(f);
       });
     if (seeds) {
       for (auto f : *seeds)
-        if (!reusable[f] && !scheduled[f] && !summaries.load(f)) {
+        if (!reusable[f] && !candidate[f] && !scheduled[f] &&
+            !summaries.load(f)) {
           pending.emplace(rank[f], f);
           scheduled[f] = true;
         }
     } else
       for (std::size_t f = 0; f < program.functions.size(); ++f)
-        if (!reusable[f] && !isTrusted(f)) {
+        if (!reusable[f] && !candidate[f] && !isTrusted(f)) {
           pending.emplace(rank[f], f);
           scheduled[f] = true;
         }
     std::map<std::size_t, std::optional<ir::Function>> expanded, bodies;
     std::map<std::size_t, OriginInfo> infos;
     std::size_t steps = 0;
-    while (!pending.empty()) {
-      auto f = pending.begin()->second;
-      pending.erase(pending.begin());
-      bool loaded = false;
-      if (loadBody && !bodies[f] && isTrusted(f) &&
-          f < program.lazyFunctionRecords.size() &&
-          program.lazyFunctionRecords[f] && program.functions[f].blocks.empty())
-        if ((bodies[f] = loadBody(f)) && !bodies[f]->blocks.empty()) {
-          summaries.setBodied(f, true);
-          loaded = true;
+    auto drainWorklist = [&]() {
+      while (!pending.empty()) {
+        auto f = pending.begin()->second;
+        pending.erase(pending.begin());
+        bool loaded = false;
+        if (loadBody && !bodies[f] && isTrusted(f) &&
+            f < program.lazyFunctionRecords.size() &&
+            program.lazyFunctionRecords[f] &&
+            program.functions[f].blocks.empty())
+          if ((bodies[f] = loadBody(f)) && !bodies[f]->blocks.empty()) {
+            summaries.setBodied(f, true);
+            loaded = true;
+          }
+        std::set<std::size_t> reads;
+        summaries.record(&reads);
+        auto &function =
+            withStaticOrigins(bodies[f] ? *bodies[f] : program.functions[f],
+                              program, summaries, expanded[f]);
+        auto info = origins(function, program, summaries);
+        summaries.record(nullptr);
+        for (auto callee : reads) {
+          dependents[callee].insert(f);
+          if (!scheduled[callee] && !reusable[callee] && !candidate[callee] &&
+              !summaries.supplied(callee)) {
+            scheduled[callee] = true;
+            pending.emplace(rank[callee], callee);
+          }
         }
-      std::set<std::size_t> reads;
-      summaries.record(&reads);
-      auto &function =
-          withStaticOrigins(bodies[f] ? *bodies[f] : program.functions[f],
-                            program, summaries, expanded[f]);
-      auto info = origins(function, program, summaries);
-      summaries.record(nullptr);
-      for (auto callee : reads) {
-        dependents[callee].insert(f);
-        if (!scheduled[callee] && !reusable[callee] &&
-            !summaries.supplied(callee)) {
-          scheduled[callee] = true;
-          pending.emplace(rank[callee], callee);
+        const bool stable = info.effects == summaries.get(f);
+        if (!stable || loaded) {
+          if (++steps > limits::activeLoans)
+            throw std::length_error("view effect analysis limit exceeded");
+          summaries.set(f, info.effects);
+          for (auto dependent : dependents[f]) {
+            if (candidate[dependent]) {
+              candidate[dependent] = false;
+              scheduled[dependent] = true;
+            }
+            pending.emplace(rank[dependent], dependent);
+          }
         }
+        if (!isTrusted(f))
+          infos.insert_or_assign(f, std::move(info));
       }
-      const bool stable = info.effects == summaries.get(f);
-      if (!stable || loaded) {
-        if (++steps > limits::activeLoans)
-          throw std::length_error("view effect analysis limit exceeded");
-        summaries.set(f, info.effects);
-        for (auto dependent : dependents[f])
-          pending.emplace(rank[dependent], dependent);
+    };
+    drainWorklist();
+    if (prepared && previous) {
+      bool invalidated = true;
+      while (invalidated) {
+        invalidated = false;
+        for (std::size_t f = 0; f < candidate.size(); ++f) {
+          if (!candidate[f])
+            continue;
+          for (auto [oldC, newC] : candidateEdges[f]) {
+            const bool changed =
+                oldC == std::numeric_limits<std::size_t>::max()
+                    ? summaries.get(newC) != FunctionEffects{}
+                    : summaries.get(newC) != *previous->effects[oldC];
+            if (changed) {
+              candidate[f] = false;
+              scheduled[f] = true;
+              pending.emplace(rank[f], f);
+              invalidated = true;
+              break;
+            }
+          }
+        }
+        if (invalidated)
+          drainWorklist();
       }
-      if (!isTrusted(f))
-        infos.insert_or_assign(f, std::move(info));
+      for (std::size_t f = 0; f < candidate.size(); ++f)
+        if (candidate[f]) {
+          reusable[f] = true;
+          ++result.reusedFunctions;
+        }
     }
+    std::vector<std::size_t> checkList;
+    checkList.reserve(infos.size());
     for (const auto &[f, info] : infos)
-      check(expanded[f] ? *expanded[f] : program.functions[f], program, info,
-            diagnostics);
+      checkList.push_back(f);
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned workers =
+        checkList.size() >= 16 && hw > 1
+            ? std::min<unsigned>(hw, static_cast<unsigned>(checkList.size()))
+            : 1u;
+    if (workers <= 1) {
+      for (auto f : checkList)
+        check(expanded[f] ? *expanded[f] : program.functions[f], program,
+              infos.at(f), diagnostics);
+    } else {
+      std::vector<Diagnostics> perFn(checkList.size());
+      std::atomic<std::size_t> next{0};
+      std::vector<std::thread> threads;
+      threads.reserve(workers);
+      for (unsigned w = 0; w < workers; ++w)
+        threads.emplace_back([&]() {
+          while (true) {
+            std::size_t slot = next.fetch_add(1, std::memory_order_relaxed);
+            if (slot >= checkList.size())
+              break;
+            auto f = checkList[slot];
+            auto itExp = expanded.find(f);
+            const auto &fn = (itExp != expanded.end() && itExp->second)
+                                 ? *itExp->second
+                                 : program.functions[f];
+            check(fn, program, infos.at(f), perFn[slot]);
+          }
+        });
+      for (auto &t : threads)
+        t.join();
+      for (auto &d : perFn)
+        for (auto &item : d.items)
+          diagnostics.items.push_back(std::move(item));
+    }
     if (diagnostics.empty()) {
       result.analyzed.assign(program.functions.size(), true);
       for (std::size_t f = 0; f < program.functions.size(); ++f)

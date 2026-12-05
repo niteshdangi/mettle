@@ -1,10 +1,13 @@
 #include "analysis/initialization.h"
 #include "analysis/place_tree.h"
 #include "analysis/value_ownership.h"
+#include <algorithm>
+#include <atomic>
 #include <deque>
 #include <map>
 #include <optional>
 #include <set>
+#include <thread>
 
 namespace mettle::analysis {
 namespace {
@@ -589,15 +592,52 @@ void checkFunction(const ir::Function &function, const TypeStore &types,
 void initialization(const ir::Program &program, Diagnostics &diagnostics,
                     const ir::Program *prepared,
                     const std::vector<bool> *trusted) {
+  std::vector<std::size_t> todo;
+  todo.reserve(program.functions.size());
   for (std::size_t i = 0; i < program.functions.size(); ++i) {
     if (trusted && i < trusted->size() && (*trusted)[i])
       continue;
-    const auto &function = program.functions[i];
-    if (prepared && i < prepared->functions.size() &&
-        function == prepared->functions[i])
-      continue;
-    valueOwnership(function, *program.types, diagnostics);
-    checkFunction(function, *program.types, diagnostics);
+    if (prepared) {
+      if (i < program.sourceInitSafe.size() && program.sourceInitSafe[i])
+        continue;
+      const auto &function = program.functions[i];
+      if (i < prepared->functions.size() && function == prepared->functions[i])
+        continue;
+    }
+    todo.push_back(i);
   }
+  const unsigned hw = std::thread::hardware_concurrency();
+  const unsigned workers =
+      todo.size() >= 16 && hw > 1
+          ? std::min<unsigned>(hw, static_cast<unsigned>(todo.size()))
+          : 1u;
+  if (workers <= 1) {
+    for (auto i : todo) {
+      const auto &function = program.functions[i];
+      valueOwnership(function, *program.types, diagnostics);
+      checkFunction(function, *program.types, diagnostics);
+    }
+    return;
+  }
+  std::vector<Diagnostics> perFunction(todo.size());
+  std::atomic<std::size_t> next{0};
+  std::vector<std::thread> threads;
+  threads.reserve(workers);
+  for (unsigned w = 0; w < workers; ++w)
+    threads.emplace_back([&]() {
+      while (true) {
+        std::size_t slot = next.fetch_add(1, std::memory_order_relaxed);
+        if (slot >= todo.size())
+          break;
+        const auto &function = program.functions[todo[slot]];
+        valueOwnership(function, *program.types, perFunction[slot]);
+        checkFunction(function, *program.types, perFunction[slot]);
+      }
+    });
+  for (auto &t : threads)
+    t.join();
+  for (auto &d : perFunction)
+    for (auto &item : d.items)
+      diagnostics.items.push_back(std::move(item));
 }
 } // namespace mettle::analysis
