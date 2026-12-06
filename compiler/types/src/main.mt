@@ -108,7 +108,7 @@ extend Scalar {
             return (self.is_float() || self.integer_width() != 0u32) &&
                 (target.is_float() || target.integer_width() != 0u32)
         }
-        target.integer_width() != 0u32 && (self.is(Scalar.Char) || self.integer_width() != 0u32)
+        target.integer_width() != 0u32 && (self.is(Scalar.Bool) || self.is(Scalar.Char) || self.integer_width() != 0u32)
     }
 
     pub fn numeric_storage_width(): u32 {
@@ -182,14 +182,29 @@ pub type CallableSignature {
     pub parameters: alloc.vec.List<DataType>
     pub result: Scalar
     pub error: CopyPayload?
+    pub outcome: OutcomeType?
+    pub unsafe_call: bool
 }
 
-pub copy enum SliceElement { Byte, Product(ProductId) }
+pub copy enum SliceElement { Byte, Product(ProductId), Scalar(Scalar), Enumeration(EnumId), Optional(CopyPayload), Text }
 extend SliceElement {
     pub static fn from_pointee(pointee: Pointee): SliceElement? {
         match pointee {
             Pointee.Scalar(Scalar.U8) => present(SliceElement.Byte),
+            Pointee.Scalar(scalar) => present(SliceElement.Scalar(scalar)),
             Pointee.Product(id) => present(SliceElement.Product(id)),
+            Pointee.Enumeration(id) => present(SliceElement.Enumeration(id))
+        }
+    }
+
+    pub static fn from_data(ty: DataType): SliceElement? {
+        match ty {
+            DataType.Scalar(Scalar.U8) => present(SliceElement.Byte),
+            DataType.Scalar(scalar) => present(SliceElement.Scalar(scalar)),
+            DataType.Product(id) => present(SliceElement.Product(id)),
+            DataType.Enumeration(id) => present(SliceElement.Enumeration(id)),
+            DataType.Optional(payload) => present(SliceElement.Optional(payload)),
+            DataType.StaticText | DataType.BorrowedText | DataType.NamedText(_) => present(SliceElement.Text),
             _ => none
         }
     }
@@ -197,7 +212,11 @@ extend SliceElement {
     pub fn value_type(): DataType {
         match self {
             SliceElement.Byte => DataType.Scalar(Scalar.U8),
-            SliceElement.Product(id) => DataType.Product(id)
+            SliceElement.Product(id) => DataType.Product(id),
+            SliceElement.Scalar(scalar) => DataType.Scalar(scalar),
+            SliceElement.Enumeration(id) => DataType.Enumeration(id),
+            SliceElement.Optional(payload) => DataType.Optional(payload),
+            SliceElement.Text => DataType.BorrowedText
         }
     }
 
@@ -261,10 +280,10 @@ pub copy enum DataType {
     ReadOptionalCell(ProductId), RawOptionalCell(ProductId)
 }
 
-pub copy enum CopyPayload { Scalar(Scalar), Product(ProductId), Enumeration(EnumId) }
+pub copy enum CopyPayload { Scalar(Scalar), Product(ProductId), ReadProduct(ProductId), Enumeration(EnumId), Text }
 pub copy enum EffectPayload {
     Scalar(Scalar), Product(ProductId), Enumeration(EnumId), Pointer(ThinPointer),
-    OptionalScalar(Scalar), OptionalProduct(ProductId), OptionalEnumeration(EnumId)
+    OptionalScalar(Scalar), OptionalProduct(ProductId), OptionalEnumeration(EnumId), Text
 }
 pub copy type OutcomeType { pub ok: EffectPayload; pub err: EffectPayload }
 
@@ -273,14 +292,17 @@ extend CopyPayload {
         match self {
             CopyPayload.Scalar(scalar) => DataType.Scalar(scalar),
             CopyPayload.Product(id) => DataType.Product(id),
-            CopyPayload.Enumeration(id) => DataType.Enumeration(id)
+            CopyPayload.ReadProduct(id) => DataType.ReadProductPlace(id),
+            CopyPayload.Enumeration(id) => DataType.Enumeration(id),
+            CopyPayload.Text => DataType.BorrowedText
         }
     }
     pub fn as_effect(optional: bool = false): EffectPayload {
         match self {
             CopyPayload.Scalar(scalar) => if optional { EffectPayload.OptionalScalar(scalar) } else { EffectPayload.Scalar(scalar) },
-            CopyPayload.Product(id) => if optional { EffectPayload.OptionalProduct(id) } else { EffectPayload.Product(id) },
+            CopyPayload.Product(id) | CopyPayload.ReadProduct(id) => if optional { EffectPayload.OptionalProduct(id) } else { EffectPayload.Product(id) },
             CopyPayload.Enumeration(id) => if optional { EffectPayload.OptionalEnumeration(id) } else { EffectPayload.Enumeration(id) },
+            CopyPayload.Text => EffectPayload.Text
         }
     }
 }
@@ -295,6 +317,7 @@ extend EffectPayload {
             EffectPayload.OptionalScalar(scalar) => DataType.Optional(CopyPayload.Scalar(scalar)),
             EffectPayload.OptionalProduct(id) => DataType.Optional(CopyPayload.Product(id)),
             EffectPayload.OptionalEnumeration(id) => DataType.Optional(CopyPayload.Enumeration(id)),
+            EffectPayload.Text => DataType.BorrowedText
         }
     }
 
@@ -309,7 +332,8 @@ extend EffectPayload {
             },
             EffectPayload.OptionalScalar(scalar) => (9usize, scalar as usize, 0usize),
             EffectPayload.OptionalProduct(id) => (10usize, id.module_index, id.index),
-            EffectPayload.OptionalEnumeration(id) => (11usize, id.module_index, id.index)
+            EffectPayload.OptionalEnumeration(id) => (11usize, id.module_index, id.index),
+            EffectPayload.Text => (12usize, 0usize, 0usize)
         }
     }
 }
@@ -468,8 +492,10 @@ extend DataType {
         match self {
             DataType.Scalar(Scalar.Never) => none,
             DataType.Scalar(scalar) => present(CopyPayload.Scalar(scalar)),
-            DataType.Product(id) => present(CopyPayload.Product(id)),
+            DataType.Product(id) | DataType.ReadByteProduct(id) => present(CopyPayload.Product(id)),
+            DataType.ReadProductPlace(id) => present(CopyPayload.ReadProduct(id)),
             DataType.Enumeration(id) => present(CopyPayload.Enumeration(id)),
+            DataType.BorrowedText | DataType.StaticText | DataType.NamedText(_) => present(CopyPayload.Text),
             _ => none
         }
     }

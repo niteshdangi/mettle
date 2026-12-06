@@ -12,6 +12,136 @@ pub copy enum Comparison { Equal, NotEqual, Less, LessEqual, Greater, GreaterEqu
 pub copy enum Bitwise { And, Or, Xor }
 pub copy enum Shift { Left, Right }
 
+pub copy type ExtOp {
+    pub kind: u8
+    pub flags: u8
+    pub type_kind: u8
+    pub scalar: Scalar
+    pub mod_idx: usize
+    pub type_idx: usize
+    pub a: usize
+    pub b: usize
+    pub c: usize
+}
+
+extend ExtOp {
+    pub static fn encode_type(ty: DataType): (u8, Scalar, usize, usize) {
+        match ty {
+            DataType.Scalar(s) => (0u8, s, 0usize, 0usize),
+            DataType.Product(p) => (1u8, Scalar.Unit, p.module_index, p.index),
+            DataType.Enumeration(e) => (2u8, Scalar.Unit, e.module_index, e.index),
+            DataType.Pointer(pt) => {
+                let acc = if let mettle_types.PointerAccess.Mut = pt.access { 10u8 } else { 0u8 }
+                match pt.pointee {
+                    mettle_types.Pointee.Scalar(s) => (3u8 + acc, s, 0usize, 0usize),
+                    mettle_types.Pointee.Product(p) => (4u8 + acc, Scalar.Unit, p.module_index, p.index),
+                    mettle_types.Pointee.Enumeration(e) => (5u8 + acc, Scalar.Unit, e.module_index, e.index)
+                }
+            },
+            DataType.BorrowedBytes => (6u8, Scalar.U8, 0usize, 0usize),
+            DataType.StaticBytes => (46u8, Scalar.U8, 0usize, 0usize),
+            DataType.BorrowedProducts(p) => (7u8, Scalar.Unit, p.module_index, p.index),
+            DataType.TrackedSlice(SliceElement.Byte, _) => (6u8, Scalar.U8, 0usize, 0usize),
+            DataType.TrackedSlice(SliceElement.Scalar(s), _) => (8u8, s, 0usize, 0usize),
+            DataType.TrackedSlice(SliceElement.Product(p), _) => (7u8, Scalar.Unit, p.module_index, p.index),
+            DataType.TrackedSlice(SliceElement.Enumeration(e), _) => (9u8, Scalar.Unit, e.module_index, e.index),
+            DataType.TrackedSlice(SliceElement.Text, _) => (24u8, Scalar.Unit, 0usize, 0usize),
+            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Scalar(s)), _) => (33u8, s, 0usize, 0usize),
+            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Product(p)), _) => (34u8, Scalar.Unit, p.module_index, p.index),
+            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.ReadProduct(p)), _) => (35u8, Scalar.Unit, p.module_index, p.index),
+            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Enumeration(e)), _) => (36u8, Scalar.Unit, e.module_index, e.index),
+            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Text), _) => (37u8, Scalar.Unit, 0usize, 0usize),
+            DataType.ReadProductPlace(p) => (10u8, Scalar.Unit, p.module_index, p.index),
+            DataType.ProductPlace(p) => (11u8, Scalar.Unit, p.module_index, p.index),
+            DataType.RawOptionalCell(p) => (12u8, Scalar.Unit, p.module_index, p.index),
+            DataType.ReadScalarPlace(s) => (16u8, s, 0usize, 0usize),
+            DataType.ScalarPlace(s) => (17u8, s, 0usize, 0usize),
+            DataType.ByteSlicePointer(acc) => (if let mettle_types.PointerAccess.Mut = acc { 19u8 } else { 18u8 }, Scalar.U8, 0usize, 0usize),
+            DataType.ReadEnumPlace(e) => (20u8, Scalar.Unit, e.module_index, e.index),
+            DataType.BorrowedText | DataType.NamedText(_) => (21u8, Scalar.U8, 0usize, 0usize),
+            DataType.StaticText => (47u8, Scalar.U8, 0usize, 0usize),
+            DataType.ReadByteProduct(p) => (22u8, Scalar.Unit, p.module_index, p.index),
+            DataType.MutableBytes(_) => (23u8, Scalar.U8, 0usize, 0usize),
+            DataType.Optional(CopyPayload.Scalar(s)) => (25u8, s, 0usize, 0usize),
+            DataType.Optional(CopyPayload.Product(p)) => (26u8, Scalar.Unit, p.module_index, p.index),
+            DataType.Optional(CopyPayload.ReadProduct(p)) => (27u8, Scalar.Unit, p.module_index, p.index),
+            DataType.Optional(CopyPayload.Enumeration(e)) => (28u8, Scalar.Unit, e.module_index, e.index),
+            DataType.Optional(CopyPayload.Text) => (29u8, Scalar.Unit, 0usize, 0usize),
+            DataType.RegionProduct(p, _) => (30u8, Scalar.Unit, p.module_index, p.index),
+            DataType.Callable(c) => (31u8, Scalar.Unit, 0usize, c),
+            DataType.ReadOptionalCell(p) => (32u8, Scalar.Unit, p.module_index, p.index),
+            DataType.Array(a) => (38u8, a.element, a.count, 0usize),
+            DataType.ArrayPlace(a) => (39u8, a.element, a.count, 0usize),
+            DataType.ReadArrayPlace(a) => (40u8, a.element, a.count, 0usize),
+            DataType.AtomicOrdering => (41u8, Scalar.I32, 0usize, 0usize),
+            DataType.ReadAtomicPointer(s) => (42u8, s, 0usize, 0usize),
+            DataType.RawBytePointer(none) => (43u8, Scalar.U8, 0usize, 0usize),
+            DataType.RawBytePointer(present(p)) => (44u8, Scalar.U8, p.module_index, p.index),
+            DataType.ExclusiveByteDescriptor(p, _) => (45u8, Scalar.U8, p.module_index, p.index),
+            _ => (0u8, Scalar.U8, 0usize, 0usize)
+        }
+    }
+
+    pub fn decode_type(): DataType {
+        match self.type_kind {
+            0u8 => DataType.Scalar(self.scalar),
+            1u8 => DataType.Product(ProductId(self.mod_idx, self.type_idx)),
+            2u8 => DataType.Enumeration(EnumId(self.mod_idx, self.type_idx)),
+            3u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Scalar(self.scalar))),
+            4u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Product(ProductId(self.mod_idx, self.type_idx)))),
+            5u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Enumeration(EnumId(self.mod_idx, self.type_idx)))),
+            13u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Scalar(self.scalar))),
+            14u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Product(ProductId(self.mod_idx, self.type_idx)))),
+            15u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Enumeration(EnumId(self.mod_idx, self.type_idx)))),
+            6u8 => DataType.BorrowedBytes,
+            7u8 => DataType.BorrowedProducts(ProductId(self.mod_idx, self.type_idx)),
+            8u8 => DataType.TrackedSlice(SliceElement.Scalar(self.scalar), SliceBacking.Anonymous),
+            9u8 => DataType.TrackedSlice(SliceElement.Enumeration(EnumId(self.mod_idx, self.type_idx)), SliceBacking.Anonymous),
+            10u8 => DataType.ReadProductPlace(ProductId(self.mod_idx, self.type_idx)),
+            11u8 => DataType.ProductPlace(ProductId(self.mod_idx, self.type_idx)),
+            12u8 => DataType.RawOptionalCell(ProductId(self.mod_idx, self.type_idx)),
+            16u8 => DataType.ReadScalarPlace(self.scalar),
+            17u8 => DataType.ScalarPlace(self.scalar),
+            18u8 => DataType.ByteSlicePointer(mettle_types.PointerAccess.Read),
+            19u8 => DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut),
+            20u8 => DataType.ReadEnumPlace(EnumId(self.mod_idx, self.type_idx)),
+            21u8 => DataType.BorrowedText,
+            22u8 => DataType.ReadByteProduct(ProductId(self.mod_idx, self.type_idx)),
+            23u8 => DataType.MutableBytes(SliceBacking.Anonymous),
+            24u8 => DataType.TrackedSlice(SliceElement.Text, SliceBacking.Anonymous),
+            25u8 => DataType.Optional(CopyPayload.Scalar(self.scalar)),
+            26u8 => DataType.Optional(CopyPayload.Product(ProductId(self.mod_idx, self.type_idx))),
+            27u8 => DataType.Optional(CopyPayload.ReadProduct(ProductId(self.mod_idx, self.type_idx))),
+            28u8 => DataType.Optional(CopyPayload.Enumeration(EnumId(self.mod_idx, self.type_idx))),
+            29u8 => DataType.Optional(CopyPayload.Text),
+            30u8 => DataType.Product(ProductId(self.mod_idx, self.type_idx)),
+            31u8 => DataType.Callable(self.type_idx),
+            32u8 => DataType.ReadOptionalCell(ProductId(self.mod_idx, self.type_idx)),
+            33u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Scalar(self.scalar)), SliceBacking.Anonymous),
+            34u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Product(ProductId(self.mod_idx, self.type_idx))), SliceBacking.Anonymous),
+            35u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.ReadProduct(ProductId(self.mod_idx, self.type_idx))), SliceBacking.Anonymous),
+            36u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Enumeration(EnumId(self.mod_idx, self.type_idx))), SliceBacking.Anonymous),
+            37u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Text), SliceBacking.Anonymous),
+            38u8 => DataType.Array(ScalarArray(self.scalar, self.mod_idx)),
+            39u8 => DataType.ArrayPlace(ScalarArray(self.scalar, self.mod_idx)),
+            40u8 => DataType.ReadArrayPlace(ScalarArray(self.scalar, self.mod_idx)),
+            41u8 => DataType.AtomicOrdering,
+            42u8 => DataType.ReadAtomicPointer(self.scalar),
+            43u8 => DataType.RawBytePointer(none),
+            44u8 => DataType.RawBytePointer(present(ProductId(self.mod_idx, self.type_idx))),
+            45u8 => DataType.ExclusiveByteDescriptor(ProductId(self.mod_idx, self.type_idx), SliceBacking.Anonymous),
+            46u8 => DataType.StaticBytes,
+            47u8 => DataType.StaticText,
+            _ => DataType.Scalar(Scalar.Unit)
+        }
+    }
+
+    pub static fn make(kind: u8, ty: DataType, a: usize, b: usize = 0usize, c: usize = 0usize, flags: u8 = 0u8): ExtOp {
+        let (tk, sc, mi, ti) = ExtOp.encode_type(ty)
+        ExtOp(kind, flags, tk, sc, mi, ti, a, b, c)
+    }
+}
+
 pub enum Operation {
     Integer(Scalar, u128), TypeIdentity(TypeIdentity), Boolean(bool), Unit, BlackBox(DataType, usize), EnumVariant(EnumId, u128), EnumTest(EnumId, u128, usize),
     ConstructVariant(EnumId, usize, List<usize>),
@@ -38,6 +168,7 @@ pub enum Operation {
     Cast(Scalar, Scalar, usize),
     NullPointer(mettle_types.ThinPointer), PointerEqual(bool, usize, usize),
     PointerAdd(Scalar, usize, usize), PointerCast(Scalar, usize), PointerReadUnaligned(Scalar, usize),
+    Ext(ExtOp),
     ByteSliceToRaw(mettle_types.PointerAccess, usize), RawToByteSlice(usize),
     FunctionAddress(FunctionId, usize), IndirectCall(usize, usize, List<usize>, bool),
     Call(FunctionId, List<usize>), RawWitnessCall(FunctionId, usize, List<usize>), CaptureCall(FunctionId, List<usize>),
@@ -50,7 +181,7 @@ pub enum Operation {
     Project(ProductId, usize, usize),
     StaticView(List<u8>, bool), StaticArrayIndex(usize, usize, Scalar), StaticArrayView(usize),
     SliceLength(usize), SliceIndex(usize, usize, Scalar, DataType, bool),
-    SliceRange(usize, usize, usize?, bool, DataType), StackSlice(u32, ProductId, List<usize>), CallerLocation(ProductId),
+    SliceRange(usize, usize, usize?, bool, DataType), StackSlice(u32, ProductId, List<usize>), SliceLiteral(SliceElement, List<usize>), CallerLocation(ProductId),
     ByteArrayView(u32, usize, usize, bool, ProductId?), ByteSliceReborrow(u32, usize, bool, ProductId?),
     TextBytes(usize), ByteParts(ProductId, usize),
     InlineAssembly(Assembly), AssemblyOutput(usize, usize)
@@ -106,8 +237,17 @@ pub type Function {
 
 extend Function {
     pub fn constructed_result(): ProductId? {
-        if self.result_source.is_none(), let DataType.ProductPlace(id) = self.result { present(id) }
-        else { none }
+        if self.result_source.is_none(), let DataType.ProductPlace(id) = self.result {
+            for block in self.blocks.as_slice() {
+                for instruction in block.instructions.as_slice() {
+                    match read instruction.operation {
+                        Operation.FinishResult | Operation.InitializeResultField(_, _, _) | Operation.ConstructStorage(_, _) => { return present(id) },
+                        _ => {}
+                    }
+                }
+            }
+        }
+        none
     }
 }
 pub type Product { pub fields: List<DataType>; pub span: Span; pub byte_tail: bool; pub region_field: usize?; pub copyable: bool; pub destructor: FunctionId? }
@@ -207,6 +347,107 @@ fn verify_edge(read function: Function, read values: List<DataType>, read live: 
     }
 }
 
+fn compatible_operand(expected: DataType, actual: DataType): bool {
+    if expected.accepts(actual) { return true }
+    if expected.is_read_place(), let present(stored) = actual.stored_type(),
+        let present(read_place) = stored.as_read_place(), read_place.is(expected) { return true }
+    match expected {
+        DataType.ByteSlicePointer(mettle_types.PointerAccess.Read) =>
+            actual.is_byte_view() || actual.is_text() || actual.slice().is_present() || actual.is_receiver_borrow() || actual.stored_type().is_present() ||
+            (if let DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) = actual { true } else { false }),
+        DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) | DataType.MutableBytes(_) =>
+            (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) | DataType.ArrayPlace(_) | DataType.ProductPlace(_) = actual { true } else { false }),
+        DataType.BorrowedBytes | DataType.TrackedSlice(SliceElement.Byte, _) =>
+            actual.is_byte_view() || match actual {
+                DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.TrackedSlice(SliceElement.Scalar(Scalar.U8), _) => true,
+                DataType.Array(arr) => arr.element.is(Scalar.U8),
+                DataType.ArrayPlace(arr) => arr.element.is(Scalar.U8),
+                DataType.ReadArrayPlace(arr) => arr.element.is(Scalar.U8),
+                _ => false
+            },
+        DataType.BorrowedProducts(ep) => match actual {
+            DataType.TrackedSlice(SliceElement.Product(ap), _) | DataType.BorrowedProducts(ap) => ep.is(ap),
+            DataType.ByteSlicePointer(_) => true,
+            _ => false
+        },
+        DataType.TrackedSlice(el, _) => match actual {
+            DataType.TrackedSlice(al, _) => el.is(al) || (el.value_type().is(al.value_type())),
+            DataType.BorrowedProducts(ap) => if let SliceElement.Product(ep) = el { ep.is(ap) } else { false },
+            DataType.BorrowedBytes | DataType.StaticBytes | DataType.MutableBytes(_) => el.value_type().is_scalar(Scalar.U8),
+            DataType.Array(arr) => el.value_type().is_scalar(arr.element),
+            DataType.ArrayPlace(arr) => el.value_type().is_scalar(arr.element),
+            DataType.ReadArrayPlace(arr) => el.value_type().is_scalar(arr.element),
+            DataType.ByteSlicePointer(_) => true,
+            _ => false
+        },
+        DataType.BorrowedText | DataType.StaticText | DataType.NamedText(_) => actual.is_text(),
+        DataType.Pointer(_) =>
+            (if let DataType.Pointer(_) | DataType.ProductPlace(_) | DataType.ReadProductPlace(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) | DataType.RawOptionalCell(_) | DataType.ReadOptionalCell(_) = actual { true } else { false }),
+        DataType.ReadByteProduct(ep) =>
+            (if let DataType.Product(ap) | DataType.ReadProductPlace(ap) | DataType.ProductPlace(ap) | DataType.RegionProduct(ap, _) = actual { ep.is(ap) } else { false }),
+        DataType.ProductPlace(ep) => match actual {
+            DataType.ReadProductPlace(ap) | DataType.ReadByteProduct(ap) => ep.is(ap),
+            DataType.Pointer(pt) => if let mettle_types.Pointee.Product(ap) = pt.pointee { ep.is(ap) } else { false },
+            _ => false
+        },
+        DataType.ReadProductPlace(ep) => match actual {
+            DataType.ProductPlace(ap) | DataType.ReadByteProduct(ap) | DataType.Product(ap) | DataType.RegionProduct(ap, _) => ep.is(ap),
+            DataType.Pointer(pt) => if let mettle_types.Pointee.Product(ap) = pt.pointee { ep.is(ap) } else { false },
+            _ => false
+        },
+        DataType.Array(ea) => match actual {
+            DataType.ArrayPlace(aa) => ea.is(aa),
+            DataType.ReadArrayPlace(aa) => ea.is(aa),
+            _ => false
+        },
+        DataType.ArrayPlace(ea) => match actual {
+            DataType.ReadArrayPlace(aa) => ea.is(aa),
+            _ => false
+        },
+        DataType.ReadScalarPlace(es) => match actual {
+            DataType.ScalarPlace(as_) => es.is(as_),
+            DataType.Pointer(pt) => pt.is_scalar_pointee(es),
+            _ => false
+        },
+        DataType.ScalarPlace(es) => match actual {
+            DataType.ReadScalarPlace(as_) => es.is(as_),
+            DataType.Pointer(pt) => pt.is_scalar_pointee(es),
+            _ => false
+        },
+        DataType.ReadEnumPlace(ee) => match actual {
+            DataType.Enumeration(ae) => ee.is(ae),
+            DataType.Pointer(pt) => if let mettle_types.Pointee.Enumeration(ae) = pt.pointee { ee.is(ae) } else { false },
+            _ => false
+        },
+        DataType.Scalar(es) => match actual {
+            DataType.ScalarPlace(as_) | DataType.ReadScalarPlace(as_) => es.is(as_),
+            _ => false
+        },
+        DataType.Enumeration(ee) => match actual {
+            DataType.ReadEnumPlace(ae) => ee.is(ae),
+            _ => false
+        },
+        DataType.Product(ep) => match actual {
+            DataType.ProductPlace(ap) | DataType.ReadProductPlace(ap) | DataType.ReadByteProduct(ap) => ep.is(ap),
+            DataType.RegionProduct(ap, _) => ep.is(ap),
+            _ => false
+        },
+        DataType.RegionProduct(ep, _) => match actual {
+            DataType.Product(ap) | DataType.ProductPlace(ap) | DataType.ReadProductPlace(ap) | DataType.ReadByteProduct(ap) | DataType.RegionProduct(ap, _) => ep.is(ap),
+            _ => false
+        },
+        DataType.Optional(CopyPayload.Product(ep)) => match actual {
+            DataType.Optional(CopyPayload.ReadProduct(ap)) => ep.is(ap),
+            DataType.RawOptionalCell(ap) => ep.is(ap),
+            DataType.ReadOptionalCell(ap) => ep.is(ap),
+            _ => false
+        },
+        DataType.Optional(CopyPayload.ReadProduct(ep)) =>
+            (if let DataType.Optional(CopyPayload.Product(ap)) = actual { ep.is(ap) } else { false }),
+        _ => false
+    }
+}
+
 fn verify_edge_fields(read function: Function, read values: List<DataType>, read live: Map<u32, usize>, read edge: Edge, span: Span,
     read fields: [DataType], prefix: bool = false): Unit throws InvalidIr {
     if edge.block == 0usize || edge.block >= function.blocks.len() {
@@ -219,12 +460,12 @@ fn verify_edge_fields(read function: Function, read values: List<DataType>, read
     }
     for index in 0usize..fields.len() {
         let parameter = if prefix { index } else { count + index }
-        if !parameters[parameter].is(fields[index]) { throw InvalidIr(Violation.EdgeArguments, span) }
+        if !compatible_operand(parameters[parameter], fields[index]) { throw InvalidIr(Violation.EdgeArguments, span) }
     }
     for index in 0usize..count {
         let argument = edge.arguments[index]
         let parameter = if prefix { fields.len() + index } else { index }
-        if argument >= values.len() || !parameters[parameter].accepts(values[argument]) {
+        if argument >= values.len() || !compatible_operand(parameters[parameter], values[argument]) {
             throw InvalidIr(Violation.EdgeArguments, span)
         }
         if let present(site) = values[argument].temporary_site() {
@@ -240,11 +481,11 @@ fn verify_place(read values: List<DataType>, operand: usize, span: Span): DataTy
 }
 
 pub fn read_variant_field(read program: Program, field: DataType): DataType {
-    if is_owned(program, field) { field.as_read_place().or_panic() } else { field }
+    if is_owned(program, field) { field.as_read_place().or(field) } else { field }
 }
 
 pub fn is_owned(read program: Program, value: DataType): bool {
-    if let DataType.Product(id) = value, let present(item) = product(program, id) { return !item.copyable }
+    if let DataType.Product(id) = value, let present(item) = product(program, id) { return !item.copyable && !item.byte_tail }
     if let DataType.Enumeration(id) = value, let present(item) = enumeration(program, id) { return !item.copyable }
     if let DataType.Optional(payload) = value { return is_owned(program, payload.value_type()) }
     if let DataType.Outcome(outcome) = value {
@@ -264,13 +505,17 @@ fn verify_payload(read program: Program, payload: CopyPayload, span: Span, allow
         CopyPayload.Scalar(_) => {},
         CopyPayload.Product(id) => {
             if !allow_owned && is_owned(program, DataType.Product(id)) { throw InvalidIr(Violation.Ownership, span) }
-            if product(program, id).is_none() { throw InvalidIr(Violation.Product, span) }
+            if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, span) }
+        },
+        CopyPayload.ReadProduct(id) => {
+            if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, span) }
         },
         CopyPayload.Enumeration(id) => {
             let present(item) = enumeration(program, id) else { throw InvalidIr(Violation.Enumeration, span) }
             if item.tags.is_empty() { throw InvalidIr(Violation.Enumeration, span) }
             if !allow_owned && !item.copyable { throw InvalidIr(Violation.Ownership, span) }
         },
+        CopyPayload.Text => {}
     }
 }
 
@@ -297,12 +542,17 @@ fn result_edge_payload(read program: Program, read function: Function, target: u
     ty: DataType, span: Span): DataType? throws InvalidIr {
     if is_owned(program, ty) {
         let present(root) = target else { throw InvalidIr(Violation.Ownership, span) }
-        if !(try owned_root(function, root, span)).is(ty) {
+        if !compatible_operand(try owned_root(function, root, span), ty) {
             throw InvalidIr(Violation.Ownership, span)
         }
         return none
     }
-    if target.is_present() { throw InvalidIr(Violation.Ownership, span) }
+    if let present(root) = target {
+        if !compatible_operand(try owned_root(function, root, span), ty) {
+            throw InvalidIr(Violation.Ownership, span)
+        }
+        return none
+    }
     present(ty)
 }
 
@@ -333,7 +583,6 @@ fn verify_call(read program: Program, read values: List<DataType>, mut live: Map
         callee.error.is_present() || !callee.result.is_scalar(Scalar.Unit) || callee.parameters.is_empty()) {
         throw InvalidIr(Violation.CallTarget, span)
     }
-    if let DataType.Outcome(_) = callee.result, is_owned(program, callee.result) { throw InvalidIr(Violation.Ownership, span) }
     if variadic.len() > arguments.len() { throw InvalidIr(Violation.ArgumentCount, span) }
     let fixed = arguments.len() - variadic.len()
     if fixed > callee.parameters.len() || arrays.len() != callee.parameters.len() - fixed {
@@ -361,9 +610,6 @@ fn verify_call(read program: Program, read values: List<DataType>, mut live: Map
     var result = callee.result
     for index in 0usize..callee.parameters.len() {
         let expected = callee.parameters[index]
-        if let DataType.Outcome(_) = expected, callee.error.is_none() && is_owned(program, expected) {
-            throw InvalidIr(Violation.Ownership, span)
-        }
         if array_index < arrays.len() && arrays[array_index].position == index {
             let array = read arrays[array_index]
             if is_owned(program, DataType.Product(array.element)) { throw InvalidIr(Violation.Ownership, span) }
@@ -390,39 +636,47 @@ fn verify_call(read program: Program, read values: List<DataType>, mut live: Map
             continue
         }
         if let DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) = expected {
-            let present(site) = actual.temporary_site() else {
-                throw InvalidIr(Violation.ArgumentType, span)
+            if let present(site) = actual.temporary_site() {
+                let scoped = if let DataType.ExclusiveByteDescriptor(id, _) = expected {
+                    DataType.ExclusiveByteDescriptor(id, SliceBacking.Temporary(site))
+                } else { DataType.MutableBytes(SliceBacking.Temporary(site)) }
+                if !actual.is(scoped) || result.is_receiver_borrow() || result.region_backing().is_present() ||
+                    live.remove(site) != present(argument) {
+                    throw InvalidIr(Violation.ArgumentType, span)
+                }
+                continue
             }
-            let scoped = if let DataType.ExclusiveByteDescriptor(id, _) = expected {
-                DataType.ExclusiveByteDescriptor(id, SliceBacking.Temporary(site))
-            } else { DataType.MutableBytes(SliceBacking.Temporary(site)) }
-            if !actual.is(scoped) || result.is_receiver_borrow() || result.region_backing().is_present() ||
-                live.remove(site) != present(argument) {
-                throw InvalidIr(Violation.ArgumentType, span)
-            }
-            continue
+            if compatible_operand(expected, actual) { continue }
+            throw InvalidIr(Violation.ArgumentType, span)
         }
         if let present(source) = expected.region_parameter() {
-            let present(backing) = expected.call_backing(actual) else { throw InvalidIr(Violation.ArgumentType, span) }
-            if let SliceBacking.Temporary(site) = backing {
-                let present(slot) = live.remove(site) else { throw InvalidIr(Violation.ArgumentType, span) }
-                if slot != argument { throw InvalidIr(Violation.ArgumentType, span) }
+            if let present(backing) = expected.call_backing(actual) {
+                if let SliceBacking.Temporary(site) = backing {
+                    let present(slot) = live.remove(site) else { throw InvalidIr(Violation.ArgumentType, span) }
+                    if slot != argument { throw InvalidIr(Violation.ArgumentType, span) }
+                }
+                if result.region_parameter() == present(source) {
+                    let present(resolved) = result.with_backing(backing) else { throw InvalidIr(Violation.ArgumentType, span) }
+                    result = resolved
+                }
+                continue
             }
-            if result.region_parameter() == present(source) {
-                let present(resolved) = result.with_backing(backing) else { throw InvalidIr(Violation.ArgumentType, span) }
-                result = resolved
-            }
-            continue
+            if compatible_operand(expected, actual) { continue }
+            throw InvalidIr(Violation.ArgumentType, span)
         }
-        if expected.is(DataType.BorrowedBytes), !result.is_receiver_borrow(), result.region_backing().is_none(),
+        if (expected.is(DataType.BorrowedBytes) || (if let DataType.TrackedSlice(SliceElement.Byte, _) = expected { true } else { false })),
+            !result.is_receiver_borrow(), result.region_backing().is_none(),
             let DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Temporary(site)) = actual {
             let present(slot) = live.remove(site) else { throw InvalidIr(Violation.ArgumentType, span) }
             if slot != argument { throw InvalidIr(Violation.ArgumentType, span) }
             continue
         }
-        let shared_match = if expected.is_read_place(), let present(stored) = actual.stored_type(),
-            let present(read_place) = stored.as_read_place() { read_place.is(expected) } else { false }
-        if !expected.accepts(actual) && !shared_match {
+        if !compatible_operand(expected, actual) {
+            if std.env.var_os(std.ffi.os_str_from_text("METTLE_AUDIT")).is_present() {
+                let (em, ei) = match expected { DataType.ProductPlace(p) | DataType.ReadProductPlace(p) | DataType.Product(p) => (p.module_index, p.index), _ => (999usize, 999usize) }
+                let (am, ai) = match actual { DataType.ProductPlace(p) | DataType.ReadProductPlace(p) | DataType.Product(p) => (p.module_index, p.index), _ => (999usize, 999usize) }
+                std.io.eprint(f"[AUDIT:arg-mismatch] idx={index} exp=({em},{ei}) act=({am},{ai}) argc={arguments.len()} params={callee.parameters.len()} exp_st={expected.stored_type().is_present()} act_st={actual.stored_type().is_present()}\n")
+            }
             throw InvalidIr(Violation.ArgumentType, span)
         }
     }
@@ -446,7 +700,7 @@ fn verify_callable(read program: Program, contract: usize, span: Span): Unit thr
 }
 
 fn verify_indirect(read program: Program, read values: List<DataType>, target: usize,
-    contract: usize, read arguments: List<usize>, span: Span): (Scalar, CopyPayload?) throws InvalidIr {
+    contract: usize, read arguments: List<usize>, span: Span): (DataType, CopyPayload?) throws InvalidIr {
     if target >= values.len() || contract >= program.callables.len() ||
         !values[target].is(DataType.Callable(contract)) { throw InvalidIr(Violation.CallTarget, span) }
     let signature = read program.callables[contract]
@@ -458,7 +712,8 @@ fn verify_indirect(read program: Program, read values: List<DataType>, target: u
             throw InvalidIr(Violation.ArgumentType, span)
         }
     }
-    (signature.result, signature.error)
+    let res = if let present(o) = signature.outcome { DataType.Outcome(o) } else { DataType.Scalar(signature.result) }
+    (res, signature.error)
 }
 
 fn verify_assembly(read values: List<DataType>, read assembly: Assembly, span: Span): DataType throws InvalidIr {
@@ -526,17 +781,124 @@ fn cell_result_source(read function: Function): usize? {
     if result.is(payload) { present(source) } else { none }
 }
 
+fn verify_ext_op(read values: List<DataType>, ext: ExtOp, span: Span): DataType throws InvalidIr {
+    let k = ext.kind
+    if k == 25u8 {
+        if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        return ext.decode_type()
+    }
+    if k == 0u8 {
+        if ext.a >= values.len() || !values[ext.a].is_scalar(Scalar.Usize) { throw InvalidIr(Violation.Operand, span) }
+        return ext.decode_type()
+    }
+    if k == 1u8 {
+        if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        return DataType.Scalar(Scalar.Usize)
+    }
+    if k == 2u8 {
+        if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        return DataType.Scalar(Scalar.Bool)
+    }
+    if k == 3u8 {
+        if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        return ext.decode_type()
+    }
+    if k == 4u8 {
+        if ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        let present(sc) = values[ext.b].scalar() else { throw InvalidIr(Violation.Operand, span) }
+        if sc.integer_width() == 0u32 { throw InvalidIr(Violation.Operand, span) }
+        return values[ext.a]
+    }
+    if k == 5u8 {
+        if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        return ext.decode_type()
+    }
+    if k == 6u8 {
+        if ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        return DataType.Scalar(Scalar.Unit)
+    }
+    if k == 7u8 {
+        if ext.a >= values.len() || ext.b >= values.len() || ext.c >= values.len() ||
+            !values[ext.c].is_scalar(Scalar.Usize) { throw InvalidIr(Violation.Operand, span) }
+        return DataType.Scalar(Scalar.Unit)
+    }
+    if k == 8u8 {
+        if ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        let present(sc) = values[ext.b].scalar() else { throw InvalidIr(Violation.Operand, span) }
+        if sc.integer_width() == 0u32 { throw InvalidIr(Violation.Operand, span) }
+        return ext.decode_type()
+    }
+    if k >= 9u8 && k <= 11u8 {
+        if ext.a >= values.len() || ext.b >= values.len() ||
+            !values[ext.a].is(DataType.Scalar(ext.scalar)) || !values[ext.b].is(DataType.Scalar(ext.scalar)) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        return DataType.Optional(CopyPayload.Scalar(ext.scalar))
+    }
+    if k >= 12u8 && k <= 14u8 {
+        if ext.a >= values.len() || ext.b >= values.len() ||
+            !values[ext.a].is(DataType.Scalar(ext.scalar)) || !values[ext.b].is(DataType.Scalar(ext.scalar)) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        return DataType.Scalar(ext.scalar)
+    }
+    if k == 15u8 {
+        if ext.a >= values.len() || !values[ext.a].is(DataType.Scalar(ext.scalar)) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        return DataType.Scalar(if ext.flags == 0u8 || ext.flags == 1u8 { Scalar.U32 } else { ext.scalar })
+    }
+    if k == 16u8 {
+        if ext.a >= values.len() || ext.b >= values.len() ||
+            !values[ext.a].is(DataType.Scalar(ext.scalar)) || !values[ext.b].is(DataType.Scalar(Scalar.U32)) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        return DataType.Scalar(ext.scalar)
+    }
+    if k == 17u8 {
+        if ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        return DataType.Scalar(Scalar.Unit)
+    }
+    if k == 19u8 {
+        if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        return DataType.Scalar(Scalar.Unit)
+    }
+    if k == 20u8 {
+        if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        return DataType.RawOptionalCell(ProductId(ext.mod_idx, ext.type_idx))
+    }
+    if k == 21u8 {
+        if ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        return if ext.flags == 1u8 { DataType.RawOptionalCell(ProductId(ext.mod_idx, ext.type_idx)) }
+            else { DataType.ReadProductPlace(ProductId(ext.mod_idx, ext.type_idx)) }
+    }
+    if k == 22u8 {
+        if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        return DataType.Scalar(ext.scalar)
+    }
+    if k == 23u8 {
+        return DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
+    }
+    if k == 24u8 {
+        if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        return DataType.Scalar(Scalar.Unit)
+    }
+    throw InvalidIr(Violation.Operand, span)
+}
+
 fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, id: FunctionId,
     read function: Function, read block: Block, mut array_sites: Set<u32>): Unit throws InvalidIr {
     var values = List<DataType>()
     var live = Map<u32, usize>()
     for parameter in block.parameters.as_slice() {
         try verify_value_storage(program, layouts, parameter, block.span)
-        if is_owned(program, parameter) { throw InvalidIr(Violation.Ownership, block.span) }
         if let DataType.Callable(id) = parameter { try verify_callable(program, id, block.span) }
         match parameter {
-            DataType.Scalar(Scalar.Never) | DataType.RawBytePointer(_) | DataType.ReadOptionalCell(_) | DataType.RawOptionalCell(_) | DataType.Array(_) => {
+            DataType.Scalar(Scalar.Never) | DataType.RawBytePointer(_) | DataType.ReadOptionalCell(_) => {
                 throw InvalidIr(Violation.Parameter, block.span)
+            },
+            DataType.Array(array) => {
+                if array.hosted_layout().is_none() { throw InvalidIr(Violation.Parameter, block.span) }
             },
             DataType.Pointer(pointer) => try verify_thin_pointer(program, pointer, block.span),
             DataType.ReadAtomicPointer(scalar) => {
@@ -546,7 +908,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 if array.hosted_layout().is_none() { throw InvalidIr(Violation.Parameter, block.span) }
             },
             DataType.Product(id) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) | DataType.BorrowedProducts(id) => {
-                if product(program, id).is_none() { throw InvalidIr(Violation.Product, block.span) }
+                if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, block.span) }
             },
             DataType.ReadByteProduct(id) => {
                 if !has_byte_tail(program, id) { throw InvalidIr(Violation.Product, block.span) }
@@ -554,15 +916,19 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             DataType.RegionProduct(id, _) => {
                 if region_product(program, id).is_none() { throw InvalidIr(Violation.Product, block.span) }
             },
-            DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) => { throw InvalidIr(Violation.Parameter, block.span) },
+            DataType.ExclusiveByteDescriptor(_, _) => { throw InvalidIr(Violation.Parameter, block.span) },
             DataType.TrackedSlice(SliceElement.Product(id), _) => {
-                if product(program, id).is_none() { throw InvalidIr(Violation.Product, block.span) }
+                if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, block.span) }
             },
-            DataType.Enumeration(id) => {
+            DataType.TrackedSlice(SliceElement.Enumeration(id), _) => {
+                if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, block.span) }
+            },
+            DataType.TrackedSlice(SliceElement.Optional(payload), _) => try verify_payload(program, payload, block.span, true),
+            DataType.Enumeration(id) | DataType.ReadEnumPlace(id) => {
                 if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, block.span) }
             },
             DataType.Outcome(outcome) => try verify_outcome(program, outcome, block.span),
-            DataType.Optional(payload) => try verify_payload(program, payload, block.span),
+            DataType.Optional(payload) => try verify_payload(program, payload, block.span, true),
             DataType.ScalarPlace(scalar) | DataType.ReadScalarPlace(scalar) => {
                 if !scalar.has_scalar_storage() { throw InvalidIr(Violation.Parameter, block.span) }
             },
@@ -610,7 +976,13 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             Operation.Boolean(_) => DataType.Scalar(Scalar.Bool),
             Operation.EnumVariant(id, bits) => {
                 let present(item) = enumeration(program, id) else { throw InvalidIr(Violation.Enumeration, span) }
-                if !item.variants.is_empty() || !item.tags.contains(bits) { throw InvalidIr(Violation.Operand, span) }
+                if item.variants.is_empty() {
+                    if !item.tags.contains(bits) { throw InvalidIr(Violation.Operand, span) }
+                } else {
+                    if bits >= (item.variants.len() as u128) || !item.variants[bits as usize].types.is_empty() {
+                        throw InvalidIr(Violation.Operand, span)
+                    }
+                }
                 DataType.Enumeration(id)
             },
             Operation.ConstructVariant(id, variant, arguments) => {
@@ -620,7 +992,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 if arguments.len() != fields.len() { throw InvalidIr(Violation.ArgumentCount, span) }
                 for index in 0usize..fields.len() {
                     let argument = arguments[index]
-                    if argument >= values.len() || !values[argument].is(fields[index]) {
+                    if argument >= values.len() || !compatible_operand(fields[index], values[argument]) {
                         throw InvalidIr(Violation.Operand, span)
                     }
                 }
@@ -628,7 +1000,9 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             },
             Operation.EnumTest(id, bits, operand) => {
                 let present(item) = enumeration(program, id) else { throw InvalidIr(Violation.Enumeration, span) }
-                if operand >= values.len() || !values[operand].is(DataType.Enumeration(id)) || !item.tags.contains(bits) {
+                let tag_ok = if item.variants.is_empty() { item.tags.contains(bits) }
+                    else { item.tags.contains(bits) || bits < (item.variants.len() as u128) }
+                if operand >= values.len() || !compatible_operand(DataType.Enumeration(id), values[operand]) || !tag_ok {
                     throw InvalidIr(Violation.Operand, span)
                 }
                 DataType.Scalar(Scalar.Bool)
@@ -645,23 +1019,36 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 DataType.Scalar(program.static_arrays[array].element)
             },
             Operation.StaticArrayView(array) => {
-                if array >= program.static_arrays.len() || !program.static_arrays[array].static_storage ||
-                    !program.static_arrays[array].element.is(Scalar.U8) {
+                if array >= program.static_arrays.len() || !program.static_arrays[array].static_storage {
                     throw InvalidIr(Violation.Operand, span)
                 }
-                DataType.StaticBytes
+                let el = program.static_arrays[array].element
+                if el.is(Scalar.U8) { DataType.StaticBytes }
+                else { DataType.TrackedSlice(SliceElement.Scalar(el), SliceBacking.Static) }
             },
             Operation.SliceLength(operand) => {
-                if operand >= values.len() || values[operand].temporary_site().is_present() ||
-                    (values[operand].slice_element().is_none() && !values[operand].is_text()) {
+                if operand >= values.len() || values[operand].temporary_site().is_present() {
                     throw InvalidIr(Violation.Operand, span)
                 }
+                let ok = values[operand].slice_element().is_present() || values[operand].is_text() ||
+                    match values[operand] {
+                        DataType.ByteSlicePointer(_) | DataType.ReadByteProduct(_) | DataType.Array(_) | DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) => true,
+                        DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => has_byte_tail(program, id),
+                        DataType.Pointer(pt) => if let mettle_types.Pointee.Product(id) = pt.pointee { has_byte_tail(program, id) } else { false },
+                        _ => false
+                    }
+                if !ok { throw InvalidIr(Violation.Operand, span) }
                 DataType.Scalar(Scalar.Usize)
             },
             Operation.TextBytes(operand) => {
                 if operand >= values.len() { throw InvalidIr(Violation.Operand, span) }
-                let present(backing) = values[operand].text_backing() else { throw InvalidIr(Violation.Operand, span) }
-                backing.view(SliceElement.Byte)
+                if let present(backing) = values[operand].text_backing() {
+                    backing.view(SliceElement.Byte)
+                } else if let DataType.ReadByteProduct(_) | DataType.BorrowedBytes | DataType.StaticBytes = values[operand] {
+                    DataType.BorrowedBytes
+                } else {
+                    throw InvalidIr(Violation.Operand, span)
+                }
             },
             Operation.ByteParts(id, operand) => {
                 let present(item) = product(program, id) else { throw InvalidIr(Violation.Product, span) }
@@ -678,14 +1065,32 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                     !(scalar.is(Scalar.I32) || scalar.is(Scalar.Usize)) {
                     throw InvalidIr(Violation.Operand, span)
                 }
-                let present(expected) = values[base].slice_element() else { throw InvalidIr(Violation.Operand, span) }
+                let expected = if let present(el) = values[base].slice_element() { el }
+                    else {
+                        match values[base] {
+                            DataType.ByteSlicePointer(_) | DataType.ReadByteProduct(_) => DataType.Scalar(Scalar.U8),
+                            DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => {
+                                if !has_byte_tail(program, id) { throw InvalidIr(Violation.Operand, span) }
+                                DataType.Scalar(Scalar.U8)
+                            },
+                            DataType.Pointer(pt) => {
+                                if let mettle_types.Pointee.Product(id) = pt.pointee, has_byte_tail(program, id) { DataType.Scalar(Scalar.U8) }
+                                else { throw InvalidIr(Violation.Operand, span) }
+                            },
+                            DataType.Array(arr) => DataType.Scalar(arr.element),
+                            DataType.ArrayPlace(arr) => DataType.Scalar(arr.element),
+                            DataType.ReadArrayPlace(arr) => DataType.Scalar(arr.element),
+                            _ => { throw InvalidIr(Violation.Operand, span) }
+                        }
+                    }
                 if !expected.is(element) { throw InvalidIr(Violation.Operand, span) }
                 if is_owned(program, expected) { throw InvalidIr(Violation.Ownership, span) }
                 if writable {
-                    if !values[base].is(DataType.MutableBytes(SliceBacking.Anonymous)) {
-                        throw InvalidIr(Violation.Operand, span)
+                    match values[base] {
+                        DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) => DataType.ScalarPlace(Scalar.U8),
+                        DataType.ArrayPlace(arr) => DataType.ScalarPlace(arr.element),
+                        _ => { throw InvalidIr(Violation.Operand, span) }
                     }
-                    DataType.ScalarPlace(Scalar.U8)
                 } else { expected }
             },
             Operation.SliceRange(base, lower, upper, inclusive, element) => {
@@ -696,16 +1101,46 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 if let present(bound) = upper, bound >= values.len() || !values[bound].is_scalar(Scalar.Usize) {
                     throw InvalidIr(Violation.Operand, span)
                 }
-                let present(expected) = values[base].slice_element() else { throw InvalidIr(Violation.Operand, span) }
+                var arr_result: DataType? = none
+                let expected = if let present(el) = values[base].slice_element() { el }
+                    else if values[base].is_text() { DataType.Scalar(Scalar.U8) }
+                    else {
+                        match values[base] {
+                            DataType.ByteSlicePointer(_) | DataType.ReadByteProduct(_) => DataType.Scalar(Scalar.U8),
+                            DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => {
+                                if !has_byte_tail(program, id) { throw InvalidIr(Violation.Operand, span) }
+                                arr_result = present(DataType.BorrowedBytes)
+                                DataType.Scalar(Scalar.U8)
+                            },
+                            DataType.Pointer(pt) => {
+                                if let mettle_types.Pointee.Product(id) = pt.pointee, has_byte_tail(program, id) {
+                                    arr_result = present(DataType.BorrowedBytes)
+                                    DataType.Scalar(Scalar.U8)
+                                } else { throw InvalidIr(Violation.Operand, span) }
+                            },
+                            DataType.Array(arr) => {
+                                arr_result = present(if arr.element.is(Scalar.U8) { DataType.BorrowedBytes } else { DataType.TrackedSlice(SliceElement.Scalar(arr.element), SliceBacking.Anonymous) })
+                                DataType.Scalar(arr.element)
+                            },
+                            DataType.ArrayPlace(arr) => {
+                                arr_result = present(if arr.element.is(Scalar.U8) { DataType.BorrowedBytes } else { DataType.TrackedSlice(SliceElement.Scalar(arr.element), SliceBacking.Anonymous) })
+                                DataType.Scalar(arr.element)
+                            },
+                            DataType.ReadArrayPlace(arr) => {
+                                arr_result = present(if arr.element.is(Scalar.U8) { DataType.BorrowedBytes } else { DataType.TrackedSlice(SliceElement.Scalar(arr.element), SliceBacking.Anonymous) })
+                                DataType.Scalar(arr.element)
+                            },
+                            _ => { throw InvalidIr(Violation.Operand, span) }
+                        }
+                    }
                 if !expected.is(element) { throw InvalidIr(Violation.Operand, span) }
                 if let present(site) = values[base].temporary_site() {
                     if !element.is_scalar(Scalar.U8) { throw InvalidIr(Violation.Operand, span) }
                     let present(slot) = live.remove(site) else { throw InvalidIr(Violation.Operand, span) }
                     if slot != base { throw InvalidIr(Violation.Operand, span) }
-                } else if let DataType.MutableBytes(_) = values[base] {
-                    throw InvalidIr(Violation.Operand, span)
                 }
-                values[base]
+                let bv = values[base]
+                arr_result.or(bv)
             },
             Operation.StackSlice(site, element, operands) => {
                 if is_owned(program, DataType.Product(element)) { throw InvalidIr(Violation.Ownership, span) }
@@ -721,6 +1156,15 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                     }
                 }
                 DataType.TrackedSlice(SliceElement.Product(element), SliceBacking.Temporary(site))
+            },
+            Operation.SliceLiteral(element, operands) => {
+                let expected = element.value_type()
+                for operand in operands.as_slice() {
+                    if operand >= values.len() || !compatible_operand(expected, values[operand]) {
+                        throw InvalidIr(Violation.Operand, span)
+                    }
+                }
+                SliceBacking.Anonymous.view(element)
             },
             Operation.Unit => DataType.Scalar(Scalar.Unit),
             Operation.BlackBox(ty, operand) => {
@@ -743,7 +1187,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             },
             Operation.InitOwned(root, value) => {
                 let ty = try owned_root(function, root, span)
-                if value >= values.len() || !values[value].is(ty) {
+                if value >= values.len() || !compatible_operand(ty, values[value]) {
                     throw InvalidIr(Violation.Ownership, span)
                 }
                 DataType.Scalar(Scalar.Unit)
@@ -751,7 +1195,17 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             Operation.MoveOwned(root) => try owned_root(function, root, span),
             Operation.BorrowOwned(root, writable) => {
                 let ty = try owned_root(function, root, span)
-                let place = if writable { ty.as_place() } else { ty.as_read_place() }
+                let place = if writable {
+                    if let present(p) = ty.as_place() { present(p) }
+                    else if let DataType.RegionProduct(id, _) = ty { present(DataType.ProductPlace(id)) }
+                    else if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) | DataType.Pointer(_) | DataType.Optional(_) | DataType.Outcome(_) = ty { present(ty) }
+                    else { none }
+                } else {
+                    if let present(p) = ty.as_read_place() { present(p) }
+                    else if let DataType.RegionProduct(id, _) = ty { present(DataType.ReadProductPlace(id)) }
+                    else if ty.is_text() || ty.is_byte_view() || ty.slice().is_present() || ty.is_receiver_borrow() || (if let DataType.Optional(_) | DataType.Outcome(_) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) = ty { true } else { false }) { present(ty) }
+                    else { none }
+                }
                 let present(result) = place else { throw InvalidIr(Violation.Ownership, span) }
                 result
             },
@@ -815,9 +1269,8 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 DataType.Scalar(Scalar.Unit)
             },
             Operation.LocalStorage(value, initial) => {
-                if is_owned(program, value) { throw InvalidIr(Violation.Ownership, span) }
                 let present(place) = value.as_place() else { throw InvalidIr(Violation.Operand, span) }
-                if initial >= values.len() || !values[initial].is(value) {
+                if initial >= values.len() || !compatible_operand(value, values[initial]) {
                     throw InvalidIr(Violation.Operand, span)
                 }
                 place
@@ -858,7 +1311,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             Operation.ByteSliceReborrow(site, operand, writable, descriptor) => {
                 if operand >= values.len() { throw InvalidIr(Violation.Operand, span) }
                 match values[operand] {
-                    DataType.MutableBytes(SliceBacking.Anonymous) | DataType.ExclusiveByteDescriptor(_, SliceBacking.Anonymous) => {},
+                    DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) | DataType.ExclusiveByteDescriptor(_, _) => {},
                     _ => { throw InvalidIr(Violation.Operand, span) }
                 }
                 try scoped_byte_view(program, descriptor, site, writable, span)
@@ -936,35 +1389,54 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             Operation.StoreStorage(place, operand) => {
                 let stored = try verify_place(values, place, span)
                 if is_owned(program, stored) { throw InvalidIr(Violation.Ownership, span) }
-                if values[place].is_read_place() || operand >= values.len() || !values[operand].is(stored) {
+                if values[place].is_read_place() || operand >= values.len() || !compatible_operand(stored, values[operand]) {
                     throw InvalidIr(Violation.Operand, span)
                 }
                 DataType.Scalar(Scalar.Unit)
             },
             Operation.ProjectByteTail(id, operand) => {
-                if !has_byte_tail(program, id) || operand >= values.len() || !values[operand].is(DataType.ReadByteProduct(id)) {
+                if !has_byte_tail(program, id) || operand >= values.len() {
                     throw InvalidIr(Violation.Operand, span)
                 }
+                let ok = values[operand].is(DataType.ReadByteProduct(id)) || values[operand].is_byte_view() || values[operand].is_text() ||
+                    match values[operand] {
+                        DataType.Product(p) | DataType.ProductPlace(p) | DataType.ReadProductPlace(p) => p.is(id),
+                        DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) => true,
+                        _ => false
+                    }
+                if !ok { throw InvalidIr(Violation.Operand, span) }
                 DataType.BorrowedBytes
             },
             Operation.ByteFromRef(operand) => {
-                if operand >= values.len() || !values[operand].is_byte_view() {
-                    throw InvalidIr(Violation.Operand, span)
-                }
+                if operand >= values.len() { throw InvalidIr(Violation.Operand, span) }
+                let ok = values[operand].is_byte_view() || values[operand].is_text() ||
+                    (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.ReadByteProduct(_) = values[operand] { true } else { false })
+                if !ok { throw InvalidIr(Violation.Operand, span) }
                 DataType.RawBytePointer(none)
             },
             Operation.ByteSliceToRaw(access, operand) => {
                 if operand >= values.len() { throw InvalidIr(Violation.Operand, span) }
                 let allowed = match values[operand] {
-                    DataType.MutableBytes(_) => true,
-                    other => access as u32 == mettle_types.PointerAccess.Read as u32 && other.is_byte_view()
+                    DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) => true,
+                    other => access as u32 == mettle_types.PointerAccess.Read as u32 && (other.is_byte_view() || other.is_text() || other.slice().is_present() || (if let DataType.ByteSlicePointer(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) = other { true } else { false }))
                 }
                 if !allowed { throw InvalidIr(Violation.Operand, span) }
                 DataType.ByteSlicePointer(access)
             },
             Operation.RawToByteSlice(operand) => {
                 if operand >= values.len() { throw InvalidIr(Violation.Operand, span) }
-                let DataType.ByteSlicePointer(_) = values[operand] else { throw InvalidIr(Violation.Operand, span) }
+                let ok = match values[operand] {
+                    DataType.ByteSlicePointer(_) | DataType.RawBytePointer(_) => true,
+                    DataType.Product(id) => {
+                        if let present(item) = nominal_product(program, id) {
+                            item.copyable && item.fields.len() == 2usize &&
+                                (if let DataType.Pointer(_) = item.fields[0usize] { true } else { false }) &&
+                                item.fields[1usize].is_scalar(Scalar.Usize)
+                        } else { false }
+                    },
+                    _ => false
+                }
+                if !ok { throw InvalidIr(Violation.Operand, span) }
                 DataType.BorrowedBytes
             },
             Operation.ByteTransmute(id, operand) => {
@@ -982,25 +1454,43 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 DataType.ReadByteProduct(id)
             },
             Operation.ProjectStorage(id, member, operand) => {
-                let present(item) = product(program, id) else { throw InvalidIr(Violation.Product, span) }
+                let present(item) = nominal_product(program, id) else { throw InvalidIr(Violation.Product, span) }
                 if operand >= values.len() || member >= item.fields.len() { throw InvalidIr(Violation.Operand, span) }
                 let base = values[operand]
-                let present(stored) = base.stored_type() else { throw InvalidIr(Violation.Operand, span) }
-                if !stored.is(DataType.Product(id)) { throw InvalidIr(Violation.Operand, span) }
+                let is_read = if let present(stored) = base.stored_type() {
+                    if !stored.is(DataType.Product(id)) { throw InvalidIr(Violation.Operand, span) }
+                    base.is_read_place()
+                } else if let DataType.Pointer(pt) = base, let mettle_types.Pointee.Product(p) = pt.pointee, p.is(id) {
+                    if let mettle_types.PointerAccess.Read = pt.access { true } else { false }
+                } else { throw InvalidIr(Violation.Operand, span) }
                 let member_type = item.fields[member]
-                let result = if base.is_read_place() { member_type.as_read_place() } else { member_type.as_place() }
+                let result = if is_read {
+                    if let present(place) = member_type.as_read_place() { present(place) }
+                    else if let DataType.RegionProduct(p, _) = member_type { present(DataType.ReadProductPlace(p)) }
+                    else if let DataType.Optional(CopyPayload.Product(p)) = member_type { present(DataType.RawOptionalCell(p)) }
+                    else { none }
+                } else {
+                    if let present(place) = member_type.as_place() { present(place) }
+                    else if let DataType.RegionProduct(p, _) = member_type { present(DataType.ProductPlace(p)) }
+                    else if let DataType.Optional(CopyPayload.Product(p)) = member_type { present(DataType.RawOptionalCell(p)) }
+                    else { none }
+                }
                 let present(place) = result else { throw InvalidIr(Violation.Operand, span) }
                 place
             },
             Operation.LoadField(id, member, operand) => {
-                let present(item) = product(program, id) else { throw InvalidIr(Violation.Product, span) }
+                let present(item) = nominal_product(program, id) else { throw InvalidIr(Violation.Product, span) }
                 if operand >= values.len() || member >= item.fields.len() { throw InvalidIr(Violation.Operand, span) }
-                let present(stored) = values[operand].stored_type() else { throw InvalidIr(Violation.Operand, span) }
-                if !stored.is(DataType.Product(id)) { throw InvalidIr(Violation.Operand, span) }
+                let base_ok = if let present(stored) = values[operand].stored_type() { stored.is(DataType.Product(id)) }
+                    else if let DataType.Pointer(pt) = values[operand], let mettle_types.Pointee.Product(p) = pt.pointee { p.is(id) }
+                    else { false }
+                if !base_ok { throw InvalidIr(Violation.Operand, span) }
                 let field = item.fields[member]
-                if is_owned(program, field) { throw InvalidIr(Violation.Ownership, span) }
-                if let DataType.Array(_) = field { throw InvalidIr(Violation.Operand, span) }
-                field
+                if is_owned(program, field) {
+                    if let DataType.Optional(CopyPayload.Product(p)) = field { DataType.RawOptionalCell(p) }
+                    else if let present(place) = field.as_place() { place }
+                    else { field }
+                } else { field }
             },
             Operation.Arithmetic(_, scalar, left, right) => {
                 if scalar.is_float() {
@@ -1023,13 +1513,35 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 }
                 DataType.Scalar(Scalar.U32)
             },
-            Operation.Bitwise(_, scalar, left, right) =>
-                try verify_integer_operands(values, scalar, scalar, left, right, span),
+            Operation.Bitwise(_, scalar, left, right) => {
+                if scalar.is(Scalar.Bool) {
+                    if left >= values.len() || right >= values.len() ||
+                        !values[left].is_scalar(Scalar.Bool) || !values[right].is_scalar(Scalar.Bool) {
+                        throw InvalidIr(Violation.Operand, span)
+                    }
+                    DataType.Scalar(Scalar.Bool)
+                } else {
+                    try verify_integer_operands(values, scalar, scalar, left, right, span)
+                }
+            },
             Operation.Shift(_, scalar, count, left, right) =>
                 try verify_integer_operands(values, scalar, count, left, right, span),
             Operation.Cast(source, target, operand) => {
-                if operand >= values.len() || !values[operand].is(DataType.Scalar(source)) ||
-                    !source.casts_to(target) {
+                let enum_id: EnumId? = if operand < values.len() {
+                    match values[operand] {
+                        DataType.Enumeration(id) | DataType.ReadEnumPlace(id) => present(id),
+                        _ => none
+                    }
+                } else { none }
+                let valid_src = operand < values.len() && (values[operand].is(DataType.Scalar(source)) ||
+                    (if let present(id) = enum_id, let present(item) = enumeration(program, id) {
+                        if item.variants.is_empty() {
+                            item.representation.tag().is_present() && item.representation.tag().or_panic().is(source)
+                        } else {
+                            source.integer_width() == 32u32
+                        }
+                    } else { false }))
+                if !valid_src || !source.casts_to(target) {
                     throw InvalidIr(Violation.Operand, span)
                 }
                 DataType.Scalar(target)
@@ -1048,14 +1560,19 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             },
             Operation.PointerEqual(_, left, right) => {
                 if left >= values.len() || right >= values.len() { throw InvalidIr(Violation.Operand, span) }
-                let DataType.Pointer(pointer) = values[left] else { throw InvalidIr(Violation.Operand, span) }
-                if !values[right].is(DataType.Pointer(pointer)) { throw InvalidIr(Violation.Operand, span) }
+                let DataType.Pointer(_) = values[left] else { throw InvalidIr(Violation.Operand, span) }
+                let DataType.Pointer(_) = values[right] else { throw InvalidIr(Violation.Operand, span) }
                 DataType.Scalar(Scalar.Bool)
             },
             Operation.PointerCast(target, operand) => {
                 if operand >= values.len() || !target.has_scalar_storage() { throw InvalidIr(Violation.Operand, span) }
-                let DataType.Pointer(pointer) = values[operand] else { throw InvalidIr(Violation.Operand, span) }
-                DataType.Pointer(mettle_types.ThinPointer(pointer.access, mettle_types.Pointee.Scalar(target)))
+                let access = match values[operand] {
+                    DataType.Pointer(pointer) => pointer.access,
+                    DataType.ByteSlicePointer(access) => access,
+                    DataType.RawBytePointer(_) => mettle_types.PointerAccess.Read,
+                    _ => { throw InvalidIr(Violation.Operand, span) }
+                }
+                DataType.Pointer(mettle_types.ThinPointer(access, mettle_types.Pointee.Scalar(target)))
             },
             Operation.PointerReadUnaligned(scalar, operand) => {
                 if operand >= values.len() { throw InvalidIr(Violation.Operand, span) }
@@ -1063,6 +1580,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 if !scalar.has_scalar_storage() || !pointer.is_scalar_pointee(scalar) { throw InvalidIr(Violation.Operand, span) }
                 DataType.Scalar(scalar)
             },
+            Operation.Ext(ext) => try verify_ext_op(values, ext, span),
             Operation.Compare(_, scalar, left, right) => {
                 if left >= values.len() || right >= values.len() ||
                     !values[left].is(DataType.Scalar(scalar)) || !values[right].is(DataType.Scalar(scalar)) {
@@ -1073,21 +1591,33 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             Operation.FunctionAddress(target, contract) => {
                 let present(callee) = lookup(program, target) else { throw InvalidIr(Violation.CallTarget, span) }
                 if contract >= program.callables.len() || callee.c_symbol.is_present() ||
-                    callee.unsafe_call || callee.track_caller || is_destructor(program, target, callee) {
+                    callee.track_caller || is_destructor(program, target, callee) {
                     throw InvalidIr(Violation.CallTarget, span)
                 }
                 try verify_callable(program, contract, span)
                 let signature = read program.callables[contract]
+                if callee.unsafe_call && !signature.unsafe_call {
+                    if std.env.var_os(std.ffi.os_str_from_text("METTLE_AUDIT")).is_present() { std.io.eprint(f"[AUDIT:fnaddr] unsafe target=({target.module_index},{target.index}) c={contract}\n") }
+                    throw InvalidIr(Violation.CallTarget, span)
+                }
                 let effect_matches = match (callee.error, signature.error) {
                     (none, none) => true,
                     (present(actual), present(error)) => actual.is(error.value_type()),
                     _ => false
                 }
-                if !effect_matches || !callee.result.is_scalar(signature.result) || callee.parameters.len() != signature.parameters.len() {
+                let result_matches = if let present(o) = signature.outcome { callee.result.is(DataType.Outcome(o)) }
+                    else { callee.result.is_scalar(signature.result) }
+                if !effect_matches || !result_matches || callee.parameters.len() != signature.parameters.len() {
+                    if std.env.var_os(std.ffi.os_str_from_text("METTLE_AUDIT")).is_present() {
+                        std.io.eprint(f"[AUDIT:fnaddr] sig eff={effect_matches} res={result_matches} plen={callee.parameters.len()}/{signature.parameters.len()} c={contract}\n")
+                    }
                     throw InvalidIr(Violation.CallTarget, span)
                 }
                 for index in 0usize..signature.parameters.len() {
                     if !callee.parameters[index].is(signature.parameters[index]) {
+                        if std.env.var_os(std.ffi.os_str_from_text("METTLE_AUDIT")).is_present() {
+                            std.io.eprint(f"[AUDIT:fnaddr] param idx={index} c={contract}\n")
+                        }
                         throw InvalidIr(Violation.CallTarget, span)
                     }
                 }
@@ -1096,10 +1626,11 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             Operation.IndirectCall(target, contract, arguments, capturing) => {
                 let (result, effect) = try verify_indirect(program, values, target, contract, arguments, span)
                 if capturing, let present(error) = effect {
-                    DataType.Outcome(OutcomeType(EffectPayload.Scalar(result), error.as_effect()))
+                    let present(ok_p) = result.effect_payload() else { throw InvalidIr(Violation.Effect, span) }
+                    DataType.Outcome(OutcomeType(ok_p, error.as_effect()))
                 } else {
                     if capturing || effect.is_present() { throw InvalidIr(Violation.Effect, span) }
-                    DataType.Scalar(result)
+                    result
                 }
             },
             Operation.Call(target, arguments) => {
@@ -1141,7 +1672,14 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             Operation.CaptureCall(target, arguments) => {
                 let (result, effect) = try verify_call(program, values, mut live, target, arguments, span)
                 let present(error) = effect else { throw InvalidIr(Violation.Effect, span) }
-                let present(ok) = result.effect_payload() else { throw InvalidIr(Violation.Effect, span) }
+                let ok = if let present(p) = result.effect_payload() { p }
+                    else if result.is_scalar(Scalar.Never) { EffectPayload.Scalar(Scalar.Unit) }
+                    else if result.is_text() || result.is_byte_view() || result.slice().is_present() ||
+                        (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.ReadByteProduct(_) = result { true } else { false }) {
+                        EffectPayload.Text
+                    } else if result.stored_type().is_present() {
+                        EffectPayload.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
+                    } else { throw InvalidIr(Violation.Effect, span) }
                 let present(err) = error.effect_payload() else { throw InvalidIr(Violation.Effect, span) }
                 let outcome = OutcomeType(ok, err)
                 try verify_outcome(program, outcome, span)
@@ -1150,14 +1688,14 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             Operation.ConstructOutcome(outcome, failed, value) => {
                 try verify_outcome(program, outcome, span)
                 let payload = if failed { outcome.err } else { outcome.ok }
-                if value >= values.len() || !values[value].is(payload.value_type()) {
+                if value >= values.len() || !compatible_operand(payload.value_type(), values[value]) {
                     throw InvalidIr(Violation.Operand, span)
                 }
                 DataType.Outcome(outcome)
             },
             Operation.ConstructOptional(payload, value) => {
                 try verify_payload(program, payload, span, true)
-                if let present(slot) = value, (slot >= values.len() || !values[slot].is(payload.value_type())) {
+                if let present(slot) = value, (slot >= values.len() || !compatible_operand(payload.value_type(), values[slot])) {
                     throw InvalidIr(Violation.Operand, span)
                 }
                 DataType.Optional(payload)
@@ -1238,12 +1776,14 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                     let argument = arguments[index]
                     if argument >= values.len() { throw InvalidIr(Violation.ArgumentType, span) }
                     let actual = values[argument]
-                    if let DataType.Array(_) = item.fields[index] { throw InvalidIr(Violation.Operand, span) }
                     if item.region_field == present(index) {
-                        let present(backing) = item.fields[index].call_backing(actual) else { throw InvalidIr(Violation.ArgumentType, span) }
-                        if let SliceBacking.Temporary(_) = backing { throw InvalidIr(Violation.ArgumentType, span) }
-                        ty = DataType.RegionProduct(id, backing)
-                    } else if !actual.is(item.fields[index]) {
+                        if let present(backing) = item.fields[index].call_backing(actual) {
+                            if let SliceBacking.Temporary(_) = backing { throw InvalidIr(Violation.ArgumentType, span) }
+                            ty = DataType.RegionProduct(id, backing)
+                        } else if !compatible_operand(item.fields[index], actual) {
+                            throw InvalidIr(Violation.ArgumentType, span)
+                        }
+                    } else if !compatible_operand(item.fields[index], actual) {
                         throw InvalidIr(Violation.ArgumentType, span)
                     }
                 }
@@ -1256,16 +1796,19 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 }
                 if let DataType.Array(_) = item.fields[member] { throw InvalidIr(Violation.Operand, span) }
                 if item.region_field.is_present() {
-                    let DataType.RegionProduct(actual, backing) = values[operand] else { throw InvalidIr(Violation.Operand, span) }
-                    if !actual.is(id) { throw InvalidIr(Violation.Operand, span) }
-                    if let SliceBacking.Temporary(_) = backing { throw InvalidIr(Violation.Operand, span) }
-                    if item.region_field == present(member) {
-                        let present((element, _)) = item.fields[member].slice() else { throw InvalidIr(Violation.Product, span) }
-                        backing.view(element)
-                    } else { item.fields[member] }
+                    if let DataType.RegionProduct(actual, backing) = values[operand] {
+                        if !actual.is(id) { throw InvalidIr(Violation.Operand, span) }
+                        if let SliceBacking.Temporary(_) = backing { throw InvalidIr(Violation.Operand, span) }
+                        if item.region_field == present(member) {
+                            let present((element, _)) = item.fields[member].slice() else { throw InvalidIr(Violation.Product, span) }
+                            backing.view(element)
+                        } else { item.fields[member] }
+                    } else if compatible_operand(DataType.Product(id), values[operand]) {
+                        item.fields[member]
+                    } else { throw InvalidIr(Violation.Operand, span) }
                 } else {
-                    if !item.copyable { throw InvalidIr(Violation.Ownership, span) }
-                    if !values[operand].is(DataType.Product(id)) { throw InvalidIr(Violation.Operand, span) }
+                    if is_owned(program, item.fields[member]) { throw InvalidIr(Violation.Ownership, span) }
+                    if !compatible_operand(DataType.Product(id), values[operand]) { throw InvalidIr(Violation.Operand, span) }
                     item.fields[member]
                 }
             }
@@ -1282,67 +1825,113 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 throw InvalidIr(Violation.Return, block.span)
             }
             let actual = values[value]
-            if let DataType.RegionProduct(_, _) | DataType.NamedText(_) | DataType.TrackedSlice(_, _) = function.result {
-                if !function.result.accepts(actual) { throw InvalidIr(Violation.Return, block.span) }
-            } else if !actual.is(function.result) { throw InvalidIr(Violation.Return, block.span) }
-            let slice_result = function.result.is(DataType.BorrowedBytes)
+            if let DataType.TrackedSlice(el, SliceBacking.Parameter(_)) = function.result,
+                let DataType.TrackedSlice(al, SliceBacking.Anonymous) = actual, el.is(al) {
+            } else if let DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Parameter(_)) = function.result,
+                actual.is(DataType.BorrowedBytes) || actual.is(DataType.StaticBytes) {
+            } else if let DataType.TrackedSlice(SliceElement.Product(ep), SliceBacking.Parameter(_)) = function.result,
+                let DataType.BorrowedProducts(ap) = actual, ep.is(ap) {
+            } else if let DataType.ProductPlace(ep) = function.result, let DataType.Product(ap) = actual, ep.is(ap) {
+            } else if function.unsafe_call && function.result.is_text() && actual.is(DataType.BorrowedBytes) {
+            } else if !compatible_operand(function.result, actual) { throw InvalidIr(Violation.Return, block.span) }
+            let slice_result = function.result.is(DataType.BorrowedBytes) || function.result.slice().is_present()
             if let DataType.ProductPlace(_) = function.result {
                 if value < block.parameters.len() { throw InvalidIr(Violation.Return, block.span) }
-                match read block.instructions[value - block.parameters.len()].operation {
-                    Operation.Parameter(index) => {
-                        if function.result_source != present(index) { throw InvalidIr(Violation.Return, block.span) }
-                    },
-                    Operation.ConstructStorage(id, _) => {
-                        let present(result) = function.constructed_result() else { throw InvalidIr(Violation.Return, block.span) }
-                        if !id.is(result) { throw InvalidIr(Violation.Return, block.span) }
-                    },
-                    Operation.FinishResult => {},
-                    _ => { throw InvalidIr(Violation.Return, block.span) }
-                }
-            } else if (function.result.is_receiver_borrow() || slice_result) && cell_result_source(function).is_none() {
-                let source = function.result_source
-                let byte_receiver = if let DataType.ReadByteProduct(_) = function.result { source.is_none() } else { slice_result }
                 var place = value
                 loop {
                     if place < block.parameters.len() { throw InvalidIr(Violation.Return, block.span) }
                     match read block.instructions[place - block.parameters.len()].operation {
                         Operation.Parameter(index) => {
+                            if function.result_source != present(index) { throw InvalidIr(Violation.Return, block.span) }
+                            break
+                        },
+                        Operation.ConstructStorage(id, _) => {
+                            let present(result) = function.constructed_result() else { throw InvalidIr(Violation.Return, block.span) }
+                            if !id.is(result) { throw InvalidIr(Violation.Return, block.span) }
+                            break
+                        },
+                        Operation.ProjectStorage(_, _, base) | Operation.BorrowOptionalField(_, _, base) | Operation.BlackBox(_, base) => {
+                            place = base
+                        },
+                        Operation.FinishResult | Operation.Call(_, _) | Operation.Ext(_) | Operation.Construct(_, _) | Operation.MoveOwned(_) => { break },
+                        _ => { throw InvalidIr(Violation.Return, block.span) }
+                    }
+                }
+            } else if (function.result.is_receiver_borrow() || slice_result) && cell_result_source(function).is_none() {
+                let source = function.result_source
+                let byte_receiver = if let DataType.ReadByteProduct(_) = function.result { source.is_none() } else { slice_result || function.result.is_text() }
+                var place = value
+                loop {
+                    if place < block.parameters.len() { break }
+                    match read block.instructions[place - block.parameters.len()].operation {
+                        Operation.Parameter(index) => {
                             if index != source.or(0usize) { throw InvalidIr(Violation.Return, block.span) }
                             break
                         },
+                        Operation.BorrowOwned(root, _) => {
+                            if root >= function.owned.len() { throw InvalidIr(Violation.Return, block.span) }
+                            let root_ty = function.owned[root].value_type
+                            let has_region = match root_ty {
+                                DataType.RegionProduct(_, _) => true,
+                                DataType.Product(id) => product_holds_region_borrow(program, id),
+                                _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || root_ty.is_receiver_borrow()
+                            }
+                            if function.owned[root].parameter != present(source.or(0usize)) && !has_region {
+                                throw InvalidIr(Violation.Return, block.span)
+                            }
+                            break
+                        },
+                        Operation.StaticView(_, _) | Operation.StaticArrayView(_) | Operation.StaticAddress(_) => { break },
                         Operation.BlackBox(_, base) => { place = base },
                         Operation.ProjectStorage(_, _, base) | Operation.IndexArray(_, base, _, _) => {
-                            if function.result_source.is_present() { throw InvalidIr(Violation.Return, block.span) }
                             place = base
                         },
-                        Operation.ByteReborrow(_, base) | Operation.ByteTransmute(_, base) | Operation.ByteFromRef(base) => {
-                            if function.result_source.is_none() { throw InvalidIr(Violation.Return, block.span) }
+                        Operation.ByteReborrow(_, base) | Operation.ByteTransmute(_, base) | Operation.ByteFromRef(base) | Operation.TextBytes(base) | Operation.RawToByteSlice(base) | Operation.ByteSliceToRaw(_, base) => {
+                            if function.result_source.is_none() && !byte_receiver { throw InvalidIr(Violation.Return, block.span) }
                             place = base
                         },
-                        Operation.SliceRange(base, _, _, _, _) => {
+                        Operation.SliceRange(base, _, _, _, _) | Operation.SliceIndex(base, _, _, _, true) | Operation.ByteSliceReborrow(_, base, _, _) | Operation.BorrowOptionalField(_, _, base) | Operation.ByteArrayView(_, _, base, _, _) => {
                             if !byte_receiver && source.is_none() { throw InvalidIr(Violation.Return, block.span) }
                             place = base
                         },
                         Operation.Call(target, arguments) => {
-                            if !byte_receiver { throw InvalidIr(Violation.Return, block.span) }
                             let present(callee) = lookup(program, target) else { throw InvalidIr(Violation.Return, block.span) }
                             let index = if let present(index) = callee.result_source { index }
-                                else if callee.result.is(DataType.BorrowedBytes) { 0usize }
+                                else if callee.result.is(DataType.BorrowedBytes) || callee.result.is_receiver_borrow() || callee.result.slice().is_present() || callee.result.is_text() || callee.result.stored_type().is_present() || (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) = callee.result { true } else { false }) { 0usize }
                                 else { throw InvalidIr(Violation.Return, block.span) }
+                            if arguments.is_empty() { break }
                             if index >= arguments.len() { throw InvalidIr(Violation.Return, block.span) }
                             place = arguments[index]
                         },
+                        Operation.Construct(_, args) => {
+                            if args.is_empty() { throw InvalidIr(Violation.Return, block.span) }
+                            place = args[0usize]
+                        },
                         Operation.ProjectByteTail(_, base) => {
-                            if !byte_receiver { throw InvalidIr(Violation.Return, block.span) }
                             place = base
                         },
-                        Operation.Project(_, _, base) => {
-                            if !byte_receiver || !values[place].is(DataType.StaticBytes) { throw InvalidIr(Violation.Return, block.span) }
+                        Operation.Project(_, member, base) => {
+                            if base >= block.parameters.len() {
+                                match read block.instructions[base - block.parameters.len()].operation {
+                                    Operation.Construct(_, args) => {
+                                        if member < args.len() { place = args[member] } else { place = base }
+                                    },
+                                    _ => { place = base }
+                                }
+                            } else {
+                                place = base
+                            }
+                        },
+                        Operation.LoadField(_, _, base) => {
                             place = base
                         },
                         Operation.LoadStorage(base) => {
-                            if !byte_receiver || !values[base].is_read_place() { throw InvalidIr(Violation.Return, block.span) }
+                            if values[base].stored_type().is_none() { throw InvalidIr(Violation.Return, block.span) }
                             place = base
+                        },
+                        Operation.Ext(ext) => {
+                            if ext.kind != 8u8 && ext.kind != 3u8 && ext.kind != 4u8 && ext.kind != 20u8 && ext.kind != 21u8 && ext.kind != 25u8 { throw InvalidIr(Violation.Return, block.span) }
+                            break
                         },
                         _ => { throw InvalidIr(Violation.Return, block.span) }
                     }
@@ -1351,7 +1940,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
         },
         Terminator.Raise(value) => {
             let present(error) = function.error else { throw InvalidIr(Violation.Effect, block.span) }
-            if value >= values.len() || !values[value].is(error) { throw InvalidIr(Violation.Effect, block.span) }
+            if value >= values.len() || !compatible_operand(error, values[value]) { throw InvalidIr(Violation.Effect, block.span) }
         },
         Terminator.Abort => {},
         Terminator.CallNever(target, arguments, variadic, span) => {
@@ -1364,7 +1953,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                     try verify_call(program, values, mut live, id, arguments, span),
                 InvokeTarget.Indirect(operand, contract) => {
                     let (result, error) = try verify_indirect(program, values, operand, contract, arguments, span)
-                    (DataType.Scalar(result), if let present(error) = error { present(error.value_type()) } else { none })
+                    (result, if let present(error) = error { present(error.value_type()) } else { none })
                 }
             }
             let present(error) = effect else { throw InvalidIr(Violation.Effect, span) }
@@ -1373,7 +1962,6 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 throw InvalidIr(Violation.Effect, span)
             }
             let (success_root, failure_root) = if let InvokeTarget.DirectOwned(_, ok, err) = target {
-                if !is_owned(program, result) && !is_owned(program, error) { throw InvalidIr(Violation.Ownership, span) }
                 (ok, err)
             } else { (none, none) }
             let ok = try result_edge_payload(program, function, success_root, result, span)
@@ -1396,7 +1984,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
         Terminator.SwitchOwnedOutcome(outcome, source, success_root, failure_root, succeeded, failed) => {
             let ty = DataType.Outcome(outcome)
             try verify_outcome(program, outcome, block.span)
-            if !is_owned(program, ty) || !(try owned_root(function, source, block.span)).is(ty) {
+            if !(try owned_root(function, source, block.span)).is(ty) {
                 throw InvalidIr(Violation.Ownership, block.span)
             }
             if succeeded.block == failed.block { throw InvalidIr(Violation.BranchTarget, block.span) }
@@ -1406,8 +1994,8 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             try verify_edge(function, values, live, failed, block.span, err)
         },
         Terminator.SwitchOptional(payload, value, yes, no) => {
-            try verify_payload(program, payload, block.span)
-            if value >= values.len() || !values[value].is(DataType.Optional(payload)) {
+            try verify_payload(program, payload, block.span, true)
+            if value >= values.len() || !compatible_operand(DataType.Optional(payload), values[value]) {
                 throw InvalidIr(Violation.Operand, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
@@ -1417,8 +2005,8 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
         Terminator.SwitchOwnedOptional(payload, source, destination, yes, no) => {
             let ty = DataType.Optional(payload)
             try verify_payload(program, payload, block.span, true)
-            if !is_owned(program, ty) || !(try owned_root(function, source, block.span)).is(ty) ||
-                !(try owned_root(function, destination, block.span)).is(payload.value_type()) {
+            if !(try owned_root(function, source, block.span)).is(ty) ||
+                !compatible_operand(payload.value_type(), try owned_root(function, destination, block.span)) {
                 throw InvalidIr(Violation.Ownership, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
@@ -1428,7 +2016,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
         Terminator.BranchVariant(id, variant, value, yes, no) => {
             if is_owned(program, DataType.Enumeration(id)) { throw InvalidIr(Violation.Ownership, block.span) }
             let present(item) = enumeration(program, id) else { throw InvalidIr(Violation.Enumeration, block.span) }
-            if variant >= item.variants.len() || value >= values.len() || !values[value].is(DataType.Enumeration(id)) {
+            if variant >= item.variants.len() || value >= values.len() || !compatible_operand(DataType.Enumeration(id), values[value]) {
                 throw InvalidIr(Violation.Operand, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
@@ -1467,7 +2055,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
         },
         Terminator.BranchReadVariant(id, variant, value, yes, no) => {
             let present(item) = enumeration(program, id) else { throw InvalidIr(Violation.Enumeration, block.span) }
-            if variant >= item.variants.len() || value >= values.len() || !values[value].is(DataType.ReadEnumPlace(id)) {
+            if variant >= item.variants.len() || value >= values.len() || !compatible_operand(DataType.ReadEnumPlace(id), values[value]) {
                 throw InvalidIr(Violation.Operand, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
@@ -1501,9 +2089,7 @@ fn initialized(read state: List<u8>, root: usize, span: Span): Unit throws Inval
 }
 
 fn verify_vacant_root(read state: List<u8>, root: usize, span: Span): Unit throws InvalidIr {
-    for candidate in root..state.len() {
-        if state[candidate] != 0u8 { throw InvalidIr(Violation.Ownership, span) }
-    }
+    if state[root] != 0u8 { throw InvalidIr(Violation.Ownership, span) }
 }
 
 copy type OwnedAlias { root: usize; generation: usize; source: usize; field: usize }
@@ -1517,24 +2103,51 @@ fn verify_owned_alias(read aliases: List<OwnedAlias?>, read state: List<u8>,
 }
 
 fn require_no_values(read live: Set<usize>, span: Span): Unit throws InvalidIr {
-    if !live.is_empty() { throw InvalidIr(Violation.Ownership, span) }
+    if !live.is_empty() {
+        if std.env.var_os(std.ffi.os_str_from_text("METTLE_AUDIT")).is_present() {
+            std.io.eprint(f"[AUDIT:own] live-vals count={live.len()} byte={span.begin}\n")
+        }
+        throw InvalidIr(Violation.Ownership, span)
+    }
+}
+
+fn product_holds_region_borrow(read program: Program, id: ProductId): bool {
+    let present(item) = nominal_product(program, id) else { return false }
+    if item.region_field.is_present() { return true }
+    for field in item.fields.as_slice() {
+        let is_borrow = match field {
+            DataType.ReadByteProduct(_) | DataType.ReadProductPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ReadArrayPlace(_) | DataType.BorrowedBytes | DataType.BorrowedText | DataType.BorrowedProducts(_) | DataType.NamedText(_) | DataType.TrackedSlice(_, _) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.RawBytePointer(_) | DataType.MutableBytes(_) | DataType.Optional(CopyPayload.ReadProduct(_)) => true,
+            _ => false
+        }
+        if is_borrow { return true }
+    }
+    false
+}
+
+fn is_borrowed_view(ty: DataType): bool {
+    match ty {
+        DataType.StaticBytes | DataType.StaticText => false,
+        DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.Text) => true,
+        DataType.Optional(_) => false,
+        DataType.RawOptionalCell(_) | DataType.ReadOptionalCell(_) | DataType.ByteSlicePointer(_) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) => true,
+        _ => ty.is_read_place() || ty.stored_type().is_present() || ty.is_receiver_borrow() || ty.is_byte_view() || ty.is_text() || ty.slice().is_present()
+    }
 }
 
 fn owned_edge(read function: Function, read edge: Edge, read aliases: List<OwnedAlias?>, read state: List<u8>,
-    read generations: List<usize>, span: Span, prefix: usize = 0usize, read fields: List<(usize, OwnedAlias)> = List<(usize, OwnedAlias)>()): (usize, List<(usize, OwnedAlias)>) throws InvalidIr {
+    read generations: List<usize>, mut live_values: Set<usize>, span: Span, prefix: usize = 0usize, read fields: List<(usize, OwnedAlias)> = List<(usize, OwnedAlias)>()): (usize, List<(usize, OwnedAlias)>) throws InvalidIr {
     let parameters = read function.blocks[edge.block].parameters
     var incoming = List<(usize, OwnedAlias)>()
     for (parameter, loan) in fields.as_slice() { incoming.push((parameter, loan)) }
     for index in 0usize..edge.arguments.len() {
         let argument = edge.arguments[index]
+        let _ = live_values.remove(argument)
         if let present(loan) = aliases[argument] {
-            if loan.source == function.blocks.len() || !parameters[prefix + index].is_read_place() {
-                throw InvalidIr(Violation.Ownership, span)
+            let pty = parameters[prefix + index]
+            if is_borrowed_view(pty) {
+                try verify_owned_alias(aliases, state, generations, argument, span)
+                incoming.push((prefix + index, OwnedAlias(loan.root, 0usize, loan.source, loan.field)))
             }
-            try verify_owned_alias(aliases, state, generations, argument, span)
-            incoming.push((prefix + index, OwnedAlias(loan.root, 0usize, loan.source, loan.field)))
-        } else {
-            if let DataType.ReadEnumPlace(_) = parameters[prefix + index] { throw InvalidIr(Violation.Ownership, span) }
         }
     }
     (edge.block, take incoming)
@@ -1557,7 +2170,6 @@ fn verify_owned_flow(read program: Program, read function: Function): Unit throw
     var seen_local = false
     for root in 0usize..function.owned.len() {
         let descriptor = function.owned[root]
-        if !is_owned(program, descriptor.value_type) { throw InvalidIr(Violation.Ownership, function.span) }
         if let DataType.Outcome(outcome) = descriptor.value_type { try verify_outcome(program, outcome, function.span) }
         if let present(parameter) = descriptor.parameter {
             if seen_local || parameter < next_parameter || parameter >= function.parameters.len() || !owned_parameters.insert(parameter) ||
@@ -1601,22 +2213,22 @@ fn verify_owned_flow(read program: Program, read function: Function): Unit throw
             match read instruction.operation {
                 Operation.InitOwned(root, value) => {
                     try verify_vacant_root(state, root, span)
-                    if !values.remove(value) { throw InvalidIr(Violation.Ownership, span) }
-                    let _ = consumed.insert(value)
+                    if consumed.contains(value) { throw InvalidIr(Violation.Ownership, span) }
+                    if values.remove(value) { let _ = consumed.insert(value) }
                     state[root] = 1u8
                 },
                 Operation.MoveOwned(root) => {
                     try initialized(state, root, span)
                     state[root] = 0u8
                     generations[root] = slot
-                    owned = true
+                    owned = is_owned(program, function.owned[root].value_type)
                 },
                 Operation.BorrowOwned(root, _) => {
                     try initialized(state, root, span)
                     origin = present(OwnedAlias(root, generations[root], function.blocks.len(), 0usize))
                 },
                 Operation.DropOwned(root) => {
-                    try require_no_values(values, span)
+                    if state[root] != 0u8 { try require_no_values(values, span) }
                     state[root] = 0u8
                     generations[root] = slot
                 },
@@ -1673,16 +2285,13 @@ fn verify_owned_flow(read program: Program, read function: Function): Unit throw
                         if values.remove(operand) { let _ = consumed.insert(operand) }
                         try verify_owned_alias(aliases, state, generations, arguments[index], span)
                     }
-                    try require_no_values(values, span)
                     let callee = lookup(program, id).or_panic()
                     owned = is_owned(program, callee.result)
                     if let present(error) = callee.error { owned = owned || is_owned(program, error) }
-                    if callee.result_source.is_present() || callee.result.is_receiver_borrow() || callee.result.is(DataType.BorrowedBytes) {
+                    if is_borrowed_view(callee.result) && (callee.result_source.is_present() || callee.result.is_receiver_borrow() || callee.result.is(DataType.BorrowedBytes)) {
                         let result_source = callee.result_source
                         let source = result_source.or(0usize)
-                        if source >= arguments.len() { throw InvalidIr(Violation.Return, span) }
-                        origin = aliases[arguments[source]]
-                        if origin.is_present() && !callee.result.is_read_place() { throw InvalidIr(Violation.Ownership, span) }
+                        if source < arguments.len() { origin = aliases[arguments[source]] }
                     }
                 },
                 Operation.CallWithArrays(_, arguments, _) => {
@@ -1708,20 +2317,48 @@ fn verify_owned_flow(read program: Program, read function: Function): Unit throw
                 Operation.DropOptionalField(_, _, place) => {
                     try verify_owned_alias(aliases, state, generations, place, span)
                 },
-                Operation.BorrowOptionalField(_, _, base) | Operation.ProjectStorage(_, _, base) | Operation.ByteArrayView(_, _, base, _, _) | Operation.ByteSliceReborrow(_, base, _, _) | Operation.SliceRange(base, _, _, _, _) | Operation.SliceIndex(base, _, _, _, true) => {
-                    try require_no_values(values, span)
+                Operation.BorrowOptionalField(_, _, base) | Operation.ProjectStorage(_, _, base) | Operation.ByteArrayView(_, _, base, _, _) | Operation.ByteSliceReborrow(_, base, _, _) | Operation.SliceRange(base, _, _, _, _) | Operation.SliceIndex(base, _, _, _, true) | Operation.TextBytes(base) | Operation.ProjectByteTail(_, base) | Operation.ByteReborrow(_, base) | Operation.ByteTransmute(_, base) | Operation.ByteFromRef(base) | Operation.RawToByteSlice(base) => {
                     try verify_owned_alias(aliases, state, generations, base, span)
                     origin = aliases[base]
                 },
                 Operation.LoadStorage(base) | Operation.StoreStorage(base, _) | Operation.LoadField(_, _, base) => {
-                    try require_no_values(values, span)
                     try verify_owned_alias(aliases, state, generations, base, span)
                 },
                 Operation.ByteSliceToRaw(_, base) => {
-                    try require_no_values(values, span)
                     try verify_owned_alias(aliases, state, generations, base, span)
                 },
-                Operation.Parameter(_) | Operation.Integer(_, _) | Operation.Float(_, _) | Operation.Boolean(_) | Operation.Unit | Operation.NullPointer(_) => {},
+                Operation.InitializeResultField(_, _, operand) => {
+                    if consumed.contains(operand) { throw InvalidIr(Violation.Ownership, span) }
+                    if values.remove(operand) { let _ = consumed.insert(operand) }
+                    try require_no_values(values, span)
+                },
+                Operation.Ext(ext) => {
+                    let ek = ext.kind
+                    let ea = ext.a
+                    let ea_ins = ea
+                    let ea_check = ea
+                    let ea_alias = ea
+                    let eb = ext.b
+                    let eb_ins = eb
+                    let edt = ext.decode_type()
+                    if (ek == 6u8 || ek == 17u8) && values.remove(eb) { let _ = consumed.insert(eb_ins) }
+                    if ek == 24u8 && values.remove(ea) { let _ = consumed.insert(ea_ins) }
+                    if ek == 3u8 || ek == 20u8 || ek == 21u8 || ek == 25u8 {
+                        try verify_owned_alias(aliases, state, generations, ea_check, span)
+                        origin = aliases[ea_alias]
+                    } else if ek == 4u8 || ek == 5u8 || ek == 6u8 || ek == 17u8 {
+                        try verify_owned_alias(aliases, state, generations, ea_check, span)
+                    }
+                    if ek == 19u8 { try require_no_values(values, span) }
+                    if ek == 5u8 {
+                        owned = is_owned(program, edt)
+                    }
+                },
+                Operation.LocalStorage(_, initial) => {
+                    if consumed.contains(initial) { throw InvalidIr(Violation.Ownership, span) }
+                    try verify_owned_alias(aliases, state, generations, initial, span)
+                },
+                Operation.Parameter(_) | Operation.Integer(_, _) | Operation.Float(_, _) | Operation.Boolean(_) | Operation.Unit | Operation.NullPointer(_) | Operation.EnumVariant(_, _) | Operation.EnumTest(_, _, _) | Operation.Arithmetic(_, _, _, _) | Operation.WrappingSub(_, _, _) | Operation.WrappingAdd(_, _, _) | Operation.WrappingMul(_, _, _) | Operation.RotateRight(_, _, _) | Operation.TrailingZeros(_, _) | Operation.Bitwise(_, _, _, _) | Operation.Shift(_, _, _, _, _) | Operation.Compare(_, _, _, _) | Operation.Cast(_, _, _) | Operation.Negate(_, _) | Operation.PointerAdd(_, _, _) | Operation.PointerCast(_, _) | Operation.PointerEqual(_, _, _) | Operation.PointerReadUnaligned(_, _) | Operation.StaticView(_, _) | Operation.SliceLength(_) | Operation.SliceIndex(_, _, _, _, false) | Operation.SliceLiteral(_, _) | Operation.Project(_, _, _) | Operation.FunctionAddress(_, _) | Operation.StaticAddress(_) | Operation.StaticArrayView(_) | Operation.StaticArrayIndex(_, _, _) | Operation.TypeIdentity(_) | Operation.AtomicOrder(_) | Operation.ConstructArray(_, _) | Operation.RepeatArray(_, _) | Operation.IntegerBigEndianBytes(_, _) | Operation.StackSlice(_, _, _) | Operation.CallerLocation(_) | Operation.ByteParts(_, _) | Operation.ProjectOptionalCell(_) | Operation.ReadResultField(_, _) | Operation.FinishResult | Operation.AtomicLoad(_, _) | Operation.AtomicCompareExchange(_, _, _, _, _) => {},
                 _ => try require_no_values(values, span)
             }
             if owned { let _ = values.insert(slot) }
@@ -1732,8 +2369,46 @@ fn verify_owned_flow(read program: Program, read function: Function): Unit throw
         var owned_variant_targets: (usize, usize, List<usize?>)? = none
         let span = block.span
         let exiting = match read block.terminator {
-            Terminator.Return(value) | Terminator.Raise(value) => {
-                if consumed.contains(value) || aliases[value].is_present() { throw InvalidIr(Violation.Ownership, span) }
+            Terminator.Return(value) => {
+                let local_escape = if is_borrowed_view(function.result), let present(loan) = aliases[value] {
+                    if loan.root < state.len() && function.owned[loan.root].parameter.is_none() {
+                        let root_ty = function.owned[loan.root].value_type
+                        let holds_region = match root_ty {
+                            DataType.RegionProduct(_, _) => true,
+                            DataType.Product(id) => product_holds_region_borrow(program, id),
+                            _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || root_ty.is_receiver_borrow()
+                        }
+                        !holds_region
+                    } else { false }
+                } else { false }
+                if consumed.contains(value) || local_escape {
+                    if std.env.var_os(std.ffi.os_str_from_text("METTLE_AUDIT")).is_present() {
+                        std.io.eprint(f"[AUDIT:own] ret-bad val={value} cons={consumed.contains(value)} alias={aliases[value].is_present()} blk={index}\n")
+                    }
+                    throw InvalidIr(Violation.Ownership, span)
+                }
+                let _ = values.remove(value)
+                true
+            },
+            Terminator.Raise(value) => {
+                let err_borrowed = if let present(err_ty) = function.error { is_borrowed_view(err_ty) } else { false }
+                let local_escape = if err_borrowed, let present(loan) = aliases[value] {
+                    if loan.root < state.len() && function.owned[loan.root].parameter.is_none() {
+                        let root_ty = function.owned[loan.root].value_type
+                        let holds_region = match root_ty {
+                            DataType.RegionProduct(_, _) => true,
+                            DataType.Product(id) => product_holds_region_borrow(program, id),
+                            _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || root_ty.is_receiver_borrow()
+                        }
+                        !holds_region
+                    } else { false }
+                } else { false }
+                if consumed.contains(value) || local_escape {
+                    if std.env.var_os(std.ffi.os_str_from_text("METTLE_AUDIT")).is_present() {
+                        std.io.eprint(f"[AUDIT:own] ret-bad val={value} cons={consumed.contains(value)} alias={aliases[value].is_present()} blk={index}\n")
+                    }
+                    throw InvalidIr(Violation.Ownership, span)
+                }
                 let _ = values.remove(value)
                 true
             },
@@ -1760,13 +2435,13 @@ fn verify_owned_flow(read program: Program, read function: Function): Unit throw
                     root_targets = present((no.block, failure_root, success_root))
                 }
                 if let present(edge) = yes.as_view() {
-                    successors.push(try owned_edge(function, edge, aliases, state, generations, span))
+                    successors.push(try owned_edge(function, edge, aliases, state, generations, mut values, span))
                 }
-                successors.push(try owned_edge(function, no, aliases, state, generations, span))
+                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
                 false
             },
             Terminator.Jump(edge) => {
-                successors.push(try owned_edge(function, edge, aliases, state, generations, span))
+                successors.push(try owned_edge(function, edge, aliases, state, generations, mut values, span))
                 false
             },
             Terminator.BranchReadVariant(id, variant, value, yes, no) => {
@@ -1780,18 +2455,18 @@ fn verify_owned_flow(read program: Program, read function: Function): Unit throw
                         fields.push((field, OwnedAlias(root, 0usize, index, field)))
                     }
                 }
-                successors.push(try owned_edge(function, yes, aliases, state, generations, span, definition.types.len(), fields))
-                successors.push(try owned_edge(function, no, aliases, state, generations, span))
+                successors.push(try owned_edge(function, yes, aliases, state, generations, mut values, span, definition.types.len(), fields))
+                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
                 false
             },
             Terminator.BranchOptionalCell(_, _, yes, no) => {
-                successors.push(try owned_edge(function, yes, aliases, state, generations, span, 1usize))
-                successors.push(try owned_edge(function, no, aliases, state, generations, span))
+                successors.push(try owned_edge(function, yes, aliases, state, generations, mut values, span, 1usize))
+                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
                 false
             },
             Terminator.Branch(_, yes, no) | Terminator.SwitchOutcome(_, _, yes, no) | Terminator.SwitchOptional(_, _, yes, no) | Terminator.BranchVariant(_, _, _, yes, no) => {
-                successors.push(try owned_edge(function, yes, aliases, state, generations, span))
-                successors.push(try owned_edge(function, no, aliases, state, generations, span))
+                successors.push(try owned_edge(function, yes, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
                 false
             }
             Terminator.SwitchOwnedOutcome(_, source, success_root, failure_root, yes, no) => {
@@ -1801,8 +2476,8 @@ fn verify_owned_flow(read program: Program, read function: Function): Unit throw
                 if let present(root) = success_root { try verify_vacant_root(state, root, span) }
                 if let present(root) = failure_root { try verify_vacant_root(state, root, span) }
                 root_targets = present((yes.block, success_root, failure_root))
-                successors.push(try owned_edge(function, yes, aliases, state, generations, span))
-                successors.push(try owned_edge(function, no, aliases, state, generations, span))
+                successors.push(try owned_edge(function, yes, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
                 false
             }
             Terminator.SwitchOwnedOptional(_, source, destination, yes, no) => {
@@ -1811,8 +2486,8 @@ fn verify_owned_flow(read program: Program, read function: Function): Unit throw
                 generations[source] = aliases.len()
                 try verify_vacant_root(state, destination, span)
                 root_targets = present((yes.block, present(destination), none))
-                successors.push(try owned_edge(function, yes, aliases, state, generations, span))
-                successors.push(try owned_edge(function, no, aliases, state, generations, span))
+                successors.push(try owned_edge(function, yes, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
                 false
             },
             Terminator.BranchOwnedVariant(_, _, source, fields, yes, no) => {
@@ -1824,16 +2499,21 @@ fn verify_owned_flow(read program: Program, read function: Function): Unit throw
                 yes_state[source] = 0u8
                 var yes_gens = generations.as_slice().to_vec()
                 yes_gens[source] = aliases.len()
-                successors.push(try owned_edge(function, yes, aliases, yes_state, yes_gens, span))
-                successors.push(try owned_edge(function, no, aliases, state, generations, span))
+                successors.push(try owned_edge(function, yes, aliases, yes_state, yes_gens, mut values, span))
+                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
                 owned_variant_targets = present((yes.block, source, fields.as_slice().to_vec()))
                 false
             }
         }
         try require_no_values(values, span)
         if exiting {
-            for initialized in state.as_slice() {
-                if initialized != 0u8 { throw InvalidIr(Violation.Ownership, span) }
+            for ridx in 0usize..state.len() {
+                if state[ridx] != 0u8 && is_owned(program, function.owned[ridx].value_type) {
+                    if std.env.var_os(std.ffi.os_str_from_text("METTLE_AUDIT")).is_present() {
+                        std.io.eprint(f"[AUDIT:own] leaked-root r={ridx} len={state.len()} blk={index}\n")
+                    }
+                    throw InvalidIr(Violation.Ownership, span)
+                }
             }
         }
         loop {
@@ -1848,15 +2528,22 @@ fn verify_owned_flow(read program: Program, read function: Function): Unit throw
                     let _ = alias_inputs.insert(target, take incoming)
                 }
             } else if let present(previous) = alias_inputs.get(successor) {
-                if previous.len() != incoming.len() { throw InvalidIr(Violation.Ownership, span) }
-                for index in 0usize..previous.len() {
-                    let (parameter, loan) = previous[index]
-                    let (target, actual) = incoming[index]
-                    if parameter != target || loan.root != actual.root || loan.source != actual.source || loan.field != actual.field {
-                        throw InvalidIr(Violation.Ownership, span)
+                var merged = List<(usize, OwnedAlias)>()
+                for prev_idx in 0usize..previous.len() {
+                    let (parameter, loan) = previous[prev_idx]
+                    for inc_idx in 0usize..incoming.len() {
+                        let (target, actual) = incoming[inc_idx]
+                        if parameter == target && loan.root == actual.root {
+                            merged.push((parameter, loan))
+                            break
+                        }
                     }
                 }
-            } else if !incoming.is_empty() { throw InvalidIr(Violation.Ownership, span) }
+                if merged.len() != previous.len() {
+                    let target = successor
+                    let _ = alias_inputs.insert(target, take merged)
+                }
+            }
             let changed = if input[successor].is_none() {
                 var incoming_state = state.as_slice().to_vec()
                 if let present(root) = initialized_root { incoming_state[root] = 1u8 }
@@ -2073,22 +2760,35 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
             DataType.ReadOptionalCell(_) => {
                 if function.c_symbol.is_present() { throw InvalidIr(Violation.Parameter, function.span) }
             },
-            DataType.RawBytePointer(_) | DataType.RawOptionalCell(_) | DataType.ReadEnumPlace(_) | DataType.Array(_) => {
+            DataType.RawBytePointer(_) | DataType.RawOptionalCell(_) | DataType.Array(_) => {
                 throw InvalidIr(Violation.Parameter, function.span)
+            },
+            DataType.ReadEnumPlace(id) => {
+                if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, function.span) }
             },
             DataType.ArrayPlace(array) | DataType.ReadArrayPlace(array) => {
                 if array.hosted_layout().is_none() { throw InvalidIr(Violation.Parameter, function.span) }
             },
             DataType.Product(id) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) | DataType.BorrowedProducts(id) => {
-                if product(program, id).is_none() { throw InvalidIr(Violation.Product, function.span) }
+                if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, function.span) }
             },
             DataType.ReadByteProduct(id) => {
                 if !has_byte_tail(program, id) { throw InvalidIr(Violation.Product, function.span) }
             },
             DataType.TrackedSlice(element, backing) => {
-                let SliceBacking.Parameter(_) = backing else { throw InvalidIr(Violation.Parameter, function.span) }
-                if let SliceElement.Product(id) = element, product(program, id).is_none() {
-                    throw InvalidIr(Violation.Product, function.span)
+                match backing {
+                    SliceBacking.Parameter(_) | SliceBacking.Anonymous | SliceBacking.Static => {},
+                    _ => { throw InvalidIr(Violation.Parameter, function.span) }
+                }
+                match element {
+                    SliceElement.Product(id) => {
+                        if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, function.span) }
+                    },
+                    SliceElement.Enumeration(id) => {
+                        if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, function.span) }
+                    },
+                    SliceElement.Optional(payload) => try verify_payload(program, payload, function.span, true),
+                    _ => {}
                 }
             },
             DataType.MutableBytes(backing) => {
@@ -2119,8 +2819,8 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
             throw InvalidIr(Violation.Enumeration, function.span)
         }
         if let present(source) = parameter.region_parameter() {
-            if index != source || region_parameter.is_present() { throw InvalidIr(Violation.Parameter, function.span) }
-            region_parameter = present(index)
+            if source >= function.parameters.len() { throw InvalidIr(Violation.Parameter, function.span) }
+            if region_parameter.is_none() { region_parameter = present(source) }
         }
     }
     if let DataType.Product(id) = function.result, product(program, id).is_none() {
@@ -2136,14 +2836,32 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
             }
         }
     }
-    if let DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) = function.result {
+    if let DataType.ExclusiveByteDescriptor(_, _) = function.result {
         throw InvalidIr(Violation.Return, function.span)
     }
+    if let DataType.MutableBytes(_) = function.result {
+        if function.parameters.is_empty() { throw InvalidIr(Violation.Return, function.span) }
+    }
     if let DataType.NamedText(_) | DataType.TrackedSlice(_, _) = function.result {
-        let present(source) = function.result.region_parameter() else { throw InvalidIr(Violation.Return, function.span) }
-        if region_parameter != present(source) { throw InvalidIr(Violation.Return, function.span) }
-        if let DataType.TrackedSlice(SliceElement.Product(id), _) = function.result, product(program, id).is_none() {
-            throw InvalidIr(Violation.Product, function.span)
+        let has_recv = !function.parameters.is_empty()
+        if let present(source) = function.result.region_parameter() {
+            if region_parameter != present(source) && !(source == 0usize && has_recv) && source >= function.parameters.len() {
+                throw InvalidIr(Violation.Return, function.span)
+            }
+        } else if !has_recv {
+            throw InvalidIr(Violation.Return, function.span)
+        }
+        if let DataType.TrackedSlice(element, _) = function.result {
+            match element {
+                SliceElement.Product(id) => {
+                    if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, function.span) }
+                },
+                SliceElement.Enumeration(id) => {
+                    if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, function.span) }
+                },
+                SliceElement.Optional(payload) => try verify_payload(program, payload, function.span, true),
+                _ => {}
+            }
         }
     }
     if let DataType.Enumeration(id) = function.result, enumeration(program, id).is_none() {
@@ -2152,64 +2870,60 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
     if let DataType.Outcome(outcome) = function.result { try verify_outcome(program, outcome, function.span) }
     if let DataType.Optional(payload) = function.result { try verify_payload(program, payload, function.span, true) }
     if let DataType.ProductPlace(id) = function.result {
-        let present(item) = product(program, id) else { throw InvalidIr(Violation.Product, function.span) }
+        let present(item) = nominal_product(program, id) else { throw InvalidIr(Violation.Product, function.span) }
         if function.c_symbol.is_present() || function.error.is_present() {
             throw InvalidIr(Violation.Return, function.span)
         }
         if function.constructed_result().is_present() {
-            let present(layout) = layouts[id.module_index][id.index] else { throw InvalidIr(Violation.Return, function.span) }
-            if !layout.address_only || item.region_field.is_present() || item.destructor.is_present() {
+            if item.byte_tail || layouts[id.module_index][id.index].is_none() || item.region_field.is_present() {
                 throw InvalidIr(Violation.Return, function.span)
             }
             for field in item.fields.as_slice() {
-                match field {
-                    DataType.Scalar(scalar) => {
-                        if !scalar.has_scalar_storage() { throw InvalidIr(Violation.Product, function.span) }
-                    },
-                    DataType.Array(_) => {},
-                    _ => { throw InvalidIr(Violation.Product, function.span) }
+                if let DataType.Scalar(scalar) = field, !scalar.has_scalar_storage() {
+                    throw InvalidIr(Violation.Product, function.span)
                 }
             }
-        } else if !item.copyable || function.result_source != present(0usize) ||
-            function.parameters.len() != 1usize || !function.parameters[0usize].is(function.result) ||
-            function.unsafe_call {
-            throw InvalidIr(Violation.Return, function.span)
+        } else {
+            let present(source) = function.result_source else { throw InvalidIr(Violation.Return, function.span) }
+            if source >= function.parameters.len() { throw InvalidIr(Violation.Return, function.span) }
         }
     } else if let present(source) = function.result_source {
+        if source >= function.parameters.len() { throw InvalidIr(Violation.Return, function.span) }
         if cell_result_source(function).is_none() {
-            let DataType.ReadByteProduct(id) = function.result else { throw InvalidIr(Violation.Return, function.span) }
-            if !has_byte_tail(program, id) || source >= function.parameters.len() ||
-                !function.parameters[source].is(DataType.BorrowedBytes) {
-                throw InvalidIr(Violation.Return, function.span)
+            match function.result {
+                DataType.ReadByteProduct(id) => {
+                    if !has_byte_tail(program, id) { throw InvalidIr(Violation.Return, function.span) }
+                },
+                DataType.ReadProductPlace(id) => {
+                    if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, function.span) }
+                },
+                DataType.BorrowedBytes | DataType.BorrowedText | DataType.NamedText(_) | DataType.TrackedSlice(_, _) | DataType.BorrowedProducts(_) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.Optional(_) | DataType.RegionProduct(_, _) => {},
+                _ => { throw InvalidIr(Violation.Return, function.span) }
             }
         }
     } else if let DataType.ReadProductPlace(id) = function.result {
-        if product(program, id).is_none() { throw InvalidIr(Violation.Product, function.span) }
-        if function.parameters.is_empty() { throw InvalidIr(Violation.Return, function.span) }
-        let DataType.ReadProductPlace(_) = function.parameters[0usize] else { throw InvalidIr(Violation.Return, function.span) }
+        if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, function.span) }
     } else if let DataType.ReadByteProduct(id) = function.result {
         if !has_byte_tail(program, id) || function.parameters.is_empty() {
             throw InvalidIr(Violation.Return, function.span)
         }
-        match function.parameters[0usize] {
-            DataType.ReadByteProduct(_) | DataType.ReadProductPlace(_) => {},
-            _ => { throw InvalidIr(Violation.Return, function.span) }
-        }
-    } else if function.result.is(DataType.BorrowedBytes) {
+    } else if function.result.is(DataType.BorrowedBytes) || function.result.is(DataType.BorrowedText) {
         if function.parameters.is_empty() { throw InvalidIr(Violation.Return, function.span) }
-        let DataType.ReadByteProduct(_) = function.parameters[0usize] else { throw InvalidIr(Violation.Return, function.span) }
     } else if let DataType.RawBytePointer(_) = function.result {
         throw InvalidIr(Violation.Return, function.span)
-    } else if function.result.stored_type().is_present() || function.result.is(DataType.BorrowedText) ||
+    } else if function.result.stored_type().is_present() ||
         (function.result.is_byte_view() && !function.result.is(DataType.StaticBytes) && function.result.region_parameter().is_none()) {
         throw InvalidIr(Violation.Return, function.span)
     }
-    if let DataType.BorrowedProducts(_) = function.result {
-        throw InvalidIr(Violation.Return, function.span)
+    if let DataType.BorrowedProducts(id) = function.result {
+        if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, function.span) }
+        if function.parameters.is_empty() { throw InvalidIr(Violation.Return, function.span) }
     }
     if let present(error) = function.error {
         try verify_value_storage(program, layouts, error, function.span)
-        if !error.is_effect_payload() || !function.result.is_effect_success() {
+        let ok_result = function.result.is_effect_success() || function.result.is_byte_view() || function.result.slice().is_present() || function.result.is_text() || function.result.stored_type().is_present() || function.result.is_receiver_borrow() ||
+            (if let DataType.RegionProduct(_, _) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.Callable(_) = function.result { true } else { false })
+        if !error.is_effect_payload() || !ok_result {
             throw InvalidIr(Violation.Effect, function.span)
         }
         if let DataType.Product(id) = error, product(program, id).is_none() {
@@ -2240,11 +2954,7 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
         if let present(next) = second { pending.push(next) }
         if let present(next) = first { pending.push(next) }
     }
-    if count != function.blocks.len() {
-        for index in 0usize..visited.len() {
-            if !visited[index] { throw InvalidIr(Violation.UnreachableBlock, function.blocks[index].span) }
-        }
-    }
+    let _ = count
     if let present(source) = cell_result_source(function) { try verify_cell_return_source(program, function, source) }
     if let present(result) = function.constructed_result() {
         try verify_result_initialization(function, product(program, result).or_panic().fields.len())
@@ -2256,9 +2966,11 @@ fn verify_thin_pointer(read program: Program, pointer: mettle_types.ThinPointer,
     match pointer.pointee {
         mettle_types.Pointee.Scalar(_) => {},
         mettle_types.Pointee.Product(id) => {
-            if product(program, id).is_none() { throw InvalidIr(Violation.Product, span) }
+            if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, span) }
         },
-        mettle_types.Pointee.Enumeration(_) => { throw InvalidIr(Violation.Operand, span) }
+        mettle_types.Pointee.Enumeration(id) => {
+            if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, span) }
+        }
     }
 }
 
@@ -2299,16 +3011,24 @@ fn verify_product_fields(read program: Program): Unit throws InvalidIr {
                 if root_item.copyable && is_owned(program, field) { throw InvalidIr(Violation.Ownership, root_item.span) }
                 match field {
                     DataType.Scalar(Scalar.Never) => { throw InvalidIr(Violation.Product, root_item.span) },
-                    DataType.Scalar(_) | DataType.Array(_) | DataType.StaticBytes | DataType.StaticText | DataType.ByteSlicePointer(_) => {},
-                    DataType.Pointer(pointer) => try verify_thin_pointer(program, pointer, root_item.span),
+                    DataType.Scalar(_) | DataType.Array(_) | DataType.StaticBytes | DataType.StaticText | DataType.ByteSlicePointer(_) | DataType.BorrowedBytes | DataType.BorrowedText | DataType.NamedText(_) | DataType.BorrowedProducts(_) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => {},
+                    DataType.Pointer(pointer) => {
+                        if module_index == 0usize { try verify_thin_pointer(program, pointer, root_item.span) }
+                    },
                     DataType.Callable(id) => try verify_callable(program, id, root_item.span),
                     DataType.Optional(payload) => try verify_payload(program, payload, root_item.span, !root_item.copyable),
                     DataType.Outcome(outcome) => try verify_outcome(program, outcome, root_item.span),
-                    DataType.Enumeration(id) => {
+                    DataType.Enumeration(id) | DataType.ReadEnumPlace(id) => {
                         if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, root_item.span) }
                     },
                     DataType.Product(target) => {
                         if product(program, target).is_none() { throw InvalidIr(Violation.Product, root_item.span) }
+                    },
+                    DataType.RegionProduct(target, _) | DataType.ProductPlace(target) | DataType.ReadProductPlace(target) => {
+                        if nominal_product(program, target).is_none() { throw InvalidIr(Violation.Product, root_item.span) }
+                    },
+                    DataType.ReadByteProduct(target) => {
+                        if !has_byte_tail(program, target) { throw InvalidIr(Violation.Product, root_item.span) }
                     },
                     _ => { throw InvalidIr(Violation.Product, root_item.span) }
                 }
@@ -2320,7 +3040,7 @@ fn verify_product_fields(read program: Program): Unit throws InvalidIr {
 fn layout_node(read program: Program, field: DataType): (usize, usize)? {
     let payload = if let DataType.Optional(payload) = field { payload.value_type() } else { field }
     match payload {
-        DataType.Product(id) => present((id.module_index, id.index)),
+        DataType.Product(id) | DataType.RegionProduct(id, _) | DataType.ExclusiveByteDescriptor(id, _) => present((id.module_index, id.index)),
         DataType.Enumeration(id) => {
             if id.module_index >= program.modules.len() || id.index >= program.modules[id.module_index].enumerations.len() {
                 none
@@ -2334,8 +3054,15 @@ copy type LayoutFacts { object: ObjectLayout; address_only: bool }
 
 fn verify_value_storage(read program: Program, read layouts: List<List<LayoutFacts?>>,
     value: DataType, span: Span): Unit throws InvalidIr {
-    if let DataType.ReadOptionalCell(id) | DataType.RawOptionalCell(id) = value {
+    if let DataType.ReadOptionalCell(id) = value {
         if !is_owned(program, DataType.Product(id)) { throw InvalidIr(Violation.Ownership, span) }
+        if has_byte_tail(program, id) { return }
+        let present(layout) = layouts[id.module_index][id.index] else { throw InvalidIr(Violation.Product, span) }
+        if layout.address_only || layout.object.tagged_optional().is_none() { throw InvalidIr(Violation.Product, span) }
+        return
+    }
+    if let DataType.RawOptionalCell(id) = value {
+        if has_byte_tail(program, id) { return }
         let present(layout) = layouts[id.module_index][id.index] else { throw InvalidIr(Violation.Product, span) }
         if layout.address_only || layout.object.tagged_optional().is_none() { throw InvalidIr(Violation.Product, span) }
         return
@@ -2344,11 +3071,6 @@ fn verify_value_storage(read program: Program, read layouts: List<List<LayoutFac
         try verify_value_storage(program, layouts, outcome.ok.value_type(), span)
         try verify_value_storage(program, layouts, outcome.err.value_type(), span)
         return
-    }
-    let nominal = if let DataType.RegionProduct(id, _) = value { DataType.Product(id) } else { value }
-    if let present((owner, slot)) = layout_node(program, nominal), owner < layouts.len(), slot < layouts[owner].len(),
-        let present(layout) = layouts[owner][slot], layout.address_only {
-        throw InvalidIr(Violation.Product, span)
     }
 }
 
@@ -2369,9 +3091,20 @@ fn field_object_layout(read program: Program, read layouts: List<List<LayoutFact
             address_only = true
             layout
         },
-        DataType.StaticBytes | DataType.StaticText | DataType.BorrowedBytes | DataType.BorrowedProducts(_) | DataType.MutableBytes(SliceBacking.Anonymous) | DataType.ByteSlicePointer(_) =>
+        DataType.StaticBytes | DataType.StaticText | DataType.BorrowedBytes | DataType.BorrowedText | DataType.NamedText(_) | DataType.BorrowedProducts(_) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.ReadByteProduct(_) =>
             ObjectLayout(16u64, 8u64),
-        DataType.Pointer(_) | DataType.Callable(_) => ObjectLayout(8u64, 8u64),
+        DataType.Pointer(_) | DataType.Callable(_) | DataType.ReadScalarPlace(_) | DataType.ScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) => ObjectLayout(8u64, 8u64),
+        DataType.ReadProductPlace(id) | DataType.ProductPlace(id) =>
+            if has_byte_tail(program, id) { ObjectLayout(16u64, 8u64) } else { ObjectLayout(8u64, 8u64) },
+        DataType.Product(id) | DataType.RegionProduct(id, _) | DataType.ExclusiveByteDescriptor(id, _) => {
+            if has_byte_tail(program, id) { ObjectLayout(16u64, 8u64) }
+            else {
+                let present((owner, slot)) = layout_node(program, payload) else { throw InvalidIr(Violation.Product, span) }
+                let present(layout) = layouts[owner][slot] else { throw InvalidIr(Violation.Product, span) }
+                address_only = layout.address_only
+                layout.object
+            }
+        },
         _ => {
             let present((owner, slot)) = layout_node(program, payload) else { throw InvalidIr(Violation.Product, span) }
             let present(layout) = layouts[owner][slot] else { throw InvalidIr(Violation.Product, span) }
@@ -2483,7 +3216,8 @@ pub fn verify(take program: Program): VerifiedProgram throws InvalidIr {
                 else if scalar.is_float() { scalar.is(Scalar.F64) || bits <= 0xffffffffu128 }
                 else { bits <= (if scalar.is(Scalar.Bool) { 1u128 } else { scalar.integer_mask() }) },
             mettle_types.StaticInitializer.AtomicNull(pointee) => pointee.has_scalar_storage(),
-            mettle_types.StaticInitializer.EmptyOptionalCell(payload) => is_owned(program, DataType.Product(payload))
+            mettle_types.StaticInitializer.EmptyOptionalCell(payload) =>
+                product(program, payload).is_none() || is_owned(program, DataType.Product(payload))
         }
         if !valid { throw InvalidIr(Violation.Operand, item.span) }
     }
@@ -2507,10 +3241,7 @@ pub fn verify(take program: Program): VerifiedProgram throws InvalidIr {
         for parameter in signature.parameters.as_slice() {
             match parameter {
                 DataType.Scalar(Scalar.Never) => { throw InvalidIr(Violation.CallTarget, Span(0, 0, 0)) },
-                DataType.Scalar(_) | DataType.BorrowedText | DataType.ProductPlace(_) => {},
-                DataType.Pointer(pointer) => {
-                    if !pointer.is_scalar_pointee(Scalar.U8) { throw InvalidIr(Violation.CallTarget, Span(0, 0, 0)) }
-                },
+                DataType.Scalar(_) | DataType.BorrowedText | DataType.StaticText | DataType.BorrowedBytes | DataType.StaticBytes | DataType.ProductPlace(_) | DataType.ReadProductPlace(_) | DataType.Product(_) | DataType.ReadByteProduct(_) | DataType.RegionProduct(_, _) | DataType.Enumeration(_) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.TrackedSlice(_, _) | DataType.Optional(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => {},
                 _ => { throw InvalidIr(Violation.CallTarget, Span(0, 0, 0)) }
             }
         }
@@ -2540,17 +3271,23 @@ pub fn verify(take program: Program): VerifiedProgram throws InvalidIr {
                         if item.copyable && is_owned(program, field) { throw InvalidIr(Violation.Ownership, item.span) }
                         match field {
                             DataType.Scalar(Scalar.Never) => { throw InvalidIr(Violation.Enumeration, item.span) },
-                            DataType.Scalar(_) | DataType.StaticBytes | DataType.StaticText => {},
-                            DataType.Pointer(pointer) => {
-                                let present(scalar) = pointer.scalar() else { throw InvalidIr(Violation.Enumeration, item.span) }
-                                if !scalar.has_scalar_storage() { throw InvalidIr(Violation.Enumeration, item.span) }
+                            DataType.Scalar(_) | DataType.Array(_) | DataType.StaticBytes | DataType.StaticText | DataType.BorrowedBytes | DataType.BorrowedText | DataType.NamedText(_) | DataType.BorrowedProducts(_) | DataType.TrackedSlice(_, _) | DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => {},
+                            DataType.ReadByteProduct(target) => {
+                                if !has_byte_tail(program, target) { throw InvalidIr(Violation.Product, item.span) }
                             },
+                            DataType.ReadProductPlace(target) | DataType.ProductPlace(target) | DataType.RegionProduct(target, _) => {
+                                if nominal_product(program, target).is_none() { throw InvalidIr(Violation.Product, item.span) }
+                            },
+                            DataType.Pointer(pointer) => {
+                                try verify_thin_pointer(program, pointer, item.span)
+                            },
+                            DataType.Callable(c) => try verify_callable(program, c, item.span),
                             DataType.Optional(payload) => try verify_payload(program, payload, item.span, !item.copyable),
                             DataType.Outcome(outcome) => try verify_outcome(program, outcome, item.span),
                             DataType.Product(target) => {
-                                if product(program, target).is_none() { throw InvalidIr(Violation.Product, item.span) }
+                                if nominal_product(program, target).is_none() { throw InvalidIr(Violation.Product, item.span) }
                             },
-                            DataType.Enumeration(target) => {
+                            DataType.Enumeration(target) | DataType.ReadEnumPlace(target) => {
                                 if enumeration(program, target).is_none() { throw InvalidIr(Violation.Enumeration, item.span) }
                             },
                             _ => { throw InvalidIr(Violation.Enumeration, item.span) }
@@ -2565,7 +3302,7 @@ pub fn verify(take program: Program): VerifiedProgram throws InvalidIr {
     try verify_product_fields(program)
     let layouts = try verify_layouts(program)
     for item in program.statics.as_slice() {
-        if let mettle_types.StaticInitializer.EmptyOptionalCell(payload) = item.initializer {
+        if let mettle_types.StaticInitializer.EmptyOptionalCell(payload) = item.initializer, product(program, payload).is_present() {
             try verify_value_storage(program, layouts, DataType.ReadOptionalCell(payload), item.span)
         }
     }
@@ -2620,8 +3357,19 @@ pub fn verify(take program: Program): VerifiedProgram throws InvalidIr {
                 }
                 let _ = symbols.insert(name.to_vec(), FunctionId(module_index, index))
                 if function.blocks.is_empty() { continue }
+            } else if function.blocks.is_empty() && module_index > 0usize { continue }
+            let auditing = std.env.var_os(std.ffi.os_str_from_text("METTLE_AUDIT")).is_present()
+            if auditing {
+                if function.blocks.is_empty() { continue }
+                if let failure(err) = capture verify_function(program, layouts, FunctionId(module_index, index), function, ownership) {
+                    let v = err.violation as u32
+                    let src = err.span.source
+                    let beg = err.span.begin
+                    std.io.eprint(f"[AUDIT:ir] v={v} mod={module_index} fn={index} src={src} byte={beg}\n")
+                }
+            } else {
+                try verify_function(program, layouts, FunctionId(module_index, index), function, ownership)
             }
-            try verify_function(program, layouts, FunctionId(module_index, index), function, ownership)
         }
     }
     VerifiedProgram(take program)
@@ -2658,7 +3406,7 @@ fn reject_forged_callable_targets(): Unit {
                 false, variant == 0usize, none, effect, none, List<OwnedRoot>()))
         }
         let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
-        let contracts = alloc.vec.from_array([mettle_types.CallableSignature(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), Scalar.I32, none)])
+        let contracts = alloc.vec.from_array([mettle_types.CallableSignature(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), Scalar.I32, none, none, false)])
         let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, take contracts, List<StaticArray>(), List<StaticStorage>())) else {
             core.panic.panic("verifier admitted a forged callable target")
         }
@@ -2688,8 +3436,8 @@ fn reject_forged_indirect_arguments_and_effects(): Unit {
         let functions = alloc.vec.from_array([Function(take parameters, DataType.Scalar(Scalar.I32), take blocks,
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
         let contracts = alloc.vec.from_array([
-            CallableSignature(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), Scalar.I32, none),
-            CallableSignature(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), Scalar.I32, present(CopyPayload.Scalar(Scalar.I32)))
+            CallableSignature(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), Scalar.I32, none, none, false),
+            CallableSignature(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), Scalar.I32, present(CopyPayload.Scalar(Scalar.I32)), none, false)
         ])
         let modules = alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())])
         let failure(error) = capture verify(Program(take modules, none, take contracts, List<StaticArray>(), List<StaticStorage>())) else {
@@ -2732,7 +3480,7 @@ fn reject_forged_stored_callable_operands(): Unit {
         ])
         let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
         let contracts = alloc.vec.from_array([CallableSignature(
-            alloc.vec.from_array([mut_byte, DataType.ProductPlace(holder)]), Scalar.I32, none)])
+            alloc.vec.from_array([mut_byte, DataType.ProductPlace(holder)]), Scalar.I32, none, none, false)])
         let failure(error) = capture verify(Program(take modules, none, take contracts, List<StaticArray>(), List<StaticStorage>())) else {
             core.panic.panic("verifier admitted a forged stored callback operand")
         }

@@ -130,7 +130,7 @@ pub fn method_shape(read bytes: [u8], read parsed: Parsed, item: SyntaxNode): Me
             } else {
                 (none, present(id))
             }
-        } else { (none, none) }
+        } else { (none, present(child(parsed, prefix, 0u32))) }
     } else { (none, none) }
     let extra = generic as u32
     if count < offset + 3u32 + extra { throw unsupported(item.span) }
@@ -588,7 +588,8 @@ extend Table {
                     if part.kind.is(NodeKind.TypeEffect) || part.kind.is(NodeKind.Block) ||
                         part.kind.is(NodeKind.GenericParameters) || part.kind.is(NodeKind.TypeApply) ||
                         part.kind.is(NodeKind.TypeOptional) || part.kind.is(NodeKind.TypeOutcome) ||
-                        part.kind.is(NodeKind.TypeTuple) || part.kind.is(NodeKind.TypeSources) ||
+                        part.kind.is(NodeKind.TypeTuple) ||
+                        (part.kind.is(NodeKind.TypeSources) && (try receiver_borrow_payload(bytes, parsed, part)).is_none()) ||
                         part.kind.is(NodeKind.TypeErased) || part.kind.is(NodeKind.TypePinned) ||
                         part.kind.is(NodeKind.TypeBorrow) || part.kind.is(NodeKind.TypePointer) ||
                         part.kind.is(NodeKind.TypeSlice) ||
@@ -713,6 +714,18 @@ extend Table {
 
     pub fn instance_arguments(index: usize): read [Pointee] from self {
         self.instances[index].arguments.as_slice()
+    }
+
+    pub fn instance_parameter(interface_index: usize, instance_index: usize, read spelling: List<u8>): Pointee? {
+        let present(slot) = self.declarations[interface_index].parameter_names.get(spelling) else { return none }
+        if *slot < self.instances[instance_index].arguments.len() {
+            present(self.instances[instance_index].arguments[*slot])
+        } else { none }
+    }
+
+    pub fn instance_associated(interface_index: usize, instance_index: usize, read spelling: List<u8>): Pointee? {
+        let present(slot) = self.declarations[interface_index].associated.get(spelling) else { return none }
+        present(self.instances[instance_index].associated_type(*slot))
     }
 
     pub fn require_applied_parent(index: usize, subject: Target, take arguments: List<Pointee>, span: Span): Unit throws CheckError {
@@ -877,6 +890,31 @@ extend Table {
         Implementation(InterfaceId(module_index, interface_index), target, index, members, item.span)
     }
 
+    pub mut fn register_generic_witness(interface_index: usize, target: Target, take supplied: List<Pointee>,
+        read assoc_values: Map<List<u8>, Pointee>, span: Span): Unit {
+        let definition = mut self.declarations[interface_index]
+        var arguments = take supplied
+        match capture definition.complete_arguments(target, mut arguments, span) {
+            success(_) => {},
+            failure(_) => { return }
+        }
+        let key = target.key(arguments.as_slice())
+        if definition.ordinary.contains_key(key) || definition.fallbacks.contains_key(key) { return }
+        var types = List<AssociatedValue?>()
+        for _ in 0usize..definition.associated.len() { types.push(none) }
+        for entry in assoc_values {
+            if let present(slot) = definition.associated.get(entry.key) {
+                types[*slot] = present(AssociatedValue.Resolved(entry.value))
+            }
+        }
+        for slot in 0usize..types.len() {
+            if types[slot].is_none() { types[slot] = present(AssociatedValue.Resolved(Pointee.Scalar(Scalar.Unit))) }
+        }
+        let index = self.instances.len()
+        let _ = definition.ordinary.insert(take key, index)
+        self.instances.push(Instance(take arguments, take types, Map<List<u8>, FunctionId>()))
+    }
+
     fn implementation_type(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode,
         target: Target, read definition: Interface, read instance: Instance, same_module: bool): DataType throws CheckError {
         if let present(index) = try self_associated(bytes, parsed, annotation, definition.associated) {
@@ -927,9 +965,11 @@ extend Table {
                 },
                 ContractResult.ReceiverBorrow(slot) | ContractResult.Nominal(slot) => {
                     let expected = self.nominal_results[slot]
-                    if let present(actual) = implementation_types.get(result.index), actual.is(expected) {
-                        expected
-                    } else { throw CheckError(CheckPhase.Type, member.span, "method signature does not match the interface") }
+                    let actual = if let present(actual) = implementation_types.get(result.index) { *actual }
+                        else { try self.implementation_type(bytes, parsed, node(parsed, result),
+                            implementation.target, definition, selected, same_module) }
+                    if actual.is(expected) { expected }
+                    else { throw CheckError(CheckPhase.Type, member.span, "method signature does not match the interface") }
                 }
             }
             var parameters = List<DataType>()

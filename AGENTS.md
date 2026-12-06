@@ -14,6 +14,8 @@ file changes.
 
 ## Code Comments are not allowed 
 
+## Working in small batches is not allowed, work in the most efficient way always to finish work quickly without wasting time & resources.
+
 ## ALWAYS RUN TESTS / BUILDS IN THE MOST EFFICIENT WAY: size the work first (item count x per-item time / cores), use incremental builds and caches, parallelize across cores (`xargs -P`, `--jobs`, `ctest -j`), report results incrementally, and narrow to the affected set. Never run a serial loop over many builds.
 
 ## NEVER DO ANYTHING THAT WASTES TIME. Always prefer the fastest and most efficient approach while keeping the highest quality.

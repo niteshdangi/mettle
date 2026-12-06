@@ -601,7 +601,25 @@ fn report_compile_error(read loaded: PackageSources, error: CompileError): i32 t
         CompileError.Check(error) => try report_module_error(loaded, error.span.source as usize, error),
         CompileError.Lower(LoweringError.Unsupported(span)) => try report_module_error(loaded, span.source as usize,
             CheckError(CheckPhase.Feature, span, "native lowering does not support this construct yet")),
-        CompileError.Lower(_) => {
+        CompileError.Lower(err) => {
+            if env.var_os(os_str_from_text("METTLE_AUDIT")).is_present() {
+                match err {
+                    LoweringError.Inconsistent(span) => {
+                        let _ = try report_module_error(loaded, span.source as usize, CheckError(CheckPhase.Feature, span, "lowering: Inconsistent"))
+                    },
+                    LoweringError.Invalid(inv) => {
+                        let code = inv.violation as u32
+                        io.eprint(f"[AUDIT:lower-invalid] violation={code}\n")
+                        let _ = try report_module_error(loaded, inv.span.source as usize, CheckError(CheckPhase.Feature, inv.span, "lowering: InvalidIr"))
+                    },
+                    LoweringError.Uninitialized(span) => {
+                        let _ = try report_module_error(loaded, span.source as usize, CheckError(CheckPhase.Feature, span, "lowering: Uninitialized"))
+                    },
+                    LoweringError.Unsupported(span) => {
+                        let _ = try report_module_error(loaded, span.source as usize, CheckError(CheckPhase.Feature, span, "lowering: Unsupported"))
+                    }
+                }
+            }
             io.eprint("mettle: error[internal]: lowering did not produce valid IR\n")
             1
         }
