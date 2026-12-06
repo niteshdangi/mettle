@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Runs the one-file-per-case compiler programs in tests/source.
 
-  source.py run  COMPILER OUTDIR [-j N] [--filter REGEX]   tests/source/run/*.mt
-  source.py fail COMPILER OUTDIR [-j N] [--filter REGEX]   tests/source/fail/*.mt
+  source.py run  COMPILER OUTDIR [-j N] [--filter REGEX]   tests/source/run/<feature>/*.mt
+  source.py fail COMPILER OUTDIR [-j N] [--filter REGEX]   tests/source/fail/<feature>/*.mt
 
 Every case is a standalone program whose leading `// key: value` comment lines
 (see directives.py) configure it. The lines stay in the file, so diagnostic
@@ -52,6 +52,8 @@ import scheduling
 
 ROOT = Path(__file__).resolve().parent / "source"
 PROFILES = ("debug", "release")
+SUPPORT_DIRECTORIES = {"macro_cross_module_qualified", "macro_private_cross_module",
+                       "source_helpers"}
 COMMON_KEYS = {"profiles", "flags", "arch", "truncated"}
 KEYS = {"run": COMMON_KEYS | {"expect-exit", "expect-exit-debug", "expect-exit-release",
                               "expect-stdout", "expect-stderr"},
@@ -159,14 +161,21 @@ def parse_case(path, kind):
 def load_cases(kind, root=ROOT, arch=None, pattern=None, shard_index=0, shard_count=1):
     """Filters paths before parsing cases for the requested architecture and possible shard profiles."""
     arch = arch or host_arch()
-    paths = sorted((Path(root) / kind).glob("*.mt"))
+    source_root = Path(root) / kind
+    paths = [
+        path for path in source_root.rglob("*.mt")
+        if not SUPPORT_DIRECTORIES.intersection(path.relative_to(source_root).parts[:-1])
+    ]
+    paths.sort(key=lambda path: path.stem)
     if pattern:
         selected = re.compile(pattern)
         paths = [path for path in paths if selected.search(path.stem)]
     if shard_count != 1 or shard_index:
-        paths = sorted({path for path, _ in scheduling.select(
-            [(path, profile) for path in paths for profile in PROFILES],
-            lambda item: f"{item[0].stem}:{item[1]}", shard_index, shard_count)})
+        paths = sorted(
+            {path for path, _ in scheduling.select(
+                [(path, profile) for path in paths for profile in PROFILES],
+                lambda item: f"{item[0].stem}:{item[1]}", shard_index, shard_count)},
+            key=lambda path: path.stem)
     cases = [parse_case(path, kind) for path in paths]
     return [case for case in cases if case.arch in (None, arch)]
 

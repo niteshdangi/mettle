@@ -1,0 +1,342 @@
+import alloc.string.String
+import alloc.vec.List
+import mettle_ir.{ Function, FunctionId, Program, enumeration, product }
+import mettle_types.{ DataType, EnumId, ProductId, Scalar }
+import super.{ append_data_type, append_definition, append_enum_type, append_format, append_function_result_type, append_native_parameters, append_product_type, lookup_function }
+
+fn append_frame_type(mut out: String, id: FunctionId): Unit {
+    let owner = id.module_index
+    let index = id.index
+    append_format(mut out, f"%mettle.frame.{owner}.{index}")
+}
+
+pub parent fn append_drop_address(mut out: String, ty: DataType, guarded: bool): Unit {
+    let (owner, index, family) = match ty {
+        DataType.Product(id) | DataType.ProductPlace(id) => (id.module_index, id.index, "product"),
+        DataType.Enumeration(id) => (id.module_index, id.index, "enum"),
+        _ => core.panic.panic("missing verified owned aggregate"),
+    }
+    if guarded { append_format(mut out, f"@mettle.drop.live.{family}.{owner}.{index}") }
+    else { append_format(mut out, f"@mettle.drop.{family}.{owner}.{index}") }
+}
+
+pub parent fn append_root_addresses(mut out: String, id: FunctionId, read function: Function): Unit {
+    for root in 0usize..function.owned.len() {
+        append_format(mut out, f"  %root{root} = getelementptr ")
+        append_frame_type(mut out, id)
+        append_format(mut out, f", ptr %frame, i32 0, i32 {root}, i32 0\n  %live{root} = getelementptr ")
+        append_frame_type(mut out, id)
+        append_format(mut out, f", ptr %frame, i32 0, i32 {root}, i32 1\n")
+    }
+}
+
+fn append_tagged_drop_address(mut out: String, id: FunctionId, root: usize): Unit {
+    let owner = id.module_index
+    let index = id.index
+    append_format(mut out, f"@mettle.drop.live.tagged.{owner}.{index}.{root}")
+}
+
+pub parent fn append_optional_drop(mut out: String, read program: Program, payload: mettle_types.CopyPayload, field: usize): Unit {
+    if !mettle_ir.is_owned(program, payload.value_type()) {
+        out.push_str("  br label %done\n")
+        return
+    }
+    append_format(mut out, f"  %tag.{field} = load i32, ptr ")
+    if field == 0usize { out.push_str("%object") } else { append_format(mut out, f"%payload.{field}") }
+    append_format(mut out, f"\n  %present.{field} = icmp eq i32 %tag.{field}, 1\n  br i1 %present.{field}, label %drop.{field}, label %done\ndrop.{field}:\n  %member.{field} = getelementptr ")
+    append_data_type(mut out, program, DataType.Optional(payload))
+    out.push_str(", ptr ")
+    if field == 0usize { out.push_str("%object") } else { append_format(mut out, f"%payload.{field}") }
+    out.push_str(", i32 0, i32 1\n  call void ")
+    append_drop_address(mut out, payload.value_type(), false)
+    append_format(mut out, f"(ptr %member.{field}, i32 %unwinding)\n  br label %done\n")
+}
+
+fn append_outcome_drop(mut out: String, read program: Program, outcome: mettle_types.OutcomeType): Unit {
+    out.push_str("  %failed = load i1, ptr %object\n")
+    let ok = outcome.ok.value_type()
+    let err = outcome.err.value_type()
+    let drop_ok = mettle_ir.is_owned(program, ok)
+    let drop_err = mettle_ir.is_owned(program, err)
+    let ok_label = if drop_ok { "success" } else { "done" }
+    let err_label = if drop_err { "failure" } else { "done" }
+    append_format(mut out, f"  br i1 %failed, label %{err_label}, label %{ok_label}\n")
+    for arm in 0usize..2usize {
+        if !(if arm == 0usize { drop_ok } else { drop_err }) { continue }
+        let arm_label = if arm == 0usize { ok_label } else { err_label }
+        let field = arm + 1usize
+        append_format(mut out, f"{arm_label}:\n  %payload.{field} = getelementptr ")
+        append_data_type(mut out, program, DataType.Outcome(outcome))
+        append_format(mut out, f", ptr %object, i32 0, i32 {field}\n")
+        let payload = if arm == 0usize { ok } else { err }
+        if let DataType.Optional(inner) = payload { append_optional_drop(mut out, program, inner, field) }
+        else {
+            out.push_str("  call void ")
+            append_drop_address(mut out, payload, false)
+            append_format(mut out, f"(ptr %payload.{field}, i32 %unwinding)\n  br label %done\n")
+        }
+    }
+}
+
+fn append_tagged_root_drop(mut out: String, read program: Program, id: FunctionId, root: usize, ty: DataType): Unit {
+    out.push_str("define internal void ")
+    append_tagged_drop_address(mut out, id, root)
+    out.push_str("(ptr %object, ptr %live, i32 %unwinding) uwtable {\nentry:\n")
+    out.push_str("  %active = load i1, ptr %live\n  br i1 %active, label %dispatch, label %done\ndispatch:\n  store i1 false, ptr %live\n")
+    match ty {
+        DataType.Optional(payload) => append_optional_drop(mut out, program, payload, 0usize),
+        DataType.Outcome(outcome) => append_outcome_drop(mut out, program, outcome),
+        _ => core.panic.panic("missing verified tagged owner")
+    }
+    out.push_str("done:\n  ret void\n}\n\n")
+}
+
+pub parent fn append_root_drop(mut out: String, read program: Program, id: FunctionId, ty: DataType, root: usize, unwinding: bool): Unit {
+    if !mettle_ir.is_owned(program, ty) {
+        append_format(mut out, f"  store i1 false, ptr %live{root}\n")
+        return
+    }
+    out.push_str("  call void ")
+    if let DataType.Outcome(_) | DataType.Optional(_) = ty { append_tagged_drop_address(mut out, id, root) }
+    else { append_drop_address(mut out, ty, true) }
+    let mode = unwinding as u32
+    append_format(mut out, f"(ptr %root{root}, ptr %live{root}, i32 {mode})\n")
+}
+
+pub parent fn append_cell_replace(mut out: String, read program: Program, id: ProductId): Unit {
+    let owner = id.module_index
+    let index = id.index
+    let optional = DataType.Optional(mettle_types.CopyPayload.Product(id))
+    append_format(mut out, f"define internal void @mettle.cell.replace.{owner}.{index}(ptr %dst, ptr %src, ptr %live) uwtable {{\nentry:\n")
+    out.push_str("  %ctx = alloca { ptr, ptr, ptr, i1 }\n  store ptr %dst, ptr %ctx\n")
+    out.push_str("  %source = getelementptr { ptr, ptr, ptr, i1 }, ptr %ctx, i32 0, i32 1\n  store ptr %src, ptr %source\n")
+    out.push_str("  %flag = getelementptr { ptr, ptr, ptr, i1 }, ptr %ctx, i32 0, i32 2\n  store ptr %live, ptr %flag\n")
+    out.push_str("  %old = getelementptr { ptr, ptr, ptr, i1 }, ptr %ctx, i32 0, i32 3\n")
+    out.push_str("  %tag = load i32, ptr %dst\n  %active = icmp eq i32 %tag, 1\n  store i1 %active, ptr %old\n")
+    append_format(mut out, f"  call void @mettle_rt_replace(ptr %ctx, ptr @mettle.cell.drop.{owner}.{index}, ptr @mettle.cell.install.{owner}.{index})\n  ret void\n}}\n\n")
+
+    append_format(mut out, f"define internal void @mettle.cell.drop.{owner}.{index}(ptr %ctx, i32 %unwinding) uwtable {{\nentry:\n")
+    out.push_str("  %old = getelementptr { ptr, ptr, ptr, i1 }, ptr %ctx, i32 0, i32 3\n")
+    out.push_str("  %active = load i1, ptr %old\n  br i1 %active, label %drop, label %done\ndrop:\n")
+    out.push_str("  store i1 false, ptr %old\n  %dst = load ptr, ptr %ctx\n  %payload = getelementptr ")
+    append_data_type(mut out, program, optional)
+    out.push_str(", ptr %dst, i32 0, i32 1\n  call void ")
+    append_drop_address(mut out, DataType.Product(id), false)
+    out.push_str("(ptr %payload, i32 %unwinding)\n  br label %done\ndone:\n  ret void\n}\n\n")
+
+    append_format(mut out, f"define internal void @mettle.cell.install.{owner}.{index}(ptr %ctx) nounwind {{\nentry:\n")
+    out.push_str("  %dst = load ptr, ptr %ctx\n  %source = getelementptr { ptr, ptr, ptr, i1 }, ptr %ctx, i32 0, i32 1\n")
+    out.push_str("  %src = load ptr, ptr %source\n  %tag = load i32, ptr %src\n  %active = icmp eq i32 %tag, 1\n")
+    out.push_str("  br i1 %active, label %move, label %publish\nmove:\n  %from = getelementptr ")
+    append_data_type(mut out, program, optional)
+    out.push_str(", ptr %src, i32 0, i32 1\n  %into = getelementptr ")
+    append_data_type(mut out, program, optional)
+    out.push_str(", ptr %dst, i32 0, i32 1\n  %payload = load ")
+    append_product_type(mut out, id)
+    out.push_str(", ptr %from\n  store ")
+    append_product_type(mut out, id)
+    out.push_str(" %payload, ptr %into\n  br label %publish\npublish:\n  store i32 %tag, ptr %dst\n")
+    out.push_str("  %flag = getelementptr { ptr, ptr, ptr, i1 }, ptr %ctx, i32 0, i32 2\n")
+    out.push_str("  %live = load ptr, ptr %flag\n  store i1 false, ptr %live\n  ret void\n}\n\n")
+}
+
+pub parent fn append_owned_wrapper(mut out: String, read program: Program, id: FunctionId, read function: Function): Unit {
+    let owner = id.module_index
+    let index = id.index
+    for root in 0usize..function.owned.len() {
+        let ty = function.owned[root].value_type
+        if mettle_ir.is_owned(program, ty), let DataType.Outcome(_) | DataType.Optional(_) = ty {
+            append_tagged_root_drop(mut out, program, id, root, ty)
+        }
+    }
+    append_frame_type(mut out, id)
+    out.push_str(" = type { ")
+    for root in 0usize..function.owned.len() {
+        if root != 0usize { out.push_str(", ") }
+        out.push_str("{ ")
+        append_data_type(mut out, program, function.owned[root].value_type)
+        out.push_str(", i1 }")
+    }
+    out.push_str(" }\n")
+    append_definition(mut out, program, id, function, false)
+    out.push_str(") uwtable personality ptr @__gxx_personality_v0 {\nentry:\n  %frame = alloca ")
+    append_frame_type(mut out, id)
+    out.push_str("\n")
+    append_root_addresses(mut out, id, function)
+    for root in 0usize..function.owned.len() {
+        let descriptor = function.owned[root]
+        if let present(parameter) = descriptor.parameter {
+            out.push_str("  store ")
+            append_data_type(mut out, program, descriptor.value_type)
+            append_format(mut out, f" %p{parameter}, ptr %root{root}\n  store i1 true, ptr %live{root}\n")
+        } else { append_format(mut out, f"  store i1 false, ptr %live{root}\n") }
+    }
+    let never = function.result.is_scalar(Scalar.Never) && function.error.is_none()
+    let returns_value = ((!function.result.is_scalar(Scalar.Unit) && !never) || function.error.is_present()) &&
+        function.constructed_result().is_none()
+    if returns_value { out.push_str("  %result = invoke ") } else { out.push_str("  invoke ") }
+    append_function_result_type(mut out, program, function)
+    append_format(mut out, f" @mettle.body.{owner}.{index}(")
+    if !append_native_parameters(mut out, program, function) { out.push_str(", ") }
+    out.push_str("ptr %frame) to label %done unwind label %unwind\ndone:\n")
+    if never { out.push_str("  unreachable") } else {
+        out.push_str("  ret ")
+        append_function_result_type(mut out, program, function)
+        if returns_value { out.push_str(" %result") }
+    }
+    out.push_str("\nunwind:\n  %exception = landingpad { ptr, i32 } cleanup\n  call void @mettle_rt_unwind_begin()\n")
+    var root = function.owned.len()
+    while root > 0usize {
+        root -= 1usize
+        append_root_drop(mut out, program, id, function.owned[root].value_type, root, true)
+    }
+    out.push_str("  call void @mettle_rt_unwind_end()\n  resume { ptr, i32 } %exception\n}\n\n")
+}
+
+fn append_guarded_drop(mut out: String, ty: DataType): Unit {
+    out.push_str("define internal void ")
+    append_drop_address(mut out, ty, true)
+    out.push_str("(ptr %object, ptr %live, i32 %unwinding) uwtable {\nentry:\n  %active = load i1, ptr %live\n")
+    out.push_str("  br i1 %active, label %drop, label %done\ndrop:\n  store i1 false, ptr %live\n  call void ")
+    append_drop_address(mut out, ty, false)
+    out.push_str("(ptr %object, i32 %unwinding)\n  br label %done\ndone:\n  ret void\n}\n\n")
+}
+
+pub parent fn append_product_drop(mut out: String, read program: Program, id: ProductId, read item: mettle_ir.Product): Unit {
+    let owner = id.module_index
+    let index = id.index
+    var fields = List<(usize, DataType)>()
+    for member in 0usize..item.fields.len() {
+        let value = item.fields[member]
+        if mettle_ir.is_owned(program, value) { fields.push((member, value)) }
+    }
+    for (field, child) in fields.as_slice() {
+        if let DataType.Outcome(outcome) = child {
+            append_format(mut out, f"define internal void @mettle.drop.product.field.{owner}.{index}.{field}(ptr %object, i32 %unwinding) uwtable {{\nentry:\n")
+            append_outcome_drop(mut out, program, outcome)
+            out.push_str("done:\n  ret void\n}\n\n")
+        } else if let DataType.Optional(payload) = child {
+            append_format(mut out, f"define internal void @mettle.drop.product.field.{owner}.{index}.{field}(ptr %object, i32 %unwinding) uwtable {{\nentry:\n")
+            append_optional_drop(mut out, program, payload, 0usize)
+            out.push_str("done:\n  ret void\n}\n\n")
+        }
+    }
+    append_guarded_drop(mut out, DataType.Product(id))
+    out.push_str("define internal void ")
+    append_drop_address(mut out, DataType.Product(id), false)
+    out.push_str("(ptr %object, i32 %unwinding) uwtable {\nentry:\n")
+    if fields.is_empty() && item.destructor.is_none() {
+        out.push_str("  ret void\n}\n\n")
+        return
+    }
+    out.push_str("  %context = alloca { ptr, i32 }\n  store ptr %object, ptr %context\n")
+    out.push_str("  %state = getelementptr { ptr, i32 }, ptr %context, i32 0, i32 1\n  store i32 0, ptr %state\n")
+    append_format(mut out, f"  call void @mettle_rt_cleanup(ptr %context, ptr @mettle.drop.steps.{owner}.{index}, i32 %unwinding)\n")
+    out.push_str("  ret void\n}\n\n")
+    append_format(mut out, f"define internal void @mettle.drop.steps.{owner}.{index}(ptr %context, i32 %unwinding) uwtable ")
+    out.push_str("{\nentry:\n  %object = load ptr, ptr %context\n  %state = getelementptr { ptr, i32 }, ptr %context, i32 0, i32 1\n")
+    out.push_str("  %next = load i32, ptr %state\n  switch i32 %next, label %done [\n")
+    let first = item.destructor.is_present() as usize
+    let count = fields.len() + first
+    for step in 0usize..count { append_format(mut out, f"    i32 {step}, label %drop{step}\n") }
+    out.push_str("  ]\n")
+    for step in 0usize..count {
+        let next = step + 1usize
+        append_format(mut out, f"drop{step}:\n  store i32 {next}, ptr %state\n")
+        if step < first {
+            if let present(destructor) = item.destructor, let present(destructor_fn) = lookup_function(program, destructor) {
+                let module_index = destructor.module_index
+                let function_index = destructor.index
+                if !destructor_fn.blocks.is_empty() {
+                    append_format(mut out, f"  call void @mettle.{module_index}.{function_index}(ptr %object)\n")
+                }
+            }
+        } else {
+            let (field, child) = fields[step - first]
+            out.push_str("  %field")
+            append_format(mut out, f"{field} = getelementptr ")
+            append_product_type(mut out, id)
+            append_format(mut out, f", ptr %object, i32 0, i32 {field}\n  call void ")
+            if let DataType.Outcome(_) | DataType.Optional(_) = child {
+                append_format(mut out, f"@mettle.drop.product.field.{owner}.{index}.{field}")
+            } else { append_drop_address(mut out, child, false) }
+            append_format(mut out, f"(ptr %field{field}, i32 %unwinding)\n")
+        }
+        if next < count { append_format(mut out, f"  br label %drop{next}\n") }
+        else { out.push_str("  br label %done\n") }
+    }
+    out.push_str("done:\n  ret void\n}\n\n")
+}
+
+pub parent fn append_enum_drop(mut out: String, read program: Program, id: EnumId): Unit {
+    let owner = id.module_index
+    let index = id.index
+    let ty = DataType.Enumeration(id)
+    let present(item) = enumeration(program, id) else { return }
+    for ordinal in 0usize..item.variants.len() {
+        let variant = read item.variants[ordinal]
+        for offset in 0usize..variant.types.len() {
+            let child = variant.types[offset]
+            if !mettle_ir.is_owned(program, child) { continue }
+            let field = variant.first + offset
+            if let DataType.Outcome(outcome) = child {
+                append_format(mut out, f"define internal void @mettle.drop.enum.field.{owner}.{index}.{field}(ptr %object, i32 %unwinding) uwtable {{\nentry:\n")
+                append_outcome_drop(mut out, program, outcome)
+                out.push_str("done:\n  ret void\n}\n\n")
+            } else if let DataType.Optional(payload) = child {
+                append_format(mut out, f"define internal void @mettle.drop.enum.field.{owner}.{index}.{field}(ptr %object, i32 %unwinding) uwtable {{\nentry:\n")
+                append_optional_drop(mut out, program, payload, 0usize)
+                out.push_str("done:\n  ret void\n}\n\n")
+            }
+        }
+    }
+    append_guarded_drop(mut out, ty)
+    out.push_str("define internal void ")
+    append_drop_address(mut out, ty, false)
+    out.push_str("(ptr %object, i32 %unwinding) uwtable {\nentry:\n")
+    out.push_str("  %context = alloca { ptr, i32 }\n  store ptr %object, ptr %context\n")
+    out.push_str("  %state = getelementptr { ptr, i32 }, ptr %context, i32 0, i32 1\n  store i32 0, ptr %state\n")
+    append_format(mut out, f"  call void @mettle_rt_cleanup(ptr %context, ptr @mettle.drop.enum.steps.{owner}.{index}, i32 %unwinding)\n")
+    out.push_str("  ret void\n}\n\n")
+    append_format(mut out, f"define internal void @mettle.drop.enum.steps.{owner}.{index}(ptr %context, i32 %unwinding) uwtable ")
+    out.push_str("{\nentry:\n  %object = load ptr, ptr %context\n  %state = getelementptr { ptr, i32 }, ptr %context, i32 0, i32 1\n")
+    out.push_str("  %next = load i32, ptr %state\n  %tag = load i32, ptr %object\n  switch i32 %tag, label %done [\n")
+    var active = List<usize>()
+    for ordinal in 0usize..item.variants.len() {
+        for ty in item.variants[ordinal].types.as_slice() {
+            if mettle_ir.is_owned(program, ty) {
+                let variant = ordinal
+                active.push(variant)
+                append_format(mut out, f"    i32 {ordinal}, label %variant{ordinal}\n")
+                break
+            }
+        }
+    }
+    out.push_str("  ]\n")
+    for ordinal in active.as_slice() {
+        let variant = read item.variants[ordinal]
+        var fields = List<usize>()
+        for offset in 0usize..variant.types.len() {
+            if mettle_ir.is_owned(program, variant.types[offset]) { fields.push(offset) }
+        }
+        append_format(mut out, f"variant{ordinal}:\n  switch i32 %next, label %done [\n")
+        for step in 0usize..fields.len() { append_format(mut out, f"    i32 {step}, label %drop{ordinal}.{step}\n") }
+        out.push_str("  ]\n")
+        for step in 0usize..fields.len() {
+            let next = step + 1usize
+            let offset = fields[step]
+            let field = variant.first + offset
+            append_format(mut out, f"drop{ordinal}.{step}:\n  store i32 {next}, ptr %state\n  %field{field} = getelementptr ")
+            append_enum_type(mut out, id)
+            append_format(mut out, f", ptr %object, i32 0, i32 {field}\n  call void ")
+            let child = variant.types[offset]
+            if let DataType.Outcome(_) | DataType.Optional(_) = child {
+                append_format(mut out, f"@mettle.drop.enum.field.{owner}.{index}.{field}")
+            } else { append_drop_address(mut out, child, false) }
+            append_format(mut out, f"(ptr %field{field}, i32 %unwinding)\n")
+            if next < fields.len() { append_format(mut out, f"  br label %drop{ordinal}.{next}\n") }
+            else { out.push_str("  br label %done\n") }
+        }
+    }
+    out.push_str("done:\n  ret void\n}\n\n")
+}

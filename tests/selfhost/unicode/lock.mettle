@@ -23,7 +23,7 @@ packages: [
         version: "0.1.0"
         id: "mettle-syntax@0.1.0|path+../../../compiler/syntax|target"
         source: "path+../../../compiler/syntax"
-        checksum: "sha256-tree-2:cd3c157515cb60128de8df0242ec04d8f61e6b96b9ed751084d2fc2efa6c520e"
+        checksum: "sha256-tree-2:e499655ddec75ca7ab71ebe6b2152b5679f5237f8f05ed600b66feecad154c72"
         features: []
         dependencies: ["mettle-foundation@0.1.0|path+../../../compiler/foundation|target"]
     }

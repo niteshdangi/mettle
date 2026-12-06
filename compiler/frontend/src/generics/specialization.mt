@@ -1,0 +1,1359 @@
+import alloc.hash_map.{ Map, Set };
+import alloc.vec.{ List, with_capacity };
+import alloc.vec_deque.Deque;
+import core.iter.Iterator;
+import mettle_foundation.Span;
+import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
+import mettle_types.{ DataType, EffectPayload, FieldType, InlineHint, OutcomeType, Pointee, PointerAccess, ProductId, Scalar,
+    SliceBacking, SliceElement };
+import mettle_types.TypeIdentity;
+import super.super.types.type_resolution.tuple_key;
+import super.super.interface_solving.interfaces;
+import super.super.{ Binding, Body, CallbackOutput, CheckError, CheckPhase, CheckedPlace, ClosureDemand, Context, Declarations,
+    DefinitionWork, Fact, Function, FunctionDeclaration, FunctionId, GenericArgument, GenericBounds, GenericSignature, GenericType,
+    InherentOwner, NominalType, ProductDemand, ProductState, Specialization, SpecializationArguments, SpecializedEffect,
+    TupleComponent, ValueType, child, has_byte_tail, name, node, owned_product_value, primitive_scalar, ref_cell_instance,
+    ref_cell_payload, require_type, source_file, unsupported };
+import super.super.types.nominal_types.{ annotation_nominal, inherited_read_contract, product_pointee, read_product_type, signature_type,
+    thin_pointee };
+import super.super.declaration.declaration_syntax.{ contains_generic_parameter, enumeration, generic_parameter, thin_pointer_access };
+import super.generic_bodies.{ dependent_product_parts, generic_type_argument, require_call_safety };
+import super.super.resolution.name_lookup.{ function_target, module_target, same_type_identity, static_method_path };
+import super.super.resolution.intrinsics.macro_reference_scope;
+import super.obligations.{ dependent_copy_product, dependent_product_instance, require_concrete_bounds, typed_bound_method };
+import super.super.checking.places.ungroup;
+import super.super.checking.body_checking.expression;
+import super.super.checking.arguments.{ call_argument, format_argument, optional_cell_argument, place_argument };
+
+internal fn concrete_generic_type(value: GenericType): DataType? {
+    match value {
+        GenericType.Scalar(scalar) => present(DataType.Scalar(scalar)),
+        GenericType.Product(id) => present(DataType.Product(id)),
+        GenericType.ReadProduct(id) => present(DataType.ReadProductPlace(id)),
+        GenericType.ReadSlice(se) => present(SliceBacking.Anonymous.view(se)),
+        GenericType.MutProduct(id) => present(DataType.ProductPlace(id)),
+        GenericType.MutScalar(scalar) => present(DataType.ScalarPlace(scalar)),
+        GenericType.ReadByteProduct(id) => present(DataType.ReadByteProduct(id)),
+        GenericType.Enumeration(id) => present(DataType.Enumeration(id)),
+        GenericType.Pointer(pointer) => present(DataType.Pointer(pointer)),
+        GenericType.ByteSlicePointer(access) => present(DataType.ByteSlicePointer(access)),
+        GenericType.StaticText => present(DataType.StaticText),
+        GenericType.Bytes => present(DataType.BorrowedBytes),
+        _ => none
+    }
+}
+
+fn substitute_pointer(access: PointerAccess, argument: GenericArgument,
+    read layouts: List<List<ProductState>>): DataType? {
+    if let GenericArgument.Slice(Pointee.Scalar(element)) = argument, element.is(Scalar.U8) {
+        return present(DataType.ByteSlicePointer(access))
+    }
+    if let GenericArgument.Text = argument {
+        return present(DataType.ByteSlicePointer(access))
+    }
+    if let GenericArgument.Pointer(_, _) | GenericArgument.DirectCallback(_) = argument {
+        return present(DataType.Pointer(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))))
+    }
+    let target = match argument {
+        GenericArgument.Named(t) | GenericArgument.Optional(t) | GenericArgument.Slice(t) => t,
+        _ => { return none }
+    }
+    if !thin_pointee(target, layouts) { return none }
+    present(DataType.Pointer(mettle_types.ThinPointer(access, target)))
+}
+
+internal fn substitute(value: GenericType, read arguments: [GenericArgument], read layouts: List<List<ProductState>>): DataType? {
+    match value {
+        GenericType.DirectCallback(_, _) => present(DataType.Scalar(Scalar.Unit)),
+        GenericType.Parameter(index) => generic_value_argument(arguments[index]),
+        GenericType.MutParameter(index) => mutable_generic_type(arguments[index], layouts),
+        GenericType.PointerParameter(access, index) => substitute_pointer(access, arguments[index], layouts),
+        GenericType.Outcome(index, error) => {
+            let present(value) = generic_value_argument(arguments[index]) else { return none }
+            let present(ok) = value.effect_payload() else { return none }
+            present(DataType.Outcome(OutcomeType(ok, error)))
+        },
+        _ => concrete_generic_type(value)
+    }
+}
+
+internal fn generic_tuple_component<region r>(read context: Context<region r>, owner: usize,
+    read generic: GenericSignature, component: SyntaxNode): GenericType throws CheckError {
+    let source = source_file(context.sources, owner)
+    if let present(slot) = try generic_parameter(source.bytes.as_slice(), source.syntax, component, generic.names) {
+        if generic.bounds[slot].unsized {
+            throw CheckError(CheckPhase.Type, component.span, "tuple component requires a sized type")
+        }
+        if generic.bounds[slot].callback.is_present() { throw unsupported(component.span) }
+        return GenericType.Parameter(slot)
+    }
+    if component.kind.is(NodeKind.TypeOutcome) {
+        let parsed = read source.syntax
+        let arguments = node(parsed, child(parsed, component, 1u32))
+        if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported(component.span) }
+        let ok_node = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
+        let err_node = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
+        if let present(slot) = try generic_parameter(source.bytes.as_slice(), parsed, ok_node, generic.names) {
+            let err = try signature_type(context.sources, context.declarations, context.layouts,
+                context.package_mounts[context.sources[owner].package_index], context.libraries, owner, err_node, true, false)
+            let present(err_payload) = err.effect_payload() else { throw unsupported(err_node.span) }
+            return GenericType.Outcome(slot, err_payload)
+        }
+    }
+    match try signature_type(context.sources, context.declarations, context.layouts,
+        context.package_mounts[context.sources[owner].package_index], context.libraries, owner, component, true, false) {
+        DataType.Scalar(scalar) => GenericType.Scalar(scalar),
+        DataType.Product(product) => GenericType.Product(product),
+        DataType.Enumeration(id) => GenericType.Enumeration(id),
+        _ => { throw unsupported(component.span) }
+    }
+}
+
+fn specialize_tuple_result<region r>(read context: Context<region r>, mut body: Body, owner: usize,
+    read generic: GenericSignature, id: NodeId, read arguments: [GenericArgument]): DataType throws CheckError {
+    let parsed = read source_file(context.sources, owner).syntax
+    let tuple = node(parsed, id)
+    let count = tuple.children.end - tuple.children.begin
+    var components = with_capacity<TupleComponent>(count as usize)
+    for index in 0u32..count {
+        let component = node(parsed, child(parsed, tuple, index))
+        let resolved = if component.kind.is(NodeKind.TypeOutcome) &&
+            !(try contains_generic_parameter(source_file(context.sources, owner).bytes.as_slice(), parsed, component, generic.names)) {
+            present(try signature_type(context.sources, context.declarations, context.layouts,
+                context.package_mounts[context.sources[owner].package_index], context.libraries, owner, component, true, false))
+        } else {
+            let required = try generic_tuple_component(context, owner, generic, component)
+            substitute(required, arguments, context.layouts)
+        }
+        let ty = match resolved {
+            present(DataType.Scalar(scalar)) => TupleComponent.Pointee(Pointee.Scalar(scalar)),
+            present(DataType.Product(product)) => {
+                if !context.layouts[product.module_index][product.index].value_eligible &&
+                    !owned_product_value(context.declarations, context.layouts, product) {
+                    throw unsupported(component.span)
+                }
+                TupleComponent.Pointee(Pointee.Product(product))
+            },
+            present(DataType.Enumeration(id)) => {
+                let enumeration = read context.declarations[id.module_index].enumerations[id.index]
+                if !enumeration.copyable || !enumeration.value_eligible { throw unsupported(component.span) }
+                TupleComponent.Pointee(Pointee.Enumeration(id))
+            },
+            present(DataType.Outcome(outcome)) => TupleComponent.Outcome(outcome),
+            present(DataType.Optional(payload)) => TupleComponent.Optional(payload),
+            present(DataType.Pointer(pointer)) => TupleComponent.Pointer(pointer.access, pointer.pointee),
+            _ => { throw unsupported(component.span) }
+        }
+        components.push(ty)
+    }
+    let key = tuple_key(components.as_slice())
+    if let present(product) = context.tuples.get(key) { return DataType.Product(*product) }
+    body.product_demand = present(ProductDemand.Tuple(owner, id, take components))
+    throw unsupported(tuple.span)
+}
+
+fn generic_value_argument(argument: GenericArgument): DataType? {
+    match argument {
+        GenericArgument.Named(Pointee.Scalar(scalar)) => present(DataType.Scalar(scalar)),
+        GenericArgument.Named(Pointee.Product(id)) => present(DataType.Product(id)),
+        GenericArgument.Named(Pointee.Enumeration(id)) => present(DataType.Enumeration(id)),
+        GenericArgument.Optional(ty) => present(DataType.Optional(match ty {
+            Pointee.Scalar(scalar) => mettle_types.CopyPayload.Scalar(scalar),
+            Pointee.Product(id) => mettle_types.CopyPayload.Product(id),
+            Pointee.Enumeration(id) => mettle_types.CopyPayload.Enumeration(id)
+        })),
+        GenericArgument.Pointer(acc, pt) => present(DataType.Pointer(mettle_types.ThinPointer(acc, pt))),
+        _ => none
+    }
+}
+
+fn outcome_success_identity(payload: EffectPayload, span: Span): GenericArgument throws CheckError {
+    match payload {
+        EffectPayload.Scalar(scalar) => GenericArgument.Named(Pointee.Scalar(scalar)),
+        EffectPayload.Product(id) => GenericArgument.Named(Pointee.Product(id)),
+        EffectPayload.Enumeration(id) => GenericArgument.Named(Pointee.Enumeration(id)),
+        EffectPayload.OptionalScalar(scalar) => GenericArgument.Optional(Pointee.Scalar(scalar)),
+        EffectPayload.OptionalProduct(id) => GenericArgument.Optional(Pointee.Product(id)),
+        EffectPayload.OptionalEnumeration(id) => GenericArgument.Optional(Pointee.Enumeration(id)),
+        EffectPayload.Text => GenericArgument.Text,
+        EffectPayload.Pointer(_) => throw unsupported(span)
+    }
+}
+
+fn readonly_generic_type(argument: GenericArgument, read layouts: List<List<ProductState>>): DataType? {
+    match argument {
+        GenericArgument.Text => present(DataType.BorrowedText),
+        GenericArgument.Slice(pointee) => {
+            let present(element) = SliceElement.from_pointee(pointee) else { return none }
+            present(SliceBacking.Anonymous.view(element))
+        },
+        GenericArgument.Named(Pointee.Scalar(scalar)) => DataType.Scalar(scalar).as_read_place(),
+        GenericArgument.Named(Pointee.Product(id)) => {
+            let state = read layouts[id.module_index][id.index]
+            if !state.read_eligible && !state.value_eligible && !has_byte_tail(state) && state.layout.is_none() { return none }
+            present(read_product_type(id, state))
+        },
+        GenericArgument.Named(Pointee.Enumeration(id)) => present(DataType.ReadEnumPlace(id)),
+        GenericArgument.Optional(pointee) => match pointee {
+            Pointee.Scalar(s) => present(DataType.Optional(mettle_types.CopyPayload.Scalar(s))),
+            Pointee.Product(p) => present(DataType.Optional(mettle_types.CopyPayload.Product(p))),
+            Pointee.Enumeration(e) => present(DataType.Optional(mettle_types.CopyPayload.Enumeration(e)))
+        },
+        GenericArgument.Pointer(acc, pointee) => present(DataType.Pointer(mettle_types.ThinPointer(acc, pointee))),
+        _ => none
+    }
+}
+
+fn mutable_generic_type(argument: GenericArgument, read layouts: List<List<ProductState>>): DataType? {
+    let GenericArgument.Named(Pointee.Product(id)) = argument else { return none }
+    let state = read layouts[id.module_index][id.index]
+    if (!state.value_eligible && state.layout.is_none()) || has_byte_tail(state) { return none }
+    present(DataType.ProductPlace(id))
+}
+
+fn readonly_generic_identity(mut body: Body, value: ValueType): GenericArgument? {
+    if value.is_text() { return present(GenericArgument.Text) }
+    if let present((element, backing)) = value.slice() {
+        if let SliceBacking.Temporary(_) = backing { return none }
+        return match element {
+            SliceElement.Byte => present(GenericArgument.Slice(Pointee.Scalar(Scalar.U8))),
+            SliceElement.Scalar(s) => present(GenericArgument.Slice(Pointee.Scalar(s))),
+            SliceElement.Product(id) => present(GenericArgument.Slice(Pointee.Product(id))),
+            SliceElement.Enumeration(id) => present(GenericArgument.Slice(Pointee.Enumeration(id))),
+            SliceElement.Optional(_) | SliceElement.Text => none
+        }
+    }
+    match value {
+        ValueType.Product(id) | ValueType.ReadProduct(id) | ValueType.ReadByteProduct(id) =>
+            present(GenericArgument.Named(Pointee.Product(id))),
+        ValueType.Enumeration(id) => present(GenericArgument.Named(Pointee.Enumeration(id))),
+        ValueType.Optional(cp) => match cp {
+            mettle_types.CopyPayload.Scalar(s) => present(GenericArgument.Optional(Pointee.Scalar(s))),
+            mettle_types.CopyPayload.Product(p) | mettle_types.CopyPayload.ReadProduct(p) => present(GenericArgument.Optional(Pointee.Product(p))),
+            mettle_types.CopyPayload.Enumeration(e) => present(GenericArgument.Optional(Pointee.Enumeration(e))),
+            mettle_types.CopyPayload.Text => none
+        },
+        ValueType.Pointer(pt) => present(GenericArgument.Pointer(pt.access, pt.pointee)),
+        ValueType.ByteSlicePointer(_) => present(GenericArgument.Slice(Pointee.Scalar(Scalar.U8))),
+        ValueType.Concrete(_) | ValueType.Integer(_) =>
+            present(GenericArgument.Named(Pointee.Scalar(body.integers.known(value).or(Scalar.I32)))),
+        _ => none
+    }
+}
+
+internal fn require_generic_bounds(read bounds: GenericBounds, unsized: bool, is_static: bool, span: Span): Unit throws CheckError {
+    if unsized && !bounds.unsized {
+        throw CheckError(CheckPhase.Type, span, "generic type argument must be sized")
+    }
+    if bounds.static_bound.is_present() && !is_static {
+        throw CheckError(CheckPhase.Type, span, "generic type argument does not satisfy Static")
+    }
+}
+
+internal fn generic_call_argument<region r>(read context: Context<region r>, annotation: SyntaxNode): GenericArgument throws CheckError {
+    let owner = context.owner.module_index
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    if !context.type_arguments.is_empty() {
+        let scope = read context.declarations[owner]
+        let origin = scope.parameter_owners[context.owner.index]
+        if origin < scope.function_headers.len(),
+            let present(signature) = scope.function_headers[origin].generics.as_view(),
+            let present(index) = try generic_parameter(bytes, parsed, annotation, signature.names) {
+            return context.type_arguments[index]
+        }
+    }
+    if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32,
+        let present(subs) = context.declarations[owner].member_substitutions.get(context.owner.index) {
+        let sp = try name(bytes, parsed, node(parsed, child(parsed, annotation, 0u32)))
+        if let present(ident) = subs.get(sp) {
+            return match *ident {
+                TypeIdentity.Named(pt) => GenericArgument.Named(pt),
+                TypeIdentity.Optional(pt) => GenericArgument.Optional(pt),
+                TypeIdentity.Slice(pt) => GenericArgument.Slice(pt),
+                TypeIdentity.Pointer(acc, pt) => GenericArgument.Pointer(acc, pt),
+                TypeIdentity.Text => GenericArgument.Text,
+                _ => GenericArgument.Named(Pointee.Scalar(Scalar.U8))
+            }
+        }
+    }
+    if annotation.kind.is(NodeKind.TypeApply),
+        context.declarations[owner].product_applications.get(annotation.span.begin).is_none() {
+        let has_subs = context.declarations[owner].member_substitutions.contains_key(context.owner.index)
+        let has_targs = !context.type_arguments.is_empty()
+        if has_subs || has_targs {
+            let head = node(parsed, child(parsed, annotation, 0u32))
+            if let success(present(NominalType.Product(target))) = capture annotation_nominal(context.sources, context.declarations,
+                context.mounts, context.libraries, owner, head) {
+                let args_node = node(parsed, child(parsed, annotation, 1u32))
+                var wanted = List<TypeIdentity>()
+                var all_ok = true
+                for ai in args_node.children.begin..args_node.children.end {
+                    let targ = node(parsed, parsed.children[ai as usize])
+                    let inner = if targ.kind.is(NodeKind.TypeArgument) && targ.children.end - targ.children.begin == 1u32 {
+                        node(parsed, child(parsed, targ, 0u32))
+                    } else { targ }
+                    var resolved_ti: TypeIdentity? = none
+                    if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32,
+                        let success(sp) = take capture name(bytes, parsed, node(parsed, child(parsed, inner, 0u32))) {
+                        if let present(subs) = context.declarations[owner].member_substitutions.get(context.owner.index),
+                            let present(ti) = subs.get(sp) {
+                            resolved_ti = present(*ti)
+                        } else if has_targs {
+                            let hdr_idx = context.declarations[owner].parameter_owners[context.owner.index]
+                            if let present(gsig) = context.declarations[owner].function_headers[hdr_idx].generics.as_view() {
+                                for ni in 0usize..gsig.names.len() {
+                                    if gsig.names[ni].as_slice() == sp.as_slice() && ni < context.type_arguments.len() {
+                                        resolved_ti = present(match context.type_arguments[ni] {
+                                            GenericArgument.Named(pt) => TypeIdentity.Named(pt),
+                                            GenericArgument.Optional(pt) => TypeIdentity.Optional(pt),
+                                            GenericArgument.Slice(pt) => TypeIdentity.Slice(pt),
+                                            GenericArgument.Pointer(acc, pt) => TypeIdentity.Pointer(acc, pt),
+                                            GenericArgument.Text => TypeIdentity.Text,
+                                            _ => TypeIdentity.Named(Pointee.Scalar(Scalar.U8))
+                                        })
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let present(ti) = resolved_ti { wanted.push(ti) }
+                    else if let success(pt) = capture product_pointee(context.sources, context.declarations, context.mounts, context.libraries, owner, none, inner) {
+                        wanted.push(TypeIdentity.Named(pt))
+                    } else { all_ok = false; break }
+                }
+                if all_ok {
+                    let candidates = read context.declarations[target.module_index].products
+                    for ci in 0usize..candidates.len() {
+                        if let present(app) = candidates[ci].application.as_view(),
+                            app.origin.is(target) && app.arguments.len() >= wanted.len() {
+                            var eq = true
+                            for pi in 0usize..wanted.len() {
+                                if !same_type_identity(app.arguments[pi], wanted[pi]) { eq = false; break }
+                            }
+                            if eq { return GenericArgument.Named(Pointee.Product(ProductId(target.module_index, ci))) }
+                        }
+                    }
+                }
+            }
+            return GenericArgument.Named(Pointee.Scalar(Scalar.U8))
+        }
+    }
+    if annotation.kind.is(NodeKind.TypePointer) {
+        let acc = try thin_pointer_access(bytes, parsed, annotation)
+        let inner = node(parsed, child(parsed, annotation, 0u32))
+        if inner.kind.is(NodeKind.TypeSlice) || inner.kind.is(NodeKind.TypePointer) || inner.kind.is(NodeKind.TypeErased) {
+            return GenericArgument.Pointer(acc, Pointee.Scalar(Scalar.U8))
+        }
+        let pt = try product_pointee(context.sources, context.declarations, context.mounts, context.libraries, owner, none, inner)
+        return GenericArgument.Pointer(acc, pt)
+    }
+    if annotation.kind.is(NodeKind.TypeSlice) && annotation.children.end - annotation.children.begin == 1u32 {
+        let element = node(parsed, child(parsed, annotation, 0u32))
+        let pointee = try product_pointee(context.sources, context.declarations, context.mounts, context.libraries, owner, none, element)
+        if let Pointee.Product(id) = pointee, has_byte_tail(context.layouts[id.module_index][id.index]) {
+            throw CheckError(CheckPhase.Type, element.span, "slice element must be sized")
+        }
+        return GenericArgument.Slice(pointee)
+    }
+    if annotation.kind.is(NodeKind.TypeOptional) {
+        let inner = node(parsed, child(parsed, annotation, 0u32))
+        match try generic_call_argument(context, inner) {
+            GenericArgument.Named(pointee) => {
+                if let Pointee.Product(id) = pointee, has_byte_tail(context.layouts[id.module_index][id.index]) {
+                    throw CheckError(CheckPhase.Type, inner.span, "Optional payload requires a sized type")
+                }
+                return GenericArgument.Optional(pointee)
+            },
+            GenericArgument.Slice(_) | GenericArgument.Text => {
+                throw CheckError(CheckPhase.Type, inner.span, "Optional payload requires a sized type")
+            },
+            _ => { throw unsupported(inner.span) }
+        }
+    }
+    if annotation.kind.is(NodeKind.TypeName) {
+        if annotation.children.end - annotation.children.begin == 1u32,
+            let present(scalar) = primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]) {
+            return GenericArgument.Named(Pointee.Scalar(scalar))
+        }
+        if let present(NominalType.Text) = try annotation_nominal(context.sources, context.declarations, context.mounts,
+            context.libraries, owner, annotation) { return GenericArgument.Text }
+    }
+    GenericArgument.Named(try product_pointee(context.sources, context.declarations, context.mounts,
+        context.libraries, owner, none, annotation))
+}
+
+internal fn type_query_annotation(read parsed: Parsed, callee: SyntaxNode, arguments: SyntaxNode): SyntaxNode throws CheckError {
+    let types = node(parsed, child(parsed, callee, 1u32))
+    if types.children.end - types.children.begin != 1u32 {
+        throw CheckError(CheckPhase.Type, callee.span, "primitive operation requires one type argument")
+    }
+    if arguments.children.begin != arguments.children.end {
+        throw CheckError(CheckPhase.Type, callee.span, "invalid primitive operation or operand types")
+    }
+    try generic_type_argument(parsed, child(parsed, types, 0u32))
+}
+
+internal fn named_type_identity<region r>(read context: Context<region r>, annotation: SyntaxNode): TypeIdentity throws CheckError {
+    let present(identity) = (try generic_call_argument(context, annotation)).identity() else { throw unsupported(annotation.span) }
+    identity
+}
+
+internal fn checked_type_identity<region r>(read context: Context<region r>, annotation: SyntaxNode): TypeIdentity throws CheckError {
+    let identity = try named_type_identity(context, annotation)
+    let eligible = match identity {
+        TypeIdentity.Named(Pointee.Product(id)) | TypeIdentity.Slice(Pointee.Product(id)) => {
+            let layout = read context.layouts[id.module_index][id.index]
+            layout.value_eligible || layout.region_field.is_present() || has_byte_tail(layout)
+        },
+        TypeIdentity.Named(Pointee.Enumeration(id)) | TypeIdentity.Slice(Pointee.Enumeration(id)) => {
+            let nominal = read context.declarations[id.module_index].enumerations[id.index]
+            nominal.copyable && nominal.regions.is_empty() && !nominal.variants.is_empty()
+        },
+        _ => true
+    }
+    if !eligible { throw unsupported(annotation.span) }
+    identity
+}
+
+internal fn static_argument<region r>(read context: Context<region r>, value: GenericArgument): bool {
+    var pending = List<Pointee>()
+    match take value {
+        GenericArgument.Named(value) => pending.push(take value),
+        GenericArgument.Optional(value) => pending.push(take value),
+        GenericArgument.Slice(value) => pending.push(take value),
+        GenericArgument.Text | GenericArgument.DirectCallback(_) | GenericArgument.Pointer(_, _) => { return true }
+    }
+    var seen = Set<(usize, usize, usize)>()
+    while let present(value) = pending.pop() {
+        if !seen.insert(value.identity_key()) { continue }
+        match value {
+            Pointee.Scalar(_) => {},
+            Pointee.Product(id) => {
+                let header = read context.declarations[id.module_index].products[id.index]
+                if !header.regions.is_empty() { return false }
+                for field in context.layouts[id.module_index][id.index].fields.as_slice() {
+                    match field.field_type {
+                        FieldType.Product(id) | FieldType.Optional(mettle_types.CopyPayload.Product(id)) =>
+                            pending.push(Pointee.Product(id)),
+                        FieldType.Enumeration(id) | FieldType.Optional(mettle_types.CopyPayload.Enumeration(id)) =>
+                            pending.push(Pointee.Enumeration(id)),
+                        FieldType.RegionSlice(_, _) | FieldType.MutableRegionBytes => { return false },
+                        _ => {}
+                    }
+                }
+            },
+            Pointee.Enumeration(id) => {
+                for variant in context.declarations[id.module_index].enumerations[id.index].variants.as_slice() {
+                    for ty in variant.types.as_slice() {
+                        match ty {
+                            DataType.Product(id) | DataType.Optional(mettle_types.CopyPayload.Product(id)) =>
+                                pending.push(Pointee.Product(id)),
+                            DataType.Enumeration(id) | DataType.Optional(mettle_types.CopyPayload.Enumeration(id)) =>
+                                pending.push(Pointee.Enumeration(id)),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn consuming_place(read parsed: Parsed, read body: Body, argument: NodeId): bool {
+    var id = argument
+    loop {
+        let item = node(parsed, id)
+        if let present(fact) = body.expressions[id.index as usize - body.first] {
+            match fact.binding {
+                present(Binding.Local(_)) | present(Binding.Parameter(_)) => { return true },
+                present(Binding.Constant(_)) => { return false },
+                _ => {}
+            }
+        }
+        if !(item.kind.is(NodeKind.Group) || item.kind.is(NodeKind.Field) || item.kind.is(NodeKind.Index)) {
+            return false
+        }
+        id = child(parsed, item, 0u32)
+    }
+}
+
+internal fn specialize_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
+    path: SyntaxNode, types: SyntaxNode, arguments: SyntaxNode, reachable: bool, mark: usize, capturing: bool,
+    projecting: bool, expected_value: ValueType? = none): ValueType? throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let declaration = if let present(method) = try static_method_path(context, body, path) { method } else {
+        var module_index = context.owner.module_index
+        var identifier = path
+        if path.kind.is(NodeKind.Field) {
+            module_index = try module_target(context, body, node(parsed, child(parsed, path, 0u32)), path.span)
+            identifier = node(parsed, child(parsed, path, 1u32))
+        } else if !path.kind.is(NodeKind.Name) { throw unsupported(path.span) }
+        let spelling = try name(bytes, parsed, identifier)
+        if path.kind.is(NodeKind.Name) && context.resolve(body, spelling).is_present() {
+            throw CheckError(CheckPhase.Type, path.span, "expression is not callable")
+        }
+        try function_target(context, module_index, spelling, path.span)
+    }
+    let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
+    let present(generic) = header.generics.as_view() else {
+        throw CheckError(CheckPhase.Type, path.span, "function does not take type arguments")
+    }
+    if generic.implicit_read { throw unsupported(types.span) }
+    try specialize_typed_call(context, mut body, id, declaration, generic, present(types), arguments, reachable, mark, capturing, projecting, expected_value)
+}
+
+fn direct_callback_argument<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
+    taking: bool): FunctionId throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let operand = ungroup(parsed, id)
+    let item = node(parsed, operand)
+    let owner = context.owner.module_index
+    if item.kind.is(NodeKind.Closure) {
+        if !context.type_arguments.is_empty() { throw unsupported(item.span) }
+        let scope = read context.declarations[owner]
+        if let present(target) = scope.closure_bodies.get((context.owner.index, operand.index)) { return *target }
+        let arity = item.children.end - item.children.begin
+        if arity != 3u32 && arity != 4u32 { throw unsupported(item.span) }
+        let offset = arity - 3u32
+        if offset == 1u32 {
+            let mode = node(parsed, child(parsed, item, 0u32)).span
+            if read bytes[mode.begin as usize..mode.end as usize] != b"take" { throw unsupported(mode) }
+            if !taking {
+                throw CheckError(CheckPhase.Type, item.span, "callable does not satisfy its declared invocation mode")
+            }
+        }
+        let parameters = node(parsed, child(parsed, item, offset))
+        if !parameters.kind.is(NodeKind.Parameters) || parameters.children.begin != parameters.children.end {
+            throw unsupported(item.span)
+        }
+        let root = child(parsed, item, offset + 2u32).index
+        if !node(parsed, NodeId(root)).kind.is(NodeKind.Block) { throw unsupported(item.span) }
+        var pending = List<NodeId>()
+        pending.push(NodeId(root))
+        while let present(current) = pending.pop() {
+            let part = node(parsed, current)
+            if part.kind.is(NodeKind.Name) && context.resolve(body, try name(bytes, parsed, part)).is_present() {
+                throw CheckError(CheckPhase.Feature, part.span, "native direct callbacks cannot capture enclosing bindings")
+            }
+            for position in part.children.begin..part.children.end {
+                let nested = parsed.children[position as usize]
+                pending.push(nested)
+            }
+        }
+        let annotation_id = child(parsed, item, offset + 1u32)
+        let annotation = node(parsed, annotation_id)
+        if annotation.kind.is(NodeKind.TypeApply) &&
+            context.declarations[owner].product_applications.get(annotation.span.begin).is_none() {
+            body.product_demand = present(ProductDemand.GenericApplyProduct(owner, annotation_id, annotation.span))
+            throw unsupported(annotation.span)
+        }
+        let result = try signature_type(context.sources, context.declarations, context.layouts, context.mounts,
+            context.libraries, owner, annotation, true, true, false, true)
+        match result {
+            DataType.Scalar(_) | DataType.Product(_) => {},
+            _ => { throw unsupported(annotation.span) }
+        }
+        body.closure_demand = present(ClosureDemand(operand, NodeId(root), result))
+        throw unsupported(item.span)
+    }
+    if !item.kind.is(NodeKind.Name) { throw unsupported(item.span) }
+    let spelling = try name(bytes, parsed, item)
+    if context.resolve(body, spelling).is_present() { throw unsupported(item.span) }
+    let scope = macro_reference_scope(context.source, item.span.begin).or(owner)
+    let declaration = try function_target(context, scope, spelling, item.span)
+    let functions = read context.declarations[declaration.module_index]
+    let present(index) = functions.definition_ids[declaration.index] else { throw unsupported(item.span) }
+    let target = read functions.functions[index]
+    if !target.parameters.is_empty() || target.unsafe_call || target.error.is_present() ||
+        target.c_symbol.is_present() || target.track_caller {
+        throw CheckError(CheckPhase.Feature, item.span, "native direct callbacks require safe nonthrowing functions with no parameters")
+    }
+    FunctionId(declaration.module_index, index)
+}
+
+internal fn specialize_typed_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
+    declaration: FunctionDeclaration, read generic: GenericSignature, types: SyntaxNode?, arguments: SyntaxNode,
+    reachable: bool, mark: usize, capturing: bool, projecting: bool, expected_value: ValueType? = none): ValueType? throws CheckError {
+    let parsed = read context.source.syntax
+    if !generic.regions.is_empty() {
+        throw CheckError(CheckPhase.Feature, node(parsed, id).span, "native regional generic specialization is not supported yet")
+    }
+    let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
+    try require_call_safety(header.unsafe_call, body.unsafe_context, node(parsed, id).span)
+    let owner_slot = if let GenericType.DependentProduct(_, slot) = generic.result, types.is_none() {
+        present(slot)
+    } else { none }
+    if let present(list) = types, list.children.end - list.children.begin != generic.names.len() as u32 {
+        throw CheckError(CheckPhase.Type, list.span, "generic argument count does not match its type parameters")
+    }
+    var inferred = with_capacity<GenericArgument?>(generic.names.len())
+    for index in 0usize..generic.names.len() {
+        if let present(list) = types {
+            let annotation = try generic_type_argument(parsed, child(parsed, list, index as u32))
+            if generic.bounds[index].callback.is_present() { throw unsupported(annotation.span) }
+            let actual = try generic_call_argument(context, annotation)
+            try require_concrete_bounds(context, generic.bounds[index], actual, annotation.span)
+            inferred.push(present(actual))
+        } else { inferred.push(none) }
+    }
+    if arguments.children.end - arguments.children.begin != generic.parameters.len() as u32 {
+        throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+    }
+    var completes = true
+    for index in 0usize..generic.parameters.len() {
+        let argument = child(parsed, arguments, index as u32)
+        let parameter = generic.parameters[index]
+        let span = node(parsed, argument).span
+        if let GenericType.RefCellParameter(owner, slot) = parameter {
+            let (source, cell) = try optional_cell_argument(context, body, argument)
+            let present(payload) = ref_cell_payload(context.declarations, context.layouts, cell) else {
+                throw CheckError(CheckPhase.Type, span, "cell payload does not match the parameter type")
+            }
+            if cell.module_index != owner { throw CheckError(CheckPhase.Type, span, "cell payload does not match the parameter type") }
+            let identity = GenericArgument.Named(payload)
+            if let present(previous) = inferred[slot] {
+                if previous.key() != identity.key() {
+                    throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                }
+            } else {
+                try require_concrete_bounds(context, generic.bounds[slot], identity, span)
+                inferred[slot] = present(identity)
+            }
+            body.record(argument, Fact(none, present(Binding.OptionalCellArgument(source, cell)), none))
+            continue
+        }
+        if let GenericType.DirectCallback(slot, bound) = parameter {
+            let bound_inputs = node(source_file(context.sources, declaration.module_index).syntax, bound.inputs)
+            if bound_inputs.children.begin != bound_inputs.children.end || bound.mutable {
+                throw unsupported(span)
+            }
+            let target = try direct_callback_argument(context, mut body, argument, bound.taking)
+            let result = context.declarations[target.module_index].functions[target.index].result
+            let identity = match result {
+                DataType.Scalar(scalar) => GenericArgument.Named(Pointee.Scalar(scalar)),
+                DataType.Product(product) => GenericArgument.Named(Pointee.Product(product)),
+                _ => { throw unsupported(span) }
+            }
+            if let CallbackOutput.Parameter(output) = bound.output {
+                if let present(previous) = inferred[output], previous.key() != identity.key() {
+                    throw CheckError(CheckPhase.Type, span, "callback result does not match the generic type argument")
+                }
+                try require_concrete_bounds(context, generic.bounds[output], identity, span)
+                inferred[output] = present(identity)
+            } else if let CallbackOutput.Scalar(scalar) = bound.output, !result.is_scalar(scalar) {
+                throw CheckError(CheckPhase.Type, span, "callback result does not match the callable bound")
+            } else if let CallbackOutput.Deferred(_) = bound.output {
+                throw unsupported(span)
+            }
+            let callback = GenericArgument.DirectCallback(target)
+            if let present(previous) = inferred[slot], previous.key() != callback.key() {
+                throw CheckError(CheckPhase.Type, span, "conflicting inferred callback types")
+            }
+            inferred[slot] = present(callback)
+            body.record(argument, Fact(present(ValueType.Concrete(Scalar.Unit)), present(Binding.DirectCallbackArgument), none))
+            continue
+        }
+        if let GenericType.FormatMessage(product) = parameter {
+            let view = DataType.RegionProduct(product, SliceBacking.Parameter(index))
+            if let present(value) = try format_argument(context, mut body, argument, view) {
+                let present(found) = value.region_operand() else { throw unsupported(span) }
+                if view.call_backing(found).is_none() {
+                    throw CheckError(CheckPhase.Type, span, "argument does not match the region parameter type")
+                }
+            } else { completes = false }
+            continue
+        }
+        if let GenericType.MutParameter(slot) = parameter {
+            if let present(identity) = inferred[slot] {
+                let present(view) = mutable_generic_type(identity, context.layouts) else { throw unsupported(span) }
+                completes = (try call_argument(context, mut body, argument, reachable && completes, view)) && completes
+            } else {
+                if node(parsed, argument).kind.is(NodeKind.NamedArgument) { throw unsupported(span) }
+                let actual = try place_argument(context, mut body, argument, reachable && completes, false)
+                if let present(value) = actual {
+                    let product = match value {
+                        ValueType.Product(p) | ValueType.ReadProduct(p) => p,
+                        _ => { throw unsupported(span) }
+                    }
+                    let identity = GenericArgument.Named(Pointee.Product(product))
+                    if mutable_generic_type(identity, context.layouts).is_none() { throw unsupported(span) }
+                    try require_concrete_bounds(context, generic.bounds[slot], identity, span)
+                    inferred[slot] = present(identity)
+                }
+                completes = completes && actual.is_present()
+            }
+            continue
+        }
+        if let GenericType.PointerParameter(access, slot) = parameter, (owner_slot == present(slot) || inferred[slot].is_none()) {
+            if node(parsed, argument).kind.is(NodeKind.NamedArgument) { throw unsupported(span) }
+            let actual = try expression(context, mut body, argument, reachable && completes)
+            if let present(value) = actual {
+                let ValueType.Pointer(pointer) = value else {
+                    throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
+                }
+                if owner_slot == present(slot), let Pointee.Scalar(_) | Pointee.Enumeration(_) = pointer.pointee {
+                    throw CheckError(CheckPhase.Type, span, "dependent owner inference requires a nominal product pointer")
+                }
+                if pointer.access as u32 != access as u32 {
+                    throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
+                }
+                if !thin_pointee(pointer.pointee, context.layouts) { throw unsupported(span) }
+                let identity = GenericArgument.Named(pointer.pointee)
+                if let present(previous) = inferred[slot] {
+                    if previous.key() != identity.key() {
+                        throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                    }
+                } else {
+                    try require_concrete_bounds(context, generic.bounds[slot], identity, span)
+                    inferred[slot] = present(identity)
+                }
+            }
+            completes = completes && actual.is_present()
+            continue
+        }
+        let direct = match parameter {
+            GenericType.DependentProduct(origin, slot) => {
+                if inferred[slot].is_none() {
+                    let actual = try expression(context, mut body, argument, reachable && completes)
+                    if let present(ValueType.Product(prod)) = actual,
+                        let present(app) = context.declarations[prod.module_index].products[prod.index].application.as_view(),
+                        app.origin.is(origin) {
+                        let ti = if app.arguments.len() > 1usize { app.arguments[app.arguments.len() - 1usize] } else { app.arguments[0usize] }
+                        let identity = match ti {
+                            TypeIdentity.Named(pt) => GenericArgument.Named(pt),
+                            TypeIdentity.Optional(pt) => GenericArgument.Optional(pt),
+                            TypeIdentity.Slice(pt) => GenericArgument.Slice(pt),
+                            TypeIdentity.Pointer(acc, pt) => GenericArgument.Pointer(acc, pt),
+                            TypeIdentity.Text => GenericArgument.Text,
+                            _ => GenericArgument.Named(Pointee.Scalar(Scalar.U8))
+                        }
+                        inferred[slot] = present(identity)
+                    }
+                    completes = completes && actual.is_present()
+                    continue
+                }
+                let present(actual) = inferred[slot] else {
+                    throw CheckError(CheckPhase.Type, span, "cannot infer generic type argument")
+                }
+                let present(product) = dependent_product_instance(context.declarations, origin, actual) else {
+                    body.product_demand = present(ProductDemand.UnaryDefault(origin, actual, span))
+                    throw unsupported(span)
+                }
+                if !owned_product_value(context.declarations, context.layouts, product) &&
+                    context.layouts[product.module_index][product.index].layout.is_none() {
+                    throw unsupported(span)
+                }
+                present(DataType.Product(product))
+            },
+            GenericType.CopyProductParameter(origin, slot) => {
+                let present(actual) = inferred[slot] else {
+                    throw CheckError(CheckPhase.Type, span, "cannot infer generic type argument")
+                }
+                present(DataType.Product(try dependent_copy_product(context, origin, actual, span)))
+            },
+            GenericType.PointerParameter(access, slot) => {
+                let present(actual) = inferred[slot] else {
+                    throw CheckError(CheckPhase.Type, span, "cannot infer generic type argument")
+                }
+                let present(concrete) = substitute_pointer(access, actual, context.layouts) else { throw unsupported(span) }
+                present(concrete)
+            },
+            GenericType.Parameter(slot) => match inferred[slot] {
+                present(GenericArgument.Named(Pointee.Product(product))) => {
+                    if !context.declarations[product.module_index].products[product.index].copyable ||
+                        !context.layouts[product.module_index][product.index].value_eligible { throw unsupported(span) }
+                    present(DataType.Product(product))
+                },
+                present(GenericArgument.Named(Pointee.Enumeration(id))) => {
+                    let enumeration = read context.declarations[id.module_index].enumerations[id.index]
+                    if !enumeration.copyable || !enumeration.value_eligible { throw unsupported(span) }
+                    present(DataType.Enumeration(id))
+                },
+                _ => none
+            },
+            GenericType.StaticText => present(DataType.BorrowedText),
+            GenericType.Scalar(_) => none,
+            _ => concrete_generic_type(parameter)
+        }
+        if let present(concrete) = direct {
+            completes = (try call_argument(context, mut body, argument, reachable && completes, concrete)) && completes
+            continue
+        }
+        if let GenericType.Outcome(slot, err) = parameter {
+            let expected = if let present(identity) = inferred[slot] {
+                let present(value) = generic_value_argument(identity) else { throw unsupported(span) }
+                let present(ok) = value.effect_payload() else { throw unsupported(span) }
+                present(ValueType.Outcome(OutcomeType(ok, err)))
+            } else { none }
+            let actual = try expression(context, mut body, argument, reachable && completes, false, false, expected)
+            if let present(value) = actual {
+                let ValueType.Outcome(outcome) = value else {
+                    throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
+                }
+                if !outcome.err.value_type().is(err.value_type()) {
+                    throw CheckError(CheckPhase.Type, span, "Outcome failure does not match the parameter type")
+                }
+                let identity = try outcome_success_identity(outcome.ok, span)
+                if let present(previous) = inferred[slot] {
+                    if previous.key() != identity.key() {
+                        throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                    }
+                } else {
+                    try require_concrete_bounds(context, generic.bounds[slot], identity, span)
+                    inferred[slot] = present(identity)
+                }
+            }
+            completes = completes && actual.is_present()
+            continue
+        }
+        if let GenericType.ReadParameter(slot) = parameter {
+            let expected = if let present(ty) = inferred[slot] {
+                let present(view) = readonly_generic_type(ty, context.layouts) else { throw unsupported(span) }
+                if let DataType.ReadScalarPlace(scalar) = view { present(ValueType.Concrete(scalar)) } else { none }
+            } else { none }
+            let actual = try place_argument(context, mut body, argument, reachable && completes, true, true, expected)
+            if let present(value) = actual {
+                let present(identity) = readonly_generic_identity(mut body, value) else { throw unsupported(span) }
+                if readonly_generic_type(identity, context.layouts).is_none() { throw unsupported(span) }
+                if let present(previous) = inferred[slot] {
+                    if previous.key() != identity.key() {
+                        throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                    }
+                } else {
+                    try require_concrete_bounds(context, generic.bounds[slot], identity, span)
+                    inferred[slot] = present(identity)
+                }
+                if let GenericArgument.Named(Pointee.Scalar(scalar)) = identity {
+                    try require_type(mut body, actual, ValueType.Concrete(scalar), span)
+                }
+            }
+            completes = completes && actual.is_present()
+            continue
+        }
+        if let GenericType.Parameter(slot) = parameter {
+            let actual = try expression(context, mut body, argument, reachable && completes)
+            if let present(value) = actual {
+                let identity = match value {
+                    ValueType.Concrete(s) => GenericArgument.Named(Pointee.Scalar(s)),
+                    ValueType.Integer(_) => GenericArgument.Named(Pointee.Scalar(body.integers.known(value).or(Scalar.I32))),
+                    ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.ReadByteProduct(p) => GenericArgument.Named(Pointee.Product(p)),
+                    ValueType.Enumeration(e) => GenericArgument.Named(Pointee.Enumeration(e)),
+                    _ => { throw CheckError(CheckPhase.Feature, span, "native by-value generic arguments require an explicit scalar or Copy nominal type") }
+                }
+                if let present(previous) = inferred[slot] {
+                    if previous.key() != identity.key() {
+                        throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                    }
+                } else {
+                    try require_concrete_bounds(context, generic.bounds[slot], identity, span)
+                    inferred[slot] = present(identity)
+                }
+                if let GenericArgument.Named(Pointee.Scalar(scalar)) = identity {
+                    try require_type(mut body, actual, ValueType.Concrete(scalar), span)
+                }
+            }
+            completes = completes && actual.is_present()
+            continue
+        }
+        let expected = match parameter {
+            GenericType.Scalar(scalar) => scalar,
+            _ => { throw unsupported(span) }
+        }
+        let actual = try expression(context, mut body, argument, reachable && completes)
+        if let present(value) = actual {
+            if let GenericType.Parameter(_) = parameter {
+                if !body.integers.known(value).or(Scalar.I32).is(expected) ||
+                    !body.integers.unify(value, ValueType.Concrete(expected)) {
+                    throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                }
+            } else if !body.integers.unify(value, ValueType.Concrete(expected)) {
+                throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
+            }
+            if generic.takes[index] && context.type_arguments.is_empty() && consuming_place(parsed, body, argument) {
+                throw CheckError(CheckPhase.Feature, span, "native generic calls cannot yet move from a caller's place")
+            }
+        }
+        completes = completes && actual.is_present()
+    }
+    var actual_types = with_capacity<GenericArgument>(inferred.len())
+    for i in 0usize..inferred.len() {
+        let argument = inferred[i]
+        if let present(actual) = argument {
+            actual_types.push(actual)
+        } else if let present(ValueType.Product(exp)) = expected_value,
+            let present(app) = context.declarations[exp.module_index].products[exp.index].application.as_view(),
+            i < app.arguments.len() {
+            let inferred_arg = match app.arguments[i] {
+                TypeIdentity.Named(pt) => GenericArgument.Named(pt),
+                TypeIdentity.Optional(pt) => GenericArgument.Optional(pt),
+                TypeIdentity.Slice(pt) => GenericArgument.Slice(pt),
+                TypeIdentity.Pointer(acc, pt) => GenericArgument.Pointer(acc, pt),
+                TypeIdentity.Text => GenericArgument.Text,
+                _ => GenericArgument.Named(Pointee.Scalar(Scalar.U8))
+            }
+            actual_types.push(inferred_arg)
+        } else {
+            throw CheckError(CheckPhase.Type, arguments.span, "cannot infer generic type argument")
+        }
+    }
+    var result_source: usize? = none
+    let result = if let GenericType.ReadRefCell(slot, source) = generic.result {
+        let returning_read = if let present(ValueType.ReadProduct(_)) = expected_value { true } else { false }
+        if !projecting && !returning_read { throw unsupported(node(parsed, id).span) }
+        let GenericType.RefCellParameter(owner, _) = generic.parameters[source] else { throw unsupported(arguments.span) }
+        let present(cell) = ref_cell_instance(context.declarations, owner, actual_types[slot]) else { throw unsupported(arguments.span) }
+        result_source = present(source)
+        DataType.ReadProductPlace(cell)
+    } else if let GenericType.DependentProduct(origin, slot) = generic.result {
+        let present(product) = dependent_product_instance(context.declarations, origin, actual_types[slot]) else {
+            body.product_demand = present(ProductDemand.UnaryDefault(origin, actual_types[slot], arguments.span))
+            throw unsupported(arguments.span)
+        }
+        if !owned_product_value(context.declarations, context.layouts, product) &&
+            context.layouts[product.module_index][product.index].layout.is_none() { throw unsupported(arguments.span) }
+        DataType.Product(product)
+    } else if let GenericType.CopyProductParameter(origin, slot) = generic.result {
+        DataType.Product(try dependent_copy_product(context, origin, actual_types[slot], arguments.span))
+    } else if let GenericType.TupleResult(id) = generic.result {
+        try specialize_tuple_result(context, mut body, declaration.module_index, generic, id, actual_types.as_slice())
+    } else if let GenericType.Scalar(Scalar.Unit) = generic.result {
+        let decl_src = source_file(context.sources, declaration.module_index)
+        let decl_parsed = read decl_src.syntax
+        let decl_bytes = decl_src.bytes.as_slice()
+        let res_node = node(decl_parsed, header.result)
+        var found_res: DataType? = none
+        if res_node.kind.is(NodeKind.TypeApply) {
+            let head = node(decl_parsed, child(decl_parsed, res_node, 0u32))
+            let decl_mounts = read context.package_mounts[context.sources[declaration.module_index].package_index]
+            if let success(present(NominalType.Product(origin))) = capture annotation_nominal(context.sources, context.declarations,
+                decl_mounts, context.libraries, declaration.module_index, head) {
+                let res_args = node(decl_parsed, child(decl_parsed, res_node, 1u32))
+                var wanted = List<TypeIdentity>()
+                var all_ok = true
+                for pos in res_args.children.begin..res_args.children.end {
+                    let raw = node(decl_parsed, decl_parsed.children[pos as usize])
+                    if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+                    let success(arg_ann) = capture generic_type_argument(decl_parsed, decl_parsed.children[pos as usize]) else { all_ok = false; break }
+                    var resolved_ti: TypeIdentity? = none
+                    if arg_ann.kind.is(NodeKind.TypeName) && arg_ann.children.end - arg_ann.children.begin == 1u32,
+                        let success(sp) = take capture name(decl_bytes, decl_parsed, node(decl_parsed, child(decl_parsed, arg_ann, 0u32))) {
+                        for ni in 0usize..generic.names.len() {
+                            if generic.names[ni].as_slice() == sp.as_slice() && ni < actual_types.len() {
+                                resolved_ti = actual_types[ni].identity()
+                                if resolved_ti.is_none(), let GenericArgument.Optional(op) = actual_types[ni] {
+                                    resolved_ti = present(TypeIdentity.Optional(op))
+                                }
+                                break
+                            }
+                        }
+                    }
+                    if let present(ti) = resolved_ti { wanted.push(ti) } else { all_ok = false; break }
+                }
+                if all_ok && !wanted.is_empty() {
+                    let candidates = read context.declarations[origin.module_index].products
+                    for ci in 0usize..candidates.len() {
+                        if let present(app) = candidates[ci].application.as_view(),
+                            app.origin.is(origin) && app.arguments.len() >= wanted.len() {
+                            var eq = true
+                            for wi in 0usize..wanted.len() {
+                                if !same_type_identity(app.arguments[wi], wanted[wi]) { eq = false; break }
+                            }
+                            if eq { found_res = present(DataType.Product(ProductId(origin.module_index, ci))); break }
+                        }
+                    }
+                }
+            }
+        }
+        if let present(resolved) = found_res { resolved }
+        else if let present(ValueType.Product(exp)) = expected_value,
+            context.declarations[exp.module_index].products[exp.index].application.is_present() {
+            DataType.Product(exp)
+        } else { DataType.Scalar(Scalar.Unit) }
+    } else {
+        let present(result) = substitute(generic.result, actual_types.as_slice(), context.layouts) else {
+            if let GenericType.PointerParameter(_, _) = generic.result { throw unsupported(arguments.span) }
+            throw CheckError(CheckPhase.Feature, arguments.span, "native generic parameter results require scalar types")
+        }
+        result
+    }
+    if reachable && completes { try body.exclusive_loans.check_activation(mark, arguments.span) }
+    body.exclusive_loans.release_to(mark)
+    let span = node(parsed, id).span
+    let (error, effect, value) = if let present(abstract) = generic.error {
+        let error = if let GenericType.DependentProduct(origin, slot) = abstract {
+            let present(err_prod) = dependent_product_instance(context.declarations, origin, actual_types[slot]) else {
+                body.product_demand = present(ProductDemand.UnaryDefault(origin, actual_types[slot], span))
+                throw unsupported(span)
+            }
+            DataType.Product(err_prod)
+        } else {
+            let present(resolved) = substitute(abstract, actual_types.as_slice(), context.layouts) else { throw unsupported(span) }
+            resolved
+        }
+        if !error.is_effect_payload() || (!result.is_effect_payload() && !result.is_scalar(Scalar.Never)) {
+            throw unsupported(span)
+        }
+        if capturing {
+            let ok = if let present(p) = result.effect_payload() { p }
+                else if result.is_scalar(Scalar.Never) { EffectPayload.Scalar(Scalar.Never) }
+                else if let DataType.ByteSlicePointer(acc) = result { EffectPayload.Pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8))) }
+                else { throw unsupported(span) }
+            let err = if let present(p) = error.effect_payload() { p }
+                else if let DataType.ByteSlicePointer(acc) = error { EffectPayload.Pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8))) }
+                else { throw unsupported(span) }
+            let outcome = OutcomeType(ok, err)
+            (present(error), SpecializedEffect.Capture(outcome), ValueType.Outcome(outcome))
+        } else {
+            if !body.propagating { throw CheckError(CheckPhase.Effects, span, "throwing call requires try or capture") }
+            try body.add_effect(error, span)
+            (present(error), SpecializedEffect.Propagate(error), ValueType.from_result(result))
+        }
+    } else { (none, SpecializedEffect.Plain, ValueType.from_result(result)) }
+    body.specializations.push(Specialization(id, declaration,
+        SpecializationArguments.Explicit(take actual_types, result, error, result_source), effect))
+    if completes && (!result.is_scalar(Scalar.Never) || capturing) { present(value) } else { none }
+}
+
+internal fn specialize_read_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
+    declaration: FunctionDeclaration, read signature: GenericSignature, arguments: SyntaxNode,
+    reachable: bool, mark: usize, capturing: bool = false): ValueType? throws CheckError {
+    let parsed = read context.source.syntax
+    let supplied = arguments.children.end - arguments.children.begin
+    let decl_header = read context.declarations[declaration.module_index].function_headers[declaration.index]
+    let decl_parsed = read source_file(context.sources, declaration.module_index).syntax
+    let decl_bytes = source_file(context.sources, declaration.module_index).bytes.as_slice()
+    var required_count = 0u32
+    for pi in 0usize..decl_header.parameters.len() {
+        let pnode = node(decl_parsed, decl_header.parameters[pi])
+        if pnode.children.end - pnode.children.begin < 3u32 { required_count = (pi + 1usize) as u32 }
+    }
+    if supplied < required_count || supplied > signature.parameters.len() as u32 {
+        throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+    }
+    var read_types = List<DataType>()
+    var completes = true
+    for index in 0usize..(supplied as usize) {
+        let argument = child(parsed, arguments, index as u32)
+        let span = node(parsed, argument).span
+        match signature.parameters[index] {
+            GenericType.ReadInterface(bound) => {
+                let param_mut = if index < decl_header.parameters.len(),
+                    let present(op) = node(decl_parsed, decl_header.parameters[index]).operation {
+                    let sp = decl_parsed.tokens[op as usize].span
+                    read decl_bytes[sp.begin as usize..sp.end as usize] == b"mut"
+                } else { false }
+                if let success(present(value)) = capture place_argument(context, mut body, argument, reachable && completes, !param_mut) {
+                    let product = if let ValueType.Product(product) = value { present(product) }
+                        else if let ValueType.ReadProduct(product) = value { present(product) }
+                        else if let ValueType.ReadByteProduct(product) = value { present(product) }
+                        else { none }
+                    if let present(product) = product {
+                        let _ = try context.declarations[bound.module_index].interfaces.read_instance(bound.index, product, span)
+                        read_types.push(if param_mut { DataType.ProductPlace(product) } else { read_product_type(product, context.layouts[product.module_index][product.index]) })
+                    } else if value.is_text() {
+                        read_types.push(DataType.BorrowedText)
+                    } else if value.is_bytes() {
+                        read_types.push(DataType.BorrowedBytes)
+                    } else { throw unsupported(span) }
+                } else {
+                    let val = try expression(context, mut body, argument, reachable && completes, true)
+                    let present(value) = val else { completes = false; continue }
+                    let prod_opt = match value {
+                        ValueType.Product(p) => present(p),
+                        ValueType.ReadProduct(p) => present(p),
+                        ValueType.ReadByteProduct(p) => present(p),
+                        _ => none
+                    }
+                    if let present(product) = prod_opt {
+                        let _ = try context.declarations[bound.module_index].interfaces.read_instance(bound.index, product, span)
+                        read_types.push(if param_mut { DataType.ProductPlace(product) } else { read_product_type(product, context.layouts[product.module_index][product.index]) })
+                    } else if value.is_text() {
+                        read_types.push(DataType.BorrowedText)
+                    } else if value.is_bytes() {
+                        read_types.push(DataType.BorrowedBytes)
+                    } else { throw unsupported(span) }
+                }
+            },
+            GenericType.Scalar(scalar) => {
+                let expected = ValueType.Concrete(scalar)
+                let actual = try expression(context, mut body, argument, reachable && completes, false, false, present(expected))
+                if !scalar.is(Scalar.Unit) { try require_type(mut body, actual, expected, span) }
+                completes = completes && actual.is_present()
+            },
+            GenericType.Bytes => {
+                let actual = try expression(context, mut body, argument, reachable && completes, true)
+                completes = completes && actual.is_present()
+            },
+            GenericType.ReadProduct(p) | GenericType.ReadByteProduct(p) => {
+                let actual = try place_argument(context, mut body, argument, reachable && completes, true)
+                completes = completes && actual.is_present()
+            },
+            GenericType.Product(p) => {
+                let actual = try expression(context, mut body, argument, reachable && completes, false, false, present(ValueType.Product(p)))
+                completes = completes && actual.is_present()
+            },
+            GenericType.ReadSlice(_) => {
+                let actual = try expression(context, mut body, argument, reachable && completes, false, false, none, false, false, true)
+                completes = completes && actual.is_present()
+            },
+            GenericType.Enumeration(e) => {
+                let actual = try expression(context, mut body, argument, reachable && completes, false, false, present(ValueType.Enumeration(e)))
+                completes = completes && actual.is_present()
+            },
+            _ => {
+                let actual = try expression(context, mut body, argument, reachable && completes, true)
+                completes = completes && actual.is_present()
+            }
+        }
+    }
+    if reachable && completes { try body.exclusive_loans.check_activation(mark, arguments.span) }
+    body.exclusive_loans.release_to(mark)
+    let result_data = match signature.result {
+        GenericType.Scalar(s) => DataType.Scalar(s),
+        GenericType.Product(p) => DataType.Product(p),
+        GenericType.ReadProduct(p) => DataType.ReadProductPlace(p),
+        GenericType.ReadByteProduct(p) => DataType.ReadByteProduct(p),
+        GenericType.Enumeration(e) => DataType.Enumeration(e),
+        GenericType.Optional(payload) => DataType.Optional(payload),
+        GenericType.Pointer(pt) => DataType.Pointer(pt),
+        GenericType.ByteSlicePointer(acc) => DataType.ByteSlicePointer(acc),
+        _ => DataType.Scalar(Scalar.Unit)
+    }
+    let error_data = if let present(err) = signature.error {
+        match err {
+            GenericType.Product(p) => present(DataType.Product(p)),
+            GenericType.Enumeration(e) => present(DataType.Enumeration(e)),
+            GenericType.Scalar(s) => present(DataType.Scalar(s)),
+            _ => none
+        }
+    } else { none }
+    let (effect, result_value) = if let present(err_ty) = error_data {
+        if !body.propagating {
+            throw CheckError(CheckPhase.Effects, arguments.span, "throwing call requires try or capture")
+        }
+        if capturing {
+            let ok_p = if let present(p) = result_data.effect_payload() { p } else { EffectPayload.Scalar(Scalar.Unit) }
+            let err_p = if let present(p) = err_ty.effect_payload() { p } else { EffectPayload.Scalar(Scalar.Unit) }
+            let outcome = OutcomeType(ok_p, err_p)
+            (SpecializedEffect.Capture(outcome), ValueType.Outcome(outcome))
+        } else {
+            try body.add_effect(err_ty, arguments.span)
+            (SpecializedEffect.Propagate(err_ty), ValueType.from_result(result_data))
+        }
+    } else {
+        (SpecializedEffect.Plain, ValueType.from_result(result_data))
+    }
+    body.specializations.push(Specialization(id, declaration, SpecializationArguments.ReadProducts(take read_types), effect))
+    if completes { present(result_value) } else { none }
+}
+
+internal fn bound_instance_method<region r>(read context: Context<region r>, read base: CheckedPlace, product: ProductId,
+    member: SyntaxNode): FunctionId? throws CheckError {
+    let root = base.path.root
+    if !root.parameter || !base.path.fields.is_empty() { return none }
+    let owner = context.owner.module_index
+    let scope = read context.declarations[owner]
+    let origin = scope.parameter_owners[context.owner.index]
+    if origin >= scope.function_headers.len() { return none }
+    let header = read scope.function_headers[origin]
+    let present(signature) = header.generics.as_view() else { return none }
+    let param_slot = if header.method_receiver.is_present() {
+        if root.index == 0usize { return none } else { root.index - 1usize }
+    } else { root.index }
+    if param_slot >= signature.parameters.len() { return none }
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let method = try name(bytes, parsed, member)
+    let parameter = signature.parameters[param_slot]
+    if let GenericType.MutParameter(index) = parameter,
+        let present((contract, _)) = try typed_bound_method(context.declarations, signature.bounds[index], method, member.span) {
+        let table = read context.declarations[contract.module_index].interfaces
+        let witness = try table.read_instance(contract.index, product, member.span)
+        return table.witness_method(witness, method)
+    }
+    let GenericType.ReadInterface(bound) = parameter else { return none }
+    let bound_table = read context.declarations[bound.module_index].interfaces
+    if let success(witness) = capture bound_table.read_instance(bound.index, product, member.span),
+        let present(target) = bound_table.witness_method(witness, method) {
+        return present(target)
+    }
+    let declared = try inherited_read_contract(context.declarations, bound, method, member.span)
+    let table = read context.declarations[declared.module_index].interfaces
+    let instance = try table.read_instance(declared.index, product, member.span)
+    present(table.read_method(instance, method))
+}
+
+internal fn default_witness_method<region r>(read context: Context<region r>, read base: CheckedPlace,
+    member: SyntaxNode): FunctionId? throws CheckError {
+    let root = base.path.root
+    if !root.parameter || root.index != 0usize || !base.path.fields.is_empty() { return none }
+    let owner = context.owner
+    let present(binding) = context.declarations[owner.module_index].interface_defaults.get(owner.index) else { return none }
+    let (definition, witness) = *binding
+    let method = try name(context.source.bytes.as_slice(), context.source.syntax, member)
+    let present(target) = context.declarations[definition.module_index].interfaces.witness_method(witness, method) else {
+        if let present(contracts) = context.declarations[definition.module_index].interfaces.typed_methods(definition.index),
+            contracts.contains_key(method) { return none }
+        throw CheckError(CheckPhase.Type, member.span, "method is not declared by this interface")
+    }
+    present(target)
+}
+
+internal fn scalar_witness_method<region r>(read context: Context<region r>, scalar: Scalar, read place: CheckedPlace?,
+    member: SyntaxNode): FunctionId? throws CheckError {
+    if let present(base) = place.as_view(), let present(target) = try default_witness_method(context, base, member) {
+        return present(target)
+    }
+    try context.declarations[context.owner.module_index].interfaces.scalar_instance_method(
+        scalar, try name(context.source.bytes.as_slice(), context.source.syntax, member), member.span)
+}
+
+internal fn intern_specialization(take request: Specialization, read layouts: List<List<ProductState>>, mut declarations: List<Declarations>,
+    mut instances: Map<(usize, bool, usize, List<(usize, usize, usize)>), FunctionId>,
+    mut pending: Deque<DefinitionWork>): FunctionId {
+    let owner = request.declaration.module_index
+    let declaration = request.declaration.index
+    let (explicit, read_types, result, error, result_source) = match take request.arguments {
+        SpecializationArguments.Explicit(values, result, error, source) => (take values, List<DataType>(), result, error, source),
+        SpecializationArguments.ReadProducts(values) => {
+            let gen = declarations[owner].function_headers[declaration].generics.as_view().or_panic()
+            let res_ty = match gen.result {
+                GenericType.Scalar(s) => DataType.Scalar(s),
+                GenericType.Product(p) => DataType.Product(p),
+                GenericType.ReadProduct(p) => DataType.ReadProductPlace(p),
+                GenericType.ReadByteProduct(p) => DataType.ReadByteProduct(p),
+                GenericType.Enumeration(e) => DataType.Enumeration(e),
+                GenericType.Optional(payload) => DataType.Optional(payload),
+                GenericType.Pointer(pt) => DataType.Pointer(pt),
+                GenericType.ByteSlicePointer(acc) => DataType.ByteSlicePointer(acc),
+                _ => DataType.Scalar(Scalar.Unit)
+            }
+            let err_ty = if let present(err) = gen.error {
+                match err {
+                    GenericType.Product(p) => present(DataType.Product(p)),
+                    GenericType.Enumeration(e) => present(DataType.Enumeration(e)),
+                    GenericType.Scalar(s) => present(DataType.Scalar(s)),
+                    _ => none
+                }
+            } else { none }
+            (List<GenericArgument>(), take values, res_ty, err_ty, none)
+        },
+        SpecializationArguments.ConsumingMethod(body, self_type, other_type, result, definition, instance, locals) => {
+            let types = alloc.vec.from_array([Pointee.Product(self_type).identity_key(), Pointee.Product(other_type).identity_key()])
+            let key = (owner, true, declaration, take types)
+            if let present(existing) = instances.get(key) { return *existing }
+            let index = declarations[owner].functions.len()
+            let parameter_owner = declarations[owner].parameters.len()
+            declarations[owner].parameter_owners.push(parameter_owner)
+            declarations[owner].parameters.push(take locals)
+            let parameters = alloc.vec.from_array([DataType.Product(self_type), DataType.Product(other_type)])
+            declarations[owner].functions.push(Function(NodeId(declaration as u32), body, DataType.Product(result),
+                take parameters, false, 0usize, InlineHint.Default, false, false, none, none, none, none, List<usize>()))
+            let default_index = index
+            let _ = declarations[owner].interface_defaults.insert(take default_index, (definition, instance))
+            let _ = instances.insert(take key, FunctionId(owner, index))
+            pending.push_back(DefinitionWork(FunctionId(owner, index), List<GenericArgument>()))
+            return FunctionId(owner, index)
+        }
+    }
+    var types = with_capacity<(usize, usize, usize)>(explicit.len() + read_types.len())
+    for argument in explicit.as_slice() {
+        types.push(argument.key())
+    }
+    for dt in read_types.as_slice() {
+        let dk = match dt {
+            DataType.ReadProductPlace(p) | DataType.ReadByteProduct(p) | DataType.Product(p) => Pointee.Product(p).identity_key(),
+            DataType.BorrowedText | DataType.StaticText => (991usize, 0usize, 0usize),
+            DataType.BorrowedBytes | DataType.StaticBytes => (992usize, 0usize, 0usize),
+            _ => (993usize, 0usize, 0usize)
+        }
+        types.push(dk)
+    }
+    let key = (owner, false, declaration, take types)
+    if let present(existing) = instances.get(key) { return *existing }
+    let function = {
+        let header = read declarations[owner].function_headers[declaration]
+        let signature = header.generics.as_view().or_panic()
+        let arguments = explicit.as_slice()
+        var parameters = with_capacity<DataType>(signature.parameters.len() + (header.method_receiver.is_present() as usize))
+        if let present(mr) = header.method_receiver, let InherentOwner.Product(self_prod) = mr.owner {
+            let recv = match mr.access {
+                interfaces.Receiver.Mut => DataType.ProductPlace(self_prod),
+                interfaces.Receiver.Take => DataType.Product(self_prod),
+                _ => read_product_type(self_prod, layouts[self_prod.module_index][self_prod.index])
+            }
+            parameters.push(recv)
+        }
+        var format_parameters = List<usize>()
+        var product_index = 0usize
+        for value in signature.parameters.as_slice() {
+            if let GenericType.ReadInterface(_) = value {
+                let rt = read_types[product_index]
+                parameters.push(rt)
+                product_index += 1usize
+            } else if let GenericType.ReadProduct(p) = value {
+                parameters.push(DataType.ReadProductPlace(p))
+            } else if let GenericType.MutProduct(p) = value {
+                parameters.push(DataType.ProductPlace(p))
+            } else if let GenericType.ReadByteProduct(p) = value {
+                parameters.push(DataType.ReadByteProduct(p))
+            } else if let GenericType.Bytes = value {
+                parameters.push(DataType.BorrowedBytes)
+            } else if let GenericType.ReadSlice(se) = value {
+                parameters.push(SliceBacking.Anonymous.view(se))
+            } else if let GenericType.StaticText = value {
+                parameters.push(DataType.BorrowedText)
+            } else if let GenericType.ReadParameter(slot) = value {
+                parameters.push(readonly_generic_type(arguments[slot], layouts).or(DataType.ByteSlicePointer(PointerAccess.Read)))
+            } else if let GenericType.RefCellParameter(core, slot) = value {
+                if let present(rc) = ref_cell_instance(declarations, core, arguments[slot]) {
+                    parameters.push(DataType.ReadOptionalCell(rc))
+                } else { parameters.push(DataType.ByteSlicePointer(PointerAccess.Read)) }
+            } else if let GenericType.FormatMessage(product) = value {
+                format_parameters.push(parameters.len())
+                let slot = parameters.len()
+                parameters.push(DataType.RegionProduct(product, SliceBacking.Parameter(slot)))
+            } else if let present((origin, slot)) = dependent_product_parts(value) {
+                if let present(prod) = dependent_product_instance(declarations, origin, arguments[slot]) {
+                    parameters.push(DataType.Product(prod))
+                } else {
+                    var found_prod: ProductId? = none
+                    let target_key = arguments[slot].key()
+                    for pi in 0usize..declarations[origin.module_index].products.len() {
+                        if let present(app) = declarations[origin.module_index].products[pi].application.as_view(),
+                            app.origin.is(origin), !app.arguments.is_empty() {
+                            let last_arg = app.arguments[app.arguments.len() - 1usize]
+                            let last_key = match last_arg {
+                                TypeIdentity.Named(pt) => GenericArgument.Named(pt).key(),
+                                TypeIdentity.Optional(pt) => GenericArgument.Optional(pt).key(),
+                                TypeIdentity.Slice(pt) => GenericArgument.Slice(pt).key(),
+                                TypeIdentity.Pointer(acc, pt) => GenericArgument.Pointer(acc, pt).key(),
+                                TypeIdentity.Text => GenericArgument.Text.key(),
+                                _ => (0usize, 0usize, 0usize)
+                            }
+                            if last_key == target_key {
+                                found_prod = present(ProductId(origin.module_index, pi))
+                                break
+                            }
+                        }
+                    }
+                    if let present(prod) = found_prod { parameters.push(DataType.Product(prod)) }
+                    else { parameters.push(DataType.ByteSlicePointer(PointerAccess.Read)) }
+                }
+            } else { parameters.push(substitute(value, arguments, layouts).or(DataType.Scalar(Scalar.Unit))) }
+        }
+        Function(header.declaration, header.body, result, take parameters, false, 0usize,
+            header.inline_hint, header.unsafe_call, false, none, error, none, result_source, take format_parameters)
+    }
+    let index = declarations[owner].functions.len()
+    declarations[owner].parameter_owners.push(declaration)
+    declarations[owner].functions.push(take function)
+    let _ = instances.insert(take key, FunctionId(owner, index))
+    pending.push_back(DefinitionWork(FunctionId(owner, index), take explicit))
+    FunctionId(owner, index)
+}

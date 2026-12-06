@@ -3,7 +3,7 @@ import alloc.vec.List
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
 import mettle_types.{ DataType, EnumId, InlineHint, Pointee, ProductId, Scalar }
-import super.{ ActiveItem, CheckError, CheckPhase, Function, FunctionId, ModuleVisibility, child, explicit_receiver, item_visibility, name, node, receiver_borrow_payload,
+import super.super.{ ActiveItem, CheckError, CheckPhase, Function, FunctionId, ModuleVisibility, child, explicit_receiver, item_visibility, name, node, receiver_borrow_payload,
     primitive_scalar, scalar_type, signature_syntax, ungroup, unsupported }
 
 copy enum ContractType { Concrete(Scalar), Argument(usize), Associated(usize) }

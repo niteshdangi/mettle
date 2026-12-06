@@ -1,0 +1,234 @@
+import std.{ env, fs, io, path, process, sys }
+import std.ffi.{ OsStr, os_str_from_text }
+import std.io.Writer
+import std.macros.format
+import alloc.vec.List
+import mettle_backend_llvm.{ CallerSite, LinkError, OverflowChecks, caller_spans, compile_object, emit_ir, link_executable }
+import mettle_foundation.Span
+import mettle_pipeline.{ compile_modules, source_file }
+import mettle_syntax.macros.Origin
+import super.report_compile_error
+import super.sources.{ PackageSources, regular_source }
+
+pub parent copy enum BuildArtifact { Llvm, Object, Executable }
+
+fn find_clang(read clang: path.Path): path.PathBuf throws io.Error {
+    let parent = clang.parent()
+    if let present(directory) = parent {
+        if !directory.as_os_str().is_empty() { return clang.to_path_buf() }
+    }
+    if let present(search) = take env.var_os(os_str_from_text("PATH")) {
+        for directory in env.split_paths(search.as_os_str()) {
+            let candidate = directory.join(clang)
+            if try regular_source(candidate.as_path()) { return candidate }
+        }
+    }
+    throw io.from_kind(io.ErrorKind.NotFound)
+}
+
+fn report_tool_error(take error: LinkError, artifact: BuildArtifact): Unit {
+    let object = if let BuildArtifact.Object = artifact { true } else { false }
+    let phase = if object { "backend" } else { "link" }
+    let output = if object { "emit native object" } else { "link native executable" }
+    let tool = if object { "object compiler" } else { "linker" }
+    match take error {
+        LinkError.UnsupportedHost => io.eprint(f"mettle: error[feature]: cannot {output} outside a Linux x86-64 host\n"),
+        LinkError.Io(error) => {
+            let reason = error.message()
+            io.eprint(f"mettle: error[{phase}]: cannot {output}: {reason}\n")
+        },
+        LinkError.Failed(status) => {
+            io.eprint(f"mettle: error[{phase}]: native {tool} failed: {status}\n")
+        }
+    }
+}
+
+fn runtime_archive(): path.PathBuf throws io.Error {
+    if let present(configured) = take env.var_os(os_str_from_text("METTLE_RUNTIME")) {
+        return path.path_from_os_str(configured.as_os_str()).to_path_buf()
+    }
+    let executable = try env.current_exe()
+    executable.parent().or_panic().join("libmettle_runtime.a")
+}
+
+fn stage_artifact(read temporary: path.Path, read output: path.Path, read bytes: [u8],
+    artifact: BuildArtifact, read clang: path.Path): bool throws io.Error {
+    let ir = temporary.join("module.ll")
+    {
+        var handle = try fs.create_new(ir)
+        try handle.write_all(bytes)
+        try handle.sync_all()
+    }
+    var verifier = process.command_text("llvm-as")
+    verifier.arg_text("--disable-output")
+    verifier.arg(ir.as_os_str())
+    if !(try verifier.status()).succeeded() {
+        io.eprint("mettle: error[backend]: LLVM rejected the generated module\n")
+        return false
+    }
+    if let BuildArtifact.Llvm = artifact {
+        try fs.rename(ir, output)
+        return true
+    }
+    let program = temporary.join("artifact")
+    let tool = match take capture find_clang(clang) {
+        success(tool) => take tool,
+        failure(error) => {
+            report_tool_error(LinkError.Io(take error), artifact)
+            return false
+        }
+    }
+    let built = if let BuildArtifact.Object = artifact {
+        capture compile_object(tool.as_path(), ir.as_path(), program.as_path())
+    } else {
+        let runtime = try runtime_archive()
+        capture link_executable(tool.as_path(), ir.as_path(), program.as_path(), runtime.as_path())
+    }
+    match take built {
+        success(_) => {},
+        failure(error) => {
+            report_tool_error(take error, artifact)
+            return false
+        }
+    }
+    try fs.rename(program, output)
+    true
+}
+
+pub parent fn create_work_directory(read directory: path.Path, read reserved: OsStr): path.PathBuf throws io.Error {
+    let pid = process.id()
+    var nonce = 0u64
+    var builder = fs.dir_builder()
+    builder.mode(448u32)
+    loop {
+        let name = format(f".mettle-llvm-{pid}-{nonce}.tmp")
+        nonce += 1u64
+        if reserved.same(os_str_from_text(name.as_text())) { continue }
+        let temporary = directory.join(name.as_text())
+        match take capture builder.create(temporary) {
+            success(_) => { return take temporary },
+            failure(error) => {
+                if error.kind().is(io.ErrorKind.AlreadyExists) { continue }
+                throw error
+            }
+        }
+    }
+}
+
+pub parent fn remove_work_directory(read directory: path.Path): Unit {
+    match take capture fs.remove_dir_all(directory) {
+        success(_) => {},
+        failure(error) => {
+            let reason = error.message()
+            io.eprint(f"mettle: warning[io]: cannot remove temporary directory: {reason}\n")
+        }
+    }
+}
+
+fn publish_artifact(read output: path.Path, read bytes: [u8], artifact: BuildArtifact,
+    read clang: path.Path): i32 throws io.Error {
+    let present(filename) = output.file_name() else {
+        io.eprint("mettle: error[io]: build output must be a file path\n")
+        return 1
+    }
+    let parent = output.parent().or_panic()
+    let directory = if parent.as_os_str().is_empty() { path.path_from_text(".") } else { parent }
+    let temporary = try create_work_directory(directory, filename)
+    let result = capture stage_artifact(temporary.as_path(), output, bytes, artifact, clang)
+    remove_work_directory(temporary.as_path())
+    match take result {
+        failure(error) => {
+            let reason = error.message()
+            io.eprint(f"mettle: error[io]: cannot verify or publish build output: {reason}\n")
+            1
+        },
+        success(published) => {
+            if published { 0 } else { 1 }
+        }
+    }
+}
+
+type DebugPositions { lines: List<usize>; continuations: List<usize> }
+
+fn debug_positions(read bytes: [u8]): DebugPositions {
+    var lines = List<usize>()
+    var continuations = List<usize>()
+    lines.push(0usize)
+    for index in 0usize..bytes.len() {
+        let byte = bytes[index]
+        let crlf = byte == b'\n' && index > 0usize && bytes[index - 1usize] == b'\r'
+        if byte == b'\r' || (byte == b'\n' && !crlf) { lines.push(index + 1usize) }
+        else if crlf || (byte & 192u8) == 128u8 { continuations.push(index) }
+    }
+    DebugPositions(take lines, take continuations)
+}
+
+fn resolve_caller_sites(read loaded: PackageSources, read spans: List<Span>): (List<List<u8>>, List<CallerSite>)? {
+    var paths = List<List<u8>>()
+    var positions = List<DebugPositions>()
+    var sites = List<CallerSite>()
+    if spans.is_empty() { return present((take paths, take sites)) }
+    for _ in 0usize..loaded.paths.len() {
+        paths.push(List<u8>())
+        positions.push(DebugPositions(List<usize>(), List<usize>()))
+    }
+    for span in spans.as_slice() {
+        let source = span.source as usize
+        if source >= loaded.paths.len() { return none }
+        let module_path = read loaded.paths[source]
+        let origins = module_path.expansion.origins.as_slice()
+        var offset = span.begin as usize
+        if !origins.is_empty() {
+            let index = origins.partition_point(fn(read origin: Origin): bool { origin.start <= offset })
+            if index == 0usize { return none }
+            let origin = origins[index - 1usize]
+            if let present(invocation) = origin.invocation {
+                if invocation.source != span.source { return none }
+                offset = invocation.begin as usize
+            } else {
+                if origin.spelling.source != span.source { return none }
+                offset = origin.spelling.begin as usize + if origin.spelling.begin == origin.spelling.end {
+                    0usize
+                } else { offset - origin.start }
+            }
+        }
+        let bytes = if origins.is_empty() { source_file(loaded.sources, source).bytes.as_slice() } else { module_path.expansion.bytes.as_slice() }
+        if offset > bytes.len() { return none }
+        if positions[source].lines.is_empty() {
+            paths[source] = module_path.source.as_os_str().as_bytes().to_vec()
+            positions[source] = debug_positions(bytes)
+        }
+        let item = read positions[source]
+        let line = item.lines.as_slice().partition_point(fn(read start: usize): bool { start <= offset })
+        let start = item.lines[line - 1usize]
+        let first = item.continuations.as_slice().partition_point(fn(read byte: usize): bool { byte < start })
+        let last = item.continuations.as_slice().partition_point(fn(read byte: usize): bool { byte < offset })
+        sites.push(CallerSite(span, line, 1usize + offset - start - (last - first)))
+    }
+    present((take paths, take sites))
+}
+
+pub parent fn build_llvm(read loaded: PackageSources, read output: path.Path, checks: OverflowChecks,
+    artifact: BuildArtifact, read clang: path.Path): i32 throws io.Error {
+    if !loaded.executable, let BuildArtifact.Executable = artifact {
+        io.eprint("mettle: error[feature]: a native library build requires --emit object or --emit llvm\n")
+        return 1
+    }
+    let verified = match take capture compile_modules(loaded.sources, loaded.mounts, loaded.executable, loaded.libraries) {
+        success(verified) => take verified,
+        failure(error) => { return try report_compile_error(loaded, error) }
+    }
+    let spans = caller_spans(verified)
+    let present((paths, sites)) = take resolve_caller_sites(loaded, spans) else {
+        io.eprint("mettle: error[internal]: cannot resolve a caller location in the original source\n")
+        return 1
+    }
+    let ir = match take capture emit_ir(verified, checks, paths, sites) {
+        success(ir) => take ir,
+        failure(_) => {
+            io.eprint("mettle: error[backend]: cannot emit the verified program as hosted LLVM IR\n")
+            return 1
+        }
+    }
+    try publish_artifact(output, ir.as_bytes(), artifact, clang)
+}

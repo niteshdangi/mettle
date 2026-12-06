@@ -1,0 +1,765 @@
+import alloc.hash_map.Map
+import alloc.vec.List
+import mettle_frontend.{ ModuleLink, SourceFile, SourceModule }
+import mettle_frontend as frontend
+import mettle_ir.{ Arithmetic, Instruction, Operation, Terminator, VerifiedProgram }
+import mettle_types.{ DataType, EffectPayload, Pointee, ProductId, Scalar }
+import super.{ LoweringError, lower }
+
+fn mounted_test_source(read bytes: [u8], index: usize): SourceModule {
+    let syntax = mettle_syntax.parse(bytes, index as u32)
+    let success(items) = capture frontend.active_items(bytes, syntax, List<alloc.string.String>()) else {
+        core.panic.panic("could not select fixture declarations")
+    }
+    SourceModule(present(SourceFile(bytes.to_vec(), take syntax, List<(u32, usize)>())),
+        index, alloc.hash_map.Map<List<u8>, ModuleLink>(), index, none, take items)
+}
+
+fn lower_mounted_test(read app: [u8], read library: [u8]): VerifiedProgram throws LoweringError {
+    var sources = List<SourceModule>()
+    sources.push(mounted_test_source(app, 0usize))
+    sources.push(mounted_test_source(library, 1usize))
+    var mounts = List<alloc.hash_map.Map<List<u8>, usize>>()
+    var dependencies = alloc.hash_map.Map<List<u8>, usize>()
+    let _ = dependencies.insert(b"dependency".to_vec(), 1usize)
+    mounts.push(take dependencies)
+    mounts.push(alloc.hash_map.Map<List<u8>, usize>())
+    let checked = match take capture frontend.check_modules(sources, mounts, true) {
+        success(checked) => checked,
+        failure(error) => { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+    }
+    try lower(sources, checked)
+}
+
+@test
+fn lower_dependent_copy_pointer_product(): Unit throws LoweringError {
+    let app = b"copy type Handle<T: unsized> { pointer: ptr<mut T> }\nfn wrap<T: unsized>(p: ptr<mut T>): Handle<T> { Handle(p) }\nfn forward<T: unsized>(p: Handle<T>): Handle<T> { p }\nfn thin(p: Handle<u8>): Handle<u8> { forward<u8>(p) }\nfn wide(mut bytes: [u8]): i32 { let wrapped: Handle<[u8]> = wrap<[u8]>((mut bytes) as ptr<mut [u8]>); let returned = forward<[u8]>(wrapped); let view = unsafe { read *returned.pointer }; if view.len() == 2usize && view[1usize] == 22u8 { 0 } else { 1 } }\nfn main(): i32 { var bytes = [20u8, 22u8]; wide(mut bytes) }"
+    let verified = try lower_mounted_test(app, b"")
+    let unit = read verified.program().modules[0usize]
+    let DataType.Product(thin) = unit.functions[0usize].result else { core.panic.panic("expected nominal thin wrapper") }
+    let wide_pointer = DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut)
+    var wide: ProductId? = none
+    for function in unit.functions.as_slice() {
+        if let DataType.Product(id) = function.result, function.parameters.len() == 1usize,
+            function.parameters[0usize].is(DataType.Product(id)),
+            let present(product) = unit.products[id.index].as_view(), product.fields[0usize].is(wide_pointer) {
+            wide = present(id)
+        }
+    }
+    assert(!wide.or_panic().is(thin), "thin and wide wrapper specializations must remain nominally distinct")
+}
+
+@test
+fn lower_dependent_byte_slice_pointer(): Unit throws LoweringError {
+    let app = b"fn forward<T: unsized>(p: ptr<mut T>): ptr<mut T> { p }\nfn thin(p: ptr<mut u8>): ptr<mut u8> { forward<u8>(p) }\nfn inspect(mut bytes: [u8]): i32 { let p = forward<[u8]>((mut bytes) as ptr<mut [u8]>); let length = unsafe { (read *p).len() }; let view = unsafe { read *p }; if length == 2usize && view[1usize] == 22u8 { 0 } else { 1 } }\nfn main(): i32 { var bytes = [20u8, 22u8]; inspect(mut bytes) }"
+    let verified = try lower_mounted_test(app, b"")
+    let mut_bytes = DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut)
+    let mut_byte = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
+    var thin = 0usize
+    var wide = false
+    let functions = read verified.program().modules[0usize].functions
+    for function in functions.as_slice() {
+        if function.parameters.len() == 1usize {
+            if function.result.is(mut_byte) && function.parameters[0usize].is(mut_byte) { thin += 1usize }
+            if function.result.is(mut_bytes) && function.parameters[0usize].is(mut_bytes) { wide = true }
+        }
+    }
+    assert(thin == 2usize && wide, "missing a verified raw-pointer specialization")
+    let inspect = read functions[1usize]
+    var forwarded = false
+    for block in inspect.blocks.as_slice() {
+        for instruction in block.instructions.as_slice() {
+            match read instruction.operation {
+                Operation.RawToByteSlice(value) => {
+                    if value >= block.parameters.len() {
+                        match read block.instructions[value - block.parameters.len()].operation {
+                            Operation.Call(target, _) => {
+                                if target.module_index == 0usize && functions[target.index].result.is(mut_bytes) { forwarded = true }
+                            },
+                            _ => {}
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    assert(forwarded, "the returned raw slice must feed the dereference")
+}
+
+@test
+fn lower_concrete_specialized_destructor(): Unit throws LoweringError {
+    let verified = try lower_mounted_test(
+        b"import dependency.Guard32\nfn dispose(take guard: Guard32): Unit { let _ = take guard }\nfn main(): i32 { 42 }",
+        b"pub type Guard<T> { value: T; drop { self.value = 42 } }\npub alias Guard32 = Guard<i32>")
+    let program = verified.program()
+    let user = read program.modules[0usize].functions[0usize]
+    let DataType.Product(product) = user.parameters[0usize] else { core.panic.panic("expected an owned specialized parameter") }
+    let specialized = mettle_ir.product(program, product).or_panic()
+    let destructor_id = specialized.destructor
+    let destructor = destructor_id.or_panic()
+    assert(destructor.module_index == product.module_index && !specialized.copyable,
+        "specialization must retain its owned destructor from the declaring module")
+    for block in user.blocks.as_slice() {
+        for instruction in block.instructions.as_slice() {
+            if let Operation.DropOwned(_) = instruction.operation { return }
+        }
+    }
+    core.panic.panic("owned specialized argument was not dropped")
+}
+
+@test
+fn reject_symbolic_specialized_destructor(): Unit {
+    let prefix = b"copy type T {}\ntype Guard<T> { value: T; drop { let _ = core.mem.size_of<T>() } }\n"
+    let mounts = alloc.vec.from_array([Map<List<u8>, usize>()])
+    let cases = [
+        (b"type LayoutOnly { guard: Guard<i32> }".to_vec(), true),
+        (b"fn consume(take guard: Guard<i32>): Unit { let _ = take guard }".to_vec(), false)
+    ]
+    for (suffix, layout_only) in cases {
+        var source = prefix.to_vec()
+        source.extend_from_slice(suffix.as_slice())
+        let sources = alloc.vec.from_array([mounted_test_source(source.as_slice(), 0usize)])
+        let result = take capture frontend.check_modules(sources, mounts, false)
+        if layout_only {
+            if let failure(error) = take result { core.panic.panic(error.message) }
+        } else {
+            let failure(error) = take result else {
+                core.panic.panic("resolved the destructor's type parameter as a module type")
+            }
+            let frontend.CheckPhase.Feature = error.phase else { core.panic.panic(error.message) }
+        }
+    }
+}
+
+@test
+fn specialized_destructor_cannot_escape_place_authority(): Unit {
+    let cases = [
+        ("type Guard<T> { value: T; drop { self.value = 42 } }\nfn bad(read guard: Guard<i32>): Unit { guard.value = 0 }",
+            "cannot write through a read parameter"),
+        ("type Guard<T> { value: T; drop { let _ = take self } }\nfn consume(take guard: Guard<i32>): Unit { let _ = take guard }",
+            "cannot move from a borrowed place")
+    ]
+    let mounts = alloc.vec.from_array([Map<List<u8>, usize>()])
+    for (source, message) in cases {
+        let sources = alloc.vec.from_array([mounted_test_source(source.as_bytes(), 0usize)])
+        let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
+            core.panic.panic("accepted an operation outside the specialized owner's place authority")
+        }
+        let frontend.CheckPhase.Ownership = error.phase else { core.panic.panic(error.message) }
+        assert(error.message == message, "unexpected ownership diagnostic")
+    }
+}
+
+@test
+fn forward_nominal_raw_pointer(): Unit throws LoweringError {
+    let verified = try lower_mounted_test(
+        b"import dependency.Bucket\nfn pass(p: ptr<mut Bucket<u8>>): ptr<mut Bucket<u8>> { p }\nfn bytes(p: ptr<mut Bucket<u8>>): ptr<mut u8> { let q = pass(p); q.cast<u8>() }\nfn main(): i32 { 42 }",
+        b"pub copy type Bucket<T> { value: T }")
+    let program = verified.program()
+    let output = program.modules[0usize].functions[0usize].result
+    let DataType.Pointer(pointer) = output else { core.panic.panic("expected a raw pointer return") }
+    let Pointee.Product(id) = pointer.pointee else { core.panic.panic("nominal pointee was erased") }
+    assert(id.module_index == 1usize, "pointer must retain its defining module")
+}
+
+@test
+fn lower_nominal_pointer_fields(): Unit throws LoweringError {
+    let verified = try lower_mounted_test(
+        b"import dependency.Node\nimport dependency.Guard32\nfn round_trip(p: ptr<mut Node>): ptr<mut Node> { let link = Node(p); link.next }\nfn dispose(take guard: Guard32): Unit { let _ = take guard }\nfn main(): i32 { 42 }",
+        b"pub copy type Node { pub next: ptr<mut Node> }\npub copy type Target<T> { value: T }\npub type Guard<A> { pointer: ptr<mut A>; drop { let _ = self.pointer } }\npub alias Guard32 = Guard<Target<i32>>")
+    let program = verified.program()
+    let function = read program.modules[0usize].functions[0usize]
+    let DataType.Pointer(pointer) = function.result else { core.panic.panic("expected a pointer result") }
+    let Pointee.Product(node) = pointer.pointee else { core.panic.panic("expected a nominal pointee") }
+    let layout = mettle_ir.product(program, node).or_panic()
+    let exact = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Product(node)))
+    assert(node.module_index == 1usize && layout.fields[0usize].is(exact) &&
+        function.parameters[0usize].is(exact) && function.result.is(exact),
+        "recursive pointer must retain exact access and pointee in storage and transport")
+    let DataType.Product(guard) = program.modules[0usize].functions[1usize].parameters[0usize] else {
+        core.panic.panic("expected a specialized owner")
+    }
+    assert(mettle_ir.product(program, guard).or_panic().destructor.is_present(),
+        "pointer storage must not discard the specialized owner's destructor")
+}
+
+@test
+fn nominal_pointer_field_rejects_mismatches(): Unit {
+    let prefix = "copy type Target<T> { value: T }\nalias Unsigned = Target<u32>\ncopy type Slot { pointer: ptr<mut Unsigned> }\n"
+    let cases = [
+        ("fn wrong(p: ptr<mut Target<i32>>): Slot { Slot(p) }", "value does not match the expected raw pointer type"),
+        ("fn wrong(p: ptr<read Target<u32>>): Slot { Slot(p) }", "value does not match the expected raw pointer type"),
+        ("fn wrong(slot: Slot): ptr<read Target<u32>> { slot.pointer }", "function body does not match its declared result type")
+    ]
+    let mounts = alloc.vec.from_array([Map<List<u8>, usize>()])
+    for (suffix, message) in cases {
+        var source = prefix.as_bytes().to_vec()
+        source.extend_from_slice(suffix.as_bytes())
+        let sources = alloc.vec.from_array([mounted_test_source(source.as_slice(), 0usize)])
+        let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
+            core.panic.panic("accepted a pointer field with mismatched pointee or access")
+        }
+        let frontend.CheckPhase.Type = error.phase else { core.panic.panic(error.message) }
+        if error.message != message { core.panic.panic(error.message) }
+    }
+}
+
+@test
+fn unsupported_pointer_pointee_keeps_products_layout_only(): Unit throws LoweringError {
+    let verified = try lower_mounted_test(
+        b"@layout(C)\ncopy type Foreign { value: u32 }\ncopy type Link { payload: ptr<mut Foreign>; next: ptr<mut Node> }\ncopy type Node { link: Link }\ncopy type Root { next: ptr<mut Node> }\nfn main(): i32 { core.mem.size_of<Root>() as i32 }",
+        b"")
+    let program = verified.program()
+    assert(mettle_ir.product(program, mettle_types.ProductId(0usize, 3usize)).is_none(),
+        "a transitively unsupported pointee must not materialize its containers")
+}
+
+@test
+fn lower_throwing_copy_tuple(): Unit throws LoweringError {
+    let verified = try lower_mounted_test(
+        b"import dependency.{Layout, Pair, extent}\nfn readback(fail: bool): i32 throws i32 { let pair: Pair = try extent<u8>(fail); (pair.0.size + pair.1) as i32 }\nfn main(): i32 { 0 }",
+        b"pub copy type Layout { pub size: usize }\npub alias Pair = (Layout, usize)\npub fn extent<T>(fail: bool): (Layout, usize) throws i32 { if fail { throw 7i32 } else { (Layout(16usize), 26usize) } }")
+    let program = verified.program()
+    let DataType.Product(product) = program.modules[1usize].functions[0usize].result else {
+        core.panic.panic("expected a structural tuple result")
+    }
+    let tuple = mettle_ir.product(program, product).or_panic()
+    let DataType.Product(layout) = tuple.fields[0usize] else { core.panic.panic("lost the nominal tuple element") }
+    assert(layout.module_index == 1usize && tuple.copyable && tuple.fields[1usize].is(DataType.Scalar(Scalar.Usize)),
+        "throwing specialization must preserve ordered element identities")
+    let mounts = alloc.vec.from_array([Map<List<u8>, usize>()])
+    let source = b"copy type Layout { size: usize }\ncopy type Other { size: usize }\nfn wrong<T>(): (Layout, usize) throws i32 { (Other(16usize), 26usize) }"
+    let sources = alloc.vec.from_array([mounted_test_source(source, 0usize)])
+    let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
+        core.panic.panic("accepted a different nominal tuple element")
+    }
+    let frontend.CheckPhase.Type = error.phase else { core.panic.panic(error.message) }
+    assert(error.message == "expression does not match the generic signature", "unexpected tuple element diagnostic")
+}
+
+@test
+fn lower_copy_tuple_patterns(): Unit throws LoweringError {
+    let app = """
+        import dependency.extent
+        fn relay<T>(flag: bool): usize throws i32 {
+            let result = capture extent<T>(flag)
+            match take result {
+                success((_, offset)) => offset,
+                failure(error) => throw error
+            }
+        }
+        fn readback(flag: bool): usize throws i32 {
+            let (layout, offset) = try extent<bool>(flag)
+            layout.size + offset
+        }
+        fn observed(flag: bool): usize {
+            let result = capture relay<bool>(flag)
+            match take result { success(value) => value, failure(error) => error as usize }
+        }
+        fn main(): i32 {
+            let result = capture readback(true)
+            let total = match take result { success(value) => value, failure(_) => 0usize }
+            if total == 42usize && observed(true) == 26usize && observed(false) == 7usize { 0 } else { 1 }
+        }
+        """
+    let library = """
+        pub copy type Layout { pub size: usize }
+        pub fn extent<T>(flag: bool): (Layout, usize) throws i32 {
+            if flag { (Layout(16usize), 26usize) } else { throw 7i32 }
+        }
+        """
+    let verified = try lower_mounted_test(app.as_bytes(), library.as_bytes())
+    let program = verified.program()
+    var pattern = false
+    for function in program.modules[0usize].functions.as_slice() {
+        for block in function.blocks.as_slice() {
+            match read block.terminator {
+                Terminator.SwitchOutcome(outcome, _, succeeded, _) => {
+                    if let EffectPayload.Product(tuple) = outcome.ok {
+                        for instruction in function.blocks[succeeded.block].instructions.as_slice() {
+                            if let Operation.Project(product, field, _) = instruction.operation, tuple.is(product) {
+                                assert(field == 1usize, "tuple pattern projected the wildcard element")
+                                pattern = true
+                            }
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    assert(pattern, "outcome success did not project the tuple binding")
+    let prefix = "copy type Layout { size: usize }\nfn extent(): (Layout, usize) { (Layout(16usize), 26usize) }\n"
+    let cases = [
+        ("fn inspect(): usize { let (layout, missing, _) = extent(); missing }", "pattern length does not match"),
+        ("fn inspect(): usize { let (duplicate, duplicate) = extent(); 0usize }", "duplicate tuple pattern binding")
+    ]
+    let mounts = alloc.vec.from_array([Map<List<u8>, usize>()])
+    for (suffix, message) in cases {
+        var source = prefix.as_bytes().to_vec()
+        source.extend_from_slice(suffix.as_bytes())
+        let sources = alloc.vec.from_array([mounted_test_source(source.as_slice(), 0usize)])
+        let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
+            core.panic.panic("accepted an invalid tuple pattern")
+        }
+        if error.message != message { core.panic.panic(error.message) }
+    }
+}
+
+@test
+fn lower_dependent_owned_result(): Unit throws LoweringError {
+    let verified = try lower_mounted_test(
+        b"import dependency.{Allocator, Guard, Layout, make}\ncopy type Global {}\nextend Global implements Allocator { fn marker(): i32 { 0 } }\nfn consume(p: ptr<mut u8>, layout: Layout, allocator: ptr<mut Global>): Unit { let guard = unsafe { make(p, layout, { let saved = allocator; saved }) }; let _ = take guard }\nfn dispose(take guard: Guard<Global>): Unit { let _ = take guard }\nfn main(): i32 { 42 }",
+        b"pub interface Allocator { fn marker(): i32; }\npub copy type Layout { size: usize }\npub type Guard<A: Allocator> { p: ptr<mut u8>; layout: Layout; a: ptr<mut A>; drop { let _ = self.a } }\npub unsafe const fn make<A: Allocator>(p: ptr<mut u8>, layout: Layout, a: ptr<mut A>): Guard<A> { Guard(p, layout, a) }")
+    let program = verified.program()
+    let consumer = read program.modules[0usize].functions[0usize]
+    let expected = program.modules[0usize].functions[1usize].parameters[0usize]
+    let DataType.Product(product) = expected else { core.panic.panic("expected a concrete owner result") }
+    let owner = mettle_ir.product(program, product).or_panic()
+    assert(!owner.copyable && owner.destructor.is_present(), "dependent result must retain its destructor")
+    var constructed = false
+    for function in program.modules[1usize].functions.as_slice() {
+        if !function.result.is(expected) { continue }
+        for block in function.blocks.as_slice() {
+            for instruction in block.instructions.as_slice() {
+                if let Operation.Construct(id, _) = instruction.operation, id.is(product) { constructed = true }
+            }
+        }
+    }
+    assert(constructed, "specialization must construct the exact concrete result")
+    for block in consumer.blocks.as_slice() {
+        for instruction in block.instructions.as_slice() {
+            if let Operation.DropOwned(_) = instruction.operation { return }
+        }
+    }
+    core.panic.panic("the returned owner was not dropped by the caller")
+}
+
+@test
+fn lower_effectful_dependent_owned_result(): Unit throws LoweringError {
+    let app = """
+        copy type Global {}
+        type Guard<A> { pointer: ptr<mut A>; drop {} }
+
+        fn make<A>(fail: bool, pointer: ptr<mut A>): Guard<A> throws i32 {
+            if fail { throw 7 } else { Guard(pointer) }
+        }
+
+        fn relay(fail: bool, pointer: ptr<mut Global>): Unit throws i32 {
+            let guard = try make<Global>(fail, pointer)
+            ()
+        }
+
+        fn register(take guard: Guard<Global>): Unit { let _ = take guard }
+        fn main(): i32 { 0 }
+        """
+    let verified = try lower_mounted_test(app.as_bytes(), b"")
+    let program = verified.program()
+    let relay = read program.modules[0usize].functions[0usize]
+    let expected = program.modules[0usize].functions[1usize].parameters[0usize]
+    let (target, root) = match read relay.blocks[0usize].terminator {
+        Terminator.Invoke(mettle_ir.InvokeTarget.DirectOwned(target, present(root), none), _, _, _, _) => (target, root),
+        _ => core.panic.panic("the owned success edge was not rooted")
+    }
+    let instance = read program.modules[target.module_index].functions[target.index]
+    let present(error) = instance.error else { core.panic.panic("expected a typed failure") }
+    assert(instance.result.is(expected) && error.is_scalar(Scalar.I32),
+        "specialization must retain the exact owned result and typed failure")
+    assert(relay.owned[root].value_type.is(expected), "the success edge rooted the wrong application")
+    for block in relay.blocks.as_slice() {
+        for instruction in block.instructions.as_slice() {
+            if let Operation.DropOwned(dropped) = instruction.operation, dropped == root { return }
+        }
+    }
+    core.panic.panic("the returned owner was not dropped by the caller")
+}
+
+@test
+fn dependent_owned_result_checks_constructor_access(): Unit {
+    let source = b"type Guard<A> { pointer: ptr<mut A>; drop {} }\nunsafe const fn wrong<A>(p: ptr<read A>): Guard<A> { Guard(p) }"
+    let mounts = alloc.vec.from_array([Map<List<u8>, usize>()])
+    let sources = alloc.vec.from_array([mounted_test_source(source, 0usize)])
+    let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
+        core.panic.panic("accepted a readonly pointer for a mutable dependent field")
+    }
+    let frontend.CheckPhase.Type = error.phase else { core.panic.panic(error.message) }
+    assert(error.message == "expression does not match the generic signature", "unexpected constructor mismatch diagnostic")
+}
+
+@test
+fn dependent_owned_result_requires_existing_application(): Unit {
+    let source = b"copy type Global {}\ntype Guard<A> { pointer: ptr<mut A>; drop {} }\nunsafe const fn make<A>(p: ptr<mut A>): Guard<A> { Guard(p) }\nfn consume(p: ptr<mut Global>): Unit { let guard = unsafe { make(p) }; let _ = take guard }"
+    let mounts = alloc.vec.from_array([Map<List<u8>, usize>()])
+    let sources = alloc.vec.from_array([mounted_test_source(source, 0usize)])
+    let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
+        core.panic.panic("admitted a dependent owner without a concrete layout or destructor")
+    }
+    let frontend.CheckPhase.Feature = error.phase else { core.panic.panic(error.message) }
+    assert(error.message == "dependent owned result requires an existing concrete product application",
+        "unexpected diagnostic for a missing dependent application")
+}
+
+@test
+fn dependent_owned_result_pointer_inference_checks_access_identity_and_bound(): Unit {
+    let prefix = "interface Allocator { fn marker(): i32; }\ncopy type Global {}\ncopy type Other {}\ncopy type Unbound {}\nextend Global implements Allocator { fn marker(): i32 { 0 } }\nextend Other implements Allocator { fn marker(): i32 { 0 } }\ntype Guard<A: Allocator> { pointer: ptr<mut A>; drop {} }\nunsafe const fn make<A: Allocator>(p: ptr<mut A>, again: ptr<mut A>): Guard<A> { Guard(p) }\nfn dispose(take guard: Guard<Global>): Unit { let _ = take guard }\n"
+    let cases = [
+        ("fn consume(p: ptr<read Global>, q: ptr<mut Global>): Unit { let _ = unsafe { make(p, q) } }",
+            "argument does not match the parameter type"),
+        ("fn consume(p: ptr<mut Global>, q: ptr<mut Other>): Unit { let _ = unsafe { make(p, q) } }",
+            "conflicting inferred generic arguments"),
+        ("fn consume(p: ptr<mut Unbound>): Unit { let _ = unsafe { make(p, p) } }",
+            "type does not implement this interface")
+    ]
+    let mounts = alloc.vec.from_array([Map<List<u8>, usize>()])
+    for (suffix, message) in cases {
+        var source = prefix.as_bytes().to_vec()
+        source.extend_from_slice(suffix.as_bytes())
+        let sources = alloc.vec.from_array([mounted_test_source(source.as_slice(), 0usize)])
+        let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
+            core.panic.panic("accepted an invalid dependent owner inference")
+        }
+        let frontend.CheckPhase.Type = error.phase else { core.panic.panic(error.message) }
+        if error.message != message { core.panic.panic(error.message) }
+    }
+}
+
+@test
+fn lower_dependent_owned_parameter(): Unit throws LoweringError {
+    let verified = try lower_mounted_test(
+        b"import dependency.{Allocator, Guard, consume}\ncopy type Global {}\nextend Global implements Allocator { fn marker(): i32 { 0 } }\nfn run(take guard: Guard<Global>): Unit { consume<Global>(take guard) }\nfn main(): i32 { 0 }",
+        """
+        pub interface Allocator { fn marker(): i32; }
+        pub type Guard<A: Allocator> { pointer: ptr<mut A>; drop {} }
+        pub fn consume<A: Allocator>(take guard: Guard<A>): Unit { () }
+        type Wrapper<A: Allocator> { guard: Guard<A> }
+        fn consume_wrapper<A: Allocator>(take wrapper: Wrapper<A>): Unit { () }
+        """.as_bytes())
+    let program = verified.program()
+    let caller = read program.modules[0usize].functions[0usize]
+    let expected = caller.parameters[0usize]
+    for block in caller.blocks.as_slice() {
+        for instruction in block.instructions.as_slice() {
+            match read instruction.operation {
+                Operation.Call(target, _) => {
+                    if target.module_index != 1usize { continue }
+                    let callee = read program.modules[target.module_index].functions[target.index]
+                    assert(callee.parameters[0usize].is(expected), "callee must take the same concrete owner")
+                    for block in callee.blocks.as_slice() {
+                        for instruction in block.instructions.as_slice() {
+                            if let Operation.DropOwned(root) = instruction.operation {
+                                assert(callee.owned[root].value_type.is(expected), "callee dropped the wrong concrete owner")
+                                return
+                            }
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    core.panic.panic("the specialized callee did not take and drop the owner")
+}
+
+@test
+fn dependent_owned_parameter_rejects_wrong_application(): Unit {
+    let source = b"copy type Global {}\ncopy type Other {}\ntype Guard<A> { pointer: ptr<mut A>; drop {} }\nfn consume<A>(take guard: Guard<A>): Unit { () }\nfn register(take guard: Guard<Global>): Unit { let _ = take guard }\nfn run(take guard: Guard<Other>): Unit { consume<Global>(take guard) }"
+    let mounts = alloc.vec.from_array([Map<List<u8>, usize>()])
+    let sources = alloc.vec.from_array([mounted_test_source(source, 0usize)])
+    let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
+        core.panic.panic("admitted a different concrete application at a consuming parameter")
+    }
+    let frontend.CheckPhase.Type = error.phase else { core.panic.panic(error.message) }
+    if error.message != "argument does not match the parameter type" { core.panic.panic(error.message) }
+}
+
+@test
+fn lower_destructor_raw_witness_call(): Unit throws LoweringError {
+    let verified = try lower_mounted_test(
+        b"import dependency.{Global, Guard, Layout, make}\nfn dispose(p: ptr<mut u8>, layout: Layout, allocator: ptr<mut Global>): Unit { let guard = unsafe { make<Global>(p, layout, allocator) }; let _ = take guard }\nfn register(take guard: Guard<Global>): Unit { let _ = take guard }\nfn main(): i32 { 42 }",
+        b"pub copy type Layout { size: usize }\npub unsafe interface Allocator { mut unsafe fn deallocate(p: ptr<mut u8>, layout: Layout): Unit; }\npub copy type Global { count: usize }\nunsafe extend Global implements Allocator { mut unsafe fn deallocate(p: ptr<mut u8>, layout: Layout): Unit { self.count = layout.size } }\npub type Guard<A: Allocator> { p: ptr<mut u8>; layout: Layout; a: ptr<mut A>; drop { if self.layout.size != 0usize { unsafe { (*self.a).deallocate(self.p, self.layout) } } } }\npub unsafe const fn make<A: Allocator>(p: ptr<mut u8>, layout: Layout, a: ptr<mut A>): Guard<A> { Guard(p, layout, a) }")
+    let program = verified.program()
+    let DataType.Product(guard) = program.modules[0usize].functions[1usize].parameters[0usize] else {
+        core.panic.panic("expected a specialized owner")
+    }
+    let product = mettle_ir.product(program, guard).or_panic()
+    let present(destructor_id) = product.destructor else { core.panic.panic("expected a registered destructor") }
+    let destructor = read program.modules[destructor_id.module_index].functions[destructor_id.index]
+    for block in destructor.blocks.as_slice() {
+        for instruction in block.instructions.as_slice() {
+            match read instruction.operation {
+                Operation.RawWitnessCall(target, field, arguments) => {
+                    let witness = read program.modules[target.module_index].functions[target.index]
+                    let DataType.ProductPlace(allocator) = witness.parameters[0usize] else {
+                        core.panic.panic("expected a mutable witness receiver")
+                    }
+                    assert(field == 2usize && arguments.len() == 3usize && witness.unsafe_call &&
+                        product.fields[field].is(DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Product(allocator)))),
+                        "destructor did not select the exact unsafe allocator witness")
+                    match read block.instructions[arguments[0usize] - block.parameters.len()].operation {
+                        Operation.LoadField(_, 2usize, _) => { return },
+                        _ => core.panic.panic("raw witness receiver must be loaded from the owner field")
+                    }
+                },
+                _ => {}
+                }
+        }
+    }
+    core.panic.panic("expected a checked raw witness call in the specialized destructor")
+}
+
+@test
+fn raw_witness_receiver_requires_explicit_unsafe_and_mutability(): Unit {
+    let prefix = "unsafe interface Allocator { mut unsafe fn release(): Unit; }\ncopy type Global {}\nunsafe extend Global implements Allocator { mut unsafe fn release(): Unit {} }\n"
+    let cases = [
+        ("type Guard<A: Allocator> { a: ptr<mut A>; drop { (*self.a).release() } }\nfn dispose(take guard: Guard<Global>): Unit { let _ = take guard }",
+            frontend.CheckPhase.Unsafe, "operation requires an unsafe block or unsafe function"),
+        ("type Guard<A: Allocator> { a: ptr<read A>; drop { unsafe { (*self.a).release() } } }\nfn dispose(take guard: Guard<Global>): Unit { let _ = take guard }",
+            frontend.CheckPhase.Type, "raw witness receiver requires an exact mutable nominal pointer")
+    ]
+    let mounts = alloc.vec.from_array([Map<List<u8>, usize>()])
+    for (suffix, phase, message) in cases {
+        var source = prefix.as_bytes().to_vec()
+        source.extend_from_slice(suffix.as_bytes())
+        let sources = alloc.vec.from_array([mounted_test_source(source.as_slice(), 0usize)])
+        let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
+            core.panic.panic("accepted a raw witness call without checked mutable authority")
+        }
+        if error.phase as u32 != phase as u32 || error.message != message { core.panic.panic(error.message) }
+    }
+}
+
+@test
+fn readonly_enum_field_match_keeps_owned_payloads_borrowed(): Unit throws LoweringError {
+    let verified = try lower_mounted_test(
+        """
+        type Payload { code: i32 }
+        enum Operation { Idle; Number(i32); Keep(Payload); Spare(Payload) }
+        type Instruction { operation: Operation }
+        fn code(read payload: Payload): i32 { payload.code }
+        fn inspect(read instruction: Instruction): i32 {
+            match read instruction.operation {
+                Operation.Keep(payload) => {
+                    var total = 0
+                    while total < 2 { total = total + 1; }
+                    if total == 2 { code(read payload) } else { 0 }
+                },
+                Operation.Number(number) => number,
+                Operation.Spare(_) | Operation.Idle => 0
+            }
+        }
+        fn main(): i32 { 0 }
+        """.as_bytes(), b"")
+    let function = read verified.program().modules[0usize].functions[1usize]
+    for block in function.blocks.as_slice() {
+        if let Terminator.BranchReadVariant(_, 2usize, _, yes, _) = block.terminator {
+            let DataType.ReadProductPlace(_) = function.blocks[yes.block].parameters[0usize] else {
+                core.panic.panic("readonly match copied an owned payload")
+            }
+            return
+        }
+    }
+    core.panic.panic("missing checked readonly variant branch")
+}
+
+@test
+fn owned_direct_effects_and_consuming_outcome_lower_together(): Unit throws LoweringError {
+    let app = """
+        type Value { value: i32 }
+        type Problem { code: i32 }
+
+        fn leaf(fail: bool): Value throws Problem {
+            if fail { throw Problem(99) }
+            Value(42)
+        }
+
+        fn relay(take input: Outcome<Value, Problem>): Value throws Problem {
+            match take input {
+                success(value) => { return take value },
+                failure(error) => { throw take error }
+            }
+        }
+
+        fn via(fail: bool): Value throws Problem {
+            let pending = capture leaf(fail)
+            try relay(take pending)
+        }
+
+        fn main(): i32 {
+            let pending = capture via(false)
+            match take pending {
+                success(value) => value.value,
+                failure(error) => error.code
+            }
+        }
+        """
+    let checked = try lower_mounted_test(app.as_bytes(), "".as_bytes())
+    let program = checked.program()
+    let relay = read program.modules[0usize].functions[1usize]
+    let via = read program.modules[0usize].functions[2usize]
+    match read relay.blocks[0usize].terminator {
+        Terminator.SwitchOwnedOutcome(_, _, present(_), present(_), _, _) => {},
+        _ => core.panic.panic("consuming match did not root its owned arms")
+    }
+    match read via.blocks[0usize].terminator {
+        Terminator.Invoke(mettle_ir.InvokeTarget.DirectOwned(_, present(_), present(_)), _, _, _, _) => {},
+        _ => core.panic.panic("propagation did not root its owned result")
+    }
+}
+
+@test
+fn owned_optional_flows_through_effects_and_consuming_match(): Unit throws LoweringError {
+    let app = """
+        type Value { value: i32 }
+
+        fn leaf(absent: bool): Value? throws i32 {
+            if absent { return none }
+            present(Value(42))
+        }
+
+        fn relay(absent: bool): Value? throws i32 { try leaf(absent) }
+
+        fn main(): i32 {
+            let result = capture relay(false)
+            match take result {
+                success(value) => match take value {
+                    present(payload) => payload.value,
+                    none => 17
+                },
+                failure(code) => code
+            }
+        }
+        """
+    let verified = try lower_mounted_test(app.as_bytes(), "".as_bytes())
+    let program = verified.program()
+    let relay = read program.modules[0usize].functions[1usize]
+    let main = read program.modules[0usize].functions[2usize]
+    match read relay.blocks[0usize].terminator {
+        Terminator.Invoke(mettle_ir.InvokeTarget.DirectOwned(_, present(_), none), _, _, _, _) => {},
+        _ => core.panic.panic("Optional success must be rooted; Copy error must not be rooted")
+    }
+    for block in main.blocks.as_slice() {
+        match read block.terminator {
+            Terminator.SwitchOwnedOptional(_, _, _, _, _) => { return },
+            _ => {}
+        }
+    }
+    core.panic.panic("consuming Optional match did not transfer from a root")
+}
+
+@test
+fn cross_module_scalar_call(): Unit throws LoweringError {
+    let verified = try lower_mounted_test(
+        "fn main(): i32 { dependency.double(21) - 42 }".as_bytes(),
+        "pub fn double(n: i32): i32 { n * 2 }".as_bytes())
+    let program = verified.program()
+    let main = read program.modules[0].functions[0].blocks[0]
+    let returned = match read main.terminator {
+        Terminator.Return(value) => value,
+        _ => core.panic.panic("expected a direct return")
+    }
+
+    let (call, right) = match read main.instructions[returned].operation {
+        Operation.Arithmetic(Arithmetic.Subtract, Scalar.I32, call, right) => (call, right),
+        _ => core.panic.panic("expected subtraction at the return")
+    }
+    match read main.instructions[right].operation {
+        Operation.Integer(Scalar.I32, 42) => (),
+        _ => core.panic.panic("expected integer right operand 42")
+    }
+    let argument = match read main.instructions[call].operation {
+        Operation.Call(target, operands) => {
+            assert(target.module_index == 1 && target.index == 0, "call lost its module identity")
+            assert(operands.len() == 1, "incorrect argument count")
+            operands[0]
+        },
+        _ => core.panic.panic("expected a resolved call")
+    }
+    match read main.instructions[argument].operation {
+        Operation.Integer(Scalar.I32, 21) => (),
+        _ => core.panic.panic("expected integer argument 21")
+    }
+}
+
+@test
+fn required_scalar_constants_lower_as_values(): Unit throws LoweringError {
+    let verified = try lower_mounted_test(
+        """
+        import dependency.{ SOURCE_BYTES as LIMIT }
+        const ENTRY_RECORD_BYTES: usize = ENTRY_BODY_BYTES + 64
+        const ENTRY_BODY_BYTES: usize = ENTRY_DIGEST_END + 8
+        const ENTRY_DIGEST_END: usize = 65
+        const ENTRY_VERSION: u8 = 1
+        const FITS: bool = ENTRY_RECORD_BYTES < LIMIT && ENTRY_VERSION == 1
+        const SKIPS: bool = (FITS ^ false) || (1 / 0 == 0)
+        const LOW: i64 = -(9223372036854775808)
+        const MASK: i64 = !(LOW >> 63u32)
+        const WIDTH: usize = core.mem.size_of<u16>() + core.mem.align_of<u16>()
+        const WIDE: u16 = !0u16
+        fn main(): i32 { MASK as i32 }
+        fn limit(): usize { dependency.SOURCE_BYTES }
+        fn record_bytes(): usize { ENTRY_RECORD_BYTES }
+        fn enabled(): bool { SKIPS }
+        fn shadow(): u8 { let ENTRY_VERSION = 7; ENTRY_VERSION }
+        fn width(): usize { WIDTH }
+        fn wide(): u16 { WIDE }
+        """.as_bytes(),
+        "pub const SOURCE_BYTES: usize = 4294967295usize".as_bytes())
+    let program = verified.program()
+    let functions = read program.modules[0].functions
+    for index in 0usize..7usize {
+        let block = read functions[index].blocks[0]
+        let value = match read block.terminator {
+            Terminator.Return(value) => value,
+            _ => panic("expected a direct return")
+        }
+        let instruction = if index == 0usize {
+            match read block.instructions[value].operation {
+                Operation.Cast(Scalar.I64, Scalar.I32, operand) => operand,
+                _ => panic("expected a signed integer cast")
+            }
+        } else { value }
+        let correct = match read block.instructions[instruction].operation {
+            Operation.Integer(Scalar.I64, 0) => index == 0usize,
+            Operation.Integer(Scalar.Usize, 4294967295) => index == 1usize,
+            Operation.Integer(Scalar.Usize, 137) => index == 2usize,
+            Operation.Boolean(true) => index == 3usize,
+            Operation.Integer(Scalar.U8, 7) => index == 4usize,
+            Operation.Integer(Scalar.Usize, 4) => index == 5usize,
+            Operation.Integer(Scalar.U16, 65535) => index == 6usize,
+            _ => false
+        }
+        assert(correct, "incorrect lowered constant or local shadow value")
+    }
+}
+
+@test
+fn owned_defaults_survive_invoke_and_drop_on_both_edges(): Unit throws LoweringError {
+    let app = """
+        copy type Record { value: i32 }
+        fn dispose(mut record: Record): Unit { record.value = 0 }
+        fn defaulted(read first: Record = Record(20), read second: Record = Record(first.value + 22)): i32 throws u8 {
+            if second.value == first.value { throw 1u8 }
+            second.value
+        }
+        fn plain(read record: Record = Record(42)): i32 { record.value }
+        fn propagate(): i32 throws u8 { try defaulted() }
+        fn main(): i32 {
+            match (capture propagate()) {
+                success(value) => value + plain(),
+                failure(_) => 0
+            }
+        }
+        """
+    let sources = alloc.vec.from_array([mounted_test_source(app.as_bytes(), 0usize)])
+    let mounts = alloc.vec.from_array([Map<List<u8>, usize>()])
+    var checked = match take capture frontend.check_modules(sources, mounts, true) {
+        success(checked) => checked,
+        failure(error) => core.panic.panic(error.message)
+    }
+    checked[0usize].products[0usize].copyable = false
+    checked[0usize].products[0usize].destructor = present(frontend.FunctionId(0usize, 0usize))
+    let verified = try lower(sources, checked)
+    let program = verified.program()
+    assert(program.modules[0usize].functions[3usize].owned.len() == 2usize, "default helpers did not materialize both owned roots")
+}

@@ -1,0 +1,1728 @@
+import alloc.hash_map.Set
+import alloc.vec.List
+import mettle_foundation.Span
+import mettle_types.{ AssemblyOperand, AssemblyOptions, AssemblyPiece, AssemblyRegister, CallableSignature, DataType, CopyPayload, EffectPayload, EnumId, EnumRepresentation, InlineHint, OutcomeType, Pointee, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeIdentity }
+import super.{ Arithmetic, ArrayArgument, Assembly, Block, Edge, Enumeration, Function, FunctionId, Instruction, InvalidIr, InvokeTarget, Module, Operation, OwnedRoot, Product, Program, Shift, StaticArray, StaticId, StaticStorage, Terminator, VariantFields, Violation, product, verify }
+
+@test
+fn reject_forged_callable_targets(): Unit {
+    let span = Span(1, 2, 3)
+    let scalar = DataType.Scalar(Scalar.I32)
+    let pointer = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Scalar(Scalar.U8)))
+    for operation in alloc.vec.from_array([
+        Operation.IndirectCall(0usize, 0usize, alloc.vec.from_array([1usize]), false),
+        Operation.IndirectCall(1usize, 0usize, alloc.vec.from_array([1usize]), false),
+        Operation.FunctionAddress(FunctionId(0usize, 1usize), 0usize),
+        Operation.FunctionAddress(FunctionId(0usize, 2usize), 0usize),
+        Operation.FunctionAddress(FunctionId(0usize, 3usize), 0usize)
+    ]) {
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.Integer(Scalar.I32, 0u128), span),
+            Instruction(take operation, span)
+        ])
+        let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(1usize), span)])
+        var functions = alloc.vec.from_array([Function(alloc.vec.from_array([pointer]), scalar,
+            take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
+        for variant in 0usize..3usize {
+            let parameters = alloc.vec.from_array([scalar])
+            let result = if variant == 1usize { DataType.Scalar(Scalar.U32) } else { scalar }
+            let instructions = alloc.vec.from_array([Instruction(Operation.Integer(
+                if variant == 1usize { Scalar.U32 } else { Scalar.I32 }, 0u128), span)])
+            let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(0usize), span)])
+            let effect = if variant == 2usize { present(scalar) } else { none }
+            functions.push(Function(take parameters, result, take blocks, span, InlineHint.Default,
+                false, variant == 0usize, none, effect, none, List<OwnedRoot>()))
+        }
+        let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
+        let contracts = alloc.vec.from_array([mettle_types.CallableSignature(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), Scalar.I32, none, none, false)])
+        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, take contracts, List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted a forged callable target")
+        }
+        let Violation.CallTarget = error.violation else { core.panic.panic("incorrect callable target diagnostic") }
+    }
+}
+
+@test
+fn reject_forged_indirect_arguments_and_effects(): Unit {
+    let span = Span(1, 2, 3)
+    for (operation, expected) in alloc.vec.from_array([
+        (Operation.IndirectCall(0usize, 1usize, alloc.vec.from_array([2usize]), true), Violation.CallTarget),
+        (Operation.IndirectCall(0usize, 0usize, List<usize>(), false), Violation.ArgumentCount),
+        (Operation.IndirectCall(0usize, 0usize, alloc.vec.from_array([3usize]), false), Violation.ArgumentType),
+        (Operation.IndirectCall(0usize, 0usize, alloc.vec.from_array([2usize]), true), Violation.Effect),
+        (Operation.IndirectCall(1usize, 1usize, alloc.vec.from_array([2usize]), false), Violation.Effect)
+    ]) {
+        let parameters = alloc.vec.from_array([DataType.Callable(0usize), DataType.Callable(1usize)])
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.Parameter(1usize), span),
+            Instruction(Operation.Integer(Scalar.I32, 0u128), span),
+            Instruction(Operation.Boolean(false), span),
+            Instruction(take operation, span)
+        ])
+        let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(2usize), span)])
+        let functions = alloc.vec.from_array([Function(take parameters, DataType.Scalar(Scalar.I32), take blocks,
+            span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
+        let contracts = alloc.vec.from_array([
+            CallableSignature(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), Scalar.I32, none, none, false),
+            CallableSignature(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), Scalar.I32, present(CopyPayload.Scalar(Scalar.I32)), none, false)
+        ])
+        let modules = alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())])
+        let failure(error) = capture verify(Program(take modules, none, take contracts, List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted a forged indirect call")
+        }
+        if (error.violation as u32) != (expected as u32) { core.panic.panic("incorrect indirect call diagnostic") }
+    }
+}
+
+@test
+fn reject_forged_stored_callable_operands(): Unit {
+    let span = Span(1, 2, 3)
+    let holder = ProductId(0usize, 0usize)
+    let other = ProductId(0usize, 1usize)
+    let scalar = DataType.Scalar(Scalar.I32)
+    let read_byte = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Scalar(Scalar.U8)))
+    let mut_byte = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Scalar(Scalar.U8)))
+    for (operation, expected) in alloc.vec.from_array([
+        (Operation.Construct(holder, alloc.vec.from_array([2usize])), Violation.ArgumentType),
+        (Operation.LoadField(holder, 0usize, 1usize), Violation.Operand),
+        (Operation.IndirectCall(3usize, 0usize, alloc.vec.from_array([2usize, 0usize]), false), Violation.ArgumentType),
+        (Operation.IndirectCall(3usize, 0usize, alloc.vec.from_array([4usize, 1usize]), false), Violation.ArgumentType)
+    ]) {
+        let parameters = alloc.vec.from_array([DataType.ProductPlace(holder), DataType.ProductPlace(other), read_byte, mut_byte])
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.Parameter(1usize), span),
+            Instruction(Operation.Parameter(2usize), span),
+            Instruction(Operation.LoadField(holder, 0usize, 0usize), span),
+            Instruction(Operation.Parameter(3usize), span),
+            Instruction(take operation, span),
+            Instruction(Operation.Integer(Scalar.I32, 0u128), span)
+        ])
+        let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(6usize), span)])
+        let functions = alloc.vec.from_array([Function(take parameters, scalar, take blocks,
+            span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
+        let products = alloc.vec.from_array([
+            present(Product(alloc.vec.from_array([DataType.Callable(0usize)]), span, false, none, true, none)),
+            present(Product(List<DataType>(), span, false, none, true, none))
+        ])
+        let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
+        let contracts = alloc.vec.from_array([CallableSignature(
+            alloc.vec.from_array([mut_byte, DataType.ProductPlace(holder)]), Scalar.I32, none, none, false)])
+        let failure(error) = capture verify(Program(take modules, none, take contracts, List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted a forged stored callback operand")
+        }
+        if (error.violation as u32) != (expected as u32) { core.panic.panic("incorrect stored callback diagnostic") }
+    }
+}
+
+@test
+fn reject_invalid_scalar_storage_operands(): Unit {
+    let span = Span(1, 2, 3)
+    let scalar = DataType.Scalar(Scalar.I32)
+    for operation in alloc.vec.from_array([
+        Operation.LocalStorage(DataType.Scalar(Scalar.I32), 1usize),
+        Operation.LoadStorage(0usize),
+        Operation.StoreStorage(3usize, 0usize),
+        Operation.StoreStorage(2usize, 1usize),
+        Operation.StoreStorage(2usize, 2usize)
+    ]) {
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Integer(Scalar.I32, 0u128), span),
+            Instruction(Operation.Integer(Scalar.U32, 0u128), span),
+            Instruction(Operation.LocalStorage(DataType.Scalar(Scalar.I32), 0usize), span),
+            Instruction(Operation.StaticAddress(StaticId(0usize)), span),
+            Instruction(take operation, span)
+        ])
+        let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(0usize), span)])
+        let functions = alloc.vec.from_array([Function(List<DataType>(), scalar, take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
+        let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
+        let statics = alloc.vec.from_array([StaticStorage(mettle_types.StaticInitializer.Scalar(Scalar.I32, 0u128), span)])
+        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none,
+            List<mettle_types.CallableSignature>(), List<StaticArray>(), take statics)) else {
+            core.panic.panic("verifier admitted invalid scalar storage operands")
+        }
+        let Violation.Operand = error.violation else { core.panic.panic("incorrect storage operand diagnostic") }
+    }
+}
+
+@test
+fn reject_forged_atomic_operands(): Unit {
+    let span = Span(1, 2, 3)
+    for operation in alloc.vec.from_array([
+        Operation.LoadStorage(0usize),
+        Operation.AtomicLoad(0usize, 1usize),
+        Operation.AtomicLoad(1usize, 2usize),
+        Operation.AtomicCompareExchange(0usize, 4usize, 3usize, 2usize, 2usize),
+        Operation.AtomicCompareExchange(0usize, 3usize, 3usize, 2usize, 1usize)
+    ]) {
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.StaticAddress(StaticId(0usize)), span),
+            Instruction(Operation.Integer(Scalar.I32, 0u128), span),
+            Instruction(Operation.AtomicOrder(mettle_types.AtomicOrdering.Acquire), span),
+            Instruction(Operation.AtomicLoad(0usize, 2usize), span),
+            Instruction(Operation.PointerCast(Scalar.I32, 3usize), span),
+            Instruction(take operation, span)
+        ])
+        let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(1usize), span)])
+        let functions = alloc.vec.from_array([Function(List<DataType>(), DataType.Scalar(Scalar.I32), take blocks,
+            span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
+        let modules = alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())])
+        let statics = alloc.vec.from_array([StaticStorage(mettle_types.StaticInitializer.AtomicNull(Scalar.U8), span)])
+        let failure(error) = capture verify(Program(take modules, none, List<CallableSignature>(),
+            List<StaticArray>(), take statics)) else { panic("verifier admitted invalid atomic storage operands") }
+        let Violation.Operand = error.violation else { panic("incorrect atomic storage operand diagnostic") }
+    }
+}
+
+@test
+fn construct_address_only_product_storage(): Unit {
+    let span = Span(1, 2, 3)
+    let construction = Span(1, 4, 5)
+    let id = ProductId(0usize, 0usize)
+    let array = ScalarArray(Scalar.U8, 2usize)
+    let scalar = DataType.Scalar(Scalar.U8)
+    for mode in [0u8, 1u8, 2u8] {
+        let fields = alloc.vec.from_array([DataType.Array(array), scalar])
+        let products = alloc.vec.from_array([present(Product(take fields, span, false, none, false, none))])
+        var operands = alloc.vec.from_array([1usize])
+        if mode != 1u8 { operands.push(if mode == 2u8 { 1usize } else { 0usize }) }
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Integer(Scalar.U8, 42u128), span),
+            Instruction(Operation.RepeatArray(array, 0usize), span),
+            Instruction(Operation.ConstructStorage(id, take operands), construction),
+            Instruction(Operation.ProjectStorage(id, 0usize, 2usize), span),
+            Instruction(Operation.Integer(Scalar.Usize, 1u128), span),
+            Instruction(Operation.IndexArray(array, 3usize, 4usize, Scalar.Usize), span),
+            Instruction(Operation.LoadStorage(5usize), span)
+        ])
+        let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(6usize), span)])
+        let functions = alloc.vec.from_array([Function(List<DataType>(), scalar, take blocks,
+            span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
+        let program = Program(alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())]),
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())
+        if mode == 0u8 {
+            let _ = (capture verify(take program)).or_panic()
+        } else {
+            let failure(error) = capture verify(take program) else { panic("accepted incomplete product storage") }
+            match (mode, error.violation) {
+                (1u8, Violation.ArgumentCount) | (2u8, Violation.ArgumentType) => {},
+                _ => panic("incorrect product storage diagnostic")
+            }
+            assert(error.span.begin == construction.begin, "wrong product storage rejection span")
+        }
+    }
+}
+
+@test
+fn result_fields_must_be_initialized_on_every_path(): Unit {
+    let span = Span(1, 0, 1)
+    let reading = Span(1, 3, 5)
+    let finishing = Span(1, 6, 8)
+    let id = ProductId(0usize, 0usize)
+    let array = ScalarArray(Scalar.U8, 2usize)
+    for read_first in [true, false] {
+        let fields = alloc.vec.from_array([DataType.Array(array)])
+        let products = alloc.vec.from_array([present(Product(take fields, span, false, none, true, none))])
+        let entry = Block(List<DataType>(), alloc.vec.from_array([Instruction(Operation.Parameter(0usize), span)]),
+            Terminator.Branch(0usize, Edge(1usize, List<usize>()), Edge(2usize, List<usize>())), span)
+        let written = Block(List<DataType>(), alloc.vec.from_array([
+            Instruction(Operation.Integer(Scalar.U8, 1u128), span),
+            Instruction(Operation.RepeatArray(array, 0usize), span),
+            Instruction(Operation.InitializeResultField(id, 0usize, 1usize), span)
+        ]), Terminator.Jump(Edge(2usize, List<usize>())), span)
+        var ending = List<Instruction>()
+        if read_first { ending.push(Instruction(Operation.ReadResultField(id, 0usize), reading)) }
+        ending.push(Instruction(Operation.FinishResult, finishing))
+        let returned = ending.len() - 1usize
+        let joined = Block(List<DataType>(), take ending, Terminator.Return(returned), span)
+        let blocks = alloc.vec.from_array([take entry, take written, take joined])
+        let functions = alloc.vec.from_array([Function(alloc.vec.from_array([DataType.Scalar(Scalar.Bool)]),
+            DataType.ProductPlace(id), take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
+        let program = Program(alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())]),
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())
+        let failure(error) = capture verify(take program) else { panic("accepted a path that skipped initialization") }
+        let Violation.UninitializedResult = error.violation else { panic("wrong uninitialized result diagnostic") }
+        assert(error.span.begin == (if read_first { reading.begin } else { finishing.begin }),
+            "expected the first use of the uninitialized result field to be rejected")
+    }
+}
+
+@test
+fn constructed_storage_result_cannot_alias_parameter(): Unit {
+    let span = Span(1, 0, 1)
+    let ending = Span(1, 3, 5)
+    let id = ProductId(0usize, 0usize)
+    let place = DataType.ProductPlace(id)
+    let fields = alloc.vec.from_array([DataType.Array(ScalarArray(Scalar.U8, 2usize))])
+    let products = alloc.vec.from_array([present(Product(take fields, span, false, none, true, none))])
+    let instructions = alloc.vec.from_array([Instruction(Operation.Parameter(0usize), span)])
+    let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(0usize), ending)])
+    let functions = alloc.vec.from_array([Function(alloc.vec.from_array([place]), place, take blocks,
+        span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
+    let program = Program(alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())]),
+        none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())
+    let failure(error) = capture verify(take program) else { panic("a constructed result aliases an input") }
+    let Violation.Return = error.violation else { panic("wrong construction return diagnostic") }
+    assert(error.span.begin == ending.begin, "expected the aliasing return to be rejected")
+}
+
+@test
+fn reject_whole_value_of_array_bearing_product(): Unit {
+    let span = Span(1, 2, 3)
+    let inner = ProductId(0usize, 0usize)
+    let outer = ProductId(0usize, 1usize)
+    let scalar = DataType.Scalar(Scalar.I32)
+    for load in [false, true] {
+        let fields = alloc.vec.from_array([DataType.Array(ScalarArray(Scalar.U8, 8usize))])
+        let products = alloc.vec.from_array([
+            present(Product(take fields, span, false, none, true, none)),
+            present(Product(alloc.vec.from_array([DataType.Product(inner)]), span, false, none, true, none))
+        ])
+        let parameter = if load { DataType.ReadProductPlace(outer) } else { DataType.Product(outer) }
+        var instructions = alloc.vec.from_array([
+            Instruction(Operation.Integer(Scalar.I32, 0u128), span),
+            Instruction(Operation.Parameter(0usize), span)
+        ])
+        if load { instructions.push(Instruction(Operation.LoadStorage(1usize), span)) }
+        let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(0usize), span)])
+        let functions = alloc.vec.from_array([Function(alloc.vec.from_array([parameter]), scalar, take blocks,
+            span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
+        let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
+        let failure(error) = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted an array-bearing aggregate value")
+        }
+        let Violation.Product = error.violation else { core.panic.panic("incorrect array-bearing product diagnostic") }
+    }
+}
+
+@test
+fn reject_wrong_nominal_product_storage(): Unit {
+    let span = Span(1, 2, 3)
+    let first = ProductId(0usize, 0usize)
+    let second = ProductId(0usize, 1usize)
+    let first_value = DataType.Product(first)
+    let second_value = DataType.Product(second)
+    for operation in alloc.vec.from_array([
+        Operation.ProjectStorage(second, 0usize, 2usize),
+        Operation.StoreStorage(2usize, 1usize)
+    ]) {
+        let fields = DataType.Scalar(Scalar.I32)
+        let products = alloc.vec.from_array([
+            present(Product(alloc.vec.from_array([fields]), span, false, none, true, none)),
+            present(Product(alloc.vec.from_array([fields]), span, false, none, true, none))
+        ])
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.Parameter(1usize), span),
+            Instruction(Operation.LocalStorage(first_value, 0usize), span),
+            Instruction(take operation, span),
+            Instruction(Operation.Unit, span)
+        ])
+        let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(4usize), span)])
+        let functions = alloc.vec.from_array([
+            Function(alloc.vec.from_array([first_value, second_value]), DataType.Scalar(Scalar.Unit),
+                take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        ])
+        let failure(error) = capture verify(Program(alloc.vec.from_array([
+            Module(take functions, take products, List<Enumeration?>())
+        ]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else { core.panic.panic("verifier admitted a different nominal product") }
+        let Violation.Operand = error.violation else { core.panic.panic("incorrect product storage diagnostic") }
+    }
+}
+
+@test
+fn reject_write_through_read_projection(): Unit {
+    let span = Span(1, 2, 3)
+    let product = ProductId(0usize, 0usize)
+    let scalar = DataType.Scalar(Scalar.I32)
+    let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([scalar]), span, false, none, true, none))])
+    let instructions = alloc.vec.from_array([
+        Instruction(Operation.Parameter(0usize), span),
+        Instruction(Operation.ProjectStorage(product, 0usize, 0usize), span),
+        Instruction(Operation.LoadStorage(1usize), span),
+        Instruction(Operation.StoreStorage(1usize, 2usize), span)
+    ])
+    let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(2usize), span)])
+    let functions = alloc.vec.from_array([
+        Function(alloc.vec.from_array([DataType.ReadProductPlace(product)]), scalar, take blocks,
+            span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+    ])
+    let module_ir = Module(take functions, take products, List<Enumeration?>())
+    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        core.panic.panic("verifier admitted a write through a read projection")
+    }
+    let Violation.Operand = error.violation else { core.panic.panic("incorrect storage operand diagnostic") }
+}
+
+@test
+fn reject_returned_scalar_storage(): Unit {
+    let span = Span(1, 2, 3)
+    let place = DataType.ScalarPlace(Scalar.I32)
+    let instructions = alloc.vec.from_array([Instruction(Operation.Parameter(0usize), span)])
+    let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(0usize), span)])
+    let functions = alloc.vec.from_array([
+        Function(alloc.vec.from_array([place]), place, take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+    ])
+    let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
+    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        core.panic.panic("verifier admitted an escaping scalar place")
+    }
+    let Violation.Return = error.violation else { core.panic.panic("incorrect storage return diagnostic") }
+}
+
+@test
+fn reject_read_result_from_other_parameter(): Unit {
+    let span = Span(1, 2, 3)
+    let product = ProductId(0usize, 0usize)
+    let place = DataType.ReadProductPlace(product)
+    let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), span, false, none, true, none))])
+    let instructions = alloc.vec.from_array([Instruction(Operation.Parameter(1usize), span)])
+    let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(0usize), span)])
+    let functions = alloc.vec.from_array([
+        Function(alloc.vec.from_array([place, place]), place, take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+    ])
+    let module_ir = Module(take functions, take products, List<Enumeration?>())
+    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        core.panic.panic("verifier admitted a read place from the wrong parameter")
+    }
+    let Violation.Return = error.violation else { core.panic.panic("incorrect storage return diagnostic") }
+}
+
+@test
+fn reject_forward_value(): Unit {
+    let span = Span(1, 2, 3)
+    var instructions = List<Instruction>()
+    instructions.push(Instruction(Operation.Arithmetic(Arithmetic.Add, Scalar.I32, 1, 1), span))
+    instructions.push(Instruction(Operation.Integer(Scalar.I32, 2), span))
+    var blocks = List<Block>()
+    blocks.push(Block(List<DataType>(), take instructions, Terminator.Return(0), span))
+    var functions = List<Function>()
+    functions.push(Function(List<DataType>(), DataType.Scalar(Scalar.I32), take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>()))
+    var modules = List<Module>()
+    modules.push(Module(take functions, List<Product?>(), List<Enumeration?>()))
+    let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        core.panic.panic("verifier admitted an instruction using a future value")
+    }
+    let Violation.Operand = error.violation else { core.panic.panic("incorrect IR rejection reason") }
+    assert(error.span.source == 1 && error.span.begin == 2,
+        "invalid operand lost its reason or source position")
+}
+
+@test
+fn reject_forged_byte_tail_operations(): Unit {
+    let span = Span(1, 2, 3)
+    let first = ProductId(0usize, 0usize)
+    let second = ProductId(0usize, 1usize)
+    let view = DataType.ReadByteProduct(first)
+    for fault in 0u32..5u32 {
+        let products = alloc.vec.from_array([
+            present(Product(List<DataType>(), span, true, none, true, none)), present(Product(List<DataType>(), span, true, none, true, none))
+        ])
+        var instructions = List<Instruction>()
+        let (parameter, result, returned) = match fault {
+            0u32 => {
+                instructions.push(Instruction(Operation.Parameter(0usize), span))
+                instructions.push(Instruction(Operation.ProjectByteTail(second, 0usize), span))
+                instructions.push(Instruction(Operation.SliceLength(1usize), span))
+                (view, DataType.Scalar(Scalar.Usize), 2usize)
+            },
+            1u32 => {
+                instructions.push(Instruction(Operation.Parameter(1usize), span))
+                (view, view, 0usize)
+            },
+            2u32 => {
+                instructions.push(Instruction(Operation.Parameter(0usize), span))
+                (DataType.Product(first), DataType.Product(first), 0usize)
+            },
+            _ => {
+                instructions.push(Instruction(Operation.Parameter(1usize), span))
+                instructions.push(Instruction(Operation.ByteFromRef(0usize), span))
+                instructions.push(Instruction(Operation.ByteTransmute(first, 1usize), span))
+                instructions.push(Instruction(Operation.ByteReborrow(if fault == 3u32 { second } else { first }, 2usize), span))
+                (DataType.BorrowedBytes, view, 3usize)
+            }
+        }
+        let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(returned), span)])
+        let functions = alloc.vec.from_array([
+            Function(alloc.vec.from_array([parameter, parameter]), result, take blocks, span, InlineHint.Default, false, false, none, none,
+                if fault >= 3u32 { present(0usize) } else { none }, List<OwnedRoot>())
+        ])
+        let module_ir = Module(take functions, take products, List<Enumeration?>())
+        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted an invalid byte-tail operation")
+        }
+        let expected = match fault { 0u32 | 3u32 => Violation.Operand, 1u32 | 4u32 => Violation.Return, _ => Violation.Product }
+        assert((error.violation as u32) == (expected as u32), "incorrect byte-tail diagnostic")
+    }
+}
+
+@test
+fn reject_byte_tail_forwarded_from_another_receiver(): Unit {
+    let span = Span(1, 2, 3)
+    let id = ProductId(0usize, 0usize)
+    let view = DataType.ReadByteProduct(id)
+    for fault in 0usize..3usize {
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Parameter(if fault == 1usize { 1usize } else { 0usize }), span),
+            Instruction(Operation.Parameter(1usize), span),
+            Instruction(Operation.Call(FunctionId(0usize, 1usize), alloc.vec.from_array([0usize, 1usize])), span),
+            Instruction(Operation.Call(FunctionId(0usize, 2usize), alloc.vec.from_array([2usize])), span)
+        ])
+        let project = alloc.vec.from_array([
+            Instruction(Operation.Parameter(if fault == 2usize { 1usize } else { 0usize }), span),
+            Instruction(Operation.ProjectByteTail(id, 0usize), span)
+        ])
+        let wrap = alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.ByteFromRef(0usize), span),
+            Instruction(Operation.ByteTransmute(id, 1usize), span),
+            Instruction(Operation.ByteReborrow(id, 2usize), span)
+        ])
+        let functions = alloc.vec.from_array([
+            Function(alloc.vec.from_array([view, view]), view,
+                alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(3usize), span)]),
+                span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>()),
+            Function(alloc.vec.from_array([view, view]), DataType.BorrowedBytes,
+                alloc.vec.from_array([Block(List<DataType>(), take project, Terminator.Return(1usize), span)]),
+                span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>()),
+            Function(alloc.vec.from_array([DataType.BorrowedBytes]), view,
+                alloc.vec.from_array([Block(List<DataType>(), take wrap, Terminator.Return(3usize), span)]),
+                span, InlineHint.Default, false, false, none, none, present(0usize), List<OwnedRoot>())
+        ])
+        let module_ir = Module(take functions, alloc.vec.from_array([present(Product(List<DataType>(), span, true, none, true, none))]), List<Enumeration?>())
+        let outcome = take capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>()))
+        if fault == 0usize {
+            let success(_) = take outcome else { core.panic.panic("verifier rejected a receiver-derived byte-tail view") }
+        } else {
+            let failure(error) = take outcome else { core.panic.panic("verifier admitted a different receiver") }
+            assert((error.violation as u32) == (Violation.Return as u32), "incorrect receiver provenance diagnostic")
+        }
+    }
+}
+
+@test
+fn reject_cross_block_argument_type(): Unit {
+    let span = Span(1, 2, 3)
+    var start = List<Instruction>()
+    start.push(Instruction(Operation.Boolean(true), span))
+    var blocks = List<Block>()
+    blocks.push(Block(List<DataType>(), take start, Terminator.Jump(Edge(1, alloc.vec.from_array([0usize]))), span))
+    blocks.push(Block(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), List<Instruction>(), Terminator.Return(0), span))
+    var functions = List<Function>()
+    functions.push(Function(List<DataType>(), DataType.Scalar(Scalar.I32), take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>()))
+    var modules = List<Module>()
+    modules.push(Module(take functions, List<Product?>(), List<Enumeration?>()))
+    let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        core.panic.panic("verifier admitted a bool on an i32 block parameter edge")
+    }
+    let Violation.EdgeArguments = error.violation else { core.panic.panic("incorrect edge diagnostic") }
+}
+
+@test
+fn reject_static_promotion_of_borrowed_subslice(): Unit {
+    let span = Span(1, 2, 3)
+    let instructions = alloc.vec.from_array([
+        Instruction(Operation.Parameter(0usize), span),
+        Instruction(Operation.Integer(Scalar.Usize, 0u128), span),
+        Instruction(Operation.SliceRange(0usize, 1usize, none, false, DataType.Scalar(Scalar.U8)), span)
+    ])
+    let blocks = alloc.vec.from_array([
+        Block(List<DataType>(), take instructions, Terminator.Jump(Edge(1usize, alloc.vec.from_array([2usize]))), span),
+        Block(alloc.vec.from_array([DataType.StaticBytes]), List<Instruction>(), Terminator.Return(0usize), span)
+    ])
+    let functions = alloc.vec.from_array([
+        Function(alloc.vec.from_array([DataType.BorrowedBytes]), DataType.StaticBytes, take blocks,
+            span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+    ])
+    let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
+    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        core.panic.panic("verifier promoted borrowed byte storage to static backing")
+    }
+    let Violation.EdgeArguments = error.violation else { core.panic.panic("incorrect borrowed byte escape diagnostic") }
+}
+
+@test
+fn reject_region_product_escape(): Unit {
+    let span = Span(1, 2, 3)
+    let id = ProductId(0usize, 0usize)
+    for (operand, backing) in [(0usize, SliceBacking.Parameter(0usize)),
+        (1usize, SliceBacking.Parameter(0usize)), (0usize, SliceBacking.Static)] {
+        let parameters = alloc.vec.from_array([
+            if let SliceBacking.Static = backing { DataType.BorrowedBytes } else { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Parameter(0usize)) },
+            DataType.BorrowedBytes
+        ])
+        let ops = alloc.vec.from_array([
+            Instruction(Operation.Parameter(operand), span),
+            Instruction(Operation.Construct(id, alloc.vec.from_array([0usize])), span)
+        ])
+        let blocks = alloc.vec.from_array([Block(List<DataType>(), take ops, Terminator.Return(1usize), span)])
+        let function = Function(take parameters, DataType.RegionProduct(id, backing), take blocks,
+            span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        let products = alloc.vec.from_array([
+            present(Product(alloc.vec.from_array([DataType.BorrowedBytes]), span, false, present(0usize), true, none))
+        ])
+        let module_ir = Module(alloc.vec.from_array([take function]), take products, List<Enumeration?>())
+        let verdict = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>()))
+        if operand == 0usize, let SliceBacking.Parameter(_) = backing {
+            let _ = verdict.or_panic();
+        } else {
+            let failure(error) = take verdict else { core.panic.panic("verifier admitted a borrowed product escape") }
+            let Violation.Return = error.violation else { core.panic.panic("incorrect borrowed product escape diagnostic") }
+        }
+    }
+}
+
+@test
+fn reject_reusing_consumed_scoped_descriptor(): Unit {
+    let span = Span(1, 2, 3)
+    let field = ProductId(0usize, 0usize)
+    let descriptor = ProductId(0usize, 1usize)
+    let scalar = DataType.Scalar(Scalar.I32)
+    let products = alloc.vec.from_array([
+        present(Product(alloc.vec.from_array([scalar]), span, false, none, true, none)),
+        present(Product(alloc.vec.from_array([DataType.BorrowedProducts(field)]), span, false, present(0usize), true, none))
+    ])
+    let source = SliceBacking.Parameter(0usize)
+    let descriptor_type = DataType.RegionProduct(descriptor, source)
+    let construct = alloc.vec.from_array([
+        Instruction(Operation.Parameter(0usize), span),
+        Instruction(Operation.Construct(descriptor, alloc.vec.from_array([0usize])), span)
+    ])
+    let build = Function(alloc.vec.from_array([DataType.TrackedSlice(SliceElement.Product(field), source)]),
+        descriptor_type, alloc.vec.from_array([Block(List<DataType>(), take construct, Terminator.Return(1usize), span)]),
+        span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+    let render_ops = alloc.vec.from_array([Instruction(Operation.Integer(Scalar.I32, 42u128), span)])
+    let render = Function(alloc.vec.from_array([descriptor_type]), scalar,
+        alloc.vec.from_array([Block(List<DataType>(), take render_ops, Terminator.Return(0usize), span)]),
+        span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+    let operations = alloc.vec.from_array([
+        Instruction(Operation.Integer(Scalar.I32, 1u128), span),
+        Instruction(Operation.Construct(field, alloc.vec.from_array([0usize])), span),
+        Instruction(Operation.StackSlice(7u32, field, alloc.vec.from_array([1usize])), span),
+        Instruction(Operation.Call(FunctionId(0usize, 1usize), alloc.vec.from_array([2usize])), span),
+        Instruction(Operation.Call(FunctionId(0usize, 2usize), alloc.vec.from_array([3usize])), span),
+        Instruction(Operation.Call(FunctionId(0usize, 2usize), alloc.vec.from_array([3usize])), span)
+    ])
+    let caller = Function(List<DataType>(), scalar,
+        alloc.vec.from_array([Block(List<DataType>(), take operations, Terminator.Return(5usize), span)]),
+        span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+    let module_ir = Module(alloc.vec.from_array([take caller, take build, take render]), take products, List<Enumeration?>())
+    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        core.panic.panic("verifier admitted reuse after the consuming call")
+    }
+    let Violation.ArgumentType = error.violation else { core.panic.panic("incorrect array-backed descriptor diagnostic") }
+}
+
+@test
+fn reject_forged_or_reused_fixed_byte_view(): Unit {
+    let span = Span(1, 2, 3)
+    let scalar = DataType.Scalar(Scalar.I32)
+    for mode in [0u8, 1u8, 2u8] {
+        let callee = Function(alloc.vec.from_array([DataType.BorrowedBytes]), scalar,
+            alloc.vec.from_array([Block(List<DataType>(), alloc.vec.from_array([
+                Instruction(Operation.Integer(Scalar.I32, 42u128), span)
+            ]), Terminator.Return(0usize), span)]),
+            span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        let target = FunctionId(0usize, 1usize)
+        let code = alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.ByteArrayView(7u32, if mode == 0u8 { 3usize } else { 2usize }, 0usize, false, none), span),
+            Instruction(Operation.Integer(Scalar.Usize, 1u128), span),
+            Instruction(Operation.SliceRange(1usize, 2usize, none, false, DataType.Scalar(Scalar.U8)), span),
+            Instruction(Operation.Call(target, alloc.vec.from_array([if mode == 1u8 { 1usize } else { 3usize }])), span),
+            Instruction(Operation.Call(target, alloc.vec.from_array([3usize])), span)
+        ])
+        let caller = Function(alloc.vec.from_array([DataType.ReadArrayPlace(ScalarArray(Scalar.U8, 2usize))]), scalar,
+            alloc.vec.from_array([Block(List<DataType>(), take code, Terminator.Return(5usize), span)]),
+            span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        let module_ir = Module(alloc.vec.from_array([take caller, take callee]), List<Product?>(), List<Enumeration?>())
+        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted a forged extent or reuse of a consumed byte view")
+        }
+        match (mode, error.violation) {
+            (0u8, Violation.Operand) | (1u8, Violation.ArgumentType) | (2u8, Violation.ArgumentType) => {},
+            _ => core.panic.panic("incorrect fixed byte view diagnostic")
+        }
+    }
+}
+
+@test
+fn reject_forged_exclusive_byte_range_and_reuse(): Unit {
+    let span = Span(1, 2, 3)
+    let invalid = Span(1, 4, 5)
+    let scalar = DataType.Scalar(Scalar.I32)
+    let bytes = DataType.MutableBytes(SliceBacking.Anonymous)
+    let array = ScalarArray(Scalar.U8, 2usize)
+    let target = FunctionId(0usize, 1usize)
+    for (readonly, reused) in [(true, 4usize), (false, 1usize), (false, 4usize)] {
+        let callee = Function(alloc.vec.from_array([bytes]), scalar,
+            alloc.vec.from_array([Block(List<DataType>(), alloc.vec.from_array([
+                Instruction(Operation.Integer(Scalar.I32, 42u128), span)
+            ]), Terminator.Return(0usize), span)]),
+            span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        let caller = Function(alloc.vec.from_array([if readonly { DataType.ReadArrayPlace(array) } else { DataType.ArrayPlace(array) }]),
+            scalar, alloc.vec.from_array([Block(List<DataType>(), alloc.vec.from_array([
+                Instruction(Operation.Parameter(0usize), span),
+                Instruction(Operation.ByteArrayView(7u32, 2usize, 0usize, true, none), if readonly { invalid } else { span }),
+                Instruction(Operation.Integer(Scalar.Usize, 0u128), span),
+                Instruction(Operation.Integer(Scalar.Usize, 1u128), span),
+                Instruction(Operation.SliceRange(1usize, 2usize, present(3usize), false, DataType.Scalar(Scalar.U8)), span),
+                Instruction(Operation.Call(target, alloc.vec.from_array([reused])), if reused == 1usize { invalid } else { span }),
+                Instruction(Operation.Call(target, alloc.vec.from_array([4usize])), invalid)
+            ]), Terminator.Return(6usize), span)]),
+            span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        let module_ir = Module(alloc.vec.from_array([take caller, take callee]), List<Product?>(), List<Enumeration?>())
+        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted forged or reused exclusive byte range")
+        }
+        match (readonly, error.violation) {
+            (true, Violation.Operand) | (false, Violation.ArgumentType) => {},
+            _ => core.panic.panic("incorrect exclusive byte range diagnostic")
+        }
+        assert(error.span.begin == invalid.begin, "wrong rejected byte range instruction")
+    }
+}
+
+@test
+fn reject_exclusive_byte_descriptor_with_wrong_nominal_type(): Unit {
+    let span = Span(1, 2, 3)
+    let wrong = Span(1, 4, 5)
+    let array = DataType.ArrayPlace(ScalarArray(Scalar.U8, 2usize))
+    let integer = DataType.Scalar(Scalar.I32)
+    let first = ProductId(0usize, 0usize)
+    let second = ProductId(0usize, 1usize)
+    let bytes = DataType.MutableBytes(SliceBacking.Anonymous)
+    let descriptor = DataType.ExclusiveByteDescriptor(first, SliceBacking.Anonymous)
+    let callee = Function(alloc.vec.from_array([descriptor]), integer,
+        alloc.vec.from_array([Block(List<DataType>(), alloc.vec.from_array([
+            Instruction(Operation.Integer(Scalar.I32, 42u128), span)
+        ]), Terminator.Return(0usize), span)]),
+        span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+    let caller = Function(alloc.vec.from_array([array]), integer,
+        alloc.vec.from_array([Block(List<DataType>(), alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.ByteArrayView(7u32, 2usize, 0usize, true, present(second)), span),
+            Instruction(Operation.Call(FunctionId(0usize, 1usize), alloc.vec.from_array([1usize])), wrong)
+        ]), Terminator.Return(2usize), span)]),
+        span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+    let products = alloc.vec.from_array([
+        present(Product(alloc.vec.from_array([bytes]), span, false, present(0usize), false, none)),
+        present(Product(alloc.vec.from_array([bytes]), span, false, present(0usize), false, none))
+    ])
+    let module_ir = Module(alloc.vec.from_array([take caller, take callee]), take products, List<Enumeration?>())
+    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        core.panic.panic("verifier substituted a different exclusive descriptor")
+    }
+    let Violation.ArgumentType = error.violation else { core.panic.panic("incorrect exclusive descriptor diagnostic") }
+    assert(error.span.begin == wrong.begin, "wrong rejected descriptor instruction")
+}
+
+@test
+fn reject_forged_mutable_receiver_result(): Unit {
+    let span = Span(1, 2, 3)
+    let returned = Span(1, 4, 5)
+    let receiver_type = ProductId(0usize, 0usize)
+    let place = DataType.ProductPlace(receiver_type)
+    for (source, return_copy, valid) in [
+        (present(0usize), false, true),
+        (present(0usize), true, false),
+        (present(1usize), false, false),
+        (none, false, false)
+    ] {
+        var code = alloc.vec.from_array([Instruction(Operation.Parameter(0usize), span)])
+        if return_copy {
+            code.push(Instruction(Operation.LoadStorage(0usize), span))
+            code.push(Instruction(Operation.LocalStorage(DataType.Product(receiver_type), 1usize), span))
+        }
+        let body = Block(List<DataType>(), take code, Terminator.Return(if return_copy { 2usize } else { 0usize }), returned)
+        let function = Function(alloc.vec.from_array([place]), place, alloc.vec.from_array([take body]),
+            span, InlineHint.Default, false, false, none, none, source, List<OwnedRoot>())
+        let item = Product(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), span, false, none, true, none)
+        let module_ir = Module(alloc.vec.from_array([take function]), alloc.vec.from_array([present(take item)]), List<Enumeration?>())
+        match capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) {
+            success(_) => assert(valid, "verifier admitted a forged mutable receiver result"),
+            failure(error) => {
+                let Violation.Return = error.violation else { core.panic.panic("incorrect receiver result diagnostic") }
+                assert(!valid && error.span.begin == if source == present(0usize) { returned.begin } else { span.begin },
+                    "wrong rejected receiver result")
+            }
+        }
+    }
+}
+
+@test
+fn reject_forged_text_values(): Unit {
+    let span = Span(1, 2, 3)
+    for invalid_literal in [true, false] {
+        let parameters = if invalid_literal { List<DataType>() } else { alloc.vec.from_array([DataType.BorrowedText]) }
+        let operand = if invalid_literal { Operation.StaticView(alloc.vec.from_array([255u8]), true) }
+            else { Operation.Parameter(0usize) }
+        let blocks = alloc.vec.from_array([
+            Block(List<DataType>(), alloc.vec.from_array([Instruction(take operand, span)]), Terminator.Return(0usize), span)
+        ])
+        let functions = alloc.vec.from_array([
+            Function(take parameters, DataType.StaticText, take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        ])
+        let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
+        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted invalid UTF-8 or borrowed Text as a static Text result")
+        }
+        match (invalid_literal, error.violation) {
+            (true, Violation.Operand) | (false, Violation.Return) => {},
+            _ => core.panic.panic("incorrect Text verification diagnostic")
+        }
+    }
+}
+
+@test
+fn reject_static_promotion_of_text_join(): Unit {
+    let span = Span(1, 2, 3)
+    let yes = Edge(2usize, alloc.vec.from_array([2usize]))
+    let no = Edge(1usize, alloc.vec.from_array([1usize]))
+    let entry = Block(List<DataType>(), alloc.vec.from_array([
+        Instruction(Operation.Parameter(0usize), span),
+        Instruction(Operation.Parameter(1usize), span),
+        Instruction(Operation.StaticView(List<u8>(), true), span)
+    ]), Terminator.Branch(0usize, take yes, take no), span)
+    let borrowed = Block(alloc.vec.from_array([DataType.BorrowedText]), List<Instruction>(),
+        Terminator.Jump(Edge(2usize, alloc.vec.from_array([0usize]))), span)
+    let join = Block(alloc.vec.from_array([DataType.BorrowedText]), List<Instruction>(), Terminator.Return(0usize), span)
+    let functions = alloc.vec.from_array([
+        Function(alloc.vec.from_array([DataType.Scalar(Scalar.Bool), DataType.BorrowedText]), DataType.StaticText,
+            alloc.vec.from_array([take entry, take borrowed, take join]), span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+    ])
+    let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
+    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        core.panic.panic("verifier returned borrowed Text after a join as static")
+    }
+    let Violation.Return = error.violation else { core.panic.panic("Text loan must shorten at the join and be rejected at return") }
+}
+
+@test
+fn reject_inconsistent_assembly_outputs(): Unit {
+    let span = Span(1, 2, 3)
+    let projection = Span(1, 4, 5)
+    let general = AssemblyRegister.General
+    for duplicate in [true, false] {
+        let inputs = if duplicate {
+            alloc.vec.from_array([(0usize, Scalar.U32, general, present(0usize)), (0usize, Scalar.U32, general, present(0usize))])
+        } else { alloc.vec.from_array([(0usize, Scalar.U32, general, present(0usize))]) }
+        let assembly = Assembly(alloc.vec.from_array([
+            AssemblyPiece.Operand(AssemblyOperand.Output(0usize), b'e'),
+            AssemblyPiece.Operand(AssemblyOperand.Output(1usize), b'e')
+        ]), take inputs, alloc.vec.from_array([(Scalar.U32, general), (Scalar.I32, general)]),
+            AssemblyOptions(true, true, true, true))
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Integer(Scalar.U32, 1u128), span),
+            Instruction(Operation.InlineAssembly(take assembly), span),
+            Instruction(Operation.AssemblyOutput(1usize, 2usize), projection)
+        ])
+        let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(2usize), span)])
+        let functions = alloc.vec.from_array([Function(List<DataType>(), DataType.Scalar(Scalar.I32),
+            take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
+        let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted inconsistent assembly IR")
+        }
+        let Violation.Operand = error.violation else { core.panic.panic("wrong assembly diagnostic") }
+        assert(error.span.begin == (if duplicate { span.begin } else { projection.begin }), "wrong rejected assembly instruction")
+    }
+}
+
+@test
+fn reject_invalid_integer_representation(): Unit {
+    let span = Span(1, 2, 3)
+    for operation in alloc.vec.from_array([
+        Operation.Integer(Scalar.U8, 256),
+        Operation.Integer(Scalar.Char, 0xd800),
+        Operation.Integer(Scalar.Char, 0x110000),
+        Operation.TypeIdentity(TypeIdentity.Named(Pointee.Product(ProductId(0usize, 0usize)))),
+        Operation.Arithmetic(Arithmetic.Add, Scalar.U32, 0, 0),
+        Operation.TrailingZeros(Scalar.I8, 0),
+        Operation.WrappingSub(Scalar.I8, 0, 0),
+        Operation.Shift(Shift.Left, Scalar.U8, Scalar.U32, 0, 0),
+        Operation.Cast(Scalar.I32, Scalar.U32, 0),
+        Operation.Cast(Scalar.U8, Scalar.Bool, 0),
+        Operation.Cast(Scalar.U32, Scalar.Char, 1)
+    ]) {
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Integer(Scalar.U8, 255), span),
+            Instruction(Operation.Integer(Scalar.U32, 0xd800), span),
+            Instruction(take operation, span)
+        ])
+        let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(0), span)])
+        let functions = alloc.vec.from_array([Function(List<DataType>(), DataType.Scalar(Scalar.U8), take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
+        let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted inconsistent integer IR")
+        }
+
+        let Violation.Operand = error.violation else { core.panic.panic("incorrect integer operand diagnostic") }
+    }
+}
+
+@test
+fn reject_missing_nominal_pointer_target(): Unit {
+    let span = Span(1, 2, 3)
+    let pointer = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut,
+        mettle_types.Pointee.Product(ProductId(0usize, 0usize))))
+    let instructions = alloc.vec.from_array([Instruction(Operation.Parameter(0usize), span)])
+    let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(0usize), span)])
+    let functions = alloc.vec.from_array([Function(alloc.vec.from_array([pointer]), pointer, take blocks,
+        span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
+    let modules = alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())])
+    let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        core.panic.panic("verifier admitted a missing pointer pointee")
+    }
+    let Violation.Product = error.violation else { core.panic.panic("incorrect pointer pointee diagnostic") }
+}
+
+@test
+fn reject_forged_raw_witness_receivers(): Unit {
+    let span = Span(1, 2, 3)
+    let owner = ProductId(0usize, 0usize)
+    let allocator = ProductId(0usize, 1usize)
+    let other = ProductId(0usize, 2usize)
+    let caller = FunctionId(0usize, 0usize)
+    let target = FunctionId(0usize, 1usize)
+    let unit = DataType.Scalar(Scalar.Unit)
+    let cases = [
+        (false, true, mettle_types.PointerAccess.Mut, allocator, Violation.Ownership),
+        (true, false, mettle_types.PointerAccess.Mut, allocator, Violation.CallTarget),
+        (true, true, mettle_types.PointerAccess.Read, allocator, Violation.ArgumentType),
+        (true, true, mettle_types.PointerAccess.Mut, other, Violation.ArgumentType)
+    ]
+    for (registered, unsafe_call, access, pointee, violation) in cases {
+        let pointer = DataType.Pointer(mettle_types.ThinPointer(access, mettle_types.Pointee.Product(pointee)))
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.LoadField(owner, 0usize, 0usize), span),
+            Instruction(Operation.RawWitnessCall(target, 0usize, alloc.vec.from_array([1usize])), span)
+        ])
+        let functions = alloc.vec.from_array([
+            Function(alloc.vec.from_array([DataType.ProductPlace(owner)]), unit,
+                alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(2usize), span)]),
+                span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>()),
+            Function(alloc.vec.from_array([DataType.ProductPlace(allocator)]), unit,
+                alloc.vec.from_array([Block(List<DataType>(), alloc.vec.from_array([Instruction(Operation.Unit, span)]),
+                    Terminator.Return(0usize), span)]), span, InlineHint.Default, false, unsafe_call, none, none, none, List<OwnedRoot>())
+        ])
+        let destructor = if registered { present(caller) } else { none }
+        let products = alloc.vec.from_array([
+            present(Product(alloc.vec.from_array([pointer]), span, false, none, false, destructor)),
+            present(Product(List<DataType>(), span, false, none, true, none)),
+            present(Product(List<DataType>(), span, false, none, true, none))
+        ])
+        let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
+        let failure(error) = take capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted a forged raw witness call")
+        }
+        assert(error.violation as u32 == violation as u32, "unexpected raw witness call diagnostic")
+    }
+}
+
+@test
+fn reject_inconsistent_pointer_operands(): Unit {
+    let span = Span(1, 2, 3)
+    let pointer = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Scalar(Scalar.U8)))
+    for operation in alloc.vec.from_array([
+        Operation.PointerAdd(Scalar.U32, 0usize, 1usize),
+        Operation.PointerAdd(Scalar.U8, 0usize, 2usize),
+        Operation.PointerCast(Scalar.U32, 1usize),
+        Operation.PointerReadUnaligned(Scalar.U32, 0usize)
+    ]) {
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.Integer(Scalar.Usize, 0), span),
+            Instruction(Operation.Integer(Scalar.I32, 0), span),
+            Instruction(take operation, span)
+        ])
+        let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(0), span)])
+        let functions = alloc.vec.from_array([Function(alloc.vec.from_array([pointer]), pointer, take blocks,
+            span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
+        let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted inconsistent raw pointer IR")
+        }
+        let Violation.Operand = error.violation else { core.panic.panic("incorrect pointer operand diagnostic") }
+    }
+}
+
+@test
+fn reject_projection_from_same_shape_different_product(): Unit {
+    let span = Span(1, 2, 3)
+    let first = ProductId(0usize, 0usize)
+    let second = ProductId(0usize, 1usize)
+    let products = alloc.vec.from_array([
+        present(Product(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), span, false, none, true, none)),
+        present(Product(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), span, false, none, true, none))
+    ])
+    let instructions = alloc.vec.from_array([
+        Instruction(Operation.Integer(Scalar.I32, 42u128), span),
+        Instruction(Operation.Construct(first, alloc.vec.from_array([0usize])), span),
+        Instruction(Operation.Project(second, 0usize, 1usize), span)
+    ])
+    let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(2usize), span)])
+    let functions = alloc.vec.from_array([Function(List<DataType>(), DataType.Scalar(Scalar.I32), take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
+    let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        core.panic.panic("verifier admitted projection from a different nominal product")
+    }
+    let Violation.Operand = error.violation else { core.panic.panic("wrong product projection diagnostic") }
+}
+
+@test
+fn reject_cross_module_product_signature_mismatch(): Unit {
+    let span = Span(1, 2, 3)
+    let local_type = DataType.Product(ProductId(0usize, 0usize))
+    let remote_id = ProductId(1usize, 0usize)
+    let remote_type = DataType.Product(remote_id)
+    for wrong_argument in [true, false] {
+        let caller_ops = alloc.vec.from_array([
+            Instruction(Operation.Construct(remote_id, List<usize>()), span),
+            Instruction(Operation.Call(FunctionId(1usize, 0usize), alloc.vec.from_array([0usize])), span)
+        ])
+        let caller_blocks = alloc.vec.from_array([
+            Block(List<DataType>(), take caller_ops, Terminator.Return(1usize), span)
+        ])
+        let caller = Function(List<DataType>(), if wrong_argument { remote_type } else { local_type },
+            take caller_blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        let callee_ops = alloc.vec.from_array([Instruction(Operation.Parameter(0usize), span)])
+        let callee_blocks = alloc.vec.from_array([
+            Block(List<DataType>(), take callee_ops, Terminator.Return(0usize), span)
+        ])
+        let callee_type = if wrong_argument { local_type } else { remote_type }
+        let callee = Function(alloc.vec.from_array([callee_type]), callee_type, take callee_blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        let modules = alloc.vec.from_array([
+            Module(alloc.vec.from_array([take caller]), alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, true, none))]), List<Enumeration?>()),
+            Module(alloc.vec.from_array([take callee]), alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, true, none))]), List<Enumeration?>())
+        ])
+        let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("different modules' product identities matched")
+        }
+
+        match (wrong_argument, error.violation) {
+            (true, Violation.ArgumentType) | (false, Violation.Return) => {},
+            _ => core.panic.panic("incorrect product signature diagnostic")
+        }
+    }
+}
+
+@test
+fn reject_forged_enum_operations(): Unit {
+    let span = Span(1, 2, 3)
+    let declared = EnumId(0usize, 0usize)
+    let other = EnumId(0usize, 1usize)
+    for (test, wrong_tag) in [(false, true), (false, false), (true, true), (true, false)] {
+        var tags = Set<u128>()
+        let _ = tags.insert(7u128)
+        var other_tags = Set<u128>()
+        let _ = other_tags.insert(7u128)
+        let representation = EnumRepresentation.Integer(Scalar.U8)
+        let enums = alloc.vec.from_array([
+            present(Enumeration(representation, take tags, List<VariantFields>(), true, span)),
+            present(Enumeration(representation, take other_tags, List<VariantFields>(), true, span))
+        ])
+        let bits = if wrong_tag { 8u128 } else { 7u128 }
+        var instructions = List<Instruction>()
+        if test {
+            instructions.push(Instruction(Operation.EnumVariant(declared, 7u128), span))
+            let owner = if wrong_tag { declared } else { other }
+            instructions.push(Instruction(Operation.EnumTest(owner, bits, 0usize), span))
+        } else {
+            instructions.push(Instruction(Operation.EnumVariant(declared, bits), span))
+        }
+        let blocks = alloc.vec.from_array([
+            Block(List<DataType>(), take instructions, Terminator.Return(if test { 1usize } else { 0usize }), span)
+        ])
+        let result = if test { DataType.Scalar(Scalar.Bool) } else { DataType.Enumeration(if wrong_tag { declared } else { other }) }
+        let functions = alloc.vec.from_array([Function(List<DataType>(), result, take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
+        let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, List<Product?>(), take enums)]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted an invalid enum value")
+        }
+        match (test || wrong_tag, error.violation) {
+            (true, Violation.Operand) | (false, Violation.Return) => {},
+            _ => core.panic.panic("incorrect enum operation diagnostic")
+        }
+    }
+}
+
+@test
+fn reject_forged_variant_edges(): Unit {
+    let span = Span(1, 2, 3)
+    let id = EnumId(0usize, 0usize)
+    let payload = DataType.Scalar(Scalar.I32)
+    for wrong_edge in [false, true] {
+        var tags = Set<u128>()
+        let _ = tags.insert(0u128)
+        let variants = alloc.vec.from_array([VariantFields(1usize, alloc.vec.from_array([payload]))])
+        let enums = alloc.vec.from_array([present(Enumeration(EnumRepresentation.Native, take tags, take variants, true, span))])
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Integer(Scalar.I32, 42u128), span),
+            Instruction(Operation.ConstructVariant(id, 0usize, alloc.vec.from_array([0usize])), span)
+        ])
+        let yes_types = alloc.vec.from_array([if wrong_edge { payload } else { DataType.Scalar(Scalar.U32) }])
+        let no_types = if wrong_edge { alloc.vec.from_array([payload]) } else { List<DataType>() }
+        let blocks = alloc.vec.from_array([
+            Block(List<DataType>(), take instructions,
+                Terminator.BranchVariant(id, 0usize, 1usize, Edge(1usize, List<usize>()), Edge(2usize, List<usize>())), span),
+            Block(take yes_types, List<Instruction>(), Terminator.Abort, span),
+            Block(take no_types, List<Instruction>(), Terminator.Abort, span)
+        ])
+        let functions = alloc.vec.from_array([Function(List<DataType>(), payload, take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
+        let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, List<Product?>(), take enums)]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted a forged payload argument")
+        }
+        let Violation.EdgeArguments = error.violation else { core.panic.panic("incorrect variant-edge diagnostic") }
+    }
+}
+
+@test
+fn typed_failure_pointer_success(): Unit {
+    let span = Span(1, 2, 3)
+    let pointer = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Scalar(Scalar.U8)))
+    for error_type in [DataType.Scalar(Scalar.U8), pointer] {
+        let instructions = alloc.vec.from_array([Instruction(Operation.Parameter(0usize), span)])
+        let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(0usize), span)])
+        let functions = alloc.vec.from_array([Function(alloc.vec.from_array([pointer]), pointer, take blocks,
+            span, InlineHint.Default, false, false, none, present(error_type), none, List<OwnedRoot>())])
+        let modules = alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())])
+        let result = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>()))
+        if error_type.is(pointer) {
+            let failure(error) = take result else { core.panic.panic("verifier admitted a pointer error") }
+            let Violation.Effect = error.violation else { core.panic.panic("incorrect pointer error diagnostic") }
+        } else {
+            let _ = (take result).or_panic()
+        }
+    }
+}
+
+@test
+fn reject_forged_typed_failures(): Unit {
+    let span = Span(1, 2, 3)
+    let target = FunctionId(0usize, 1usize)
+    let result = DataType.Scalar(Scalar.I32)
+    let declared = ProductId(0usize, 0usize)
+    let distinct = ProductId(0usize, 1usize)
+    for fault in 0u32..4u32 {
+        var caller_blocks = List<Block>()
+        if fault == 0u32 {
+            let instructions = alloc.vec.from_array([Instruction(Operation.Call(target, List<usize>()), span)])
+            caller_blocks.push(Block(List<DataType>(), take instructions, Terminator.Return(0usize), span))
+        } else {
+            let edge = Edge(1usize, List<usize>())
+            caller_blocks.push(Block(List<DataType>(), List<Instruction>(),
+                Terminator.Invoke(InvokeTarget.Direct(target), List<usize>(), present(take edge), Edge(2usize, List<usize>()), span), span))
+            caller_blocks.push(Block(alloc.vec.from_array([result]), List<Instruction>(), Terminator.Return(0usize), span))
+            let error_type = DataType.Product(if fault == 1u32 { distinct } else { declared })
+            let instructions = if fault == 3u32 {
+                alloc.vec.from_array([Instruction(Operation.Construct(distinct, List<usize>()), span)])
+            } else { List<Instruction>() }
+            caller_blocks.push(Block(alloc.vec.from_array([error_type]), take instructions,
+                Terminator.Raise(if fault == 3u32 { 1usize } else { 0usize }), span))
+        }
+        let outer = DataType.Product(if fault == 2u32 { distinct } else { declared })
+        let callee_blocks = alloc.vec.from_array([Block(List<DataType>(),
+            alloc.vec.from_array([Instruction(Operation.Construct(declared, List<usize>()), span)]),
+            Terminator.Raise(0usize), span)])
+        let functions = alloc.vec.from_array([
+            Function(List<DataType>(), result, take caller_blocks, span, InlineHint.Default, false, false, none, present(outer), none, List<OwnedRoot>()),
+            Function(List<DataType>(), result, take callee_blocks, span, InlineHint.Default, false, false, none, present(DataType.Product(declared)), none, List<OwnedRoot>())
+        ])
+        let products = alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, true, none)), present(Product(List<DataType>(), span, false, none, true, none))])
+        let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
+        let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted a forged typed failure operation")
+        }
+        match (fault, error.violation) {
+            (0u32, Violation.CallTarget) | (1u32, Violation.EdgeArguments) | (2u32 | 3u32, Violation.Effect) => {},
+            _ => core.panic.panic("incorrect typed failure diagnostic")
+        }
+    }
+}
+
+@test
+fn reject_forged_outcome_payloads(): Unit {
+    let span = Span(1, 2, 3)
+    let packet = ProductId(0usize, 0usize)
+    let other = ProductId(0usize, 1usize)
+    let scalar = DataType.Scalar(Scalar.I32)
+    let outcome = OutcomeType(EffectPayload.Product(packet), EffectPayload.Product(other))
+    for wrong_constructor in [false, true] {
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Construct(if wrong_constructor { other } else { packet }, List<usize>()), span),
+            Instruction(Operation.ConstructOutcome(outcome, false, 0usize), span)
+        ])
+        let blocks = alloc.vec.from_array([
+            Block(List<DataType>(), take instructions,
+                Terminator.SwitchOutcome(outcome, 1usize, Edge(1usize, List<usize>()), Edge(2usize, List<usize>())), span),
+            Block(alloc.vec.from_array([DataType.Product(other)]), alloc.vec.from_array([
+                Instruction(Operation.Integer(Scalar.I32, 0u128), span)
+            ]), Terminator.Return(1usize), span),
+            Block(alloc.vec.from_array([DataType.Product(other)]), alloc.vec.from_array([
+                Instruction(Operation.Integer(Scalar.I32, 1u128), span)
+            ]), Terminator.Return(1usize), span)
+        ])
+        let functions = alloc.vec.from_array([
+            Function(List<DataType>(), scalar, take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        ])
+        let products = alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, true, none)), present(Product(List<DataType>(), span, false, none, true, none))])
+        let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
+        let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted an invalid Outcome payload")
+        }
+        match (wrong_constructor, error.violation) {
+            (true, Violation.Operand) | (false, Violation.EdgeArguments) => {},
+            _ => core.panic.panic("incorrect Outcome payload diagnostic")
+        }
+    }
+}
+
+@test
+fn owned_outcome_switch_initializes_only_the_selected_destination(): Unit {
+    let span = Span(1, 2, 3)
+    let id = ProductId(0usize, 0usize)
+    let owner = DataType.Product(id)
+    let scalar = DataType.Scalar(Scalar.I32)
+    let outcome = OutcomeType(EffectPayload.Product(id), EffectPayload.Scalar(Scalar.I32))
+    for mode in [0u8, 1u8, 2u8] {
+        let destination = if mode == 1u8 { 1usize } else { 0usize }
+        let blocks = alloc.vec.from_array([
+            Block(List<DataType>(), alloc.vec.from_array([
+                Instruction(if mode == 2u8 { Operation.Construct(id, List<usize>()) } else { Operation.Unit }, span),
+                Instruction(if mode == 2u8 { Operation.InitOwned(0usize, 0usize) } else { Operation.Unit }, span),
+                Instruction(Operation.Construct(id, List<usize>()), span),
+                Instruction(Operation.ConstructOutcome(outcome, false, 2usize), span),
+                Instruction(Operation.InitOwned(1usize, 3usize), span)
+            ]), Terminator.SwitchOwnedOutcome(outcome, 1usize, present(destination), none,
+                Edge(1usize, List<usize>()), Edge(2usize, List<usize>())), span),
+            Block(List<DataType>(), alloc.vec.from_array([
+                Instruction(Operation.DropOwned(0usize), span),
+                Instruction(Operation.Integer(Scalar.I32, 7u128), span)
+            ]), Terminator.Return(1usize), span),
+            Block(alloc.vec.from_array([scalar]), List<Instruction>(), Terminator.Return(0usize), span)
+        ])
+        let roots = alloc.vec.from_array([OwnedRoot(owner, none), OwnedRoot(DataType.Outcome(outcome), none)])
+        let functions = alloc.vec.from_array([
+            Function(List<DataType>(), scalar, take blocks, span, InlineHint.Default, false, false, none, none, none, take roots)
+        ])
+        let products = alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, false, none))])
+        let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
+        let result = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>()))
+        match take result {
+            success(_) if mode == 0u8 => {},
+            failure(error) if mode != 0u8 => match error.violation {
+                Violation.Ownership => {},
+                _ => core.panic.panic("incorrect owned Outcome diagnostic")
+            },
+            _ => core.panic.panic("owned Outcome switch admitted the wrong root state")
+        }
+    }
+}
+
+@test
+fn owned_invoke_requires_a_vacant_result_root(): Unit {
+    let span = Span(1, 2, 3)
+    let id = ProductId(0usize, 0usize)
+    let owner = DataType.Product(id)
+    let scalar = DataType.Scalar(Scalar.I32)
+    let target = FunctionId(0usize, 1usize)
+    for mode in [0u8, 1u8, 2u8] {
+        var caller_code = List<Instruction>()
+        if mode == 2u8 {
+            caller_code.push(Instruction(Operation.Construct(id, List<usize>()), span))
+            caller_code.push(Instruction(Operation.InitOwned(0usize, 0usize), span))
+        }
+        let invoke = if mode == 1u8 { InvokeTarget.Direct(target) } else { InvokeTarget.DirectOwned(target, none, present(0usize)) }
+        let caller = alloc.vec.from_array([
+            Block(List<DataType>(), take caller_code, Terminator.Invoke(invoke, List<usize>(),
+                present(Edge(1usize, List<usize>())), Edge(2usize, List<usize>()), span), span),
+            Block(alloc.vec.from_array([scalar]), List<Instruction>(), Terminator.Return(0usize), span),
+            Block(List<DataType>(), alloc.vec.from_array([Instruction(Operation.MoveOwned(0usize), span)]),
+                Terminator.Raise(0usize), span)
+        ])
+        let callee = alloc.vec.from_array([Block(List<DataType>(),
+            alloc.vec.from_array([Instruction(Operation.Construct(id, List<usize>()), span)]), Terminator.Raise(0usize), span)])
+        let functions = alloc.vec.from_array([
+            Function(List<DataType>(), scalar, take caller, span, InlineHint.Default, false, false, none, present(owner), none,
+                alloc.vec.from_array([OwnedRoot(owner, none)])),
+            Function(List<DataType>(), scalar, take callee, span, InlineHint.Default, false, false, none, present(owner), none, List<OwnedRoot>())
+        ])
+        let products = alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, false, none))])
+        let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
+        let result = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>()))
+        match take result {
+            success(_) if mode == 0u8 => {},
+            failure(error) if mode != 0u8 => match error.violation {
+                Violation.Ownership => {},
+                _ => core.panic.panic("incorrect owned invoke diagnostic")
+            },
+            _ => core.panic.panic("owned invoke admitted the wrong root state")
+        }
+    }
+}
+
+@test
+fn reject_slice_index_with_wrong_nominal_element(): Unit {
+    let span = Span(1, 2, 3)
+    let element = ProductId(0usize, 0usize)
+    let other = DataType.Product(ProductId(0usize, 1usize))
+    let fields = DataType.Scalar(Scalar.I32)
+    let products = alloc.vec.from_array([
+        present(Product(alloc.vec.from_array([fields]), span, false, none, true, none)),
+        present(Product(alloc.vec.from_array([fields]), span, false, none, true, none))
+    ])
+    let instructions = alloc.vec.from_array([
+        Instruction(Operation.Parameter(0usize), span),
+        Instruction(Operation.Integer(Scalar.Usize, 0u128), span),
+        Instruction(Operation.SliceIndex(0usize, 1usize, Scalar.Usize, other, false), span)
+    ])
+    let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(2usize), span)])
+    let functions = alloc.vec.from_array([
+        Function(alloc.vec.from_array([DataType.BorrowedProducts(element)]), other, take blocks,
+            span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+    ])
+    let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
+    let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        core.panic.panic("verifier admitted a different nominal slice element")
+    }
+    let Violation.Operand = error.violation else { core.panic.panic("incorrect slice element diagnostic") }
+}
+
+@test
+fn reject_forged_array_call_arguments(): Unit {
+    let span = Span(1, 2, 3)
+    let scalar = DataType.Scalar(Scalar.I32)
+    for oversized in [false, true] {
+        var products = List<Product?>()
+        products.push(present(Product(alloc.vec.from_array([DataType.Scalar(Scalar.U64)]), span, false, none, true, none)))
+        let count = if oversized { 60usize } else { 2usize }
+        for index in 1usize..count {
+            let child = DataType.Product(ProductId(0usize, index - 1usize))
+            let fields = if oversized { alloc.vec.from_array([child, child]) }
+                else { alloc.vec.from_array([DataType.Scalar(Scalar.U64)]) }
+            products.push(present(Product(take fields, span, false, none, true, none)))
+        }
+        let element = ProductId(0usize, count - 1usize)
+        let supplied = if oversized { element } else { ProductId(0usize, 0usize) }
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.CallWithArrays(FunctionId(0usize, 1usize), List<usize>(),
+                alloc.vec.from_array([ArrayArgument(0usize, element, alloc.vec.from_array([0usize, 0usize]))])), span)
+        ])
+        let caller = Function(alloc.vec.from_array([DataType.Product(supplied)]), scalar,
+            alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(1usize), span)]),
+            span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        let callee = Function(alloc.vec.from_array([DataType.BorrowedProducts(element)]), scalar,
+            alloc.vec.from_array([Block(List<DataType>(), alloc.vec.from_array([Instruction(Operation.Integer(Scalar.I32, 0u128), span)]),
+                Terminator.Return(0usize), span)]), span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        let modules = alloc.vec.from_array([
+            Module(alloc.vec.from_array([take caller, take callee]), take products, List<Enumeration?>())
+        ])
+        let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted invalid call-scoped array storage")
+        }
+        match (oversized, error.violation) {
+            (true, Violation.Product) | (false, Violation.ArgumentType) => {},
+            _ => core.panic.panic("incorrect call-scoped array diagnostic")
+        }
+    }
+}
+
+@test
+fn reject_forged_optional_payloads(): Unit {
+    let span = Span(1, 2, 3)
+    let integer = DataType.Scalar(Scalar.Usize)
+    let payload = CopyPayload.Scalar(Scalar.Usize)
+    for wrong_constructor in [false, true] {
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Integer(Scalar.I32, 1u128), span),
+            Instruction(Operation.ConstructOptional(payload, if wrong_constructor { present(0usize) } else { none }), span)
+        ])
+        let blocks = alloc.vec.from_array([
+            Block(List<DataType>(), take instructions,
+                Terminator.SwitchOptional(payload, 1usize, Edge(1usize, List<usize>()), Edge(2usize, List<usize>())), span),
+            Block(alloc.vec.from_array([integer]), List<Instruction>(), Terminator.Return(0usize), span),
+            Block(alloc.vec.from_array([integer]), List<Instruction>(), Terminator.Return(0usize), span)
+        ])
+        let functions = alloc.vec.from_array([
+            Function(List<DataType>(), integer, take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        ])
+        let modules = alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())])
+        let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted an invalid optional payload")
+        }
+
+        match (wrong_constructor, error.violation) {
+            (true, Violation.Operand) | (false, Violation.EdgeArguments) => {},
+            _ => core.panic.panic("incorrect optional payload diagnostic")
+        }
+    }
+}
+
+@test
+fn optional_cell_requires_an_owned_replacement_and_exposes_only_a_read_payload(): Unit throws InvalidIr {
+    let span = Span(1, 2, 3)
+    let id = ProductId(0usize, 0usize)
+    let payload = CopyPayload.Product(id)
+    let scalar = DataType.Scalar(Scalar.I32)
+    for mode in 0u32..3u32 {
+        var instructions = alloc.vec.from_array([
+            Instruction(Operation.StaticAddress(StaticId(0usize)), span),
+            Instruction(Operation.ProjectOptionalCell(0usize), span),
+            Instruction(Operation.ConstructOptional(payload, none), span),
+            Instruction(Operation.InitOwned(0usize, 2usize), span),
+            Instruction(Operation.ReplaceOptionalCell(id, 1usize, 0usize), span)
+        ])
+        if mode == 1u32 { instructions.push(Instruction(Operation.ReplaceOptionalCell(id, 1usize, 0usize), span)) }
+        let address = if mode == 2u32 { DataType.ProductPlace(id) } else { DataType.ReadProductPlace(id) }
+        let blocks = alloc.vec.from_array([
+            Block(List<DataType>(), take instructions,
+                Terminator.BranchOptionalCell(id, 1usize, Edge(1usize, List<usize>()), Edge(2usize, List<usize>())), span),
+            Block(alloc.vec.from_array([address]), alloc.vec.from_array([
+                Instruction(Operation.ProjectStorage(id, 0usize, 0usize), span),
+                Instruction(Operation.LoadStorage(1usize), span)
+            ]), Terminator.Return(2usize), span),
+            Block(List<DataType>(), alloc.vec.from_array([Instruction(Operation.Integer(Scalar.I32, 42u128), span)]),
+                Terminator.Return(0usize), span)
+        ])
+        let owner = OwnedRoot(DataType.Optional(payload), none)
+        let functions = alloc.vec.from_array([Function(List<DataType>(), scalar, take blocks, span, InlineHint.Default,
+            false, false, none, none, none, alloc.vec.from_array([owner]))])
+        let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([scalar]), span, false, none, false, none))])
+        let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
+        let statics = alloc.vec.from_array([StaticStorage(mettle_types.StaticInitializer.EmptyOptionalCell(id), span)])
+        let result = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), take statics))
+        match take result {
+            success(_) => { if mode != 0u32 { core.panic.panic("verifier admitted an invalid optional cell program") } },
+            failure(error) => {
+                match (mode, error.violation) {
+                    (1u32, Violation.Ownership) | (2u32, Violation.EdgeArguments) => {},
+                    _ => throw error
+                }
+            }
+        }
+    }
+}
+
+@test
+fn optional_cell_return_requires_the_declared_source_on_every_edge(): Unit throws InvalidIr {
+    let span = Span(1, 2, 3)
+    let id = ProductId(0usize, 0usize)
+    let address = DataType.ReadOptionalCell(id)
+    let result_type = DataType.ReadProductPlace(id)
+    let scalar = DataType.Scalar(Scalar.I32)
+    for source in [0usize, 1usize] {
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.ProjectOptionalCell(0usize), span)
+        ])
+        let blocks = alloc.vec.from_array([
+            Block(List<DataType>(), take instructions,
+                Terminator.BranchOptionalCell(id, 1usize, Edge(1usize, List<usize>()), Edge(2usize, List<usize>())), span),
+            Block(alloc.vec.from_array([result_type]), alloc.vec.from_array([Instruction(Operation.Parameter(2usize), span)]),
+                Terminator.Branch(1usize, Edge(4usize, alloc.vec.from_array([0usize])), Edge(3usize, List<usize>())), span),
+            Block(List<DataType>(), List<Instruction>(), Terminator.Abort, span),
+            Block(List<DataType>(), alloc.vec.from_array([
+                Instruction(Operation.Parameter(source), span),
+                Instruction(Operation.ProjectOptionalCell(0usize), span)
+            ]), Terminator.BranchOptionalCell(id, 1usize, Edge(4usize, List<usize>()), Edge(2usize, List<usize>())), span),
+            Block(alloc.vec.from_array([result_type]), List<Instruction>(), Terminator.Return(0usize), span)
+        ])
+        let parameters = alloc.vec.from_array([address, address, DataType.Scalar(Scalar.Bool)])
+        let functions = alloc.vec.from_array([Function(take parameters, result_type, take blocks, span, InlineHint.Default,
+            false, false, none, none, present(0usize), List<OwnedRoot>())])
+        let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([scalar]), span, false, none, false, none))])
+        let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
+        let result = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>()))
+        match take result {
+            success(_) => { if source != 0usize { core.panic.panic("verifier accepted a cell payload borrowed from the wrong parameter") } },
+            failure(error) => {
+                if source == 0usize { throw error }
+                if let Violation.Return = error.violation {} else { throw error }
+            }
+        }
+    }
+}
+
+@test
+fn rejects_unchecked_unreachable_cell_return_edge(): Unit {
+    let span = Span(1, 2, 3)
+    let id = ProductId(0usize, 0usize)
+    let cell = DataType.ReadOptionalCell(id)
+    let payload = DataType.ReadProductPlace(id)
+    let entry = Block(List<DataType>(), alloc.vec.from_array([
+        Instruction(Operation.Parameter(0usize), span),
+        Instruction(Operation.ProjectOptionalCell(0usize), span)
+    ]), Terminator.BranchOptionalCell(id, 1usize, Edge(1usize, List<usize>()), Edge(2usize, List<usize>())), span)
+    let blocks = alloc.vec.from_array([
+        take entry,
+        Block(alloc.vec.from_array([payload]), List<Instruction>(), Terminator.Return(0usize), span),
+        Block(List<DataType>(), List<Instruction>(), Terminator.Abort, span),
+        Block(List<DataType>(), List<Instruction>(), Terminator.Jump(Edge(4usize, List<usize>())), span)
+    ])
+    let function = Function(alloc.vec.from_array([cell]), payload, take blocks, span, InlineHint.Default,
+        false, false, none, none, present(0usize), List<OwnedRoot>())
+    let item = Product(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), span, false, none, false, none)
+    let modules = alloc.vec.from_array([Module(alloc.vec.from_array([take function]),
+        alloc.vec.from_array([present(take item)]), List<Enumeration?>())])
+    let failure(error) = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        panic("verifier admitted an unchecked cell-result edge")
+    }
+    let Violation.UnreachableBlock = error.violation else { panic("incorrect unreachable-block diagnostic") }
+}
+
+@test
+fn owned_optional_only_initializes_present_payload(): Unit {
+    let span = Span(1, 2, 3)
+    let id = ProductId(0usize, 0usize)
+    let payload = CopyPayload.Product(id)
+    let optional = DataType.Optional(payload)
+    for read_absent in [false, true] {
+        let blocks = alloc.vec.from_array([
+            Block(List<DataType>(), List<Instruction>(),
+                Terminator.SwitchOwnedOptional(payload, 0usize, 1usize, Edge(1usize, List<usize>()), Edge(2usize, List<usize>())), span),
+            Block(List<DataType>(), alloc.vec.from_array([
+                Instruction(Operation.MoveOwned(1usize), span),
+                Instruction(Operation.ConstructOptional(payload, present(0usize)), span),
+            ]), Terminator.Return(1usize), span),
+            Block(List<DataType>(), alloc.vec.from_array([
+                Instruction(if read_absent { Operation.MoveOwned(1usize) } else { Operation.Unit }, span),
+                Instruction(Operation.ConstructOptional(payload, none), span)
+            ]), Terminator.Return(1usize), span)
+        ])
+        let roots = alloc.vec.from_array([OwnedRoot(optional, present(0usize)), OwnedRoot(payload.value_type(), none)])
+        let functions = alloc.vec.from_array([
+            Function(alloc.vec.from_array([optional]), optional, take blocks, span, InlineHint.Default, false,
+                false, none, none, none, take roots)
+        ])
+        let products = alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, false, none))])
+        let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
+        let result = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>()))
+        match take result {
+            success(_) if !read_absent => {},
+            failure(error) if read_absent => {
+                let Violation.Ownership = error.violation else { core.panic.panic("incorrect owned Optional diagnostic") }
+            },
+            _ => core.panic.panic("owned Optional switch admitted the wrong root state")
+        }
+    }
+}
+
+@test
+fn black_box_consumes_owned_operand(): Unit throws InvalidIr {
+    let span = Span(1, 2, 3)
+    let id = ProductId(0usize, 0usize)
+    let scalar = DataType.Scalar(Scalar.I32)
+    let owner = DataType.Product(id)
+    for returned in [1usize, 2usize] {
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Integer(Scalar.I32, 42u128), span),
+            Instruction(Operation.Construct(id, alloc.vec.from_array([0usize])), span),
+            Instruction(Operation.BlackBox(owner, 1usize), span)
+        ])
+        let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(returned), span)])
+        let functions = alloc.vec.from_array([Function(List<DataType>(), owner, take blocks, span, InlineHint.Default,
+            false, false, none, none, none, List<OwnedRoot>())])
+        let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([scalar]), span, false, none, false, none))])
+        let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
+        let result = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>()))
+        match take result {
+            success(_) => { if returned == 1usize { core.panic.panic("black box allowed the moved operand to be returned") } },
+            failure(error) => {
+                if returned != 1usize { throw error }
+                if let Violation.Ownership = error.violation {} else { throw error }
+            }
+        }
+    }
+}
+
+@test
+fn reject_recursive_optional_product_storage(): Unit {
+    let span = Span(1, 2, 3)
+    let first = ProductId(0usize, 0usize)
+    let second = ProductId(0usize, 1usize)
+    let products = alloc.vec.from_array([
+        present(Product(alloc.vec.from_array([DataType.Optional(CopyPayload.Product(second))]), span, false, none, true, none)),
+        present(Product(alloc.vec.from_array([DataType.Product(first)]), span, false, none, true, none))
+    ])
+    let modules = alloc.vec.from_array([Module(List<Function>(), take products, List<Enumeration?>())])
+    let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        core.panic.panic("verifier admitted a cycle through an optional payload")
+    }
+    let Violation.Product = error.violation else { core.panic.panic("incorrect optional product cycle diagnostic") }
+}
+
+@test
+fn owned_join_requires_cleanup_and_definite_initialization(): Unit {
+    let span = Span(0, 0, 0)
+    let id = ProductId(0usize, 0usize)
+    for mode in [0u8, 1u8, 2u8] {
+        let entry = Block(List<DataType>(), alloc.vec.from_array([Instruction(Operation.Boolean(true), span)]),
+            Terminator.Branch(0usize, Edge(1usize, List<usize>()), Edge(2usize, List<usize>())), span)
+        let live = Block(List<DataType>(), alloc.vec.from_array([
+            Instruction(Operation.Construct(id, List<usize>()), span), Instruction(Operation.InitOwned(0usize, 0usize), span)
+        ]), Terminator.Jump(Edge(3usize, List<usize>())), span)
+        let dead = Block(List<DataType>(), List<Instruction>(), Terminator.Jump(Edge(3usize, List<usize>())), span)
+        var ending = List<Instruction>()
+        if mode == 0u8 { ending.push(Instruction(Operation.DropOwned(0usize), span)) }
+        if mode == 1u8 { ending.push(Instruction(Operation.BorrowOwned(0usize, false), span)) }
+        let result = ending.len()
+        ending.push(Instruction(Operation.Unit, span))
+        let join = Block(List<DataType>(), take ending, Terminator.Return(result), span)
+        let body = Function(List<DataType>(), DataType.Scalar(Scalar.Unit),
+            alloc.vec.from_array([take entry, take live, take dead, take join]), span,
+            InlineHint.Default, false, false, none, none, none, alloc.vec.from_array([OwnedRoot(DataType.Product(id), none)]))
+        let products = alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, false, none))])
+        let program = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take body]), take products,
+            List<Enumeration?>())]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())
+        match take capture verify(take program) {
+            success(_) => assert(mode == 0u8, "owned root accepted without definite initialization or cleanup"),
+            failure(error) => {
+                let Violation.Ownership = error.violation else { core.panic.panic("wrong ownership diagnostic") }
+                assert(mode != 0u8, "conditional drop must accept a maybe-initialized root")
+            },
+        }
+    }
+}
+
+@test
+fn reject_copies_into_temporary_arrays_and_stale_owned_views(): Unit {
+    let span = Span(0, 0, 0)
+    let id = ProductId(0usize, 0usize)
+    for array in [true, false] {
+        var instructions = alloc.vec.from_array([Instruction(Operation.Integer(Scalar.I32, 7u128), span),
+            Instruction(Operation.Construct(id, alloc.vec.from_array([0usize])), span)])
+        if array {
+            instructions.push(Instruction(Operation.StackSlice(0u32, id, alloc.vec.from_array([1usize])), span))
+        } else {
+            instructions.push(Instruction(Operation.InitOwned(0usize, 1usize), span))
+            instructions.push(Instruction(Operation.BorrowOwned(0usize, false), span))
+            instructions.push(Instruction(Operation.DropOwned(0usize), span))
+            instructions.push(Instruction(Operation.Construct(id, alloc.vec.from_array([0usize])), span))
+            instructions.push(Instruction(Operation.InitOwned(0usize, 5usize), span))
+            instructions.push(Instruction(Operation.ProjectStorage(id, 0usize, 3usize), span))
+            instructions.push(Instruction(Operation.DropOwned(0usize), span))
+        }
+        let result = instructions.len()
+        instructions.push(Instruction(Operation.Unit, span))
+        let body = Function(List<DataType>(), DataType.Scalar(Scalar.Unit),
+            alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(result), span)]),
+            span, InlineHint.Default, false, false, none, none, none, alloc.vec.from_array([OwnedRoot(DataType.Product(id), none)]))
+        let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]),
+            span, false, none, false, none))])
+        let module_ir = Module(alloc.vec.from_array([take body]), take products, List<Enumeration?>())
+        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+            core.panic.panic("verifier admitted an untracked owner or a stale borrow")
+        }
+        let Violation.Ownership = error.violation else { core.panic.panic("wrong ownership diagnostic") }
+    }
+}
+
+@test
+fn owned_variant_moves_nested_payload_and_rejects_reuse(): Unit {
+    let span = Span(0, 0, 0)
+    let owner = EnumId(0usize, 0usize)
+    let child = ProductId(0usize, 0usize)
+    let unit = DataType.Scalar(Scalar.Unit)
+    for mode in [0u8, 1u8, 2u8] {
+        let held = DataType.Enumeration(owner)
+        let payload = if mode == 2u8 { DataType.Optional(CopyPayload.Enumeration(EnumId(0usize, 1usize))) }
+            else { DataType.Product(child) }
+        var tags = Set<u128>()
+        let _ = tags.insert(0u128)
+        let copyable = mode == 2u8
+        let variants = alloc.vec.from_array([VariantFields(1usize, alloc.vec.from_array([payload]))])
+        var nested_tags = Set<u128>()
+        let _ = nested_tags.insert(0u128)
+        let nested = if mode == 2u8 { present(Enumeration(EnumRepresentation.Native, take nested_tags,
+            alloc.vec.from_array([VariantFields(1usize, alloc.vec.from_array([held]))]), true, span)) } else { none }
+        let enums = alloc.vec.from_array([present(Enumeration(EnumRepresentation.Native, take tags, take variants, copyable, span)),
+            take nested])
+        var code = alloc.vec.from_array([
+            Instruction(Operation.Construct(child, List<usize>()), span),
+            Instruction(Operation.ConstructVariant(owner, 0usize, alloc.vec.from_array([0usize])), span),
+            Instruction(Operation.InitOwned(0usize, 1usize), span)
+        ])
+        if mode == 1u8 { code.push(Instruction(Operation.ConstructVariant(owner, 0usize, alloc.vec.from_array([0usize])), span)) }
+        code.push(Instruction(Operation.DropOwned(0usize), span))
+        let result = code.len()
+        code.push(Instruction(Operation.Unit, span))
+        let function = Function(List<DataType>(), unit,
+            alloc.vec.from_array([Block(List<DataType>(), take code, Terminator.Return(result), span)]),
+            span, InlineHint.Default, false, false, none, none, none, alloc.vec.from_array([OwnedRoot(held, none)]))
+        let products = alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, false, none))])
+        let program = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take function]), take products, take enums)]),
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())
+        match take capture verify(take program) {
+            success(_) => assert(mode == 0u8, "admitted repeated transfer or recursive payload layout"),
+            failure(error) => {
+                let expected = match error.violation {
+                    Violation.Ownership => mode == 1u8,
+                    Violation.Enumeration => mode == 2u8,
+                    _ => false,
+                }
+                assert(expected, "unexpected enum verification failure")
+            },
+        }
+    }
+}
+
+@test
+fn read_variant_payload_cannot_outlive_its_root(): Unit {
+    let span = Span(0, 0, 0)
+    let scalar = DataType.Scalar(Scalar.I32)
+    let leaf = ProductId(0usize, 0usize)
+    let wrapper = ProductId(0usize, 1usize)
+    let id = EnumId(0usize, 0usize)
+    let ty = DataType.Enumeration(id)
+    for stale in [false, true] {
+        let products = alloc.vec.from_array([
+            present(Product(alloc.vec.from_array([scalar]), span, false, none, false, none)),
+            present(Product(alloc.vec.from_array([ty]), span, false, none, false, none))
+        ])
+        var tags = Set<u128>()
+        let _ = tags.insert(0u128)
+        let enums = alloc.vec.from_array([present(Enumeration(EnumRepresentation.Native, take tags,
+            alloc.vec.from_array([VariantFields(1usize, alloc.vec.from_array([DataType.Product(leaf)]))]), false, span))])
+        let entry = Block(List<DataType>(), alloc.vec.from_array([
+            Instruction(Operation.Integer(Scalar.I32, 42u128), span),
+            Instruction(Operation.Construct(leaf, alloc.vec.from_array([0usize])), span),
+            Instruction(Operation.ConstructVariant(id, 0usize, alloc.vec.from_array([1usize])), span),
+            Instruction(Operation.Construct(wrapper, alloc.vec.from_array([2usize])), span),
+            Instruction(Operation.InitOwned(0usize, 3usize), span),
+            Instruction(Operation.BorrowOwned(0usize, false), span),
+            Instruction(Operation.ProjectStorage(wrapper, 0usize, 5usize), span),
+        ]), Terminator.BranchReadVariant(id, 0usize, 6usize,
+            Edge(1usize, List<usize>()), Edge(2usize, List<usize>())), span)
+        let loan = DataType.ReadProductPlace(leaf)
+        let relay = if stale { alloc.vec.from_array([
+            Instruction(Operation.DropOwned(0usize), span),
+            Instruction(Operation.Integer(Scalar.I32, 0u128), span),
+            Instruction(Operation.Construct(leaf, alloc.vec.from_array([2usize])), span),
+            Instruction(Operation.ConstructVariant(id, 0usize, alloc.vec.from_array([3usize])), span),
+            Instruction(Operation.Construct(wrapper, alloc.vec.from_array([4usize])), span),
+            Instruction(Operation.InitOwned(0usize, 5usize), span),
+        ]) } else { List<Instruction>() }
+        let projected = Block(alloc.vec.from_array([loan]), take relay,
+            Terminator.Jump(Edge(3usize, alloc.vec.from_array([0usize]))), span)
+        var body = List<Instruction>()
+        body.push(Instruction(Operation.ProjectStorage(leaf, 0usize, 0usize), span))
+        let field = body.len()
+        body.push(Instruction(Operation.LoadStorage(field), span))
+        body.push(Instruction(Operation.DropOwned(0usize), span))
+        let arm = Block(alloc.vec.from_array([DataType.ReadProductPlace(leaf)]), take body, Terminator.Return(field + 1usize), span)
+        let fallback = Block(List<DataType>(), alloc.vec.from_array([
+            Instruction(Operation.DropOwned(0usize), span), Instruction(Operation.Integer(Scalar.I32, 0u128), span)
+        ]), Terminator.Return(1usize), span)
+        let function = Function(List<DataType>(), scalar, alloc.vec.from_array([take entry, take projected, take fallback, take arm]), span,
+            InlineHint.Default, false, false, none, none, none, alloc.vec.from_array([OwnedRoot(DataType.Product(wrapper), none)]))
+        let program = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take function]), take products, take enums)]),
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())
+        match take capture verify(take program) {
+            success(_) => assert(!stale, "admitted payload access after dropping its root"),
+            failure(error) => {
+                let Violation.Ownership = error.violation else { core.panic.panic("unexpected read projection violation") }
+                assert(stale, "rejected a live read projection")
+            },
+        }
+    }
+}

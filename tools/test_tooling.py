@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import selfhost
 import test_linux_target as linux
 import unicode_tables as unicode
 
@@ -93,6 +94,51 @@ class CacheEnvironmentTests(unittest.TestCase):
             self.assertGreater(cache_bytes(), remaining)
 
 
+class SelfHostLauncherTests(unittest.TestCase):
+    def test_stage2_uses_stage1_and_frozen_inputs(self):
+        with tempfile.TemporaryDirectory(dir=OUTPUT) as temporary:
+            root = Path(temporary)
+            llvm = root / ".tools/linux-x86_64/llvm"
+            tools = llvm / "bin"
+            tools.mkdir(parents=True)
+            pin = {"bin": "bin"}
+            (llvm / ".artifact.json").write_text(json.dumps(pin))
+            for name in ("clang++", "llvm-as", "ld.lld"):
+                tool = tools / name
+                tool.write_text("#!/bin/sh\nexit 0\n")
+                tool.chmod(0o700)
+            seed = root / "seed"
+            seed.with_name("libmettle_runtime.a").touch()
+            seed.write_text(f"""#!{sys.executable}
+import os
+import shutil
+import sys
+from pathlib import Path
+
+arguments = sys.argv[1:]
+assert "--frozen" in arguments and "--standalone" in arguments
+assert Path(os.environ["METTLE_RUNTIME"]).is_file()
+assert Path(os.environ["PATH"].split(os.pathsep)[0], "llvm-as").is_file()
+output = Path(arguments[arguments.index("-o") + 1])
+output.with_suffix(".producer").write_text(sys.argv[0])
+shutil.copy2(sys.argv[0], output)
+""")
+            seed.chmod(0o700)
+            output = root / "out"
+            stage1 = output / "stage1/mettle"
+            args = SimpleNamespace(seed=seed, output=output, command="stage2")
+            with patch.object(selfhost, "ROOT", root), \
+                    patch.object(selfhost, "artifacts", return_value={"llvm": pin}):
+                with self.assertRaisesRegex(FileNotFoundError, "stage1/mettle"):
+                    selfhost.run(args)
+                args.command = "stage1"
+                self.assertEqual(selfhost.run(args), 0)
+                args.command = "stage2"
+                self.assertEqual(selfhost.run(args), 0)
+            self.assertEqual(stage1.with_suffix(".producer").read_text(), str(seed))
+            self.assertEqual((output / "stage2/mettle.producer").read_text(), str(stage1))
+
+
 class ProbeRunnerTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(dir=OUTPUT)
@@ -127,18 +173,27 @@ if action == "interrupt":
     os.kill(os.getppid(), signal.SIGKILL)
 if action == "fail":
     sys.exit("expected probe failure")
+if sys.argv[1] == "tokens":
+    print('{{"tokens":[]}}')
 """)
             tool.chmod(0o700)
 
-    def run_probe(self, report, *options, action=""):
-        runner = Path(__file__).resolve().parents[1] / "tests" / "probes.py"
+    def run_probe(self, report, *options, action="", suite="parser"):
+        runner = Path(__file__).resolve().parents[1] / "tests" / "selfhost" / "probes.py"
+        mode = f"selfhost-{suite}"
+        pattern = "^empty$" if suite == "lexer" else "^check-scalar-test-attribute$"
         result = subprocess.run(
-            [sys.executable, str(runner), "selfhost-parser", str(self.root / "bootstrap"),
+            [sys.executable, str(runner), mode, str(self.root / "bootstrap"),
              str(self.root / report), "--seed", str(self.root / "native"),
-             "--filter", "^check-scalar-test-attribute$", *options],
+             "--filter", pattern, *options],
             env={**self.environment, "PROBE_ACTION": action}, text=True, capture_output=True)
-        evidence = self.root / report / "selfhost-parser" / "evidence.json"
+        evidence = self.root / report / mode / "evidence.json"
         return result, json.loads(evidence.read_text()) if evidence.exists() else None
+
+    def test_lexer_compares_structured_tokens(self):
+        result, evidence = self.run_probe("lexer", suite="lexer")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([case["name"] for case in evidence["cases"]], ["empty"])
 
     def test_repeat_reuses_cache_and_disposes_scratch(self):
         result, first = self.run_probe("first")
@@ -236,19 +291,35 @@ class SchedulingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=OUTPUT) as temporary:
             root = Path(temporary)
             run = root / "run"
-            run.mkdir()
-            (run / "wanted.mt").write_text("fn main(): i32 { 0 }\n")
-            (run / "ignored.mt").write_text("// unknown: invalid\n")
+            (run / "types").mkdir(parents=True)
+            (run / "syntax").mkdir()
+            wanted = run / "syntax" / "wanted.mt"
+            earlier_stem = run / "types" / "alpha.mt"
+            ignored = run / "types" / "ignored.mt"
+            wanted.write_text("fn main(): i32 { 0 }\n")
+            earlier_stem.write_text("fn main(): i32 { 0 }\n")
+            ignored.write_text("// unknown: invalid\n")
+            flat = run / "flat.mt"
+            flat.write_text("fn main(): i32 { 0 }\n")
+            helpers = run / "types" / "source_helpers"
+            helpers.mkdir()
+            (helpers / "module.mt").write_text("// unknown: invalid\n")
             self.assertEqual(
-                [case.name for case in source_runner.load_cases("run", root, pattern="^wanted$")],
-                ["wanted"])
-            (run / "ignored.mt").unlink()
+                [case.name for case in source_runner.load_cases(
+                    "run", root, pattern="^(alpha|wanted)$")],
+                ["alpha", "wanted"])
+            self.assertEqual(
+                [case.name for case in source_runner.load_cases("run", root, pattern="^flat$")],
+                ["flat"])
+            ignored.unlink()
+            flat.unlink()
+            earlier_stem.unlink()
             for index in range(7):
                 ignored = next(f"ignored-{number}" for number in range(100)
                                if not scheduling.select(
                                    source_runner.PROFILES, lambda profile: f"ignored-{number}:{profile}",
                                    index, 7))
-                path = run / f"{ignored}.mt"
+                path = run / "syntax" / f"{ignored}.mt"
                 path.write_text("// unknown: invalid\n")
                 cases = source_runner.load_cases("run", root, shard_index=index, shard_count=7)
                 expected = bool(scheduling.select(
@@ -600,7 +671,7 @@ class LinuxOracleTests(unittest.TestCase):
         program.write_bytes(b"mock linked artifact")
         case = source_runner.parse_case(
             linux.ROOT / "tests" / "source" / "run" /
-            "i13-macro-equivalents-panic-print.mt", "run")
+            "library" / "macros" / "i13-macro-equivalents-panic-print.mt", "run")
         request = {"object": "source.o", "program": str(program), "expected": 0,
                    "output": case.output}
         for stdout, stderr, accepted in (

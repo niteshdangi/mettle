@@ -21,8 +21,10 @@ from that entry. See the
 ## Building the compiler
 
 Requires Python 3.9+, curl and the pinned toolchain. Ubuntu needs
-`build-essential`, `zlib1g-dev`, `libzstd-dev` and `libxml2-dev`. Under WSL2,
-keep the checkout in the Linux filesystem rather than `/mnt/c` or `/mnt/d`.
+`build-essential`, `zlib1g-dev`, `libzstd-dev` and `libxml2-dev`. The pinned
+Linux linker also needs the `libxml2.so.2` runtime, which newer distributions
+may ship separately. Under WSL2, keep the checkout in the Linux filesystem
+rather than `/mnt/c` or `/mnt/d`.
 
 ```sh
 python3 tools/bootstrap.py
@@ -50,6 +52,26 @@ $P/cmake/bin/cmake --build build/linux-x86_64/Release
 The pinned Linux LLVM archives use ThinLTO; subsequent links reuse
 `build/linux-x86_64/llvm-thinlto-cache/`. macOS builds additionally require
 the Command Line Tools SDK and zstd development library.
+
+### Building the Mettle compiler with Mettle
+
+On Linux x86-64, build the C++ seed first, then select a stage or parity suite:
+
+```sh
+python3 tools/selfhost.py stage1
+python3 tools/selfhost.py parity lexer
+python3 tools/selfhost.py parity parser --filter '^check-scalar-test-attribute$'
+python3 tools/selfhost.py stage2
+```
+
+Stage 1 builds `compiler/driver` with the C++ seed. Stage 2 rebuilds it with the
+existing Stage 1 binary. Both use frozen package locks and the pinned LLVM tools;
+neither runs as part of the default CMake build. Select a different seed with
+`--seed PATH` (the runtime archive must be beside it) and use `--output DIR` before
+the subcommand to override `build/linux-x86_64/selfhost`. Lexer and parser
+parity use Stage 1. Unicode parity builds its own conformance executable and
+takes `--ucd-dir DIR` with Unicode 16.0.0 inputs. These are development checks,
+not release qualification.
 
 ## Using the compiler
 
@@ -117,7 +139,7 @@ configuration the source and library shards use before those shards start. CTest
 them for any selected dependent test (`ctest -j 3 -R '^library\.std\.'` primes only
 `std`); `-FA mettle-cache` skips them. A source case whose `flags` change the
 checked-library key needs a matching `mettle_add_cache_prime` line in
-`CMakeLists.txt`. Package shards assert cold caches and keep private ones. Keep the
+`tests/CMakeLists.txt`. Package shards assert cold caches and keep private ones. Keep the
 build directory between runs: `test-cache`, `durations.json` and CTest's cost data
 all make later runs faster. For one case or file, run the standalone runner with
 `--filter REGEX` (or `ctest -R '^source\.run\.3$'` for one shard) instead of a suite.
@@ -167,7 +189,8 @@ values. Use `let _ = expression` for intentional discards.
 - [Platforms and profiles](docs/spec/platform-contracts.md)
   and [toolchain pins](docs/toolchain-pins.json)
 - [Core example expectations](examples/core/expectations.json)
-  and [extended expectations](examples/spec/expectations.json)
+  and [extended expectations](examples/spec/expectations.json). Rejection cases
+  not yet covered by the executable source suite live in `tests/specification/`.
 
 V1 uses C++/LLVM; V1.1 is substantively self-hosted with LLVM; V1.2 uses an
 independent production backend. Development subsets are not reduced V1 releases.

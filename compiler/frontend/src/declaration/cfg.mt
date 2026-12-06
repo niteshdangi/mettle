@@ -2,7 +2,7 @@ import alloc.string.String
 import alloc.vec.List
 import mettle_foundation.Span
 import mettle_syntax.{ Kind, Token }
-import super.{ CheckError, CheckPhase }
+import super.super.{ CheckError, CheckPhase }
 
 type Predicate<region r> {
     bytes: read [u8] from r
@@ -102,7 +102,7 @@ extend<region r> Predicate<region r> {
     }
 }
 
-pub parent fn included(read bytes: [u8], read tokens: [Token], read features: List<String>,
+internal fn included(read bytes: [u8], read tokens: [Token], read features: List<String>,
     debug_assertions: bool, span: Span): bool throws CheckError {
     var predicate = Predicate(read bytes, read tokens, read features, debug_assertions, 0usize, span)
     if !predicate.consume(b"(") {

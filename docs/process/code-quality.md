@@ -203,10 +203,11 @@ Use existing CTest/Python fixture infrastructure. Keep pure checks deterministic
 control seeds and record inputs for randomized/model tests. Do not add a test
 framework to avoid a simple fixture. Tests must not require installed Rust for
 ordinary Mettle development; Rust remains an optional comparator/interop tool.
-Source cases are one file each in `tests/source/run` (accepted programs, executed per
-profile) and `tests/source/fail` (rejected programs); leading `// key: value` lines configure
-the expected exit status, profiles, flags, timeout and diagnostics (`tests/source.py` documents
-them). Standalone runners execute independent source/profile units in parallel (`-j`,
+Source cases are grouped by feature under `tests/source/run` (accepted programs,
+executed per profile) and `tests/source/fail` (rejected programs). Leading
+`// key: value` lines configure exit status, profiles, flags, timeouts and
+diagnostics (`tests/source.py` documents them). Standalone runners execute
+independent source/profile units in parallel (`-j`,
 default every core). Cases may declare `module source_helpers;` to share exact helper
 bodies through ordinary Mettle macros in the adjacent `source_helpers/module.mt`;
 keep specialized signatures and independent expectations in each case. Source receipts
@@ -224,8 +225,9 @@ Stable shard assignment preserves complete coverage, including supplemental prob
 Per-shard duration history schedules long units first without changing acceptance checks;
 source command timings seed estimates when no unit history exists. Failures retain their
 logs and elapsed time, and evidence is merged in stable case/profile order, not completion
-order. Case names are file names, hence unique. `tests/probes.py` keeps the checks that are not plain programs
-(token/syntax inspection, LLVM fast-math flags).
+order. Case names are unique file stems, independent of their feature directory.
+`tests/probes.py` runs bootstrap probes such as syntax inspection and LLVM
+fast-math checks; `tests/selfhost/` owns parity cases.
 The probe runner keeps `evidence.json` under the requested directory and mode.
 Changing the report directory does not create another cache. The runner reuses
 separate bootstrap and native caches, deletes scratch on exit, and clears

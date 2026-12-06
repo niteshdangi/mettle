@@ -958,6 +958,7 @@ int build(const Options &requested,
   std::optional<packages::Store> store;
   PackageWorkCopies workCopies;
   std::string input = options.input;
+  std::string unitTestDirectory;
   std::vector<resolution::Library::Package> dependencies;
   std::vector<std::pair<std::string, std::string>> packageDependencies;
   std::vector<packages::Macro> macros;
@@ -989,6 +990,22 @@ int build(const Options &requested,
       std::cerr << "mettle: error[build]: cannot prepare package work: "
                 << workProblem << '\n';
       return 1;
+    }
+    if (options.unitTests) {
+      auto directory = fs::path(options.input);
+      if (directory.filename() == "package.mettle")
+        directory = directory.parent_path();
+      directory /= "tests";
+      directory /= "unit";
+      std::error_code error;
+      if (fs::exists(directory, error))
+        unitTestDirectory = directory.lexically_normal().generic_string();
+      else if (error) {
+        std::cerr << "mettle: error[io]: cannot inspect "
+                  << directory.generic_string() << ": " << error.message()
+                  << '\n';
+        return 1;
+      }
     }
     input = outcome.plan->root;
     options.packageInstance = outcome.plan->rootIdentity;
@@ -1182,6 +1199,7 @@ int build(const Options &requested,
   library.directory = options.libraryDirectory;
   library.freestanding = options.freestanding;
   library.rootIdentity = options.packageInstance;
+  library.unitTestDirectory = std::move(unitTestDirectory);
   library.packages = std::move(dependencies);
   options.packageDependencies = packageDependencies;
   library.packageDependencies = std::move(packageDependencies);

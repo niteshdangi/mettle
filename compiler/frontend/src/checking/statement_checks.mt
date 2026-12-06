@@ -1,0 +1,625 @@
+import alloc.hash_map.Set
+import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
+import mettle_types.{ DataType, EffectPayload, OutcomeType, PointerAccess, Scalar, SliceBacking, SliceElement }
+import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, IndirectEffect, Local, SpecializedEffect, ValueType, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, expression, finish_expression, name, node, operator_span, optional_cell_deref, receiver_loan_initializer, receiver_loan_uses, require_byte_result_source, require_cell_result_source, require_type, scalar_array_annotation, signature_type, tagged_expression, ungroup, unsupported }
+import super.patterns.{ bind_copy_tuple_pattern, bind_variant_payload, coerce_placeholder_value, is_mut_borrow_expr, optional_pattern, pattern_variant }
+import super.loans.PlaceRoot
+import super.super.assembly
+
+internal fn statement_expression<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
+    id: NodeId, reachable: bool, byte_view: bool, expected_value: ValueType?): ValueType? throws CheckError {
+    let bytes = context.source.bytes.as_slice()
+    let parsed = read context.source.syntax
+    var binding: Binding? = none
+    let scalar = match item.kind {
+        NodeKind.Unsafe => {
+            let outer = body.unsafe_context
+            body.unsafe_context = true
+            let value = try expression(context, mut body, child(parsed, item, 0), reachable, byte_view, false, expected_value)
+            body.unsafe_context = outer
+            value
+        },
+        NodeKind.Assembly => {
+            if !body.unsafe_context {
+                throw CheckError(CheckPhase.Unsafe, item.span, "operation requires an unsafe block or unsafe function")
+            }
+            if body.required_constant { throw unsupported(item.span) }
+            let spec = try assembly.describe(context.source, item)
+            var destinations = Set<usize>()
+            for (output_id, register) in spec.outputs.as_slice() {
+                let place = node(parsed, output_id)
+                if !place.kind.is(NodeKind.Name) { throw unsupported(place.span) }
+                let identifier = try name(bytes, parsed, place)
+                let present(destination) = context.resolve(body, identifier) else {
+                    throw CheckError(CheckPhase.Name, place.span, "unresolved assembly output")
+                }
+                let Binding.Local(slot) = destination.binding else { throw unsupported(place.span) }
+                let empty = [0usize; 0]
+                try body.check_unloaned(PlaceRoot(false, slot), read empty[..], place.span, reachable)
+                if !destination.writable { throw CheckError(CheckPhase.Type, place.span, "assembly output requires a writable local") }
+                if !destinations.insert(slot) {
+                    throw CheckError(CheckPhase.Type, place.span, "assembly outputs require distinct local destinations")
+                }
+                let present(output) = destination.scalar else { throw unsupported(place.span) }
+                let present(output_type) = body.integers.known(output) else { throw unsupported(place.span) }
+                if !register.accepts(output_type) {
+                    throw CheckError(CheckPhase.Feature, place.span, "operand type is not supported by the native assembly register class")
+                }
+                body.record(output_id, Fact(present(output), present(destination.binding), none))
+            }
+            var completes = true
+            for (input, register, _) in spec.inputs.as_slice() {
+                let at = node(parsed, input).span
+                let value = try expression(context, mut body, input, reachable && completes)
+                if let present(value) = value {
+                    if let present(scalar) = body.integers.known(value) {
+                        if !register.accepts(scalar) {
+                            throw CheckError(CheckPhase.Feature, at, "operand type is not supported by the native assembly register class")
+                        }
+                    } else { try require_type(mut body, present(value), ValueType.Concrete(Scalar.I32), at) }
+                } else { completes = false }
+            }
+            if completes { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+        },
+        NodeKind.Block => { return try check_block(context, mut body, item, id, reachable, byte_view, expected_value) },
+        NodeKind.Binding => { return try check_binding(context, mut body, item, id, reachable, byte_view, expected_value) },
+        NodeKind.Assign => { return try check_assignment(context, mut body, item, id, reachable, byte_view) },
+        NodeKind.Return => {
+            let signature = read context.declarations[context.owner.module_index].functions[context.owner.index]
+            if node(parsed, signature.declaration).kind.is(NodeKind.Constructor) {
+                if item.children.begin != item.children.end {
+                    throw CheckError(CheckPhase.Type, item.span, "a constructor cannot return a value")
+                }
+                body.record(id, Fact(none, none, none))
+                return none
+            }
+            let expected = context.declared_result()
+            let cell_source = if let present(source) = signature.result_source,
+                let DataType.ReadOptionalCell(_) = signature.parameters[source] { present(source) } else { none }
+            let outer_match = body.cell_return_match
+            let actual = if item.children.begin == item.children.end {
+                present(ValueType.Concrete(Scalar.Unit))
+            } else {
+                let operand = child(parsed, item, 0u32)
+                if cell_source.is_present() { body.cell_return_match = cell_result_match(parsed, operand) }
+                try expression(context, mut body, operand, reachable, expected.is(DataType.StaticBytes),
+                    false, present(ValueType.from_result(expected)))
+            }
+            if reachable && body.loop_isolation.is_none() {
+                let ret_expected = ValueType.from_result(expected)
+                let ret_rewritten = if item.children.begin != item.children.end {
+                    coerce_placeholder_value(context, mut body, child(parsed, item, 0u32), actual, ret_expected)
+                } else { false }
+                if !ret_rewritten { try require_type(mut body, actual, ret_expected, item.span) }
+                if actual.is_present() {
+                    match expected {
+                        DataType.ReadByteProduct(_) | DataType.BorrowedBytes =>
+                            try require_byte_result_source(context, body, child(parsed, item, 0u32), signature.result_source),
+                        DataType.ReadProductPlace(_) => {
+                            if let present(source) = cell_source {
+                                try require_cell_result_source(parsed, body, child(parsed, item, 0u32), source)
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            }
+            body.cell_return_match = outer_match
+            none
+        },
+        NodeKind.Throw | NodeKind.Success | NodeKind.Failure | NodeKind.Present | NodeKind.None =>
+            try tagged_expression(context, mut body, item, reachable, expected_value),
+        NodeKind.Capture => {
+            var operand = child(parsed, item, 0u32)
+            while node(parsed, operand).kind.is(NodeKind.Group) {
+                operand = child(parsed, node(parsed, operand), 0u32)
+            }
+            if node(parsed, operand).kind.is(NodeKind.Block) {
+                let outer = body.propagating
+                let previous = body.effect
+                body.propagating = true
+                body.effect = none
+                let result = try expression(context, mut body, operand, reachable)
+                let captured_err = body.effect
+                body.propagating = outer
+                body.effect = previous
+                let ok_p = match result {
+                    present(ValueType.Concrete(s)) => EffectPayload.Scalar(s),
+                    present(ValueType.Product(p)) => EffectPayload.Product(p),
+                    present(ValueType.Enumeration(e)) => EffectPayload.Enumeration(e),
+                    present(ValueType.Optional(cp)) => cp.as_effect(true),
+                    present(ValueType.Pointer(pt)) => EffectPayload.Pointer(pt),
+                    _ => EffectPayload.Scalar(Scalar.Unit)
+                }
+                let err_p = if let present(e) = captured_err, let present(p) = e.effect_payload() { p } else { EffectPayload.Scalar(Scalar.Unit) }
+                let outcome = present(ValueType.Outcome(OutcomeType(ok_p, err_p)))
+                body.record(id, Fact(outcome, none, none))
+                return outcome
+            }
+            if !node(parsed, operand).kind.is(NodeKind.Call) { throw unsupported(item.span) }
+            let outer = body.propagating
+            let previous = body.effect
+            body.propagating = true
+            body.effect = none
+            let result = try expression(context, mut body, child(parsed, item, 0u32), reachable, false, false, none, true)
+            let propagated = body.effect
+            body.propagating = outer
+            body.effect = previous
+            if let present(effect) = propagated {
+                if outer { try body.add_effect(effect, item.span) }
+            }
+            let present(call) = body.expressions[operand.index as usize - body.first] else { throw unsupported(item.span) }
+            let captures = if let present(Binding.CaptureCall(_, _, _) | Binding.IndirectCall(IndirectEffect.Capture)) = call.binding {
+                true
+            } else if !body.specializations.is_empty() {
+                let pending = read body.specializations[body.specializations.len() - 1usize]
+                if let SpecializedEffect.Capture(_) = pending.effect { pending.call.index == operand.index }
+                else { false }
+            } else { false }
+            if !captures {
+                throw CheckError(CheckPhase.Effects, item.span, "try/capture requires a typed throwing expression")
+            }
+            result
+        },
+        NodeKind.Try => {
+            let outer = body.propagating
+            let previous = body.effect
+            body.propagating = true
+            body.effect = none
+            let result = try expression(context, mut body, child(parsed, item, 0u32), reachable, byte_view, false, expected_value)
+            let caught = body.effect
+            if let present(effect) = caught {
+                let declared = context.declared_error()
+                if let present(error) = declared, error.is(effect) {} else {
+                    throw CheckError(CheckPhase.Effects, item.span, "propagated error must match the declared throws type")
+                }
+                body.propagating = outer
+                body.effect = previous
+                if outer { try body.add_effect(effect, item.span) }
+                result
+            } else if let present(ValueType.Outcome(outcome)) = result {
+                let effect = outcome.err.value_type()
+                let declared = context.declared_error()
+                if let present(error) = declared, error.is(effect) {} else {
+                    throw CheckError(CheckPhase.Effects, item.span, "propagated error must match the declared throws type")
+                }
+                body.propagating = outer
+                body.effect = previous
+                if outer { try body.add_effect(effect, item.span) }
+                binding = present(Binding.UnwrapOutcome)
+                present(ValueType.from_data(outcome.ok.value_type()))
+            } else {
+                body.propagating = outer
+                body.effect = previous
+                throw CheckError(CheckPhase.Effects, item.span, "try/capture requires a typed throwing expression")
+            }
+        },
+        NodeKind.Await => {
+            if !body.asynchronous {
+                throw CheckError(CheckPhase.Type, item.span, "`await` is only valid inside an async function body")
+            }
+            let operand = child(parsed, item, 0u32)
+            let actual = try consuming_operand(context, mut body, operand, reachable, none)
+            let present(ValueType.Product(fut_id)) = actual else {
+                throw CheckError(CheckPhase.Type, node(parsed, operand).span, "await requires a Future value")
+            }
+            let target = if let present(info) = context.declarations[fut_id.module_index].coroutines.get(fut_id.index) {
+                present(*info)
+            } else if let present(method) = context.declarations[fut_id.module_index].inherent_methods.get((0u8, fut_id.index, b"poll".to_vec())),
+                let present(fn_idx) = context.declarations[method.module_index].definition_ids[method.index] {
+                let poll_fn = FunctionId(method.module_index, fn_idx)
+                let sig = read context.declarations[method.module_index].functions[fn_idx]
+                if sig.parameters.len() == 1usize, sig.parameters[0usize].is(DataType.ProductPlace(fut_id)),
+                    let DataType.Enumeration(poll_enum) = sig.result {
+                    let enum_def = read context.declarations[poll_enum.module_index].enumerations[poll_enum.index]
+                    if enum_def.variants.len() == 2usize && enum_def.variants[0usize].types.len() == 1usize &&
+                        enum_def.variants[1usize].types.is_empty() {
+                        present((poll_fn, poll_enum, enum_def.variants[0usize].types[0usize]))
+                    } else { none }
+                } else { none }
+            } else { none }
+            let present((poll_fn, _, output_ty)) = target else { throw unsupported(item.span) }
+            binding = present(Binding.Await(poll_fn, fut_id))
+            present(ValueType.from_data(output_ty))
+        },
+        _ => { throw unsupported(item.span) }
+    }
+    finish_expression(mut body, id, scalar, binding, byte_view)
+}
+
+
+fn check_binding<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
+    reachable: bool, byte_view: bool, expected_value: ValueType?): ValueType? throws CheckError {
+    let bytes = context.source.bytes.as_slice()
+    let parsed = read context.source.syntax
+    var binding: Binding? = none
+    let scalar = {
+        let pattern_id = child(parsed, item, 0u32)
+        let pattern = node(parsed, pattern_id)
+        let count = item.children.end - item.children.begin
+        let op = try operator_span(parsed, item)
+        let writable = read bytes[op.begin as usize..op.end as usize] == b"var"
+        let has_else = count >= 3u32 && node(parsed, child(parsed, item, count - 1u32)).kind.is(NodeKind.LetElse)
+        if !has_else && count == 2u32 && pattern.kind.is(NodeKind.Name) {
+            let second = node(parsed, child(parsed, item, 1u32))
+            if second.kind.is(NodeKind.TypeName) || second.kind.is(NodeKind.TypeApply) ||
+                second.kind.is(NodeKind.TypeTuple) || second.kind.is(NodeKind.TypeOptional) ||
+                second.kind.is(NodeKind.TypePointer) || second.kind.is(NodeKind.TypeArray) {
+                var decl_ty = if let success(v) = capture signature_type(context.sources, context.declarations, context.layouts,
+                    context.mounts, context.libraries, context.owner.module_index, second, true, false, false, true) {
+                    present(ValueType.from_data(v))
+                } else { expected_value }
+                if decl_ty.is_none() {
+                    let sig_res = context.declarations[context.owner.module_index].functions[context.owner.index].result
+                    if let DataType.Product(prod) = sig_res {
+                        decl_ty = present(ValueType.Product(prod))
+                    }
+                }
+                let idx = body.local_count
+                body.local_count += 1usize
+                if !context.owns_value(decl_ty) { let _ = body.addressed_locals.insert(idx + 0usize) }
+                body.bind_local(try name(bytes, parsed, pattern), Local(decl_ty, Binding.Local(idx), true))
+                body.record(pattern_id, Fact(decl_ty, present(Binding.Local(idx)), none))
+                let unit = present(ValueType.Concrete(Scalar.Unit))
+                body.record(id, Fact(unit, present(Binding.Local(idx)), none))
+                return unit
+            }
+        }
+        if has_else {
+            if count < 3u32 || count > 4u32 { throw unsupported(item.span) }
+            let else_node = node(parsed, child(parsed, item, count - 1u32))
+            let else_block = child(parsed, else_node, 0u32)
+            let initializer = child(parsed, item, count - 2u32)
+            let annotation = if count == 4u32 {
+                let syntax = node(parsed, child(parsed, item, 1u32))
+                let value = try signature_type(context.sources, context.declarations, context.layouts, context.mounts,
+                    context.libraries, context.owner.module_index, syntax, true, false, false, true)
+                present(ValueType.from_data(value))
+            } else { none }
+            let view = if let present(expected) = annotation { expected.is_byte_view() } else { false }
+            let actual = try expression(context, mut body, initializer, reachable, view, false, annotation)
+            let scalar = if let present(expected) = annotation {
+                try require_type(mut body, actual, expected, item.span)
+                present(expected)
+            } else { actual }
+            let fallback = try expression(context, mut body, else_block, reachable && actual.is_present())
+            if fallback.is_present() {
+                throw CheckError(CheckPhase.Type, node(parsed, else_block).span, "let-else fallback must diverge")
+            }
+            if let present(value) = scalar {
+                match value {
+                    ValueType.Optional(payload) => {
+                        let arity = pattern.children.end - pattern.children.begin
+                        if !pattern.kind.is(NodeKind.PatternVariant) || arity == 0u32 { throw unsupported(pattern.span) }
+                        let tag = node(parsed, child(parsed, pattern, 0u32)).span
+                        let alternate = try optional_pattern(read bytes[tag.begin as usize..tag.end as usize], arity, pattern.span)
+                        let index = if !alternate {
+                            try bind_variant_payload(context, mut body, pattern, payload.value_type(), true,
+                                writable || is_mut_borrow_expr(bytes, parsed, initializer))
+                        } else { none }
+                        body.record(pattern_id, Fact(none, present(Binding.TaggedPattern(alternate, index)), none))
+                    },
+                    ValueType.ByteSlicePointer(_) => {
+                        let arity = pattern.children.end - pattern.children.begin
+                        if !pattern.kind.is(NodeKind.PatternVariant) || arity == 0u32 { throw unsupported(pattern.span) }
+                        let tag = node(parsed, child(parsed, pattern, 0u32)).span
+                        let alternate = try optional_pattern(read bytes[tag.begin as usize..tag.end as usize], arity, pattern.span)
+                        let index = if !alternate {
+                            try bind_variant_payload(context, mut body, pattern, DataType.BorrowedBytes, true, writable)
+                        } else { none }
+                        body.record(pattern_id, Fact(none, present(Binding.TaggedPattern(alternate, index)), none))
+                    },
+                    ValueType.Outcome(outcome) => {
+                        let arity = pattern.children.end - pattern.children.begin
+                        if !pattern.kind.is(NodeKind.PatternVariant) || arity != 2u32 { throw unsupported(pattern.span) }
+                        let tag = node(parsed, child(parsed, pattern, 0u32)).span
+                        let spelling = read bytes[tag.begin as usize..tag.end as usize]
+                        if spelling != b"success" && spelling != b"failure" { throw unsupported(pattern.span) }
+                        let alternate = spelling == b"failure"
+                        let ty = if alternate { outcome.err.value_type() } else { outcome.ok.value_type() }
+                        let index = try bind_variant_payload(context, mut body, pattern, ty, true, writable)
+                        body.record(pattern_id, Fact(none, present(Binding.TaggedPattern(alternate, index)), none))
+                    },
+                    ValueType.Enumeration(owner) => {
+                        if pattern.kind.is(NodeKind.PatternOr) {
+                            for pi in pattern.children.begin..pattern.children.end {
+                                let _ = try pattern_variant(context, mut body, parsed.children[pi as usize], owner, true, false, pi == pattern.children.begin)
+                            }
+                        } else {
+                            let _ = try pattern_variant(context, mut body, pattern_id, owner, true, false)
+                        }
+                    },
+                    _ => { throw unsupported(pattern.span) }
+                }
+                binding = present(Binding.LetElse)
+            }
+            let result = if actual.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+            body.record(id, Fact(result, binding, none))
+            return result
+        }
+        let wildcard = pattern.kind.is(NodeKind.PatternWildcard)
+        let tuple = pattern.kind.is(NodeKind.PatternTuple)
+        if !wildcard && !tuple && !pattern.kind.is(NodeKind.Name) { throw unsupported(pattern.span) }
+        if tuple && writable { throw unsupported(pattern.span) }
+        if count < 2u32 || count > 3u32 { throw unsupported(item.span) }
+        let initializer = child(parsed, item, count - 1u32)
+        let annotation = if count == 3u32 {
+            let syntax = node(parsed, child(parsed, item, 1u32))
+            if syntax.kind.is(NodeKind.TypeArray) {
+                if let success(arr) = capture scalar_array_annotation(bytes, parsed, syntax) {
+                    present(ValueType.Array(arr))
+                } else {
+                    let elem = node(parsed, child(parsed, syntax, 0u32))
+                    let resolved = try signature_type(context.sources, context.declarations, context.layouts, context.mounts,
+                        context.libraries, context.owner.module_index, elem, true, false, false, true)
+                    let present(se) = SliceElement.from_data(resolved) else { throw unsupported(syntax.span) }
+                    present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
+                }
+            } else {
+                let value = try signature_type(context.sources, context.declarations, context.layouts, context.mounts,
+                    context.libraries, context.owner.module_index, syntax, true, false, false, true)
+                present(ValueType.from_data(value))
+            }
+        } else { none }
+        let index = body.local_count
+        if !wildcard && !tuple { body.local_count += 1usize }
+        let view = if let present(expected) = annotation { expected.is_byte_view() } else { false }
+        let ignored = if wildcard { try checked_place(context, mut body, initializer) } else { none }
+        let discard_place = if let present(place) = ignored.as_view() {
+            !context.owns_value(place.target.scalar) &&
+                !(if let present(ValueType.Outcome(_)) = place.target.scalar { true } else { false })
+        } else { false }
+        let actual = if discard_place, let present(place) = take ignored {
+            binding = present(Binding.DiscardPlace)
+            place.target.scalar
+        } else { try expression(context, mut body, initializer, reachable, view, false, annotation) }
+        let scalar = if let present(expected) = annotation {
+            if !coerce_placeholder_value(context, mut body, initializer, actual, expected) {
+                try require_type(mut body, actual, expected, item.span)
+            }
+            present(expected)
+        } else { actual }
+        if tuple {
+            if let present(value) = scalar {
+                if let ValueType.ReadProduct(_) = value { throw unsupported(pattern.span) }
+                let ValueType.Product(product) = value else {
+                    throw CheckError(CheckPhase.Type, pattern.span, "tuple pattern requires a tuple value")
+                }
+                try bind_copy_tuple_pattern(context, mut body, pattern_id, product)
+                binding = present(Binding.TuplePattern)
+            }
+            let result = if actual.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+            body.record(id, Fact(result, binding, none))
+            return result
+        }
+        let local_type = if let present(ValueType.MutReceiverResult(product)) = scalar {
+            let loan_local = index
+            let _ = body.receiver_loan_locals.insert(loan_local)
+            if reachable {
+                let identifier = try name(bytes, parsed, pattern)
+                let present(uses) = body.receiver_loan_uses.as_view() else { throw unsupported(item.span) }
+                let end = if let present(statement) = uses.get(identifier), *statement > id.index { *statement } else { id.index }
+                body.expire_receiver_loan_at(end)
+            }
+            present(ValueType.Product(product))
+        } else { scalar }
+        if let present(ValueType.MutReceiverResult(_)) = scalar {}
+        else if let present(ValueType.Array(_)) = scalar {
+            if !wildcard {
+                let addressed = index
+                let _ = body.addressed_locals.insert(addressed)
+            }
+        } else if writable, let present(actual) = scalar {
+            if let ValueType.Product(_) | ValueType.ReadProduct(_) = actual {
+                if !wildcard {
+                    let addressed = index
+                    let _ = body.addressed_locals.insert(addressed)
+                }
+            } else if let ValueType.Optional(_) | ValueType.Enumeration(_) | ValueType.Outcome(_) = actual {
+            } else if let ValueType.Pointer(_) | ValueType.ByteSlicePointer(_) | ValueType.BorrowedText | ValueType.StaticText | ValueType.BorrowedBytes | ValueType.StaticBytes | ValueType.TrackedSlice(_, _) = actual {
+            } else if actual.is_non_scalar() || context.owns_value(scalar) { throw unsupported(item.span) }
+        }
+        if !wildcard {
+            let identifier = try name(bytes, parsed, pattern)
+            var init_cursor = initializer
+            loop {
+                let cn = node(parsed, init_cursor)
+                if cn.kind.is(NodeKind.Unsafe) || cn.kind.is(NodeKind.Group) {
+                    if cn.children.end > cn.children.begin { init_cursor = child(parsed, cn, 0u32); continue }
+                } else if cn.kind.is(NodeKind.Block) && cn.children.end - cn.children.begin == 1u32 {
+                    init_cursor = child(parsed, cn, 0u32); continue
+                }
+                break
+            }
+            let is_mut_deref = if let present(ifct) = checked_fact(body, init_cursor),
+                let present(Binding.Ext(26u8, 1u8, _, _, _)) = ifct.binding { true } else { false }
+            let is_mut_ref = {
+                let ic = node(parsed, init_cursor)
+                ic.kind.is(NodeKind.Unary) && ic.span.end - ic.span.begin >= 3u32 &&
+                    read bytes[ic.span.begin as usize..ic.span.begin as usize + 3usize] == b"mut"
+            }
+            let is_mut_borrow = is_mut_borrow_expr(bytes, parsed, init_cursor)
+            body.bind_local(take identifier, Local(local_type, Binding.Local(index), writable || is_mut_deref || is_mut_ref || is_mut_borrow))
+            binding = present(Binding.Local(index))
+        }
+        if actual.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+    }
+    finish_expression(mut body, id, scalar, binding, byte_view)
+}
+
+fn check_assignment<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
+    reachable: bool, byte_view: bool): ValueType? throws CheckError {
+    let bytes = context.source.bytes.as_slice()
+    let parsed = read context.source.syntax
+    var binding: Binding? = none
+    let scalar = {
+        let operator = try operator_span(parsed, item)
+        let spelling = read bytes[operator.begin as usize..operator.end as usize]
+        let simple = spelling == b"="
+        if !simple && spelling != b"+=" && spelling != b"-=" && spelling != b"*=" &&
+            spelling != b"/=" && spelling != b"%=" && spelling != b"|=" &&
+            spelling != b"&=" && spelling != b"^=" && spelling != b"<<=" && spelling != b">>=" { throw unsupported(operator) }
+        let lhs = child(parsed, item, 0)
+        let rhs = child(parsed, item, 1)
+        let target = node(parsed, ungroup(parsed, lhs))
+        if let present((source, payload)) = try optional_cell_deref(context, body, lhs, body.unsafe_context) {
+            if !simple { throw unsupported(operator) }
+            let expected = ValueType.Optional(mettle_types.CopyPayload.Product(payload))
+            let actual = try expression(context, mut body, rhs, reachable, false, false, present(expected))
+            try require_type(mut body, actual, expected, target.span)
+            let result = if actual.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+            body.record(id, Fact(result, present(Binding.ReplaceOptionalCell(source, payload)), none))
+            return result
+        }
+        if let present((product, member, expected)) = try constructor_field(context, body, target) {
+            if !simple { throw unsupported(operator) }
+            let actual = try expression(context, mut body, rhs, reachable, false, false, present(expected))
+            try require_type(mut body, actual, expected, target.span)
+            let result = if actual.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+            body.record(id, Fact(result, present(Binding.InitializeResultField(product, member)), none))
+            return result
+        }
+        var target = node(parsed, lhs)
+        while target.kind.is(NodeKind.Group) { target = node(parsed, child(parsed, target, 0u32)) }
+        if target.kind.is(NodeKind.Unary) {
+            let u_op = try operator_span(parsed, target)
+            if read bytes[u_op.begin as usize..u_op.end as usize] == b"*" && simple {
+                if !body.unsafe_context {
+                    throw CheckError(CheckPhase.Unsafe, u_op, "operation requires an unsafe block or unsafe function")
+                }
+                let ptr_id = child(parsed, target, 0u32)
+                let pv = try expression(context, mut body, ptr_id, reachable, false, false, none, false, false, true)
+                let rv = try expression(context, mut body, rhs, reachable && pv.is_present(), false, false, none, false, false, true)
+                let res = if rv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+                body.record(id, Fact(res, present(Binding.Ext(6u8, 0u8, ptr_id, rhs, NodeId(0u32))), none))
+                return res
+            }
+        }
+        if target.kind.is(NodeKind.Index) {
+            let base = child(parsed, target, 0u32)
+            var root_base = base
+            while node(parsed, root_base).kind.is(NodeKind.Index) || node(parsed, root_base).kind.is(NodeKind.Field) ||
+                node(parsed, root_base).kind.is(NodeKind.Group) {
+                root_base = child(parsed, node(parsed, root_base), 0u32)
+            }
+            let present(place) = try checked_place(context, mut body, root_base) else { throw unsupported(target.span) }
+            let base_val = if root_base.index == base.index { place.target.scalar }
+                else { try expression(context, mut body, base, reachable, false, false, none, false, false, true) }
+            let indexed = match base_val {
+                present(ValueType.Array(_)) => Binding.ArrayIndex(true),
+                present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)) => Binding.MutableSliceIndex,
+                present(ValueType.Product(prod) | ValueType.ReadProduct(prod)) => Binding.ListIndex(prod),
+                present(ValueType.TrackedSlice(SliceElement.Byte, _) | ValueType.BorrowedBytes | ValueType.StaticBytes) =>
+                    throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read slice"),
+                present(ValueType.TrackedSlice(_, _)) => Binding.ArrayIndex(true),
+                _ => throw unsupported(target.span)
+            }
+            let expected = try expression(context, mut body, lhs, reachable)
+            let actual = try expression(context, mut body, rhs, reachable && expected.is_present(), false, false,
+                if simple { expected } else { none })
+            try body.check_unloaned(place.path.root, place.path.fields.as_slice(), target.span, reachable && actual.is_present())
+            if place.read_only { throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter") }
+            let is_mut_slice = if let Binding.MutableSliceIndex = indexed { true } else { false }
+            if !place.target.writable && !is_mut_slice {
+                throw CheckError(CheckPhase.Type, target.span, "cannot assign immutable binding more than once")
+            }
+            if let present(ty) = expected {
+                try require_type(mut body, actual, ty, item.span)
+                if !simple, let present(scalar) = body.integers.known(ty), scalar.integer_width() == 0u32 {
+                    throw CheckError(CheckPhase.Type, item.span, "operator is not available for this scalar type")
+                }
+            }
+            let result = if actual.is_present() && expected.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+            body.record(id, Fact(result, present(indexed), none))
+            return result
+        }
+        let present(place) = try checked_place(context, mut body, lhs) else {
+            if target.kind.is(NodeKind.Field) {
+                let expected = try expression(context, mut body, lhs, reachable, false, false, none, false, false, true)
+                let actual = try expression(context, mut body, rhs, reachable && expected.is_present(), false, false,
+                    if simple { expected } else { none })
+                if let present(ty) = expected { try require_type(mut body, actual, ty, item.span) }
+                let res = if actual.is_present() && expected.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+                body.record(id, Fact(res, none, none))
+                return res
+            }
+            let _ = try expression(context, mut body, rhs, reachable)
+            if target.kind.is(NodeKind.Name) {
+                if let present(index) = try constant_target(context, context.owner.module_index,
+                    try name(bytes, parsed, target), target.span),
+                    let ConstantType.StaticScalar(_, _) | ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) = context.constants[index].ty {
+                    throw CheckError(CheckPhase.Ownership, target.span, "cannot write to immutable static storage")
+                }
+                throw CheckError(CheckPhase.Name, target.span, "unresolved value")
+            }
+            throw unsupported(target.span)
+        }
+        let found = place.target
+        let actual = try expression(context, mut body, rhs, reachable, false, false,
+            if simple { found.scalar } else { none })
+        try body.check_unloaned(place.path.root, place.path.fields.as_slice(), target.span, reachable && actual.is_present())
+        if place.read_only {
+            throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter")
+        }
+        if let present(expected) = found.scalar {
+            let check_expected = if let ValueType.StaticText = expected, !place.path.fields.is_empty(),
+                let present(av) = actual, av.is_text() {
+                ValueType.BorrowedText
+            } else { expected }
+            if !coerce_placeholder_value(context, mut body, rhs, actual, check_expected) {
+                try require_type(mut body, actual, check_expected, item.span)
+            }
+            if !simple {
+                if expected.is_non_scalar() { throw unsupported(operator) }
+                if let present(scalar) = body.integers.known(expected), scalar.integer_width() == 0u32 {
+                    throw CheckError(CheckPhase.Type, item.span, "operator is not available for this scalar type")
+                }
+            }
+        } else if actual.is_present() {
+            throw CheckError(CheckPhase.Type, item.span, "assignment requires a value of type Never")
+        }
+        if !found.writable {
+            throw CheckError(CheckPhase.Type, item.span, "cannot assign immutable binding more than once")
+        }
+        binding = present(found.binding)
+        if actual.is_present() && found.scalar.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+    }
+    finish_expression(mut body, id, scalar, binding, byte_view)
+}
+
+fn check_block<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
+    reachable: bool, byte_view: bool, expected_value: ValueType?): ValueType? throws CheckError {
+    let bytes = context.source.bytes.as_slice()
+    let parsed = read context.source.syntax
+    let scalar = {
+        let mark = body.shadows.len()
+        let loan_mark = body.exclusive_loans.mark()
+        let outer_initializer = body.receiver_loan_initializer
+        let outer_uses = core.mem.replace(mut body.receiver_loan_uses, none)
+        var result = present(ValueType.Concrete(Scalar.Unit))
+        for index in item.children.begin..item.children.end {
+            let id = parsed.children[index as usize]
+            let statement = node(parsed, id)
+            body.receiver_loan_initializer = try receiver_loan_initializer(bytes, parsed, statement)
+            if body.receiver_loan_initializer.is_present() && body.receiver_loan_uses.is_none() {
+                body.receiver_loan_uses = present(receiver_loan_uses(bytes, parsed, item))
+            }
+            let semicolon = statement.semicolon
+            let tail = !semicolon && index + 1u32 == item.children.end
+            let scalar = try expression(context, mut body, id, reachable && result.is_present(),
+                byte_view && tail, false, if tail { expected_value } else { none })
+            if let present(expiring) = body.receiver_loan_expirations.remove(id.index) {
+                for slot in expiring.as_slice() { body.exclusive_loans.release(slot) }
+            }
+            if result.is_present() {
+                result = if scalar.is_present() && semicolon { present(ValueType.Concrete(Scalar.Unit)) } else { scalar }
+            }
+        }
+        body.receiver_loan_initializer = outer_initializer
+        body.receiver_loan_uses = take outer_uses
+        body.restore_scope(mark)
+        body.exclusive_loans.release_to(loan_mark)
+        result
+    }
+    finish_expression(mut body, id, scalar, none, byte_view)
+}

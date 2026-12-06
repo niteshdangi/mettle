@@ -59,7 +59,8 @@ and dependencies. Update both with architectural changes.
 - Add focused behavioral regression tests for changed behavior. Do not weaken
   assertions, ownership rules, overflow policy or fixtures to make a test pass.
 - Keep all test code in dedicated test files. Never embed tests or test-only
-  helpers in production implementation files.
+  helpers in production implementation files. Put compiler package unit tests
+  under the package's `tests/unit/`, outside the production module graph.
 - Follow established compiler testing practice: source compile/run pass/fail
   cases, focused algorithm unit tests, and applicable codegen/link/ABI probes.
   Reuse the existing runners; no new test framework or custom testing DSL.

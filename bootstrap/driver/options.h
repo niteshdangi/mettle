@@ -66,6 +66,7 @@ struct Options {
   // `mettle test --doc` runs only the doctests; `mettle doc --private` also
   // documents items that are not `pub`.
   bool docOnly = false, documentPrivate = false;
+  bool unitTests = false;
   std::string harness;
   bool library = false, emitExplicit = false;
   std::vector<std::string> emits;

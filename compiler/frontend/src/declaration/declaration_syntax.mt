@@ -1,0 +1,727 @@
+import alloc.hash_map.{ Map, Set };
+import alloc.vec.{ List, with_capacity };
+import core.iter.Iterator;
+import mettle_foundation.Span;
+import mettle_syntax.{ IndexRange, Kind, NodeId, NodeKind, Parsed, SyntaxNode };
+import mettle_types.{ CSymbol, DataType, EnumRepresentation, InlineHint, PointerAccess, ProductId, Scalar, SliceElement };
+import super.super.interface_solving.interfaces;
+import super.super.{ ActiveItem, CheckError, CheckPhase, Context, Declarations, EnumVariant, Enumeration, FunctionHeader, GenericBounds,
+    GenericSignature, GenericType, InherentOwner, MethodReceiver, ModuleVisibility, NominalType, ProductParameter, ProductState,
+    SourceModule, child, integer, integer_magnitude, integer_type, name, node, scalar_type, source_file, unsupported };
+import super.super.types.nominal_types.{ annotation_nominal, atomic_scalar_field, byte_slice_annotation, layout_representation, nominal_header,
+    signature_type };
+import super.super.generics.generic_bodies.generic_signature;
+import super.super.resolution.intrinsics.operator_span;
+import super.super.checking.body_checking.expression;
+
+internal fn function_attributes(read bytes: [u8], read parsed: Parsed, item: SyntaxNode, end: u32): (InlineHint, bool) throws CheckError {
+    var hint: InlineHint? = none
+    var tracking = false
+    for index in 0u32..end {
+        let attribute = node(parsed, child(parsed, item, index))
+        let identifier = node(parsed, child(parsed, attribute, 0u32))
+        let spelling = read bytes[identifier.span.begin as usize..identifier.span.end as usize]
+        if spelling == b"track_caller" {
+            if tracking { throw CheckError(CheckPhase.Attribute, attribute.span, "duplicate singleton attribute 'track_caller'") }
+            if attribute.children.end - attribute.children.begin == 2u32 {
+                let arguments = node(parsed, child(parsed, attribute, 1u32))
+                for token_index in arguments.tokens.begin + 1u32..arguments.tokens.end - 1u32 {
+                    let token = parsed.tokens[token_index as usize]
+                    if token.kind.is(Kind.Space) || token.kind.is(Kind.Comment) || token.kind.is(Kind.Newline) { continue }
+                    throw CheckError(CheckPhase.Attribute, attribute.span, "track_caller accepts no arguments")
+                }
+            }
+            tracking = true
+            continue
+        }
+        if spelling != b"inline" { continue }
+        if hint.is_present() {
+            throw CheckError(CheckPhase.Attribute, attribute.span, "duplicate singleton attribute 'inline'")
+        }
+        var value = InlineHint.Hint
+        if attribute.children.end - attribute.children.begin == 2u32 {
+            let arguments = node(parsed, child(parsed, attribute, 1u32))
+            var seen = false
+            for token_index in arguments.tokens.begin + 1u32..arguments.tokens.end - 1u32 {
+                let token = parsed.tokens[token_index as usize]
+                if token.kind.is(Kind.Space) || token.kind.is(Kind.Comment) || token.kind.is(Kind.Newline) { continue }
+                let spelling = read bytes[token.span.begin as usize..token.span.end as usize]
+                if seen || (spelling != b"always" && spelling != b"never") {
+                    throw CheckError(CheckPhase.Attribute, attribute.span, "inline accepts no argument, 'always' or 'never'")
+                }
+                seen = true
+                value = if spelling == b"always" { InlineHint.Always } else { InlineHint.Never }
+            }
+        }
+        hint = present(value)
+    }
+    (hint.or(InlineHint.Default), tracking)
+}
+
+internal fn tracking_requires_native(span: Span): CheckError {
+    CheckError(CheckPhase.Feature, span, "track_caller requires a synchronous native function")
+}
+
+fn enum_discriminant(read bytes: [u8], read parsed: Parsed, expression: SyntaxNode,
+    tag: Scalar, maximum: u128, mask: u128): u128 throws CheckError {
+    var literal = expression
+    var negative = false
+    while true {
+        if literal.kind.is(NodeKind.Group) {
+            literal = node(parsed, child(parsed, literal, 0u32))
+        } else if literal.kind.is(NodeKind.Unary) && !negative {
+            let operation = try operator_span(parsed, literal)
+            if read bytes[operation.begin as usize..operation.end as usize] != b"-" { throw unsupported(expression.span) }
+            negative = true
+            literal = node(parsed, child(parsed, literal, 0u32))
+        } else { break }
+    }
+    if !literal.kind.is(NodeKind.Integer) { throw unsupported(expression.span) }
+    let spelling = read bytes[literal.span.begin as usize..literal.span.end as usize]
+    let (end, magnitude) = try integer_magnitude(spelling, literal.span)
+    if end != spelling.len() {
+        let present(suffix) = integer_type(read spelling[end..]) else {
+            throw CheckError(CheckPhase.Lex, literal.span, "malformed integer literal")
+        }
+        if !suffix.is(tag) {
+            throw CheckError(CheckPhase.Type, literal.span, "discriminant suffix does not match the enum representation")
+        }
+    }
+    if negative && magnitude != 0u128 {
+        if !tag.is_signed() || magnitude > maximum + 1u128 {
+            throw CheckError(CheckPhase.Type, expression.span, "enum discriminant is outside its representation")
+        }
+        return mask - magnitude + 1u128
+    }
+    if magnitude > maximum {
+        throw CheckError(CheckPhase.Type, expression.span, "enum discriminant is outside its representation")
+    }
+    magnitude
+}
+
+internal fn enumeration(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem, has_parent: bool): Enumeration throws CheckError {
+    let item = node(parsed, declaration.id)
+    let explicit = try layout_representation(bytes, parsed, item, declaration.offset)
+    let tag = if let present(span) = explicit {
+        let present(tag) = integer_type(read bytes[span.begin as usize..span.end as usize]) else { throw unsupported(span) }
+        tag
+    } else { Scalar.I32 }
+    let (offset, visibility, copyable) = try nominal_header(bytes, parsed, item, declaration.offset, has_parent)
+    let identifier = node(parsed, child(parsed, item, offset))
+    if !identifier.kind.is(NodeKind.Name) { throw unsupported(identifier.span) }
+    var first = item.children.begin + offset + 1u32
+    var regions = Map<List<u8>, usize>()
+    var type_parameter: SyntaxNode? = none
+    var type_parameters = List<ProductParameter>()
+    if first < item.children.end {
+        let parameters = node(parsed, parsed.children[first as usize])
+        if parameters.kind.is(NodeKind.GenericParameters) {
+            if explicit.is_present() { throw unsupported(parameters.span) }
+            for position in parameters.children.begin..parameters.children.end {
+                let parameter = node(parsed, parsed.children[position as usize])
+                if let present(operation) = parameter.operation {
+                    let operation = parsed.tokens[operation as usize].span
+                    if !type_parameters.is_empty() || read bytes[operation.begin as usize..operation.end as usize] != b"region" ||
+                        parameter.children.end - parameter.children.begin != 1u32 { throw unsupported(parameter.span) }
+                    let spelling = try name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32)))
+                    let index = regions.len()
+                    if regions.insert(take spelling, index).is_present() {
+                        throw CheckError(CheckPhase.Region, parameter.span, "duplicate region parameter")
+                    }
+                    continue
+                }
+                let spelling = try name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32)))
+                for prior in type_parameters.as_slice() {
+                    if prior.name.as_slice() == spelling.as_slice() {
+                        throw CheckError(CheckPhase.Name, parameter.span, "duplicate generic type parameter")
+                    }
+                }
+                var bound: SyntaxNode? = none
+                var default_type: SyntaxNode? = none
+                var unsized = false
+                for index in (parameter.children.begin + 1u32)..parameter.children.end {
+                    let part = node(parsed, parsed.children[index as usize])
+                    if part.kind.is(NodeKind.Bounds) {
+                        bound = present(part)
+                        for at in part.children.begin..part.children.end {
+                            let item = node(parsed, parsed.children[at as usize])
+                            if read bytes[item.span.begin as usize..item.span.end as usize] == b"unsized" { unsized = true }
+                        }
+                    } else if part.kind.is(NodeKind.DefaultType) {
+                        default_type = present(node(parsed, child(parsed, part, 0u32)))
+                    } else { throw unsupported(part.span) }
+                }
+                if type_parameters.is_empty() { type_parameter = present(parameter) }
+                else { type_parameter = none }
+                type_parameters.push(ProductParameter(take spelling, bound, default_type, unsized))
+            }
+            first += 1u32
+        }
+    }
+    let empty = first == item.children.end
+    if empty && explicit.is_present() {
+        throw CheckError(CheckPhase.Attribute, item.span, "an uninhabited enum cannot specify a tag representation")
+    }
+    let representation = if empty { EnumRepresentation.Uninhabited }
+        else if explicit.is_present() { EnumRepresentation.Integer(tag) }
+        else { EnumRepresentation.Native }
+    let mask = tag.integer_mask()
+    let maximum = if tag.is_signed() { mask >> 1u32 } else { mask }
+    var variant_indices = Map<List<u8>, usize>()
+    var discriminants = Set<u128>()
+    var variants = List<EnumVariant>()
+    var has_payloads = false
+    var explicit_discriminant: Span? = none
+    var next: u128? = present(0u128)
+    for index in first..item.children.end {
+        let variant = node(parsed, parsed.children[index as usize])
+        if !variant.kind.is(NodeKind.VariantDeclaration) { throw unsupported(variant.span) }
+        let identifier = node(parsed, child(parsed, variant, 0u32))
+        if !identifier.kind.is(NodeKind.Name) { throw unsupported(identifier.span) }
+        let name = try name(bytes, parsed, identifier)
+        if variant_indices.insert(name.as_slice().to_vec(), variants.len()).is_present() {
+            throw CheckError(CheckPhase.Name, identifier.span, "duplicate enum variant")
+        }
+        let begin = variant.children.begin + 1u32
+        var end = variant.children.end
+        let last = node(parsed, parsed.children[(end - 1u32) as usize])
+        let discriminant = last.kind.is(NodeKind.DefaultValue)
+        if discriminant {
+            end -= 1u32
+            explicit_discriminant = present(last.span)
+        }
+        if begin < end {
+            if explicit.is_present() || discriminant {
+                throw unsupported(node(parsed, parsed.children[begin as usize]).span)
+            }
+            has_payloads = true
+        }
+        let bits = if !discriminant {
+            let present(bits) = next else {
+                throw CheckError(CheckPhase.Type, variant.span, "enum discriminant is outside its representation")
+            }
+            bits
+        } else { try enum_discriminant(bytes, parsed, node(parsed, child(parsed, last, 0u32)), tag, maximum, mask) }
+        let key = bits
+        if !discriminants.insert(take key) {
+            throw CheckError(CheckPhase.Type, variant.span, "duplicate enum discriminant")
+        }
+        variants.push(EnumVariant(take name, bits, IndexRange(begin, end), List<DataType>()))
+        next = if bits == maximum { none } else { present(if bits == mask { 0u128 } else { bits + 1u128 }) }
+    }
+    if has_payloads, let present(span) = explicit_discriminant { throw unsupported(span) }
+    let single_template = if type_parameters.len() == 1usize && !regions.is_empty() && !copyable { type_parameter } else { none }
+    Enumeration(declaration.id, try name(bytes, parsed, identifier), take variants, representation,
+        copyable, visibility, take variant_indices, has_payloads, none,
+        copyable && !has_payloads && !empty && regions.is_empty() && type_parameters.is_empty(),
+        take regions, single_template, take type_parameters, none)
+}
+
+internal fn item_visibility(read bytes: [u8], read parsed: Parsed, marker: SyntaxNode,
+    has_parent: bool, span: Span): ModuleVisibility throws CheckError {
+    if !marker.kind.is(NodeKind.Visibility) { return ModuleVisibility.Private }
+    let first = parsed.tokens[marker.tokens.begin as usize].span
+    if read bytes[first.begin as usize..first.end as usize] == b"internal" { return ModuleVisibility.Internal }
+    if read bytes[marker.span.begin as usize..marker.span.end as usize] == b"pub" { return ModuleVisibility.Public }
+    if !has_parent {
+        throw CheckError(CheckPhase.Name, span, "'pub parent' needs a parent module; the package root has none")
+    }
+    ModuleVisibility.Parent
+}
+
+internal fn signature_header(read bytes: [u8], read parsed: Parsed,
+    declaration: ActiveItem, has_parent: bool, owner: InherentOwner? = none): (List<u8>, FunctionHeader, Map<List<u8>, usize>) throws CheckError {
+    let item = node(parsed, declaration.id)
+    if !item.kind.is(NodeKind.Function) { throw unsupported(item.span) }
+    let (hint, tracking) = try function_attributes(bytes, parsed, item, declaration.offset)
+    let first = node(parsed, child(parsed, item, declaration.offset))
+    let visibility = if declaration.test_entry { ModuleVisibility.Internal }
+        else { try item_visibility(bytes, parsed, first, has_parent, item.span) }
+    var offset = declaration.offset + (first.kind.is(NodeKind.Visibility) as u32)
+    var unsafe_call = false
+    var const_function = false
+    var asynchronous = false
+    var static_method = false
+    var mutable_method = false
+    var taking_method = false
+    let inherent = owner.is_present()
+    while offset < item.children.end - item.children.begin {
+        let modifier = node(parsed, child(parsed, item, offset))
+        if !modifier.kind.is(NodeKind.Modifier) { break }
+        let spelling = read bytes[modifier.span.begin as usize..modifier.span.end as usize]
+        if spelling == b"unsafe" && !unsafe_call { unsafe_call = true }
+        else if spelling == b"const" && !const_function { const_function = true }
+        else if spelling == b"async" && !asynchronous { asynchronous = true }
+        else if inherent && spelling == b"static" && !static_method && !mutable_method && !taking_method { static_method = true }
+        else if inherent && spelling == b"mut" && !mutable_method && !static_method && !taking_method { mutable_method = true }
+        else if inherent && spelling == b"take" && !taking_method && !static_method && !mutable_method { taking_method = true }
+        else { break }
+        offset += 1u32
+    }
+    let count = item.children.end - item.children.begin
+    if count < offset + 3u32 { throw unsupported(item.span) }
+    let generic = node(parsed, child(parsed, item, offset + 1u32)).kind.is(NodeKind.GenericParameters)
+    let extra = if generic { 1u32 } else { 0u32 }
+    if count < offset + 3u32 + extra { throw unsupported(item.span) }
+    let result_slot = offset + 2u32 + extra
+    let result_candidate = node(parsed, child(parsed, item, result_slot))
+    let omitted_result = result_candidate.kind.is(NodeKind.Block) || result_candidate.kind.is(NodeKind.TypeEffect) ||
+        result_candidate.kind.is(NodeKind.Constraints)
+    let tail = result_slot + if omitted_result { 0u32 } else { 1u32 }
+    if count < tail + 1u32 { throw unsupported(item.span) }
+    let effect = node(parsed, child(parsed, item, tail))
+    let error = if effect.kind.is(NodeKind.TypeEffect) {
+        present(child(parsed, effect, 0u32))
+    } else { none }
+    let after_effect = tail + if error.is_present() { 1u32 } else { 0u32 }
+    let constraints = if after_effect < count && node(parsed, child(parsed, item, after_effect)).kind.is(NodeKind.Constraints) {
+        present(child(parsed, item, after_effect))
+    } else { none }
+    let body_offset = after_effect + if constraints.is_present() { 1u32 } else { 0u32 }
+    if count != body_offset + 1u32 { throw unsupported(item.span) }
+    let body = child(parsed, item, body_offset)
+    if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported(item.span) }
+    let list = node(parsed, child(parsed, item, offset + 1u32 + extra))
+    var receiver_access = if mutable_method { interfaces.Receiver.Mut }
+        else if taking_method { interfaces.Receiver.Take }
+        else { interfaces.Receiver.Read }
+    let explicit = if inherent {
+        if let present((annotation, access)) = try explicit_receiver(bytes, parsed, list, static_method || mutable_method || taking_method) {
+            receiver_access = access
+            present(annotation)
+        } else { none }
+    } else { none }
+    let method_receiver = if let present(nominal) = owner {
+        if static_method { none }
+        else { present(MethodReceiver(nominal, explicit, receiver_access)) }
+    } else { none }
+    let (identifier, parsed_result, parameters, locals) = try signature_syntax(bytes, parsed, item, offset, extra,
+        method_receiver.is_present(), explicit.is_present())
+    let result = if omitted_result { body } else { parsed_result }
+    var defaulted = false
+    for id in parameters.as_slice() {
+        let parameter = node(parsed, id)
+        let annotation = parameter_annotation(parsed, parameter)
+        if parameter.children.end - parameter.children.begin > annotation + 1u32 {
+            if unsafe_call || tracking || annotation == 2u32 {
+                throw unsupported(node(parsed, child(parsed, parameter, annotation + 1u32)).span)
+            }
+            defaulted = true
+        } else if defaulted {
+            throw CheckError(CheckPhase.Type, parameter.span, "required parameters cannot follow defaulted parameters")
+        }
+    }
+    var region_binder: NodeId? = none
+    let generics = if generic {
+        let generics = node(parsed, child(parsed, item, offset + 1u32))
+        let parameter = node(parsed, child(parsed, generics, 0u32))
+        if generics.children.end - generics.children.begin == 1u32,
+            let present(token) = parameter.operation,
+            let marker = parsed.tokens[token as usize].span,
+            read bytes[marker.begin as usize..marker.end as usize] == b"region" {
+            if parameter.children.end - parameter.children.begin != 1u32 { throw unsupported(generics.span) }
+            region_binder = present(child(parsed, parameter, 0u32))
+            none
+        } else {
+            if tracking { throw unsupported(generics.span) }
+            for id in parameters.as_slice() {
+                let parameter = node(parsed, id)
+                let annotation = parameter_annotation(parsed, parameter)
+                if annotation == 2u32 && const_function { throw unsupported(parameter.span) }
+                if parameter.children.end - parameter.children.begin > annotation + 1u32 {
+                    throw unsupported(node(parsed, child(parsed, parameter, annotation + 1u32)).span)
+                }
+            }
+            present(try generic_signature(bytes, parsed, generics, parameters, result, error, const_function, constraints))
+        }
+    } else { none }
+    (take identifier, FunctionHeader(declaration.id, body, result, take parameters, visibility, hint, unsafe_call,
+        tracking, none, take generics, error, method_receiver, region_binder, none, asynchronous), take locals)
+}
+
+internal fn constructor_header(read bytes: [u8], read parsed: Parsed, id: NodeId, has_parent: bool,
+    product: ProductId): (FunctionHeader, Map<List<u8>, usize>) throws CheckError {
+    let item = node(parsed, id)
+    let first = node(parsed, child(parsed, item, 0u32))
+    let visibility = try item_visibility(bytes, parsed, first, has_parent, item.span)
+    let offset = first.kind.is(NodeKind.Visibility) as u32
+    if item.children.end - item.children.begin != offset + 3u32 { throw unsupported(item.span) }
+    let (_, body, parameters, locals) = try signature_syntax(bytes, parsed, item, offset)
+    if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported(item.span) }
+    if locals.contains_key(b"self".to_vec()) {
+        throw CheckError(CheckPhase.Name, item.span, "a constructor parameter cannot shadow 'self'")
+    }
+    for parameter in parameters.as_slice() {
+        let syntax = node(parsed, parameter)
+        if syntax.children.end - syntax.children.begin < 2u32 {
+            throw unsupported(syntax.span)
+        }
+    }
+    (FunctionHeader(id, body, body, take parameters, visibility, InlineHint.Default, false,
+        false, none, none, none, none, none, present(product), false), take locals)
+}
+
+fn generic_annotation(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode,
+    read names: List<List<u8>>): GenericType throws CheckError {
+    if !annotation.kind.is(NodeKind.TypeName) || annotation.children.end - annotation.children.begin != 1u32 {
+        throw unsupported(annotation.span)
+    }
+    if let present(index) = try generic_parameter(bytes, parsed, annotation, names) {
+        return GenericType.Parameter(index)
+    }
+    GenericType.Scalar(try scalar_type(bytes, annotation))
+}
+
+internal fn generic_parameter(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode, read names: List<List<u8>>): usize? throws CheckError {
+    if !annotation.kind.is(NodeKind.TypeName) || annotation.children.end - annotation.children.begin != 1u32 { return none }
+    let identifier = try name(bytes, parsed, node(parsed, child(parsed, annotation, 0u32)))
+    for index in 0usize..names.len() {
+        if names[index].as_slice() == identifier.as_slice() { return present(index) }
+    }
+    none
+}
+
+internal fn contains_generic_parameter(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode,
+    read names: List<List<u8>>): bool throws CheckError {
+    var pending = List<SyntaxNode>()
+    pending.push(annotation)
+    while let present(current) = pending.pop() {
+        if (try generic_parameter(bytes, parsed, current, names)).is_present() { return true }
+        for position in current.children.begin..current.children.end {
+            pending.push(node(parsed, parsed.children[position as usize]))
+        }
+    }
+    false
+}
+
+internal fn thin_pointer_access(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode): PointerAccess throws CheckError {
+    let operation = try operator_span(parsed, annotation)
+    if read bytes[operation.begin as usize..operation.end as usize] == b"mut" { PointerAccess.Mut }
+    else { PointerAccess.Read }
+}
+
+internal fn dependent_pointer(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode,
+    read names: List<List<u8>>): GenericType? throws CheckError {
+    if !annotation.kind.is(NodeKind.TypePointer) { return none }
+    let pointee = node(parsed, child(parsed, annotation, 0u32))
+    let present(slot) = try generic_parameter(bytes, parsed, pointee, names) else { return none }
+    present(GenericType.PointerParameter(try thin_pointer_access(bytes, parsed, annotation), slot))
+}
+
+internal fn bare_signature(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read layouts: List<List<ProductState>>, read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
+    owner: usize, read header: FunctionHeader): GenericSignature? throws CheckError {
+    let source = source_file(sources, owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    var found = false
+    var parameters = with_capacity<GenericType>(header.parameters.len())
+    for id in header.parameters.as_slice() {
+        let parameter = node(parsed, id)
+        let offset = parameter_annotation(parsed, parameter)
+        let annotation = node(parsed, child(parsed, parameter, offset))
+        if annotation.kind.is(NodeKind.TypeName) &&
+            (try atomic_scalar_field(sources, declarations, mounts, libraries, owner, annotation)).is_none(),
+            let present(NominalType.Interface(bound)) = try annotation_nominal(sources, declarations,
+                mounts, libraries, owner, annotation) {
+            try declarations[bound.module_index].interfaces.require_bare(bound.index, annotation.span)
+            let present(operation) = parameter.operation else { throw unsupported(parameter.span) }
+            let span = parsed.tokens[operation as usize].span
+            let mode = read bytes[span.begin as usize..span.end as usize]
+            if mode != b"read" && mode != b"mut" && mode != b"take" { throw unsupported(span) }
+            parameters.push(GenericType.ReadInterface(bound))
+            found = true
+            continue
+        }
+        parameters.push(GenericType.Scalar(Scalar.Unit))
+    }
+    if !found { return none }
+    let item = node(parsed, header.declaration)
+    if header.unsafe_call || header.track_caller || header.c_symbol.is_present() { throw unsupported(item.span) }
+    var takes = with_capacity<bool>(header.parameters.len())
+    for index in 0usize..header.parameters.len() {
+        let parameter = node(parsed, header.parameters[index])
+        if let GenericType.Scalar(_) = parameters[index] {
+            let offset = parameter_annotation(parsed, parameter)
+            let ann = node(parsed, child(parsed, parameter, offset))
+            let mode = if let present(op) = parameter.operation {
+                let sp = parsed.tokens[op as usize].span
+                read bytes[sp.begin as usize..sp.end as usize]
+            } else { b"" }
+            if mode.is_empty(), let success(sc) = capture scalar_type(bytes, ann) {
+                parameters[index] = GenericType.Scalar(sc)
+            } else if mode == b"read" && byte_slice_annotation(bytes, parsed, ann) {
+                parameters[index] = GenericType.Bytes
+            } else if mode == b"read" && ann.kind.is(NodeKind.TypeSlice) {
+                if ann.children.end - ann.children.begin == 1u32,
+                    let success(resolved_elem) = capture signature_type(sources, declarations, layouts, mounts, libraries,
+                        owner, node(parsed, child(parsed, ann, 0u32)), true, false, false, true),
+                    let present(se) = SliceElement.from_data(resolved_elem) {
+                    parameters[index] = GenericType.ReadSlice(se)
+                } else {
+                    parameters[index] = GenericType.ByteSlicePointer(PointerAccess.Read)
+                }
+            } else if mode == b"read" && ann.kind.is(NodeKind.TypeName),
+                let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, owner, ann) {
+                parameters[index] = GenericType.StaticText
+            } else {
+                match capture signature_type(sources, declarations, layouts, mounts, libraries, owner, ann, true, false, mode == b"read", true) {
+                    success(DataType.Scalar(sc)) => { parameters[index] = if mode == b"mut" { GenericType.MutScalar(sc) } else { GenericType.Scalar(sc) } },
+                    success(DataType.Product(p)) => {
+                        parameters[index] = if mode == b"mut" { GenericType.MutProduct(p) }
+                            else if mode == b"read" { GenericType.ReadProduct(p) }
+                            else { GenericType.Product(p) }
+                    },
+                    success(DataType.ReadProductPlace(p)) => { parameters[index] = GenericType.ReadProduct(p) },
+                    success(DataType.ReadByteProduct(p)) => { parameters[index] = GenericType.ReadByteProduct(p) },
+                    success(DataType.BorrowedBytes | DataType.StaticBytes) => { parameters[index] = GenericType.Bytes },
+                    success(DataType.BorrowedText | DataType.StaticText) => { parameters[index] = GenericType.StaticText },
+                    success(DataType.Enumeration(e)) => { parameters[index] = GenericType.Enumeration(e) },
+                    success(DataType.Optional(cp)) => { parameters[index] = GenericType.Optional(cp) },
+                    success(DataType.Pointer(pt)) => { parameters[index] = GenericType.Pointer(pt) },
+                    _ => {}
+                }
+            }
+        }
+        takes.push(false)
+    }
+    let result_node = node(parsed, header.result)
+    let result = if result_node.kind.is(NodeKind.Block) { GenericType.Scalar(Scalar.Unit) }
+        else {
+            match capture signature_type(sources, declarations, layouts, mounts, libraries, owner, result_node, true, true, false, true) {
+                success(DataType.Product(p)) => GenericType.Product(p),
+                success(DataType.ReadProductPlace(p)) => GenericType.ReadProduct(p),
+                success(DataType.ReadByteProduct(p)) => GenericType.ReadByteProduct(p),
+                success(DataType.Enumeration(e)) => GenericType.Enumeration(e),
+                success(DataType.Optional(payload)) => GenericType.Optional(payload),
+                success(DataType.Scalar(s)) => GenericType.Scalar(s),
+                success(DataType.Pointer(pt)) => GenericType.Pointer(pt),
+                success(DataType.ByteSlicePointer(acc)) => GenericType.ByteSlicePointer(acc),
+                _ => GenericType.Scalar(Scalar.Unit)
+            }
+        }
+    let error = if let present(id) = header.error {
+        let annotation = node(parsed, id)
+        match capture signature_type(sources, declarations, layouts, mounts, libraries, owner, annotation, true, true, false, true) {
+            success(DataType.Product(product)) => present(GenericType.Product(product)),
+            success(DataType.Enumeration(e)) => present(GenericType.Enumeration(e)),
+            success(DataType.Scalar(s)) => present(GenericType.Scalar(s)),
+            _ => present(GenericType.DeferredResult(id))
+        }
+    } else { none }
+    present(GenericSignature(true, false, List<List<u8>>(), List<List<u8>>(), List<GenericBounds>(), take parameters,
+        take takes, result, error))
+}
+
+internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem, has_parent: bool,
+    mut headers: List<FunctionHeader>, mut parameters: List<Map<List<u8>, usize>>,
+    mut names: Map<List<u8>, usize>, read constant_names: Map<List<u8>, usize>): Unit throws CheckError {
+    let item = node(parsed, declaration.id)
+    let first = node(parsed, child(parsed, item, declaration.offset))
+    let visibility = try item_visibility(bytes, parsed, first, has_parent, item.span)
+    var offset = declaration.offset + (first.kind.is(NodeKind.Visibility) as u32)
+    let modifier = node(parsed, child(parsed, item, offset))
+    let unsafe_block = modifier.kind.is(NodeKind.Modifier) &&
+        read bytes[modifier.span.begin as usize..modifier.span.end as usize] == b"unsafe"
+    if unsafe_block { offset += 1u32 }
+    if item.children.end - item.children.begin != offset + 2u32 { throw unsupported(item.span) }
+    let abi = node(parsed, child(parsed, item, offset))
+    let members = node(parsed, child(parsed, item, offset + 1u32))
+    if !abi.kind.is(NodeKind.Text) || read bytes[abi.span.begin as usize..abi.span.end as usize] != b"\"C\"" {
+        throw unsupported(item.span)
+    }
+    if members.kind.is(NodeKind.Function) {
+        let id = child(parsed, item, offset + 1u32)
+        let (hint, tracking) = try function_attributes(bytes, parsed, item, declaration.offset)
+        if tracking { throw tracking_requires_native(item.span) }
+        let marker = node(parsed, child(parsed, members, 0u32))
+        let unsafe_call = marker.kind.is(NodeKind.Modifier) &&
+            read bytes[marker.span.begin as usize..marker.span.end as usize] == b"unsafe"
+        let start = unsafe_call as u32
+        let count = members.children.end - members.children.begin
+        let generic = count > start + 1u32 && node(parsed, child(parsed, members, start + 1u32)).kind.is(NodeKind.GenericParameters)
+        let extra = generic as u32
+        if count != start + 4u32 + extra { throw unsupported(members.span) }
+        let body = child(parsed, members, start + 3u32 + extra)
+        if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported(members.span) }
+        let (identifier, result, ids, locals) = try signature_syntax(bytes, parsed, members, start, extra)
+        let name_span = node(parsed, child(parsed, members, start)).span
+        if !mettle_types.hosted_c_symbol(identifier.as_slice()) { throw unsupported(name_span) }
+        for id in ids.as_slice() {
+            let parameter = node(parsed, id)
+            if parameter.operation.is_present() || parameter.children.end - parameter.children.begin != 2u32 {
+                throw unsupported(parameter.span)
+            }
+        }
+        var region_binder: NodeId? = none
+        if generic {
+            let generics = node(parsed, child(parsed, members, start + 1u32))
+            let parameter = node(parsed, child(parsed, generics, 0u32))
+            if generics.children.end - generics.children.begin != 1u32 { throw unsupported(generics.span) }
+            let present(token) = parameter.operation else { throw unsupported(generics.span) }
+            let marker = parsed.tokens[token as usize].span
+            if read bytes[marker.begin as usize..marker.end as usize] != b"region" ||
+                parameter.children.end - parameter.children.begin != 1u32 { throw unsupported(generics.span) }
+            region_binder = present(child(parsed, parameter, 0u32))
+        }
+        if constant_names.contains_key(identifier) { throw CheckError(CheckPhase.Name, members.span, "duplicate value") }
+        if names.insert(identifier.as_slice().to_vec(), headers.len()).is_present() {
+            throw CheckError(CheckPhase.Name, name_span, "duplicate function")
+        }
+        headers.push(FunctionHeader(declaration.id, body, result, take ids, visibility, hint, unsafe_block || unsafe_call,
+            false, present(CSymbol(take identifier, false)), none, none, none, region_binder, none, false))
+        parameters.push(take locals)
+        return
+    }
+    if first.kind.is(NodeKind.Visibility) || !members.kind.is(NodeKind.Members) {
+        throw unsupported(item.span)
+    }
+    for index in members.children.begin..members.children.end {
+        let id = parsed.children[index as usize]
+        let member = node(parsed, id)
+        if !member.kind.is(NodeKind.Function) { throw unsupported(member.span) }
+        for position in 0u32..member.children.end - member.children.begin {
+            let attribute = node(parsed, child(parsed, member, position))
+            if !attribute.kind.is(NodeKind.Attribute) { break }
+            let identifier = node(parsed, child(parsed, attribute, 0u32)).span
+            if read bytes[identifier.begin as usize..identifier.end as usize] == b"track_caller" {
+                throw tracking_requires_native(attribute.span)
+            }
+        }
+        let marker = node(parsed, child(parsed, member, 0u32))
+        let visibility = try item_visibility(bytes, parsed, marker, has_parent, member.span)
+        var start = marker.kind.is(NodeKind.Visibility) as u32
+        let modifier = node(parsed, child(parsed, member, start))
+        let unsafe_call = modifier.kind.is(NodeKind.Modifier) &&
+            read bytes[modifier.span.begin as usize..modifier.span.end as usize] == b"unsafe"
+        if unsafe_call { start += 1u32 }
+        if member.children.end - member.children.begin != start + 3u32 { throw unsupported(member.span) }
+        let formals = node(parsed, child(parsed, member, start + 1u32))
+        let variadic = formals.children.end != formals.children.begin &&
+            node(parsed, parsed.children[(formals.children.end - 1u32) as usize]).kind.is(NodeKind.TypeVariadic)
+        let (identifier, result, ids, locals) = try signature_syntax(bytes, parsed, member, start, variadic: variadic)
+        let name_span = node(parsed, child(parsed, member, start)).span
+        if !mettle_types.hosted_c_symbol(identifier.as_slice()) { throw unsupported(name_span) }
+        for id in ids.as_slice() {
+            let parameter = node(parsed, id)
+            if parameter.operation.is_present() || parameter_annotation(parsed, parameter) != 1u32 { throw unsupported(parameter.span) }
+        }
+        if constant_names.contains_key(identifier) { throw CheckError(CheckPhase.Name, member.span, "duplicate value") }
+        if names.insert(identifier.as_slice().to_vec(), headers.len()).is_present() {
+            throw CheckError(CheckPhase.Name, name_span, "duplicate function")
+        }
+        headers.push(FunctionHeader(id, id, result, take ids, visibility, InlineHint.Default, unsafe_block || unsafe_call,
+            false, present(CSymbol(take identifier, variadic)), none, none, none, none, none, false))
+        parameters.push(take locals)
+    }
+}
+
+internal fn parameter_annotation(read parsed: Parsed, parameter: SyntaxNode): u32 {
+    if parameter.children.end - parameter.children.begin >= 3u32 &&
+        node(parsed, child(parsed, parameter, 1u32)).kind.is(NodeKind.Modifier) { 2u32 } else { 1u32 }
+}
+
+pub fn explicit_receiver(read bytes: [u8], read parsed: Parsed, parameters: SyntaxNode,
+    implicit_modifier: bool): (NodeId, interfaces.Receiver)? throws CheckError {
+    if parameters.children.begin == parameters.children.end { return none }
+    let parameter = node(parsed, child(parsed, parameters, 0u32))
+    if parameter.children.end - parameter.children.begin != 3u32 { return none }
+    let marker = node(parsed, child(parsed, parameter, 0u32))
+    if !marker.kind.is(NodeKind.Modifier) ||
+        read bytes[marker.span.begin as usize..marker.span.end as usize] != b"receiver" { return none }
+    if implicit_modifier { throw unsupported(parameter.span) }
+    let present(operation) = parameter.operation else { throw unsupported(parameter.span) }
+    let access = parsed.tokens[operation as usize].span
+    let binding = node(parsed, child(parsed, parameter, 1u32)).span
+    let spelling = read bytes[access.begin as usize..access.end as usize]
+    if read bytes[binding.begin as usize..binding.end as usize] != b"self" { throw unsupported(parameter.span) }
+    let mode = if spelling == b"read" { interfaces.Receiver.Read }
+        else if spelling == b"mut" { interfaces.Receiver.Mut }
+        else if spelling == b"take" { interfaces.Receiver.Take }
+        else { throw unsupported(parameter.span) }
+    present((child(parsed, parameter, 2u32), mode))
+}
+
+internal fn signature_syntax(read bytes: [u8], read parsed: Parsed, item: SyntaxNode,
+    offset: u32, extra: u32 = 0u32, has_receiver: bool = false,
+    explicit_receiver: bool = false, variadic: bool = false): (List<u8>, NodeId, List<NodeId>, Map<List<u8>, usize>) throws CheckError {
+    let identifier = node(parsed, child(parsed, item, offset))
+    let parameters = node(parsed, child(parsed, item, offset + 1u32 + extra))
+    if !identifier.kind.is(NodeKind.Name) || !parameters.kind.is(NodeKind.Parameters) {
+        throw unsupported(item.span)
+    }
+    var ids = List<NodeId>()
+    var locals = Map<List<u8>, usize>()
+    if has_receiver { let _ = locals.insert(b"self".to_vec(), 0usize) }
+    let start = parameters.children.begin + if explicit_receiver { 1u32 } else { 0u32 }
+    let end = parameters.children.end - (variadic as u32)
+    for index in start..end {
+        let id = parsed.children[index as usize]
+        let parameter = node(parsed, id)
+        let count = parameter.children.end - parameter.children.begin
+        let annotation = parameter_annotation(parsed, parameter)
+        if !parameter.kind.is(NodeKind.Parameter) || (count != annotation + 1u32 &&
+            (count != annotation + 2u32 || !node(parsed, child(parsed, parameter, annotation + 1u32)).kind.is(NodeKind.DefaultValue))) {
+            throw unsupported(parameter.span)
+        }
+        if annotation == 2u32 && parameter.operation.is_present() {
+            throw CheckError(CheckPhase.Type, parameter.span, "format parameters select their own read access")
+        }
+        let binding = node(parsed, child(parsed, parameter, 0))
+        if !binding.kind.is(NodeKind.Name) { throw unsupported(binding.span) }
+        let spelling = try name(bytes, parsed, binding)
+        if locals.insert(take spelling, ids.len() + (has_receiver as usize)).is_present() {
+            throw CheckError(CheckPhase.Name, binding.span, "duplicate parameter")
+        }
+        ids.push(id)
+    }
+    (try name(bytes, parsed, identifier), child(parsed, item, offset + 2u32 + extra), take ids, take locals)
+}
+
+fn literal_array_count(read bytes: [u8], extent: SyntaxNode): usize throws CheckError {
+    if !extent.kind.is(NodeKind.Integer) { throw unsupported(extent.span) }
+    let (_, count) = try integer(read bytes[extent.span.begin as usize..extent.span.end as usize], extent.span)
+    if count > usize.MAX as u128 { throw CheckError(CheckPhase.Type, extent.span, "array size exceeds target address space") }
+    count as usize
+}
+
+internal fn const_array_count<region r>(read context: Context<region r>, module_index: usize, extent: SyntaxNode): usize throws CheckError {
+    let source = source_file(context.sources, module_index)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    var item = extent
+    while item.kind.is(NodeKind.Group) { item = node(parsed, child(parsed, item, 0u32)) }
+    if item.kind.is(NodeKind.Integer) { return try literal_array_count(bytes, item) }
+    if item.kind.is(NodeKind.Name) {
+        let spelling = try name(bytes, parsed, item)
+        let decls = read context.declarations[module_index]
+        let cidx = if let present(i) = decls.constant_names.get(spelling) { present(*i) }
+            else if let present(imp) = decls.imports.get(spelling) { imp.constant }
+            else { none }
+        let present(index) = cidx else { throw unsupported(item.span) }
+        let c = context.constants[index]
+        let cs = source_file(context.sources, c.module_index)
+        return try const_array_count(context, c.module_index, node(cs.syntax, c.initializer))
+    }
+    if item.kind.is(NodeKind.Binary) && item.children.end - item.children.begin == 2u32 {
+        let op = try operator_span(parsed, item)
+        let sp = read bytes[op.begin as usize..op.end as usize]
+        let left = try const_array_count(context, module_index, node(parsed, child(parsed, item, 0u32)))
+        let right = try const_array_count(context, module_index, node(parsed, child(parsed, item, 1u32)))
+        if sp == b"+" { return left + right }
+        if sp == b"-" { return left - right }
+        if sp == b"*" { return left * right }
+        if sp == b"/" && right != 0usize { return left / right }
+    }
+    throw unsupported(item.span)
+}
+
+internal fn scalar_array_annotation(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode): mettle_types.ScalarArray throws CheckError {
+    let element = try scalar_type(bytes, node(parsed, child(parsed, annotation, 0u32)))
+    let count = try literal_array_count(bytes, node(parsed, child(parsed, annotation, 1u32)))
+    let array = mettle_types.ScalarArray(element, count)
+    if array.hosted_layout().is_none() {
+        throw CheckError(CheckPhase.Type, annotation.span, "array size exceeds target address space")
+    }
+    array
+}

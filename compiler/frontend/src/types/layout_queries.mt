@@ -1,0 +1,426 @@
+import alloc.hash_map.Map;
+import alloc.vec.{ List, with_capacity };
+import core.iter.Iterator;
+import mettle_foundation.Span;
+import mettle_syntax.{ NodeKind, SyntaxNode };
+import mettle_types.{ EffectPayload, FieldType, ObjectLayout, Pointee, ProductLayout };
+import mettle_types.TypeIdentity;
+import super.super.{ Body, CheckError, CheckPhase, Context, Declarations, GenericArgument, GenericLayouts, LayoutValue, NominalType,
+    ProductState, child, has_byte_tail, name, node, source_file, unsupported };
+import super.nominal_types.{ annotation_nominal, product_field_type, product_member, product_pointee, ref_cell_application };
+import super.super.declaration.declaration_syntax.generic_parameter;
+import super.super.generics.generic_bodies.generic_type_argument;
+import super.super.resolution.intrinsics.unshadowed_core;
+import super.super.generics.obligations.require_product_argument_bounds;
+
+fn generic_layout_value<region r>(read context: Context<region r>, mut instances: GenericLayouts, scope: usize,
+    read bindings: Map<List<u8>, LayoutValue>, annotation: SyntaxNode, depth: usize): LayoutValue throws CheckError {
+    let source = source_file(context.sources, scope)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let mounts = read context.package_mounts[context.sources[scope].package_index]
+    if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32 {
+        let spelling = try name(bytes, parsed, node(parsed, child(parsed, annotation, 0u32)))
+        if let present(binding) = bindings.get(spelling) { return *binding }
+    }
+    if annotation.kind.is(NodeKind.TypeApply) {
+        let base = node(parsed, child(parsed, annotation, 0u32))
+        let present(NominalType.Product(origin)) = try annotation_nominal(context.sources, context.declarations, mounts,
+            context.libraries, scope, base) else { throw unsupported(base.span) }
+        let actuals = node(parsed, child(parsed, annotation, 1u32))
+        let header = read context.declarations[origin.module_index].products[origin.index]
+        if header.parameters.is_empty() || !header.regions.is_empty() { throw unsupported(annotation.span) }
+        if depth == 128usize {
+            throw CheckError(CheckPhase.Limit, annotation.span, "generic type expansion limit exceeded")
+        }
+        let count = (actuals.children.end - actuals.children.begin) as usize
+        if count > header.parameters.len() {
+            throw CheckError(CheckPhase.Type, actuals.span, "excess generic type arguments")
+        }
+        let defined = source_file(context.sources, origin.module_index)
+        var substitutions = Map<List<u8>, LayoutValue>()
+        var keys = with_capacity<(usize, usize, usize)>(header.parameters.len())
+        for index in 0usize..header.parameters.len() {
+            let parameter = read header.parameters[index]
+            let (argument, span) = if index < count {
+                let ty = try generic_type_argument(parsed, child(parsed, actuals, index as u32))
+                (try generic_layout_value(context, mut instances, scope, bindings, ty, depth + 1usize), ty.span)
+            } else {
+                let present(default_type) = parameter.default_type else {
+                    throw CheckError(CheckPhase.Type, actuals.span, "missing generic type argument")
+                }
+                (try generic_layout_value(context, mut instances, origin.module_index, substitutions, default_type, depth + 1usize),
+                    annotation.span)
+            }
+            if let present(bound) = parameter.bound {
+                try require_product_argument_bounds(context, origin.module_index, bound, argument, span)
+            }
+            let argument_key = argument.key
+            keys.push(take argument_key)
+            let _ = substitutions.insert(parameter.name.as_slice().to_vec(), take argument)
+        }
+        let key = (origin.module_index, origin.index, take keys)
+        if let present(existing) = instances.indices.get(key) {
+            let present(layout) = instances.values[*existing] else {
+                throw CheckError(CheckPhase.Type, annotation.span, "recursive by-value product has no finite layout")
+            }
+            return layout
+        }
+        let index = instances.values.len()
+        let slot = index
+        let _ = instances.indices.insert(take key, take slot)
+        instances.values.push(none)
+        let layout = {
+            var layout = ProductLayout.new()
+            let members = header.members
+            for position in members.children.begin..members.children.end {
+                let id = defined.syntax.children[position as usize]
+                if let present(destructor) = header.destructor, destructor.index == id.index { continue }
+                let member = node(defined.syntax, id)
+                let (_, field, _) = try product_member(defined.bytes.as_slice(), defined.syntax, member)
+                let (size, copyable) = if field.kind.is(NodeKind.TypePointer) {
+                    let pointee = node(defined.syntax, child(defined.syntax, field, 0u32))
+                    if pointee.kind.is(NodeKind.TypeApply) { throw unsupported(pointee.span) }
+                    let _ = try generic_layout_value(context, mut instances, origin.module_index, substitutions, pointee, depth + 1usize)
+                    (ObjectLayout(8u64, 8u64), true)
+                } else {
+                    let value = try generic_layout_value(context, mut instances, origin.module_index, substitutions, field, depth + 1usize)
+                    (value.layout, value.copyable)
+                }
+                if header.copyable && !copyable {
+                    throw unsupported(field.span)
+                }
+                let present(_) = layout.append(size) else {
+                    throw CheckError(CheckPhase.Type, field.span, "product size exceeds target address space")
+                }
+            }
+            layout.finish()
+        }
+        let value = LayoutValue((3usize, index, 0usize), layout, header.copyable)
+        instances.values[index] = present(value)
+        return value
+    }
+    let pointee = try product_pointee(context.sources, context.declarations, mounts, context.libraries, scope, none, annotation)
+    let (key, field, copyable) = match pointee {
+        Pointee.Scalar(scalar) => ((0usize, scalar as usize, 0usize), FieldType.Scalar(scalar), true),
+        Pointee.Product(id) => ((1usize, id.module_index, id.index), FieldType.Product(id),
+            context.declarations[id.module_index].products[id.index].copyable),
+        Pointee.Enumeration(id) => ((2usize, id.module_index, id.index), FieldType.Enumeration(id),
+            context.declarations[id.module_index].enumerations[id.index].copyable)
+    }
+    LayoutValue(key, try field_layout(context.layouts, context.declarations, field, annotation.span), copyable)
+}
+
+internal fn object_layout<region r>(read context: Context<region r>, read body: Body, callee: SyntaxNode,
+    arguments: SyntaxNode): u64? throws CheckError {
+    let source = read context.source
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let path = node(parsed, child(parsed, callee, 0u32))
+    if !path.kind.is(NodeKind.Field) { return none }
+    let base = node(parsed, child(parsed, path, 0u32))
+    if !base.kind.is(NodeKind.Field) { return none }
+    let root = node(parsed, child(parsed, base, 0u32))
+    if !root.kind.is(NodeKind.Name) { return none }
+    let spelling = try name(bytes, parsed, root)
+    if !unshadowed_core(context, body, spelling) {
+        return none
+    }
+    let namespace = try name(bytes, parsed, node(parsed, child(parsed, base, 1u32)))
+    if namespace.as_slice() != b"mem" { return none }
+    let operation = try name(bytes, parsed, node(parsed, child(parsed, path, 1u32)))
+    let size = operation.as_slice() == b"size_of" || operation.as_slice() == b"size_of_val"
+    let align_val = operation.as_slice() == b"align_of_val"
+    let size_val = operation.as_slice() == b"size_of_val"
+    let needs_drop = operation.as_slice() == b"needs_drop"
+    if !size && !needs_drop && operation.as_slice() != b"align_of" && !align_val { return none }
+    let generics = node(parsed, child(parsed, callee, 1u32))
+    let expected_args = if size_val || align_val { 1u32 } else { 0u32 }
+    if generics.children.end - generics.children.begin != 1u32 || arguments.children.end - arguments.children.begin != expected_args {
+        throw CheckError(CheckPhase.Type, callee.span, "layout query requires exactly one type argument and no value arguments")
+    }
+    let argument = node(parsed, child(parsed, generics, 0u32))
+    if !argument.kind.is(NodeKind.TypeArgument) || argument.children.end - argument.children.begin != 1u32 {
+        throw unsupported(argument.span)
+    }
+    let annotation = node(parsed, child(parsed, argument, 0u32))
+    if needs_drop {
+        var owned = false
+        if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32 {
+            let sp = try name(bytes, parsed, node(parsed, child(parsed, annotation, 0u32)))
+            if !context.type_arguments.is_empty(),
+                let origin = context.declarations[context.owner.module_index].parameter_owners[context.owner.index],
+                origin < context.declarations[context.owner.module_index].function_headers.len(),
+                let present(signature) = context.declarations[context.owner.module_index].function_headers[origin].generics.as_view() {
+                if let present(index) = try generic_parameter(bytes, parsed, annotation, signature.names) {
+                    owned = match context.type_arguments[index] {
+                        GenericArgument.Named(Pointee.Product(p)) => !context.declarations[p.module_index].products[p.index].copyable,
+                        GenericArgument.Named(Pointee.Enumeration(e)) => !context.declarations[e.module_index].enumerations[e.index].copyable,
+                        _ => false
+                    }
+                    return present(if owned { 0xfffffffffffffffe_u64 } else { 0xfffffffffffffffd_u64 })
+                }
+            }
+            if let present(subs) = context.declarations[context.owner.module_index].member_substitutions.get(context.owner.index),
+                let present(ident) = subs.get(sp) {
+                owned = match *ident {
+                    TypeIdentity.Named(Pointee.Product(p)) => !context.declarations[p.module_index].products[p.index].copyable,
+                    TypeIdentity.Named(Pointee.Enumeration(e)) => !context.declarations[e.module_index].enumerations[e.index].copyable,
+                    _ => false
+                }
+                return present(if owned { 0xfffffffffffffffe_u64 } else { 0xfffffffffffffffd_u64 })
+            }
+        }
+        if let success(ft) = capture product_field_type(context.sources, context.declarations, context.mounts, context.libraries, context.owner.module_index, none, annotation) {
+            owned = match ft {
+                FieldType.Product(p) => !context.declarations[p.module_index].products[p.index].copyable,
+                FieldType.Enumeration(e) => !context.declarations[e.module_index].enumerations[e.index].copyable,
+                _ => false
+            }
+        }
+        return present(if owned { 0xfffffffffffffffe_u64 } else { 0xfffffffffffffffd_u64 })
+    }
+    if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32 {
+        let sp = try name(bytes, parsed, node(parsed, child(parsed, annotation, 0u32)))
+        if !context.type_arguments.is_empty() {
+            let scope = read context.declarations[context.owner.module_index]
+            let origin = scope.parameter_owners[context.owner.index]
+            if origin < scope.function_headers.len(),
+                let present(signature) = scope.function_headers[origin].generics.as_view(),
+                let present(ti) = try generic_parameter(bytes, parsed, annotation, signature.names) {
+                let layout = match context.type_arguments[ti] {
+                    GenericArgument.Named(Pointee.Scalar(s)) => s.hosted_layout(),
+                    GenericArgument.Named(Pointee.Product(p)) => {
+                        let pl = context.layouts[p.module_index][p.index].layout
+                        pl.or(ObjectLayout(8u64, 8u64))
+                    },
+                    GenericArgument.Named(Pointee.Enumeration(e)) => {
+                        let en = read context.declarations[e.module_index].enumerations[e.index]
+                        if !en.has_payloads { en.representation.hosted_layout() } else {
+                            let el = en.payload_layout
+                            el.or(ObjectLayout(8u64, 8u64))
+                        }
+                    },
+                    GenericArgument.Optional(_) | GenericArgument.Text | GenericArgument.Slice(_) => ObjectLayout(16u64, 8u64),
+                    GenericArgument.DirectCallback(_) | GenericArgument.Pointer(_, _) => ObjectLayout(8u64, 8u64)
+                }
+                return present(if size { layout.size } else { layout.alignment })
+            }
+        }
+        if let present(subs) = context.declarations[context.owner.module_index].member_substitutions.get(context.owner.index),
+            let present(ident) = subs.get(sp) {
+            let layout = match *ident {
+                TypeIdentity.Named(Pointee.Scalar(s)) => s.hosted_layout(),
+                TypeIdentity.Named(Pointee.Product(p)) => {
+                    let pl = context.layouts[p.module_index][p.index].layout
+                    pl.or(ObjectLayout(8u64, 8u64))
+                },
+                TypeIdentity.Named(Pointee.Enumeration(e)) => {
+                    let en = read context.declarations[e.module_index].enumerations[e.index]
+                    if !en.has_payloads { en.representation.hosted_layout() } else {
+                        let el = en.payload_layout
+                        el.or(ObjectLayout(8u64, 8u64))
+                    }
+                },
+                TypeIdentity.Pointer(_, _) => ObjectLayout(8u64, 8u64),
+                TypeIdentity.Optional(_) | TypeIdentity.Text | TypeIdentity.Slice(_) | TypeIdentity.Erased => ObjectLayout(16u64, 8u64)
+            }
+            return present(if size { layout.size } else { layout.alignment })
+        }
+    }
+    let field_type = if annotation.kind.is(NodeKind.TypeApply) &&
+        (try ref_cell_application(context.sources, context.declarations, context.mounts, context.libraries,
+            context.owner.module_index, annotation)).is_none() {
+        let callee = node(parsed, child(parsed, annotation, 0u32))
+        let arguments = node(parsed, child(parsed, annotation, 1u32))
+        if let present(NominalType.Product(id)) = try annotation_nominal(context.sources, context.declarations,
+            context.mounts, context.libraries, context.owner.module_index, callee),
+            !context.declarations[id.module_index].products[id.index].parameters.is_empty() {
+            var instances = GenericLayouts(Map<(usize, usize, List<(usize, usize, usize)>), usize>(), List<LayoutValue?>())
+            var bindings = Map<List<u8>, LayoutValue>()
+            if !context.type_arguments.is_empty() {
+                let scope = read context.declarations[context.owner.module_index]
+                let origin = scope.parameter_owners[context.owner.index]
+                if origin < scope.function_headers.len(),
+                    let present(signature) = scope.function_headers[origin].generics.as_view() {
+                for ti in 0usize..signature.names.len() {
+                    if ti >= context.type_arguments.len() { break }
+                    let arg = context.type_arguments[ti]
+                    let (lay, cop) = match arg {
+                        GenericArgument.Named(Pointee.Scalar(s)) => (s.hosted_layout(), true),
+                        GenericArgument.Named(Pointee.Product(p)) => {
+                            let pl = context.layouts[p.module_index][p.index].layout
+                            (pl.or(ObjectLayout(8u64, 8u64)), context.declarations[p.module_index].products[p.index].copyable)
+                        },
+                        GenericArgument.Named(Pointee.Enumeration(e)) => {
+                            let en = read context.declarations[e.module_index].enumerations[e.index]
+                            let el = en.payload_layout
+                            (if !en.has_payloads { en.representation.hosted_layout() } else { el.or(ObjectLayout(8u64, 8u64)) }, en.copyable)
+                        },
+                        GenericArgument.Optional(_) | GenericArgument.Text | GenericArgument.Slice(_) => (ObjectLayout(16u64, 8u64), true),
+                        GenericArgument.DirectCallback(_) | GenericArgument.Pointer(_, _) => (ObjectLayout(8u64, 8u64), true)
+                    }
+                    let _ = bindings.insert(signature.names[ti].as_slice().to_vec(), LayoutValue(arg.key(), lay, cop))
+                }
+                }
+            }
+            if let present(subs) = context.declarations[context.owner.module_index].member_substitutions.get(context.owner.index) {
+                for entry in subs {
+                    if bindings.contains_key(entry.key) { continue }
+                    let (key, lay, cop) = match entry.value {
+                        TypeIdentity.Named(Pointee.Scalar(s)) => ((0usize, 0usize, s as u32 as usize), s.hosted_layout(), true),
+                        TypeIdentity.Named(Pointee.Product(p)) => {
+                            let pl = context.layouts[p.module_index][p.index].layout
+                            ((1usize, p.module_index, p.index), pl.or(ObjectLayout(8u64, 8u64)), context.declarations[p.module_index].products[p.index].copyable)
+                        },
+                        TypeIdentity.Named(Pointee.Enumeration(e)) => {
+                            let en = read context.declarations[e.module_index].enumerations[e.index]
+                            let el = en.payload_layout
+                            ((2usize, e.module_index, e.index), if !en.has_payloads { en.representation.hosted_layout() } else { el.or(ObjectLayout(8u64, 8u64)) }, en.copyable)
+                        },
+                        TypeIdentity.Pointer(_, _) => ((3usize, 0usize, 0usize), ObjectLayout(8u64, 8u64), true),
+                        _ => ((4usize, 0usize, 0usize), ObjectLayout(16u64, 8u64), true)
+                    }
+                    let _ = bindings.insert(entry.key.as_slice().to_vec(), LayoutValue(key, lay, cop))
+                }
+            }
+            let value = try generic_layout_value(context, mut instances, context.owner.module_index, bindings, annotation, 0usize)
+            return present(if size { value.layout.size } else { value.layout.alignment })
+        }
+        let Pointee.Product(id) = try product_pointee(context.sources, context.declarations, context.mounts, context.libraries,
+            context.owner.module_index, none, callee) else { throw unsupported(annotation.span) }
+        let count = context.declarations[id.module_index].products[id.index].regions.len()
+        if count == 0usize { throw unsupported(annotation.span) }
+        if arguments.children.end - arguments.children.begin != count as u32 {
+            throw CheckError(CheckPhase.Type, arguments.span, "generic argument count does not match its region parameters")
+        }
+        for position in arguments.children.begin..arguments.children.end {
+            let actual = node(parsed, parsed.children[position as usize])
+            if !actual.kind.is(NodeKind.TypeRegionArgument) || actual.children.end - actual.children.begin != 1u32 {
+                throw unsupported(actual.span)
+            }
+            let source = node(parsed, child(parsed, actual, 0u32)).span
+            if read bytes[source.begin as usize..source.end as usize] != b"static" { throw unsupported(source) }
+        }
+        FieldType.Product(id)
+    } else {
+        try product_field_type(context.sources, context.declarations, context.mounts, context.libraries,
+            context.owner.module_index, none, annotation)
+    }
+    let layout = try field_layout(context.layouts, context.declarations, field_type, annotation.span)
+    present(if size { layout.size } else { layout.alignment })
+}
+
+internal fn field_layout(read layouts: List<List<ProductState>>, read declarations: List<Declarations>,
+    field_type: FieldType, span: Span): ObjectLayout throws CheckError {
+    match field_type {
+        FieldType.Scalar(scalar) => scalar.hosted_layout(),
+        FieldType.Array(array) => {
+            let present(layout) = array.hosted_layout() else {
+                throw CheckError(CheckPhase.Type, span, "array size exceeds target address space")
+            }
+            layout
+        },
+        FieldType.ThinPointer(_, pointee) => {
+            if let Pointee.Product(target) = pointee, has_byte_tail(layouts[target.module_index][target.index]) {
+                ObjectLayout(16u64, 8u64)
+            } else {
+                ObjectLayout(8u64, 8u64)
+            }
+        },
+        FieldType.Callable(_) => ObjectLayout(8u64, 8u64),
+        FieldType.StaticBytes | FieldType.StaticText | FieldType.RegionSlice(_, _) | FieldType.MutableRegionBytes | FieldType.ByteSlicePointer(_) =>
+            ObjectLayout(16u64, 8u64),
+        FieldType.Enumeration(target) => {
+            let item = read declarations[target.module_index].enumerations[target.index]
+            if !item.has_payloads { item.representation.hosted_layout() }
+            else {
+                let layout = item.payload_layout
+                let present(layout) = layout else { throw unsupported(span) }
+                layout
+            }
+        },
+        FieldType.Product(target) => {
+            let present(layout) = layouts[target.module_index][target.index].layout else {
+                throw CheckError(CheckPhase.Type, span, "unsized product has no static layout")
+            }
+            layout
+        },
+        FieldType.ByteTail => { throw CheckError(CheckPhase.Type, span, "unsized byte slice has no static layout") },
+        FieldType.Optional(payload) => {
+            let data = match payload {
+                mettle_types.CopyPayload.Scalar(scalar) => scalar.hosted_layout(),
+                mettle_types.CopyPayload.Enumeration(target) => {
+                    let item = read declarations[target.module_index].enumerations[target.index]
+                    if !item.has_payloads { item.representation.hosted_layout() }
+                    else { let layout = item.payload_layout; layout.or_panic() }
+                },
+                mettle_types.CopyPayload.Product(target) => {
+                    let present(layout) = layouts[target.module_index][target.index].layout else {
+                        throw CheckError(CheckPhase.Type, span, "optional payload must be sized")
+                    }
+                    layout
+                },
+                mettle_types.CopyPayload.ReadProduct(_) => ObjectLayout(8u64, 8u64),
+                mettle_types.CopyPayload.Text => ObjectLayout(16u64, 8u64)
+            }
+            let present(tagged) = data.tagged_optional() else {
+                throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
+            }
+            tagged
+        },
+        FieldType.Outcome(outcome) => {
+            let ok = try effect_payload_layout(layouts, declarations, outcome.ok, span)
+            let err = try effect_payload_layout(layouts, declarations, outcome.err, span)
+            let present(tagged) = ok.tagged_outcome(err) else {
+                throw CheckError(CheckPhase.Type, span, "Outcome size exceeds target address space")
+            }
+            tagged
+        }
+    }
+}
+
+fn effect_payload_layout(read layouts: List<List<ProductState>>, read declarations: List<Declarations>,
+    payload: EffectPayload, span: Span): ObjectLayout throws CheckError {
+    match payload {
+        EffectPayload.Scalar(scalar) => scalar.hosted_layout(),
+        EffectPayload.Product(target) => {
+            let present(layout) = layouts[target.module_index][target.index].layout else {
+                throw CheckError(CheckPhase.Type, span, "Outcome payload must be sized")
+            }
+            layout
+        },
+        EffectPayload.Enumeration(target) => {
+            let item = read declarations[target.module_index].enumerations[target.index]
+            if !item.has_payloads { item.representation.hosted_layout() }
+            else {
+                let present(layout) = item.payload_layout else { throw unsupported(span) }
+                layout
+            }
+        },
+        EffectPayload.OptionalScalar(scalar) => {
+            let present(tagged) = scalar.hosted_layout().tagged_optional() else {
+                throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
+            }
+            tagged
+        },
+        EffectPayload.OptionalProduct(target) => {
+            let present(layout) = layouts[target.module_index][target.index].layout else {
+                throw CheckError(CheckPhase.Type, span, "optional payload must be sized")
+            }
+            let present(tagged) = layout.tagged_optional() else {
+                throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
+            }
+            tagged
+        },
+        EffectPayload.OptionalEnumeration(target) => {
+            let layout = declarations[target.module_index].enumerations[target.index].representation.hosted_layout()
+            let present(tagged) = layout.tagged_optional() else {
+                throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
+            }
+            tagged
+        },
+        EffectPayload.Pointer(_) => ObjectLayout(8u64, 8u64),
+        EffectPayload.Text => ObjectLayout(16u64, 8u64)
+    }
+}

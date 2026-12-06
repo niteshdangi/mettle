@@ -1,0 +1,314 @@
+import alloc.hash_map.{ Map, Set }
+import alloc.vec.List
+import mettle_foundation.Span
+import mettle_types.{ CopyPayload, DataType, ProductId, Scalar, SliceBacking, SliceElement }
+import super.{ Block, Edge, Function, InvalidIr, InvokeTarget, Operation, Program, Terminator, Violation, enumeration, is_owned, read_variant_field }
+import super.ownership.product_holds_region_borrow
+import super.verification.{ cell_result_source, compatible_operand, lookup, owned_root, result_edge_payload, verify_call, verify_indirect, verify_outcome, verify_payload }
+
+fn verify_edge(read function: Function, read values: List<DataType>, read live: Map<u32, usize>, read edge: Edge, span: Span,
+    payload: DataType? = none): Unit throws InvalidIr {
+    if let present(ty) = payload { try verify_edge_fields(function, values, live, edge, span, [ty]) }
+    else {
+        let empty = [DataType.Scalar(Scalar.Unit); 0]
+        try verify_edge_fields(function, values, live, edge, span, read empty[..])
+    }
+}
+
+fn verify_edge_fields(read function: Function, read values: List<DataType>, read live: Map<u32, usize>, read edge: Edge, span: Span,
+    read fields: [DataType], prefix: bool = false, exact_fields: bool = false): Unit throws InvalidIr {
+    if edge.block == 0usize || edge.block >= function.blocks.len() {
+        throw InvalidIr(Violation.BranchTarget, span)
+    }
+    let parameters = read function.blocks[edge.block].parameters
+    let count = edge.arguments.len()
+    if count + fields.len() != parameters.len() {
+        throw InvalidIr(Violation.EdgeArguments, span)
+    }
+    for index in 0usize..fields.len() {
+        let parameter = if prefix { index } else { count + index }
+        let expected = parameters[parameter]
+        let actual = fields[index]
+        if !(if exact_fields { expected.is(actual) } else { compatible_operand(expected, actual) }) {
+            throw InvalidIr(Violation.EdgeArguments, span)
+        }
+    }
+    for index in 0usize..count {
+        let argument = edge.arguments[index]
+        let parameter = if prefix { fields.len() + index } else { index }
+        if argument >= values.len() || !compatible_operand(parameters[parameter], values[argument]) {
+            throw InvalidIr(Violation.EdgeArguments, span)
+        }
+        if let present(site) = values[argument].temporary_site() {
+            let present(slot) = live.get(site) else { throw InvalidIr(Violation.EdgeArguments, span) }
+            if *slot != argument { throw InvalidIr(Violation.EdgeArguments, span) }
+        }
+    }
+}
+
+pub parent fn verify_terminator(read program: Program, read function: Function, read block: Block,
+    read values: List<DataType>, mut live: Map<u32, usize>, constructed: ProductId?): Unit throws InvalidIr {
+    match read block.terminator {
+        Terminator.Return(value) => {
+            if function.result.is_scalar(Scalar.Never) || value >= values.len() {
+                throw InvalidIr(Violation.Return, block.span)
+            }
+            let actual = values[value]
+            if let DataType.TrackedSlice(el, SliceBacking.Parameter(_)) = function.result,
+                let DataType.TrackedSlice(al, SliceBacking.Anonymous) = actual, el.is(al) {
+            } else if let DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Parameter(_)) = function.result,
+                actual.is(DataType.BorrowedBytes) || actual.is(DataType.StaticBytes) {
+            } else if let DataType.TrackedSlice(SliceElement.Product(ep), SliceBacking.Parameter(_)) = function.result,
+                let DataType.BorrowedProducts(ap) = actual, ep.is(ap) {
+            } else if let DataType.ProductPlace(ep) = function.result, let DataType.Product(ap) = actual, ep.is(ap) {
+            } else if function.unsafe_call && function.result.is_text() && actual.is(DataType.BorrowedBytes) {
+            } else if !compatible_operand(function.result, actual) { throw InvalidIr(Violation.Return, block.span) }
+            let slice_result = function.result.is(DataType.BorrowedBytes) || function.result.slice().is_present()
+            if let DataType.ProductPlace(_) = function.result {
+                if value < block.parameters.len() { throw InvalidIr(Violation.Return, block.span) }
+                var place = value
+                loop {
+                    if place < block.parameters.len() { throw InvalidIr(Violation.Return, block.span) }
+                    match read block.instructions[place - block.parameters.len()].operation {
+                        Operation.Parameter(index) => {
+                            if function.result_source != present(index) { throw InvalidIr(Violation.Return, block.span) }
+                            break
+                        },
+                        Operation.ConstructStorage(id, _) => {
+                            let present(result) = constructed else { throw InvalidIr(Violation.Return, block.span) }
+                            if !id.is(result) { throw InvalidIr(Violation.Return, block.span) }
+                            break
+                        },
+                        Operation.ProjectStorage(_, _, base) | Operation.BorrowOptionalField(_, _, base) | Operation.BlackBox(_, base) => {
+                            place = base
+                        },
+                        Operation.FinishResult | Operation.Call(_, _) | Operation.Ext(_) | Operation.Construct(_, _) | Operation.MoveOwned(_) => { break },
+                        _ => { throw InvalidIr(Violation.Return, block.span) }
+                    }
+                }
+            } else if (function.result.is_receiver_borrow() || slice_result) && cell_result_source(function).is_none() {
+                let source = function.result_source
+                let byte_receiver = if let DataType.ReadByteProduct(_) = function.result { source.is_none() } else { slice_result || function.result.is_text() }
+                var place = value
+                loop {
+                    if place < block.parameters.len() { break }
+                    match read block.instructions[place - block.parameters.len()].operation {
+                        Operation.Parameter(index) => {
+                            if index != source.or(0usize) { throw InvalidIr(Violation.Return, block.span) }
+                            break
+                        },
+                        Operation.BorrowOwned(root, _) => {
+                            if root >= function.owned.len() { throw InvalidIr(Violation.Return, block.span) }
+                            let root_ty = function.owned[root].value_type
+                            let has_region = match root_ty {
+                                DataType.RegionProduct(_, _) => true,
+                                DataType.Product(id) => product_holds_region_borrow(program, id),
+                                _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || root_ty.is_receiver_borrow()
+                            }
+                            if function.owned[root].parameter != present(source.or(0usize)) && !has_region {
+                                throw InvalidIr(Violation.Return, block.span)
+                            }
+                            break
+                        },
+                        Operation.StaticView(_, _) | Operation.StaticArrayView(_) | Operation.StaticAddress(_) => { break },
+                        Operation.BlackBox(_, base) => { place = base },
+                        Operation.ProjectStorage(_, _, base) | Operation.IndexArray(_, base, _, _) => {
+                            place = base
+                        },
+                        Operation.ByteReborrow(_, base) | Operation.ByteTransmute(_, base) | Operation.ByteFromRef(base) | Operation.TextBytes(base) | Operation.RawToByteSlice(base) | Operation.ByteSliceToRaw(_, base) => {
+                            if function.result_source.is_none() && !byte_receiver { throw InvalidIr(Violation.Return, block.span) }
+                            place = base
+                        },
+                        Operation.SliceRange(base, _, _, _, _) | Operation.SliceIndex(base, _, _, _, true) | Operation.ByteSliceReborrow(_, base, _, _) | Operation.BorrowOptionalField(_, _, base) | Operation.ByteArrayView(_, _, base, _, _) => {
+                            if !byte_receiver && source.is_none() { throw InvalidIr(Violation.Return, block.span) }
+                            place = base
+                        },
+                        Operation.Call(target, arguments) => {
+                            let present(callee) = lookup(program, target) else { throw InvalidIr(Violation.Return, block.span) }
+                            let index = if let present(index) = callee.result_source { index }
+                                else if callee.result.is(DataType.BorrowedBytes) || callee.result.is_receiver_borrow() || callee.result.slice().is_present() || callee.result.is_text() || callee.result.stored_type().is_present() || (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) = callee.result { true } else { false }) { 0usize }
+                                else { throw InvalidIr(Violation.Return, block.span) }
+                            if arguments.is_empty() { break }
+                            if index >= arguments.len() { throw InvalidIr(Violation.Return, block.span) }
+                            place = arguments[index]
+                        },
+                        Operation.Construct(_, args) => {
+                            if args.is_empty() { throw InvalidIr(Violation.Return, block.span) }
+                            place = args[0usize]
+                        },
+                        Operation.ProjectByteTail(_, base) => {
+                            place = base
+                        },
+                        Operation.Project(_, member, base) => {
+                            if base >= block.parameters.len() {
+                                match read block.instructions[base - block.parameters.len()].operation {
+                                    Operation.Construct(_, args) => {
+                                        if member < args.len() { place = args[member] } else { place = base }
+                                    },
+                                    _ => { place = base }
+                                }
+                            } else {
+                                place = base
+                            }
+                        },
+                        Operation.LoadField(_, _, base) => {
+                            place = base
+                        },
+                        Operation.LoadStorage(base) => {
+                            if values[base].stored_type().is_none() { throw InvalidIr(Violation.Return, block.span) }
+                            place = base
+                        },
+                        Operation.Ext(ext) => {
+                            if ext.kind != 8u8 && ext.kind != 3u8 && ext.kind != 4u8 && ext.kind != 20u8 && ext.kind != 21u8 && ext.kind != 25u8 { throw InvalidIr(Violation.Return, block.span) }
+                            break
+                        },
+                        _ => { throw InvalidIr(Violation.Return, block.span) }
+                    }
+                }
+            }
+        },
+        Terminator.Raise(value) => {
+            let present(error) = function.error else { throw InvalidIr(Violation.Effect, block.span) }
+            if value >= values.len() || !compatible_operand(error, values[value]) { throw InvalidIr(Violation.Effect, block.span) }
+        },
+        Terminator.Abort => {},
+        Terminator.CallNever(target, arguments, variadic, span) => {
+            let (result, error) = try verify_call(program, values, mut live, target, arguments, span, variadic: variadic)
+            if error.is_present() || !result.is_scalar(Scalar.Never) { throw InvalidIr(Violation.CallTarget, span) }
+        },
+        Terminator.Invoke(target, arguments, succeeded, failed, span) => {
+            let (result, effect) = match target {
+                InvokeTarget.Direct(id) | InvokeTarget.DirectOwned(id, _, _) =>
+                    try verify_call(program, values, mut live, id, arguments, span),
+                InvokeTarget.Indirect(operand, contract) => {
+                    let (result, error) = try verify_indirect(program, values, operand, contract, arguments, span)
+                    (result, if let present(error) = error { present(error.value_type()) } else { none })
+                }
+            }
+            let present(error) = effect else { throw InvalidIr(Violation.Effect, span) }
+            let present(outer) = function.error else { throw InvalidIr(Violation.Effect, span) }
+            if !error.is(outer) || result.is_scalar(Scalar.Never) == succeeded.is_present() {
+                throw InvalidIr(Violation.Effect, span)
+            }
+            let (success_root, failure_root) = if let InvokeTarget.DirectOwned(_, ok, err) = target {
+                (ok, err)
+            } else { (none, none) }
+            let ok = try result_edge_payload(program, function, success_root, result, span)
+            let err = try result_edge_payload(program, function, failure_root, error, span)
+            if let present(edge) = succeeded.as_view() {
+                if edge.block == failed.block { throw InvalidIr(Violation.BranchTarget, span) }
+                try verify_edge(function, values, live, edge, span, ok)
+            }
+            try verify_edge(function, values, live, failed, span, err)
+        },
+        Terminator.SwitchOutcome(outcome, value, succeeded, failed) => {
+            if is_owned(program, DataType.Outcome(outcome)) { throw InvalidIr(Violation.Ownership, block.span) }
+            if value >= values.len() || !values[value].is(DataType.Outcome(outcome)) {
+                throw InvalidIr(Violation.Operand, block.span)
+            }
+            if succeeded.block == failed.block { throw InvalidIr(Violation.BranchTarget, block.span) }
+            try verify_edge(function, values, live, succeeded, block.span, present(outcome.ok.value_type()))
+            try verify_edge(function, values, live, failed, block.span, present(outcome.err.value_type()))
+        },
+        Terminator.SwitchOwnedOutcome(outcome, source, success_root, failure_root, succeeded, failed) => {
+            let ty = DataType.Outcome(outcome)
+            try verify_outcome(program, outcome, block.span)
+            if !(try owned_root(function, source, block.span)).is(ty) {
+                throw InvalidIr(Violation.Ownership, block.span)
+            }
+            if succeeded.block == failed.block { throw InvalidIr(Violation.BranchTarget, block.span) }
+            let ok = try result_edge_payload(program, function, success_root, outcome.ok.value_type(), block.span)
+            let err = try result_edge_payload(program, function, failure_root, outcome.err.value_type(), block.span)
+            try verify_edge(function, values, live, succeeded, block.span, ok)
+            try verify_edge(function, values, live, failed, block.span, err)
+        },
+        Terminator.SwitchOptional(payload, value, yes, no) => {
+            try verify_payload(program, payload, block.span, true)
+            if value >= values.len() || !compatible_operand(DataType.Optional(payload), values[value]) {
+                throw InvalidIr(Violation.Operand, block.span)
+            }
+            if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
+            try verify_edge(function, values, live, yes, block.span, present(payload.value_type()))
+            try verify_edge(function, values, live, no, block.span)
+        },
+        Terminator.SwitchOwnedOptional(payload, source, destination, yes, no) => {
+            let ty = DataType.Optional(payload)
+            try verify_payload(program, payload, block.span, true)
+            if !(try owned_root(function, source, block.span)).is(ty) ||
+                !compatible_operand(payload.value_type(), try owned_root(function, destination, block.span)) {
+                throw InvalidIr(Violation.Ownership, block.span)
+            }
+            if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
+            try verify_edge(function, values, live, yes, block.span)
+            try verify_edge(function, values, live, no, block.span)
+        },
+        Terminator.BranchVariant(id, variant, value, yes, no) => {
+            if is_owned(program, DataType.Enumeration(id)) { throw InvalidIr(Violation.Ownership, block.span) }
+            let present(item) = enumeration(program, id) else { throw InvalidIr(Violation.Enumeration, block.span) }
+            if variant >= item.variants.len() || value >= values.len() || !compatible_operand(DataType.Enumeration(id), values[value]) {
+                throw InvalidIr(Violation.Operand, block.span)
+            }
+            if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
+            try verify_edge_fields(function, values, live, yes, block.span, item.variants[variant].types.as_slice())
+            try verify_edge(function, values, live, no, block.span)
+        },
+        Terminator.BranchOwnedVariant(id, variant, source, fields, yes, no) => {
+            if !is_owned(program, DataType.Enumeration(id)) { throw InvalidIr(Violation.Ownership, block.span) }
+            let present(item) = enumeration(program, id) else { throw InvalidIr(Violation.Enumeration, block.span) }
+            if variant >= item.variants.len() || fields.len() != item.variants[variant].types.len() {
+                throw InvalidIr(Violation.Operand, block.span)
+            }
+            if !(try owned_root(function, source, block.span)).is(DataType.Enumeration(id)) {
+                throw InvalidIr(Violation.Ownership, block.span)
+            }
+            if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
+            var used = Set<usize>()
+            let _ = used.insert(source)
+            var copy_fields = List<DataType>()
+            for index in 0usize..fields.len() {
+                let field = item.variants[variant].types[index]
+                if is_owned(program, field) {
+                    let present(destination) = fields[index] else { throw InvalidIr(Violation.Ownership, block.span) }
+                    let seen = destination
+                    if !used.insert(seen) { throw InvalidIr(Violation.Ownership, block.span) }
+                    if !(try owned_root(function, destination, block.span)).is(field) {
+                        throw InvalidIr(Violation.Ownership, block.span)
+                    }
+                } else {
+                    if fields[index].is_present() { throw InvalidIr(Violation.Ownership, block.span) }
+                    copy_fields.push(field)
+                }
+            }
+            try verify_edge_fields(function, values, live, yes, block.span, copy_fields.as_slice())
+            try verify_edge(function, values, live, no, block.span)
+        },
+        Terminator.BranchReadVariant(id, variant, value, yes, no) => {
+            let present(item) = enumeration(program, id) else { throw InvalidIr(Violation.Enumeration, block.span) }
+            if variant >= item.variants.len() || value >= values.len() || !compatible_operand(DataType.ReadEnumPlace(id), values[value]) {
+                throw InvalidIr(Violation.Operand, block.span)
+            }
+            if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
+            var fields = List<DataType>()
+            for field in item.variants[variant].types.as_slice() { fields.push(read_variant_field(program, field)) }
+            try verify_edge_fields(function, values, live, yes, block.span, fields.as_slice(), true)
+            try verify_edge(function, values, live, no, block.span)
+        },
+        Terminator.BranchOptionalCell(payload, pointer, yes, no) => {
+            if pointer >= values.len() || !values[pointer].is(DataType.RawOptionalCell(payload)) {
+                throw InvalidIr(Violation.Operand, block.span)
+            }
+            if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
+            try verify_edge_fields(function, values, live, yes, block.span, [DataType.ReadProductPlace(payload)], true, true)
+            try verify_edge(function, values, live, no, block.span)
+        },
+        Terminator.Jump(edge) => { try verify_edge(function, values, live, edge, block.span) },
+        Terminator.Branch(value, yes, no) => {
+            if value >= values.len() || !values[value].is(DataType.Scalar(Scalar.Bool)) {
+                throw InvalidIr(Violation.BranchCondition, block.span)
+            }
+            if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
+            try verify_edge(function, values, live, yes, block.span)
+            try verify_edge(function, values, live, no, block.span)
+        }
+    }
+}

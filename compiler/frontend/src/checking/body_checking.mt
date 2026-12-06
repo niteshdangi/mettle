@@ -1,0 +1,981 @@
+import alloc.hash_map.{ Map, Set };
+import alloc.vec.List;
+import core.iter.Iterator;
+import mettle_foundation.Span;
+import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
+import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar };
+import mettle_types.TypeIdentity;
+import super.super.types.type_resolution.copy_payload_from_pointee;
+import super.calls.call_expression;
+import super.value_checks.value_expression;
+import super.statement_checks.statement_expression;
+import super.patterns.{ bind_copy_tuple_pattern, bind_variant_payload, check_match, coerce_placeholder_value, join_tuple_or_demand,
+    join_tuple_products, join_view_types, pattern_enum, pattern_variant, rewrite_branch_result, tuple_has_placeholder };
+import super.loans.{ LoanIndex, LoanMode };
+import super.super.declaration.constants;
+import super.super.{ ArrayOperand, Binding, Body, BodyFacts, CheckError, CheckPhase, CheckedDefinition, Context, Expression, Fact,
+    IntegerType, IntegerTypes, Literal, Local, LoopScope, MutArgument, NominalType, ProductDemand, Shadow, SourceFile, Specialization,
+    TupleComponent, ValueType, child, integer, name, node, owned_product_value, ref_cell_payload, require_type, unsupported,
+    value_field_type };
+import super.super.declaration.declaration_syntax.enumeration;
+import super.super.resolution.name_lookup.declared_module;
+import super.super.resolution.intrinsics.operator_span;
+import super.places.{ cell_result_match, checked_place, consuming_operand, loan_place, require_byte_result_source,
+    require_cell_result_source, ungroup };
+
+pub fn loop_label(read parsed: Parsed, item: SyntaxNode): NodeId? {
+    if item.children.begin == item.children.end { return none }
+    let first = child(parsed, item, 0)
+    if node(parsed, first).kind.is(NodeKind.Label) { present(first) } else { none }
+}
+
+fn loop_target(read source: SourceFile, read loops: List<LoopScope>, item: SyntaxNode,
+    label_node: NodeId?): usize throws CheckError {
+    if let present(label_id) = label_node {
+        let parsed = read source.syntax
+        let bytes = source.bytes.as_slice()
+        let spelling = try name(bytes, parsed, node(parsed, child(parsed, node(parsed, label_id), 0)))
+        var index = loops.len()
+        while index > 0usize {
+            index -= 1usize
+            if let present(candidate) = loops[index].label_node {
+                let identifier = node(parsed, child(parsed, node(parsed, candidate), 0))
+                let target = try name(bytes, parsed, identifier)
+                if target.as_slice() == spelling.as_slice() { return index }
+            }
+        }
+        throw CheckError(CheckPhase.Name, item.span, "unknown loop label")
+    }
+    if loops.is_empty() { throw CheckError(CheckPhase.Type, item.span, "loop control outside a loop") }
+    loops.len() - 1usize
+}
+
+pub fn literal_condition(read source: SourceFile, id: NodeId): bool? {
+    let parsed = read source.syntax
+    var item = node(parsed, id)
+    if item.kind.is(NodeKind.Conditions) {
+        var all_true = true
+        for index in item.children.begin..item.children.end {
+            let value = literal_condition(source, parsed.children[index as usize])
+            if let present(literal) = value {
+                if !literal { return present(false) }
+            } else { all_true = false }
+        }
+        return if all_true { present(true) } else { none }
+    }
+    while item.kind.is(NodeKind.Group) { item = node(parsed, child(parsed, item, 0)) }
+    if !item.kind.is(NodeKind.Boolean) { return none }
+    present(source.bytes[item.span.begin as usize] == b't')
+}
+
+internal fn tagged_expression<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
+    reachable: bool, expected: ValueType?): ValueType? throws CheckError {
+    let parsed = read context.source.syntax
+    if item.kind.is(NodeKind.Throw) {
+        let present(error) = context.declared_error() else {
+            throw CheckError(CheckPhase.Effects, item.span, "throw requires an explicit throws contract")
+        }
+        let ty = ValueType.from_data(error)
+        let operand = child(parsed, item, 0u32)
+        let actual = try expression(context, mut body, operand, reachable, false, false, present(ty))
+        try require_type(mut body, actual, ty, node(parsed, operand).span)
+        if body.propagating { try body.add_effect(error, item.span) }
+        return none
+    }
+    let payload = if item.kind.is(NodeKind.Success) || item.kind.is(NodeKind.Failure) {
+        let present(ValueType.Outcome(outcome)) = expected else { throw unsupported(item.span) }
+        let arm = if item.kind.is(NodeKind.Failure) { outcome.err } else { outcome.ok }
+        arm.value_type()
+    } else {
+        if item.kind.is(NodeKind.None) {
+            match expected {
+                present(ValueType.Optional(_) | ValueType.ByteSlicePointer(_)) => { return expected },
+                _ => { throw unsupported(item.span) }
+            }
+        }
+        if let present(ValueType.ByteSlicePointer(_)) = expected {
+            let operand = child(parsed, item, 0u32)
+            let actual = try expression(context, mut body, operand, reachable)
+            return if actual.is_present() { expected } else { none }
+        }
+        if let present(ValueType.Optional(payload)) = expected {
+            payload.value_type()
+        } else {
+            let operand = child(parsed, item, 0u32)
+            let actual = try expression(context, mut body, operand, reachable)
+            let present(val) = actual else { return none }
+            if val.is_bytes() { return present(ValueType.ByteSlicePointer(PointerAccess.Read)) }
+            let inferred = if val.is_text() { present(mettle_types.CopyPayload.Text) } else {
+                match val {
+                    ValueType.Concrete(s) => present(mettle_types.CopyPayload.Scalar(s)),
+                    ValueType.Integer(_) => present(mettle_types.CopyPayload.Scalar(body.integers.known(val).or(Scalar.I32))),
+                    ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.ReadByteProduct(p) => present(mettle_types.CopyPayload.Product(p)),
+                    ValueType.Enumeration(e) => present(mettle_types.CopyPayload.Enumeration(e)),
+                    _ => none
+                }
+            }
+            let present(cp) = inferred else { throw unsupported(item.span) }
+            return present(ValueType.Optional(cp))
+        }
+    }
+    let ty = ValueType.from_data(payload)
+    let operand = child(parsed, item, 0u32)
+    let actual = if item.kind.is(NodeKind.Present), let DataType.Product(product) = payload,
+        ref_cell_payload(context.declarations, context.layouts, product).is_present() {
+        try consuming_operand(context, mut body, operand, reachable, present(ty))
+    } else { try expression(context, mut body, operand, reachable, false, false, present(ty)) }
+    if !coerce_placeholder_value(context, mut body, operand, actual, ty) {
+        try require_type(mut body, actual, ty, node(parsed, operand).span)
+    }
+    if actual.is_present() { expected } else { none }
+}
+
+internal fn expression<region r>(read context: Context<region r>, mut body: Body, id: NodeId, reachable: bool,
+    byte_view: bool = false, pattern_conditions: bool = false, expected_value: ValueType? = none,
+    capturing: bool = false, loop_patterns: bool = false, projecting: bool = false, scoped_argument: bool = false,
+    array_operand: ArrayOperand = ArrayOperand.None): ValueType? throws CheckError {
+    let parsed = read context.source.syntax
+    let item = node(parsed, id)
+    if body.required_constant && !constants.supports(item.kind) && !item.kind.is(NodeKind.Call) {
+        throw CheckError(CheckPhase.Feature, item.span, "unsupported expression in native required constant")
+    }
+    if body.default_argument && (item.kind.is(NodeKind.Unsafe) || item.kind.is(NodeKind.Throw) ||
+        item.kind.is(NodeKind.Try) || item.kind.is(NodeKind.Capture)) { throw unsupported(item.span) }
+    match item.kind {
+        NodeKind.Call => try call_expression(context, mut body, item, id, reachable, byte_view,
+            expected_value, capturing, projecting, scoped_argument),
+        NodeKind.Tuple => {
+            let existing_prod = context.declarations[context.owner.module_index].product_applications.get(item.span.begin)
+            let resolved_product = if let present(ValueType.Product(product)) = expected_value,
+                context.declarations[product.module_index].products[product.index].members.kind.is(NodeKind.TypeTuple) ||
+                context.declarations[product.module_index].products[product.index].members.kind.is(NodeKind.Tuple),
+                context.layouts[product.module_index][product.index].fields.len() == (item.children.end - item.children.begin) as usize {
+                if let present(existing) = existing_prod, !(*existing).is(product),
+                    tuple_has_placeholder(context, expected_value),
+                    !tuple_has_placeholder(context, present(ValueType.Product(*existing))),
+                    join_tuple_products(context, *existing, product).is_present() {
+                    present(*existing)
+                } else { present(product) }
+            } else if let present(existing) = existing_prod {
+                present(*existing)
+            } else { none }
+            let present(product) = resolved_product else {
+                var components = List<TupleComponent>()
+                var completes = true
+                for index in item.children.begin..item.children.end {
+                    let operand = parsed.children[index as usize]
+                    if node(parsed, operand).kind.is(NodeKind.None) {
+                        components.push(TupleComponent.Optional(mettle_types.CopyPayload.Scalar(Scalar.Usize)))
+                        continue
+                    }
+                    let actual = try expression(context, mut body, operand, reachable && completes)
+                    let present(val) = actual else { completes = false; continue }
+                    let comp = match val {
+                        ValueType.Concrete(s) => present(TupleComponent.Pointee(Pointee.Scalar(s))),
+                        ValueType.Integer(_) => present(TupleComponent.Pointee(Pointee.Scalar(body.integers.known(val).or(Scalar.I32)))),
+                        ValueType.Product(p) | ValueType.ReadProduct(p) => present(TupleComponent.Pointee(Pointee.Product(p))),
+                        ValueType.Enumeration(e) => present(TupleComponent.Pointee(Pointee.Enumeration(e))),
+                        ValueType.Optional(cp) => present(TupleComponent.Optional(cp)),
+                        ValueType.Outcome(oc) => present(TupleComponent.Outcome(oc)),
+                        ValueType.Pointer(pt) => present(TupleComponent.Pointer(pt.access, pt.pointee)),
+                        ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) => present(TupleComponent.StaticText),
+                        _ => none
+                    }
+                    let present(c) = comp else { throw unsupported(node(parsed, operand).span) }
+                    components.push(c)
+                }
+                if !completes { return none }
+                body.product_demand = present(ProductDemand.TupleExpr(context.owner.module_index, id, take components, item.span))
+                throw unsupported(item.span)
+            }
+            if !context.declarations[product.module_index].products[product.index].members.kind.is(NodeKind.TypeTuple) &&
+                !context.declarations[product.module_index].products[product.index].members.kind.is(NodeKind.Tuple) {
+                throw CheckError(CheckPhase.Type, item.span, "expected a tuple type")
+            }
+            let state = read context.layouts[product.module_index][product.index]
+            if !state.value_eligible && state.layout.is_none() && !owned_product_value(context.declarations, context.layouts, product) {
+                throw unsupported(item.span)
+            }
+            if (item.children.end - item.children.begin) as usize != state.fields.len() {
+                throw CheckError(CheckPhase.Type, item.span, "tuple element count does not match its type")
+            }
+            var completes = true
+            for index in 0usize..state.fields.len() {
+                let operand = child(parsed, item, index as u32)
+                let span = node(parsed, operand).span
+                let expected = try value_field_type(state.fields[index].field_type, span)
+                let actual = if context.owns_value(present(expected)) {
+                    try consuming_operand(context, mut body, operand, reachable && completes, present(expected))
+                } else {
+                    try expression(context, mut body, operand, reachable && completes, expected.is_byte_view(),
+                        false, present(expected))
+                }
+                if !(if let ValueType.StaticText = expected, let present(act) = actual, act.is_text() { true } else { false }),
+                    !coerce_placeholder_value(context, mut body, operand, actual, expected) {
+                    try require_type(mut body, actual, expected, span)
+                }
+                completes = completes && actual.is_present()
+            }
+            let result = if completes { present(ValueType.Product(product)) } else { none }
+            body.record(id, Fact(result, present(Binding.Construct(product)), none))
+            result
+        },
+        NodeKind.Binary => {
+            let mark = body.binary.len()
+            var left = child(parsed, item, 0)
+            while node(parsed, left).kind.is(NodeKind.Binary) {
+                let next = child(parsed, node(parsed, left), 0)
+                body.binary.push(left)
+                left = next
+            }
+            var lhs = try expression(context, mut body, left, reachable)
+            while body.binary.len() > mark {
+                let nested = body.binary.pop().or_panic()
+                let binary = node(parsed, nested)
+                lhs = try binary_rhs(context, mut body, binary, lhs, reachable)
+                body.record(nested, Fact(lhs, none, none))
+            }
+            let scalar = try binary_rhs(context, mut body, item, lhs, reachable)
+            finish_expression(mut body, id, scalar, none, byte_view)
+        },
+        NodeKind.Unsafe | NodeKind.Assembly | NodeKind.Block | NodeKind.Binding | NodeKind.Assign | NodeKind.Return | NodeKind.Throw | NodeKind.Success | NodeKind.Failure | NodeKind.Present | NodeKind.None | NodeKind.Capture | NodeKind.Try | NodeKind.Await =>
+            try statement_expression(context, mut body, item, id, reachable, byte_view, expected_value),
+        NodeKind.Condition | NodeKind.Conditions | NodeKind.While | NodeKind.Loop | NodeKind.For | NodeKind.Break | NodeKind.Continue | NodeKind.Match | NodeKind.If =>
+            try control_expression(context, mut body, item, id, reachable, byte_view,
+                expected_value, pattern_conditions, loop_patterns),
+        _ => try value_expression(context, mut body, item, id, reachable, byte_view, expected_value,
+            capturing, projecting, scoped_argument, array_operand)
+    }
+}
+
+internal fn finish_expression(mut body: Body, id: NodeId, scalar: ValueType?, binding: Binding?, byte_view: bool): ValueType? {
+    let scalar = if byte_view, let present(ValueType.ByteArray(_)) = scalar { present(ValueType.StaticBytes) } else { scalar }
+    body.record(id, Fact(scalar, binding, none))
+    scalar
+}
+
+fn control_expression<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
+    id: NodeId, reachable: bool, byte_view: bool, expected_value: ValueType?,
+    pattern_conditions: bool, loop_patterns: bool): ValueType? throws CheckError {
+    let bytes = context.source.bytes.as_slice()
+    let parsed = read context.source.syntax
+    var binding: Binding? = none
+    let scalar = match item.kind {
+        NodeKind.Condition => {
+            if !pattern_conditions { throw unsupported(item.span) }
+            let expr_id = child(parsed, item, 1u32)
+            let expr_node = node(parsed, expr_id)
+            let pattern = child(parsed, item, 0u32)
+            let alternatives = node(parsed, pattern)
+            if expr_node.kind.is(NodeKind.Tuple) {
+                var elem_types = List<ValueType>()
+                for ti in expr_node.children.begin..expr_node.children.end {
+                    let tv = try expression(context, mut body, parsed.children[ti as usize], reachable, false, false, none, false, false, true)
+                    let present(t) = tv else { return none }
+                    elem_types.push(t)
+                }
+                let alt_count = if alternatives.kind.is(NodeKind.PatternOr) { alternatives.children.end - alternatives.children.begin } else { 1u32 }
+                for ai in 0u32..alt_count {
+                    let sub_id = if alternatives.kind.is(NodeKind.PatternOr) { child(parsed, alternatives, ai) } else { pattern }
+                    let sub = node(parsed, sub_id)
+                    let reg = ai == 0u32
+                    if sub.kind.is(NodeKind.PatternTuple) {
+                        let n = (sub.children.end - sub.children.begin) as usize
+                        for ei in 0usize..n {
+                            if ei >= elem_types.len() { break }
+                            let cid = child(parsed, sub, ei as u32)
+                            let cnode = node(parsed, cid)
+                            let ety = elem_types[ei]
+                            if cnode.kind.is(NodeKind.PatternWildcard) { continue }
+                            if cnode.kind.is(NodeKind.Name) && reg {
+                                let sp = try name(bytes, parsed, cnode)
+                                let slot = Binding.Local(body.local_count)
+                                body.local_count += 1usize
+                                body.bind_local(take sp, Local(present(ety), slot, false))
+                            } else if cnode.kind.is(NodeKind.PatternVariant), let ValueType.Enumeration(owner) = ety {
+                                let _ = try pattern_variant(context, mut body, cid, owner, true, false, reg)
+                            }
+                        }
+                    }
+                }
+                return present(ValueType.Concrete(Scalar.Bool))
+            }
+            let input = try expression(context, mut body, expr_id, reachable)
+            if alternatives.kind.is(NodeKind.PatternWildcard) {
+                return if input.is_present() { present(ValueType.Concrete(Scalar.Bool)) } else { none }
+            }
+            if alternatives.kind.is(NodeKind.Name) {
+                let sp = try name(bytes, parsed, alternatives)
+                let slot = Binding.Local(body.local_count)
+                body.local_count += 1usize
+                body.bind_local(take sp, Local(input, slot, false))
+                body.record(pattern, Fact(input, present(slot), none))
+                return if input.is_present() { present(ValueType.Concrete(Scalar.Bool)) } else { none }
+            }
+            if alternatives.kind.is(NodeKind.PatternTuple) {
+                if let present(ValueType.Product(prod)) = input {
+                    try bind_copy_tuple_pattern(context, mut body, pattern, prod)
+                }
+                return if input.is_present() { present(ValueType.Concrete(Scalar.Bool)) } else { none }
+            }
+            if alternatives.kind.is(NodeKind.PatternVariant) &&
+                alternatives.children.end - alternatives.children.begin == 2u32 {
+                let tag = node(parsed, child(parsed, alternatives, 0u32)).span
+                let tag_bytes = read bytes[tag.begin as usize..tag.end as usize]
+                if tag_bytes == b"present" {
+                    if input.is_none() {
+                        let subpattern = node(parsed, child(parsed, alternatives, 1u32))
+                        if !subpattern.kind.is(NodeKind.PatternWildcard) { throw unsupported(subpattern.span) }
+                        body.record(id, Fact(none, present(Binding.OptionalPattern(none)), none))
+                        return none
+                    }
+                    let payload_dt = match input {
+                        present(ValueType.Optional(payload)) => payload.value_type(),
+                        present(ValueType.ByteSlicePointer(_)) => DataType.BorrowedBytes,
+                        _ => {
+                            throw CheckError(CheckPhase.Type, alternatives.span, "present pattern requires an optional value")
+                        }
+                    }
+                    let index = try bind_variant_payload(context, mut body, alternatives, payload_dt, true)
+                    body.record(id, Fact(present(ValueType.Concrete(Scalar.Bool)), present(Binding.OptionalPattern(index)), none))
+                    return present(ValueType.Concrete(Scalar.Bool))
+                }
+                if tag_bytes == b"success" || tag_bytes == b"failure" {
+                    if input.is_none() { return none }
+                    let present(ValueType.Outcome(outcome)) = input else {
+                        throw CheckError(CheckPhase.Type, alternatives.span, "outcome pattern requires an Outcome value")
+                    }
+                    let ty = if tag_bytes == b"failure" { outcome.err.value_type() } else { outcome.ok.value_type() }
+                    let index = try bind_variant_payload(context, mut body, alternatives, ty, true)
+                    body.record(id, Fact(present(ValueType.Concrete(Scalar.Bool)), present(Binding.TaggedPattern(tag_bytes == b"failure", index)), none))
+                    return present(ValueType.Concrete(Scalar.Bool))
+                }
+            }
+            if alternatives.kind.is(NodeKind.PatternOr), let present(ValueType.Optional(payload)) = input {
+                for position in alternatives.children.begin..alternatives.children.end {
+                    let sub = node(parsed, parsed.children[position as usize])
+                    if sub.kind.is(NodeKind.PatternVariant) && sub.children.end - sub.children.begin == 2u32 && position == alternatives.children.begin {
+                        let _ = try bind_variant_payload(context, mut body, sub, payload.value_type(), true)
+                    }
+                }
+                return present(ValueType.Concrete(Scalar.Bool))
+            }
+            let owner = try pattern_enum(input, item.span)
+            if alternatives.kind.is(NodeKind.PatternOr) {
+                for position in alternatives.children.begin..alternatives.children.end {
+                    let _ = try pattern_variant(context, mut body, parsed.children[position as usize], owner, true, false, position == alternatives.children.begin)
+                }
+            } else {
+                let _ = try pattern_variant(context, mut body, pattern, owner, true, false, true)
+            }
+            present(ValueType.Concrete(Scalar.Bool))
+        },
+        NodeKind.Conditions => {
+            var active = true
+            var can_skip = false
+            var completes = true
+            for index in item.children.begin..item.children.end {
+                let id = parsed.children[index as usize]
+                let span = node(parsed, id).span
+                let clause = try expression(context, mut body, id, reachable && active, false, pattern_conditions, none, false, loop_patterns)
+                if let present(value) = clause, !body.integers.unify(value, ValueType.Concrete(Scalar.Bool)) {
+                    throw CheckError(CheckPhase.Type, span, "conditional clause must be bool")
+                }
+                if active {
+                    if clause.is_none() && !can_skip { completes = false }
+                    let literal = literal_condition(context.source, id)
+                    active = clause.is_present() && literal != present(false)
+                    can_skip = can_skip || literal != present(true)
+                }
+            }
+            if completes { present(ValueType.Concrete(Scalar.Bool)) } else { none }
+        },
+        NodeKind.While | NodeKind.Loop => {
+            let label_node = loop_label(parsed, item)
+            let offset = if label_node.is_present() { 1u32 } else { 0u32 }
+            let conditional = item.kind.is(NodeKind.While)
+            let isolation = body.loop_isolation
+            if !reachable { body.loop_isolation = present(body.loops.len()) }
+            let result = if conditional { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+            body.loops.push(LoopScope(id, label_node, result, false, false))
+            let mark = body.shadows.len()
+            let (condition_completes, literal) = if conditional {
+                let condition = child(parsed, item, offset)
+                let scalar = try expression(context, mut body, condition, true, false, true, none, false, true)
+                try require_type(mut body, scalar, ValueType.Concrete(Scalar.Bool), item.span)
+                (scalar.is_present(), literal_condition(context.source, condition))
+            } else { (true, present(true)) }
+            let _ = try expression(context, mut body, parsed.children[(item.children.end - 1u32) as usize],
+                condition_completes && literal != present(false))
+            body.restore_scope(mark)
+            let scope = body.loops.pop().or_panic()
+            body.loop_isolation = isolation
+            if scope.exits || (condition_completes && literal != present(true)) { scope.result } else { none }
+        },
+        NodeKind.For => {
+            let label_node = loop_label(parsed, item)
+            let offset = if label_node.is_present() { 1u32 } else { 0u32 }
+            let pattern_id = child(parsed, item, offset)
+            let pattern = node(parsed, pattern_id)
+            let wildcard = pattern.kind.is(NodeKind.PatternWildcard)
+            let tuple_pat = pattern.kind.is(NodeKind.PatternTuple)
+            if !wildcard && !tuple_pat && !pattern.kind.is(NodeKind.Name) { throw unsupported(pattern.span) }
+            let input = child(parsed, item, offset + 1u32)
+            let source = node(parsed, input)
+            let unit = present(ValueType.Concrete(Scalar.Unit))
+            body.loops.push(LoopScope(id, label_node, unit, false, true))
+            let loan_mark = body.exclusive_loans.mark()
+            var tuple_elem_types = List<ValueType>()
+            let element = if source.kind.is(NodeKind.Range) {
+                if source.children.end - source.children.begin != 2u32 { throw unsupported(source.span) }
+                let lower = try expression(context, mut body, child(parsed, source, 0), reachable)
+                let upper = try expression(context, mut body, child(parsed, source, 1), reachable && lower.is_present())
+                if let present(first) = lower, let present(last) = upper {
+                    if first.is_non_scalar() { throw unsupported(source.span) }
+                    try require_type(mut body, upper, first, source.span)
+                    if let present(scalar) = body.integers.known(last), scalar.integer_width() == 0u32 {
+                        throw CheckError(CheckPhase.Type, source.span, "range bounds must be integers")
+                    }
+                    lower
+                } else { none }
+            } else if source.kind.is(NodeKind.Array) && tuple_pat {
+                var completes = true
+                for pos in source.children.begin..source.children.end {
+                    let elem_node = node(parsed, parsed.children[pos as usize])
+                    if elem_node.kind.is(NodeKind.Tuple) {
+                        var cur_types = List<ValueType>()
+                        for ti in elem_node.children.begin..elem_node.children.end {
+                            let tv = try expression(context, mut body, parsed.children[ti as usize], reachable && completes)
+                            if let present(v) = tv { cur_types.push(v) } else { completes = false }
+                        }
+                        if tuple_elem_types.is_empty() { tuple_elem_types = take cur_types }
+                    } else {
+                        let _ = try expression(context, mut body, parsed.children[pos as usize], reachable && completes)
+                    }
+                }
+                if completes { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+            } else {
+                var operand = ungroup(parsed, input)
+                let outer = node(parsed, operand)
+                if outer.kind.is(NodeKind.Unary) {
+                    let operation = try operator_span(parsed, outer)
+                    if read bytes[operation.begin as usize..operation.end as usize] == b"read" {
+                        operand = ungroup(parsed, child(parsed, outer, 0u32))
+                    }
+                }
+                if let present(place) = try checked_place(context, mut body, operand),
+                    let present(ValueType.Array(array)) = place.target.scalar {
+                    try loan_place(mut body, place, input, operand, source.span, reachable, LoanMode.Shared)
+                    present(ValueType.Concrete(array.element))
+                } else {
+                    let seq = try expression(context, mut body, input, reachable, false, false, none, false, false, true)
+                    let is_windows = {
+                        let sn = node(parsed, ungroup(parsed, input))
+                        if sn.kind.is(NodeKind.Call) {
+                            let cn = node(parsed, child(parsed, sn, 0u32))
+                            cn.kind.is(NodeKind.Field) && {
+                                let mn = node(parsed, child(parsed, cn, 1u32)).span
+                                read bytes[mn.begin as usize..mn.end as usize] == b"windows"
+                            }
+                        } else { false }
+                    }
+                    match seq {
+                        present(ValueType.Array(array)) => present(ValueType.Concrete(array.element)),
+                        present(ValueType.BorrowedBytes) | present(ValueType.StaticBytes) | present(ValueType.MutableBytes(_)) =>
+                            present(if is_windows { ValueType.BorrowedBytes } else { ValueType.Concrete(Scalar.U8) }),
+                        present(ValueType.BorrowedProducts(product)) => present(ValueType.Product(product)),
+                        present(ValueType.TrackedSlice(element, _)) => present(ValueType.from_data(element.value_type())),
+                        present(ValueType.ByteSlicePointer(_)) => present(ValueType.Concrete(Scalar.U8)),
+                        present(ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_)) => present(ValueType.Concrete(Scalar.Char)),
+                        present(ValueType.Product(product) | ValueType.ReadProduct(product)) => {
+                            let header = read context.declarations[product.module_index].products[product.index]
+                            let map_bucket = {
+                                let pfields = read context.layouts[product.module_index][product.index].fields
+                                if !pfields.is_empty(), let FieldType.Product(tbl) = pfields[0usize].field_type {
+                                    let tfields = read context.layouts[tbl.module_index][tbl.index].fields
+                                    if tfields.len() >= 2usize,
+                                        let FieldType.ThinPointer(_, Pointee.Product(bkt)) = tfields[0usize].field_type,
+                                        let FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8)) = tfields[1usize].field_type {
+                                        present(bkt)
+                                    } else { none }
+                                } else { none }
+                            }
+                            if let present(bucket) = map_bucket {
+                                present(ValueType.ReadProduct(bucket))
+                            } else if let present(app) = header.application.as_view(), !app.arguments.is_empty() {
+                                match app.arguments[0usize] {
+                                    TypeIdentity.Named(Pointee.Scalar(s)) => present(ValueType.Concrete(s)),
+                                    TypeIdentity.Named(Pointee.Product(p)) => present(ValueType.Product(p)),
+                                    TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
+                                    TypeIdentity.Optional(p) => present(ValueType.Optional(try copy_payload_from_pointee(p, source.span))),
+                                    TypeIdentity.Pointer(acc, p) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, p))),
+                                    TypeIdentity.Text => present(ValueType.StaticText),
+                                    TypeIdentity.Slice(_) | TypeIdentity.Erased => present(ValueType.Concrete(Scalar.U8))
+                                }
+                            } else if header.name.as_slice() == b"Chars" {
+                                present(ValueType.Concrete(Scalar.Char))
+                            } else if header.name.as_slice() == b"Split" || header.name.as_slice() == b"SplitAsciiWhitespace" ||
+                                header.name.as_slice() == b"Lines" {
+                                present(ValueType.BorrowedText)
+                            } else if header.name.as_slice() == b"Iter" {
+                                if let present(std_root) = context.libraries.get(b"std".to_vec()),
+                                    let present(ffi_mod) = declared_module(context.sources, *std_root, b"ffi".to_vec()),
+                                    let present(found) = context.declarations[ffi_mod.index].type_names.get(b"OsStr".to_vec()),
+                                    let NominalType.Product(os_str) = *found {
+                                    present(ValueType.ReadByteProduct(os_str))
+                                } else { present(ValueType.BorrowedBytes) }
+                            } else if header.name.as_slice() == b"SplitPaths" {
+                                if let present(std_root) = context.libraries.get(b"std".to_vec()),
+                                    let present(path_mod) = declared_module(context.sources, *std_root, b"path".to_vec()),
+                                    let present(found) = context.declarations[path_mod.index].type_names.get(b"PathBuf".to_vec()),
+                                    let NominalType.Product(pb) = *found {
+                                    present(ValueType.Product(pb))
+                                } else { present(ValueType.BorrowedText) }
+                            } else { throw unsupported(source.span) }
+                        },
+                        none => none,
+                        _ => { throw unsupported(source.span) }
+                    }
+                }
+            }
+            body.loops[body.loops.len() - 1usize].in_range = false
+            let mark = body.shadows.len()
+            if tuple_pat {
+                if !tuple_elem_types.is_empty() {
+                    let count = (pattern.children.end - pattern.children.begin) as usize
+                    for ti in 0usize..count {
+                        let cid = child(parsed, pattern, ti as u32)
+                        let cnode = node(parsed, cid)
+                        if cnode.kind.is(NodeKind.Name) && ti < tuple_elem_types.len() {
+                            let idx = body.local_count
+                            body.local_count += 1usize
+                            body.bind_local(try name(bytes, parsed, cnode), Local(present(tuple_elem_types[ti]), Binding.Local(idx), false))
+                        }
+                    }
+                } else {
+                    let prod_opt = match element {
+                        present(ValueType.Product(p)) => present(p),
+                        present(ValueType.ReadProduct(p)) => present(p),
+                        _ => none
+                    }
+                    if let present(product) = prod_opt {
+                        try bind_copy_tuple_pattern(context, mut body, pattern_id, product)
+                        binding = present(Binding.TuplePattern)
+                    }
+                }
+            } else if !wildcard {
+                let identifier = try name(bytes, parsed, pattern)
+                let index = body.local_count
+                body.local_count += 1usize
+                body.bind_local(take identifier, Local(element, Binding.Local(index), false))
+                binding = present(Binding.Local(index))
+            }
+            let _ = try expression(context, mut body, child(parsed, item, offset + 2u32),
+                reachable && element.is_present())
+            body.restore_scope(mark)
+            body.exclusive_loans.release_to(loan_mark)
+            let _ = body.loops.pop().or_panic()
+            if element.is_present() { unit } else { none }
+        },
+        NodeKind.Break | NodeKind.Continue => {
+            let label_node = loop_label(parsed, item)
+            let target = try loop_target(context.source, body.loops, item, label_node)
+            if body.loops[target].in_range { throw unsupported(item.span) }
+            binding = present(Binding.Loop(body.loops[target].id))
+            if item.kind.is(NodeKind.Break) {
+                let offset = if label_node.is_present() { 1u32 } else { 0u32 }
+                let actual = if item.children.begin + offset == item.children.end {
+                    present(ValueType.Concrete(Scalar.Unit))
+                } else { try expression(context, mut body, child(parsed, item, offset), reachable) }
+                let expected = body.loops[target].result
+                if let present(value) = expected {
+                    try require_type(mut body, actual, value, item.span)
+                } else { body.loops[target].result = actual }
+                let isolation = body.loop_isolation
+                if reachable && actual.is_present() && target >= isolation.or(0usize) {
+                    body.loops[target].exits = true
+                }
+            }
+            none
+        },
+        NodeKind.Match => try check_match(context, mut body, id, item, reachable, byte_view, expected_value),
+        NodeKind.If => {
+            let mark = body.shadows.len()
+            let condition = child(parsed, item, 0)
+            let condition_span = node(parsed, condition).span
+            let condition_type = try expression(context, mut body, condition, reachable, false, true)
+            if let present(value) = condition_type, !body.integers.unify(value, ValueType.Concrete(Scalar.Bool)) {
+                throw CheckError(CheckPhase.Type, condition_span, "if condition must be bool")
+            }
+            let consequent = child(parsed, item, 1)
+            let consequent_span = node(parsed, consequent).span
+            let literal = literal_condition(context.source, condition)
+            let live = reachable && condition_type.is_present()
+            let has_else = item.children.end - item.children.begin == 3u32
+            let cons_is_none = expected_value.is_none() && has_else && {
+                let cn = node(parsed, consequent)
+                if cn.kind.is(NodeKind.Block) && cn.children.end > cn.children.begin {
+                    node(parsed, child(parsed, cn, cn.children.end - cn.children.begin - 1u32)).kind.is(NodeKind.None)
+                } else { cn.kind.is(NodeKind.None) }
+            }
+            let (result, alternative) = if cons_is_none {
+                body.restore_scope(mark)
+                let alt = try expression(context, mut body, child(parsed, item, 2), live && literal != present(true), byte_view, false, expected_value)
+                let res = try expression(context, mut body, consequent, live && literal != present(false), byte_view, false, alt)
+                (res, alt)
+            } else {
+                let res = try expression(context, mut body, consequent, live && literal != present(false), byte_view, false, expected_value)
+                body.restore_scope(mark)
+                let alt_expected = if expected_value.is_present() { expected_value }
+                    else if let present(ValueType.Optional(mettle_types.CopyPayload.Product(p))) = res {
+                        if tuple_has_placeholder(context, present(ValueType.Product(p))) { none } else { res }
+                    } else if let present(ValueType.Optional(_) | ValueType.ByteSlicePointer(_)) = res { res }
+                    else if let present(ValueType.Product(p)) = res,
+                        !context.declarations[p.module_index].products[p.index].members.kind.is(NodeKind.TypeTuple) &&
+                        !context.declarations[p.module_index].products[p.index].members.kind.is(NodeKind.Tuple) { res }
+                    else { none }
+                let alt = if has_else {
+                    try expression(context, mut body, child(parsed, item, 2), live && literal != present(true), byte_view, false, alt_expected)
+                } else { present(ValueType.Concrete(Scalar.Unit)) }
+                (res, alt)
+            }
+            var joined = if result.is_present() { result } else { alternative }
+            if let present(left) = result, let present(right) = alternative, !body.integers.unify(left, right) {
+                joined = join_view_types(left, right)
+                if joined.is_none(), let ValueType.Product(p1) = left, let ValueType.Product(p2) = right {
+                    joined = try join_tuple_or_demand(context, mut body, p1, p2, consequent_span)
+                }
+                if joined.is_none(),
+                    let ValueType.Optional(mettle_types.CopyPayload.Product(p1)) = left,
+                    let ValueType.Optional(mettle_types.CopyPayload.Product(p2)) = right,
+                    let present(ValueType.Product(p)) = try join_tuple_or_demand(context, mut body, p1, p2, consequent_span) {
+                    joined = present(ValueType.Optional(mettle_types.CopyPayload.Product(p)))
+                }
+                if joined.is_none() {
+                    throw CheckError(CheckPhase.Type, consequent_span, "if branches must have the same result type")
+                }
+            }
+            if let present(final_val) = joined {
+                rewrite_branch_result(context, mut body, consequent, final_val)
+                if has_else { rewrite_branch_result(context, mut body, child(parsed, item, 2), final_val) }
+            }
+            if condition_type.is_none() || (literal == present(true) && result.is_none()) ||
+                (literal == present(false) && alternative.is_none()) { none }
+            else { joined }
+        },
+        _ => { throw unsupported(item.span) }
+    }
+    if let present(ValueType.Array(_)) = scalar,
+        item.kind.is(NodeKind.If) || item.kind.is(NodeKind.Match) || item.kind.is(NodeKind.Loop) {
+        throw unsupported(item.span)
+    }
+    finish_expression(mut body, id, scalar, binding, byte_view)
+}
+
+fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
+    lhs: ValueType?, reachable: bool): ValueType? throws CheckError {
+    let bytes = context.source.bytes.as_slice()
+    let parsed = read context.source.syntax
+    let operator = try operator_span(parsed, item)
+    let spelling = read bytes[operator.begin as usize..operator.end as usize]
+    let logical = spelling == b"&&" || spelling == b"||"
+    let literal = if logical { literal_condition(context.source, child(parsed, item, 0)) } else { none }
+    let skips = literal == present(spelling == b"||")
+    let rhs_expected = if spelling == b"==" || spelling == b"!=" { lhs } else { none }
+    let rhs = try expression(context, mut body, child(parsed, item, 1), reachable && lhs.is_present() && !skips,
+        false, false, rhs_expected)
+    if !body.required_constant && (spelling == b"==" || spelling == b"!=") &&
+        (if let present(ValueType.Pointer(_) | ValueType.DoublePointer(_, _)) = lhs { true }
+         else if let present(ValueType.Pointer(_) | ValueType.DoublePointer(_, _)) = rhs { true } else { false }) {
+        if lhs.is_none() || rhs.is_none() { return none }
+        if let present(ValueType.Pointer(left)) = lhs, let present(ValueType.Pointer(right)) = rhs, left.is(right) {
+            return present(ValueType.Concrete(Scalar.Bool))
+        }
+        if let present(ValueType.DoublePointer(la, lp)) = lhs, let present(ValueType.DoublePointer(ra, rp)) = rhs,
+            (la as u32) == (ra as u32) && lp.is(rp) {
+            return present(ValueType.Concrete(Scalar.Bool))
+        }
+        if let present(ValueType.DoublePointer(la, _)) = lhs, let present(ValueType.Pointer(right)) = rhs,
+            (la as u32) == (right.access as u32) {
+            return present(ValueType.Concrete(Scalar.Bool))
+        }
+        if let present(ValueType.Pointer(left)) = lhs, let present(ValueType.DoublePointer(ra, _)) = rhs,
+            (left.access as u32) == (ra as u32) {
+            return present(ValueType.Concrete(Scalar.Bool))
+        }
+        throw CheckError(CheckPhase.Type, operator, "comparison operands must have the same type")
+    }
+    if !body.required_constant && (spelling == b"==" || spelling == b"!=" || spelling == b"<" ||
+        spelling == b"<=" || spelling == b">" || spelling == b">="),
+        let present(left) = lhs, let present(right) = rhs,
+        left.is_non_scalar() || right.is_non_scalar() {
+        let eq_only = spelling == b"==" || spelling == b"!="
+        let l_bytes = left.is_bytes() ||
+            (if let ValueType.Array(a) = left { a.element.is(Scalar.U8) } else { false }) ||
+            (if let ValueType.Product(p) | ValueType.ReadProduct(p) = left {
+                let hdr = read context.declarations[p.module_index].products[p.index]
+                hdr.name.as_slice() == b"List<u8>" || (
+                    if let present(app) = hdr.application.as_view(), !app.arguments.is_empty(),
+                        context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"List",
+                        let TypeIdentity.Named(Pointee.Scalar(Scalar.U8)) = app.arguments[0usize] { true } else { false }
+                )
+            } else { false })
+        let r_bytes = right.is_bytes() ||
+            (if let ValueType.Array(a) = right { a.element.is(Scalar.U8) } else { false }) ||
+            (if let ValueType.Product(p) | ValueType.ReadProduct(p) = right {
+                let hdr = read context.declarations[p.module_index].products[p.index]
+                hdr.name.as_slice() == b"List<u8>" || (
+                    if let present(app) = hdr.application.as_view(), !app.arguments.is_empty(),
+                        context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"List",
+                        let TypeIdentity.Named(Pointee.Scalar(Scalar.U8)) = app.arguments[0usize] { true } else { false }
+                )
+            } else { false })
+        let ok = if l_bytes && r_bytes { true }
+            else if left.is_text() && right.is_text() { true }
+            else if eq_only && left.slice().is_present() && right.slice().is_present() { true }
+            else if eq_only, let ValueType.Optional(_) = left, let ValueType.Optional(_) = right { true }
+            else if eq_only, let ValueType.Enumeration(a) = left, let ValueType.Enumeration(b) = right { a.is(b) }
+            else {
+                let lp = match left { ValueType.Product(p) => present(p), ValueType.ReadProduct(p) => present(p), ValueType.ReadByteProduct(p) => present(p), _ => none }
+                let rp = match right { ValueType.Product(p) => present(p), ValueType.ReadProduct(p) => present(p), ValueType.ReadByteProduct(p) => present(p), _ => none }
+                if let present(a) = lp, let present(b) = rp { a.is(b) } else { false }
+            }
+        if ok { return present(ValueType.Concrete(Scalar.Bool)) }
+    }
+    if let present(actual) = lhs, actual.is_non_scalar() { throw unsupported(operator) }
+    if let present(actual) = rhs, actual.is_non_scalar() { throw unsupported(operator) }
+    if logical {
+        let left_bool = if let present(left) = lhs { body.integers.unify(left, ValueType.Concrete(Scalar.Bool)) } else { true }
+        let right_bool = if let present(right) = rhs { body.integers.unify(right, ValueType.Concrete(Scalar.Bool)) } else { true }
+        if !left_bool || !right_bool {
+            throw CheckError(CheckPhase.Type, operator, "logical operands must both be bool")
+        }
+        if literal.is_present() && !skips && rhs.is_none() { none } else { lhs }
+    } else if spelling == b"==" || spelling == b"!=" || spelling == b"<" ||
+              spelling == b"<=" || spelling == b">" || spelling == b">=" {
+        if let present(left) = lhs, let present(right) = rhs {
+            if !body.integers.unify(left, right) {
+                throw CheckError(CheckPhase.Type, operator, "comparison operands must have the same type")
+            }
+            return present(ValueType.Concrete(Scalar.Bool))
+        }
+        none
+    } else if spelling == b"+" || spelling == b"-" || spelling == b"*" ||
+              spelling == b"/" || spelling == b"%" || spelling == b"&" ||
+              spelling == b"|" || spelling == b"^" || spelling == b"<<" || spelling == b">>" {
+        let shift = spelling == b"<<" || spelling == b">>"
+        let bitwise = spelling == b"&" || spelling == b"|" || spelling == b"^"
+        let message = if shift { "shift operands must both be integers" }
+            else if bitwise { "bitwise operands must be integers of the same type" }
+            else { "arithmetic operands must be integers of the same type" }
+        if bitwise, let present(left) = lhs, let present(right) = rhs,
+            let present(Scalar.Bool) = body.integers.known(left),
+            let present(Scalar.Bool) = body.integers.known(right) {
+            if body.required_constant { return lhs }
+            throw unsupported(operator)
+        }
+        let arithmetic = !shift && !bitwise
+        if let present(left) = lhs, let present(scalar) = body.integers.known(left),
+            scalar.integer_width() == 0u32 && !(arithmetic && scalar.is_float()) {
+            throw CheckError(CheckPhase.Type, operator, message)
+        }
+        if let present(right) = rhs, let present(scalar) = body.integers.known(right),
+            scalar.integer_width() == 0u32 && !(arithmetic && scalar.is_float()) {
+            throw CheckError(CheckPhase.Type, operator, message)
+        }
+        if let present(left) = lhs, let present(right) = rhs {
+            if !shift && !body.integers.unify(left, right) {
+                throw CheckError(CheckPhase.Type, operator, message)
+            }
+            return lhs
+        }
+        none
+    } else {
+        throw unsupported(operator)
+    }
+}
+
+internal fn check_body<region r>(read context: Context<region r>, root: NodeId, expected: ValueType,
+    required_constant: bool, unsafe_context: bool, asynchronous: bool = false): CheckedDefinition throws CheckError {
+    let parsed = read context.source.syntax
+    let result_source = if required_constant { none }
+        else { context.declarations[context.owner.module_index].functions[context.owner.index].result_source }
+    let slice_result = if let ValueType.BorrowedBytes = expected { true } else { false }
+    let byte_result = if let ValueType.ReadByteProduct(_) = expected { true } else { slice_result }
+    let cell_result = if let present(source) = result_source {
+        if let DataType.ReadOptionalCell(_) = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[source] { true }
+        else { false }
+    } else { false }
+    let cell_return_match = if cell_result { cell_result_match(parsed, root) } else { none }
+    var first = root
+    while node(parsed, first).children.begin != node(parsed, first).children.end {
+        first = child(parsed, node(parsed, first), 0u32)
+    }
+    let begin = first.index as usize
+    let count = root.index as usize - begin + 1usize
+    var body = Body(begin, List<Fact?>(), IntegerTypes(List<IntegerType>()), List<Literal>(), List<NodeId>(),
+        List<(Span, ValueType)>(), List<Specialization>(), none, none,
+        cell_return_match, Map<usize, usize>(),
+        Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
+        List<LoopScope>(), none, 0usize, required_constant, unsafe_context, node(parsed, root).kind.is(NodeKind.DefaultValue),
+        LoanIndex.new(), none, Set<usize>(), none, Map<u32, List<usize>>(), Map<u32, MutArgument>(),
+        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), false, none, asynchronous)
+    body.expressions.reserve_exact(count)
+    for _ in 0usize..count { body.expressions.push(none) }
+    let result = match take capture expression(context, mut body, root, true, expected.is_byte_view(), false, present(expected)) {
+        success(result) => result,
+        failure(error) => {
+            match take core.mem.replace(mut body.product_demand, none) {
+                present(request) => { return CheckedDefinition.Product(take request) },
+                none => {}
+            }
+            if let present(request) = body.closure_demand { return CheckedDefinition.Closure(request) }
+            throw error
+        }
+    }
+    let span = node(parsed, root).span
+    if required_constant || match expected {
+        ValueType.RegionProduct(_, _) | ValueType.NamedText(_) | ValueType.StaticText | ValueType.TrackedSlice(_, _) => true,
+        _ => false
+    } {
+        try require_type(mut body, result, expected, span)
+    } else if let present(value) = result, !body.integers.unify(value, expected) {
+        let compatible = match (value, expected) {
+            (ValueType.Optional(mettle_types.CopyPayload.Product(a)), ValueType.Optional(mettle_types.CopyPayload.ReadProduct(b))) => a.is(b),
+            (ValueType.Optional(mettle_types.CopyPayload.ReadProduct(a)), ValueType.Optional(mettle_types.CopyPayload.Product(b))) => a.is(b),
+            (ValueType.Product(a), ValueType.ReadProduct(b) | ValueType.ReadByteProduct(b)) => a.module_index == b.module_index && a.index == b.index,
+            (ValueType.ReadProduct(a) | ValueType.ReadByteProduct(a), ValueType.Product(b)) => a.module_index == b.module_index && a.index == b.index,
+            (ValueType.ReadProduct(a), ValueType.ReadByteProduct(b)) => a.is(b),
+            (ValueType.ReadByteProduct(a), ValueType.ReadProduct(b)) => a.is(b),
+            (_, ValueType.BorrowedBytes) => value.is_bytes(),
+            (_, ValueType.BorrowedText | ValueType.NamedText(_)) => value.is_text(),
+            (_, ValueType.ByteSlicePointer(_)) => value.is_bytes() || value.is_text() || value.slice().is_present() || match value {
+                ValueType.Pointer(_) | ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.MutableBytes(_) | ValueType.Array(_) | ValueType.Optional(_) => true,
+                _ => false
+            },
+            _ => false
+        }
+        if !compatible {
+            if let present(payload) = expected.optional(), body.integers.unify(value, ValueType.from_data(payload.value_type())) {
+                throw unsupported(span)
+            }
+            let borrowed_static_mismatch = match (value, expected) {
+                (ValueType.BorrowedBytes, ValueType.StaticBytes) => true,
+                _ => false
+            }
+            if borrowed_static_mismatch {
+                try require_type(mut body, result, expected, span)
+            }
+            throw CheckError(CheckPhase.Type, span, "function body does not match its declared result type")
+        }
+    }
+    if result.is_present() && byte_result {
+        try require_byte_result_source(context, body, root, result_source)
+    }
+    if result.is_present() && cell_result, let present(source) = result_source {
+        try require_cell_result_source(parsed, body, root, source)
+    }
+    let locals = body.local_count
+    var integers = take body.integers
+    for (span, value) in body.c_varargs.as_slice() {
+        let eligible = if let ValueType.Pointer(pointer) = value {
+            DataType.Pointer(pointer).is_c_vararg()
+        } else if let ValueType.DoublePointer(access, _) = value {
+            DataType.Pointer(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))).is_c_vararg()
+        } else if let ValueType.Concrete(_) | ValueType.Integer(_) = value {
+            DataType.Scalar(integers.known(value).or(Scalar.I32)).is_c_vararg()
+        } else { false }
+        if !eligible { throw CheckError(CheckPhase.Signature, span, "native variadic argument requires a C scalar or thin pointer") }
+    }
+    let drafts = take body.expressions
+    let literals = take body.literals
+    let negations = take body.negations
+    var expressions = List<Expression?>()
+    expressions.reserve_exact(count)
+    for draft in take drafts {
+        let expression = if let present(fact) = draft {
+            let (scalar, product, slice, pointer, enumeration) = match fact.scalar {
+                present(ValueType.Product(id)) => {
+                    if context.declarations[id.module_index].constructors.contains_key(id.index) {
+                        (none, none, present(DataType.ProductPlace(id)), none, none)
+                    } else { (none, present(id), none, none, none) }
+                },
+                present(ValueType.Array(array)) => (none, none, present(DataType.Array(array)), none, none),
+                present(ValueType.RegionProduct(id, backing)) => (none, none, present(DataType.RegionProduct(id, backing)), none, none),
+                present(ValueType.ReadProduct(id)) => (none, none, present(DataType.ReadProductPlace(id)), none, none),
+                present(ValueType.MutReceiverResult(id)) => (none, none, present(DataType.ProductPlace(id)), none, none),
+                present(ValueType.ReadByteProduct(id)) => (none, none, present(DataType.ReadByteProduct(id)), none, none),
+                present(ValueType.RawBytePointer(id, _)) => (none, none, present(DataType.RawBytePointer(id)), none, none),
+                present(ValueType.Enumeration(id)) => (none, none, none, none, present(id)),
+                present(ValueType.StaticBytes) | present(ValueType.ByteArray(_)) => (none, none, present(DataType.StaticBytes), none, none),
+                present(ValueType.BorrowedBytes) => (none, none, present(DataType.BorrowedBytes), none, none),
+                present(ValueType.MutableBytes(backing)) => (none, none, present(DataType.MutableBytes(backing)), none, none),
+                present(ValueType.ExclusiveByteDescriptor(id, backing)) => (none, none, present(DataType.ExclusiveByteDescriptor(id, backing)), none, none),
+                present(ValueType.TrackedSlice(element, backing)) => (none, none, present(DataType.TrackedSlice(element, backing)), none, none),
+                present(ValueType.StaticText) => (none, none, present(DataType.StaticText), none, none),
+                present(ValueType.BorrowedText) => (none, none, present(DataType.BorrowedText), none, none),
+                present(ValueType.NamedText(index)) => (none, none, present(DataType.NamedText(index)), none, none),
+                present(ValueType.BorrowedProducts(id)) => (none, none, present(DataType.BorrowedProducts(id)), none, none),
+                present(ValueType.Pointer(pointer)) => (none, none, none, present(pointer), none),
+                present(ValueType.DoublePointer(access, _)) => (none, none, none, present(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))), none),
+                present(ValueType.AtomicPlace(scalar)) => (none, none, present(DataType.ReadAtomicPointer(scalar)), none, none),
+                present(ValueType.AtomicOrdering) => (none, none, present(DataType.AtomicOrdering), none, none),
+                present(ValueType.ByteSlicePointer(access)) => (none, none, present(DataType.ByteSlicePointer(access)), none, none),
+                present(ValueType.Outcome(_)) | present(ValueType.Optional(_)) | present(ValueType.Callable(_)) | present(ValueType.ConstantArray(_)) =>
+                    (none, none, none, none, none),
+                present(value) => (present(integers.known(value).or(Scalar.I32)), none, none, none, none),
+                none => (none, none, none, none, none)
+            }
+            let integer = fact.integer
+            let outcome = if let present(value) = fact.scalar { value.outcome() } else { none }
+            let optional = if let present(value) = fact.scalar { value.optional() } else { none }
+            let callable = if let present(ValueType.Callable(id)) = fact.scalar { present(id) } else { none }
+            present(Expression(scalar, fact.binding, integer, product, slice, pointer, enumeration, outcome, optional, callable))
+        } else { none }
+        expressions.push(expression)
+    }
+    for id in take negations {
+        let present(fact) = expressions[id.index as usize - begin] else { panic("missing checked negation") }
+        let present(scalar) = fact.scalar else { panic("missing checked negation type") }
+        if !scalar.is_signed() && !scalar.is_float() {
+            throw CheckError(CheckPhase.Type, node(parsed, id).span, "operator is not available for this scalar type")
+        }
+    }
+    for literal in take literals {
+        let index = literal.id.index as usize - begin
+        let expression = expressions[index]
+        let present(fact) = expression else { panic("missing checked literal") }
+        let present(scalar) = fact.scalar else { panic("missing checked literal type") }
+        let width = scalar.integer_width()
+        let magnitude = literal.magnitude
+        let negative = literal.id.index != literal.operand.index
+        let limit = if scalar.is_signed() {
+            let minimum_magnitude = 1u128 << (width - 1u32)
+            if negative { minimum_magnitude } else { minimum_magnitude - 1u128 }
+        } else if negative { 0u128 }
+        else { scalar.integer_mask() }
+        if magnitude > limit {
+            let message = match scalar {
+                Scalar.I8 => "integer literal is outside the i8 range",
+                Scalar.I16 => "integer literal is outside the i16 range",
+                Scalar.I32 => "integer literal is outside the i32 range",
+                Scalar.I64 => "integer literal is outside the i64 range",
+                Scalar.I128 => "integer literal is outside the i128 range",
+                Scalar.Isize => "integer literal is outside the isize range",
+                Scalar.U8 => "integer literal is outside the u8 range",
+                Scalar.U16 => "integer literal is outside the u16 range",
+                Scalar.U32 => "integer literal is outside the u32 range",
+                Scalar.U64 => "integer literal is outside the u64 range",
+                Scalar.U128 => "integer literal is outside the u128 range",
+                Scalar.Usize => "integer literal is outside the usize range",
+                _ => panic("literal inferred as a non-integer")
+            }
+            throw CheckError(CheckPhase.Type, node(parsed, literal.operand).span, message)
+        }
+        let bits = if negative && magnitude != 0u128 { scalar.integer_mask() - magnitude + 1u128 } else { magnitude }
+        expressions[index] = present(Expression(present(scalar), fact.binding, present(bits), none, none, none, none, none, none, none))
+    }
+    CheckedDefinition.Body(BodyFacts(begin, take expressions, take body.mutable_arguments, take body.addressed_locals, take body.addressed_parameters,
+        take body.taken_places),
+        locals, take body.specializations)
+}

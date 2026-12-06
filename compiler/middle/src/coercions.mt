@@ -1,0 +1,642 @@
+import alloc.vec.{ List, with_capacity }
+import mettle_foundation.{ Span }
+import mettle_frontend.{ CheckedModule, SourceModule, source_file }
+import mettle_ir.{ ExtOp, Instruction, Operation, Terminator }
+import mettle_syntax.{ NodeKind }
+import mettle_types.{ CopyPayload, DataType, FieldType, Pointee, ProductId, Scalar, SliceBacking, SliceElement }
+import mettle_frontend as frontend
+import super.{ Builder, LoweringError, Value, emit_zero_value, owns_value, unwrap_byte_list_chain }
+import super.patterns.{ field_data_type }
+
+pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedModule>, value: Value, pty: DataType,
+    site: u32, span: Span, mut temp_forget_roots: List<usize>): Value? throws LoweringError {
+    if value.value_type.is(pty) { return none }
+    if let DataType.Optional(ep) = pty,
+        let DataType.Optional(CopyPayload.Scalar(Scalar.Usize)) = value.value_type,
+        value.root.is_none(), !ep.value_type().is(DataType.Scalar(Scalar.Usize)) {
+        builder.emit_value(Operation.ConstructOptional(ep, none), pty, span)
+        return present(try builder.pop_value(span))
+    }
+    if let DataType.Product(ep) = pty, let DataType.Product(ap) = value.value_type, !ep.is(ap) {
+        let efields = read checked[ep.module_index].products[ep.index].fields
+        let afields = read checked[ap.module_index].products[ap.index].fields
+        if efields.len() == afields.len() {
+            let raw = try builder.take_value(value, span)
+            var parts = with_capacity<usize>(efields.len())
+            for fi in 0usize..efields.len() {
+                let fdt = try field_data_type(afields[fi].field_type, span)
+                builder.emit_value(Operation.Project(ap, fi, raw.slot), fdt, span)
+                let pv = try builder.pop_value(span)
+                let efdt = try field_data_type(efields[fi].field_type, span)
+                if !pv.value_type.is(efdt), let present(c) = try coerce_call_arg(mut builder, checked, pv, efdt, site, span, mut temp_forget_roots) {
+                    parts.push(c.slot)
+                } else {
+                    parts.push(pv.slot)
+                }
+            }
+            builder.emit_value(Operation.Construct(ep, take parts), pty, span)
+            return present(try builder.pop_value(span))
+        }
+    }
+    let scalar_arr = match value.value_type {
+        DataType.Array(arr) => present((arr, false)),
+        DataType.ArrayPlace(arr) | DataType.ReadArrayPlace(arr) => present((arr, true)),
+        _ => none
+    }
+    if let present((arr, is_pl)) = scalar_arr, !arr.element.is(Scalar.U8),
+        let DataType.TrackedSlice(SliceElement.Scalar(el), _) = pty, el.is(arr.element) {
+        let addr = if is_pl { value } else {
+            try builder.address(value, span)
+            try builder.pop_value(span)
+        }
+        let ptr_ty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(arr.element)))
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, ptr_ty, addr.slot)), ptr_ty, span)
+        let pv = try builder.pop_value(span)
+        builder.emit(Operation.Integer(Scalar.Usize, arr.count as u128), Scalar.Usize, span)
+        let lv = try builder.pop_value(span)
+        builder.emit_value(Operation.Ext(ExtOp.make(8u8, pty, pv.slot, lv.slot)), pty, span)
+        return present(try builder.pop_value(span))
+    }
+    let is_byte_arr = match value.value_type {
+        DataType.Array(arr) => if arr.element.is(Scalar.U8) { present((arr.count, false, false)) } else { none },
+        DataType.ArrayPlace(arr) => if arr.element.is(Scalar.U8) { present((arr.count, true, true)) } else { none },
+        DataType.ReadArrayPlace(arr) => if arr.element.is(Scalar.U8) { present((arr.count, true, false)) } else { none },
+        _ => none
+    }
+    if let present((arr_len, is_place, arr_mut)) = is_byte_arr {
+        let want_bytes = match pty {
+            DataType.BorrowedBytes | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) => true,
+            _ => false
+        }
+        if want_bytes {
+            let want_mut = match pty {
+                DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) => true,
+                _ => false
+            }
+            let addr = if is_place { value } else {
+                try builder.address(value, span)
+                try builder.pop_value(span)
+            }
+            let view_mut = want_mut && (!is_place || arr_mut)
+            let view_ty = SliceBacking.Temporary(site).byte_view(view_mut)
+            builder.emit_value(Operation.ByteArrayView(site, arr_len, addr.slot, view_mut, none), view_ty, span)
+            let view_v = try builder.pop_value(span)
+            if let DataType.ByteSlicePointer(acc) = pty {
+                builder.emit_value(Operation.ByteSliceToRaw(acc, view_v.slot), pty, span)
+                return present(try builder.pop_value(span))
+            }
+            return present(view_v)
+        }
+    }
+    if let DataType.ByteSlicePointer(_) = value.value_type {
+        if pty.is(DataType.BorrowedBytes) || pty.is(DataType.StaticBytes) {
+            builder.emit_value(Operation.RawToByteSlice(value.slot), DataType.BorrowedBytes, span)
+            return present(try builder.pop_value(span))
+        }
+        if let DataType.MutableBytes(_) = pty {
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, value.slot)), pty, span)
+            return present(try builder.pop_value(span))
+        }
+    }
+    if let DataType.ByteSlicePointer(acc) = pty {
+        if let DataType.Optional(CopyPayload.Scalar(Scalar.Usize)) = value.value_type, value.root.is_none() {
+            let ptr_ty = mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8))
+            builder.emit_value(Operation.NullPointer(ptr_ty), DataType.Pointer(ptr_ty), span)
+            let null_p = try builder.pop_value(span)
+            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
+            let zero_l = try builder.pop_value(span)
+            builder.emit_value(Operation.Ext(ExtOp.make(8u8, pty, null_p.slot, zero_l.slot)), pty, span)
+            return present(try builder.pop_value(span))
+        }
+        if value.value_type.is_byte_view() || value.value_type.is_text() || (if let DataType.MutableBytes(_) = value.value_type { true } else { false }) {
+            let src = if value.value_type.is_text() {
+                builder.emit_value(Operation.TextBytes(value.slot), DataType.BorrowedBytes, span)
+                try builder.pop_value(span)
+            } else { value }
+            builder.emit_value(Operation.ByteSliceToRaw(acc, src.slot), pty, span)
+            return present(try builder.pop_value(span))
+        }
+        if let DataType.ReadByteProduct(src_bp) = value.value_type {
+            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.BorrowedBytes, span)
+            let bv = try builder.pop_value(span)
+            builder.emit_value(Operation.ByteSliceToRaw(acc, bv.slot), pty, span)
+            return present(try builder.pop_value(span))
+        }
+        let prod_opt: (ProductId, bool)? = match value.value_type {
+            DataType.Product(p) => present((p, false)),
+            DataType.ReadProductPlace(p) | DataType.ProductPlace(p) => present((p, true)),
+            _ => none
+        }
+        if let present((p, is_pl)) = prod_opt, let present(chain) = unwrap_byte_list_chain(checked, p) {
+            var cur_v = if value.root.is_present() { try builder.read_value(value, span, false) }
+                else if is_pl { value }
+                else {
+                    try builder.address(value, span)
+                    try builder.pop_value(span)
+                }
+            var ci = 0usize
+            while ci + 1usize < chain.len() {
+                let outer = chain[ci]
+                let inner = chain[ci + 1usize]
+                builder.emit_value(Operation.ProjectStorage(outer, 0usize, cur_v.slot), DataType.ReadProductPlace(inner), span)
+                cur_v = try builder.pop_value(span)
+                ci += 1usize
+            }
+            let list_p = chain[chain.len() - 1usize]
+            let ptr_dt = try field_data_type(checked[list_p.module_index].products[list_p.index].fields[0usize].field_type, span)
+            builder.emit_value(Operation.LoadField(list_p, 0usize, cur_v.slot), ptr_dt, span)
+            let p_v = try builder.pop_value(span)
+            builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.Scalar(Scalar.Usize), span)
+            let l_v = try builder.pop_value(span)
+            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, p_v.slot, l_v.slot)), DataType.BorrowedBytes, span)
+            let b_v = try builder.pop_value(span)
+            builder.emit_value(Operation.ByteSliceToRaw(acc, b_v.slot), pty, span)
+            return present(try builder.pop_value(span))
+        }
+    }
+    if let DataType.ReadByteProduct(bp) = pty {
+        if let DataType.Pointer(pt) = value.value_type, let Pointee.Product(pp) = pt.pointee, pp.is(bp) {
+            builder.emit_value(Operation.Ext(ExtOp.make(5u8, pty, value.slot)), pty, span)
+            return present(try builder.pop_value(span))
+        }
+        if let DataType.ReadProductPlace(pp) | DataType.ProductPlace(pp) = value.value_type, pp.is(bp) {
+            builder.emit_value(Operation.Ext(ExtOp.make(5u8, pty, value.slot)), pty, span)
+            return present(try builder.pop_value(span))
+        }
+        if value.value_type.is_text() {
+            builder.emit_value(Operation.TextBytes(value.slot), DataType.BorrowedBytes, span)
+            let bv = try builder.pop_value(span)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, bv.slot)), pty, span)
+            return present(try builder.pop_value(span))
+        }
+        if value.value_type.is_byte_view() || (if let DataType.ByteSlicePointer(_) = value.value_type { true } else { false }) {
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, value.slot)), pty, span)
+            return present(try builder.pop_value(span))
+        }
+        let prod_opt: (ProductId, bool)? = match value.value_type {
+            DataType.Product(p) => present((p, false)),
+            DataType.ReadProductPlace(p) | DataType.ProductPlace(p) => present((p, true)),
+            _ => none
+        }
+        if let present((p, is_pl)) = prod_opt, let present(chain) = unwrap_byte_list_chain(checked, p) {
+            var cur_v = if value.root.is_present() { try builder.read_value(value, span, false) }
+                else if is_pl { value }
+                else {
+                    try builder.address(value, span)
+                    try builder.pop_value(span)
+                }
+            var ci = 0usize
+            while ci + 1usize < chain.len() {
+                let outer = chain[ci]
+                let inner = chain[ci + 1usize]
+                builder.emit_value(Operation.ProjectStorage(outer, 0usize, cur_v.slot), DataType.ReadProductPlace(inner), span)
+                cur_v = try builder.pop_value(span)
+                ci += 1usize
+            }
+            let list_p = chain[chain.len() - 1usize]
+            let ptr_dt = try field_data_type(checked[list_p.module_index].products[list_p.index].fields[0usize].field_type, span)
+            builder.emit_value(Operation.LoadField(list_p, 0usize, cur_v.slot), ptr_dt, span)
+            let p_v = try builder.pop_value(span)
+            builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.Scalar(Scalar.Usize), span)
+            let l_v = try builder.pop_value(span)
+            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, p_v.slot, l_v.slot)), DataType.BorrowedBytes, span)
+            let b_v = try builder.pop_value(span)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.ReadByteProduct(bp), b_v.slot)), DataType.ReadByteProduct(bp), span)
+            return present(try builder.pop_value(span))
+        }
+    }
+    if let DataType.ReadByteProduct(src_bp) = value.value_type {
+        if pty.is_byte_view() {
+            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.BorrowedBytes, span)
+            let bv = try builder.pop_value(span)
+            if pty.is(DataType.BorrowedBytes) { return present(bv) }
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, bv.slot)), pty, span)
+            return present(try builder.pop_value(span))
+        }
+        if pty.is_text() {
+            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.BorrowedBytes, span)
+            let bv = try builder.pop_value(span)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, bv.slot)), pty, span)
+            return present(try builder.pop_value(span))
+        }
+        if let DataType.ReadByteProduct(dst_bp) = pty, !src_bp.is(dst_bp) {
+            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.BorrowedBytes, span)
+            let bv = try builder.pop_value(span)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, bv.slot)), pty, span)
+            return present(try builder.pop_value(span))
+        }
+    }
+    if value.value_type.is_text() && pty.is_byte_view() {
+        builder.emit_value(Operation.TextBytes(value.slot), DataType.BorrowedBytes, span)
+        let bv = try builder.pop_value(span)
+        if pty.is(DataType.BorrowedBytes) { return present(bv) }
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, bv.slot)), pty, span)
+        return present(try builder.pop_value(span))
+    }
+    if value.value_type.is_byte_view() && pty.is_text() {
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, value.slot)), pty, span)
+        return present(try builder.pop_value(span))
+    }
+    if pty.is_byte_view() || pty.is_text() || (if let DataType.MutableBytes(_) | DataType.TrackedSlice(_, _) = pty { true } else { false }) {
+        let prod_opt: (ProductId, bool)? = match value.value_type {
+            DataType.Product(p) => present((p, false)),
+            DataType.ReadProductPlace(p) | DataType.ProductPlace(p) => present((p, true)),
+            _ => none
+        }
+        if let present((p, is_pl)) = prod_opt {
+            if let present(chain) = unwrap_byte_list_chain(checked, p) {
+                var cur_v = if value.root.is_present() { try builder.read_value(value, span, false) }
+                    else if is_pl { value }
+                    else {
+                        try builder.address(value, span)
+                        try builder.pop_value(span)
+                    }
+                var ci = 0usize
+                while ci + 1usize < chain.len() {
+                    let outer = chain[ci]
+                    let inner = chain[ci + 1usize]
+                    builder.emit_value(Operation.ProjectStorage(outer, 0usize, cur_v.slot), DataType.ReadProductPlace(inner), span)
+                    cur_v = try builder.pop_value(span)
+                    ci += 1usize
+                }
+                let list_p = chain[chain.len() - 1usize]
+                let ptr_dt = try field_data_type(checked[list_p.module_index].products[list_p.index].fields[0usize].field_type, span)
+                builder.emit_value(Operation.LoadField(list_p, 0usize, cur_v.slot), ptr_dt, span)
+                let p_v = try builder.pop_value(span)
+                builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.Scalar(Scalar.Usize), span)
+                let l_v = try builder.pop_value(span)
+                builder.emit_value(Operation.Ext(ExtOp.make(8u8, pty, p_v.slot, l_v.slot)), pty, span)
+                return present(try builder.pop_value(span))
+            }
+            let addr = if value.root.is_present() { try builder.read_value(value, span, true) }
+                else if is_pl { value }
+                else {
+                    try builder.address(value, span)
+                    try builder.pop_value(span)
+                }
+            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
+            let zero_len = try builder.pop_value(span)
+            builder.emit_value(Operation.Ext(ExtOp.make(8u8, pty, addr.slot, zero_len.slot)), pty, span)
+            return present(try builder.pop_value(span))
+        }
+    }
+    if let DataType.RawOptionalCell(prod) = value.value_type,
+        let DataType.Optional(CopyPayload.ReadProduct(dst_p)) = pty, prod.is(dst_p) {
+        let opt_ty = DataType.Optional(CopyPayload.ReadProduct(dst_p))
+        let yes_blk = builder.continuation(none, span, false, alloc.vec.from_array([DataType.ReadProductPlace(prod)]))
+        let no_blk = builder.continuation(none, span)
+        let done = builder.continuation(present(opt_ty), span)
+        let ye = builder.edge(yes_blk)
+        let ne = builder.edge(no_blk)
+        builder.close(Terminator.BranchOptionalCell(prod, value.slot, take ye, take ne))
+        builder.enter(yes_blk, 1usize)
+        let elem = try builder.pop_value(span)
+        builder.emit_value(Operation.ConstructOptional(CopyPayload.ReadProduct(dst_p), present(elem.slot)), opt_ty, span)
+        let j1 = builder.edge(done)
+        builder.close(Terminator.Jump(take j1))
+        builder.enter(no_blk)
+        builder.emit_value(Operation.ConstructOptional(CopyPayload.ReadProduct(dst_p), none), opt_ty, span)
+        let j2 = builder.edge(done)
+        builder.close(Terminator.Jump(take j2))
+        builder.enter(done)
+        return present(try builder.pop_value(span))
+    }
+    if let DataType.Pointer(pt) = pty, let Pointee.Product(target_p) = pt.pointee {
+        if let DataType.ReadByteProduct(src_p) = value.value_type, src_p.is(target_p) {
+            builder.emit_value(Operation.LocalStorage(DataType.Product(src_p), value.slot), DataType.ProductPlace(src_p), span)
+            let addr = try builder.pop_value(span)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, addr.slot)), pty, span)
+            return present(try builder.pop_value(span))
+        }
+    }
+    if let DataType.ProductPlace(target_p) | DataType.ReadProductPlace(target_p) = pty {
+        if let DataType.ReadByteProduct(src_p) = value.value_type, src_p.is(target_p) {
+            builder.emit_value(Operation.LocalStorage(DataType.Product(src_p), value.slot), DataType.ProductPlace(src_p), span)
+            return present(try builder.pop_value(span))
+        }
+        if let DataType.Pointer(pt) = value.value_type, let Pointee.Product(ap) = pt.pointee, ap.is(target_p) {
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, value.slot)), pty, span)
+            return present(try builder.pop_value(span))
+        }
+        if let DataType.RegionProduct(src_p, _) = value.value_type, src_p.is(target_p) {
+            builder.emit_value(Operation.LocalStorage(DataType.Product(src_p), value.slot), DataType.ProductPlace(src_p), span)
+            return present(try builder.pop_value(span))
+        }
+        let src_info: (ProductId, bool)? = match value.value_type {
+            DataType.Product(p) => present((p, false)),
+            DataType.ProductPlace(p) | DataType.ReadProductPlace(p) => present((p, true)),
+            _ => none
+        }
+        if let present((src_p, is_pl)) = src_info, !src_p.is(target_p) {
+            let sfields = read checked[src_p.module_index].products[src_p.index].fields
+            for fi in 0usize..sfields.len() {
+                if let FieldType.ThinPointer(_, Pointee.Product(fp)) = sfields[fi].field_type, fp.is(target_p) {
+                    let cur_v = if value.root.is_present() { try builder.read_value(value, span, false) } else { value }
+                    let ptr_dt = try field_data_type(sfields[fi].field_type, span)
+                    if is_pl || value.root.is_present() {
+                        builder.emit_value(Operation.LoadField(src_p, fi, cur_v.slot), ptr_dt, span)
+                    } else {
+                        builder.emit_value(Operation.Project(src_p, fi, cur_v.slot), ptr_dt, span)
+                    }
+                    let pv = try builder.pop_value(span)
+                    builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, pv.slot)), pty, span)
+                    return present(try builder.pop_value(span))
+                }
+                if let FieldType.Product(fp) = sfields[fi].field_type, fp.is(target_p) {
+                    let cur_v = if value.root.is_present() { try builder.read_value(value, span, !pty.is_read_place()) }
+                        else if is_pl { value }
+                        else {
+                            try builder.address(value, span)
+                            try builder.pop_value(span)
+                        }
+                    builder.emit_value(Operation.ProjectStorage(src_p, fi, cur_v.slot), pty, span)
+                    return present(try builder.pop_value(span))
+                }
+            }
+        }
+    }
+    if pty.is_byte_view() || pty.is_text() {
+        let prod_opt: (ProductId, bool)? = match value.value_type {
+            DataType.Product(p) => present((p, false)),
+            DataType.ReadProductPlace(p) | DataType.ProductPlace(p) => present((p, true)),
+            _ => none
+        }
+        if let present((p, is_pl)) = prod_opt, let present(chain) = unwrap_byte_list_chain(checked, p) {
+            var cur_v = if value.root.is_present() { try builder.read_value(value, span, false) }
+                else if is_pl { value }
+                else {
+                    try builder.address(value, span)
+                    try builder.pop_value(span)
+                }
+            var ci = 0usize
+            while ci + 1usize < chain.len() {
+                let outer = chain[ci]
+                let inner = chain[ci + 1usize]
+                builder.emit_value(Operation.ProjectStorage(outer, 0usize, cur_v.slot), DataType.ReadProductPlace(inner), span)
+                cur_v = try builder.pop_value(span)
+                ci += 1usize
+            }
+            let list_p = chain[chain.len() - 1usize]
+            let ptr_dt = try field_data_type(checked[list_p.module_index].products[list_p.index].fields[0usize].field_type, span)
+            builder.emit_value(Operation.LoadField(list_p, 0usize, cur_v.slot), ptr_dt, span)
+            let p_v = try builder.pop_value(span)
+            builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.Scalar(Scalar.Usize), span)
+            let l_v = try builder.pop_value(span)
+            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, p_v.slot, l_v.slot)), DataType.BorrowedBytes, span)
+            let b_v = try builder.pop_value(span)
+            if pty.is_text() || !b_v.value_type.is(pty) {
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, b_v.slot)), pty, span)
+                return present(try builder.pop_value(span))
+            }
+            return present(b_v)
+        }
+    }
+    if let DataType.ReadProductPlace(str_id) = pty,
+        value.value_type.is_text() || value.value_type.is_byte_view(),
+        let present(chain) = unwrap_byte_list_chain(checked, str_id) {
+        let bv = if value.value_type.is_text() {
+            builder.emit_value(Operation.TextBytes(value.slot), DataType.BorrowedBytes, span)
+            try builder.pop_value(span)
+        } else { value }
+        let list_p = chain[chain.len() - 1usize]
+        let list_fields = read checked[list_p.module_index].products[list_p.index].fields
+        let ptr_dt = try field_data_type(list_fields[0usize].field_type, span)
+        let alloc_dt = try field_data_type(list_fields[3usize].field_type, span)
+        builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_dt, bv.slot)), ptr_dt, span)
+        let ptr_v = try builder.pop_value(span)
+        builder.emit(Operation.SliceLength(bv.slot), Scalar.Usize, span)
+        let len_v = try builder.pop_value(span)
+        let alloc_v = try emit_zero_value(mut builder, checked, alloc_dt, span)
+        builder.emit_value(Operation.Construct(list_p, alloc.vec.from_array([ptr_v.slot, len_v.slot, len_v.slot, alloc_v.slot])), DataType.Product(list_p), span)
+        var cur = try builder.pop_value(span)
+        var ci = chain.len() - 1usize
+        while ci > 0usize {
+            ci -= 1usize
+            let outer = chain[ci]
+            builder.emit_value(Operation.Construct(outer, alloc.vec.from_array([cur.slot])), DataType.Product(outer), span)
+            cur = try builder.pop_value(span)
+        }
+        let root_v = builder.new_root(DataType.Product(str_id))
+        let present(r_idx) = root_v.root else { throw LoweringError.Inconsistent(span) }
+        builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(r_idx, cur.slot), span))
+        temp_forget_roots.push(r_idx)
+        let borrowed = try builder.read_value(root_v, span, false)
+        return present(borrowed)
+    }
+    none
+}
+
+pub parent fn callee_param_names(read sources: List<SourceModule>, read checked: List<CheckedModule>, mod_idx: usize, fn_idx: usize): List<List<u8>> {
+    let callee = read checked[mod_idx].functions[fn_idx]
+    let src = source_file(sources, mod_idx)
+    let decl = src.syntax.nodes[callee.declaration.index as usize]
+    var raw_names = List<List<u8>>()
+    for ci in decl.children.begin..decl.children.end {
+        let ch = src.syntax.nodes[src.syntax.children[ci as usize].index as usize]
+        if ch.kind.is(NodeKind.Parameters) {
+            for pi in ch.children.begin..ch.children.end {
+                let pnode = src.syntax.nodes[src.syntax.children[pi as usize].index as usize]
+                if !pnode.kind.is(NodeKind.Parameter) { continue }
+                var found = List<u8>()
+                for ni in pnode.children.begin..pnode.children.end {
+                    let nn = src.syntax.nodes[src.syntax.children[ni as usize].index as usize]
+                    if nn.kind.is(NodeKind.Name) {
+                        let sp = read src.bytes.as_slice()[nn.span.begin as usize..nn.span.end as usize]
+                        found = sp.to_vec()
+                        break
+                    }
+                }
+                raw_names.push(take found)
+            }
+            break
+        }
+    }
+    var names = List<List<u8>>()
+    let prefix = if callee.parameters.len() > raw_names.len() { callee.parameters.len() - raw_names.len() } else { 0usize }
+    for _ in 0usize..prefix { names.push(b"self".to_vec()) }
+    for n in take raw_names { names.push(take n) }
+    names
+}
+
+pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedModule>, value: Value, expected: DataType,
+    span: Span): Value throws LoweringError {
+    if value.value_type.is(expected) { return value }
+    if let DataType.Optional(ep) = expected,
+        let DataType.Optional(CopyPayload.Scalar(Scalar.Usize)) = value.value_type,
+        value.root.is_none(), !ep.value_type().is(DataType.Scalar(Scalar.Usize)) {
+        builder.emit_value(Operation.ConstructOptional(ep, none), expected, span)
+        return try builder.pop_value(span)
+    }
+    if let present(st) = value.value_type.stored_type(), st.is(expected), !owns_value(checked, expected) {
+        return try builder.load(value, span)
+    }
+    if let DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.TrackedSlice(_, _) = expected {
+        if let DataType.Product(ap) = value.value_type, value.root.is_none() {
+            let afields = read checked[ap.module_index].products[ap.index].fields
+            if afields.len() == 2usize,
+                let FieldType.ThinPointer(_, _) = afields[0usize].field_type,
+                let FieldType.Scalar(Scalar.Usize) = afields[1usize].field_type {
+                let ptr_dt = try field_data_type(afields[0usize].field_type, span)
+                builder.emit_value(Operation.Project(ap, 0usize, value.slot), ptr_dt, span)
+                let pv = try builder.pop_value(span)
+                builder.emit_value(Operation.Project(ap, 1usize, value.slot), DataType.Scalar(Scalar.Usize), span)
+                let lv = try builder.pop_value(span)
+                builder.emit_value(Operation.Ext(ExtOp.make(8u8, expected, pv.slot, lv.slot)), expected, span)
+                return try builder.pop_value(span)
+            }
+        }
+    }
+    if expected.is_byte_view() || expected.is_text() {
+        if let DataType.Product(ap) = value.value_type, value.root.is_none() {
+            let afields = read checked[ap.module_index].products[ap.index].fields
+            if afields.len() == 2usize,
+                let FieldType.ThinPointer(_, _) = afields[0usize].field_type,
+                let FieldType.Scalar(Scalar.Usize) = afields[1usize].field_type {
+                let ptr_dt = try field_data_type(afields[0usize].field_type, span)
+                builder.emit_value(Operation.Project(ap, 0usize, value.slot), ptr_dt, span)
+                let pv = try builder.pop_value(span)
+                builder.emit_value(Operation.Project(ap, 1usize, value.slot), DataType.Scalar(Scalar.Usize), span)
+                let lv = try builder.pop_value(span)
+                builder.emit_value(Operation.Ext(ExtOp.make(8u8, expected, pv.slot, lv.slot)), expected, span)
+                return try builder.pop_value(span)
+            }
+        }
+    }
+    if let DataType.ByteSlicePointer(acc) = expected {
+        if value.value_type.is_byte_view() || (if let DataType.MutableBytes(_) = value.value_type { true } else { false }) {
+            builder.emit_value(Operation.ByteSliceToRaw(acc, value.slot), expected, span)
+            return try builder.pop_value(span)
+        }
+        if value.value_type.is_text() {
+            builder.emit_value(Operation.TextBytes(value.slot), DataType.BorrowedBytes, span)
+            let bv = try builder.pop_value(span)
+            builder.emit_value(Operation.ByteSliceToRaw(acc, bv.slot), expected, span)
+            return try builder.pop_value(span)
+        }
+        if let DataType.ReadByteProduct(src_bp) = value.value_type {
+            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.BorrowedBytes, span)
+            let bv = try builder.pop_value(span)
+            builder.emit_value(Operation.ByteSliceToRaw(acc, bv.slot), expected, span)
+            return try builder.pop_value(span)
+        }
+        if let DataType.Optional(_) = value.value_type {
+            return try emit_zero_value(mut builder, checked, expected, span)
+        }
+    }
+    if let DataType.RegionProduct(ep, _) = expected {
+        let same_p = match value.value_type {
+            DataType.ReadProductPlace(ap) | DataType.ProductPlace(ap) | DataType.Product(ap) => ep.is(ap),
+            DataType.Pointer(pt) => if let Pointee.Product(ap) = pt.pointee { ep.is(ap) } else { false },
+            _ => false
+        }
+        if same_p {
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, value.slot)), expected, span)
+            return try builder.pop_value(span)
+        }
+    }
+    if let DataType.Optional(CopyPayload.ReadProduct(dst_p)) = expected,
+        let DataType.RawOptionalCell(src_p) = value.value_type, src_p.is(dst_p) {
+        let opt_ty = DataType.Optional(CopyPayload.ReadProduct(dst_p))
+        let yes_blk = builder.continuation(none, span, false, alloc.vec.from_array([DataType.ReadProductPlace(src_p)]))
+        let no_blk = builder.continuation(none, span)
+        let done = builder.continuation(present(opt_ty), span)
+        let ye = builder.edge(yes_blk)
+        let ne = builder.edge(no_blk)
+        builder.close(Terminator.BranchOptionalCell(src_p, value.slot, take ye, take ne))
+        builder.enter(yes_blk, 1usize)
+        let elem = try builder.pop_value(span)
+        builder.emit_value(Operation.ConstructOptional(CopyPayload.ReadProduct(dst_p), present(elem.slot)), opt_ty, span)
+        let j1 = builder.edge(done)
+        builder.close(Terminator.Jump(take j1))
+        builder.enter(no_blk)
+        builder.emit_value(Operation.ConstructOptional(CopyPayload.ReadProduct(dst_p), none), opt_ty, span)
+        let j2 = builder.edge(done)
+        builder.close(Terminator.Jump(take j2))
+        builder.enter(done)
+        return try builder.pop_value(span)
+    }
+    if let DataType.ReadProductPlace(ep) | DataType.ProductPlace(ep) = expected {
+        if value.value_type.is(DataType.Product(ep)) {
+            if value.root.is_present() {
+                return try builder.read_value(value, span, !expected.is_read_place())
+            }
+            try builder.address(value, span)
+            return try builder.pop_value(span)
+        }
+        if let DataType.Pointer(pt) = value.value_type, let Pointee.Product(ap) = pt.pointee, ap.is(ep) {
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, value.slot)), expected, span)
+            return try builder.pop_value(span)
+        }
+        if let DataType.RegionProduct(ap, _) = value.value_type, ap.is(ep) {
+            builder.emit_value(Operation.LocalStorage(DataType.Product(ap), value.slot), DataType.ProductPlace(ap), span)
+            return try builder.pop_value(span)
+        }
+    }
+    if let DataType.Product(ep) = expected {
+        if let present(st) = value.value_type.stored_type(), st.is(expected), !owns_value(checked, expected) {
+            return try builder.load(value, span)
+        }
+        if let DataType.Product(ap) = value.value_type, !ep.is(ap) {
+            let efields = read checked[ep.module_index].products[ep.index].fields
+            let afields = read checked[ap.module_index].products[ap.index].fields
+            if efields.len() == afields.len() {
+                let raw = try builder.take_value(value, span)
+                var parts = with_capacity<usize>(efields.len())
+                for fi in 0usize..efields.len() {
+                    let fdt = try field_data_type(afields[fi].field_type, span)
+                    builder.emit_value(Operation.Project(ap, fi, raw.slot), fdt, span)
+                    parts.push((try builder.pop_value(span)).slot)
+                }
+                builder.emit_value(Operation.Construct(ep, take parts), expected, span)
+                if owns_value(checked, expected) { try builder.protect(expected, span) }
+                return try builder.pop_value(span)
+            }
+        }
+    }
+    if let DataType.ReadByteProduct(src_bp) = value.value_type {
+        if expected.is_byte_view() {
+            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.BorrowedBytes, span)
+            let bv = try builder.pop_value(span)
+            if expected.is(DataType.BorrowedBytes) { return bv }
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, bv.slot)), expected, span)
+            return try builder.pop_value(span)
+        }
+        if expected.is_text() || (if let DataType.ReadByteProduct(dst_bp) = expected { !src_bp.is(dst_bp) } else { false }) {
+            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.BorrowedBytes, span)
+            let bv = try builder.pop_value(span)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, bv.slot)), expected, span)
+            return try builder.pop_value(span)
+        }
+    }
+    if let DataType.ReadByteProduct(_) = expected {
+        if value.value_type.is_text() {
+            builder.emit_value(Operation.TextBytes(value.slot), DataType.BorrowedBytes, span)
+            let bv = try builder.pop_value(span)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, bv.slot)), expected, span)
+            return try builder.pop_value(span)
+        }
+        if value.value_type.is_byte_view() || (if let DataType.ByteSlicePointer(_) = value.value_type { true } else { false }) {
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, value.slot)), expected, span)
+            return try builder.pop_value(span)
+        }
+    }
+    if value.value_type.is_text() && expected.is_byte_view() {
+        builder.emit_value(Operation.TextBytes(value.slot), DataType.BorrowedBytes, span)
+        let bv = try builder.pop_value(span)
+        if expected.is(DataType.BorrowedBytes) { return bv }
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, bv.slot)), expected, span)
+        return try builder.pop_value(span)
+    }
+    if value.value_type.is_byte_view() && expected.is_text() {
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, value.slot)), expected, span)
+        return try builder.pop_value(span)
+    }
+    if let DataType.ByteSlicePointer(_) = value.value_type, expected.is_byte_view() {
+        builder.emit_value(Operation.RawToByteSlice(value.slot), DataType.BorrowedBytes, span)
+        let bv = try builder.pop_value(span)
+        if expected.is(DataType.BorrowedBytes) { return bv }
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, bv.slot)), expected, span)
+        return try builder.pop_value(span)
+    }
+    value
+}

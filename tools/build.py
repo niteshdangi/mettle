@@ -75,7 +75,9 @@ def main():
                  ROOT / ".clang-format", ROOT / ".clang-tidy", ROOT / ".editorconfig"] +
                 [path for directory in ("bootstrap", "compiler", "runtime", "library", "tests", "tools", "examples")
                  for path in (ROOT / directory).rglob("*")
-                 if path.is_file() and path.suffix in CPP_SUFFIXES | {".py", ".json", ".yaml", ".mt", ".mettle"}])
+                 if path.is_file() and (path.name == "CMakeLists.txt" or
+                                        path.suffix in CPP_SUFFIXES | {
+                                            ".py", ".json", ".yaml", ".mt", ".mettle"})])
         },
         "steps": [],
         "first_build_mode": "clean build, compared byte-for-byte with a second clean build",

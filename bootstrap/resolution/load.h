@@ -56,6 +56,7 @@ struct Library {
   // functions are collected into `Module::tests`, the root `main` is dropped
   // and a synthesized harness entry is loaded beside it.
   enum class Harness { None, Test, Bench } harness = Harness::None;
+  std::string unitTestDirectory;
   // Host-program macros that every loaded source may invoke; null for none.
   // The host must outlive the load.
   const expansion::Procedures *procedures = nullptr;

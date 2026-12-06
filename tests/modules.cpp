@@ -1260,6 +1260,28 @@ void sourceDiagnostic() {
           "external diagnostic lost its source identity");
 }
 
+void forwardImportKeepsExplicitModule() {
+  std::vector<mettle::Source> sources{
+      {"memory/root.mt", "module caller;\nmodule sibling;\n"
+                         "fn main(): i32 { caller.run() - 42 }\n"},
+      {"memory/caller.mt", "import super.sibling.member.answer\n"
+                           "pub fn run(): i32 { answer() }\n"},
+      {"memory/sibling/module.mt", "pub module member\n"},
+      {"memory/sibling/member.mt", "pub fn answer(): i32 { 42 }\n"}};
+  mettle::Diagnostics diagnostics;
+  require(mettle::pipeline::compile(sources, diagnostics).has_value(),
+          "a forward import preempted its explicit module declaration");
+
+  sources[2].text = "module member\n";
+  mettle::Diagnostics privateMember;
+  auto loaded = mettle::resolution::load(sources, privateMember);
+  require(loaded && privateMember.empty(),
+          "loading a private module diagnosed a duplicate identity");
+  require(!mettle::resolution::resolve(*loaded, privateMember) &&
+              !privateMember.empty(),
+          "a forward import bypassed the explicit module's visibility");
+}
+
 void duplicateFileIdentity() {
   mettle::Diagnostics diagnostics;
   mettle::resolution::SourceProvider provider =
@@ -1880,6 +1902,7 @@ int main() {
     demandLoadedDeclarationHeaders();
     unitLiteralKeepsSource();
     inMemorySources();
+    forwardImportKeepsExplicitModule();
     residentFunctionQueries();
     ordinaryImportsDoNotLoadMacroModules();
     localMacroDoesNotDiscoverOrdinaryImports();

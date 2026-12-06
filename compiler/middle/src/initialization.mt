@@ -1,0 +1,77 @@
+import alloc.hash_map.{ Map, Set }
+import alloc.vec.{ List, with_capacity }
+import mettle_foundation.Span
+import mettle_ir.Terminator
+import super.{ LocalEvent, LoweringError, PendingBlock }
+
+copy enum Initialization { RequiresEntry, Initialized, Moved }
+
+fn successors(read terminator: Terminator): (usize?, usize?) {
+    match terminator {
+        Terminator.Jump(edge) => (present(edge.block), none),
+        Terminator.Branch(_, yes, no) | Terminator.SwitchOutcome(_, _, yes, no) | Terminator.SwitchOwnedOutcome(_, _, _, _, yes, no) | Terminator.SwitchOptional(_, _, yes, no) | Terminator.SwitchOwnedOptional(_, _, _, yes, no) | Terminator.BranchVariant(_, _, _, yes, no) | Terminator.BranchOwnedVariant(_, _, _, _, yes, no) | Terminator.BranchReadVariant(_, _, _, yes, no) | Terminator.BranchOptionalCell(_, _, yes, no) =>
+            (present(yes.block), present(no.block)),
+        Terminator.Invoke(_, _, normal, error, _) => (
+            if let present(edge) = normal { present(edge.block) } else { none }, present(error.block)),
+        Terminator.Return(_) | Terminator.Raise(_) | Terminator.Abort | Terminator.CallNever(_, _, _, _) => (none, none)
+    }
+}
+
+pub parent fn verify_initialization(read blocks: List<PendingBlock>): Unit throws LoweringError {
+    var predecessors = with_capacity<List<usize>>(blocks.len())
+    for _ in 0usize..blocks.len() { predecessors.push(List<usize>()) }
+    var reachable = with_capacity<bool>(blocks.len())
+    reachable.resize(blocks.len(), false)
+    reachable[0usize] = true
+    var visit = List<usize>()
+    visit.push(0usize)
+    var transfers = Map<(usize, usize), Initialization>()
+    var required_reads = List<(usize, usize, Span)>()
+    while let present(block) = visit.pop() {
+        let current = read blocks[block]
+        let present(terminator) = current.terminator.as_view() else { throw LoweringError.Inconsistent(current.span) }
+        let (first, second) = successors(terminator)
+        for successor in [second, first] {
+            let present(next) = successor else { continue }
+            if next >= blocks.len() { throw LoweringError.Inconsistent(current.span) }
+            let predecessor = block
+            predecessors[next].push(predecessor)
+            if !reachable[next] {
+                reachable[next] = true
+                visit.push(next)
+            }
+        }
+        for event in current.locals.as_slice() {
+            let slot = match event {
+                LocalEvent.Read(slot, _) | LocalEvent.Move(slot) | LocalEvent.Initialize(slot) => slot
+            }
+            let state = match event {
+                LocalEvent.Read(_, span) => {
+                    if let present(previous) = transfers.get((block, slot)) {
+                        if let Initialization.Moved = *previous { throw LoweringError.Uninitialized(span) }
+                        continue
+                    }
+                    required_reads.push((block, slot, span))
+                    Initialization.RequiresEntry
+                },
+                LocalEvent.Move(_) => Initialization.Moved,
+                LocalEvent.Initialize(_) => Initialization.Initialized
+            }
+            let _ = transfers.insert((block, slot), state)
+        }
+    }
+    var checked = Set<(usize, usize)>()
+    for (block, slot, span) in required_reads.as_slice() {
+        if !checked.insert((block, slot)) { continue }
+        visit.push(block)
+        while let present(current) = visit.pop() {
+            for previous in predecessors[current].as_slice() {
+                if let present(state) = transfers.get((previous, slot)) {
+                    if let Initialization.Moved = *state { throw LoweringError.Uninitialized(span) }
+                    if let Initialization.Initialized = *state { continue }
+                }
+                if checked.insert((previous, slot)) { visit.push(previous) }
+            }
+        }
+    }
+}

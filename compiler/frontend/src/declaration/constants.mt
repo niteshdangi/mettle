@@ -3,7 +3,7 @@ import alloc.vec.{ List, with_capacity }
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
 import mettle_types.{ Scalar, TypeIdentity }
-import super.{ source_file, Binding, BodyFacts, CheckError, CheckPhase, Constant, ConstantType, IntegerMethod, SourceModule, child, node, operator_span }
+import super.super.{ source_file, Binding, BodyFacts, CheckError, CheckPhase, Constant, ConstantType, IntegerMethod, SourceModule, child, node, operator_span }
 
 pub fn supports(kind: NodeKind): bool {
     match kind {

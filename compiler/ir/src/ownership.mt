@@ -1,0 +1,556 @@
+import alloc.hash_map.{ Map, Set }
+import alloc.vec.{ List, with_capacity }
+import mettle_foundation.Span
+import mettle_types.{ CopyPayload, DataType, ProductId }
+import super.{ Edge, Function, InvalidIr, InvokeTarget, Operation, Program, Terminator, Violation, enumeration, is_owned, nominal_product }
+import super.verification.{ lookup, verify_outcome }
+
+fn initialized(read state: List<u8>, root: usize, span: Span): Unit throws InvalidIr {
+    if state[root] != 1u8 { throw InvalidIr(Violation.Ownership, span) }
+}
+
+fn verify_vacant_root(read state: List<u8>, root: usize, span: Span): Unit throws InvalidIr {
+    if state[root] != 0u8 { throw InvalidIr(Violation.Ownership, span) }
+}
+
+copy type OwnedAlias { root: usize; generation: usize; source: usize; field: usize }
+
+fn verify_owned_alias(read aliases: List<OwnedAlias?>, read state: List<u8>,
+    read generations: List<usize>, operand: usize, span: Span): Unit throws InvalidIr {
+    if let present(loan) = aliases[operand], loan.root < state.len() {
+        try initialized(state, loan.root, span)
+        if generations[loan.root] != loan.generation { throw InvalidIr(Violation.Ownership, span) }
+    }
+}
+
+fn require_no_values(read live: Set<usize>, span: Span): Unit throws InvalidIr {
+    if !live.is_empty() {
+        throw InvalidIr(Violation.Ownership, span)
+    }
+}
+
+pub parent fn product_holds_region_borrow(read program: Program, id: ProductId): bool {
+    let present(item) = nominal_product(program, id) else { return false }
+    if item.region_field.is_present() { return true }
+    for field in item.fields.as_slice() {
+        let is_borrow = match field {
+            DataType.ReadByteProduct(_) | DataType.ReadProductPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ReadArrayPlace(_) | DataType.BorrowedBytes | DataType.BorrowedText | DataType.BorrowedProducts(_) | DataType.NamedText(_) | DataType.TrackedSlice(_, _) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.RawBytePointer(_) | DataType.MutableBytes(_) | DataType.Optional(CopyPayload.ReadProduct(_)) => true,
+            _ => false
+        }
+        if is_borrow { return true }
+    }
+    false
+}
+
+fn is_borrowed_view(ty: DataType): bool {
+    match ty {
+        DataType.StaticBytes | DataType.StaticText => false,
+        DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.Text) => true,
+        DataType.Optional(_) => false,
+        DataType.RawOptionalCell(_) | DataType.ReadOptionalCell(_) | DataType.ByteSlicePointer(_) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) => true,
+        _ => ty.is_read_place() || ty.stored_type().is_present() || ty.is_receiver_borrow() || ty.is_byte_view() || ty.is_text() || ty.slice().is_present()
+    }
+}
+
+fn owned_edge(read function: Function, read edge: Edge, read aliases: List<OwnedAlias?>, read state: List<u8>,
+    read generations: List<usize>, mut live_values: Set<usize>, span: Span, prefix: usize = 0usize, read fields: List<(usize, OwnedAlias)> = List<(usize, OwnedAlias)>()): (usize, List<(usize, OwnedAlias)>) throws InvalidIr {
+    let parameters = read function.blocks[edge.block].parameters
+    var incoming = List<(usize, OwnedAlias)>()
+    for (parameter, loan) in fields.as_slice() { incoming.push((parameter, loan)) }
+    for index in 0usize..edge.arguments.len() {
+        let argument = edge.arguments[index]
+        let _ = live_values.remove(argument)
+        if let present(loan) = aliases[argument] {
+            let pty = parameters[prefix + index]
+            if is_borrowed_view(pty) {
+                try verify_owned_alias(aliases, state, generations, argument, span)
+                incoming.push((prefix + index, OwnedAlias(loan.root, 0usize, loan.source, loan.field)))
+            }
+        }
+    }
+    (edge.block, take incoming)
+}
+
+fn consume_owned_arguments(mut values: Set<usize>, mut consumed: Set<usize>, read arguments: List<usize>,
+    span: Span): Unit throws InvalidIr {
+    for index in 0usize..arguments.len() {
+        let operand = arguments[index]
+        if consumed.contains(operand) { throw InvalidIr(Violation.Ownership, span) }
+        if values.remove(operand) { let _ = consumed.insert(operand) }
+    }
+}
+
+pub parent fn verify_owned_flow(read program: Program, read function: Function): Unit throws InvalidIr {
+    var entry = List<u8>()
+    entry.resize(function.owned.len(), 0u8)
+    var owned_parameters = Set<usize>()
+    var next_parameter = 0usize
+    var seen_local = false
+    for root in 0usize..function.owned.len() {
+        let descriptor = function.owned[root]
+        if let DataType.Outcome(outcome) = descriptor.value_type { try verify_outcome(program, outcome, function.span) }
+        if let present(parameter) = descriptor.parameter {
+            if seen_local || parameter < next_parameter || parameter >= function.parameters.len() || !owned_parameters.insert(parameter) ||
+                !function.parameters[parameter].is(descriptor.value_type) {
+                throw InvalidIr(Violation.Ownership, function.span)
+            }
+            entry[root] = 1u8
+            next_parameter = parameter + 1usize
+        } else { seen_local = true }
+    }
+    for parameter in 0usize..function.parameters.len() {
+        if is_owned(program, function.parameters[parameter]) && !owned_parameters.contains(parameter) {
+            throw InvalidIr(Violation.Ownership, function.span)
+        }
+    }
+    var alias_inputs = Map<usize, List<(usize, OwnedAlias)>>()
+    var input = List<List<u8>?>()
+    for index in 0usize..function.blocks.len() { input.push(none) }
+    input[0usize] = present(take entry)
+    var pending = alloc.vec.from_array([0usize])
+    var queued = Set<usize>()
+    let _ = queued.insert(0usize)
+    while let present(index) = pending.pop() {
+        let _ = queued.remove(index)
+        let block = read function.blocks[index]
+        var state = input[index].as_view().or_panic().as_slice().to_vec()
+        var values = Set<usize>()
+        var consumed = Set<usize>()
+        var generations = List<usize>()
+        generations.resize(function.owned.len(), 0usize)
+        var aliases = List<OwnedAlias?>()
+        for _ in 0usize..block.parameters.len() { aliases.push(none) }
+        if let present(incoming) = alias_inputs.get(index) {
+            for (parameter, loan) in incoming.as_slice() { aliases[parameter] = present(loan) }
+        }
+        for instruction in block.instructions.as_slice() {
+            let span = instruction.span
+            let slot = aliases.len()
+            var origin: OwnedAlias? = none
+            var owned = false
+            match read instruction.operation {
+                Operation.InitOwned(root, value) => {
+                    try verify_vacant_root(state, root, span)
+                    if consumed.contains(value) { throw InvalidIr(Violation.Ownership, span) }
+                    if values.remove(value) { let _ = consumed.insert(value) }
+                    state[root] = 1u8
+                },
+                Operation.MoveOwned(root) => {
+                    try initialized(state, root, span)
+                    state[root] = 0u8
+                    generations[root] = slot
+                    owned = is_owned(program, function.owned[root].value_type)
+                },
+                Operation.BorrowOwned(root, _) => {
+                    try initialized(state, root, span)
+                    origin = present(OwnedAlias(root, generations[root], function.blocks.len(), 0usize))
+                },
+                Operation.DropOwned(root) => {
+                    if state[root] != 0u8 { try require_no_values(values, span) }
+                    state[root] = 0u8
+                    generations[root] = slot
+                },
+                Operation.SplitOwned(_, source, fields) => {
+                    try require_no_values(values, span)
+                    try initialized(state, source, span)
+                    state[source] = 0u8
+                    generations[source] = slot
+                    for destination in fields.as_slice() {
+                        if let present(root) = destination {
+                            try verify_vacant_root(state, root, span)
+                            state[root] = 1u8
+                        }
+                    }
+                },
+                Operation.BlackBox(ty, operand) => {
+                    if consumed.contains(operand) { throw InvalidIr(Violation.Ownership, span) }
+                    try verify_owned_alias(aliases, state, generations, operand, span)
+                    origin = aliases[operand]
+                    owned = values.remove(operand)
+                    if owned != is_owned(program, ty) { throw InvalidIr(Violation.Ownership, span) }
+                    if owned { let _ = consumed.insert(operand) }
+                },
+                Operation.ReplaceOptionalCell(_, _, root) => {
+                    try require_no_values(values, span)
+                    try initialized(state, root, span)
+                    state[root] = 0u8
+                    generations[root] = slot
+                },
+                Operation.Construct(id, arguments) => {
+                    try consume_owned_arguments(mut values, mut consumed, arguments, span)
+                    owned = is_owned(program, DataType.Product(id))
+                },
+                Operation.ConstructVariant(id, _, arguments) => {
+                    try consume_owned_arguments(mut values, mut consumed, arguments, span)
+                    owned = is_owned(program, DataType.Enumeration(id))
+                },
+                Operation.ConstructOutcome(outcome, _, operand) => {
+                    if consumed.contains(operand) { throw InvalidIr(Violation.Ownership, span) }
+                    if values.remove(operand) { let _ = consumed.insert(operand) }
+                    owned = is_owned(program, DataType.Outcome(outcome))
+                },
+                Operation.ConstructOptional(payload, operand) => {
+                    if let present(slot) = operand {
+                        if consumed.contains(slot) { throw InvalidIr(Violation.Ownership, span) }
+                        if values.remove(slot) { let _ = consumed.insert(slot) }
+                    }
+                    owned = is_owned(program, DataType.Optional(payload))
+                },
+                Operation.Call(id, arguments) | Operation.CallVariadic(id, arguments, _) | Operation.RawWitnessCall(id, _, arguments) | Operation.CaptureCall(id, arguments) => {
+                    for index in 0usize..arguments.len() {
+                        let operand = arguments[index]
+                        if consumed.contains(operand) { throw InvalidIr(Violation.Ownership, span) }
+                        if values.remove(operand) { let _ = consumed.insert(operand) }
+                        try verify_owned_alias(aliases, state, generations, arguments[index], span)
+                    }
+                    let callee = lookup(program, id).or_panic()
+                    owned = is_owned(program, callee.result)
+                    if let present(error) = callee.error { owned = owned || is_owned(program, error) }
+                    if is_borrowed_view(callee.result) && (callee.result_source.is_present() || callee.result.is_receiver_borrow() || callee.result.is(DataType.BorrowedBytes)) {
+                        let result_source = callee.result_source
+                        let source = result_source.or(0usize)
+                        if source < arguments.len() { origin = aliases[arguments[source]] }
+                    }
+                },
+                Operation.CallWithArrays(_, arguments, _) => {
+                    for operand in arguments.as_slice() {
+                        if aliases[operand].is_present() { throw InvalidIr(Violation.Ownership, span) }
+                    }
+                    try require_no_values(values, span)
+                },
+                Operation.IndirectCall(_, _, arguments, _) => {
+                    for index in 0usize..arguments.len() {
+                        let operand = arguments[index]
+                        try verify_owned_alias(aliases, state, generations, operand, span)
+                    }
+                    try require_no_values(values, span)
+                },
+                Operation.StoreOptionalField(_, _, place, operand) => {
+                    try verify_owned_alias(aliases, state, generations, place, span)
+                    if let present(value) = operand {
+                        if consumed.contains(value) { throw InvalidIr(Violation.Ownership, span) }
+                        if values.remove(value) { let _ = consumed.insert(value) }
+                    }
+                },
+                Operation.DropOptionalField(_, _, place) => {
+                    try verify_owned_alias(aliases, state, generations, place, span)
+                },
+                Operation.BorrowOptionalField(_, _, base) | Operation.ProjectStorage(_, _, base) | Operation.ByteArrayView(_, _, base, _, _) | Operation.ByteSliceReborrow(_, base, _, _) | Operation.SliceRange(base, _, _, _, _) | Operation.SliceIndex(base, _, _, _, true) | Operation.TextBytes(base) | Operation.ProjectByteTail(_, base) | Operation.ByteReborrow(_, base) | Operation.ByteTransmute(_, base) | Operation.ByteFromRef(base) | Operation.RawToByteSlice(base) => {
+                    try verify_owned_alias(aliases, state, generations, base, span)
+                    origin = aliases[base]
+                },
+                Operation.LoadStorage(base) | Operation.StoreStorage(base, _) | Operation.LoadField(_, _, base) => {
+                    try verify_owned_alias(aliases, state, generations, base, span)
+                },
+                Operation.ByteSliceToRaw(_, base) => {
+                    try verify_owned_alias(aliases, state, generations, base, span)
+                },
+                Operation.InitializeResultField(_, _, operand) => {
+                    if consumed.contains(operand) { throw InvalidIr(Violation.Ownership, span) }
+                    if values.remove(operand) { let _ = consumed.insert(operand) }
+                    try require_no_values(values, span)
+                },
+                Operation.Ext(ext) => {
+                    let ek = ext.kind
+                    let ea = ext.a
+                    let ea_ins = ea
+                    let ea_check = ea
+                    let ea_alias = ea
+                    let eb = ext.b
+                    let eb_ins = eb
+                    let edt = ext.decode_type()
+                    if (ek == 6u8 || ek == 17u8) && values.remove(eb) { let _ = consumed.insert(eb_ins) }
+                    if ek == 24u8 && values.remove(ea) { let _ = consumed.insert(ea_ins) }
+                    if ek == 3u8 || ek == 20u8 || ek == 21u8 || ek == 25u8 {
+                        try verify_owned_alias(aliases, state, generations, ea_check, span)
+                        origin = aliases[ea_alias]
+                    } else if ek == 4u8 || ek == 5u8 || ek == 6u8 || ek == 17u8 {
+                        try verify_owned_alias(aliases, state, generations, ea_check, span)
+                    }
+                    if ek == 19u8 { try require_no_values(values, span) }
+                    if ek == 5u8 {
+                        owned = is_owned(program, edt)
+                    }
+                },
+                Operation.LocalStorage(_, initial) => {
+                    if consumed.contains(initial) { throw InvalidIr(Violation.Ownership, span) }
+                    try verify_owned_alias(aliases, state, generations, initial, span)
+                },
+                Operation.Parameter(_) | Operation.Integer(_, _) | Operation.Float(_, _) | Operation.Boolean(_) | Operation.Unit | Operation.NullPointer(_) | Operation.EnumVariant(_, _) | Operation.EnumTest(_, _, _) | Operation.Arithmetic(_, _, _, _) | Operation.WrappingSub(_, _, _) | Operation.WrappingAdd(_, _, _) | Operation.WrappingMul(_, _, _) | Operation.RotateRight(_, _, _) | Operation.TrailingZeros(_, _) | Operation.Bitwise(_, _, _, _) | Operation.Shift(_, _, _, _, _) | Operation.Compare(_, _, _, _) | Operation.Cast(_, _, _) | Operation.Negate(_, _) | Operation.PointerAdd(_, _, _) | Operation.PointerCast(_, _) | Operation.PointerEqual(_, _, _) | Operation.PointerReadUnaligned(_, _) | Operation.StaticView(_, _) | Operation.SliceLength(_) | Operation.SliceIndex(_, _, _, _, false) | Operation.SliceLiteral(_, _) | Operation.Project(_, _, _) | Operation.FunctionAddress(_, _) | Operation.StaticAddress(_) | Operation.StaticArrayView(_) | Operation.StaticArrayIndex(_, _, _) | Operation.TypeIdentity(_) | Operation.AtomicOrder(_) | Operation.ConstructArray(_, _) | Operation.RepeatArray(_, _) | Operation.IntegerBigEndianBytes(_, _) | Operation.StackSlice(_, _, _) | Operation.CallerLocation(_) | Operation.ByteParts(_, _) | Operation.ProjectOptionalCell(_) | Operation.ReadResultField(_, _) | Operation.FinishResult | Operation.AtomicLoad(_, _) | Operation.AtomicCompareExchange(_, _, _, _, _) => {},
+                _ => try require_no_values(values, span)
+            }
+            if owned { let _ = values.insert(slot) }
+            aliases.push(origin)
+        }
+        var successors = List<(usize, List<(usize, OwnedAlias)>)>()
+        var root_targets: (usize, usize?, usize?)? = none
+        var owned_variant_targets: (usize, usize, List<usize?>)? = none
+        let span = block.span
+        let exiting = match read block.terminator {
+            Terminator.Return(value) => {
+                let local_escape = if is_borrowed_view(function.result), let present(loan) = aliases[value] {
+                    if loan.root < state.len() && function.owned[loan.root].parameter.is_none() {
+                        let root_ty = function.owned[loan.root].value_type
+                        let holds_region = match root_ty {
+                            DataType.RegionProduct(_, _) => true,
+                            DataType.Product(id) => product_holds_region_borrow(program, id),
+                            _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || root_ty.is_receiver_borrow()
+                        }
+                        !holds_region
+                    } else { false }
+                } else { false }
+                if consumed.contains(value) || local_escape {
+                    throw InvalidIr(Violation.Ownership, span)
+                }
+                let _ = values.remove(value)
+                true
+            },
+            Terminator.Raise(value) => {
+                let err_borrowed = if let present(err_ty) = function.error { is_borrowed_view(err_ty) } else { false }
+                let local_escape = if err_borrowed, let present(loan) = aliases[value] {
+                    if loan.root < state.len() && function.owned[loan.root].parameter.is_none() {
+                        let root_ty = function.owned[loan.root].value_type
+                        let holds_region = match root_ty {
+                            DataType.RegionProduct(_, _) => true,
+                            DataType.Product(id) => product_holds_region_borrow(program, id),
+                            _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || root_ty.is_receiver_borrow()
+                        }
+                        !holds_region
+                    } else { false }
+                } else { false }
+                if consumed.contains(value) || local_escape {
+                    throw InvalidIr(Violation.Ownership, span)
+                }
+                let _ = values.remove(value)
+                true
+            },
+            Terminator.Abort => false,
+            Terminator.CallNever(_, arguments, _, _) => {
+                for index in 0usize..arguments.len() {
+                    let operand = arguments[index]
+                    if consumed.contains(operand) { throw InvalidIr(Violation.Ownership, span) }
+                    if values.remove(operand) { let _ = consumed.insert(operand) }
+                    try verify_owned_alias(aliases, state, generations, arguments[index], span)
+                }
+                false
+            },
+            Terminator.Invoke(target, arguments, yes, no, _) => {
+                for index in 0usize..arguments.len() {
+                    let operand = arguments[index]
+                    if consumed.contains(operand) { throw InvalidIr(Violation.Ownership, span) }
+                    if values.remove(operand) { let _ = consumed.insert(operand) }
+                    try verify_owned_alias(aliases, state, generations, arguments[index], span)
+                }
+                if let InvokeTarget.DirectOwned(_, success_root, failure_root) = target {
+                    if let present(root) = success_root { try verify_vacant_root(state, root, span) }
+                    if let present(root) = failure_root { try verify_vacant_root(state, root, span) }
+                    root_targets = present((no.block, failure_root, success_root))
+                }
+                if let present(edge) = yes.as_view() {
+                    successors.push(try owned_edge(function, edge, aliases, state, generations, mut values, span))
+                }
+                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
+                false
+            },
+            Terminator.Jump(edge) => {
+                successors.push(try owned_edge(function, edge, aliases, state, generations, mut values, span))
+                false
+            },
+            Terminator.BranchReadVariant(id, variant, value, yes, no) => {
+                try verify_owned_alias(aliases, state, generations, value, span)
+                let source = aliases[value]
+                let root = source.or(OwnedAlias(state.len(), 0usize, function.blocks.len(), 0usize)).root
+                let definition = read enumeration(program, id).or_panic().variants[variant]
+                var fields = List<(usize, OwnedAlias)>()
+                for field in 0usize..definition.types.len() {
+                    if is_owned(program, definition.types[field]) {
+                        fields.push((field, OwnedAlias(root, 0usize, index, field)))
+                    }
+                }
+                successors.push(try owned_edge(function, yes, aliases, state, generations, mut values, span, definition.types.len(), fields))
+                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
+                false
+            },
+            Terminator.BranchOptionalCell(_, _, yes, no) => {
+                successors.push(try owned_edge(function, yes, aliases, state, generations, mut values, span, 1usize))
+                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
+                false
+            },
+            Terminator.Branch(_, yes, no) | Terminator.SwitchOutcome(_, _, yes, no) | Terminator.SwitchOptional(_, _, yes, no) | Terminator.BranchVariant(_, _, _, yes, no) => {
+                successors.push(try owned_edge(function, yes, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
+                false
+            }
+            Terminator.SwitchOwnedOutcome(_, source, success_root, failure_root, yes, no) => {
+                try initialized(state, source, span)
+                state[source] = 0u8
+                generations[source] = aliases.len()
+                if let present(root) = success_root { try verify_vacant_root(state, root, span) }
+                if let present(root) = failure_root { try verify_vacant_root(state, root, span) }
+                root_targets = present((yes.block, success_root, failure_root))
+                successors.push(try owned_edge(function, yes, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
+                false
+            }
+            Terminator.SwitchOwnedOptional(_, source, destination, yes, no) => {
+                try initialized(state, source, span)
+                state[source] = 0u8
+                generations[source] = aliases.len()
+                try verify_vacant_root(state, destination, span)
+                root_targets = present((yes.block, present(destination), none))
+                successors.push(try owned_edge(function, yes, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
+                false
+            },
+            Terminator.BranchOwnedVariant(_, _, source, fields, yes, no) => {
+                try initialized(state, source, span)
+                for destination in fields.as_slice() {
+                    if let present(root) = destination { try verify_vacant_root(state, root, span) }
+                }
+                var yes_state = state.as_slice().to_vec()
+                yes_state[source] = 0u8
+                var yes_gens = generations.as_slice().to_vec()
+                yes_gens[source] = aliases.len()
+                successors.push(try owned_edge(function, yes, aliases, yes_state, yes_gens, mut values, span))
+                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
+                owned_variant_targets = present((yes.block, source, fields.as_slice().to_vec()))
+                false
+            }
+        }
+        try require_no_values(values, span)
+        if exiting {
+            for ridx in 0usize..state.len() {
+                if state[ridx] != 0u8 && is_owned(program, function.owned[ridx].value_type) {
+                    throw InvalidIr(Violation.Ownership, span)
+                }
+            }
+        }
+        loop {
+            let popped = successors.pop()
+            let present((successor, incoming)) = take popped else { break }
+            let initialized_root = if let present((first, first_root, other_root)) = root_targets {
+                if successor == first { first_root } else { other_root }
+            } else { none }
+            if input[successor].is_none() {
+                if !incoming.is_empty() {
+                    let target = successor
+                    let _ = alias_inputs.insert(target, take incoming)
+                }
+            } else if let present(previous) = alias_inputs.get(successor) {
+                var merged = List<(usize, OwnedAlias)>()
+                for prev_idx in 0usize..previous.len() {
+                    let (parameter, loan) = previous[prev_idx]
+                    for inc_idx in 0usize..incoming.len() {
+                        let (target, actual) = incoming[inc_idx]
+                        if parameter == target && loan.root == actual.root {
+                            merged.push((parameter, loan))
+                            break
+                        }
+                    }
+                }
+                if merged.len() != previous.len() {
+                    let target = successor
+                    let _ = alias_inputs.insert(target, take merged)
+                }
+            }
+            let changed = if input[successor].is_none() {
+                var incoming_state = state.as_slice().to_vec()
+                if let present(root) = initialized_root { incoming_state[root] = 1u8 }
+                if let present(target) = owned_variant_targets.as_view(), successor == target.0 {
+                    incoming_state[target.1] = 0u8
+                    for destination in target.2.as_slice() {
+                        if let present(root) = destination { incoming_state[root] = 1u8 }
+                    }
+                }
+                input[successor] = present(take incoming_state)
+                true
+            } else {
+                let previous = input[successor].as_mut().or_panic()
+                var changed = false
+                for root in 0usize..state.len() {
+                    var incoming_state = if initialized_root == present(root) { 1u8 } else { state[root] }
+                    if let present(target) = owned_variant_targets.as_view(), successor == target.0 {
+                        if root == target.1 { incoming_state = 0u8 }
+                        else {
+                            for destination in target.2.as_slice() {
+                                if destination == present(root) { incoming_state = 1u8; break }
+                            }
+                        }
+                    }
+                    if previous[root] != 2u8 && previous[root] != incoming_state {
+                        previous[root] = 2u8
+                        changed = true
+                    }
+                }
+                changed
+            }
+            let scheduled = successor
+            if changed && queued.insert(successor) { pending.push(scheduled) }
+        }
+    }
+}
+
+pub parent fn successors(read terminator: Terminator): (usize?, usize?) {
+    match terminator {
+        Terminator.Jump(edge) => (present(edge.block), none),
+        Terminator.Branch(_, yes, no) | Terminator.SwitchOutcome(_, _, yes, no) | Terminator.SwitchOptional(_, _, yes, no) =>
+            (present(yes.block), present(no.block)),
+        Terminator.SwitchOwnedOutcome(_, _, _, _, yes, no) | Terminator.SwitchOwnedOptional(_, _, _, yes, no) =>
+            (present(yes.block), present(no.block)),
+        Terminator.BranchVariant(_, _, _, yes, no) | Terminator.BranchOwnedVariant(_, _, _, _, yes, no) | Terminator.BranchReadVariant(_, _, _, yes, no) | Terminator.BranchOptionalCell(_, _, yes, no) =>
+            (present(yes.block), present(no.block)),
+        Terminator.Invoke(_, _, normal, error, _) => (
+            if let present(edge) = normal { present(edge.block) } else { none }, present(error.block)),
+        Terminator.Return(_) | Terminator.Raise(_) | Terminator.Abort | Terminator.CallNever(_, _, _, _) => (none, none)
+    }
+}
+
+pub fn verify_result_initialization(read function: Function, fields: usize): Unit throws InvalidIr {
+    var predecessors = with_capacity<List<usize>>(function.blocks.len())
+    for _ in function.blocks.as_slice() { predecessors.push(List<usize>()) }
+    var written = Set<(usize, usize)>()
+    var reads = List<(usize, usize, Span)>()
+    for index in 0usize..function.blocks.len() {
+        let block = read function.blocks[index]
+        let (first, second) = successors(block.terminator)
+        for successor in [first, second] {
+            if let present(next) = successor {
+                if next >= function.blocks.len() { throw InvalidIr(Violation.BranchTarget, block.span) }
+                let predecessor = index
+                predecessors[next].push(predecessor)
+            }
+        }
+        for instruction in block.instructions.as_slice() {
+            let origin = index
+            match read instruction.operation {
+                Operation.InitializeResultField(_, field, _) => { let _ = written.insert((origin, field)) },
+                Operation.ReadResultField(_, field) => {
+                    if !written.contains((origin, field)) { reads.push((origin, field, instruction.span)) }
+                },
+                Operation.FinishResult => {
+                    for field in 0usize..fields {
+                        if !written.contains((origin, field)) {
+                            let use_block = origin
+                            reads.push((use_block, field, instruction.span))
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    var proven = Set<(usize, usize)>()
+    var pending = List<usize>()
+    for (index, field, span) in reads.as_slice() {
+        if !proven.insert((index, field)) { continue }
+        pending.push(index)
+        while let present(block) = pending.pop() {
+            if block == 0usize { throw InvalidIr(Violation.UninitializedResult, span) }
+            for previous in predecessors[block].as_slice() {
+                if !written.contains((previous, field)) && proven.insert((previous, field)) {
+                    pending.push(previous)
+                }
+            }
+        }
+    }
+}

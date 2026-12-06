@@ -1,0 +1,373 @@
+import alloc.hash_map.{ Map, Set }
+import alloc.string.String
+import alloc.vec.{ List, with_capacity }
+import mettle_foundation.Span
+import mettle_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode }
+import super.super.{ ActiveItem, CheckError, CheckPhase, LibraryRoot, ModuleDeclaration, ModuleLink, ModuleVisibility, SourceFile, SourceModule, TestFunction, child, declared_module, library_root, name, node, root_node, source_file, tracking_requires_native, unsupported }
+import super.cfg
+
+pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<String>,
+    debug_assertions: bool = true, body: NodeId? = none): List<ActiveItem> throws CheckError {
+    let root = if let present(id) = body { node(parsed, id) } else { try root_node(parsed) }
+    var items = List<ActiveItem>()
+    for index in root.children.begin..root.children.end {
+        let id = parsed.children[index as usize]
+        let item = node(parsed, id)
+        let count = item.children.end - item.children.begin
+        var offset = 0u32
+        var active = true
+        var unsupported_attribute: Span? = none
+        var tracking: Span? = none
+        while offset < count {
+            let attribute = node(parsed, child(parsed, item, offset))
+            if !attribute.kind.is(NodeKind.Attribute) { break }
+            let identifier = node(parsed, child(parsed, attribute, 0))
+            let spelling = read bytes[identifier.span.begin as usize..identifier.span.end as usize]
+            if spelling == b"track_caller" {
+                if tracking.is_none() { tracking = present(attribute.span) }
+                offset += 1u32
+                continue
+            }
+            if item.kind.is(NodeKind.Function) &&
+                (spelling == b"test" || spelling == b"bench" || spelling == b"ignore" || spelling == b"should_panic" ||
+                 spelling == b"inline") {
+                offset += 1u32
+                continue
+            }
+            if (item.kind.is(NodeKind.Product) || item.kind.is(NodeKind.Enumeration)) && spelling == b"layout" {
+                offset += 1u32
+                continue
+            }
+            if item.kind.is(NodeKind.Extension) && spelling == b"fallback" {
+                offset += 1u32
+                continue
+            }
+            if spelling != b"cfg" {
+                if unsupported_attribute.is_none() { unsupported_attribute = present(attribute.span) }
+                offset += 1u32
+                continue
+            }
+            let included = try cfg_attribute(bytes, parsed, attribute, features, debug_assertions)
+            active = active && included
+            offset += 1u32
+        }
+        if active {
+            if let present(span) = unsupported_attribute { throw unsupported(span) }
+            if let present(span) = tracking {
+                if item.kind.is(NodeKind.Foreign) { throw tracking_requires_native(span) }
+                if !item.kind.is(NodeKind.Function) {
+                    throw CheckError(CheckPhase.Feature, span, "attribute 'track_caller' requires its implementation")
+                }
+                for position in offset..count {
+                    let part = node(parsed, child(parsed, item, position))
+                    if part.kind.is(NodeKind.Visibility) { continue }
+                    if !part.kind.is(NodeKind.Modifier) { break }
+                    let token = parsed.tokens[part.tokens.begin as usize].span
+                    if read bytes[token.begin as usize..token.end as usize] == b"async" {
+                        throw tracking_requires_native(span)
+                    }
+                }
+            }
+            items.push(ActiveItem(id, offset, false))
+        }
+    }
+    items
+}
+
+fn test_attribute_text(read bytes: [u8], read parsed: Parsed, attribute: SyntaxNode,
+    panic_attribute: bool): List<u8> throws CheckError {
+    if attribute.children.end - attribute.children.begin == 1u32 { return List<u8>() }
+    let arguments = node(parsed, child(parsed, attribute, 1u32))
+    var text: Span? = none
+    for index in (arguments.tokens.begin + 1u32)..(arguments.tokens.end - 1u32) {
+        let token = parsed.tokens[index as usize]
+        if token.kind.is(Kind.Space) || token.kind.is(Kind.Comment) || token.kind.is(Kind.Newline) { continue }
+        if text.is_present() || !token.kind.is(Kind.Text) || token.span.end - token.span.begin < 2u32 {
+            if panic_attribute {
+                throw CheckError(CheckPhase.Attribute, attribute.span, "attribute '@should_panic' takes at most one constant text argument")
+            }
+            throw CheckError(CheckPhase.Attribute, attribute.span, "attribute '@ignore' takes at most one constant text argument")
+        }
+        text = present(token.span)
+    }
+    if let present(span) = text {
+        return bytes[span.begin as usize + 1usize..span.end as usize - 1usize].to_vec()
+    }
+    List<u8>()
+}
+
+pub fn prepare_test_functions(mut sources: List<SourceModule>, package_index: usize,
+    original_entry_end: u32? = none): List<TestFunction> throws CheckError {
+    let replace_main = original_entry_end.is_none()
+    let cutoff = original_entry_end.or(0u32)
+    var module_names = Map<usize, List<u8>>()
+    for owner in 0usize..sources.len() {
+        if sources[owner].package_index != package_index { continue }
+        var names = sources[owner].modules.keys()
+        while let present(spelling) = names.next() {
+            let link = sources[owner].modules.get(spelling).or_panic()
+            let _ = module_names.insert(link.index, spelling.as_slice().to_vec())
+        }
+    }
+    var selected = List<(usize, List<ActiveItem>)>()
+    var tests = List<TestFunction>()
+    var test_modules = Set<usize>()
+    for owner in 0usize..sources.len() {
+        if sources[owner].package_index != package_index { continue }
+        let source = source_file(sources, owner)
+        let bytes = source.bytes.as_slice()
+        let parsed = read source.syntax
+        let root = sources[owner].parent.is_none()
+        let original = read sources[owner].items
+        var items = with_capacity<ActiveItem>(original.len())
+        for declaration in original.as_slice() {
+            let item = node(parsed, declaration.id)
+            if !item.kind.is(NodeKind.Function) || (!root && declaration.offset == 0u32) {
+                items.push(declaration)
+                continue
+            }
+            var marker: bool? = none
+            var ignored: List<u8>? = none
+            var should_panic: List<u8>? = none
+            for index in 0u32..declaration.offset {
+                let attribute = node(parsed, child(parsed, item, index))
+                let identifier = node(parsed, child(parsed, attribute, 0u32)).span
+                let spelling = read bytes[identifier.begin as usize..identifier.end as usize]
+                if spelling == b"test" || spelling == b"bench" {
+                    if marker.is_present() {
+                        throw CheckError(CheckPhase.Attribute, attribute.span, "a function is either '@test' or '@bench', once")
+                    }
+                    marker = present(spelling == b"bench")
+                } else if spelling == b"ignore" {
+                    ignored = present(try test_attribute_text(bytes, parsed, attribute, false))
+                } else if spelling == b"should_panic" {
+                    should_panic = present(try test_attribute_text(bytes, parsed, attribute, true))
+                }
+            }
+            var offset = declaration.offset
+            while true {
+                let part = node(parsed, child(parsed, item, offset))
+                if !part.kind.is(NodeKind.Visibility) && !part.kind.is(NodeKind.Modifier) { break }
+                offset += 1u32
+            }
+            let identifier = node(parsed, child(parsed, item, offset))
+            let spelling = try name(bytes, parsed, identifier)
+            let active = if let present(bench) = marker {
+                let parameters = node(parsed, child(parsed, item, offset + 1u32))
+                let next = node(parsed, child(parsed, item, offset + 2u32))
+                let unit = next.kind.is(NodeKind.Block) || next.kind.is(NodeKind.TypeEffect) ||
+                    (next.kind.is(NodeKind.TypeName) && read bytes[next.span.begin as usize..next.span.end as usize] == b"Unit") ||
+                    (next.kind.is(NodeKind.TypeTuple) && next.children.begin == next.children.end)
+                if !parameters.kind.is(NodeKind.Parameters) || parameters.children.begin != parameters.children.end || (!unit && !bench) {
+                    throw CheckError(CheckPhase.Attribute, item.span,
+                        "'@test' and '@bench' functions are plain functions without parameters or generics; a '@test' function has no result other than Unit")
+                }
+                if bench && should_panic.is_present() {
+                    throw CheckError(CheckPhase.Attribute, item.span, "'@should_panic' applies to '@test' functions")
+                }
+                var fallible = false
+                for position in (item.children.begin + offset + 2u32)..item.children.end {
+                    if node(parsed, parsed.children[position as usize]).kind.is(NodeKind.TypeEffect) { fallible = true; break }
+                }
+                var path = List<List<u8>>()
+                path.push(spelling.as_slice().to_vec())
+                var scope = owner
+                while let present(parent) = sources[scope].parent {
+                    path.push(module_names.get(scope).or_panic().as_slice().to_vec())
+                    let _ = test_modules.insert(scope)
+                    scope = parent
+                }
+                path.reverse()
+                let ignored_flag = ignored.is_present()
+                let panic_flag = should_panic.is_present()
+                tests.push(TestFunction(take path, item.span, bench, ignored_flag, panic_flag, fallible,
+                    (take ignored).or(List<u8>()), (take should_panic).or(List<u8>())))
+                ActiveItem(declaration.id, declaration.offset, true)
+            } else {
+                if ignored.is_present() || should_panic.is_present() {
+                    throw CheckError(CheckPhase.Attribute, item.span, "'@ignore' and '@should_panic' need '@test' or '@bench' on the same function")
+                }
+                declaration
+            }
+            if root && spelling.as_slice() == b"main" && (replace_main || item.span.begin < cutoff) { continue }
+            items.push(active)
+        }
+        selected.push((owner, take items))
+    }
+    for scope in 0usize..sources.len() {
+        if !test_modules.contains(scope) { continue }
+        let parent_link = sources[scope].parent
+        let parent = parent_link.or_panic()
+        let spelling = module_names.remove(scope).or_panic()
+        let _ = sources[parent].modules.insert(take spelling, ModuleLink(scope, ModuleVisibility.Internal))
+    }
+    for entry in take selected {
+        let (owner, items) = take entry
+        sources[owner].items = take items
+    }
+    tests
+}
+
+internal fn cfg_attribute(read bytes: [u8], read parsed: Parsed, attribute: SyntaxNode,
+    read features: List<String>, debug_assertions: bool): bool throws CheckError {
+    if attribute.children.end - attribute.children.begin != 2u32 {
+        throw CheckError(CheckPhase.Attribute, attribute.span, "cfg requires one predicate")
+    }
+    let arguments = node(parsed, child(parsed, attribute, 1))
+    if !arguments.kind.is(NodeKind.TokenTree) {
+        throw CheckError(CheckPhase.Attribute, attribute.span, "cfg requires one predicate")
+    }
+    let tokens = read parsed.tokens.as_slice()[arguments.tokens.begin as usize..arguments.tokens.end as usize]
+    try cfg.included(bytes, tokens, features, debug_assertions, attribute.span)
+}
+
+internal fn module_declaration(read source: SourceFile, item: SyntaxNode, offset: u32): ModuleDeclaration throws CheckError {
+    let bytes = source.bytes.as_slice()
+    let parsed = read source.syntax
+    let first = node(parsed, child(parsed, item, offset))
+    let has_visibility = first.kind.is(NodeKind.Visibility)
+    let visibility = if !has_visibility { ModuleVisibility.Private } else {
+        let token = parsed.tokens[first.tokens.begin as usize]
+        if read bytes[token.span.begin as usize..token.span.end as usize] == b"internal" { ModuleVisibility.Internal }
+        else if read bytes[first.span.begin as usize..first.span.end as usize] == b"pub" { ModuleVisibility.Public }
+        else { ModuleVisibility.Parent }
+    }
+    let name_offset = offset + if has_visibility { 1u32 } else { 0u32 }
+    let count = item.children.end - item.children.begin
+    let body = if count == name_offset + 2u32 {
+        let id = child(parsed, item, name_offset + 1u32)
+        if !node(parsed, id).kind.is(NodeKind.ModuleBody) { throw unsupported(item.span) }
+        present(id)
+    } else {
+        if count != name_offset + 1u32 { throw unsupported(item.span) }
+        none
+    }
+    let identifier = node(parsed, child(parsed, item, name_offset))
+    if !identifier.kind.is(NodeKind.Name) { throw unsupported(item.span) }
+    ModuleDeclaration(try name(bytes, parsed, identifier), item.span, visibility, body)
+}
+
+pub fn imported_module_candidates(read sources: List<SourceModule>, owner: usize): List<(usize, List<u8>, Span)> {
+    let source = source_file(sources, owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    var result = List<(usize, List<u8>, Span)>()
+    for declaration in sources[owner].items.as_slice() {
+        let item = node(parsed, declaration.id)
+        if !item.kind.is(NodeKind.Import) { continue }
+        let first = node(parsed, child(parsed, item, declaration.offset))
+        let offset = declaration.offset + (first.kind.is(NodeKind.Visibility) as u32)
+        if item.children.end - item.children.begin <= offset { continue }
+        let path = node(parsed, child(parsed, item, offset))
+        if !path.kind.is(NodeKind.ImportPath) || path.children.begin == path.children.end { continue }
+        var target = owner
+        var pos = 0u32
+        let path_len = path.children.end - path.children.begin
+        while pos < path_len {
+            let seg = node(parsed, child(parsed, path, pos))
+            let success(spelling) = take capture name(bytes, parsed, seg) else { break }
+            let word = spelling.as_slice()
+            if word == b"self" {
+                pos += 1u32
+                continue
+            }
+            if word == b"super" {
+                let present(parent) = sources[target].parent else { break }
+                target = parent
+                pos += 1u32
+                continue
+            }
+            if word == b"core" || word == b"alloc" || word == b"std" { break }
+            result.push((target, take spelling, seg.span))
+            break
+        }
+    }
+    result
+}
+
+pub fn module_declarations(read sources: List<SourceModule>, owner: usize): List<ModuleDeclaration> throws CheckError {
+    let source = source_file(sources, owner)
+    var result = List<ModuleDeclaration>()
+    for declaration in sources[owner].items.as_slice() {
+        let item = node(source.syntax, declaration.id)
+        if item.kind.is(NodeKind.ModuleDeclaration) {
+            let nested = try module_declaration(source, item, declaration.offset)
+            if let ModuleVisibility.Parent = nested.visibility, sources[owner].parent.is_none() {
+                throw CheckError(CheckPhase.Name, nested.span, "'pub parent' needs a parent module; the package root has none")
+            }
+            result.push(take nested)
+        }
+    }
+    result
+}
+
+pub fn refresh_inline_items(mut sources: List<SourceModule>, file: usize, read features: List<String>,
+    debug_assertions: bool): Unit throws CheckError {
+    var pending = List<usize>()
+    let root = file
+    pending.push(root)
+    while let present(owner) = pending.pop() {
+        let declarations = try module_declarations(sources, owner)
+        for declaration in take declarations {
+            let present(body) = declaration.body else { continue }
+            let present(link) = declared_module(sources, owner, declaration.name) else { throw unsupported(declaration.span) }
+            if sources[link.index].file != file { throw unsupported(declaration.span) }
+            let source = source_file(sources, file)
+            let items = try active_items(source.bytes.as_slice(), source.syntax, features, debug_assertions, present(body))
+            sources[link.index].items = take items
+            pending.push(link.index)
+        }
+    }
+}
+
+pub fn library_references(read source: SourceFile, read items: List<ActiveItem>): List<(LibraryRoot, Span)> {
+    let bytes = source.bytes.as_slice()
+    let parsed = read source.syntax
+    var references = List<(LibraryRoot, Span)>()
+    var seen = 0u32
+    for declaration in items.as_slice() {
+        let item = node(parsed, declaration.id)
+        if item.kind.is(NodeKind.MacroDefinition) || item.kind.is(NodeKind.ModuleDeclaration) { continue }
+        if item.kind.is(NodeKind.Import) {
+            let first = node(parsed, child(parsed, item, declaration.offset))
+            let offset = declaration.offset + if first.kind.is(NodeKind.Visibility) { 1u32 } else { 0u32 }
+            let path = node(parsed, child(parsed, item, offset))
+            if !path.kind.is(NodeKind.ImportPath) { continue }
+            let head = node(parsed, child(parsed, path, 0))
+            let token = parsed.tokens[head.tokens.begin as usize]
+            if let present(root) = token_library_root(bytes, token.kind, token.span) {
+                let bit = 1u32 << (root as u32)
+                if (seen & bit) == 0u32 { references.push((root, head.span)); seen |= bit }
+            }
+            continue
+        }
+        let start = if declaration.offset == 0u32 { item.tokens.begin }
+            else { node(parsed, child(parsed, item, declaration.offset - 1u32)).tokens.end }
+        var previous: LibraryRoot? = none
+        var previous_span = item.span
+        var dotted = false
+        for index in start..item.tokens.end {
+            let token = parsed.tokens[index as usize]
+            if token.kind.is(Kind.Space) || token.kind.is(Kind.Comment) || token.kind.is(Kind.Newline) { continue }
+            let dot = token.kind.is(Kind.Symbol) && read bytes[token.span.begin as usize..token.span.end as usize] == b"."
+            if dot {
+                if let present(root) = previous {
+                    let bit = 1u32 << (root as u32)
+                    if (seen & bit) == 0u32 { references.push((root, previous_span)); seen |= bit }
+                }
+            }
+            previous = if dotted { none } else { token_library_root(bytes, token.kind, token.span) }
+            previous_span = token.span
+            dotted = dot
+        }
+    }
+    references
+}
+
+fn token_library_root(read bytes: [u8], kind: Kind, span: Span): LibraryRoot? {
+    if kind.is(Kind.Word) {
+        library_root(read bytes[span.begin as usize..span.end as usize])
+    } else if kind.is(Kind.QuotedWord) {
+        library_root(read bytes[span.begin as usize + 1usize..span.end as usize - 1usize])
+    } else { none }
+}

@@ -438,7 +438,8 @@ Imports discover supporting modules from `name.mt` or `name/module.mt`, relative
 to the importing module, without a separate file of `pub module` declarations.
 Matching both source forms is an ambiguity error. Intermediate directories can
 group modules without their own entry file. Existing explicit module declarations
-remain available; visibility and public reexports still control the package API.
+take precedence over import discovery regardless of sibling declaration order.
+Visibility and public reexports still control the package API.
 
 Locks contain the root followed by packages in deterministic identity order,
 with exact versions, source/commit identities, checksums, features and dependency
@@ -635,6 +636,15 @@ names are fully qualified, such as `network.connect`. `@ignore` /
 `@should_panic("text")` passes only when the test panics (exit status 101) or
 aborts with SIGABRT; unrelated signals do not satisfy the panic expectation.
 The text, when given, must occur in its captured output.
+
+For package unit tests, `tests/unit/tests.mt` is loaded as the private `tests`
+child of the selected entry. `tests/unit/<module path>/tests.mt` is loaded as
+the private `tests` child of an existing module, so tests can use `super` to
+access that module's private items. No source declaration is required; an
+existing child named `tests` conflicts with the dedicated test file. Unit test
+files are not loaded by ordinary builds or checks, by doctest-only runs, or
+from dependency packages.
+
 The user's root `main` is not the entry of a test build and need not exist; the
 compiler generates the entry. Each test runs in its own process of the same
 executable (a hidden selector argument), `--jobs N` of them at a time
@@ -843,7 +853,7 @@ For LLDB, import `tools/debug/mettle_lldb.py` with
 best-effort summaries for native `List`, slices, erased views, `String`, text
 views, optionals, outcomes and coroutine states; text reads are capped at 256
 bytes. Summaries do not execute program code and report unavailable data rather
-than guessing. `tests/packages.py::debugger_workflow` builds a `-g` executable,
+than guessing. `tests/driver_cases.py::debugger_workflow` builds a `-g` executable,
 imports these summaries into batch LLDB, and checks source breakpoints,
 parameters/locals, list and slice lengths, a tagged variant, an erased view and
 a suspended coroutine state. It prints a clear skip if LLDB is unavailable.

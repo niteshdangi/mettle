@@ -1,0 +1,602 @@
+import alloc.hash_map.Map;
+import alloc.vec.List;
+import core.iter.Iterator;
+import mettle_foundation.Span;
+import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
+import mettle_types.{ DataType, Pointee, ProductId };
+import super.loans.{ LoanMode, PlacePath };
+import super.super.{ Binding, Body, CellSource, CheckError, CheckPhase, CheckedPlace, ConstantType, Context, Fact, Local, MutArgument,
+    NominalType, SourceFile, ValueType, child, integer_magnitude, name, node, place_key, source_file, unsupported, value_field_type };
+import super.super.types.nominal_types.signature_type;
+import super.super.generics.generic_bodies.require_call_safety;
+import super.super.resolution.name_lookup.{ constant_target, inside_module, module_target, visible_nominal };
+import super.super.resolution.intrinsics.{ macro_reference_scope, operator_span };
+import super.body_checking.expression;
+
+internal fn require_borrow_field(value: ValueType, span: Span): Unit throws CheckError {
+    match value {
+        ValueType.Concrete(scalar) => { if !scalar.has_scalar_storage() { throw unsupported(span) } },
+        ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) => {},
+        ValueType.Enumeration(_) | ValueType.Optional(_) | ValueType.Outcome(_) | ValueType.Array(_) => {},
+        ValueType.Callable(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) | ValueType.StaticBytes => {},
+        ValueType.BorrowedBytes | ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) => {},
+        ValueType.BorrowedProducts(_) | ValueType.TrackedSlice(_, _) | ValueType.MutableBytes(_) => {},
+        _ => { throw unsupported(span) }
+    }
+}
+
+internal fn product_field_index<region r>(read context: Context<region r>, product: ProductId, field: SyntaxNode): usize throws CheckError {
+    let parsed = read context.source.syntax
+    let identifier = node(parsed, child(parsed, field, 1u32))
+    let fields = read context.layouts[product.module_index][product.index].fields
+    let bytes = context.source.bytes.as_slice()
+    if context.declarations[product.module_index].products[product.index].members.kind.is(NodeKind.TypeTuple) ||
+        context.declarations[product.module_index].products[product.index].members.kind.is(NodeKind.Tuple) {
+        let spelling = read bytes[identifier.span.begin as usize..identifier.span.end as usize]
+        for digit in spelling {
+            if digit < b'0' || digit > b'9' {
+                throw CheckError(CheckPhase.Type, identifier.span, "tuple field selector must be an unsuffixed decimal index")
+            }
+        }
+        let (_, index) = try integer_magnitude(spelling, identifier.span)
+        if index >= fields.len() as u128 {
+            throw CheckError(CheckPhase.Type, identifier.span, "tuple field index is out of range")
+        }
+        return index as usize
+    }
+    let spelling = try name(bytes, parsed, identifier)
+    let scope = if let present(definition) = macro_reference_scope(context.source, identifier.span.begin) {
+        definition
+    } else { context.owner.module_index }
+    for index in 0usize..fields.len() {
+        let member = read fields[index]
+        if member.name != spelling { continue }
+        if !member.exported && !inside_module(context.sources, scope, product.module_index) {
+            throw CheckError(CheckPhase.Name, identifier.span, "product field is private")
+        }
+        return index
+    }
+    throw CheckError(CheckPhase.Name, identifier.span, "unknown product field")
+}
+
+internal fn product_field<region r>(read context: Context<region r>, product: ProductId, field: SyntaxNode): (usize, ValueType) throws CheckError {
+    let index = try product_field_index(context, product, field)
+    let member = context.layouts[product.module_index][product.index].fields[index].field_type
+    (index, try value_field_type(member, field.span))
+}
+
+internal fn constructor_field<region r>(read context: Context<region r>, read body: Body,
+    item: SyntaxNode): (ProductId, usize, ValueType)? throws CheckError {
+    if body.required_constant || !item.kind.is(NodeKind.Field) { return none }
+    let signature = read context.declarations[context.owner.module_index].functions[context.owner.index]
+    if signature.result_source.is_present() { return none }
+    let DataType.ProductPlace(product) = signature.result else { return none }
+    let parsed = read context.source.syntax
+    let base = node(parsed, ungroup(parsed, child(parsed, item, 0u32)))
+    if !base.kind.is(NodeKind.Name) { return none }
+    let spelling = try name(context.source.bytes.as_slice(), parsed, base)
+    if spelling.as_slice() != b"self" || context.resolve(body, spelling).is_present() { return none }
+    let (member, value) = try product_field(context, product, item)
+    present((product, member, value))
+}
+
+internal fn checked_place<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
+    enum_place: bool = false): CheckedPlace? throws CheckError {
+    let parsed = read context.source.syntax
+    var steps = List<NodeId>()
+    var cursor = id
+    var item = node(parsed, cursor)
+    while item.kind.is(NodeKind.Field) || item.kind.is(NodeKind.Group) {
+        steps.push(cursor)
+        cursor = child(parsed, item, 0u32)
+        item = node(parsed, cursor)
+    }
+    if !item.kind.is(NodeKind.Name) { return none }
+    let spelling = try name(context.source.bytes.as_slice(), parsed, item)
+    let present(found) = context.resolve(body, spelling) else { return none }
+    if let Binding.DirectCallbackParameter(_) | Binding.OptionalCellParameter(_, _) = found.binding { throw unsupported(item.span) }
+    if context.format_parameter(found.binding) {
+        if steps.is_empty() { return none }
+        throw CheckError(CheckPhase.Type, item.span, "a 'format' parameter can only be forwarded to another 'format' parameter or used as a method receiver")
+    }
+    let present(root) = place_key(found.binding) else { return none }
+    let read_only = if !found.writable, let present(ValueType.ReadProduct(_)) = found.scalar { true }
+    else if root.parameter {
+        let fn_params = read context.declarations[context.owner.module_index].functions[context.owner.index].parameters
+        if root.index >= fn_params.len() { return none }
+        let parameter = fn_params[root.index]
+        if let DataType.ProductPlace(_) = parameter { false }
+        else { parameter.is_read_place() || parameter.is_receiver_borrow() || context.owns_value(found.scalar) ||
+            (if let DataType.ReadAtomicPointer(_) = parameter { true } else { false }) }
+    } else if let present(ValueType.Product(id)) = found.scalar,
+        context.declarations[id.module_index].constructors.contains_key(id.index) { false }
+    else { !found.writable && context.owns_value(found.scalar) }
+    var path = PlacePath(root, List<usize>())
+    var target = found
+    body.record(cursor, Fact(target.scalar, present(target.binding), none))
+    while let present(step) = steps.pop() {
+        let projection = node(parsed, step)
+        if projection.kind.is(NodeKind.Group) {
+            body.record(step, Fact(target.scalar, none, none))
+            continue
+        }
+        if let present(ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.ExclusiveByteDescriptor(_, _)) = target.scalar {
+            return none
+        }
+        if let present(sc) = target.scalar, sc.is_text() { return none }
+        let value = target.scalar
+        let owner = match take value {
+            present(ValueType.Product(owner)) => owner,
+            present(ValueType.ReadProduct(owner)) => owner,
+            present(ValueType.Pointer(thin)) => {
+                let Pointee.Product(owner) = thin.pointee else { throw unsupported(projection.span) }
+                owner
+            },
+            _ => throw unsupported(projection.span)
+        }
+        let (index, value) = try product_field(context, owner, projection)
+        let member = index
+        path.fields.push(member)
+        let static_bytes = if let ValueType.StaticBytes = value { true } else { false }
+        let place_eligible = match value {
+            ValueType.Product(_) | ValueType.Array(_) | ValueType.Outcome(_) => true,
+            ValueType.Enumeration(id) => (enum_place && read_only) || !context.declarations[id.module_index].enumerations[id.index].copyable,
+            ValueType.Concrete(scalar) => scalar.has_scalar_storage(),
+            _ => false
+        }
+        let binding = if (target.writable || read_only) &&
+            (if let ValueType.Callable(_) | ValueType.Pointer(_) = value { true }
+             else { !place_eligible && !context.owns_value(present(value)) }) {
+            Binding.LoadField(owner, index)
+        } else if (target.writable || read_only || context.declarations[owner.module_index].constructors.contains_key(owner.index)) &&
+            place_eligible && !(read_only && static_bytes) {
+            Binding.ProjectPlace(owner, index)
+        } else { Binding.Project(owner, index) }
+        target = Local(present(value), binding, target.writable)
+        body.record(step, Fact(target.scalar, present(target.binding), none))
+    }
+    present(CheckedPlace(take path, target, read_only))
+}
+
+internal fn field_value_base<region r>(read context: Context<region r>, read body: Body, base: SyntaxNode): bool throws CheckError {
+    let parsed = read context.source.syntax
+    var root = base
+    while root.kind.is(NodeKind.Field) { root = node(parsed, child(parsed, root, 0u32)) }
+    if root.kind.is(NodeKind.GenericApply) {
+        let head = node(parsed, child(parsed, root, 0u32))
+        var m_idx = context.owner.module_index
+        var id_node = head
+        var ok = true
+        if head.kind.is(NodeKind.Field) {
+            match capture module_target(context, body, node(parsed, child(parsed, head, 0u32)), head.span) {
+                success(m) => { m_idx = m; id_node = node(parsed, child(parsed, head, 1u32)) },
+                failure(_) => { ok = false }
+            }
+        } else if !head.kind.is(NodeKind.Name) { ok = false }
+        if ok, let success(sp) = take capture name(context.source.bytes.as_slice(), parsed, id_node),
+            let success(present(NominalType.Product(_) | NominalType.Enumeration(_))) = capture visible_nominal(context, m_idx, sp, head.span) {
+            return false
+        }
+        return true
+    }
+    if !root.kind.is(NodeKind.Name) { return true }
+    let spelling = try name(context.source.bytes.as_slice(), parsed, root)
+    if context.resolve(body, spelling).is_present() { return true }
+    (try constant_target(context, context.owner.module_index, spelling, root.span)).is_present()
+}
+
+internal fn loan_place(mut body: Body, read found: CheckedPlace, id: NodeId, operand: NodeId,
+    span: Span, reachable: bool, mode: LoanMode, address: bool = true): Unit throws CheckError {
+    let read_only = if let LoanMode.Shared = mode { true } else { false }
+    if !read_only && !found.target.writable {
+        if found.read_only { throw CheckError(CheckPhase.Ownership, span, "selected mutable receiver is behind a read view") }
+        throw CheckError(CheckPhase.Ownership, span, "mut view requires a mutable place")
+    }
+    let root = found.path.root
+    try body.check_unloaned(root, found.path.fields.as_slice(), span, reachable, mode)
+    if !address {
+        if reachable { body.exclusive_loans.acquire(found.path, mode) }
+        return
+    }
+    if !root.parameter {
+        if !found.read_only && !body.receiver_loan_locals.contains(root.index) {
+            let _ = body.addressed_locals.insert(root.index)
+        }
+    }
+    else if read_only && !found.target.writable && !found.read_only { let _ = body.addressed_parameters.insert(root.index) }
+    let argument = match found.target.binding {
+        Binding.Local(index) => MutArgument.Local(index, span),
+        Binding.Parameter(index) => MutArgument.Parameter(index),
+        Binding.ProjectPlace(_, _) | Binding.Project(_, _) | Binding.LoadField(_, _) => MutArgument.Projected(operand),
+        _ => { throw unsupported(span) }
+    }
+    if reachable { body.exclusive_loans.acquire(found.path, mode) }
+    let _ = body.mutable_arguments.insert(id.index, argument)
+}
+
+internal fn ungroup(read parsed: Parsed, id: NodeId): NodeId {
+    var cursor = id
+    while node(parsed, cursor).kind.is(NodeKind.Group) { cursor = child(parsed, node(parsed, cursor), 0u32) }
+    cursor
+}
+
+internal fn cell_payload<region r>(read context: Context<region r>, owner: usize, id: NodeId): ProductId throws CheckError {
+    let annotation = node(source_file(context.sources, owner).syntax, id)
+    let mounts = read context.package_mounts[context.sources[owner].package_index]
+    let DataType.Product(payload) = try signature_type(context.sources, context.declarations, context.layouts,
+        mounts, context.libraries, owner, annotation, true, false, false, true) else { throw unsupported(annotation.span) }
+    if context.declarations[payload.module_index].products[payload.index].copyable { throw unsupported(annotation.span) }
+    payload
+}
+
+internal fn optional_cell_source<region r>(read context: Context<region r>, read body: Body, item: SyntaxNode): (CellSource, ProductId)? throws CheckError {
+    if !item.kind.is(NodeKind.Name) { return none }
+    let identifier = try name(context.source.bytes.as_slice(), context.source.syntax, item)
+    let owner = context.owner.module_index
+    if let present(found) = context.resolve(body, identifier) {
+        if let Binding.OptionalCellParameter(index, payload) = found.binding {
+            return present((CellSource.Parameter(index), payload))
+        }
+        return none
+    }
+    let present(index) = try constant_target(context, owner, identifier, item.span) else { return none }
+    let declaration = context.constants[index]
+    let ConstantType.StaticOptionalCell(payload, storage) = declaration.ty else { return none }
+    present((CellSource.Static(storage), try cell_payload(context, declaration.module_index, payload)))
+}
+
+internal fn optional_cell_access(read source: SourceFile, id: NodeId): (SyntaxNode, SyntaxNode)? throws CheckError {
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let deref = node(parsed, ungroup(parsed, id))
+    if !deref.kind.is(NodeKind.Unary) { return none }
+    let op = try operator_span(parsed, deref)
+    if read bytes[op.begin as usize..op.end as usize] != b"*" { return none }
+    let call = node(parsed, ungroup(parsed, child(parsed, deref, 0u32)))
+    if !call.kind.is(NodeKind.Call) { return none }
+    let callee = node(parsed, child(parsed, call, 0u32))
+    if !callee.kind.is(NodeKind.Field) { return none }
+    let receiver_node = node(parsed, ungroup(parsed, child(parsed, callee, 0u32)))
+    if !receiver_node.kind.is(NodeKind.Name) { return none }
+    let member = try name(bytes, parsed, node(parsed, child(parsed, callee, 1u32)))
+    if member.as_slice() != b"get" { return none }
+    let arguments = node(parsed, child(parsed, call, 1u32))
+    present((receiver_node, arguments))
+}
+
+internal fn validate_cell_access(span: Span, arguments: SyntaxNode, unsafe_context: bool): Unit throws CheckError {
+    try require_call_safety(true, unsafe_context, span)
+    if arguments.children.begin != arguments.children.end {
+        throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+    }
+}
+
+internal fn optional_cell_deref<region r>(read context: Context<region r>, read body: Body, id: NodeId,
+    unsafe_context: bool): (CellSource, ProductId)? throws CheckError {
+    let present((base, arguments)) = try optional_cell_access(context.source, id) else { return none }
+    let present(place) = try optional_cell_source(context, body, base) else { return none }
+    let parsed = read context.source.syntax
+    try validate_cell_access(node(parsed, ungroup(parsed, id)).span, arguments, unsafe_context)
+    present(place)
+}
+
+internal fn optional_cell_read(read source: SourceFile, id: NodeId, unsafe_access: bool): (NodeId, bool, bool)? throws CheckError {
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    var expression = node(parsed, ungroup(parsed, id))
+    var unsafe_context = unsafe_access
+    var discarded = false
+    if expression.kind.is(NodeKind.Unsafe) {
+        let block = node(parsed, child(parsed, expression, 0u32))
+        if block.children.end - block.children.begin != 1u32 { return none }
+        let statement = child(parsed, block, 0u32)
+        discarded = node(parsed, statement).semicolon
+        expression = node(parsed, ungroup(parsed, statement))
+        unsafe_context = true
+    }
+    if !expression.kind.is(NodeKind.Unary) { return none }
+    let operator = try operator_span(parsed, expression)
+    if read bytes[operator.begin as usize..operator.end as usize] != b"read" { return none }
+    present((child(parsed, expression, 0u32), unsafe_context, discarded))
+}
+
+internal fn optional_cell_match<region r>(read context: Context<region r>, read body: Body,
+    id: NodeId): (CellSource, ProductId)? throws CheckError {
+    let present((operand, unsafe_context, discarded)) = try optional_cell_read(context.source, id, body.unsafe_context) else {
+        return none
+    }
+    let result = try optional_cell_deref(context, body, operand, unsafe_context)
+    if discarded && result.is_present() {
+        throw CheckError(CheckPhase.Type, node(context.source.syntax, id).span, "optional patterns require an optional scrutinee")
+    }
+    result
+}
+
+internal fn place_is_borrowed<region r>(read context: Context<region r>, read body: Body,
+    id: NodeId, read place: CheckedPlace): bool throws CheckError {
+    if place.path.root.parameter {
+        let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[place.path.root.index]
+        return parameter.stored_type().is_present()
+    }
+    let parsed = read context.source.syntax
+    var cursor = id
+    while node(parsed, cursor).kind.is(NodeKind.Field) || node(parsed, cursor).kind.is(NodeKind.Group) {
+        cursor = child(parsed, node(parsed, cursor), 0u32)
+    }
+    if node(parsed, cursor).kind.is(NodeKind.Name),
+        let present(entry) = context.resolve(body, try name(context.source.bytes.as_slice(), parsed, node(parsed, cursor))),
+        let present(ValueType.ReadProduct(_)) = entry.scalar { return true }
+    false
+}
+
+internal fn owned_tuple_field_place<region r>(read context: Context<region r>, read body: Body,
+    id: NodeId, read place: CheckedPlace): usize? throws CheckError {
+    if place.path.fields.len() != 1usize { return none }
+    let parsed = read context.source.syntax
+    let item = node(parsed, ungroup(parsed, id))
+    if !item.kind.is(NodeKind.Field) { return none }
+    let base = node(parsed, ungroup(parsed, child(parsed, item, 0u32)))
+    if !base.kind.is(NodeKind.Name) { return none }
+    let spelling = try name(context.source.bytes.as_slice(), parsed, base)
+    let present(entry) = context.resolve(body, spelling) else { return none }
+    let present(ValueType.Product(product)) = entry.scalar else { return none }
+    let header = read context.declarations[product.module_index].products[product.index]
+    if !header.members.kind.is(NodeKind.TypeTuple) || header.copyable { return none }
+    present(place.path.fields[0usize])
+}
+
+internal fn take_owned_place<region r>(read context: Context<region r>, mut body: Body,
+    operand: NodeId, result: NodeId, reachable: bool, track_initialization: bool = false): ValueType? throws CheckError {
+    let parsed = read context.source.syntax
+    let source = node(parsed, ungroup(parsed, operand))
+    if body.required_constant || (!source.kind.is(NodeKind.Name) && !source.kind.is(NodeKind.Field)) { return none }
+    let present(place) = try checked_place(context, mut body, operand) else {
+        if source.kind.is(NodeKind.Name) {
+            let spelling = try name(context.source.bytes.as_slice(), parsed, source)
+            if let present(index) = try constant_target(context, context.owner.module_index, spelling, source.span),
+                let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) = context.constants[index].ty {
+                throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of static storage")
+            }
+        }
+        return none
+    }
+    if source.kind.is(NodeKind.Field) {
+        let present(member) = try owned_tuple_field_place(context, body, operand, place) else { return none }
+        let owned = context.owns_value(place.target.scalar)
+        if !owned {
+            let present(ValueType.Outcome(_)) = place.target.scalar else { return none }
+        }
+        let key = place.path.root
+        if try place_is_borrowed(context, body, operand, place) {
+            throw CheckError(CheckPhase.Ownership, source.span, "cannot move from a borrowed place")
+        }
+        let _ = body.taken_places.insert((key.parameter, key.index))
+        try body.check_unloaned(key, place.path.fields.as_slice(), source.span, reachable, LoanMode.Exclusive)
+        body.record(result, Fact(place.target.scalar, present(Binding.TakeTupleField(key.parameter, key.index, member)), none))
+        return place.target.scalar
+    }
+    if let present(ValueType.AtomicPlace(_)) = place.target.scalar {
+        throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of borrowed atomic storage")
+    }
+    if let present(ValueType.ReadProduct(_)) = place.target.scalar {
+        throw CheckError(CheckPhase.Ownership, source.span, "cannot move from a borrowed place")
+    }
+    let key = place.path.root
+    let owned = context.owns_value(place.target.scalar)
+    if owned {
+        if key.parameter {
+            let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[key.index]
+            if parameter.stored_type().is_present() {
+                throw CheckError(CheckPhase.Ownership, source.span, "cannot move from a borrowed place")
+            }
+        }
+    } else {
+        let present(ValueType.Outcome(_)) = place.target.scalar else { return none }
+        if place.read_only {
+            throw CheckError(CheckPhase.Ownership, source.span, "cannot move from a readonly place")
+        }
+    }
+    if track_initialization || !owned {
+        let _ = body.taken_places.insert((key.parameter, key.index))
+    }
+    try body.check_unloaned(key, place.path.fields.as_slice(), source.span, reachable, LoanMode.Exclusive)
+    body.record(result, Fact(place.target.scalar, present(Binding.TakeOwned(key.parameter, key.index)), none))
+    place.target.scalar
+}
+
+internal fn checked_fact(read body: Body, id: NodeId): Fact? {
+    let index = id.index as usize - body.first
+    body.expressions[index]
+}
+
+internal fn consuming_operand<region r>(read context: Context<region r>, mut body: Body, operand: NodeId,
+    reachable: bool, expected: ValueType?): ValueType? throws CheckError {
+    let parsed = read context.source.syntax
+    let item = node(parsed, ungroup(parsed, operand))
+    if item.kind.is(NodeKind.Name),
+        let present(place) = context.resolve(body, try name(context.source.bytes.as_slice(), parsed, item)),
+        context.owns_value(place.scalar) {
+        return try take_owned_place(context, mut body, operand, operand, reachable, true)
+    }
+    try expression(context, mut body, operand, reachable, false, false, expected)
+}
+
+internal fn receiver_loan_initializer(read bytes: [u8], read parsed: Parsed, statement: SyntaxNode): NodeId? throws CheckError {
+    if !statement.kind.is(NodeKind.Binding) || statement.children.end - statement.children.begin != 2u32 ||
+        !node(parsed, child(parsed, statement, 0u32)).kind.is(NodeKind.Name) { return none }
+    let operand = ungroup(parsed, child(parsed, statement, 1u32))
+    let call = node(parsed, operand)
+    if !call.kind.is(NodeKind.Call) || !node(parsed, child(parsed, call, 0u32)).kind.is(NodeKind.Projection) { return none }
+    let operator = try operator_span(parsed, statement)
+    if read bytes[operator.begin as usize..operator.end as usize] == b"var" { present(operand) } else { none }
+}
+
+internal fn receiver_loan_uses(read bytes: [u8], read parsed: Parsed, block: SyntaxNode): Map<List<u8>, u32> {
+    var uses = Map<List<u8>, u32>()
+    var first = child(parsed, block, 0u32)
+    while node(parsed, first).children.begin != node(parsed, first).children.end {
+        first = child(parsed, node(parsed, first), 0u32)
+    }
+    var begin = first.index
+    for position in block.children.begin..block.children.end {
+        let statement = parsed.children[position as usize].index
+        for index in begin..(statement + 1u32) {
+            let item = parsed.nodes[index as usize]
+            if !item.kind.is(NodeKind.Name) { continue }
+            let present(identifier) = parsed.tokens[item.tokens.begin as usize].identifier(bytes) else { continue }
+            let last = statement
+            let _ = uses.insert(take identifier, last)
+        }
+        begin = statement + 1u32
+    }
+    take uses
+}
+
+internal fn cell_result_match(read parsed: Parsed, id: NodeId): NodeId? {
+    var cursor = id
+    loop {
+        let item = node(parsed, cursor)
+        if item.semicolon { return none }
+        if item.kind.is(NodeKind.Match) { return present(cursor) }
+        if item.kind.is(NodeKind.Group) || item.kind.is(NodeKind.Unsafe) {
+            cursor = child(parsed, item, 0u32)
+        } else if item.kind.is(NodeKind.Block) && item.children.begin != item.children.end {
+            cursor = parsed.children[(item.children.end - 1u32) as usize]
+        } else { return none }
+    }
+}
+
+internal fn require_cell_result_source(read parsed: Parsed, read body: Body, id: NodeId, source: usize): Unit throws CheckError {
+    var cursor = id
+    loop {
+        let item = node(parsed, cursor)
+        if item.kind.is(NodeKind.Match), let present(tail) = body.cell_return_match, tail.index == cursor.index,
+            let present(scrutinee) = checked_fact(body, child(parsed, item, 0u32)),
+            let present(Binding.ReadOptionalCell(CellSource.Parameter(index), _)) = scrutinee.binding, index == source {
+            return
+        }
+        if let present(fact) = checked_fact(body, cursor) {
+            if let present(Binding.Local(index)) = fact.binding,
+                let present(origin) = body.cell_arm_sources.get(index), *origin == source { return }
+            if let present(Binding.BorrowReceiver(operand)) = fact.binding {
+                cursor = operand
+                continue
+            }
+        }
+        if item.kind.is(NodeKind.Group) || item.kind.is(NodeKind.Unsafe) {
+            cursor = child(parsed, item, 0u32)
+        } else if item.kind.is(NodeKind.Block) && item.children.begin != item.children.end {
+            cursor = parsed.children[(item.children.end - 1u32) as usize]
+        } else { break }
+    }
+    throw CheckError(CheckPhase.Region, node(parsed, id).span, "returned cell payload must come from the declared input source")
+}
+
+internal fn require_byte_result_source<region r>(read context: Context<region r>, read body: Body, id: NodeId,
+    source: usize?): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    let from_self = source.is_none()
+    let expected = source.or(0usize)
+    var cursor = id
+    loop {
+        let item = node(parsed, cursor)
+        if let present(fact) = checked_fact(body, cursor) {
+            match fact.binding {
+                present(Binding.ByteReborrow(_, _, source)) => {
+                    if !from_self && source == present(expected) { return }
+                    break
+                },
+                present(Binding.BorrowReceiver(operand)) => {
+                    cursor = operand
+                    continue
+                },
+                present(Binding.Function(target)) => {
+                    let signature = read context.declarations[target.module_index].functions[target.index]
+                    let callee = node(parsed, child(parsed, item, 0u32))
+                    let arguments = node(parsed, child(parsed, item, 1u32))
+                    let arg_count = (arguments.children.end - arguments.children.begin) as usize
+                    let is_method = callee.kind.is(NodeKind.Field) && signature.parameters.len() == arg_count + 1usize
+                    if let present(source) = signature.result_source {
+                        if is_method && source == 0usize {
+                            cursor = child(parsed, callee, 0u32)
+                        } else if is_method && source - 1usize < arg_count {
+                            cursor = child(parsed, arguments, (source - 1usize) as u32)
+                        } else if !is_method && source < arg_count {
+                            cursor = child(parsed, arguments, source as u32)
+                        } else { break }
+                    } else if is_method {
+                        cursor = child(parsed, callee, 0u32)
+                    } else if arg_count > 0usize {
+                        cursor = child(parsed, arguments, 0u32)
+                    } else { break }
+                    continue
+                },
+                present(Binding.Local(_)) => {
+                    return
+                },
+                present(Binding.Ext(_, _, a, _, _)) => {
+                    if a.index != 0u32 {
+                        cursor = a
+                        continue
+                    }
+                },
+                present(Binding.TextBytes(operand)) => {
+                    cursor = operand
+                    continue
+                },
+                present(Binding.Project(_, _)) | present(Binding.SliceRange(_, _, _)) => {
+                    cursor = child(parsed, item, 0u32)
+                    continue
+                },
+                present(Binding.Parameter(index)) => {
+                    if index == expected { return }
+                    break
+                },
+                _ => {}
+            }
+        }
+        if item.kind.is(NodeKind.Group) || item.kind.is(NodeKind.Unsafe) {
+            cursor = child(parsed, item, 0u32)
+        } else if item.kind.is(NodeKind.Block) && item.children.begin != item.children.end {
+            cursor = parsed.children[(item.children.end - 1u32) as usize]
+        } else if item.kind.is(NodeKind.Match) {
+            for pos in (item.children.begin + 1u32)..item.children.end {
+                let arm = node(parsed, parsed.children[pos as usize])
+                if arm.children.end - arm.children.begin >= 2u32 {
+                    let branch = child(parsed, arm, arm.children.end - arm.children.begin - 1u32)
+                    if let present(fact) = checked_fact(body, branch), fact.scalar.is_present() {
+                        try require_byte_result_source(context, body, branch, present(expected))
+                    }
+                }
+            }
+            return
+        } else if item.kind.is(NodeKind.If) {
+            let cons = child(parsed, item, 1u32)
+            if let present(fact) = checked_fact(body, cons), fact.scalar.is_present() {
+                try require_byte_result_source(context, body, cons, present(expected))
+            }
+            if item.children.end - item.children.begin == 3u32 {
+                let alt = child(parsed, item, 2u32)
+                if let present(fact) = checked_fact(body, alt), fact.scalar.is_present() {
+                    try require_byte_result_source(context, body, alt, present(expected))
+                }
+            }
+            return
+        } else if item.kind.is(NodeKind.Unary) {
+            cursor = child(parsed, item, 0u32)
+        } else if item.kind.is(NodeKind.Field) {
+            cursor = child(parsed, item, 0u32)
+        } else if item.kind.is(NodeKind.Call) {
+            let c = node(parsed, child(parsed, item, 0u32))
+            if c.kind.is(NodeKind.Field) { cursor = child(parsed, c, 0u32) }
+            else if item.children.end - item.children.begin >= 2u32 {
+                let args = node(parsed, child(parsed, item, 1u32))
+                if args.children.begin != args.children.end { cursor = child(parsed, args, 0u32) } else { break }
+            } else { break }
+        } else { break }
+    }
+    if from_self {
+        throw CheckError(CheckPhase.Ownership, node(parsed, cursor).span, "returned byte view must come from the receiver")
+    }
+    throw CheckError(CheckPhase.Region, node(parsed, cursor).span, "returned byte-tail view must come from the declared source")
+}

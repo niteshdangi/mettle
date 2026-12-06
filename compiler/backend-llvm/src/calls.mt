@@ -1,0 +1,337 @@
+import alloc.string.{ String, new }
+import alloc.vec.List
+import mettle_foundation.Span
+import mettle_ir.{ ArrayArgument, Block, Function, FunctionId, Program }
+import mettle_types.{ DataType, ProductId, Scalar }
+import super.{ CallerArguments, EmitError, append_data_type, append_format, append_function_result_type, append_native_parameters, append_product_to_fat_ptr, append_product_type, append_result_slot, append_result_type, append_value, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_to_fat_ptr_kind, slot_data_type, underlying_place_value, value_at }
+
+fn c_extension(scalar: Scalar): read Text from static {
+    let width = scalar.integer_width()
+    if scalar.is(Scalar.Bool) || ((width == 8u32 || width == 16u32) && !scalar.is_signed()) { "zeroext" }
+    else if width == 8u32 || width == 16u32 { "signext" }
+    else { "" }
+}
+
+pub parent fn append_c_result(mut out: String, read program: Program, value_type: DataType): Unit {
+    if let present(scalar) = value_type.scalar() {
+        let extension = c_extension(scalar)
+        if !extension.is_empty() { out.push_str(extension); out.push_str(" ") }
+    }
+    append_result_type(mut out, program, value_type)
+}
+
+pub parent fn append_c_parameter(mut out: String, read program: Program, value_type: DataType): Unit {
+    append_data_type(mut out, program, value_type)
+    if let present(scalar) = value_type.scalar() {
+        let extension = c_extension(scalar)
+        if !extension.is_empty() { out.push_str(" "); out.push_str(extension) }
+    }
+}
+
+pub parent fn append_c_symbol(mut out: String, read symbol: List<u8>): Unit {
+    out.push_str("@")
+    out.push_str(core.text.from_utf8(symbol.as_slice()).or_panic())
+}
+
+pub parent fn append_definition(mut out: String, read program: Program, id: FunctionId, read function: Function,
+    frame_body: bool): bool {
+    let owner = id.module_index
+    let index = id.index
+    if !frame_body, let present(symbol) = function.c_symbol.as_view() {
+        out.push_str("define ")
+        append_c_result(mut out, program, function.result)
+        out.push_str(" ")
+        append_c_symbol(mut out, symbol.name)
+        out.push_str("(")
+        return append_native_parameters(mut out, program, function, true)
+    }
+    out.push_str("define internal ")
+    append_function_result_type(mut out, program, function)
+    if frame_body { append_format(mut out, f" @mettle.body.{owner}.{index}(") }
+    else { append_format(mut out, f" @mettle.{owner}.{index}(") }
+    append_native_parameters(mut out, program, function)
+}
+
+fn append_c_formals(mut out: String, read program: Program, read function: Function, variadic: bool,
+    declaration: bool): Unit {
+    out.push_str("(")
+    var first = true
+    for parameter in function.parameters.as_slice() {
+        if parameter.is_scalar(Scalar.Unit) { continue }
+        if !first { out.push_str(", ") }
+        first = false
+        if declaration { append_c_parameter(mut out, program, parameter) }
+        else { append_data_type(mut out, program, parameter) }
+    }
+    if variadic {
+        if !first { out.push_str(", ") }
+        out.push_str("...")
+    }
+    out.push_str(")")
+}
+
+pub parent fn append_c_declaration(mut out: String, read program: Program, read function: Function, read symbol: mettle_types.CSymbol): Unit {
+    out.push_str("declare ")
+    append_c_result(mut out, program, function.result)
+    out.push_str(" ")
+    append_c_symbol(mut out, symbol.name)
+    append_c_formals(mut out, program, function, symbol.variadic, true)
+    if function.result.is_scalar(Scalar.Never) { out.push_str(" noreturn") }
+    out.push_str("\n")
+}
+
+pub parent fn append_product_array_type(mut out: String, count: usize, element: ProductId): Unit {
+    append_format(mut out, f"[{count} x ")
+    append_product_type(mut out, element)
+    out.push_str("]")
+}
+
+pub parent fn append_array_stores(mut out: String, read program: Program, read function: Function, read block: Block, block_id: usize, base: usize,
+    index: usize, position: usize, product: ProductId, read values: List<usize>): Unit {
+    let count = values.len()
+    let expected = DataType.Product(product)
+    for element in 0usize..count {
+        let slot = values[element]
+        let deref = needs_place_deref(program, function, block, expected, slot)
+        if deref {
+            append_format(mut out, f"  %item.deref.{index}.{position}.{element} = load ")
+            append_product_type(mut out, product)
+            out.push_str(", ptr ")
+            append_value(mut out, value_at(block, block_id, base, slot))
+            out.push('\n')
+        }
+        append_format(mut out, f"  %item.{index}.{position}.{element} = getelementptr ")
+        append_product_array_type(mut out, count, product)
+        append_format(mut out, f", ptr %array.{index}.{position}, i64 0, i64 {element}\n  store ")
+        append_product_type(mut out, product)
+        out.push_str(" ")
+        if deref { append_format(mut out, f"%item.deref.{index}.{position}.{element}") }
+        else { append_value(mut out, value_at(block, block_id, base, slot)) }
+        append_format(mut out, f", ptr %item.{index}.{position}.{element}\n")
+    }
+    append_format(mut out, f"  %array.ptr.{index}.{position} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %array.{index}.{position}, 0\n")
+}
+
+pub parent fn append_call<region r>(mut out: String, read program: Program, read caller: Function, read block: Block, block_id: usize,
+    base: usize, target: FunctionId, read arguments: List<usize>, result_index: usize?, span: Span,
+    tracking: bool, mut callers: CallerArguments<region r>, read arrays: List<ArrayArgument> = List<ArrayArgument>(),
+    read variadic: List<DataType> = List<DataType>()): Unit throws EmitError {
+    let present(callee) = lookup_function(program, target) else { return }
+    let call_index = if let present(index) = result_index { index } else { base + block.instructions.len() }
+    for array in arrays.as_slice() {
+        let position = array.position
+        let count = array.values.len()
+        append_array_stores(mut out, program, caller, block, block_id, base, call_index, position, array.element, array.values)
+        append_format(mut out, f"  %array.view.{call_index}.{position} = insertvalue {{ ptr, i64 }} %array.ptr.{call_index}.{position}, i64 {count}, 1\n")
+    }
+    var deref_positions = List<u8>()
+    var pre_array_index = 0usize
+    var pre_arg_index = 0usize
+    for position in 0usize..callee.parameters.len() {
+        let parameter = callee.parameters[position]
+        let is_arr = pre_array_index < arrays.len() && arrays[pre_array_index].position == position
+        if is_arr {
+            pre_array_index += 1usize
+            deref_positions.push(0u8)
+            continue
+        }
+        if pre_arg_index >= arguments.len() {
+            deref_positions.push(0u8)
+            continue
+        }
+        let slot = arguments[pre_arg_index]
+        pre_arg_index += 1usize
+        if needs_place_deref(program, caller, block, parameter, slot) {
+            append_format(mut out, f"  %call.deref.{block_id}.{call_index}.{position} = load ")
+            append_data_type(mut out, program, parameter)
+            out.push_str(", ptr ")
+            append_value(mut out, value_at(block, block_id, base, slot))
+            out.push('\n')
+            deref_positions.push(1u8)
+        } else if needs_place_spill(program, caller, block, parameter, slot) {
+            if underlying_place_value(program, caller, block, block_id, base, slot).is_present() {
+                deref_positions.push(2u8)
+            } else {
+                let actual_ty = slot_data_type(program, caller, block, slot)
+                append_format(mut out, f"  %call.spill.{block_id}.{call_index}.{position} = alloca ")
+                append_data_type(mut out, program, actual_ty)
+                out.push_str("\n  store ")
+                append_data_type(mut out, program, actual_ty)
+                out.push_str(" ")
+                append_value(mut out, value_at(block, block_id, base, slot))
+                append_format(mut out, f", ptr %call.spill.{block_id}.{call_index}.{position}\n")
+                deref_positions.push(3u8)
+            }
+        } else if let present(conv) = product_to_fat_ptr_kind(program, caller, block, parameter, slot) {
+            var tag = new()
+            append_format(mut tag, f"call.fat.{block_id}.{call_index}.{position}")
+            append_product_to_fat_ptr(mut out, program, conv, value_at(block, block_id, base, slot), tag.as_text())
+            deref_positions.push(4u8)
+        } else {
+            deref_positions.push(0u8)
+        }
+    }
+    let target_module = target.module_index
+    let target_function = target.index
+    let construction = callee.constructed_result()
+    for position in 0usize..variadic.len() {
+        if let DataType.Scalar(scalar) = variadic[position], scalar.integer_width() < 32u32, callee.parameters.len() + position < arguments.len() {
+            let opcode = if scalar.is_signed() { "sext" } else { "zext" }
+            let ty = llvm_type(scalar)
+            append_format(mut out, f"  %vararg.{block_id}.{call_index}.{position} = {opcode} {ty} ")
+            append_value(mut out, value_at(block, block_id, base, arguments[callee.parameters.len() + position]))
+            out.push_str(" to i32\n")
+        }
+    }
+    if result_index.is_present() && construction.is_none() &&
+        (callee.error.is_present() || !callee.result.is_scalar(Scalar.Unit)) {
+        append_format(mut out, f"  %v{call_index} = ")
+    } else if callee.error.is_present() {
+        append_format(mut out, f"  %invoke.{block_id} = ")
+    } else { out.push_str("  ") }
+    out.push_str("call ")
+    if let present(symbol) = callee.c_symbol.as_view() {
+        append_c_result(mut out, program, callee.result)
+        if symbol.variadic {
+            out.push_str(" ")
+            append_c_formals(mut out, program, callee, true, false)
+        }
+        out.push_str(" ")
+        append_c_symbol(mut out, symbol.name)
+        out.push_str("(")
+    } else {
+        append_function_result_type(mut out, program, callee)
+        append_format(mut out, f" @mettle.{target_module}.{target_function}(")
+    }
+    var first_argument = true
+    if let present(id) = construction {
+        append_result_slot(mut out, id)
+        append_format(mut out, f"%v{call_index}")
+        first_argument = false
+    }
+    var array_index = 0usize
+    var argument_index = 0usize
+    for position in 0usize..callee.parameters.len() {
+        let parameter = callee.parameters[position]
+        let array = array_index < arrays.len() && arrays[array_index].position == position
+        let operand: usize? = if array {
+            array_index += 1usize
+            none
+        } else if argument_index < arguments.len() {
+            let slot = arguments[argument_index]
+            argument_index += 1usize
+            present(slot)
+        } else { none }
+        if parameter.is_scalar(Scalar.Unit) { continue }
+        if !first_argument { out.push_str(", ") }
+        first_argument = false
+        if callee.c_symbol.is_present() { append_c_parameter(mut out, program, parameter) }
+        else { append_data_type(mut out, program, parameter) }
+        out.push_str(" ")
+        if array { append_format(mut out, f"%array.view.{call_index}.{position}") }
+        else if let present(slot) = operand {
+            if deref_positions[position] == 1u8 { append_format(mut out, f"%call.deref.{block_id}.{call_index}.{position}") }
+            else if deref_positions[position] == 2u8 {
+                append_value(mut out, underlying_place_value(program, caller, block, block_id, base, slot).or_panic())
+            }
+            else if deref_positions[position] == 3u8 { append_format(mut out, f"%call.spill.{block_id}.{call_index}.{position}") }
+            else if deref_positions[position] == 4u8 { append_format(mut out, f"%call.fat.{block_id}.{call_index}.{position}") }
+            else { append_value(mut out, value_at(block, block_id, base, slot)) }
+        }
+        else { out.push_str("zeroinitializer") }
+    }
+    for position in 0usize..variadic.len() {
+        if !first_argument { out.push_str(", ") }
+        first_argument = false
+        let value_type = variadic[position]
+        if let DataType.Scalar(scalar) = value_type, scalar.integer_width() < 32u32, callee.parameters.len() + position < arguments.len() {
+            append_format(mut out, f"i32 %vararg.{block_id}.{call_index}.{position}")
+        } else {
+            append_data_type(mut out, program, value_type)
+            out.push_str(" ")
+            if argument_index + position < arguments.len() {
+                append_value(mut out, value_at(block, block_id, base, arguments[argument_index + position]))
+            } else { out.push_str("zeroinitializer") }
+        }
+    }
+    if callee.track_caller {
+        if !first_argument { out.push_str(", ") }
+        out.push_str("ptr ")
+        try callers.append(mut out, span, tracking)
+    }
+    out.push_str(")\n")
+}
+
+pub parent fn append_indirect_call(mut out: String, read program: Program, read caller: Function, read block: Block, block_id: usize,
+    base: usize, target: usize, id: usize, read arguments: List<usize>, result_index: usize?): Unit {
+    if id >= program.callables.len() { return }
+    let contract = read program.callables[id]
+    let result = if let present(o) = contract.outcome { DataType.Outcome(o) } else { DataType.Scalar(contract.result) }
+    let error = if let present(payload) = contract.error { present(payload.value_type()) } else { none }
+    let call_index = if let present(index) = result_index { index } else { base + block.instructions.len() }
+    var deref_positions = List<u8>()
+    for position in 0usize..contract.parameters.len() {
+        let parameter = contract.parameters[position]
+        if position < arguments.len() {
+            let slot = arguments[position]
+            if needs_place_deref(program, caller, block, parameter, slot) {
+                append_format(mut out, f"  %icall.deref.{block_id}.{call_index}.{position} = load ")
+                append_data_type(mut out, program, parameter)
+                out.push_str(", ptr ")
+                append_value(mut out, value_at(block, block_id, base, slot))
+                out.push('\n')
+                deref_positions.push(1u8)
+            } else if needs_place_spill(program, caller, block, parameter, slot) {
+                if underlying_place_value(program, caller, block, block_id, base, slot).is_present() {
+                    deref_positions.push(2u8)
+                } else {
+                    let actual_ty = slot_data_type(program, caller, block, slot)
+                    append_format(mut out, f"  %icall.spill.{block_id}.{call_index}.{position} = alloca ")
+                    append_data_type(mut out, program, actual_ty)
+                    out.push_str("\n  store ")
+                    append_data_type(mut out, program, actual_ty)
+                    out.push_str(" ")
+                    append_value(mut out, value_at(block, block_id, base, slot))
+                    append_format(mut out, f", ptr %icall.spill.{block_id}.{call_index}.{position}\n")
+                    deref_positions.push(3u8)
+                }
+            } else if let present(conv) = product_to_fat_ptr_kind(program, caller, block, parameter, slot) {
+                var tag = new()
+                append_format(mut tag, f"icall.fat.{block_id}.{call_index}.{position}")
+                append_product_to_fat_ptr(mut out, program, conv, value_at(block, block_id, base, slot), tag.as_text())
+                deref_positions.push(4u8)
+            } else { deref_positions.push(0u8) }
+        } else { deref_positions.push(0u8) }
+    }
+    if let present(index) = result_index, (error.is_present() || !result.is_scalar(Scalar.Unit)) {
+        append_format(mut out, f"  %v{index} = ")
+    } else if error.is_present() {
+        append_format(mut out, f"  %invoke.{block_id} = ")
+    } else { out.push_str("  ") }
+    out.push_str("call ")
+    append_result_type(mut out, program, result, error)
+    out.push_str(" ")
+    append_value(mut out, value_at(block, block_id, base, target))
+    out.push_str("(")
+    var first = true
+    for position in 0usize..contract.parameters.len() {
+        let parameter = contract.parameters[position]
+        if parameter.is_scalar(Scalar.Unit) { continue }
+        if !first { out.push_str(", ") }
+        first = false
+        append_data_type(mut out, program, parameter)
+        out.push_str(" ")
+        if position < arguments.len() {
+            let slot = arguments[position]
+            if deref_positions[position] == 1u8 { append_format(mut out, f"%icall.deref.{block_id}.{call_index}.{position}") }
+            else if deref_positions[position] == 2u8 {
+                append_value(mut out, underlying_place_value(program, caller, block, block_id, base, slot).or_panic())
+            }
+            else if deref_positions[position] == 3u8 { append_format(mut out, f"%icall.spill.{block_id}.{call_index}.{position}") }
+            else if deref_positions[position] == 4u8 { append_format(mut out, f"%icall.fat.{block_id}.{call_index}.{position}") }
+            else { append_value(mut out, value_at(block, block_id, base, slot)) }
+        }
+        else { out.push_str("zeroinitializer") }
+    }
+    out.push_str(")\n")
+}

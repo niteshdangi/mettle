@@ -1,0 +1,1024 @@
+import alloc.hash_map.{ Map }
+import alloc.vec.{ List, with_capacity }
+import mettle_syntax.{ IndexRange, NodeId, NodeKind, Parsed }
+import mettle_types.{ DataType, EffectPayload, EnumId, EnumRepresentation, FieldType, InlineHint, ObjectLayout, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
+import super.super.{ ActiveItem, AliasState, AsyncKind, CheckError, CheckPhase, Declarations, EnumVariant, Enumeration, Function, FunctionDeclaration, FunctionId, GenericType, InherentOwner, ModuleVisibility, NominalType, ProductField, ProductHeader, ProductParameter, ProductState, SourceModule, annotation_nominal, atomic_annotation, atomic_scalar_field, bare_signature, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, constructor_header, dependent_product_type, enumeration, generic_parameter, has_byte_tail, imported_module, name, node, optional_cell_annotation, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, receiver_borrow_payload, receiver_borrow_product, ref_cell_application, region_product_type, require_nominal_argument_bounds, resolve_generic_obligations, scalar_array_annotation, signature_header, signature_type, single_read_payload, source_file, sourced_borrow, unsupported }
+import super.super.interface_solving.interfaces
+import super.super.interface_solving.interface_signatures.{ resolve_interface_contracts, resolve_superinterfaces }
+import super.super.interface_solving.interface_conformance.{ InterfaceDefault, check_associated_bounds, implement_abstract_scalar, implement_typed_interface, materialize_interface_default, register_generic_implementations, register_nominal_implementations }
+import super.super.interface_solving.interface_defaults.{ check_abstract_interface_defaults, check_safe_typed_contracts }
+
+fn register_constructor(read bytes: [u8], read parsed: Parsed, has_parent: bool, owner: usize, product: ProductId,
+    id: NodeId, read layouts: List<List<ProductState>>, mut declarations: List<Declarations>): Unit throws CheckError {
+    let span = node(parsed, id).span
+    let state = read layouts[product.module_index][product.index]
+    let header = read declarations[product.module_index].products[product.index]
+    if !header.parameters.is_empty() ||
+        state.layout.is_none() || declarations[product.module_index].constructors.contains_key(product.index) {
+        throw unsupported(span)
+    }
+    let (function, parameters) = take try constructor_header(bytes, parsed, id, has_parent, product)
+    let target = FunctionDeclaration(owner, declarations[owner].function_headers.len())
+    let _ = declarations[product.module_index].constructors.insert(product.index, target)
+    declarations[owner].function_headers.push(take function)
+    declarations[owner].parameters.push(take parameters)
+}
+
+internal fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>): Unit throws CheckError {
+    try resolve_interface_contracts(sources, mut declarations, layouts, mounts, libraries)
+    try resolve_superinterfaces(sources, mut declarations, mounts, libraries)
+    try check_safe_typed_contracts(sources, declarations, layouts, mounts, libraries)
+    try register_nominal_implementations(sources, mut declarations, layouts, mounts, libraries)
+    var interface_defaults = List<InterfaceDefault>()
+    register_generic_implementations(sources, mut declarations, mounts, libraries, mut interface_defaults)
+    match capture check_associated_bounds(sources, declarations, layouts, mounts, libraries) {
+        success(_) => {},
+        failure(error) => { throw error }
+    }
+    for scope in declarations.as_slice() {
+        for header in scope.products.as_slice() {
+            let present(application) = header.application.as_view() else { continue }
+            let origin = application.origin
+            let parameters = read declarations[origin.module_index].products[origin.index].parameters
+            for index in 0usize..parameters.len() {
+                let present(bounds) = parameters[index].bound else { continue }
+                match capture require_nominal_argument_bounds(sources, declarations, mounts, libraries, origin.module_index,
+                    bounds, application.arguments[index], application.span) {
+                    success(_) => {},
+                    failure(error) => {
+                        throw error
+                    }
+                }
+            }
+        }
+    }
+    var has_interfaces = false
+    for scope in declarations.as_slice() {
+        if scope.interfaces.has_interfaces() { has_interfaces = true; break }
+    }
+    for module_index in 0usize..sources.len() {
+        let source = source_file(sources, module_index)
+        let parsed = read source.syntax
+        let bytes = source.bytes.as_slice()
+        let package_index = sources[module_index].package_index
+        for index in 0usize..declarations[module_index].products.len() {
+            let product = ProductId(module_index, index)
+            let header = read declarations[module_index].products[index]
+            if header.application.is_present() || !header.members.kind.is(NodeKind.Members) { continue }
+            let members = header.members
+            for position in members.children.begin..members.children.end {
+                let id = parsed.children[position as usize]
+                if !node(parsed, id).kind.is(NodeKind.Constructor) { continue }
+                match capture register_constructor(bytes, parsed, sources[module_index].parent.is_present(), module_index,
+                    product, id, layouts, mut declarations) {
+                    success(_) => {},
+                    failure(error) => { throw error }
+                }
+            }
+        }
+        for index in 0usize..declarations[module_index].inherent_extensions.len() {
+            let extension = declarations[module_index].inherent_extensions[index]
+            let item = node(parsed, extension.id)
+            let annotation = node(parsed, child(parsed, item, extension.offset))
+            if annotation.kind.is(NodeKind.TypeSlice) { continue }
+            if (try atomic_scalar_field(sources, declarations, mounts[package_index], libraries, module_index, annotation)).is_present() {
+                continue
+            }
+            let is_text_ext = annotation.kind.is(NodeKind.TypeName) && {
+                if let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts[package_index], libraries, module_index, annotation) { true } else { false }
+            }
+            let owner = if is_text_ext { InherentOwner.Text } else {
+                let resolved_pointee = if annotation.kind.is(NodeKind.TypeApply) &&
+                    declarations[module_index].product_applications.get(annotation.span.begin).is_none() &&
+                    declarations[module_index].enum_applications.get(annotation.span.begin).is_none() {
+                    let base = node(parsed, child(parsed, annotation, 0u32))
+                    if base.kind.is(NodeKind.TypeName),
+                        let present(NominalType.Product(origin)) = try annotation_nominal(sources, declarations,
+                            mounts[package_index], libraries, module_index, base),
+                        declarations[origin.module_index].products[origin.index].parameters.is_empty() {
+                        present(Pointee.Product(origin))
+                    } else if base.kind.is(NodeKind.TypeName),
+                        let present(NominalType.Enumeration(origin)) = try annotation_nominal(sources, declarations,
+                            mounts[package_index], libraries, module_index, base),
+                        declarations[origin.module_index].enumerations[origin.index].parameters.is_empty() {
+                        present(Pointee.Enumeration(origin))
+                    } else { none }
+                } else { none }
+                let pointee = if let present(p) = resolved_pointee { p } else {
+                    match capture product_pointee(sources, declarations, mounts[package_index], libraries,
+                        module_index, none, annotation) {
+                        success(p) => p,
+                        failure(error) => { throw error }
+                    }
+                }
+                match pointee {
+                    Pointee.Product(product) => {
+                        if declarations[product.module_index].products[product.index].members.kind.is(NodeKind.TypeTuple) {
+
+                            throw unsupported(annotation.span)
+                        }
+                        InherentOwner.Product(product)
+                    },
+                    Pointee.Enumeration(enumeration) => {
+                        let header = read declarations[enumeration.module_index].enumerations[enumeration.index]
+                        if header.variants.is_empty() {
+
+                            throw unsupported(annotation.span)
+                        }
+                        InherentOwner.Enumeration(enumeration)
+                    },
+                    Pointee.Scalar(scalar) => InherentOwner.Scalar(scalar)
+                }
+            }
+            let (owner_module, owner_kind, owner_index) = owner.identity()
+            let target_module = if owner_kind >= 2u8 { 0usize } else { owner_module }
+            let cross_package_application = if let InherentOwner.Product(product) = owner {
+                declarations[product.module_index].products[product.index].application.is_present()
+            } else { false }
+            if owner_kind < 2u8 && !cross_package_application && sources[owner_module].package_index != package_index {
+                var native_owner = false
+                var native_ext = false
+                for root in libraries {
+                    let rp = sources[root.value].package_index
+                    native_owner = native_owner || rp == sources[owner_module].package_index
+                    native_ext = native_ext || rp == package_index
+                }
+                if !native_owner || !native_ext {
+                    throw unsupported(annotation.span)
+                }
+            }
+            let members = node(parsed, child(parsed, item, extension.offset + 1u32))
+            for position in members.children.begin..members.children.end {
+                let id = parsed.children[position as usize]
+                let member_node = node(parsed, id)
+                if member_node.kind.is(NodeKind.Constructor) {
+                    let InherentOwner.Product(product) = owner else { throw unsupported(member_node.span) }
+                    match capture register_constructor(bytes, parsed, sources[module_index].parent.is_present(), module_index,
+                        product, id, layouts, mut declarations) {
+                        success(_) => {},
+                        failure(error) => { throw error }
+                    }
+                    continue
+                }
+                if member_node.kind.is(NodeKind.Constant) { continue }
+                var attr_offset = 0u32
+                let total_children = member_node.children.end - member_node.children.begin
+                while attr_offset < total_children && node(parsed, child(parsed, member_node, attr_offset)).kind.is(NodeKind.Attribute) {
+                    attr_offset += 1u32
+                }
+                let (identifier, header, parameters) = match take capture signature_header(bytes, parsed, ActiveItem(id, attr_offset, false),
+                    sources[module_index].parent.is_present(), present(owner)) {
+                    success(v) => take v,
+                    failure(error) => { throw error }
+                }
+                let key = (owner_kind, owner_index, take identifier)
+                let target = FunctionDeclaration(module_index, declarations[module_index].function_headers.len())
+                if declarations[target_module].inherent_methods.insert(take key, target).is_present() {
+                    throw CheckError(CheckPhase.Type, node(parsed, id).span, "overlapping inherent method declarations")
+                }
+                declarations[module_index].function_headers.push(take header)
+                declarations[module_index].parameters.push(take parameters)
+            }
+        }
+    }
+    for module_index in 0usize..sources.len() {
+        let source = source_file(sources, module_index)
+        let parsed = read source.syntax
+        let module_mounts = read mounts[sources[module_index].package_index]
+        let bytes = source.bytes.as_slice()
+        for index in 0usize..declarations[module_index].function_headers.len() {
+            let parameter_count = if let present(generic) = declarations[module_index].function_headers[index].generics.as_view() {
+                generic.bounds.len()
+            } else { 0usize }
+            for parameter in 0usize..parameter_count {
+                let signature = read declarations[module_index].function_headers[index].generics.as_view().or_panic()
+                let resolved = match take capture resolve_generic_obligations(sources, declarations, module_mounts, libraries, module_index,
+                    signature.bounds, parameter, signature.regions, signature.names) {
+                    success(r) => take r,
+                    failure(error) => {
+                        throw error
+                    }
+                }
+                let generic = declarations[module_index].function_headers[index].generics.as_mut().or_panic()
+                generic.bounds[parameter].nominal = take resolved
+            }
+            let (result, error, resolved_parameters) = {
+                var resolved_parameters = List<(usize, GenericType)>()
+                let header = read declarations[module_index].function_headers[index]
+                if let present(generic) = header.generics.as_view() {
+                    for bounds in generic.bounds.as_slice() {
+                        if let present(id) = bounds.static_bound {
+                            let bound = node(parsed, id)
+                            if (try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, bound)).is_present() {
+                                throw CheckError(CheckPhase.Feature, bound.span, "native nominal generic bounds are not supported yet")
+                            }
+                        }
+                    }
+                    let error = if let present(GenericType.DeferredResult(id)) = generic.error {
+                        let annotation = node(parsed, id)
+                        if annotation.kind.is(NodeKind.TypeApply),
+                            let success(product) = capture dependent_product_type(sources, declarations, mounts, libraries, module_index, generic, annotation, true) {
+                            present(product)
+                        } else {
+                            match capture signature_type(sources, declarations, layouts, module_mounts, libraries, module_index,
+                                annotation, true, true, false, true) {
+                                success(DataType.Product(product)) => present(GenericType.Product(product)),
+                                success(DataType.Enumeration(id)) => present(GenericType.Enumeration(id)),
+                                success(DataType.Scalar(scalar)) => present(GenericType.Scalar(scalar)),
+                                _ => present(GenericType.Scalar(Scalar.Unit))
+                            }
+                        }
+                    } else { none }
+                    for parameter in 0usize..generic.parameters.len() {
+                        if let GenericType.DeferredFormatParameter(id, span) = generic.parameters[parameter] {
+                            let annotation = node(parsed, id)
+                            let product = try canonical_format_message(sources, declarations, module_mounts, libraries,
+                                module_index, annotation, span)
+                            if layouts[product.module_index][product.index].region_field.is_none() {
+                                throw unsupported(annotation.span)
+                            }
+                            resolved_parameters.push((parameter, GenericType.FormatMessage(product)))
+                        } else if let GenericType.DeferredOutcome(slot, id) = generic.parameters[parameter] {
+                            let annotation = node(parsed, id)
+                            let resolved = try signature_type(sources, declarations, layouts, module_mounts, libraries,
+                                module_index, annotation, true, false, false, true)
+                            let present(payload) = resolved.effect_payload() else { throw unsupported(annotation.span) }
+                            resolved_parameters.push((parameter, GenericType.Outcome(slot, payload)))
+                        } else if let GenericType.DeferredMutParameter(id) = generic.parameters[parameter] {
+                            let annotation = node(parsed, id)
+                            let resolved = if annotation.kind.is(NodeKind.TypeSlice) {
+                                GenericType.ByteSlicePointer(PointerAccess.Mut)
+                            } else {
+                                match capture signature_type(sources, declarations, layouts,
+                                    module_mounts, libraries, module_index, annotation, true, false, false, true) {
+                                    success(DataType.Product(product)) => GenericType.MutProduct(product),
+                                    success(DataType.Scalar(scalar)) => GenericType.Scalar(scalar),
+                                    success(DataType.Enumeration(id)) => GenericType.Enumeration(id),
+                                    _ => GenericType.Scalar(Scalar.Unit)
+                                }
+                            }
+                            resolved_parameters.push((parameter, resolved))
+                        } else if let GenericType.DeferredParameter(id, by_read) = generic.parameters[parameter] {
+                            let annotation = node(parsed, id)
+                            let resolved = if by_read,
+                                let present(cell) = try optional_cell_annotation(sources, module_mounts, libraries, module_index, annotation),
+                                let present((owner, payload)) = try ref_cell_application(sources, declarations, module_mounts,
+                                    libraries, module_index, node(parsed, cell)),
+                                let present(slot) = try generic_parameter(bytes, parsed, payload, generic.names) {
+                                if generic.bounds[slot].unsized {
+                                    throw CheckError(CheckPhase.Type, payload.span, "cell payload requires a sized type")
+                                }
+                                GenericType.RefCellParameter(owner, slot)
+                            } else if annotation.kind.is(NodeKind.TypeApply) {
+                                if by_read {
+                                    if let present(product) = declarations[module_index].product_applications.get(annotation.span.begin) {
+                                        GenericType.ReadProduct(*product)
+                                    } else { GenericType.Scalar(Scalar.Unit) }
+                                } else {
+                                    match capture dependent_product_type(sources, declarations, mounts, libraries, module_index, generic, annotation, false) {
+                                        success(product) => {
+                                            if let GenericType.DependentProduct(_, _) = product, !generic.takes[parameter] {
+                                                throw unsupported(annotation.span)
+                                            }
+                                            product
+                                        },
+                                        failure(_) => GenericType.Scalar(Scalar.Unit)
+                                    }
+                                }
+                            } else if by_read {
+                                if annotation.kind.is(NodeKind.TypeSlice) && annotation.children.end - annotation.children.begin == 1u32 {
+                                    if byte_slice_annotation(bytes, parsed, annotation) {
+                                        GenericType.Bytes
+                                    } else {
+                                        let elem = node(parsed, child(parsed, annotation, 0u32))
+                                        match capture signature_type(sources, declarations, layouts, module_mounts, libraries,
+                                            module_index, elem, true, false, false, true) {
+                                            success(resolved_elem) => {
+                                                if let present(se) = SliceElement.from_data(resolved_elem) { GenericType.ReadSlice(se) }
+                                                else { GenericType.ByteSlicePointer(PointerAccess.Read) }
+                                            },
+                                            failure(_) => GenericType.ByteSlicePointer(PointerAccess.Read)
+                                        }
+                                    }
+                                } else if annotation.kind.is(NodeKind.TypeSources) || annotation.kind.is(NodeKind.TypeErased) ||
+                                    annotation.kind.is(NodeKind.TypeBorrow) || annotation.kind.is(NodeKind.TypeSlice) ||
+                                    annotation.kind.is(NodeKind.TypeOptional) || annotation.kind.is(NodeKind.TypeTuple) ||
+                                    annotation.kind.is(NodeKind.TypePointer) || annotation.kind.is(NodeKind.TypeArray) {
+                                    GenericType.Scalar(Scalar.Unit)
+                                } else if annotation.kind.is(NodeKind.TypeName),
+                                    let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, annotation) {
+                                    GenericType.StaticText
+                                } else {
+                                    match capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, annotation) {
+                                        success(Pointee.Product(product)) => {
+                                            if has_byte_tail(layouts[product.module_index][product.index]) { GenericType.ReadByteProduct(product) }
+                                            else { GenericType.ReadProduct(product) }
+                                        },
+                                        success(Pointee.Enumeration(id)) => GenericType.Enumeration(id),
+                                        success(Pointee.Scalar(scalar)) => GenericType.Scalar(scalar),
+                                        failure(_) => GenericType.Scalar(Scalar.Unit)
+                                    }
+                                }
+                            } else {
+                                match capture signature_type(sources, declarations, layouts, module_mounts, libraries,
+                                    module_index, annotation, true, false, false, true) {
+                                    success(DataType.Product(product)) => GenericType.Product(product),
+                                    success(DataType.Enumeration(id)) => GenericType.Enumeration(id),
+                                    success(DataType.Scalar(scalar)) => GenericType.Scalar(scalar),
+                                    success(DataType.Pointer(pointer)) => GenericType.Pointer(pointer),
+                                    success(DataType.ByteSlicePointer(access)) => GenericType.ByteSlicePointer(access),
+                                    _ => GenericType.Scalar(Scalar.Unit)
+                                }
+                            }
+                            resolved_parameters.push((parameter, resolved))
+                        }
+                    }
+                    let result = if let GenericType.DeferredResult(id) = generic.result {
+                        let annotation = node(parsed, id)
+                        if let present((cell, origin)) = try sourced_borrow(bytes, parsed, annotation, b"read"),
+                            let present((owner, payload)) = try ref_cell_application(sources, declarations, module_mounts,
+                                libraries, module_index, cell),
+                            let present(slot) = try generic_parameter(bytes, parsed, payload, generic.names) {
+                            let spelling = read bytes[origin.span.begin as usize..origin.span.end as usize]
+                            var source: usize? = none
+                            for parameter in 0usize..header.parameters.len() {
+                                let item = node(parsed, header.parameters[parameter])
+                                if (try name(bytes, parsed, node(parsed, child(parsed, item, 0u32)))).as_slice() == spelling {
+                                    source = present(parameter)
+                                    break
+                                }
+                            }
+                            let present(index) = source else {
+                                throw CheckError(CheckPhase.Region, origin.span, "unknown return borrow source")
+                            }
+                            var matches = false
+                            for (position, value) in resolved_parameters.as_slice() {
+                                if position == index, let GenericType.RefCellParameter(root, parameter) = value {
+                                    matches = root == owner && parameter == slot
+                                    break
+                                }
+                            }
+                            if !matches {
+                                throw CheckError(CheckPhase.Region, cell.span, "returned product must match the source cell payload")
+                            }
+                            present(GenericType.ReadRefCell(slot, index))
+                        } else if annotation.kind.is(NodeKind.TypeApply) {
+                            match capture dependent_product_type(sources, declarations, mounts, libraries, module_index, generic, annotation, true) {
+                                success(p) => present(p),
+                                failure(_) => present(GenericType.Scalar(Scalar.Unit))
+                            }
+                        } else {
+                            match capture signature_type(sources, declarations, layouts, module_mounts, libraries, module_index,
+                                annotation, true, true, false, true) {
+                                success(DataType.Product(product)) => present(GenericType.Product(product)),
+                                success(DataType.Enumeration(id)) => present(GenericType.Enumeration(id)),
+                                success(DataType.Scalar(scalar)) => present(GenericType.Scalar(scalar)),
+                                success(DataType.Pointer(pointer)) => present(GenericType.Pointer(pointer)),
+                                success(DataType.ByteSlicePointer(access)) => present(GenericType.ByteSlicePointer(access)),
+                                success(DataType.StaticText) => present(GenericType.StaticText),
+                                _ => present(GenericType.Scalar(Scalar.Unit))
+                            }
+                        }
+                    } else { none }
+                    (result, error, take resolved_parameters)
+                } else { (none, none, take resolved_parameters) }
+            }
+            if !resolved_parameters.is_empty() {
+                let generic = declarations[module_index].function_headers[index].generics.as_mut().or_panic()
+                for (parameter, value) in resolved_parameters.as_slice() { generic.parameters[parameter] = value }
+            }
+            if let present(result) = result {
+                let generic = declarations[module_index].function_headers[index].generics.as_mut().or_panic()
+                generic.result = result
+            }
+            if let present(error) = error {
+                let generic = declarations[module_index].function_headers[index].generics.as_mut().or_panic()
+                generic.error = present(error)
+            }
+            if !has_interfaces || declarations[module_index].function_headers[index].constructor.is_present() { continue }
+            if declarations[module_index].function_headers[index].generics.is_present() ||
+                declarations[module_index].function_headers[index].region_binder.is_present() { continue }
+            let generic = {
+                let scope = read declarations[module_index]
+                try bare_signature(sources, declarations, layouts, module_mounts, libraries, module_index, scope.function_headers[index])
+            }
+            declarations[module_index].function_headers[index].generics = take generic
+        }
+        let headers = read declarations[module_index].function_headers
+        var functions = with_capacity<Function>(headers.len())
+        var definitions = with_capacity<usize?>(headers.len())
+        var parameter_owners = with_capacity<usize>(headers.len())
+        var new_enums = List<Enumeration>()
+        var new_products = List<ProductHeader>()
+        var new_coroutines = List<(usize, (FunctionId, EnumId, DataType))>()
+        var new_async = List<(usize, AsyncKind)>()
+        let base_enum_count = declarations[module_index].enumerations.len()
+        let base_product_count = declarations[module_index].products.len()
+        for index in 0usize..headers.len() {
+            let header = read headers[index]
+            if header.generics.is_present() {
+                definitions.push(none)
+                continue
+            }
+            definitions.push(present(functions.len()))
+            parameter_owners.push(index)
+            let foreign = header.c_symbol.is_present()
+            var region_source: usize? = none
+            var parameters = with_capacity<DataType>(header.parameters.len() + (header.method_receiver.is_present() as usize))
+            var format_parameters = List<usize>()
+            if let present(method_receiver) = header.method_receiver {
+                let writable = if let interfaces.Receiver.Mut = method_receiver.access { true } else { false }
+                let taking = if let interfaces.Receiver.Take = method_receiver.access { true } else { false }
+                let receiver_type = match method_receiver.owner {
+                    InherentOwner.Product(product) => {
+                        let state = read layouts[product.module_index][product.index]
+                        let byte_tail = has_byte_tail(state)
+                        if !state.value_eligible && !byte_tail && !state.read_eligible && state.layout.is_none() {
+                            throw unsupported(node(parsed, header.declaration).span)
+                        }
+                        if let present(id) = method_receiver.annotation {
+                            var annotation = node(parsed, id)
+                            if annotation.kind.is(NodeKind.TypeSources) { annotation = node(parsed, child(parsed, annotation, 0u32)) }
+                            let Pointee.Product(owner) = try product_pointee(sources, declarations, module_mounts, libraries,
+                                module_index, present(product), annotation) else { throw unsupported(annotation.span) }
+                            if !owner.is(product) { throw unsupported(annotation.span) }
+                        }
+                        if byte_tail { DataType.ReadByteProduct(product) }
+                        else if taking { DataType.Product(product) }
+                        else if writable { DataType.ProductPlace(product) }
+                        else { DataType.ReadProductPlace(product) }
+                    },
+                    InherentOwner.Enumeration(enumeration) => {
+                        if let present(id) = method_receiver.annotation {
+                            let annotation = node(parsed, id)
+                            if !annotation.kind.is(NodeKind.TypeName) ||
+                                read bytes[annotation.span.begin as usize..annotation.span.end as usize] != b"Self" {
+                                let Pointee.Enumeration(owner) = try product_pointee(sources, declarations, module_mounts,
+                                    libraries, module_index, none, annotation) else { throw unsupported(annotation.span) }
+                                if !owner.is(enumeration) { throw unsupported(annotation.span) }
+                            }
+                        }
+                        DataType.Enumeration(enumeration)
+                    },
+                    InherentOwner.Scalar(scalar) => {
+                        if taking || !scalar.has_scalar_storage() { DataType.Scalar(scalar) }
+                        else if writable { DataType.ScalarPlace(scalar) }
+                        else { DataType.ReadScalarPlace(scalar) }
+                    },
+                    InherentOwner.Text => DataType.BorrowedText
+                }
+                parameters.push(receiver_type)
+            }
+            for id in header.parameters.as_slice() {
+                let parameter = node(parsed, id)
+                let offset = parameter_annotation(parsed, parameter)
+                let annotation = node(parsed, child(parsed, parameter, offset))
+                if offset == 2u32 {
+                    let base = if annotation.kind.is(NodeKind.TypeApply) {
+                        node(parsed, child(parsed, annotation, 0u32))
+                    } else { annotation }
+                    let product = try canonical_format_message(sources, declarations, module_mounts, libraries,
+                        module_index, base, node(parsed, child(parsed, parameter, 0u32)).span)
+                    let slot = parameters.len()
+                    let format_type = if annotation.kind.is(NodeKind.TypeApply) {
+                        let present(resolved) = try region_product_type(sources, declarations, layouts,
+                            module_mounts, libraries, module_index, annotation, header.region_binder, present(slot)) else {
+                            throw unsupported(annotation.span)
+                        }
+                        if let present(index) = resolved.region_parameter() {
+                            if region_source.is_present() { throw unsupported(annotation.span) }
+                            region_source = present(index)
+                        }
+                        resolved
+                    } else {
+                        if layouts[product.module_index][product.index].region_field.is_none() { throw unsupported(annotation.span) }
+                        DataType.RegionProduct(product, SliceBacking.Parameter(slot))
+                    }
+                    format_parameters.push(slot)
+                    parameters.push(format_type)
+                    continue
+                }
+                let borrowed_slice = !foreign && annotation.kind.is(NodeKind.TypeSlice) &&
+                    annotation.children.end - annotation.children.begin == 1u32
+                let access = if let present(mode) = parameter.operation {
+                    let span = parsed.tokens[mode as usize].span
+                    read bytes[span.begin as usize..span.end as usize]
+                } else { b"" }
+                if access == b"read" && !foreign && imported_module(declarations, module_index, b"core".to_vec()).is_none(),
+                    let present(scalar) = try atomic_annotation(sources, module_mounts, libraries, module_index, annotation) {
+                    parameters.push(DataType.ReadAtomicPointer(scalar))
+                    continue
+                }
+                if access == b"read" && !foreign && !header.unsafe_call && header.method_receiver.is_none() &&
+                    imported_module(declarations, module_index, b"core".to_vec()).is_none(),
+                    let present(payload) = try optional_cell_annotation(sources, module_mounts, libraries, module_index, annotation) {
+                    let annotation = node(parsed, payload)
+                    let DataType.Product(product) = try signature_type(sources, declarations, layouts, module_mounts,
+                        libraries, module_index, annotation, true, false, false, true) else { throw unsupported(annotation.span) }
+                    if declarations[product.module_index].products[product.index].copyable { throw unsupported(annotation.span) }
+                    parameters.push(DataType.ReadOptionalCell(product))
+                    continue
+                }
+                if borrowed_slice, let present(view) = byte_slice_parameter(bytes, parsed, annotation, access) {
+                    parameters.push(view)
+                    continue
+                }
+                if !foreign && annotation.kind.is(NodeKind.TypeArray) && (access == b"read" || access == b"mut") {
+                    let array = try scalar_array_annotation(bytes, parsed, annotation)
+                    parameters.push(if access == b"read" { DataType.ReadArrayPlace(array) } else { DataType.ArrayPlace(array) })
+                    continue
+                }
+                if let present(binder_id) = header.region_binder, access == b"read" || access == b"" {
+                    if let present(descriptor) = try region_product_type(sources, declarations, layouts, module_mounts,
+                        libraries, module_index, annotation, header.region_binder, present(parameters.len())) {
+                        if let present(index) = descriptor.region_parameter() {
+                            if region_source.is_present() { throw unsupported(annotation.span) }
+                            region_source = present(index)
+                        }
+                        parameters.push(descriptor)
+                        continue
+                    }
+                    if (access == b"read" || access == b"mut") && annotation.kind.is(NodeKind.TypeSources) &&
+                        annotation.children.end - annotation.children.begin == 2u32 {
+                        let view = node(parsed, child(parsed, annotation, 0u32))
+                        let origin = node(parsed, child(parsed, annotation, 1u32))
+                        let text = if view.kind.is(NodeKind.TypeName) {
+                            if let present(NominalType.Text) = try annotation_nominal(sources, declarations,
+                                module_mounts, libraries, module_index, view) { true } else { false }
+                        } else { false }
+                        if access == b"read" && (text || (view.kind.is(NodeKind.TypeSlice) && view.children.end - view.children.begin == 1u32)) {
+                            if (try name(bytes, parsed, origin)).as_slice() != (try name(bytes, parsed, node(parsed, binder_id))).as_slice() {
+                                throw CheckError(CheckPhase.Region, origin.span, "unknown region or view source")
+                            }
+                            let source = parameters.len()
+                            if region_source.is_none() { region_source = present(source) }
+                            if text {
+                                parameters.push(DataType.NamedText(source))
+                                continue
+                            }
+                            if byte_slice_annotation(bytes, parsed, view) {
+                                parameters.push(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Parameter(source)))
+                            } else {
+                                let pointee = node(parsed, child(parsed, view, 0u32))
+                                let resolved = try signature_type(sources, declarations, layouts, module_mounts,
+                                    libraries, module_index, pointee, true, false, false, true)
+                                if let present(se) = SliceElement.from_data(resolved) {
+                                    parameters.push(DataType.TrackedSlice(se, SliceBacking.Parameter(source)))
+                                } else {
+                                    parameters.push(DataType.ByteSlicePointer(PointerAccess.Read))
+                                }
+                            }
+                            continue
+                        } else if (try name(bytes, parsed, origin)).as_slice() == (try name(bytes, parsed, node(parsed, binder_id))).as_slice(),
+                            let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, module_mounts,
+                                libraries, module_index, none, view) {
+                            let source = parameters.len()
+                            if region_source.is_none() { region_source = present(source) }
+                            if access == b"mut" {
+                                parameters.push(DataType.ProductPlace(id))
+                            } else {
+                                parameters.push(read_product_type(id, layouts[id.module_index][id.index]))
+                            }
+                            continue
+                        }
+                    }
+                }
+                if !foreign && (access == b"read" || access == b"take") &&
+                    (annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypeApply)) {
+                    let nominal = if let present(product) = declarations[module_index].product_applications.get(annotation.span.begin) {
+                        present(NominalType.Product(*product))
+                    } else if annotation.kind.is(NodeKind.TypeName) {
+                        let resolved = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, annotation)
+                        if let present(NominalType.Alias(id)) = resolved,
+                            let AliasState.Resolved(Pointee.Product(product)) = declarations[id.module_index].aliases[id.index].state {
+                            present(NominalType.Product(product))
+                        } else { resolved }
+                    } else { none }
+                    if access == b"read", let present(NominalType.Text) = nominal {
+                        parameters.push(DataType.BorrowedText)
+                        continue
+                    }
+                    if let present(NominalType.Product(id)) = nominal, has_byte_tail(layouts[id.module_index][id.index]) {
+                        if access == b"take" {
+                            throw CheckError(CheckPhase.Type, annotation.span, "unsized product requires a readonly view")
+                        }
+                        parameters.push(DataType.ReadByteProduct(id))
+                        continue
+                    }
+                    if access == b"read", let present(NominalType.Product(id)) = nominal,
+                        layouts[id.module_index][id.index].value_eligible || layouts[id.module_index][id.index].read_eligible {
+                        parameters.push(DataType.ReadProductPlace(id))
+                        continue
+                    }
+                }
+                let mutable = if parameter.operation.is_present() {
+                    if foreign || (access != b"mut" && access != b"take" && access != b"read") {
+                        throw unsupported(parameter.span)
+                    }
+                    access == b"mut"
+                } else { false }
+                if borrowed_slice {
+                    if !mutable && byte_slice_annotation(bytes, parsed, annotation) { parameters.push(DataType.BorrowedBytes) }
+                    else if !mutable {
+                        let element = node(parsed, child(parsed, annotation, 0u32))
+                        let resolved_elem = try signature_type(sources, declarations, layouts, module_mounts,
+                            libraries, module_index, element, true, false, false, true)
+                        if let present(se) = SliceElement.from_data(resolved_elem) {
+                            parameters.push(SliceBacking.Anonymous.view(se))
+                        } else { parameters.push(DataType.ByteSlicePointer(PointerAccess.Read)) }
+                    } else {
+                        parameters.push(DataType.ByteSlicePointer(PointerAccess.Mut))
+                    }
+                    continue
+                }
+                let resolved = match capture signature_type(sources, declarations, layouts, module_mounts, libraries,
+                    module_index, annotation, !foreign, false,
+                    !foreign && parameter.operation.is_none(), !foreign) {
+                    success(ty) => ty,
+                    failure(error) => {
+                        throw error
+                    }
+                }
+                if foreign && !resolved.is_c_value() { throw unsupported(annotation.span) }
+                if access == b"take", let DataType.Product(product) = resolved,
+                    !layouts[product.module_index][product.index].value_eligible &&
+                    !owned_product_value(declarations, layouts, product) {
+                    throw unsupported(annotation.span)
+                }
+                if access == b"read" {
+                    if let DataType.Product(product) = resolved,
+                        !layouts[product.module_index][product.index].read_eligible {
+                        throw unsupported(annotation.span)
+                    }
+                    let place = if let present(place) = resolved.as_read_place() { place }
+                        else { resolved }
+                    parameters.push(place)
+                } else if mutable {
+                    let place = if let present(place) = resolved.as_place() { place }
+                        else { resolved }
+                    parameters.push(place)
+                } else { parameters.push(resolved) }
+            }
+            let annotation = node(parsed, header.result)
+            let borrowed = if let present(method) = header.method_receiver,
+                let InherentOwner.Product(product) = method.owner,
+                let interfaces.Receiver.Read = method.access,
+                let present(payload) = try receiver_borrow_payload(bytes, parsed, annotation) {
+                let inner = node(parsed, payload)
+                if byte_slice_annotation(bytes, parsed, inner) {
+                    present(DataType.BorrowedBytes)
+                } else if inner.kind.is(NodeKind.TypeName),
+                    let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, inner) {
+                    present(DataType.BorrowedText)
+                } else if inner.kind.is(NodeKind.TypeSlice) && inner.children.end - inner.children.begin == 1u32 {
+                    let elem = node(parsed, child(parsed, inner, 0u32))
+                    if let success(resolved) = capture signature_type(sources, declarations, layouts, module_mounts,
+                        libraries, module_index, elem, true, false, false, true),
+                        let present(se) = SliceElement.from_data(resolved) {
+                        present(SliceBacking.Anonymous.view(se))
+                    } else { present(DataType.ByteSlicePointer(PointerAccess.Read)) }
+                } else if inner.kind.is(NodeKind.TypeSlice) {
+                    present(DataType.ByteSlicePointer(PointerAccess.Read))
+                } else if let success(Pointee.Enumeration(id)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, inner) {
+                    present(DataType.Enumeration(id))
+                } else {
+                    let id = try receiver_borrow_product(sources, declarations, layouts, module_mounts, libraries,
+                        module_index, present(product), inner)
+                    present(read_product_type(id, layouts[id.module_index][id.index]))
+                }
+            } else { none }
+            var result_source: usize? = none
+            let named_borrow = if !foreign && header.region_binder.is_none() && header.method_receiver.is_none(),
+                let present(payload) = try single_read_payload(bytes, parsed, annotation) {
+                let lifetime = node(parsed, child(parsed, annotation, 1u32))
+                let spelling = read bytes[lifetime.span.begin as usize..lifetime.span.end as usize]
+                if spelling != b"static" && spelling != b"self" {
+                    for index in 0usize..header.parameters.len() {
+                        let parameter = node(parsed, header.parameters[index])
+                        let identifier = try name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32)))
+                        if identifier.as_slice() == spelling { result_source = present(index); break }
+                    }
+                    let present(index) = result_source else {
+                        throw CheckError(CheckPhase.Region, lifetime.span, "unknown return borrow source")
+                    }
+                    let inner = node(parsed, payload)
+                    if let DataType.ReadOptionalCell(product) = parameters[index] {
+                        let Pointee.Product(id) = try product_pointee(sources, declarations, module_mounts, libraries,
+                            module_index, none, inner) else { throw unsupported(inner.span) }
+                        if !id.is(product) {
+                            throw CheckError(CheckPhase.Region, inner.span, "returned product must match the source cell payload")
+                        }
+                        present(DataType.ReadProductPlace(id))
+                    } else if byte_slice_annotation(bytes, parsed, inner) {
+                        present(DataType.BorrowedBytes)
+                    } else if inner.kind.is(NodeKind.TypeSlice) && inner.children.end - inner.children.begin == 1u32 {
+                        let elem = node(parsed, child(parsed, inner, 0u32))
+                        if let success(resolved) = capture signature_type(sources, declarations, layouts, module_mounts,
+                            libraries, module_index, elem, true, false, false, true),
+                            let present(se) = SliceElement.from_data(resolved) {
+                            present(SliceBacking.Anonymous.view(se))
+                        } else { present(DataType.ByteSlicePointer(PointerAccess.Read)) }
+                    } else if inner.kind.is(NodeKind.TypeSlice) {
+                        present(DataType.ByteSlicePointer(PointerAccess.Read))
+                    } else if inner.kind.is(NodeKind.TypeName),
+                        let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, inner) {
+                        present(DataType.BorrowedText)
+                    } else if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, inner) {
+                        present(if has_byte_tail(layouts[id.module_index][id.index]) { DataType.ReadByteProduct(id) } else { DataType.ReadProductPlace(id) })
+                    } else {
+                        present(DataType.ByteSlicePointer(PointerAccess.Read))
+                    }
+                } else { none }
+            } else { none }
+            let region_result = if !foreign && header.method_receiver.is_none() {
+                if let present(binder) = header.region_binder, let present(source) = region_source,
+                    let present((view, origin)) = try sourced_borrow(bytes, parsed, annotation, b"read"),
+                    (try name(bytes, parsed, origin)).as_slice() == (try name(bytes, parsed, node(parsed, binder))).as_slice() {
+                    if byte_slice_annotation(bytes, parsed, view) {
+                        present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Parameter(source)))
+                    } else if view.kind.is(NodeKind.TypeSlice) && view.children.end - view.children.begin == 1u32 {
+                        let pointee = node(parsed, child(parsed, view, 0u32))
+                        let resolved = try signature_type(sources, declarations, layouts, module_mounts,
+                            libraries, module_index, pointee, true, false, false, true)
+                        if let present(se) = SliceElement.from_data(resolved) {
+                            present(DataType.TrackedSlice(se, SliceBacking.Parameter(source)))
+                        } else { throw unsupported(pointee.span) }
+                    } else if view.kind.is(NodeKind.TypeName),
+                        let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, view) {
+                        present(DataType.NamedText(source))
+                    } else if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, view) {
+                        present(if has_byte_tail(layouts[id.module_index][id.index]) { DataType.ReadByteProduct(id) } else { DataType.ReadProductPlace(id) })
+                    } else { present(DataType.ByteSlicePointer(PointerAccess.Read)) }
+                } else {
+                    try region_product_type(sources, declarations, layouts, module_mounts, libraries, module_index,
+                        annotation, header.region_binder, region_source)
+                }
+            } else { none }
+            let result = if let present(product) = header.constructor { DataType.ProductPlace(product) }
+                else if annotation.kind.is(NodeKind.Block) { DataType.Scalar(Scalar.Unit) }
+                else if let present(result) = region_result { result }
+                else if let present(result) = borrowed { result }
+                else if let present(result) = named_borrow { result }
+                else {
+                    match capture signature_type(sources, declarations, layouts, module_mounts, libraries, module_index,
+                        annotation, !foreign, true, false, !foreign) {
+                        success(ty) => ty,
+                        failure(error) => {
+                            throw error
+                        }
+                    }
+                }
+            if foreign && !result.is_c_value() { throw unsupported(annotation.span) }
+            let error = if let present(id) = header.error {
+                let effect = node(parsed, id)
+                let resolved = try signature_type(sources, declarations, layouts, module_mounts, libraries, module_index,
+                    effect, true, true, false, true)
+                if !resolved.is_effect_payload() {
+                    throw unsupported(effect.span)
+                }
+                present(resolved)
+            } else { none }
+            let symbol = if let present(name) = header.c_symbol.as_view() { present(name.duplicate()) } else { none }
+            if header.asynchronous {
+                let output_ty = if let present(err) = error {
+                    let present(ok) = result.effect_payload() else { throw unsupported(annotation.span) }
+                    let present(err_payload) = err.effect_payload() else { throw unsupported(annotation.span) }
+                    DataType.Outcome(OutcomeType(ok, err_payload))
+                } else { result }
+                let output_owned = match output_ty {
+                    DataType.Product(p) => !declarations[p.module_index].products[p.index].copyable,
+                    DataType.Enumeration(e) => !declarations[e.module_index].enumerations[e.index].copyable,
+                    DataType.Outcome(o) => {
+                        let ok_own = match o.ok {
+                            EffectPayload.Product(p) => !declarations[p.module_index].products[p.index].copyable,
+                            EffectPayload.Enumeration(e) => !declarations[e.module_index].enumerations[e.index].copyable,
+                            _ => false
+                        }
+                        let err_own = match o.err {
+                            EffectPayload.Product(p) => !declarations[p.module_index].products[p.index].copyable,
+                            EffectPayload.Enumeration(e) => !declarations[e.module_index].enumerations[e.index].copyable,
+                            _ => false
+                        }
+                        ok_own || err_own
+                    },
+                    _ => false
+                }
+                let poll_enum = EnumId(module_index, base_enum_count + new_enums.len())
+                var poll_variants = List<EnumVariant>()
+                poll_variants.push(EnumVariant(b"Ready".to_vec(), 0u128, IndexRange(0u32, 0u32), alloc.vec.from_array([output_ty])))
+                poll_variants.push(EnumVariant(b"Pending".to_vec(), 1u128, IndexRange(0u32, 0u32), List<DataType>()))
+                var poll_indices = Map<List<u8>, usize>()
+                let _ = poll_indices.insert(b"Ready".to_vec(), 0usize)
+                let _ = poll_indices.insert(b"Pending".to_vec(), 1usize)
+                new_enums.push(Enumeration(header.declaration, b"Poll".to_vec(),
+                    take poll_variants, EnumRepresentation.Native, !output_owned, ModuleVisibility.Public,
+                    take poll_indices, true, present(ObjectLayout(16u64, 8u64)), true,
+                    Map<List<u8>, usize>(), none, List<ProductParameter>(), none))
+                let coro_product = ProductId(module_index, base_product_count + new_products.len())
+                let coro_fields = alloc.vec.from_array([ProductField(b"state".to_vec(), FieldType.Scalar(Scalar.I32), 0u64, false, header.declaration)])
+                new_products.push(ProductHeader(header.declaration, b"Coroutine".to_vec(),
+                    node(parsed, header.declaration), Map<List<u8>, usize>(), List<ProductParameter>(),
+                    none, none, false, false, ModuleVisibility.Private, none, none, 0u8))
+                layouts[module_index].push(ProductState(take coro_fields, present(ObjectLayout(8u64, 8u64)), true, false, true, none))
+                let ctor_index = functions.len()
+                let poll_index = ctor_index + 1usize
+                var body_params = with_capacity<DataType>(parameters.len())
+                for p in parameters.as_slice() { body_params.push(p) }
+                functions.push(Function(header.declaration, header.body, DataType.Product(coro_product), take parameters,
+                    header.visibility.exported(), 0usize, header.inline_hint, header.unsafe_call, header.track_caller,
+                    none, none, none, none, List<usize>()))
+                let owner_index = parameter_owners[parameter_owners.len() - 1usize]
+                parameter_owners.push(owner_index)
+                functions.push(Function(header.declaration, header.body, DataType.Enumeration(poll_enum),
+                    alloc.vec.from_array([DataType.ProductPlace(coro_product)]), false, 0usize, InlineHint.Default,
+                    header.unsafe_call, false, none, none, none, none, List<usize>()))
+                let poll_id = FunctionId(module_index, poll_index)
+                let coro_key = coro_product.index
+                new_coroutines.push((coro_key, (poll_id, poll_enum, output_ty)))
+                let ctor_coro = coro_product
+                let poll_coro = coro_product
+                new_async.push((ctor_index, AsyncKind.Constructor(ctor_coro, poll_id)))
+                new_async.push((poll_index, AsyncKind.Poll(poll_coro, poll_enum, error, take body_params, result)))
+                continue
+            }
+            functions.push(Function(header.declaration, header.body, result, take parameters, header.visibility.exported(), 0usize,
+                header.inline_hint, header.unsafe_call, header.track_caller, take symbol, error, none, result_source, take format_parameters))
+        }
+        for item in take new_enums { declarations[module_index].enumerations.push(take item) }
+        for item in take new_products { declarations[module_index].products.push(take item) }
+        for (key, value) in take new_coroutines { let _ = declarations[module_index].coroutines.insert(key, value) }
+        for (key, value) in take new_async { let _ = declarations[module_index].async_functions.insert(key, take value) }
+        let implementations = core.mem.replace(mut declarations[module_index].implementations, List<interfaces.Implementation>())
+        var parameters = core.mem.replace(mut declarations[module_index].parameters, List<Map<List<u8>, usize>>())
+        let first_implementation = parameters.len()
+        for implementation in implementations.as_slice() {
+            let contract_owner = implementation.definition.module_index
+            for edge in declarations[contract_owner].interfaces.parents(implementation.definition.index) {
+                let parent = edge.contract
+                if !edge.arguments.is_empty() {
+                    let arguments = declarations[contract_owner].interfaces.instance_arguments(implementation.index)
+                    var inherited = with_capacity<Pointee>(edge.arguments.len())
+                    for slot in edge.arguments.as_slice() {
+                        inherited.push(if slot == arguments.len() { implementation.target.pointee() } else { arguments[slot] })
+                    }
+                    match capture declarations[parent.module_index].interfaces.require_applied_parent(parent.index, implementation.target,
+                        take inherited, implementation.span) {
+                        success(_) => {},
+                        failure(error) => { throw error }
+                    }
+                } else {
+                    match capture declarations[parent.module_index].interfaces.require_instance(parent.index, implementation.target,
+                        Map<usize, Pointee>(), implementation.span) {
+                        success(_) => {},
+                        failure(error) => { throw error }
+                    }
+                }
+            }
+            let receiver_product = if let interfaces.Target.Product(product) = implementation.target { present(product) } else { none }
+            if let present(product) = receiver_product,
+                declarations[contract_owner].interfaces.static_bound(implementation.definition.index) &&
+                !declarations[product.module_index].products[product.index].regions.is_empty() {
+                throw CheckError(CheckPhase.Type, implementation.span, "interface implementation requires a Static type")
+            }
+            let typed = {
+                let table = read declarations[contract_owner].interfaces
+                let abstract_methods = table.abstract_methods(implementation.definition.index)
+                if !abstract_methods.is_empty() {
+                    match take capture implement_abstract_scalar(sources, declarations, layouts, mounts, libraries, module_index,
+                        implementation, abstract_methods, mut functions, mut parameters, mut interface_defaults) {
+                        success(m) => present(take m),
+                        failure(error) => {
+                            throw error
+                        }
+                    }
+                } else if let present(contracts) = table.typed_methods(implementation.definition.index) {
+                    match take capture implement_typed_interface(sources, declarations, layouts, mounts, libraries, module_index,
+                        implementation, contracts, mut functions, mut parameters, mut interface_defaults) {
+                        success(m) => present(take m),
+                        failure(error) => {
+                            throw error
+                        }
+                    }
+                } else { none }
+            }
+            match take typed {
+                present(methods) => {
+                    declarations[contract_owner].interfaces.set_typed_methods(implementation, take methods)
+                    continue
+                },
+                none => {}
+            }
+            var results = Map<u32, DataType>()
+            let receiver_type = if let present(product) = receiver_product {
+                present(read_product_type(product, layouts[product.module_index][product.index]))
+            } else if let interfaces.Target.Scalar(scalar) = implementation.target {
+                if scalar.has_scalar_storage() { present(DataType.ReadScalarPlace(scalar)) }
+                else if scalar.is(Scalar.Never) { present(DataType.Scalar(Scalar.Never)) }
+                else { none }
+            } else if let interfaces.Target.Enumeration(id) = implementation.target {
+                present(DataType.Enumeration(id))
+            } else { none }
+            let members = implementation.members
+            for position in members.children.begin..members.children.end {
+                let method = node(parsed, parsed.children[position as usize])
+                if !method.kind.is(NodeKind.Function) { continue }
+                for child_index in method.children.begin..method.children.end {
+                    let id = parsed.children[child_index as usize]
+                    let annotation = node(parsed, id)
+                    if annotation.kind.is(NodeKind.Parameters) {
+                        for position in annotation.children.begin..annotation.children.end {
+                            let parameter = node(parsed, parsed.children[position as usize])
+                            if parameter.children.end - parameter.children.begin != 2u32 { continue }
+                            let id = child(parsed, parameter, 1u32)
+                            let ty = node(parsed, id)
+                            if ty.kind.is(NodeKind.TypeName) {
+                                let head = node(parsed, child(parsed, ty, 0u32)).span
+                                let spelling = read bytes[head.begin as usize..head.end as usize]
+                                if spelling != b"Self" && primitive_scalar(spelling).is_none() {
+                                    let actual = try signature_type(sources, declarations, layouts, module_mounts, libraries,
+                                        module_index, ty, true, false)
+                                    let _ = results.insert(id.index, actual)
+                                }
+                            }
+                        }
+                    } else if let present(payload) = try receiver_borrow_payload(bytes, parsed, annotation) {
+                        let present(_) = receiver_product else { throw unsupported(annotation.span) }
+                        let product = try receiver_borrow_product(sources, declarations, layouts, module_mounts,
+                            libraries, module_index, receiver_product, node(parsed, payload))
+                        let _ = results.insert(id.index, read_product_type(product, layouts[product.module_index][product.index]))
+                    } else if annotation.kind.is(NodeKind.TypeApply) {
+                        if let success(actual) = capture signature_type(sources, declarations, layouts, module_mounts, libraries,
+                            module_index, annotation, true, true, false, true) {
+                            let _ = results.insert(id.index, actual)
+                        }
+                    } else if annotation.kind.is(NodeKind.TypeName) {
+                        let head = node(parsed, child(parsed, annotation, 0u32)).span
+                        let spelling = read bytes[head.begin as usize..head.end as usize]
+                        if spelling != b"Self" && primitive_scalar(spelling).is_none(),
+                            let present(NominalType.Product(_) | NominalType.Enumeration(_) | NominalType.Alias(_)) = try annotation_nominal(sources, declarations, module_mounts,
+                                libraries, module_index, annotation) {
+                            let actual = try signature_type(sources, declarations, layouts, module_mounts, libraries,
+                                module_index, annotation, true, true, false, true)
+                            let _ = results.insert(id.index, actual)
+                        }
+                    }
+                }
+            }
+            match capture declarations[contract_owner].interfaces.implement(bytes, parsed, implementation,
+                module_index, results, receiver_type, mut functions, mut parameters) {
+                success(_) => {},
+                failure(error) => { throw error }
+            }
+        }
+        for index in first_implementation..parameters.len() { parameter_owners.push(index) }
+        for index in 0usize..declarations[module_index].products.len() {
+            let product = ProductId(module_index, index)
+            let header = read declarations[module_index].products[index]
+            let destructor_body = if let present(application) = header.application.as_view() {
+                application.destructor_body
+            } else if header.parameters.is_empty(), let present(destructor) = header.destructor {
+                present(child(parsed, node(parsed, destructor), 0u32))
+            } else { none }
+            if let present(body) = destructor_body, let present(destructor) = header.destructor {
+                if !owned_product_value(declarations, layouts, product) { continue }
+                let id = FunctionId(module_index, functions.len())
+                var bindings = Map<List<u8>, usize>()
+                let _ = bindings.insert(b"self".to_vec(), 0usize)
+                parameter_owners.push(parameters.len())
+                parameters.push(take bindings)
+                functions.push(Function(destructor, body, DataType.Scalar(Scalar.Unit),
+                    alloc.vec.from_array([DataType.ProductPlace(product)]), false, 0usize,
+                    InlineHint.Default, false, false, none, none, none, none, List<usize>()))
+                let dtor_idx = id.index
+                if let present(app) = declarations[module_index].products[index].application.as_view() {
+                    var subs = Map<List<u8>, TypeIdentity>()
+                    let origin = app.origin
+                    let template = read declarations[origin.module_index].products[origin.index]
+                    let n = if template.parameters.len() < app.arguments.len() { template.parameters.len() } else { app.arguments.len() }
+                    for pi in 0usize..n {
+                        let arg_copy = app.arguments[pi]
+                        let _ = subs.insert(template.parameters[pi].name.as_slice().to_vec(), arg_copy)
+                    }
+                    let _ = declarations[module_index].member_substitutions.insert(dtor_idx, take subs)
+                }
+                declarations[module_index].products[index].destructor_function = present(id)
+            }
+        }
+        declarations[module_index].definition_ids = take definitions
+        declarations[module_index].parameter_owners = take parameter_owners
+        declarations[module_index].parameters = take parameters
+        declarations[module_index].functions = take functions
+    }
+    for request in interface_defaults.as_slice() {
+        match capture materialize_interface_default(sources, mut declarations, layouts, mounts, libraries, request) {
+            success(_) => {},
+            failure(error) => { throw error }
+        }
+    }
+    match capture check_abstract_interface_defaults(sources, declarations, layouts, mounts, libraries) {
+        success(_) => {},
+        failure(error) => { throw error }
+    }
+}

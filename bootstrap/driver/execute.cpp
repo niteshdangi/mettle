@@ -524,7 +524,9 @@ int runUnitTests(const Options &options, bool &built,
   }
   std::string program;
   std::vector<Module::TestFunction> tests;
-  if (int status = buildInto(options, work, &tests, program, &sourceModules)) {
+  Options selected = options;
+  selected.unitTests = true;
+  if (int status = buildInto(selected, work, &tests, program, &sourceModules)) {
     built = false;
     return status;
   }

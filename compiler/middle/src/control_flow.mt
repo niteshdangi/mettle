@@ -1,0 +1,1428 @@
+import alloc.vec.{ List, with_capacity }
+import mettle_foundation.Span
+import mettle_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile, SourceModule, source_file }
+import mettle_frontend as frontend
+import mettle_ir.{ Arithmetic, Bitwise, Comparison, Edge, ExtOp, FunctionId, Instruction, Operation, Terminator }
+import mettle_syntax.{ NodeId, NodeKind, Parsed }
+import mettle_types.{ CopyPayload, DataType, FieldType, Pointee, ProductId, Scalar }
+import super.{ Builder, LocalValue, LoopFrame, LoweringError, Value, Work, child, emit_zero_value, find_iterator_next, find_local_slot_in_subtree, find_local_type_in_subtree, find_product_by_name, lower, operator, owns_value, value_type }
+import super.patterns.{ field_data_type, lower_nested_pattern, lower_tuple_pattern, nested_miss_edge, pattern_alternative, pattern_count }
+
+pub parent fn lower_if_optional(mut builder: Builder, read source: SourceFile, read parsed: Parsed,
+    read expressions: BodyFacts, read checked: List<CheckedModule>, id: NodeId, binding_index: usize?): Unit throws LoweringError {
+    let item = parsed.nodes[id.index as usize]
+    let at = item.span
+    let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
+    let input = try builder.pop_value(at)
+    let result = value_type(fact)
+    let owned = if let present(ty) = result { owns_value(checked, ty) } else { false }
+    let cond_node = parsed.nodes[child(parsed, item, 0usize).index as usize]
+    let pat_node = parsed.nodes[child(parsed, cond_node, 0usize).index as usize]
+    let sub_id = if pat_node.children.end - pat_node.children.begin >= 2u32 { present(child(parsed, pat_node, 1usize)) } else { none }
+    let sub_tuple = if let present(sub) = sub_id, let present(sf) = expressions.expression(sub),
+        let present(Binding.TuplePattern) = sf.binding { present(sub) } else { none }
+    let sub_payload = if let present(sub) = sub_id, let present(sf) = expressions.expression(sub),
+        let present(Binding.PayloadPattern(ordinal, first)) = sf.binding,
+        let present(owner) = sf.enumeration { present((sub, owner, ordinal, first)) } else { none }
+    let alternative = builder.continuation(none, at)
+    var owned_dest: Value? = none
+    let consequent = if let DataType.RawOptionalCell(prod) = input.value_type {
+        let block = builder.continuation(none, at, false, alloc.vec.from_array([DataType.ReadProductPlace(prod)]))
+        let taken = builder.edge(block)
+        let skipped = builder.edge(alternative)
+        builder.close(Terminator.BranchOptionalCell(prod, input.slot, take taken, take skipped))
+        block
+    } else if let DataType.Optional(payload) = input.value_type {
+        if let present(src_root) = input.root {
+            let dest = builder.new_root(payload.value_type())
+            let present(dest_root) = dest.root else { throw LoweringError.Inconsistent(at) }
+            owned_dest = present(dest)
+            let block = builder.continuation(none, at)
+            let taken = builder.edge(block)
+            let skipped = builder.edge(alternative)
+            builder.close(Terminator.SwitchOwnedOptional(payload, src_root, dest_root, take taken, take skipped))
+            block
+        } else {
+            let block = builder.continuation(present(payload.value_type()), at)
+            let taken = builder.edge(block)
+            let skipped = builder.edge(alternative)
+            builder.close(Terminator.SwitchOptional(payload, input.slot, take taken, take skipped))
+            block
+        }
+    } else if let DataType.ByteSlicePointer(access) = input.value_type {
+        let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
+        builder.emit_value(Operation.Ext(ExtOp.make(25u8, DataType.Pointer(ptr_ty), input.slot)), DataType.Pointer(ptr_ty), at)
+        let raw_ptr = try builder.pop_value(at)
+        builder.emit_value(Operation.NullPointer(ptr_ty), DataType.Pointer(ptr_ty), at)
+        let null_ptr = try builder.pop_value(at)
+        builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, at)
+        let is_non_null = try builder.pop_value(at)
+        let block = builder.continuation(none, at, false, alloc.vec.from_array([DataType.BorrowedBytes]))
+        builder.emit_value(Operation.RawToByteSlice(input.slot), DataType.BorrowedBytes, at)
+        let view_v = try builder.pop_value(at)
+        let base_e = builder.edge(block)
+        var full = alloc.vec.from_array([view_v.slot])
+        for ex in base_e.arguments.as_slice() { full.push(ex) }
+        let skipped = builder.edge(alternative)
+        builder.close(Terminator.Branch(is_non_null.slot, Edge(block, take full), take skipped))
+        block
+    } else { throw LoweringError.Inconsistent(at) }
+    let mark = builder.locals.len()
+    let joined = if result.is_present() {
+        let block = builder.continuation(result, at, owned)
+        builder.work.push(Work.Enter(block))
+        builder.work.push(Work.Jump(block))
+        present(block)
+    } else { none }
+    let no = if item.children.end - item.children.begin == 3u32 {
+        Work.Evaluate(child(parsed, item, 2))
+    } else { Work.Unit(at) }
+    builder.work.push(no)
+    builder.work.push(Work.Enter(alternative))
+    if let present(block) = joined { builder.work.push(Work.Jump(block)) }
+    builder.work.push(Work.LeaveScope(mark, at))
+    builder.work.push(Work.Evaluate(child(parsed, item, 1)))
+    if let DataType.RawOptionalCell(_) | DataType.ByteSlicePointer(_) = input.value_type { builder.enter(consequent, 1usize) }
+    else { builder.enter(consequent) }
+    let data = if let present(od) = owned_dest { od } else { try builder.pop_value(at) }
+    if let present(sub) = sub_tuple {
+        try lower_tuple_pattern(mut builder, source, parsed, expressions, checked, sub, data, present(alternative), mark, present(id))
+    } else if let present((sub, _, _, _)) = sub_payload {
+        try lower_nested_pattern(mut builder, source, parsed, expressions, checked, sub, data, present(alternative), mark, present(id))
+    } else if let present(index) = binding_index {
+        let stored = if data.root.is_none() && expressions.local_is_addressed(index) && data.value_type.stored_type().is_none() && data.value_type.as_place().is_present() {
+            try builder.address(data, at)
+            try builder.pop_value(at)
+        } else { data }
+        try builder.bind(expressions, index, stored, at)
+    } else if parsed.nodes[child(parsed, parsed.nodes[child(parsed, item, 0).index as usize], 0usize).index as usize].children.end - parsed.nodes[child(parsed, parsed.nodes[child(parsed, item, 0).index as usize], 0usize).index as usize].children.begin >= 2u32 {
+        let pnode = parsed.nodes[child(parsed, parsed.nodes[child(parsed, item, 0).index as usize], 0usize).index as usize]
+        try lower_nested_pattern(mut builder, source, parsed, expressions, checked, child(parsed, pnode, 1usize), data, present(alternative), mark, present(id))
+    } else if owned_dest.is_present() { builder.drop_value(data, at) }
+}
+
+pub parent fn lower_loop_body(mut builder: Builder, read source: SourceFile, read parsed: Parsed,
+    id: NodeId, condition_id: NodeId?): Unit throws LoweringError {
+    let item = parsed.nodes[id.index as usize]
+    let at = item.span
+    if builder.loops.is_empty() { throw LoweringError.Inconsistent(at) }
+    let frame = builder.loops[builder.loops.len() - 1usize]
+    if let present(condition_node) = condition_id {
+        let condition = try builder.pop_value(at)
+        let literal = frontend.literal_condition(source, condition_node)
+        if literal != present(true) {
+            let present(exit) = frame.exit else { throw LoweringError.Inconsistent(at) }
+            if literal == present(false) {
+                let edge = builder.edge(exit)
+                builder.close(Terminator.Jump(take edge))
+                return
+            }
+            let body_block = builder.continuation(none, at)
+            builder.branch(condition.slot, body_block, exit)
+            builder.enter(body_block)
+        }
+    }
+    builder.work.push(Work.ContinueLoop(at))
+    builder.work.push(Work.Discard(at))
+    builder.work.push(Work.Evaluate(parsed.children[(item.children.end - 1u32) as usize]))
+}
+
+pub parent fn lower_while_single(mut builder: Builder, read source: SourceFile, read parsed: Parsed,
+    read expressions: BodyFacts, read checked: List<CheckedModule>, id: NodeId, clause: NodeId): Unit throws LoweringError {
+    let item = parsed.nodes[id.index as usize]
+    let cnode = parsed.nodes[clause.index as usize]
+    let at = cnode.span
+    let present(fact) = expressions.expression(clause) else { throw LoweringError.Inconsistent(at) }
+    let value = try builder.pop_value(at)
+    let frame = builder.loops[builder.loops.len() - 1usize]
+    let present(exit) = frame.exit else { throw LoweringError.Inconsistent(at) }
+    let missed = try builder.loop_edge(exit, frame, frame.pending, none, at)
+    let present(Binding.OptionalPattern(binding_index)) = fact.binding else { throw LoweringError.Inconsistent(at) }
+    let DataType.Optional(payload) = value.value_type else { throw LoweringError.Inconsistent(at) }
+    let pat_node = parsed.nodes[child(parsed, cnode, 0usize).index as usize]
+    let sub_opt = if pat_node.children.end - pat_node.children.begin >= 2u32 {
+        let sub = child(parsed, pat_node, 1usize)
+        if let present(sf) = expressions.expression(sub), let present(Binding.TuplePattern) = sf.binding { present(sub) } else { none }
+    } else { none }
+    let data = if let present(src_root) = value.root {
+        let dest = builder.new_root(payload.value_type())
+        let present(dest_root) = dest.root else { throw LoweringError.Inconsistent(at) }
+        let matched = builder.continuation(none, at)
+        let taken = builder.edge(matched)
+        builder.close(Terminator.SwitchOwnedOptional(payload, src_root, dest_root, take taken, take missed))
+        builder.enter(matched)
+        dest
+    } else {
+        let matched = builder.continuation(present(payload.value_type()), at)
+        let taken = builder.edge(matched)
+        builder.close(Terminator.SwitchOptional(payload, value.slot, take taken, take missed))
+        builder.enter(matched)
+        try builder.pop_value(at)
+    }
+    if let present(sub) = sub_opt {
+        try lower_tuple_pattern(mut builder, source, parsed, expressions, checked, sub, data, present(exit), frame.locals, present(id))
+    } else if let present(index) = binding_index { try builder.bind(expressions, index, data, at) }
+    else if pat_node.children.end - pat_node.children.begin >= 2u32 {
+        try lower_nested_pattern(mut builder, source, parsed, expressions, checked, child(parsed, pat_node, 1usize), data, present(exit), frame.locals, present(id))
+    } else if data.root.is_present() { builder.drop_value(data, at) }
+    builder.work.push(Work.Discard(item.span))
+    builder.work.push(Work.Evaluate(parsed.children[(item.children.end - 1u32) as usize]))
+}
+
+pub parent fn lower_while_clause(mut builder: Builder, read parsed: Parsed, read expressions: BodyFacts,
+    id: NodeId, position: u32, end: u32): Unit throws LoweringError {
+    let item = parsed.nodes[id.index as usize]
+    if position == end {
+        builder.work.push(Work.Discard(item.span))
+        builder.work.push(Work.Evaluate(parsed.children[(item.children.end - 1u32) as usize]))
+    } else {
+        let clause = parsed.children[position as usize]
+        let present(fact) = expressions.expression(clause) else { throw LoweringError.Inconsistent(item.span) }
+        builder.work.push(Work.WhileGuard(id, position, end))
+        if let present(Binding.OptionalPattern(_)) = fact.binding {
+            builder.work.push(Work.Evaluate(child(parsed, parsed.nodes[clause.index as usize], 1usize)))
+        } else { builder.work.push(Work.Evaluate(clause)) }
+    }
+}
+
+pub parent fn lower_while_guard(mut builder: Builder, read source: SourceFile, read parsed: Parsed,
+    read expressions: BodyFacts, read checked: List<CheckedModule>, id: NodeId, position: u32, end: u32): Unit throws LoweringError {
+    let clause = parsed.children[position as usize]
+    let at = parsed.nodes[clause.index as usize].span
+    let present(fact) = expressions.expression(clause) else { throw LoweringError.Inconsistent(at) }
+    let value = try builder.pop_value(at)
+    let literal = frontend.literal_condition(source, clause)
+    if literal != present(true) {
+        let frame = builder.loops[builder.loops.len() - 1usize]
+        let present(exit) = frame.exit else { throw LoweringError.Inconsistent(at) }
+        let raw_missed = try builder.loop_edge(exit, frame, frame.pending, none, at)
+        var has_clause_owned = false
+        for li in frame.locals..builder.locals.len() {
+            if builder.locals[li].value.root.is_present() { has_clause_owned = true; break }
+        }
+        let missed = if has_clause_owned {
+            let drop_blk = builder.continuation(none, at)
+            let to_drop = builder.edge(drop_blk)
+            let prev = builder.current
+            var saved_vals = List<Value>()
+            for v in builder.values.as_slice() { saved_vals.push(v) }
+            var saved_slots = List<usize>()
+            for lb in builder.locals.as_slice() { saved_slots.push(lb.value.slot) }
+            builder.enter(drop_blk)
+            for li in frame.locals..builder.locals.len() {
+                builder.drop_value(builder.locals[li].value, at)
+            }
+            let to_exit = try builder.loop_edge(exit, frame, frame.pending, none, at)
+            builder.close(Terminator.Jump(take to_exit))
+            for li in 0usize..saved_slots.len() { builder.locals[li].value.slot = saved_slots[li] }
+            builder.values = take saved_vals
+            builder.current = prev
+            take to_drop
+        } else { take raw_missed }
+        if literal == present(false) {
+            builder.close(Terminator.Jump(take missed))
+            return
+        }
+        if let present(Binding.OptionalPattern(binding_index)) = fact.binding {
+            let cnode = parsed.nodes[clause.index as usize]
+            let DataType.Optional(payload) = value.value_type else { throw LoweringError.Inconsistent(at) }
+            let pat_node = parsed.nodes[child(parsed, cnode, 0usize).index as usize]
+            let sub_opt = if pat_node.children.end - pat_node.children.begin >= 2u32 {
+                let sub = child(parsed, pat_node, 1usize)
+                if let present(sf) = expressions.expression(sub), let present(Binding.TuplePattern) = sf.binding { present(sub) } else { none }
+            } else { none }
+            let data = if let present(src_root) = value.root {
+                let dest = builder.new_root(payload.value_type())
+                let present(dest_root) = dest.root else { throw LoweringError.Inconsistent(at) }
+                let matched = builder.continuation(none, at)
+                let taken = builder.edge(matched)
+                builder.close(Terminator.SwitchOwnedOptional(payload, src_root, dest_root, take taken, take missed))
+                builder.enter(matched)
+                dest
+            } else {
+                let matched = builder.continuation(present(payload.value_type()), at)
+                let taken = builder.edge(matched)
+                builder.close(Terminator.SwitchOptional(payload, value.slot, take taken, take missed))
+                builder.enter(matched)
+                try builder.pop_value(at)
+            }
+            if let present(sub) = sub_opt {
+                try lower_tuple_pattern(mut builder, source, parsed, expressions, checked, sub, data, present(exit), frame.locals, present(id))
+            } else if let present(index) = binding_index { try builder.bind(expressions, index, data, at) }
+            else if pat_node.children.end - pat_node.children.begin >= 2u32 {
+                try lower_nested_pattern(mut builder, source, parsed, expressions, checked, child(parsed, pat_node, 1usize), data, present(exit), frame.locals, present(id))
+            } else if data.root.is_present() { builder.drop_value(data, at) }
+        } else {
+            let next = builder.continuation(none, at)
+            let taken = builder.edge(next)
+            builder.close(Terminator.Branch(value.slot, take taken, take missed))
+            builder.enter(next)
+        }
+    }
+    builder.work.push(Work.WhileClause(id, position + 1u32, end))
+}
+
+pub parent fn lower_transfer(mut builder: Builder, read parsed: Parsed, read expressions: BodyFacts, id: NodeId): Unit throws LoweringError {
+    let item = parsed.nodes[id.index as usize]
+    let at = item.span
+    let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
+    let present(Binding.Loop(target)) = fact.binding else { throw LoweringError.Inconsistent(at) }
+    var index = builder.loops.len()
+    while index > 0usize && builder.loops[index - 1usize].id != target.index { index -= 1usize }
+    if index == 0usize { throw LoweringError.Inconsistent(at) }
+    let frame = builder.loops[index - 1usize]
+    if item.kind.is(NodeKind.Break) {
+        let value = try builder.pop_value(at)
+        if value.root.is_present() { throw LoweringError.Unsupported(at) }
+        builder.drop_roots(frame.first_root, at)
+        let present(exit) = frame.exit else { throw LoweringError.Inconsistent(at) }
+        let edge = try builder.loop_edge(exit, frame, frame.pending,
+            if frame.value_exit { present(value.slot) } else { none }, at)
+        builder.close(Terminator.Jump(take edge))
+    } else { try builder.continue_loop(index - 1usize, at) }
+}
+
+pub parent fn lower_if_guard(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>, id: NodeId, cond_id: NodeId, position: u32, end: u32, alternative: usize, joined: usize?, mark: usize): Unit throws LoweringError {
+    let clause = parsed.children[position as usize]
+    let cnode = parsed.nodes[clause.index as usize]
+    let at = cnode.span
+    if cnode.kind.is(NodeKind.Binding) {
+        let _ = try builder.pop_value(at)
+        builder.work.push(Work.IfClause(id, cond_id, position + 1u32, end, alternative, joined, mark))
+        return
+    }
+    if cnode.kind.is(NodeKind.Condition) {
+        let pat = child(parsed, cnode, 0usize)
+        let rhs = child(parsed, cnode, 1usize)
+        let rnode = parsed.nodes[rhs.index as usize]
+        if rnode.kind.is(NodeKind.Tuple) && expressions.expression(rhs).is_none() {
+            let arity = (rnode.children.end - rnode.children.begin) as usize
+            var comps = with_capacity<Value>(arity)
+            for _ in 0usize..arity { comps.push(try builder.pop_value(at)) }
+            comps.reverse()
+            let pnode = parsed.nodes[pat.index as usize]
+            let alt_count = pattern_count(pnode)
+            let cont = builder.continuation(none, at)
+            let base_vals = builder.values.len()
+            for v in comps.as_slice() { builder.values.push(v) }
+            let fail_wrap = builder.continuation(none, at)
+            for ai in 0u32..alt_count {
+                let alt_id = pattern_alternative(parsed, pat, pnode, ai)
+                let anode = parsed.nodes[alt_id.index as usize]
+                let alt_last = ai + 1u32 == alt_count
+                let alt_miss = if alt_last { fail_wrap } else { builder.continuation(none, anode.span) }
+                if anode.kind.is(NodeKind.PatternTuple) && (anode.children.end - anode.children.begin) as usize == arity {
+                    for ci in 0usize..arity {
+                        let sp_id = child(parsed, anode, ci)
+                        let comp = builder.values[base_vals + ci]
+                        try lower_nested_pattern(mut builder, source, parsed, expressions, checked, sp_id, comp, present(alt_miss), mark, present(id))
+                    }
+                    builder.values.truncate(base_vals)
+                    let je = builder.edge(cont)
+                    builder.close(Terminator.Jump(take je))
+                    if !alt_last { builder.enter(alt_miss) }
+                } else {
+                    builder.values.truncate(base_vals)
+                    let je = builder.edge(cont)
+                    builder.close(Terminator.Jump(take je))
+                    break
+                }
+            }
+            builder.enter(fail_wrap)
+            builder.values.truncate(base_vals)
+            var sv = List<LocalValue>()
+            while builder.locals.len() > mark { sv.push(builder.locals.pop().or_panic()) }
+            let to_alt = builder.edge(alternative)
+            while let present(lb) = sv.pop() { builder.locals.push(take lb) }
+            builder.close(Terminator.Jump(take to_alt))
+            builder.enter(cont)
+            builder.work.push(Work.IfClause(id, cond_id, position + 1u32, end, alternative, joined, mark))
+            return
+        }
+    }
+    let fact_opt = expressions.expression(clause)
+    let value = try builder.pop_value(at)
+    let missed = nested_miss_edge(mut builder, present(alternative), mark, at)
+    let alt_target = missed.block
+    if let present(fact) = fact_opt, let present(Binding.OptionalPattern(binding_index)) = fact.binding {
+        let pat_node = parsed.nodes[child(parsed, cnode, 0usize).index as usize]
+        let sub_opt = if pat_node.children.end - pat_node.children.begin >= 2u32 {
+            let sub = child(parsed, pat_node, 1usize)
+            if parsed.nodes[sub.index as usize].kind.is(NodeKind.PatternTuple) ||
+                (if let present(sf) = expressions.expression(sub), let present(Binding.TuplePattern) = sf.binding { true } else { false }) { present(sub) } else { none }
+        } else { none }
+        if let DataType.RawOptionalCell(prod) = value.value_type {
+            let matched = builder.continuation(none, at, false, alloc.vec.from_array([DataType.ReadProductPlace(prod)]))
+            let taken = builder.edge(matched)
+            builder.close(Terminator.BranchOptionalCell(prod, value.slot, take taken, take missed))
+            builder.enter(matched, 1usize)
+            let data = try builder.pop_value(at)
+            if let present(index) = binding_index { try builder.bind(expressions, index, data, at) }
+        } else if let DataType.ByteSlicePointer(access) = value.value_type {
+            let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
+            builder.emit_value(Operation.Ext(ExtOp.make(25u8, DataType.Pointer(ptr_ty), value.slot)), DataType.Pointer(ptr_ty), at)
+            let raw_ptr = try builder.pop_value(at)
+            builder.emit_value(Operation.NullPointer(ptr_ty), DataType.Pointer(ptr_ty), at)
+            let null_ptr = try builder.pop_value(at)
+            builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, at)
+            let is_non_null = try builder.pop_value(at)
+            let matched = builder.continuation(none, at, false, alloc.vec.from_array([DataType.BorrowedBytes]))
+            builder.emit_value(Operation.RawToByteSlice(value.slot), DataType.BorrowedBytes, at)
+            let view_v = try builder.pop_value(at)
+            let base_e = builder.edge(matched)
+            var full = alloc.vec.from_array([view_v.slot])
+            for ex in base_e.arguments.as_slice() { full.push(ex) }
+            builder.close(Terminator.Branch(is_non_null.slot, Edge(matched, take full), take missed))
+            builder.enter(matched, 1usize)
+            let data = try builder.pop_value(at)
+            if let present(index) = binding_index { try builder.bind(expressions, index, data, at) }
+            else if pat_node.children.end - pat_node.children.begin >= 2u32 {
+                try lower_nested_pattern(mut builder, source, parsed, expressions, checked, child(parsed, pat_node, 1usize), data, present(alternative), mark, present(id))
+            }
+        } else if let DataType.Optional(payload) = value.value_type {
+            let pay_ty = payload.value_type()
+            if let present(source_root) = value.root {
+                let dest = builder.new_root(pay_ty)
+                let present(dest_root) = dest.root else { throw LoweringError.Inconsistent(at) }
+                let matched = builder.continuation(none, at)
+                let taken = builder.edge(matched)
+                builder.close(Terminator.SwitchOwnedOptional(payload, source_root, dest_root, take taken, take missed))
+                builder.enter(matched)
+                if let present(sub) = sub_opt {
+                    try lower_tuple_pattern(mut builder, source, parsed, expressions, checked, sub, dest, present(alternative), mark, present(id))
+                } else if let present(index) = binding_index {
+                    try builder.bind(expressions, index, dest, at)
+                } else if pat_node.children.end - pat_node.children.begin >= 2u32 {
+                    try lower_nested_pattern(mut builder, source, parsed, expressions, checked, child(parsed, pat_node, 1usize), dest, present(alternative), mark, present(id))
+                } else { builder.drop_value(dest, at) }
+            } else {
+                let matched = builder.continuation(present(pay_ty), at)
+                let taken = builder.edge(matched)
+                builder.close(Terminator.SwitchOptional(payload, value.slot, take taken, take missed))
+                builder.enter(matched)
+                let data = try builder.pop_value(at)
+                if let present(sub) = sub_opt {
+                    try lower_tuple_pattern(mut builder, source, parsed, expressions, checked, sub, data, present(alternative), mark, present(id))
+                } else if let present(index) = binding_index {
+                    let stored = if data.root.is_none() && expressions.local_is_addressed(index) && data.value_type.stored_type().is_none() && data.value_type.as_place().is_present() {
+                        try builder.address(data, at)
+                        try builder.pop_value(at)
+                    } else { data }
+                    try builder.bind(expressions, index, stored, at)
+                }
+                else if pat_node.children.end - pat_node.children.begin >= 2u32 {
+                    try lower_nested_pattern(mut builder, source, parsed, expressions, checked, child(parsed, pat_node, 1usize), data, present(alternative), mark, present(id))
+                }
+            }
+        } else { throw LoweringError.Inconsistent(at) }
+    } else if let present(fact) = fact_opt, let present(Binding.TaggedPattern(alternate, binding_index)) = fact.binding {
+        let DataType.Outcome(outcome) = value.value_type else { throw LoweringError.Inconsistent(at) }
+        let pat_node = parsed.nodes[child(parsed, cnode, 0usize).index as usize]
+        let sub_opt = if pat_node.children.end - pat_node.children.begin >= 2u32 {
+            let sub = child(parsed, pat_node, 1usize)
+            if parsed.nodes[sub.index as usize].kind.is(NodeKind.PatternTuple) ||
+                (if let present(sf) = expressions.expression(sub), let present(Binding.TuplePattern) = sf.binding { true } else { false }) { present(sub) } else { none }
+        } else { none }
+        let pay_ty = if alternate { outcome.err.value_type() } else { outcome.ok.value_type() }
+        let unmatch_ty = if alternate { outcome.ok.value_type() } else { outcome.err.value_type() }
+        if let present(source_root) = value.root {
+            let ok_ty = outcome.ok.value_type()
+            let err_ty = outcome.err.value_type()
+            let ok_root = if owns_value(checked, ok_ty) { builder.new_root(ok_ty).root } else { none }
+            let err_root = if owns_value(checked, err_ty) { builder.new_root(err_ty).root } else { none }
+            let matched_root = if alternate { err_root } else { ok_root }
+            let missed_root = if alternate { ok_root } else { err_root }
+            let matched = builder.continuation(if matched_root.is_present() { none } else { present(pay_ty) }, at)
+            let taken = builder.edge(matched)
+            let miss_wrap = builder.continuation(if missed_root.is_present() { none } else { present(unmatch_ty) }, at)
+            let miss_edge = builder.edge(miss_wrap)
+            if alternate {
+                builder.close(Terminator.SwitchOwnedOutcome(outcome, source_root, ok_root, err_root, take miss_edge, take taken))
+            } else {
+                builder.close(Terminator.SwitchOwnedOutcome(outcome, source_root, ok_root, err_root, take taken, take miss_edge))
+            }
+            builder.enter(miss_wrap)
+            if let present(mr) = missed_root {
+                builder.drop_value(Value(0usize, unmatch_ty, present(mr)), at)
+            } else {
+                let _ = try builder.pop_value(at)
+            }
+            let to_alt = nested_miss_edge(mut builder, present(alternative), mark, at)
+            builder.close(Terminator.Jump(take to_alt))
+            builder.enter(matched)
+            let data = if let present(mr) = matched_root { Value(0usize, pay_ty, present(mr)) } else { try builder.pop_value(at) }
+            if let present(sub) = sub_opt {
+                try lower_tuple_pattern(mut builder, source, parsed, expressions, checked, sub, data, present(alternative), mark, present(id))
+            } else if let present(index) = binding_index {
+                try builder.bind(expressions, index, data, at)
+            } else if pat_node.children.end - pat_node.children.begin >= 2u32 {
+                try lower_nested_pattern(mut builder, source, parsed, expressions, checked, child(parsed, pat_node, 1usize), data, present(alternative), mark, present(id))
+            } else { builder.drop_value(data, at) }
+        } else {
+            let matched = builder.continuation(present(pay_ty), at)
+            let taken = builder.edge(matched)
+            let miss_wrap = builder.continuation(present(unmatch_ty), at)
+            let miss_edge = builder.edge(miss_wrap)
+            if alternate {
+                builder.close(Terminator.SwitchOutcome(outcome, value.slot, take miss_edge, take taken))
+            } else {
+                builder.close(Terminator.SwitchOutcome(outcome, value.slot, take taken, take miss_edge))
+            }
+            builder.enter(miss_wrap)
+            let _ = try builder.pop_value(at)
+            let to_alt = nested_miss_edge(mut builder, present(alternative), mark, at)
+            builder.close(Terminator.Jump(take to_alt))
+            builder.enter(matched)
+            let data = try builder.pop_value(at)
+            if let present(sub) = sub_opt {
+                try lower_tuple_pattern(mut builder, source, parsed, expressions, checked, sub, data, present(alternative), mark, present(id))
+            } else if let present(index) = binding_index { try builder.bind(expressions, index, data, at) }
+            else if pat_node.children.end - pat_node.children.begin >= 2u32 {
+                try lower_nested_pattern(mut builder, source, parsed, expressions, checked, child(parsed, pat_node, 1usize), data, present(alternative), mark, present(id))
+            }
+        }
+    } else if cnode.kind.is(NodeKind.Condition) {
+        let pat = child(parsed, cnode, 0usize)
+        try lower_nested_pattern(mut builder, source, parsed, expressions, checked, pat, value, present(alternative), mark, present(id))
+    } else {
+        let next = builder.continuation(none, at)
+        let taken = builder.edge(next)
+        builder.close(Terminator.Branch(value.slot, take taken, take missed))
+        builder.enter(next)
+    }
+    let _ = alt_target
+    builder.work.push(Work.IfClause(id, cond_id, position + 1u32, end, alternative, joined, mark))
+}
+
+pub parent fn lower_for_start(mut builder: Builder, read sources: List<SourceModule>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>, id: NodeId, range_id: NodeId): Unit throws LoweringError {
+    let item = parsed.nodes[id.index as usize]
+    let range = parsed.nodes[range_id.index as usize]
+    let at = item.span
+    var slice_elem: DataType? = none
+    var list_elem: DataType? = none
+    var map_iter: (DataType, Value)? = none
+    var text_iter = false
+    var set_iter = false
+    var base_opt: Value? = if range.kind.is(NodeKind.Range) { none } else { present(try builder.pop_value(at)) }
+    if let present(base) = base_opt, let present(iter_id) = match base.value_type {
+        DataType.Product(p) | DataType.ProductPlace(p) | DataType.ReadProductPlace(p) | DataType.RegionProduct(p, _) => present(p),
+        _ => none
+    } {
+        let iprod = read checked[iter_id.module_index].products[iter_id.index]
+        let is_list = iprod.fields.len() == 4usize && (if let FieldType.ThinPointer(_, _) = iprod.fields[0usize].field_type { true } else { false })
+        let is_map = !iprod.fields.is_empty() && (if let FieldType.Product(tbl_id) = iprod.fields[0usize].field_type,
+            checked[tbl_id.module_index].products[tbl_id.index].fields.len() >= 3usize,
+            let FieldType.ThinPointer(_, Pointee.Product(_)) = checked[tbl_id.module_index].products[tbl_id.index].fields[0usize].field_type,
+            let FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8)) = checked[tbl_id.module_index].products[tbl_id.index].fields[1usize].field_type { true } else { false })
+        let is_set = !iprod.fields.is_empty() && (if let FieldType.Product(inner_map_id) = iprod.fields[0usize].field_type,
+            !checked[inner_map_id.module_index].products[inner_map_id.index].fields.is_empty(),
+            let FieldType.Product(tbl_id) = checked[inner_map_id.module_index].products[inner_map_id.index].fields[0usize].field_type,
+            checked[tbl_id.module_index].products[tbl_id.index].fields.len() >= 3usize,
+            let FieldType.ThinPointer(_, Pointee.Product(_)) = checked[tbl_id.module_index].products[tbl_id.index].fields[0usize].field_type,
+            let FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8)) = checked[tbl_id.module_index].products[tbl_id.index].fields[1usize].field_type { true } else { false })
+        if !is_list && !is_map && !is_set {
+            let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
+            let body_id = parsed.children[(item.children.end - 1u32) as usize]
+            let offset = if frontend.loop_label(parsed, item).is_present() { 1usize } else { 0usize }
+            let pat_id = child(parsed, item, offset)
+            if let present((next_fn, payload)) = find_iterator_next(sources, checked, iter_id) {
+                let iter_place = if let DataType.ProductPlace(_) = base.value_type { base }
+                    else if base.root.is_present() { try builder.read_value(base, at, true) }
+                    else {
+                        try builder.address(base, at)
+                        try builder.pop_value(at)
+                    }
+                let locals = builder.locals.len()
+                let pending = builder.values.len()
+                let exit = builder.continuation(none, at)
+                builder.values.push(iter_place)
+                let header = builder.continuation(none, at)
+                let frame = LoopFrame(id.index, header, present(exit), locals, pending, false, 1usize, present(header), builder.owned.len())
+                let entry_e = builder.edge(header)
+                builder.close(Terminator.Jump(take entry_e))
+                builder.enter(header)
+                let cur_iter = builder.values[pending]
+                let opt_ty = DataType.Optional(payload)
+                builder.emit_value(Operation.Call(next_fn, alloc.vec.from_array([cur_iter.slot])), opt_ty, at)
+                if owns_value(checked, opt_ty) { try builder.protect(opt_ty, at) }
+                let next_opt = try builder.pop_value(at)
+                let exit_edge = try builder.loop_edge(exit, frame, pending, none, at)
+                builder.loops.push(frame)
+                let elem_val = if let present(src_root) = next_opt.root {
+                    let dest = builder.new_root(payload.value_type())
+                    let present(dest_root) = dest.root else { throw LoweringError.Inconsistent(at) }
+                    let run_body = builder.continuation(none, at)
+                    let body_edge = builder.edge(run_body)
+                    builder.close(Terminator.SwitchOwnedOptional(payload, src_root, dest_root, take body_edge, take exit_edge))
+                    builder.enter(run_body)
+                    dest
+                } else {
+                    let run_body = builder.continuation(present(payload.value_type()), at)
+                    let body_edge = builder.edge(run_body)
+                    builder.close(Terminator.SwitchOptional(payload, next_opt.slot, take body_edge, take exit_edge))
+                    builder.enter(run_body)
+                    try builder.pop_value(at)
+                }
+                if let present(Binding.Local(slot)) = fact.binding {
+                    var v = elem_val
+                    if expressions.local_is_addressed(slot) && v.root.is_none() && v.value_type.stored_type().is_none() && v.value_type.as_place().is_present() {
+                        try builder.address(v, at)
+                        v = try builder.pop_value(at)
+                    }
+                    try builder.bind(expressions, slot, v, at)
+                } else if let present(Binding.TuplePattern) = fact.binding {
+                    try lower_tuple_pattern(mut builder, source, parsed, expressions, checked, pat_id, elem_val)
+                } else if elem_val.root.is_present() {
+                    builder.drop_value(elem_val, at)
+                }
+                if let present(br) = base.root {
+                    var in_local = false
+                    for lb in builder.locals.as_slice() {
+                        if lb.value.root == present(br) { in_local = true; break }
+                    }
+                    if !in_local { builder.work.push(Work.DropRoot(br, at)) }
+                }
+                builder.work.push(Work.LoopEnd(at))
+                builder.work.push(Work.ContinueLoop(at))
+                builder.work.push(Work.Discard(at))
+                builder.work.push(Work.LeaveScope(locals, at))
+                builder.work.push(Work.Evaluate(body_id))
+                return
+            }
+            let is_place = base.value_type.stored_type().is_present()
+            let resolve_slots_bkt = if let present(Binding.Local(for_slot)) = fact.binding {
+                if let present(bt) = find_local_type_in_subtree(parsed, expressions, body_id, for_slot) { present(bt) }
+                else if let present(vt) = value_type(fact), !vt.is_scalar(Scalar.Unit) { present(vt) }
+                else { none }
+            } else { none }
+            let set_keys_info: (ProductId, ProductId, ProductId, ProductId?, bool)? = {
+                if iprod.fields.len() == 1usize, let FieldType.Product(f0) = iprod.fields[0usize].field_type {
+                    let p0 = read checked[f0.module_index].products[f0.index]
+                    let pair_opt: (ProductId, ProductId, ProductId?)? = if p0.fields.len() >= 3usize,
+                        let FieldType.Optional(CopyPayload.Product(slots_id) | CopyPayload.ReadProduct(slots_id)) = p0.fields[0usize].field_type {
+                        present((f0, slots_id, none))
+                    } else if p0.fields.len() == 1usize, let FieldType.Product(f1) = p0.fields[0usize].field_type {
+                        let p1 = read checked[f1.module_index].products[f1.index]
+                        if p1.fields.len() >= 3usize,
+                            let FieldType.Optional(CopyPayload.Product(slots_id) | CopyPayload.ReadProduct(slots_id)) = p1.fields[0usize].field_type {
+                            present((f1, slots_id, present(f0)))
+                        } else { none }
+                    } else { none }
+                    if let present((inner_f, slots_id, mid_opt)) = pair_opt {
+                        let sfields = read checked[slots_id.module_index].products[slots_id.index].fields
+                        if sfields.len() >= 3usize,
+                            let FieldType.ThinPointer(_, Pointee.Product(bkt_id)) = sfields[0usize].field_type {
+                            present((inner_f, slots_id, bkt_id, mid_opt, false))
+                        } else if sfields.len() == 2usize,
+                            let FieldType.RegionSlice(Pointee.Product(mu_id), _) = sfields[0usize].field_type {
+                            let bkt_id = if !checked[mu_id.module_index].products[mu_id.index].fields.is_empty(),
+                                let FieldType.Product(inner_bkt) = checked[mu_id.module_index].products[mu_id.index].fields[0usize].field_type {
+                                inner_bkt
+                            } else { mu_id }
+                            present((inner_f, slots_id, bkt_id, mid_opt, true))
+                        } else if sfields.len() == 2usize,
+                            (match sfields[0usize].field_type {
+                                FieldType.ByteSlicePointer(_) | FieldType.RegionSlice(Pointee.Scalar(Scalar.U8), _) => true,
+                                _ => false
+                            }),
+                            let present(want_key) = resolve_slots_bkt {
+                            let norm_key = match want_key {
+                                DataType.Pointer(tp) => match tp.pointee {
+                                    Pointee.Scalar(s) => DataType.Scalar(s),
+                                    Pointee.Product(p) => DataType.Product(p),
+                                    Pointee.Enumeration(e) => DataType.Enumeration(e)
+                                },
+                                _ => want_key.stored_type().or(want_key)
+                            }
+                            let mod_prods = read checked[slots_id.module_index].products
+                            var matched_bkt: ProductId? = none
+                            var fallback_bkt: ProductId? = none
+                            for pi in 0usize..mod_prods.len() {
+                                let cand = read mod_prods[pi]
+                                if cand.name.as_slice() != b"Bucket" || cand.fields.len() != 2usize { continue }
+                                if let success(kdt) = capture field_data_type(cand.fields[0usize].field_type, at), kdt.is(norm_key) {
+                                    let cid = ProductId(slots_id.module_index, pi)
+                                    if let FieldType.Scalar(Scalar.Unit) = cand.fields[1usize].field_type {
+                                        matched_bkt = present(cid)
+                                        break
+                                    }
+                                    if fallback_bkt.is_none() { fallback_bkt = present(cid) }
+                                }
+                            }
+                            let chosen_bkt = if matched_bkt.is_present() { matched_bkt } else { fallback_bkt }
+                            if let present(bkt_id) = chosen_bkt {
+                                present((inner_f, slots_id, bkt_id, mid_opt, true))
+                            } else { none }
+                        } else { none }
+                    } else { none }
+                } else { none }
+            }
+            if let present((inner_iter_id, slots_id, bkt_id, mid_wrap, slice_slots)) = set_keys_info {
+                var cur_v = if let DataType.RegionProduct(rp, _) = base.value_type {
+                    let place_ty = DataType.ReadProductPlace(rp)
+                    builder.emit_value(Operation.Ext(ExtOp.make(3u8, place_ty, base.slot)), place_ty, at)
+                    let pl = try builder.pop_value(at)
+                    let first_id = if let present(mw) = mid_wrap { mw } else { inner_iter_id }
+                    builder.emit_value(Operation.LoadField(iter_id, 0usize, pl.slot), DataType.Product(first_id), at)
+                    try builder.pop_value(at)
+                } else if is_place || base.root.is_present() {
+                    let pl = if base.root.is_present() { try builder.read_value(base, at, false) } else { base }
+                    let first_id = if let present(mw) = mid_wrap { mw } else { inner_iter_id }
+                    builder.emit_value(Operation.LoadField(iter_id, 0usize, pl.slot), DataType.Product(first_id), at)
+                    try builder.pop_value(at)
+                } else {
+                    let first_id = if let present(mw) = mid_wrap { mw } else { inner_iter_id }
+                    builder.emit_value(Operation.Project(iter_id, 0usize, base.slot), DataType.Product(first_id), at)
+                    try builder.pop_value(at)
+                }
+                if let present(mw) = mid_wrap {
+                    builder.emit_value(Operation.Project(mw, 0usize, cur_v.slot), DataType.Product(inner_iter_id), at)
+                    cur_v = try builder.pop_value(at)
+                }
+                let inner_v = cur_v
+                builder.emit_value(Operation.Project(inner_iter_id, 0usize, inner_v.slot), DataType.Optional(CopyPayload.Product(slots_id)), at)
+                let items_opt = try builder.pop_value(at)
+                let locals = builder.locals.len()
+                let pending = builder.values.len()
+                let exit = builder.continuation(none, at)
+                let has_slots = builder.continuation(present(DataType.Product(slots_id)), at)
+                let yes_e = builder.edge(has_slots)
+                let no_e = builder.edge(exit)
+                builder.close(Terminator.SwitchOptional(CopyPayload.Product(slots_id), items_opt.slot, take yes_e, take no_e))
+                builder.enter(has_slots)
+                let slots_v = try builder.pop_value(at)
+                let (ptr_val, ctrl_val, cap_val) = if slice_slots {
+                    let items_dt = try field_data_type(checked[slots_id.module_index].products[slots_id.index].fields[0usize].field_type, at)
+                    let ctrl_dt = try field_data_type(checked[slots_id.module_index].products[slots_id.index].fields[1usize].field_type, at)
+                    builder.emit_value(Operation.Project(slots_id, 0usize, slots_v.slot), items_dt, at)
+                    let items_sl = try builder.pop_value(at)
+                    builder.emit_value(Operation.Project(slots_id, 1usize, slots_v.slot), ctrl_dt, at)
+                    let ctrl_sl = try builder.pop_value(at)
+                    let bkt_ptr_ty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Product(bkt_id)))
+                    let ctrl_ptr_ty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
+                    builder.emit_value(Operation.Ext(ExtOp.make(25u8, bkt_ptr_ty, items_sl.slot)), bkt_ptr_ty, at)
+                    let pv = try builder.pop_value(at)
+                    builder.emit_value(Operation.Ext(ExtOp.make(25u8, ctrl_ptr_ty, ctrl_sl.slot)), ctrl_ptr_ty, at)
+                    let cv = try builder.pop_value(at)
+                    let ctrl_len_slot = if let DataType.ByteSlicePointer(_) = ctrl_sl.value_type {
+                        builder.emit_value(Operation.RawToByteSlice(ctrl_sl.slot), DataType.BorrowedBytes, at)
+                        (try builder.pop_value(at)).slot
+                    } else { ctrl_sl.slot }
+                    builder.emit(Operation.SliceLength(ctrl_len_slot), Scalar.Usize, at)
+                    let cp = try builder.pop_value(at)
+                    (pv, cv, cp)
+                } else {
+                    let ptr_dt = try field_data_type(checked[slots_id.module_index].products[slots_id.index].fields[0usize].field_type, at)
+                    let ctrl_dt = try field_data_type(checked[slots_id.module_index].products[slots_id.index].fields[1usize].field_type, at)
+                    builder.emit_value(Operation.Project(slots_id, 0usize, slots_v.slot), ptr_dt, at)
+                    let pv = try builder.pop_value(at)
+                    builder.emit_value(Operation.Project(slots_id, 1usize, slots_v.slot), ctrl_dt, at)
+                    let cv = try builder.pop_value(at)
+                    builder.emit_value(Operation.Project(slots_id, 2usize, slots_v.slot), DataType.Scalar(Scalar.Usize), at)
+                    let cp = try builder.pop_value(at)
+                    (pv, cv, cp)
+                }
+                builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
+                let zero_v = try builder.pop_value(at)
+                builder.values.push(zero_v)
+                builder.values.push(cap_val)
+                builder.values.push(ptr_val)
+                builder.values.push(ctrl_val)
+                let header = builder.continuation(none, at)
+                let frame = LoopFrame(id.index, header, present(exit), locals, pending, false, 4usize, none, builder.owned.len())
+                let entry_e = builder.edge(header)
+                builder.close(Terminator.Jump(take entry_e))
+                builder.enter(header)
+                let cur_i = builder.values[pending]
+                let end_c = builder.values[pending + 1usize]
+                builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, cur_i.slot, end_c.slot), Scalar.Bool, at)
+                let cond = try builder.pop_value(at)
+                let run_body = builder.continuation(none, at)
+                let body_edge = builder.edge(run_body)
+                let exit_edge = try builder.loop_edge(exit, frame, pending, none, at)
+                builder.loops.push(frame)
+                builder.close(Terminator.Branch(cond.slot, take body_edge, take exit_edge))
+                builder.enter(run_body)
+                let idx = builder.values[pending]
+                let cptr = builder.values[pending + 3usize]
+                builder.emit_value(Operation.Ext(ExtOp.make(4u8, DataType.Scalar(Scalar.U8), cptr.slot, idx.slot)), cptr.value_type, at)
+                let cp = try builder.pop_value(at)
+                builder.emit(Operation.Ext(ExtOp.make(5u8, DataType.Scalar(Scalar.U8), cp.slot)), Scalar.U8, at)
+                let cv = try builder.pop_value(at)
+                builder.emit(Operation.Integer(Scalar.U8, 128u128), Scalar.U8, at)
+                let lim = try builder.pop_value(at)
+                builder.emit(Operation.Compare(Comparison.Less, Scalar.U8, cv.slot, lim.slot), Scalar.Bool, at)
+                let occ = try builder.pop_value(at)
+                let hit = builder.continuation(none, at)
+                let skip = builder.continuation(none, at)
+                let hy = builder.edge(hit)
+                let hn = builder.edge(skip)
+                builder.close(Terminator.Branch(occ.slot, take hy, take hn))
+                builder.enter(skip)
+                try builder.continue_loop(builder.loops.len() - 1usize, at)
+                builder.enter(hit)
+                if let present(Binding.Local(slot)) = fact.binding {
+                    let pv = builder.values[pending + 2usize]
+                    let ci = builder.values[pending]
+                    builder.emit_value(Operation.Ext(ExtOp.make(4u8, DataType.Product(bkt_id), pv.slot, ci.slot)), pv.value_type, at)
+                    let eptr = try builder.pop_value(at)
+                    builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.ReadProductPlace(bkt_id), eptr.slot)), DataType.ReadProductPlace(bkt_id), at)
+                    let bkt_val = try builder.pop_value(at)
+                    let key_ft = checked[bkt_id.module_index].products[bkt_id.index].fields[0usize].field_type
+                    let key_dt = try field_data_type(key_ft, at)
+                    var bound_val = if owns_value(checked, key_dt), let present(kp) = key_dt.as_read_place() {
+                        builder.emit_value(Operation.ProjectStorage(bkt_id, 0usize, bkt_val.slot), kp, at)
+                        try builder.pop_value(at)
+                    } else {
+                        builder.emit_value(Operation.LoadField(bkt_id, 0usize, bkt_val.slot), key_dt, at)
+                        try builder.pop_value(at)
+                    }
+                    if expressions.local_is_addressed(slot) && bound_val.root.is_none() && bound_val.value_type.stored_type().is_none() && bound_val.value_type.as_place().is_present() {
+                        try builder.address(bound_val, at)
+                        bound_val = try builder.pop_value(at)
+                    }
+                    try builder.bind(expressions, slot, bound_val, at)
+                }
+                if let present(br) = base.root {
+                    var in_local = false
+                    for lb in builder.locals.as_slice() {
+                        if lb.value.root == present(br) { in_local = true; break }
+                    }
+                    if !in_local { builder.work.push(Work.DropRoot(br, at)) }
+                }
+                builder.work.push(Work.LoopEnd(at))
+                builder.work.push(Work.ForStep(at, false))
+                builder.work.push(Work.ContinueLoop(at))
+                builder.work.push(Work.Discard(at))
+                builder.work.push(Work.LeaveScope(locals, at))
+                builder.work.push(Work.Evaluate(body_id))
+                return
+            }
+            if iprod.name.as_slice() == b"Iter" || iprod.name.as_slice() == b"SplitPaths" {
+                let is_split = iprod.name.as_slice() == b"SplitPaths"
+                let raw_bytes = if is_split {
+                    let p_dt = try field_data_type(iprod.fields[0usize].field_type, at)
+                    let p_val = if let DataType.RegionProduct(rp, _) = base.value_type {
+                        let place_ty = DataType.ReadProductPlace(rp)
+                        builder.emit_value(Operation.Ext(ExtOp.make(3u8, place_ty, base.slot)), place_ty, at)
+                        let pl = try builder.pop_value(at)
+                        builder.emit_value(Operation.LoadField(iter_id, 0usize, pl.slot), p_dt, at)
+                        try builder.pop_value(at)
+                    } else if is_place || base.root.is_present() {
+                        let pl = if base.root.is_present() { try builder.read_value(base, at, false) } else { base }
+                        builder.emit_value(Operation.LoadField(iter_id, 0usize, pl.slot), p_dt, at)
+                        try builder.pop_value(at)
+                    } else {
+                        builder.emit_value(Operation.Project(iter_id, 0usize, base.slot), p_dt, at)
+                        try builder.pop_value(at)
+                    }
+                    if let DataType.ReadByteProduct(os_id) = p_val.value_type {
+                        builder.emit_value(Operation.ProjectByteTail(os_id, p_val.slot), DataType.BorrowedBytes, at)
+                        try builder.pop_value(at)
+                    } else if let DataType.Pointer(pt) = p_val.value_type, let Pointee.Product(os_id) = pt.pointee {
+                        builder.emit_value(Operation.Ext(ExtOp.make(5u8, DataType.ReadByteProduct(os_id), p_val.slot)), DataType.ReadByteProduct(os_id), at)
+                        let rbp = try builder.pop_value(at)
+                        builder.emit_value(Operation.ProjectByteTail(os_id, rbp.slot), DataType.BorrowedBytes, at)
+                        try builder.pop_value(at)
+                    } else if let DataType.Pointer(_) = p_val.value_type {
+                        builder.emit_value(Operation.Ext(ExtOp.make(5u8, DataType.BorrowedBytes, p_val.slot)), DataType.BorrowedBytes, at)
+                        try builder.pop_value(at)
+                    } else { p_val }
+                } else {
+                    let FieldType.Product(comp_id) = iprod.fields[0usize].field_type else { throw LoweringError.Inconsistent(range.span) }
+                    let comp_v = if let DataType.RegionProduct(rp, _) = base.value_type {
+                        let place_ty = DataType.ReadProductPlace(rp)
+                        builder.emit_value(Operation.Ext(ExtOp.make(3u8, place_ty, base.slot)), place_ty, at)
+                        let pl = try builder.pop_value(at)
+                        builder.emit_value(Operation.LoadField(iter_id, 0usize, pl.slot), DataType.Product(comp_id), at)
+                        try builder.pop_value(at)
+                    } else if is_place || base.root.is_present() {
+                        let pl = if base.root.is_present() { try builder.read_value(base, at, false) } else { base }
+                        builder.emit_value(Operation.LoadField(iter_id, 0usize, pl.slot), DataType.Product(comp_id), at)
+                        try builder.pop_value(at)
+                    } else {
+                        builder.emit_value(Operation.Project(iter_id, 0usize, base.slot), DataType.Product(comp_id), at)
+                        try builder.pop_value(at)
+                    }
+                    let p_dt = try field_data_type(checked[comp_id.module_index].products[comp_id.index].fields[0usize].field_type, at)
+                    builder.emit_value(Operation.Project(comp_id, 0usize, comp_v.slot), p_dt, at)
+                    let path_v = try builder.pop_value(at)
+                    if let DataType.ReadByteProduct(path_id) = path_v.value_type {
+                        builder.emit_value(Operation.ProjectByteTail(path_id, path_v.slot), DataType.BorrowedBytes, at)
+                        try builder.pop_value(at)
+                    } else if let DataType.Pointer(pt) = path_v.value_type, let Pointee.Product(path_id) = pt.pointee {
+                        builder.emit_value(Operation.Ext(ExtOp.make(5u8, DataType.ReadByteProduct(path_id), path_v.slot)), DataType.ReadByteProduct(path_id), at)
+                        let rbp = try builder.pop_value(at)
+                        builder.emit_value(Operation.ProjectByteTail(path_id, rbp.slot), DataType.BorrowedBytes, at)
+                        try builder.pop_value(at)
+                    } else if let DataType.Pointer(_) = path_v.value_type {
+                        builder.emit_value(Operation.Ext(ExtOp.make(5u8, DataType.BorrowedBytes, path_v.slot)), DataType.BorrowedBytes, at)
+                        try builder.pop_value(at)
+                    } else { path_v }
+                }
+                let sep: u8 = if is_split { b':' } else { b'/' }
+                let target_prod = if is_split { find_product_by_name(checked, b"PathBuf") } else { find_product_by_name(checked, b"OsStr") }
+                builder.emit(Operation.SliceLength(raw_bytes.slot), Scalar.Usize, at)
+                let total_len = try builder.pop_value(at)
+                builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
+                let start_i = try builder.pop_value(at)
+                let locals = builder.locals.len()
+                let pending = builder.values.len()
+                let exit = builder.continuation(none, at)
+                builder.values.push(start_i)
+                builder.values.push(total_len)
+                builder.values.push(raw_bytes)
+                let header = builder.continuation(none, at)
+                let frame = LoopFrame(id.index, header, present(exit), locals, pending, false, 3usize, present(header), builder.owned.len())
+                let entry_e = builder.edge(header)
+                builder.close(Terminator.Jump(take entry_e))
+                builder.enter(header)
+                let cur_pos = builder.values[pending]
+                let cur_len = builder.values[pending + 1usize]
+                builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, cur_pos.slot, cur_len.slot), Scalar.Bool, at)
+                let has_more = try builder.pop_value(at)
+                let scan_start = builder.continuation(none, at)
+                let scan_e = builder.edge(scan_start)
+                let exit_e = try builder.loop_edge(exit, frame, pending, none, at)
+                builder.loops.push(frame)
+                builder.close(Terminator.Branch(has_more.slot, take scan_e, take exit_e))
+                builder.enter(scan_start)
+                let s0 = builder.values[pending]
+                let slen = builder.values[pending + 1usize]
+                let sbytes = builder.values[pending + 2usize]
+                builder.values.push(s0)
+                let scan_loop = builder.continuation(none, at)
+                let sl_e = builder.edge(scan_loop)
+                builder.close(Terminator.Jump(take sl_e))
+                builder.enter(scan_loop)
+                let seg_end = builder.values[pending + 3usize]
+                let slen2 = builder.values[pending + 1usize]
+                let sbytes2 = builder.values[pending + 2usize]
+                builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, seg_end.slot, slen2.slot), Scalar.Bool, at)
+                let in_b = try builder.pop_value(at)
+                let check_ch = builder.continuation(none, at)
+                let got_seg = builder.continuation(none, at)
+                let c_e = builder.edge(check_ch)
+                let g_e = builder.edge(got_seg)
+                builder.close(Terminator.Branch(in_b.slot, take c_e, take g_e))
+                builder.enter(check_ch)
+                let ce = builder.values[pending + 3usize]
+                let cb = builder.values[pending + 2usize]
+                builder.emit_value(Operation.SliceIndex(cb.slot, ce.slot, Scalar.Usize, DataType.Scalar(Scalar.U8), false), DataType.Scalar(Scalar.U8), at)
+                let ch = try builder.pop_value(at)
+                builder.emit(Operation.Integer(Scalar.U8, sep as u128), Scalar.U8, at)
+                let sv = try builder.pop_value(at)
+                builder.emit(Operation.Compare(Comparison.Equal, Scalar.U8, ch.slot, sv.slot), Scalar.Bool, at)
+                let is_sep = try builder.pop_value(at)
+                let adv = builder.continuation(none, at)
+                let g2_e = builder.edge(got_seg)
+                let a_e = builder.edge(adv)
+                builder.close(Terminator.Branch(is_sep.slot, take g2_e, take a_e))
+                builder.enter(adv)
+                let ae = builder.values[pending + 3usize]
+                builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, at)
+                let one = try builder.pop_value(at)
+                builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, ae.slot, one.slot), Scalar.Usize, at)
+                builder.values[pending + 3usize] = try builder.pop_value(at)
+                let back_sl = builder.edge(scan_loop)
+                builder.close(Terminator.Jump(take back_sl))
+                builder.enter(got_seg)
+                let seg_begin = builder.values[pending]
+                let seg_stop = builder.values[pending + 3usize]
+                let seg_len = builder.values[pending + 1usize]
+                let seg_bytes = builder.values[pending + 2usize]
+                builder.emit_value(Operation.SliceRange(seg_bytes.slot, seg_begin.slot, present(seg_stop.slot), false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, at)
+                let seg_slice = try builder.pop_value(at)
+                builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, seg_stop.slot, seg_len.slot), Scalar.Bool, at)
+                let has_sep = try builder.pop_value(at)
+                builder.values.push(seg_slice)
+                let next_start_blk = builder.continuation(present(DataType.Scalar(Scalar.Usize)), at)
+                let plus1_blk = builder.continuation(none, at)
+                let at_end_blk = builder.continuation(none, at)
+                let p1_e = builder.edge(plus1_blk)
+                let ae_e = builder.edge(at_end_blk)
+                builder.close(Terminator.Branch(has_sep.slot, take p1_e, take ae_e))
+                builder.enter(plus1_blk)
+                let st1 = builder.values[pending + 3usize]
+                builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, at)
+                let one2 = try builder.pop_value(at)
+                builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, st1.slot, one2.slot), Scalar.Usize, at)
+                let j_p1 = builder.edge(next_start_blk)
+                builder.close(Terminator.Jump(take j_p1))
+                builder.enter(at_end_blk)
+                let st2 = builder.values[pending + 3usize]
+                builder.values.push(st2)
+                let j_ae = builder.edge(next_start_blk)
+                builder.close(Terminator.Jump(take j_ae))
+                builder.enter(next_start_blk)
+                let new_pos = try builder.pop_value(at)
+                let seg_in = try builder.pop_value(at)
+                let _ = try builder.pop_value(at)
+                builder.values[pending] = new_pos
+                let yield_val = if let present(tp) = target_prod {
+                    if is_split {
+                        var found_ctor: FunctionId? = none
+                        let pmod = tp.module_index
+                        let psrc = source_file(sources, pmod)
+                        let pfns = read checked[pmod].functions
+                        for pfi in 0usize..pfns.len() {
+                            if checked[pmod].bodies[pfi].expression_count() == 0usize { continue }
+                            let pf = read pfns[pfi]
+                            if pf.parameters.len() == 1usize && pf.error.is_none() && pf.result.is(DataType.Product(tp)) && pf.parameters[0usize].is_byte_view() {
+                                let pdecl = psrc.syntax.nodes[pf.declaration.index as usize]
+                                for pci in pdecl.children.begin..pdecl.children.end {
+                                    let pch = psrc.syntax.nodes[psrc.syntax.children[pci as usize].index as usize]
+                                    if pch.kind.is(NodeKind.Name) {
+                                        let psp = read psrc.bytes.as_slice()[pch.span.begin as usize..pch.span.end as usize]
+                                        if psp == b"path_buf_from_bytes" { found_ctor = present(FunctionId(pmod, pfi)) }
+                                        break
+                                    }
+                                }
+                                if found_ctor.is_present() { break }
+                            }
+                        }
+                        if let present(cfn) = found_ctor {
+                            builder.emit_value(Operation.Call(cfn, alloc.vec.from_array([seg_in.slot])), DataType.Product(tp), at)
+                            if owns_value(checked, DataType.Product(tp)) { try builder.protect(DataType.Product(tp), at) }
+                            try builder.pop_value(at)
+                        } else {
+                            let z = try emit_zero_value(mut builder, checked, DataType.Product(tp), at)
+                            builder.values.push(z)
+                            if owns_value(checked, DataType.Product(tp)) { try builder.protect(DataType.Product(tp), at) }
+                            try builder.pop_value(at)
+                        }
+                    } else {
+                        builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.ReadByteProduct(tp), seg_in.slot)), DataType.ReadByteProduct(tp), at)
+                        try builder.pop_value(at)
+                    }
+                } else { seg_in }
+                if let present(Binding.Local(slot)) = fact.binding {
+                    try builder.bind(expressions, slot, yield_val, at)
+                } else if yield_val.root.is_present() {
+                    builder.drop_value(yield_val, at)
+                }
+                builder.work.push(Work.LoopEnd(at))
+                builder.work.push(Work.ContinueLoop(at))
+                builder.work.push(Work.Discard(at))
+                builder.work.push(Work.LeaveScope(locals, at))
+                builder.work.push(Work.Evaluate(body_id))
+                return
+            }
+        }
+    }
+    let array = if let present(base) = base_opt {
+        if base.value_type.is_text() {
+            builder.emit_value(Operation.TextBytes(base.slot), DataType.BorrowedBytes, at)
+            let bytes_val = try builder.pop_value(at)
+            text_iter = true
+            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
+            builder.emit(Operation.SliceLength(bytes_val.slot), Scalar.Usize, at)
+            present((bytes_val, none))
+        } else if let DataType.Array(array) = base.value_type {
+            try builder.address(base, at)
+            let addr = try builder.pop_value(at)
+            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
+            builder.emit(Operation.Integer(Scalar.Usize, array.count as u128), Scalar.Usize, at)
+            present((addr, present(array)))
+        } else if let present(DataType.Array(array)) = base.value_type.stored_type() {
+            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
+            builder.emit(Operation.Integer(Scalar.Usize, array.count as u128), Scalar.Usize, at)
+            present((base, present(array)))
+        } else if let present(elem) = base.value_type.slice_element() {
+            slice_elem = present(elem)
+            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
+            builder.emit(Operation.SliceLength(base.slot), Scalar.Usize, at)
+            present((base, none))
+        } else if let present(list_id) = match base.value_type {
+            DataType.Product(p) | DataType.ProductPlace(p) | DataType.ReadProductPlace(p) => present(p),
+            _ => none
+        }, checked[list_id.module_index].products[list_id.index].fields.len() == 4usize,
+            let FieldType.ThinPointer(_, elem_pt) = checked[list_id.module_index].products[list_id.index].fields[0usize].field_type {
+            let place = if base.root.is_present() { try builder.read_value(base, at, false) } else { base }
+            let ptr_dt = try field_data_type(checked[list_id.module_index].products[list_id.index].fields[0usize].field_type, at)
+            builder.emit_value(Operation.LoadField(list_id, 0usize, place.slot), ptr_dt, at)
+            let ptr_val = try builder.pop_value(at)
+            builder.emit_value(Operation.LoadField(list_id, 1usize, place.slot), DataType.Scalar(Scalar.Usize), at)
+            let len_val = try builder.pop_value(at)
+            let mut_elem_dt = match elem_pt {
+                Pointee.Scalar(s) => DataType.Scalar(s),
+                Pointee.Product(p) => DataType.Product(p),
+                Pointee.Enumeration(e) => DataType.Enumeration(e)
+            }
+            let elem_dt = if let present(for_f) = expressions.expression(id),
+                let present(Binding.Local(for_slot)) = for_f.binding,
+                let present(body_ty) = find_local_type_in_subtree(parsed, expressions, parsed.children[(item.children.end - 1u32) as usize], for_slot),
+                (mut_elem_dt.is_scalar(Scalar.U8) && !body_ty.is_scalar(Scalar.U8)) || (if let DataType.Optional(_) = body_ty { true } else { false }) {
+                body_ty
+            } else { mut_elem_dt }
+            list_elem = present(elem_dt)
+            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
+            builder.values.push(len_val)
+            present((ptr_val, none))
+        } else if let present(map_id) = match base.value_type {
+            DataType.Product(p) | DataType.ProductPlace(p) | DataType.ReadProductPlace(p) => present(p),
+            _ => none
+        }, !checked[map_id.module_index].products[map_id.index].fields.is_empty(),
+            let FieldType.Product(tbl_id) = checked[map_id.module_index].products[map_id.index].fields[0usize].field_type,
+            checked[tbl_id.module_index].products[tbl_id.index].fields.len() >= 3usize,
+            let FieldType.ThinPointer(_, Pointee.Product(bkt_id)) = checked[tbl_id.module_index].products[tbl_id.index].fields[0usize].field_type,
+            let FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8)) = checked[tbl_id.module_index].products[tbl_id.index].fields[1usize].field_type {
+            let place = if base.root.is_present() { try builder.read_value(base, at, false) } else { base }
+            builder.emit_value(Operation.ProjectStorage(map_id, 0usize, place.slot), DataType.ReadProductPlace(tbl_id), at)
+            let tbl_place = try builder.pop_value(at)
+            let ptr_dt = try field_data_type(checked[tbl_id.module_index].products[tbl_id.index].fields[0usize].field_type, at)
+            let ctrl_dt = try field_data_type(checked[tbl_id.module_index].products[tbl_id.index].fields[1usize].field_type, at)
+            builder.emit_value(Operation.LoadField(tbl_id, 0usize, tbl_place.slot), ptr_dt, at)
+            let ptr_val = try builder.pop_value(at)
+            builder.emit_value(Operation.LoadField(tbl_id, 1usize, tbl_place.slot), ctrl_dt, at)
+            let ctrl_val = try builder.pop_value(at)
+            builder.emit_value(Operation.LoadField(tbl_id, 2usize, tbl_place.slot), DataType.Scalar(Scalar.Usize), at)
+            let cap_val = try builder.pop_value(at)
+            map_iter = present((DataType.Product(bkt_id), ctrl_val))
+            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
+            builder.values.push(cap_val)
+            present((ptr_val, none))
+        } else if let present(set_id) = match base.value_type {
+            DataType.Product(p) | DataType.ProductPlace(p) | DataType.ReadProductPlace(p) => present(p),
+            _ => none
+        }, !checked[set_id.module_index].products[set_id.index].fields.is_empty(),
+            let FieldType.Product(inner_map_id) = checked[set_id.module_index].products[set_id.index].fields[0usize].field_type,
+            !checked[inner_map_id.module_index].products[inner_map_id.index].fields.is_empty(),
+            let FieldType.Product(tbl_id) = checked[inner_map_id.module_index].products[inner_map_id.index].fields[0usize].field_type,
+            checked[tbl_id.module_index].products[tbl_id.index].fields.len() >= 3usize,
+            let FieldType.ThinPointer(_, Pointee.Product(bkt_id)) = checked[tbl_id.module_index].products[tbl_id.index].fields[0usize].field_type,
+            let FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8)) = checked[tbl_id.module_index].products[tbl_id.index].fields[1usize].field_type {
+            let place = if base.root.is_present() { try builder.read_value(base, at, false) } else { base }
+            builder.emit_value(Operation.ProjectStorage(set_id, 0usize, place.slot), DataType.ReadProductPlace(inner_map_id), at)
+            let map_place = try builder.pop_value(at)
+            builder.emit_value(Operation.ProjectStorage(inner_map_id, 0usize, map_place.slot), DataType.ReadProductPlace(tbl_id), at)
+            let tbl_place = try builder.pop_value(at)
+            let ptr_dt = try field_data_type(checked[tbl_id.module_index].products[tbl_id.index].fields[0usize].field_type, at)
+            let ctrl_dt = try field_data_type(checked[tbl_id.module_index].products[tbl_id.index].fields[1usize].field_type, at)
+            builder.emit_value(Operation.LoadField(tbl_id, 0usize, tbl_place.slot), ptr_dt, at)
+            let ptr_val = try builder.pop_value(at)
+            builder.emit_value(Operation.LoadField(tbl_id, 1usize, tbl_place.slot), ctrl_dt, at)
+            let ctrl_val = try builder.pop_value(at)
+            builder.emit_value(Operation.LoadField(tbl_id, 2usize, tbl_place.slot), DataType.Scalar(Scalar.Usize), at)
+            let cap_val = try builder.pop_value(at)
+            set_iter = true
+            map_iter = present((DataType.Product(bkt_id), ctrl_val))
+            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
+            builder.values.push(cap_val)
+            present((ptr_val, none))
+        } else if let present(iter_id) = match base.value_type {
+            DataType.Product(p) | DataType.ProductPlace(p) | DataType.ReadProductPlace(p) => present(p),
+            _ => none
+        }, checked[iter_id.module_index].products[iter_id.index].name.as_slice() == b"Chars",
+            checked[iter_id.module_index].products[iter_id.index].fields.len() == 3usize {
+            let iprod = read checked[iter_id.module_index].products[iter_id.index]
+            let is_place = base.value_type.stored_type().is_present()
+            let place = if base.root.is_present() { try builder.read_value(base, at, false) } else { base }
+            let b_dt = try field_data_type(iprod.fields[0usize].field_type, at)
+            if is_place || base.root.is_present() {
+                builder.emit_value(Operation.LoadField(iter_id, 0usize, place.slot), b_dt, at)
+            } else {
+                builder.emit_value(Operation.Project(iter_id, 0usize, place.slot), b_dt, at)
+            }
+            let bytes_val = try builder.pop_value(at)
+            if is_place || base.root.is_present() {
+                builder.emit_value(Operation.LoadField(iter_id, 1usize, place.slot), DataType.Scalar(Scalar.Usize), at)
+            } else {
+                builder.emit_value(Operation.Project(iter_id, 1usize, place.slot), DataType.Scalar(Scalar.Usize), at)
+            }
+            let front_val = try builder.pop_value(at)
+            if is_place || base.root.is_present() {
+                builder.emit_value(Operation.LoadField(iter_id, 2usize, place.slot), DataType.Scalar(Scalar.Usize), at)
+            } else {
+                builder.emit_value(Operation.Project(iter_id, 2usize, place.slot), DataType.Scalar(Scalar.Usize), at)
+            }
+            let back_val = try builder.pop_value(at)
+            text_iter = true
+            builder.values.push(front_val)
+            builder.values.push(back_val)
+            present((bytes_val, none))
+        } else { throw LoweringError.Inconsistent(range.span) }
+    } else { none }
+    let inclusive = array.is_none() && (try operator(source, range)) == b"..="
+    let upper = try builder.pop_value(at)
+    let lower = try builder.pop_value(at)
+    let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
+    let locals = builder.locals.len()
+    let pending = builder.values.len()
+    let exit = builder.continuation(none, at)
+    builder.values.push(lower)
+    builder.values.push(upper)
+    if let present((base, _)) = array { builder.values.push(base) }
+    if let present((_, ctrl_val)) = map_iter { builder.values.push(ctrl_val) }
+    let header = builder.continuation(none, at)
+    let frame = LoopFrame(id.index, header, present(exit), locals, pending, false,
+        2usize + (array.is_present() as usize) + (map_iter.is_present() as usize), none, builder.owned.len())
+    let entry = builder.edge(header)
+    builder.close(Terminator.Jump(take entry))
+    builder.enter(header)
+    let current = builder.values[pending]
+    let end = builder.values[pending + 1usize]
+    let comparison = if inclusive { Comparison.LessEqual } else { Comparison.Less }
+    builder.emit(Operation.Compare(comparison, try current.scalar(at), current.slot, end.slot), Scalar.Bool, at)
+    let condition = try builder.pop_value(at)
+    let run_body = builder.continuation(none, at)
+    let body_edge = builder.edge(run_body)
+    let exit_edge = try builder.loop_edge(exit, frame, pending, none, at)
+    builder.loops.push(frame)
+    builder.close(Terminator.Branch(condition.slot, take body_edge, take exit_edge))
+    builder.enter(run_body)
+    if let present((DataType.Product(bkt_id), _)) = map_iter {
+        let index = builder.values[pending]
+        let ctrl_ptr = builder.values[pending + 3usize]
+        builder.emit_value(Operation.Ext(ExtOp.make(4u8, DataType.Scalar(Scalar.U8), ctrl_ptr.slot, index.slot)), ctrl_ptr.value_type, at)
+        let cp = try builder.pop_value(at)
+        builder.emit(Operation.Ext(ExtOp.make(5u8, DataType.Scalar(Scalar.U8), cp.slot)), Scalar.U8, at)
+        let cv = try builder.pop_value(at)
+        builder.emit(Operation.Integer(Scalar.U8, 128u128), Scalar.U8, at)
+        let limit = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Less, Scalar.U8, cv.slot, limit.slot), Scalar.Bool, at)
+        let occ = try builder.pop_value(at)
+        let hit = builder.continuation(none, at)
+        let skip = builder.continuation(none, at)
+        let ye = builder.edge(hit)
+        let ne = builder.edge(skip)
+        builder.close(Terminator.Branch(occ.slot, take ye, take ne))
+        builder.enter(skip)
+        try builder.continue_loop(builder.loops.len() - 1usize, at)
+        builder.enter(hit)
+        if let present(Binding.Local(slot)) = fact.binding {
+            let ptr_val = builder.values[pending + 2usize]
+            let cur_idx = builder.values[pending]
+            builder.emit_value(Operation.Ext(ExtOp.make(4u8, DataType.Product(bkt_id), ptr_val.slot, cur_idx.slot)), ptr_val.value_type, at)
+            let elem_ptr = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.ReadProductPlace(bkt_id), elem_ptr.slot)), DataType.ReadProductPlace(bkt_id), at)
+            let bkt_val = try builder.pop_value(at)
+            let bound_val = if set_iter {
+                let key_ft = checked[bkt_id.module_index].products[bkt_id.index].fields[0usize].field_type
+                let key_dt = try field_data_type(key_ft, at)
+                if owns_value(checked, key_dt), let present(kp) = key_dt.as_read_place() {
+                    builder.emit_value(Operation.ProjectStorage(bkt_id, 0usize, bkt_val.slot), kp, at)
+                    try builder.pop_value(at)
+                } else {
+                    builder.emit_value(Operation.LoadField(bkt_id, 0usize, bkt_val.slot), key_dt, at)
+                    try builder.pop_value(at)
+                }
+            } else { bkt_val }
+            try builder.bind(expressions, slot, bound_val, at)
+        }
+    } else if let present(Binding.Local(slot)) = fact.binding {
+        let index = builder.values[pending]
+        var value = if text_iter {
+            let base = builder.values[pending + 2usize]
+            builder.emit_value(Operation.SliceIndex(base.slot, index.slot, Scalar.Usize, DataType.Scalar(Scalar.U8), false), DataType.Scalar(Scalar.U8), at)
+            let b_val = try builder.pop_value(at)
+            builder.emit(Operation.Cast(Scalar.U8, Scalar.Char, b_val.slot), Scalar.Char, at)
+            try builder.pop_value(at)
+        } else if let present((_, present(array))) = array {
+            let base = builder.values[pending + 2usize]
+            let place = if base.value_type.is_read_place() { DataType.ReadScalarPlace(array.element) }
+                else { DataType.ScalarPlace(array.element) }
+            builder.emit_value(Operation.IndexArray(array, base.slot, index.slot, Scalar.Usize), place, at)
+            let address = try builder.pop_value(at)
+            try builder.load(address, at)
+        } else if let present(elem) = slice_elem {
+            let base = builder.values[pending + 2usize]
+            if let DataType.Product(p) = elem, owns_value(checked, elem) {
+                builder.emit_value(Operation.Ext(ExtOp(21u8, 0u8, 1u8, Scalar.Unit, p.module_index, p.index, base.slot, index.slot, 0usize)), DataType.ReadProductPlace(p), at)
+                try builder.pop_value(at)
+            } else if let DataType.Enumeration(e) = elem, owns_value(checked, elem) {
+                let ptr_ty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Enumeration(e)))
+                builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_ty, base.slot)), ptr_ty, at)
+                let sptr = try builder.pop_value(at)
+                builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem, sptr.slot, index.slot)), ptr_ty, at)
+                let eptr = try builder.pop_value(at)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.ReadEnumPlace(e), eptr.slot)), DataType.ReadEnumPlace(e), at)
+                try builder.pop_value(at)
+            } else {
+                builder.emit_value(Operation.SliceIndex(base.slot, index.slot, Scalar.Usize, elem, false), elem, at)
+                try builder.pop_value(at)
+            }
+        } else if let present(elem) = list_elem {
+            let ptr_val = builder.values[pending + 2usize]
+            builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem, ptr_val.slot, index.slot)), ptr_val.value_type, at)
+            let elem_ptr = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem, elem_ptr.slot)), elem, at)
+            if owns_value(checked, elem) { try builder.protect(elem, at) }
+            try builder.pop_value(at)
+        } else { index }
+        if expressions.local_is_addressed(slot) && value.value_type.stored_type().is_none() && value.value_type.as_place().is_present() {
+            try builder.address(value, at)
+            value = try builder.pop_value(at)
+        }
+        try builder.bind(expressions, slot, value, at)
+    } else if let present(Binding.TuplePattern) = fact.binding {
+        let offset = if frontend.loop_label(parsed, item).is_present() { 1usize } else { 0usize }
+        let pat_id = child(parsed, item, offset)
+        let index = builder.values[pending]
+        let value = if let present(elem) = slice_elem {
+            let base = builder.values[pending + 2usize]
+            if let DataType.Product(p) = elem, owns_value(checked, elem) {
+                builder.emit_value(Operation.Ext(ExtOp(21u8, 0u8, 1u8, Scalar.Unit, p.module_index, p.index, base.slot, index.slot, 0usize)), DataType.ReadProductPlace(p), at)
+                try builder.pop_value(at)
+            } else {
+                builder.emit_value(Operation.SliceIndex(base.slot, index.slot, Scalar.Usize, elem, false), elem, at)
+                try builder.pop_value(at)
+            }
+        } else if let present(elem) = list_elem {
+            let ptr_val = builder.values[pending + 2usize]
+            builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem, ptr_val.slot, index.slot)), ptr_val.value_type, at)
+            let elem_ptr = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem, elem_ptr.slot)), elem, at)
+            if owns_value(checked, elem) { try builder.protect(elem, at) }
+            try builder.pop_value(at)
+        } else { index }
+        try lower_tuple_pattern(mut builder, source, parsed, expressions, checked, pat_id, value)
+    } else if let present(Binding.TuplePattern) = fact.binding, let present(elem) = slice_elem {
+        let index = builder.values[pending]
+        let base = builder.values[pending + 2usize]
+        builder.emit_value(Operation.SliceIndex(base.slot, index.slot, Scalar.Usize, elem, false), elem, at)
+        let value = try builder.pop_value(at)
+        let pat_offset = if frontend.loop_label(parsed, item).is_present() { 1usize } else { 0usize }
+        try lower_tuple_pattern(mut builder, source, parsed, expressions, checked, child(parsed, item, pat_offset), value)
+    }
+    let base_temp_root: (usize, bool)? = if let present(b) = base_opt, let present(r) = b.root {
+        var in_local = false
+        for lb in builder.locals.as_slice() {
+            if lb.value.root == present(r) { in_local = true; break }
+        }
+        if !in_local {
+            let forget_it = if let present(el) = list_elem { owns_value(checked, el) } else { false }
+            present((r, forget_it))
+        } else { none }
+    } else { none }
+    if let present((br, forget_it)) = base_temp_root {
+        if forget_it { builder.work.push(Work.ForgetRoot(br, at)) }
+        else { builder.work.push(Work.DropRoot(br, at)) }
+    }
+    builder.work.push(Work.LoopEnd(at))
+    builder.work.push(Work.ForStep(at, inclusive))
+    builder.work.push(Work.ContinueLoop(at))
+    builder.work.push(Work.Discard(at))
+    builder.work.push(Work.LeaveScope(locals, at))
+    builder.work.push(Work.Evaluate(parsed.children[(item.children.end - 1u32) as usize]))
+}
+
+pub parent fn lower_for_array(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>, id: NodeId, range_id: NodeId): Unit throws LoweringError {
+    let item = parsed.nodes[id.index as usize]
+    let range = parsed.nodes[range_id.index as usize]
+    let at = item.span
+    let offset = if frontend.loop_label(parsed, item).is_present() { 1usize } else { 0usize }
+    let pat_id = child(parsed, item, offset)
+    let pat_node = parsed.nodes[pat_id.index as usize]
+    let body_id = parsed.children[(item.children.end - 1u32) as usize]
+    let count = (range.children.end - range.children.begin) as usize
+    if count == 0usize {
+        builder.emit(Operation.Unit, Scalar.Unit, at)
+        return
+    }
+    let first_elem = child(parsed, range, 0usize)
+    let unboxed_tuple = pat_node.kind.is(NodeKind.PatternTuple) &&
+        parsed.nodes[first_elem.index as usize].kind.is(NodeKind.Tuple) &&
+        expressions.expression(first_elem).is_none()
+    let arity = if unboxed_tuple { (pat_node.children.end - pat_node.children.begin) as usize } else { 1usize }
+    let total_vals = count * arity
+    var elems = with_capacity<Value>(total_vals)
+    for _ in 0usize..total_vals { elems.push(try builder.pop_value(at)) }
+    elems.reverse()
+    let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
+    builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
+    let lower = try builder.pop_value(at)
+    builder.emit(Operation.Integer(Scalar.Usize, count as u128), Scalar.Usize, at)
+    let upper = try builder.pop_value(at)
+    let locals = builder.locals.len()
+    let pending = builder.values.len()
+    let exit = builder.continuation(none, at)
+    builder.values.push(lower)
+    builder.values.push(upper)
+    for ev in elems.as_slice() { builder.values.push(ev) }
+    let header = builder.continuation(none, at)
+    let frame = LoopFrame(id.index, header, present(exit), locals, pending, false, 2usize + total_vals, none, builder.owned.len())
+    let entry_e = builder.edge(header)
+    builder.close(Terminator.Jump(take entry_e))
+    builder.enter(header)
+    let current = builder.values[pending]
+    let end_v = builder.values[pending + 1usize]
+    builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, current.slot, end_v.slot), Scalar.Bool, at)
+    let cond = try builder.pop_value(at)
+    let dispatch = builder.continuation(none, at)
+    let disp_edge = builder.edge(dispatch)
+    let exit_edge = try builder.loop_edge(exit, frame, pending, none, at)
+    builder.loops.push(frame)
+    builder.close(Terminator.Branch(cond.slot, take disp_edge, take exit_edge))
+    builder.enter(dispatch)
+    var elem_types = with_capacity<DataType>(arity)
+    for ci in 0usize..arity { elem_types.push(builder.values[pending + 2usize + ci].value_type) }
+    let run_body = builder.continuation(none, at, false, take elem_types)
+    for ei in 0usize..count {
+        if ei + 1usize == count {
+            var lead = with_capacity<usize>(arity)
+            for ci in 0usize..arity { lead.push(builder.values[pending + 2usize + ei * arity + ci].slot) }
+            let base_e = builder.edge(run_body)
+            for ex in base_e.arguments.as_slice() { lead.push(ex) }
+            builder.close(Terminator.Jump(Edge(run_body, take lead)))
+        } else {
+            let cur_i = builder.values[pending]
+            builder.emit(Operation.Integer(Scalar.Usize, ei as u128), Scalar.Usize, at)
+            let lit_i = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.Equal, Scalar.Usize, cur_i.slot, lit_i.slot), Scalar.Bool, at)
+            let eq_i = try builder.pop_value(at)
+            let hit = builder.continuation(none, at)
+            let next = builder.continuation(none, at)
+            let ye = builder.edge(hit)
+            let ne = builder.edge(next)
+            builder.close(Terminator.Branch(eq_i.slot, take ye, take ne))
+            builder.enter(hit)
+            var lead = with_capacity<usize>(arity)
+            for ci in 0usize..arity { lead.push(builder.values[pending + 2usize + ei * arity + ci].slot) }
+            let base_e = builder.edge(run_body)
+            for ex in base_e.arguments.as_slice() { lead.push(ex) }
+            builder.close(Terminator.Jump(Edge(run_body, take lead)))
+            builder.enter(next)
+        }
+    }
+    builder.enter(run_body, arity)
+    var chosen = with_capacity<Value>(arity)
+    for _ in 0usize..arity { chosen.push(try builder.pop_value(at)) }
+    chosen.reverse()
+    if unboxed_tuple {
+        for ci in 0usize..arity {
+            let cid = child(parsed, pat_node, ci)
+            let cnode = parsed.nodes[cid.index as usize]
+            if cnode.kind.is(NodeKind.PatternWildcard) { continue }
+            let slot_opt = if let present(cf) = expressions.expression(cid), let present(Binding.Local(s)) = cf.binding {
+                present(s)
+            } else if cnode.kind.is(NodeKind.Name) {
+                let sp = read source.bytes.as_slice()[cnode.span.begin as usize..cnode.span.end as usize]
+                find_local_slot_in_subtree(source, parsed, expressions, builder, body_id, sp)
+            } else { none }
+            if let present(slot) = slot_opt {
+                var v = chosen[ci]
+                if expressions.local_is_addressed(slot) && v.root.is_none() && v.value_type.stored_type().is_none() && v.value_type.as_place().is_present() {
+                    try builder.address(v, cnode.span)
+                    v = try builder.pop_value(cnode.span)
+                }
+                try builder.bind(expressions, slot, v, cnode.span)
+            }
+        }
+    } else if let present(Binding.Local(slot)) = fact.binding {
+        var v = chosen[0usize]
+        if expressions.local_is_addressed(slot) && v.root.is_none() && v.value_type.stored_type().is_none() && v.value_type.as_place().is_present() {
+            try builder.address(v, at)
+            v = try builder.pop_value(at)
+        }
+        try builder.bind(expressions, slot, v, at)
+    } else if let present(Binding.TuplePattern) = fact.binding {
+        try lower_tuple_pattern(mut builder, source, parsed, expressions, checked, pat_id, chosen[0usize])
+    }
+    builder.work.push(Work.LoopEnd(at))
+    builder.work.push(Work.ForStep(at, false))
+    builder.work.push(Work.ContinueLoop(at))
+    builder.work.push(Work.Discard(at))
+    builder.work.push(Work.LeaveScope(locals, at))
+    builder.work.push(Work.Evaluate(body_id))
+}

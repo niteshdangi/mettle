@@ -1948,7 +1948,8 @@ def check_ir_shape(run, args, directory, evidence):
     evidence["cases"].append({"name": "volatile-accesses-remain-nonsynchronizing",
                               "phase": "backend"})
 
-    large_path = Path(__file__).resolve().parents[1] / "source" / "run" / "machine-large-volatile-pointer-accesses.mt"
+    large_path = (Path(__file__).resolve().parents[1] / "source" / "run" /
+                  "machine" / "machine-large-volatile-pointer-accesses.mt")
     for profile in ("debug", "release"):
         large = emit_llvm("shape-large-volatile-" + profile, large_path.read_text(),
                           "--profile", profile)
@@ -2094,7 +2095,7 @@ SOURCES["c-memory-represented-aggregate-snapshots"] = (
     Path(__file__).with_name("foreign_storage.mt").read_text())
 
 SOURCES["atomic-bool-not-pointer-masks"] = (
-    Path(__file__).resolve().parents[1] / "source" / "run" /
+    Path(__file__).resolve().parents[1] / "source" / "run" / "machine" /
     "machine-atomic-bool-not-pointer-masks.mt").read_text()
 
 SOURCES["c-thread-atomic-bool-not-pointer-masks"] = (

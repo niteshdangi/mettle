@@ -27,6 +27,10 @@ import core.error.{Error as CoreError}
 import core.ops.DerefMut
 import std.sync.mutex.TryLockError
 
+module descriptor
+module stdio
+module buffered
+
 pub copy enum ErrorKind {
     NotFound, PermissionDenied, ConnectionRefused, ConnectionReset, HostUnreachable,
     NetworkUnreachable, ConnectionAborted, NotConnected, AddrInUse, AddrNotAvailable,
@@ -1386,118 +1390,25 @@ fn format_to<W: Writer + unsized>(mut writer: W, message: format fmt.Message, ne
     }
     if newline { try sink.inner.write_all("\n".as_bytes()) }
 }
-
-pub fn read_fd(fd: i32, mut buf: [u8]): usize throws Error {
-    if buf.len() == 0usize { return 0usize }
-    while true {
-        let n = unsafe { sys.`read`(fd, sys.data_mut(mut buf), buf.len()) }
-        if n >= 0isize { return n as usize }
-        let e = last_os_error()
-        if !e.kind().is(ErrorKind.Interrupted) { throw e }
-    }
-    0usize
-}
-
-pub fn write_fd(fd: i32, read buf: [u8]): usize throws Error {
-    if buf.len() == 0usize { return 0usize }
-    while true {
-        let n = unsafe { sys.write(fd, slice.data(buf), buf.len()) }
-        if n >= 0isize { return n as usize }
-        let e = last_os_error()
-        if !e.kind().is(ErrorKind.Interrupted) { throw e }
-    }
-    0usize
-}
+pub fn read_fd(fd: i32, mut buf: [u8]): usize throws Error { try descriptor.read_fd(fd, mut buf) }
+pub fn write_fd(fd: i32, read buf: [u8]): usize throws Error { try descriptor.write_fd(fd, buf) }
 
 pub type PipeReader { descriptor: sys.OwnedFd }
 pub type PipeWriter { descriptor: sys.OwnedFd }
 
-@cfg(target_os = "linux")
-extend PipeReader implements std.os.fd.AsRawFd {
-    fn as_raw_fd(): i32 { self.descriptor.as_raw_fd() }
-}
-@cfg(target_os = "linux")
-extend PipeWriter implements std.os.fd.AsRawFd {
-    fn as_raw_fd(): i32 { self.descriptor.as_raw_fd() }
-}
-@cfg(target_os = "linux")
-extend PipeReader implements std.os.fd.AsFd {
-    fn as_fd<region r>(
-        receiver read self: Self from r
-    ): std.os.fd.BorrowedFd<region r> {
-        std.os.fd.OwnedFd.(std.os.fd.AsFd).as_fd(self.descriptor)
-    }
-}
-@cfg(target_os = "linux")
-extend PipeWriter implements std.os.fd.AsFd {
-    fn as_fd<region r>(
-        receiver read self: Self from r
-    ): std.os.fd.BorrowedFd<region r> {
-        std.os.fd.OwnedFd.(std.os.fd.AsFd).as_fd(self.descriptor)
-    }
-}
-@cfg(target_os = "linux")
-extend PipeReader implements std.os.fd.FromRawFd {
-    unsafe static fn from_raw_fd(raw: i32): PipeReader {
-        PipeReader(unsafe { sys.OwnedFd.from_raw_fd(raw) })
-    }
-}
-@cfg(target_os = "linux")
-extend PipeWriter implements std.os.fd.FromRawFd {
-    unsafe static fn from_raw_fd(raw: i32): PipeWriter {
-        PipeWriter(unsafe { sys.OwnedFd.from_raw_fd(raw) })
-    }
-}
-@cfg(target_os = "linux")
-extend PipeReader implements std.os.fd.IntoRawFd {
-    take fn into_raw_fd(): i32 { self.descriptor.into_raw_fd() }
-}
-@cfg(target_os = "linux")
-extend PipeWriter implements std.os.fd.IntoRawFd {
-    take fn into_raw_fd(): i32 { self.descriptor.into_raw_fd() }
-}
 
-fn clone_pipe_descriptor(fd: i32): sys.OwnedFd throws Error {
-    let cloned = unsafe { sys.mettle_rt_dup(fd) }
-    if cloned < 0i32 { throw last_os_error() }
-    unsafe { sys.OwnedFd.from_raw_fd(cloned) }
-}
 
-pub fn pipe(): (PipeReader, PipeWriter) throws Error {
-    var descriptors = [-1i32, -1i32]
-    if unsafe { sys.mettle_rt_pipe(core.ptr.from_mut(mut descriptors).cast<i32>()) } != 0i32 {
-        throw last_os_error()
-    }
-    let reader = PipeReader(unsafe { sys.OwnedFd.from_raw_fd(descriptors[0usize]) })
-    let writer = PipeWriter(unsafe { sys.OwnedFd.from_raw_fd(descriptors[1usize]) })
-    (reader, writer)
-}
 
-extend PipeReader {
-    pub fn try_clone(): PipeReader throws Error {
-        PipeReader(try clone_pipe_descriptor(self.descriptor.as_raw_fd()))
-    }
-}
 
-extend PipeWriter {
-    pub fn try_clone(): PipeWriter throws Error {
-        PipeWriter(try clone_pipe_descriptor(self.descriptor.as_raw_fd()))
-    }
-}
-extend PipeReader implements fmt.Debug {
-    fn fmt(mut f: fmt.Formatter): Unit throws fmt.Error {
-        var debug = try f.debug_struct("PipeReader")
-        try debug.field("fd", self.descriptor.as_raw_fd())
-        try debug.finish()
-    }
-}
-extend PipeWriter implements fmt.Debug {
-    fn fmt(mut f: fmt.Formatter): Unit throws fmt.Error {
-        var debug = try f.debug_struct("PipeWriter")
-        try debug.field("fd", self.descriptor.as_raw_fd())
-        try debug.finish()
-    }
-}
+
+
+
+
+pub fn pipe(): (PipeReader, PipeWriter) throws Error { try descriptor.pipe() }
+
+
+
+
 extend SeekFrom implements fmt.Debug {
     fn fmt(mut f: fmt.Formatter): Unit throws fmt.Error {
         match self {
@@ -1520,39 +1431,11 @@ extend SeekFrom implements fmt.Debug {
     }
 }
 
-extend PipeReader implements Reader {
-    mut fn read_some(mut bytes: [u8]): usize throws Error {
-        try read_fd(self.descriptor.as_raw_fd(), mut bytes)
-    }
-}
 
-extend<region r> read PipeReader from r implements Reader {
-    mut fn read_some(mut bytes: [u8]): usize throws Error {
-        try read_fd(self.descriptor.as_raw_fd(), mut bytes)
-    }
-}
 
-extend PipeWriter implements Writer {
-    mut fn write_some(read bytes: [u8]): usize throws Error {
-        try write_fd(self.descriptor.as_raw_fd(), bytes)
-    }
-    mut fn flush(): Unit throws Error {}
-}
 
-extend<region r> read PipeWriter from r implements Writer {
-    mut fn write_some(read bytes: [u8]): usize throws Error {
-        try write_fd(self.descriptor.as_raw_fd(), bytes)
-    }
-    mut fn flush(): Unit throws Error {}
-}
 
-extend PipeReader implements From<sys.OwnedFd> {
-    static fn from(take descriptor: sys.OwnedFd): PipeReader { PipeReader(descriptor) }
-}
 
-extend PipeWriter implements From<sys.OwnedFd> {
-    static fn from(take descriptor: sys.OwnedFd): PipeWriter { PipeWriter(descriptor) }
-}
 
 extend sys.OwnedFd implements From<PipeReader> {
     static fn from(take value: PipeReader): sys.OwnedFd { value.descriptor }
@@ -1586,360 +1469,77 @@ pub copy type Stdin {}
 pub copy type Stdout {}
 pub copy type Stderr {}
 
-extern "C" {
-    unsafe fn atexit(callback: extern "C" fn(): Unit): i32;
-}
 
-// Published mutexes and stream state live until process termination.
-static STDIN_MUTEX: core.sync.atomic.AtomicPtr<u8> = core.sync.atomic.AtomicPtr<u8>.new(core.ptr.null_mut<u8>())
-static STDOUT_MUTEX: core.sync.atomic.AtomicPtr<u8> = core.sync.atomic.AtomicPtr<u8>.new(core.ptr.null_mut<u8>())
-static STDERR_MUTEX: core.sync.atomic.AtomicPtr<u8> = core.sync.atomic.AtomicPtr<u8>.new(core.ptr.null_mut<u8>())
-static STDIN_STATE: core.cell.UnsafeCell<core.cell.RefCell<BufferedReader<RawStdin>>?> = core.cell.UnsafeCell.new(none)
-static STDOUT_STATE: core.cell.UnsafeCell<core.cell.RefCell<BufferedWriter<RawOutput>>?> = core.cell.UnsafeCell.new(none)
 
-type StdioLock {
-    raw: ptr<mut u8>
-    drop {
-        if unsafe { sys.mettle_rt_mutex_unlock(self.raw) } != 0i32 {
-            core.intrinsics.abort()
-        }
-    }
-}
-extend StdioLock not Transferable
-// Sharing the opaque token exposes no operation on its owning-thread lock.
-unsafe extend StdioLock implements Shareable {}
 
-fn stream_lock(read slot: core.sync.atomic.AtomicPtr<u8>): StdioLock {
-    let order = core.sync.atomic.Ordering.Acquire
-    var raw = slot.load(order)
-    if raw == core.ptr.null_mut<u8>() {
-        let candidate = unsafe { sys.mettle_rt_reentrant_mutex_new() }
-        if candidate == core.ptr.null_mut<u8>() { core.intrinsics.abort() }
-        match slot.compare_exchange(core.ptr.null_mut<u8>(), candidate,
-            core.sync.atomic.Ordering.AcqRel, order) {
-            success(_) => { raw = candidate },
-            failure(published) => {
-                unsafe { sys.mettle_rt_mutex_free(candidate) }
-                raw = published
-            }
-        }
-    }
-    if unsafe { sys.mettle_rt_mutex_lock(raw) } != 0i32 { core.intrinsics.abort() }
-    StdioLock(raw)
-}
 
-// Caller holds the stream lock; initialization publishes once without user callbacks.
-fn stream_state<T, F: fn(): T>(
-    read cell: core.cell.UnsafeCell<core.cell.RefCell<T>?>, take initialize: F
-): read core.cell.RefCell<T> from cell {
-    match unsafe { read *cell.get() } {
-        present(state) => { return read state },
-        none => {}
-    }
-    let initialized = core.cell.RefCell.new(initialize())
-    unsafe { *cell.get() = present(initialized) }
-    match unsafe { read *cell.get() } {
-        present(state) => read state,
-        none => { core.intrinsics.abort() }
-    }
-}
 
-type RawStdin {}
-extend RawStdin implements Reader {
-    mut fn read_some(mut bytes: [u8]): usize throws Error { try read_fd(0i32, mut bytes) }
-}
-type RawOutput { fd: i32 }
-extend RawOutput implements Writer {
-    mut fn write_some(read bytes: [u8]): usize throws Error { try write_fd(self.fd, bytes) }
-    mut fn flush(): Unit throws Error {}
-}
 
-fn input_state(): read core.cell.RefCell<BufferedReader<RawStdin>> from static {
-    stream_state(STDIN_STATE, fn(): BufferedReader<RawStdin> { buf_reader(RawStdin()) })
-}
 
-fn output_state(): read core.cell.RefCell<BufferedWriter<RawOutput>> from static {
-    stream_state(STDOUT_STATE, fn(): BufferedWriter<RawOutput> {
-        let writer = buf_writer(RawOutput(1i32))
-        if unsafe { atexit(stdout_cleanup) } != 0i32 { core.intrinsics.abort() }
-        writer
-    })
-}
 
-extern "C" fn stdout_cleanup(): Unit {
-    let lock = stream_lock(STDOUT_MUTEX)
-    match unsafe { read *STDOUT_STATE.get() } {
-        present(state) => {
-            match take state.try_borrow_mut() {
-                success(guard) => {
-                    var guard = guard
-                    let _ = capture guard.get_mut().flush()
-                },
-                failure(_) => {}
-            }
-        },
-        none => {}
-    }
-}
+
+
+
+
+
+
+
+
+
 
 pub type StdinLock {
-    token: StdioLock
-    loan: (core.cell.Ref<BufferedReader<RawStdin>> from static)?
+    token: stdio.StdioLock
+    loan: (core.cell.Ref<BufferedReader<stdio.RawStdin>> from static)?
     drop { core.mem.drop(self.loan.`take`()) }
 }
-pub type StdoutLock { token: StdioLock }
-pub type StderrLock { token: StdioLock }
+pub type StdoutLock { token: stdio.StdioLock }
+pub type StderrLock { token: stdio.StdioLock }
 
-@cfg(target_os = "linux")
-extern "C" {
-    unsafe fn fcntl(fd: i32, command: i32, ...): i32;
-}
 
-@cfg(target_os = "linux")
-// Safety: the descriptor must not be closed for the chosen borrow region.
-unsafe fn borrow_standard_fd<region r>(raw: i32): std.os.fd.BorrowedFd<region r> {
-    if unsafe { fcntl(raw, 1i32) } < 0i32 {
-        core.panic.panic("standard descriptor is not open")
-    }
-    unsafe { std.os.fd.BorrowedFd<region r>.borrow_raw(raw) }
-}
 
-@cfg(target_os = "linux")
-extend Stdin implements std.os.fd.AsRawFd { fn as_raw_fd(): i32 { 0i32 } }
-@cfg(target_os = "linux")
-extend Stdout implements std.os.fd.AsRawFd { fn as_raw_fd(): i32 { 1i32 } }
-@cfg(target_os = "linux")
-extend Stderr implements std.os.fd.AsRawFd { fn as_raw_fd(): i32 { 2i32 } }
-@cfg(target_os = "linux")
-extend StdinLock implements std.os.fd.AsRawFd { fn as_raw_fd(): i32 { 0i32 } }
-@cfg(target_os = "linux")
-extend StdoutLock implements std.os.fd.AsRawFd { fn as_raw_fd(): i32 { 1i32 } }
-@cfg(target_os = "linux")
-extend StderrLock implements std.os.fd.AsRawFd { fn as_raw_fd(): i32 { 2i32 } }
 
-@cfg(target_os = "linux")
-extend Stdin implements std.os.fd.AsFd {
-    fn as_fd<region r>(receiver read self: Self from r): std.os.fd.BorrowedFd<region r> {
-        unsafe { borrow_standard_fd(0i32) }
-    }
-}
-@cfg(target_os = "linux")
-extend Stdout implements std.os.fd.AsFd {
-    fn as_fd<region r>(receiver read self: Self from r): std.os.fd.BorrowedFd<region r> {
-        unsafe { borrow_standard_fd(1i32) }
-    }
-}
-@cfg(target_os = "linux")
-extend Stderr implements std.os.fd.AsFd {
-    fn as_fd<region r>(receiver read self: Self from r): std.os.fd.BorrowedFd<region r> {
-        unsafe { borrow_standard_fd(2i32) }
-    }
-}
-@cfg(target_os = "linux")
-extend StdinLock implements std.os.fd.AsFd {
-    fn as_fd<region r>(receiver read self: Self from r): std.os.fd.BorrowedFd<region r> {
-        unsafe { borrow_standard_fd(0i32) }
-    }
-}
-@cfg(target_os = "linux")
-extend StdoutLock implements std.os.fd.AsFd {
-    fn as_fd<region r>(receiver read self: Self from r): std.os.fd.BorrowedFd<region r> {
-        unsafe { borrow_standard_fd(1i32) }
-    }
-}
-@cfg(target_os = "linux")
-extend StderrLock implements std.os.fd.AsFd {
-    fn as_fd<region r>(receiver read self: Self from r): std.os.fd.BorrowedFd<region r> {
-        unsafe { borrow_standard_fd(2i32) }
-    }
-}
-extend StdinLock not Transferable
-extend StdoutLock not Transferable
-extend StderrLock not Transferable
-// Shared guard views expose neither mutable state nor the retained borrow counter.
-unsafe extend StdinLock implements Shareable {}
-unsafe extend StdoutLock implements Shareable {}
-unsafe extend StderrLock implements Shareable {}
 
-extend Stdin {
-    pub fn lock(): StdinLock { StdinLock(stream_lock(STDIN_MUTEX), none) }
-    pub fn read_line(mut out: String): usize throws Error {
-        var locked = self.lock()
-        try locked.read_line(mut out)
-    }
-    pub take fn lines(): Lines<StdinLock> { self.lock().lines() }
-}
-extend Stdout {
-    pub fn lock(): StdoutLock { StdoutLock(stream_lock(STDOUT_MUTEX)) }
-}
-extend Stderr {
-    pub fn lock(): StderrLock { StderrLock(stream_lock(STDERR_MUTEX)) }
-}
 
-extend StdinLock implements Reader {
-    mut fn read_some(mut bytes: [u8]): usize throws Error {
-        core.mem.drop(self.loan.`take`())
-        if bytes.len() == 0usize { return 0usize }
-        var borrowed = input_state().borrow_mut()
-        try borrowed.get_mut().read_some(mut bytes)
-    }
-    mut fn read_exact(mut bytes: [u8]): Unit throws Error {
-        core.mem.drop(self.loan.`take`())
-        if bytes.len() == 0usize { return }
-        var borrowed = input_state().borrow_mut()
-        try borrowed.get_mut().read_exact(mut bytes)
-    }
-}
-extend StdinLock implements BufRead {
-    mut fn fill_buf(): read [u8] from self throws Error {
-        core.mem.drop(self.loan.`take`())
-        let available = {
-            var borrowed = input_state().borrow_mut()
-            try BufferedReader<RawStdin>.(BufRead).fill_buf(
-                mut *borrowed.get_mut()
-            ).len()
-        }
-        if available == 0usize { return "".as_bytes() }
-        self.loan = present(input_state().borrow())
-        match self.loan.as_view() {
-            present(borrowed) => borrowed.get_ref().buffer(),
-            none => { core.intrinsics.abort() }
-        }
-    }
-    mut fn consume(count: usize): Unit {
-        core.mem.drop(self.loan.`take`())
-        var borrowed = input_state().borrow_mut()
-        borrowed.get_mut().consume(count)
-    }
-}
 
-extend StdoutLock implements Writer {
-    mut fn write_some(read bytes: [u8]): usize throws Error {
-        var borrowed = output_state().borrow_mut()
-        var writer = borrowed.get_mut()
-        var line_end = 0usize
-        var index = 0usize
-        while index < bytes.len() {
-            if bytes[index] == 10u8 { line_end = index + 1usize }
-            index += 1usize
-        }
-        if line_end == 0usize { return try writer.write_some(bytes) }
-        try writer.flush()
-        let prefix = try writer.get_mut().write_some(bytes.split_at(line_end).0)
-        if prefix > line_end { throw from_kind(ErrorKind.InvalidData) }
-        if prefix < line_end || line_end == bytes.len() { return prefix }
-        match take capture writer.write_some(bytes.split_at(line_end).1) {
-            success(suffix) => line_end + suffix,
-            failure(_) => line_end
-        }
-    }
-    mut fn flush(): Unit throws Error {
-        var borrowed = output_state().borrow_mut()
-        try borrowed.get_mut().flush()
-    }
-}
-extend StderrLock implements Writer {
-    mut fn write_some(read bytes: [u8]): usize throws Error { try write_fd(2i32, bytes) }
-    mut fn flush(): Unit throws Error {}
-}
 
-extend StdinLock implements fmt.Debug {
-    fn fmt(mut f: fmt.Formatter): Unit throws fmt.Error { try f.write_str("StdinLock") }
-}
-extend StdoutLock implements fmt.Debug {
-    fn fmt(mut f: fmt.Formatter): Unit throws fmt.Error { try f.write_str("StdoutLock") }
-}
-extend StderrLock implements fmt.Debug {
-    fn fmt(mut f: fmt.Formatter): Unit throws fmt.Error { try f.write_str("StderrLock") }
-}
 
-extend Stdin implements fmt.Debug {
-    fn fmt(mut f: fmt.Formatter): Unit throws fmt.Error { try f.write_str("Stdin") }
-}
-extend Stdout implements fmt.Debug {
-    fn fmt(mut f: fmt.Formatter): Unit throws fmt.Error { try f.write_str("Stdout") }
-}
-extend Stderr implements fmt.Debug {
-    fn fmt(mut f: fmt.Formatter): Unit throws fmt.Error { try f.write_str("Stderr") }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 pub fn stdin(): Stdin { Stdin() }
 pub fn stdout(): Stdout { Stdout() }
 pub fn stderr(): Stderr { Stderr() }
 
-extend Stdin implements IsTerminal {
-    fn is_terminal(): bool { sys.is_terminal(0i32) }
-}
-extend StdinLock implements IsTerminal {
-    fn is_terminal(): bool { sys.is_terminal(0i32) }
-}
-extend Stdout implements IsTerminal {
-    fn is_terminal(): bool { sys.is_terminal(1i32) }
-}
-extend StdoutLock implements IsTerminal {
-    fn is_terminal(): bool { sys.is_terminal(1i32) }
-}
-extend Stderr implements IsTerminal {
-    fn is_terminal(): bool { sys.is_terminal(2i32) }
-}
-extend StderrLock implements IsTerminal {
-    fn is_terminal(): bool { sys.is_terminal(2i32) }
-}
-extend sys.OwnedFd implements IsTerminal {
-    fn is_terminal(): bool { sys.is_terminal(self.as_raw_fd()) }
-}
 
-extend Stdin implements Reader {
-    mut fn read_some(mut buf: [u8]): usize throws Error {
-        var locked = self.lock()
-        try locked.read_some(mut buf)
-    }
-}
-extend<region r> read Stdin from r implements Reader {
-    mut fn read_some(mut buf: [u8]): usize throws Error {
-        var locked = self.lock()
-        try locked.read_some(mut buf)
-    }
-}
-extend Stdout implements Writer {
-    mut fn write_some(read buf: [u8]): usize throws Error {
-        var locked = self.lock()
-        try locked.write_some(buf)
-    }
-    mut fn flush(): Unit throws Error {
-        var locked = self.lock()
-        try locked.flush()
-    }
-}
-extend<region r> read Stdout from r implements Writer {
-    mut fn write_some(read buf: [u8]): usize throws Error {
-        var locked = self.lock()
-        try locked.write_some(buf)
-    }
-    mut fn flush(): Unit throws Error {
-        var locked = self.lock()
-        try locked.flush()
-    }
-}
-extend Stderr implements Writer {
-    mut fn write_some(read buf: [u8]): usize throws Error {
-        var locked = self.lock()
-        try locked.write_some(buf)
-    }
-    mut fn flush(): Unit throws Error {
-        var locked = self.lock()
-        try locked.flush()
-    }
-}
-extend<region r> read Stderr from r implements Writer {
-    mut fn write_some(read buf: [u8]): usize throws Error {
-        var locked = self.lock()
-        try locked.write_some(buf)
-    }
-    mut fn flush(): Unit throws Error {
-        var locked = self.lock()
-        try locked.flush()
-    }
-}
+
+
+
+
+
+
+
+
+
+
 
 extend<T: Reader + unsized, A: Allocator> Heap<T, A> implements Reader {
     mut fn read_some(mut buf: [u8]): usize throws Error {
@@ -2306,12 +1906,6 @@ pub type BufferedReader<R: Reader> {
     filled: usize
 }
 
-extend<R: Reader> BufferedReader<R> {
-    pub static fn new(take inner: R): BufferedReader<R> { buf_reader(take inner) }
-    pub static fn with_capacity(capacity: usize, take inner: R): BufferedReader<R> {
-        buf_reader_with_capacity(capacity, take inner)
-    }
-}
 
 pub fn buf_reader<R: Reader>(take inner: R): BufferedReader<R> { buf_reader_with_capacity(8192usize, take inner) }
 
@@ -2322,129 +1916,10 @@ pub fn buf_reader_with_capacity<R: Reader>(capacity: usize, take inner: R): Buff
     BufferedReader(inner, buf, 0usize, 0usize)
 }
 
-extend<R: Reader> BufferedReader<R> {
-    pub fn buffer(): read [u8] from self {
-        self.buf.as_slice().split_at(self.filled).0.split_at(self.pos).1
-    }
-    pub fn capacity(): usize { self.buf.len() }
-    pub fn get_ref(): read R from self { read self.inner }
-    pub mut fn get_mut(): mut R from self { mut self.inner }
-    pub take fn into_inner(): R { self.inner }
 
-    // Replaces `buf` with the next line, LF or CRLF included, and views it;
-    // none only at end of input with no bytes left. The last line may lack a
-    // terminator. The view depends on `buf`, so `buf` cannot be changed while
-    // it lives. Memory is the longest line plus this reader's buffer. Bytes that
-    // are not UTF-8 fail with `InvalidData` after consuming the line, leaving
-    // `buf` empty. An I/O failure also leaves `buf` empty (consumed input is lost).
-    pub mut fn read_line_into(mut buf: String): (read Text from buf)? throws Error {
-        buf.clear()
-        let n = try self.read_line(mut buf)
-        if n == 0usize { return none }
-        present(buf.as_text())
-    }
 
-    // As `read_line_into` for arbitrary bytes: no validation, so only an I/O
-    // failure (which leaves the bytes read so far in `buf`) can fail.
-    pub mut fn read_bytes_line_into(mut buf: List<u8>): (read [u8] from buf)? throws Error {
-        buf.clear()
-        let n = try self.read_until(10u8, mut buf)
-        if n == 0usize { return none }
-        present(buf.as_slice())
-    }
-}
 
-extend<R: Reader> BufferedReader<R> implements BufRead {
-    mut fn fill_buf(): read [u8] from self throws Error {
-        if self.pos >= self.filled {
-            let n = try self.inner.read_some(self.buf.as_mut_slice())
-            if n > self.buf.len() { throw from_kind(ErrorKind.InvalidData) }
-            self.pos = 0usize
-            self.filled = n
-        }
-        self.buf.as_slice().split_at(self.filled).0.split_at(self.pos).1
-    }
-    mut fn consume(n: usize): Unit {
-        let remaining = self.filled - self.pos
-        self.pos += if n < remaining { n } else { remaining }
-    }
-}
 
-extend<R: Reader + Seek> BufferedReader<R> implements Seek {
-    mut fn seek(pos: SeekFrom): u64 throws Error {
-        let unread = self.filled - self.pos
-        let adjusted = match pos {
-            SeekFrom.Current(offset) => {
-                if (unread as u64) > 9223372036854775807u64 {
-                    throw from_kind(ErrorKind.InvalidInput)
-                }
-                let skipped = unread as i64
-                let minimum = -9223372036854775807i64 - 1i64
-                if offset < minimum + skipped {
-                    throw from_kind(ErrorKind.InvalidInput)
-                }
-                SeekFrom.Current(offset - skipped)
-            },
-            _ => pos
-        }
-        let position = try self.inner.seek(adjusted)
-        self.pos = 0usize
-        self.filled = 0usize
-        position
-    }
-
-    mut fn stream_position(): u64 throws Error {
-        let position = try self.inner.stream_position()
-        match position.checked_sub((self.filled - self.pos) as u64) {
-            present(logical) => logical,
-            none => { core.panic.panic("buffered reader position precedes its buffer") }
-        }
-    }
-
-    mut fn seek_relative(offset: i64): Unit throws Error {
-        if offset >= 0i64 {
-            let advance = offset as u64
-            if advance <= (self.filled - self.pos) as u64 {
-                self.pos += advance as usize
-                return
-            }
-        } else {
-            let rewind = (-(offset + 1i64)) as u64 + 1u64
-            if rewind <= self.pos as u64 {
-                self.pos -= rewind as usize
-                return
-            }
-        }
-        let _ = try self.seek(SeekFrom.Current(offset))
-    }
-}
-
-extend<R: Reader> BufferedReader<R> implements Reader {
-    mut fn read_some(mut buf: [u8]): usize throws Error {
-        if buf.len() == 0usize { return 0usize }
-        let avail = try self.fill_buf()
-        var n = buf.len()
-        if avail.len() < n { n = avail.len() }
-        var i = 0usize
-        while i < n {
-            buf[i] = avail[i]
-            i += 1usize
-        }
-        self.consume(n)
-        n
-    }
-}
-
-extend<R: Reader + fmt.Debug> BufferedReader<R> implements fmt.Debug {
-    fn fmt(mut f: fmt.Formatter): Unit throws fmt.Error {
-        var debug = try f.debug_struct("BufferedReader")
-        try debug.field("inner", self.inner)
-        try debug.field("buffer", self.buf.as_slice())
-        try debug.field("position", self.pos)
-        try debug.field("filled", self.filled)
-        try debug.finish()
-    }
-}
 
 // Buffered writer: coalesces small writes; `flush` (or drop) pushes them out.
 pub type BufferedWriter<W: Writer> {
@@ -2453,16 +1928,10 @@ pub type BufferedWriter<W: Writer> {
     capacity: usize
     panicked: bool
     drop {
-        if !self.panicked { let ignored = capture self.flush_buf() }
+        if !self.panicked { let ignored = capture buffered.flush_buffer(mut self) }
     }
 }
 
-extend<W: Writer> BufferedWriter<W> {
-    pub static fn new(take inner: W): BufferedWriter<W> { buf_writer(take inner) }
-    pub static fn with_capacity(capacity: usize, take inner: W): BufferedWriter<W> {
-        buf_writer_with_capacity(capacity, take inner)
-    }
-}
 
 pub fn buf_writer<W: Writer>(take inner: W): BufferedWriter<W> { buf_writer_with_capacity(8192usize, take inner) }
 
@@ -2470,165 +1939,27 @@ pub fn buf_writer_with_capacity<W: Writer>(capacity: usize, take inner: W): Buff
     BufferedWriter(inner, vec.with_capacity<u8>(capacity), capacity, false)
 }
 
-type BufferedDrain<region r> {
-    bytes: mut List<u8> from r
-    written: usize
-    drop {
-        let remaining = self.bytes.len() - self.written
-        var index = 0usize
-        while index < remaining {
-            self.bytes[index] = self.bytes[self.written + index]
-            index += 1usize
-        }
-        self.bytes.truncate(remaining)
-    }
-}
 
-fn tracked_write<W: Writer>(mut inner: W, mut panicked: bool, read bytes: [u8]): usize throws Error {
-    let previous = panicked
-    panicked = true
-    let result = capture inner.write_some(bytes)
-    panicked = previous
-    match take result {
-        success(count) => count,
-        failure(error) => throw error
-    }
-}
 
-extend<W: Writer> BufferedWriter<W> {
-    mut fn flush_buf(): Unit throws Error {
-        var drain = BufferedDrain(mut self.buf, 0usize)
-        while drain.written < drain.bytes.len() {
-            let result = capture tracked_write(
-                mut self.inner, mut self.panicked,
-                drain.bytes.as_slice().split_at(drain.written).1
-            )
-            let count = match take result {
-                success(count) => count,
-                failure(error) => {
-                    if error.kind().is(ErrorKind.Interrupted) { continue }
-                    throw error
-                }
-            }
-            if count == 0usize { throw from_kind(ErrorKind.WriteZero) }
-            if count > drain.bytes.len() - drain.written {
-                throw from_kind(ErrorKind.InvalidData)
-            }
-            drain.written += count
-        }
-    }
-    pub fn buffer(): read [u8] from self { self.buf.as_slice() }
-    pub fn capacity(): usize { self.capacity }
-    pub fn get_ref(): read W from self { read self.inner }
-    pub mut fn get_mut(): mut W from self { mut self.inner }
-    pub fn buffered(): usize { self.buf.len() }
-}
 
-extend<W: Writer> BufferedWriter<W> implements Writer {
-    mut fn write_some(read buf: [u8]): usize throws Error {
-        if buf.len() > self.capacity - self.buf.len() { try self.flush_buf() }
-        if buf.len() >= self.capacity {
-            return try tracked_write(mut self.inner, mut self.panicked, buf)
-        }
-        self.buf.extend_from_slice(buf)
-        buf.len()
-    }
-    mut fn flush(): Unit throws Error {
-        try self.flush_buf()
-        try self.inner.flush()
-    }
-}
 
 pub type IntoInnerError<W> { writer: W; error: Error }
-extend<W> IntoInnerError<W> not core.marker.RefUnwindSafe;
 
-extend<W> IntoInnerError<W> {
-    pub fn error(): read Error from self { read self.error }
-    pub take fn into_error(): Error { self.error }
-    pub take fn into_inner(): W { self.writer }
-    pub take fn into_parts(): (Error, W) { (self.error, self.writer) }
-}
 
-extend<W> IntoInnerError<W> implements fmt.Display {
-    fn fmt(mut f: fmt.Formatter): Unit throws fmt.Error {
-        try Error.(fmt.Display).fmt(self.error, mut f)
-    }
-}
-extend<W> IntoInnerError<W> implements fmt.Debug {
-    fn fmt(mut f: fmt.Formatter): Unit throws fmt.Error {
-        try Error.(fmt.Debug).fmt(self.error, mut f)
-    }
-}
-extend<W> IntoInnerError<W> implements core.error.Error {}
 
-extend<W> Error implements From<IntoInnerError<W>> {
-    static fn from(take value: IntoInnerError<W>): Error { value.error }
-}
+
+
+
 
 pub type WriterPanicked { bytes: List<u8> }
-extend WriterPanicked {
-    pub take fn into_inner(): List<u8> { self.bytes }
-}
-extend WriterPanicked implements fmt.Display {
-    fn fmt(mut f: fmt.Formatter): Unit throws fmt.Error {
-        try f.write_str("writer panicked with unknown output progress")
-    }
-}
-extend WriterPanicked implements fmt.Debug {
-    fn fmt(mut f: fmt.Formatter): Unit throws fmt.Error {
-        try f.write_str("WriterPanicked")
-    }
-}
-extend WriterPanicked implements CoreError {}
 
-fn buffered_writer_parts<W: Writer>(take writer: BufferedWriter<W>): (W, Outcome<List<u8>, WriterPanicked>) {
-    var owner = core.mem.ManuallyDrop.new(writer)
-    let panicked = owner.deref_mut().panicked
-    // Safety: the suppressed writer drop is replaced by one move of each owned field.
-    let inner = unsafe {
-        core.ptr.`read`(core.ptr.from_mut(mut owner.deref_mut().inner))
-    }
-    let buffer = unsafe {
-        core.ptr.`read`(core.ptr.from_mut(mut owner.deref_mut().buf))
-    }
-    if panicked { (inner, failure(WriterPanicked(buffer))) } else { (inner, success(buffer)) }
-}
 
-extend<W: Writer> BufferedWriter<W> {
-    pub take fn into_parts(): (W, Outcome<List<u8>, WriterPanicked>) {
-        buffered_writer_parts(take self)
-    }
 
-    pub take fn into_inner(): W throws IntoInnerError<BufferedWriter<W>> {
-        var this = self
-        let flushed = capture this.flush_buf()
-        match take flushed {
-            success(_) => {
-                let parts = this.into_parts()
-                let _ = parts.1
-                parts.0
-            },
-            failure(error) => { throw IntoInnerError(this, error) }
-        }
-    }
-}
 
-extend<W: Writer + Seek> BufferedWriter<W> implements Seek {
-    mut fn seek(pos: SeekFrom): u64 throws Error {
-        try self.flush_buf()
-        try self.inner.seek(pos)
-    }
-}
 
-extend<W: Writer + fmt.Debug> BufferedWriter<W> implements fmt.Debug {
-    fn fmt(mut f: fmt.Formatter): Unit throws fmt.Error {
-        var debug = try f.debug_struct("BufferedWriter")
-        try debug.field("inner", self.inner)
-        try debug.field("buffer", self.buf.as_slice())
-        try debug.field("capacity", self.capacity)
-        try debug.finish()
-    }
-}
+
+
+
 
 // Value types duplicate by copy; owners clone their buffers.
 extend ErrorKind implements Clone {

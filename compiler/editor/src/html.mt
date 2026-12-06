@@ -457,27 +457,5 @@ pub fn render_docs(read pages: List<NamedDocPage>): List<DocFile> {
     render_linked_docs(pages, links.as_slice())
 }
 
-@test
-fn renders_cross_page_links_without_rendering_hidden_lines(): Unit {
-    let one = "/// See [second.target] and `<&>`.\n/// ```mettle\n/// ~ hidden()\n/// shown()\n/// ```\npub fn use_target() {}\n"
-    let two = "pub fn target() {}\n"
-    let success(first) = capture super.documentation.extract_docs(one.as_bytes(), 5u32, false) else {
-        panic("first input rejected")
-    }
-    let success(second) = capture super.documentation.extract_docs(two.as_bytes(), 7u32, false) else {
-        panic("second input rejected")
-    }
-    let found = doc_references(first)
-    assert(found.len() == 1 && found[0usize].span.source == 5u32, "documentation references lost their source")
-    let links = [DocLink(found[0usize].span, bytes("second.target".as_bytes()), bytes("second.target".as_bytes()))]
-    var pages = List<NamedDocPage>()
-    pages.push(NamedDocPage(bytes("first".as_bytes()), bytes("first.mt".as_bytes()), take first))
-    pages.push(NamedDocPage(bytes("second".as_bytes()), bytes("second.mt".as_bytes()), take second))
-    let site = render_linked_docs(pages, links)
-    let body = site[2usize].bytes.as_slice()
-    let expected = "<p>See <a href=\"second.html#target\">second.target</a> and <code>&lt;&amp;&gt;</code>.</p>\n<figure><pre><code>shown()</code></pre></figure>\n</article>\n</section>\n</main>\n"
-    assert(body.ends_with(expected.as_bytes()), "link, inline escaping or hidden setup rendering changed")
-}
-
 const STYLE: read Text from static = ":root{color-scheme:light dark;--bg:light-dark(#fff,#181a1b);--fg:light-dark(#202124,#eee);--dim:light-dark(#555,#aaa);--rule:light-dark(#ddd,#444);--code:light-dark(#f5f5f5,#222);--accent:light-dark(#2453a2,#82aaff)}\nbody{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,sans-serif}\nmain{max-width:50rem;margin:0 auto;padding:1.5rem 1.25rem 4rem}\na{color:inherit}nav{font-size:.9rem;color:var(--dim)}h2{border-bottom:1px solid var(--rule)}h3{display:flex;gap:.6rem;align-items:baseline}h3 a{text-decoration:none}.kind{font-size:.72rem;text-transform:uppercase;color:var(--accent)}.src{margin-left:auto;font:.75rem ui-monospace,monospace;color:var(--dim)}pre{background:var(--code);padding:.7rem .9rem;border-radius:6px;overflow-x:auto}pre.sig{border-left:3px solid var(--accent)}figure{margin:.6rem 0}figcaption{font-size:.72rem;color:var(--dim);text-transform:uppercase}.nested,dl.members{margin-left:1rem;padding-left:1rem;border-left:1px solid var(--rule)}ul.modules{list-style:none;padding:0}\n"
 const SEARCH: read Text from static = "const input = document.getElementById('search');\nconst results = document.getElementById('results');\ninput.addEventListener('input', () => {\n  results.replaceChildren();\n  const query = input.value.trim().toLowerCase();\n  if (!query) return;\n  for (const item of mettleSearch) {\n    if (!item.name.toLowerCase().includes(query)) continue;\n    const li = document.createElement('li');\n    const link = document.createElement('a');\n    link.href = item.href; link.textContent = item.name;\n    li.append(link); results.append(li);\n  }\n});\n"

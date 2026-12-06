@@ -288,8 +288,8 @@ partial mutation on failure, returned-view regions and zero-or-one iteration.
 Include non-Copy payloads, destructor/callback panics and required-constant
 pass/fail cases. An implementation lacking these contracts remains partial.
 
-Candidate acceptance inputs: [optional operations](../../tests/source/run/i13-option-operations.mt)
-and [outcome operations](../../tests/source/run/i13-outcome-operations.mt).
+Candidate acceptance inputs: [optional operations](../../tests/source/run/library/option/i13-option-operations.mt)
+and [outcome operations](../../tests/source/run/library/outcome/i13-outcome-operations.mt).
 
 The contract covers only operations listed here. Named iterator types and the
 explicitly described protocol/collection implementations have separate

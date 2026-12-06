@@ -406,6 +406,8 @@ public:
       if (origin != macroSources.end() && origin->second.rootPackageSource)
         materializeDefinition(definitionReferences[i]);
     }
+    if (!library.unitTestDirectory.empty() && diagnostics.empty())
+      mountUnitTests();
     if (library.harness != Library::Harness::None && diagnostics.empty()) {
       for (auto &declaration : result.modules) {
         auto path = declaration.item.scope;
@@ -501,6 +503,20 @@ private:
   Module result;
   std::unordered_set<std::string> loaded;
   std::set<std::vector<std::string>> knownModules;
+  struct DeferredImport {
+    std::vector<std::string> path;
+    std::vector<std::string> itemScope;
+    Span span;
+    std::vector<std::string> prefix;
+    unsigned depth;
+    bool rootPackageSource;
+  };
+  std::map<std::vector<std::string>, std::vector<DeferredImport>>
+      pendingModuleImports;
+  std::vector<DeferredImport> readyImports;
+  bool resumingDeferredImports = false;
+  std::map<std::vector<std::string>, Span> unitTestScopes;
+  bool loadingUnitTests = false;
   SourceId nextSource = 0;
   std::set<SourceId> allocatedSources;
   std::set<SourceId> compiledSourceIds;
@@ -1493,97 +1509,163 @@ private:
   void discoverImports(const Module &tree,
                        const std::vector<std::string> &prefix, unsigned depth,
                        bool rootPackageSource) {
-    for (const auto &imported : tree.imports) {
-      if (imported.path.empty())
-        continue;
-      auto scope = prefix;
-      scope.insert(scope.end(), imported.item.scope.begin(),
-                   imported.item.scope.end());
-      const auto &path = imported.path;
-      std::size_t start = 0;
-      auto packageRoot =
-          currentPackage
-              ? std::vector<std::string>{currentPackage->module.empty()
-                                             ? currentPackage->name
-                                             : currentPackage->module}
-              : std::vector<std::string>{};
-      auto ownName = currentPackage ? currentPackage->name
-                                    : library.configuration.packageName;
-      if (path.size() > 1 && path[0] == ownName) {
-        scope = packageRoot;
-        ++start;
-      } else if (path[0] == "self")
-        ++start;
-      else if (path[0] != "super") {
-        const auto &dependencies = currentPackage ? currentPackage->dependencies
-                                                  : library.packageDependencies;
-        if (libraryRoot(path[0]) ||
-            std::any_of(dependencies.begin(), dependencies.end(),
-                        [&](const auto &dependency) {
-                          return dependency.first == path[0];
-                        }))
-          continue;
-      }
-      while (start < path.size() && path[start] == "super") {
-        if (scope.size() <= packageRoot.size())
-          break;
-        scope.pop_back();
-        ++start;
-      }
-      auto location = macroModules.end();
-      for (auto candidate = macroModules.begin();
-           candidate != macroModules.end(); ++candidate)
-        if (candidate->first.size() <= scope.size() &&
-            std::equal(candidate->first.begin(), candidate->first.end(),
-                       scope.begin()) &&
-            (location == macroModules.end() ||
-             candidate->first.size() > location->first.size()))
-          location = candidate;
-      if (location == macroModules.end())
-        continue;
-      auto directory = location->second.directory;
-      for (auto i = location->first.size(); i < scope.size(); ++i)
-        directory /= scope[i];
-      auto parent = scope;
-      for (auto i = start; i < path.size(); ++i) {
-        auto candidate = parent;
-        candidate.push_back(path[i]);
-        auto childDirectory = directory / path[i];
-        if (!knownModules.contains(candidate)) {
-          auto first = provider((directory / (path[i] + ".mt"))
-                                    .lexically_normal()
-                                    .generic_string());
-          auto second = provider((childDirectory / "module.mt")
-                                     .lexically_normal()
-                                     .generic_string());
-          if (first && second) {
-            diagnostics.error("name", imported.span,
-                              "imported module '" + path[i] +
-                                  "' has multiple source files");
-            break;
-          }
-          if (first || second) {
-            auto child = first ? std::move(*first) : std::move(*second);
-            for (auto j = scope.size(); j < candidate.size(); ++j) {
-              std::vector<std::string> module(candidate.begin(),
-                                              candidate.begin() + j + 1);
-              if (!knownModules.insert(module).second)
-                continue;
-              Module::ModuleDeclaration declaration;
-              declaration.name = module.back();
-              module.pop_back();
-              declaration.item.scope = std::move(module);
-              declaration.span = imported.span;
-              result.modules.push_back(std::move(declaration));
-            }
-            read(std::move(child), candidate, childDirectory, depth + 1,
-                 rootPackageSource);
-          }
-        }
-        directory = std::move(childDirectory);
-        parent = std::move(candidate);
-      }
+    for (const auto &imported : tree.imports)
+      discoverImport(imported.path, imported.item.scope, imported.span, prefix,
+                     depth, rootPackageSource);
+  }
+
+  void discoverImport(const std::vector<std::string> &path,
+                      const std::vector<std::string> &itemScope, Span span,
+                      const std::vector<std::string> &prefix, unsigned depth,
+                      bool rootPackageSource) {
+    if (path.empty())
+      return;
+    auto scope = prefix;
+    scope.insert(scope.end(), itemScope.begin(), itemScope.end());
+    std::size_t start = 0;
+    auto packageRoot =
+        currentPackage ? std::vector<std::string>{currentPackage->module.empty()
+                                                      ? currentPackage->name
+                                                      : currentPackage->module}
+                       : std::vector<std::string>{};
+    auto ownName = currentPackage ? currentPackage->name
+                                  : library.configuration.packageName;
+    if (path.size() > 1 && path[0] == ownName) {
+      scope = packageRoot;
+      ++start;
+    } else if (path[0] == "self")
+      ++start;
+    else if (path[0] != "super") {
+      const auto &dependencies = currentPackage ? currentPackage->dependencies
+                                                : library.packageDependencies;
+      if (libraryRoot(path[0]) ||
+          std::any_of(dependencies.begin(), dependencies.end(),
+                      [&](const auto &dependency) {
+                        return dependency.first == path[0];
+                      }))
+        return;
     }
+    while (start < path.size() && path[start] == "super") {
+      if (scope.size() <= packageRoot.size())
+        break;
+      scope.pop_back();
+      ++start;
+    }
+    auto location = macroModules.end();
+    for (auto candidate = macroModules.begin(); candidate != macroModules.end();
+         ++candidate)
+      if (candidate->first.size() <= scope.size() &&
+          std::equal(candidate->first.begin(), candidate->first.end(),
+                     scope.begin()) &&
+          (location == macroModules.end() ||
+           candidate->first.size() > location->first.size()))
+        location = candidate;
+    if (location == macroModules.end())
+      return;
+    auto directory = location->second.directory;
+    for (auto i = location->first.size(); i < scope.size(); ++i)
+      directory /= scope[i];
+    auto parent = scope;
+    for (auto i = start; i < path.size(); ++i) {
+      auto candidate = parent;
+      candidate.push_back(path[i]);
+      auto childDirectory = directory / path[i];
+      if (auto pending = pendingModuleImports.find(candidate);
+          pending != pendingModuleImports.end()) {
+        pending->second.push_back(
+            {path, itemScope, span, prefix, depth, rootPackageSource});
+        return;
+      }
+      if (!knownModules.contains(candidate)) {
+        auto first = provider((directory / (path[i] + ".mt"))
+                                  .lexically_normal()
+                                  .generic_string());
+        auto second = provider(
+            (childDirectory / "module.mt").lexically_normal().generic_string());
+        if (first && second) {
+          diagnostics.error("name", span,
+                            "imported module '" + path[i] +
+                                "' has multiple source files");
+          break;
+        }
+        if (first || second) {
+          auto child = first ? std::move(*first) : std::move(*second);
+          for (auto j = scope.size(); j < candidate.size(); ++j) {
+            std::vector<std::string> module(candidate.begin(),
+                                            candidate.begin() + j + 1);
+            if (!knownModules.insert(module).second)
+              continue;
+            Module::ModuleDeclaration declaration;
+            declaration.name = module.back();
+            module.pop_back();
+            declaration.item.scope = std::move(module);
+            declaration.span = span;
+            result.modules.push_back(std::move(declaration));
+          }
+          read(std::move(child), candidate, childDirectory, depth + 1,
+               rootPackageSource);
+        }
+      }
+      directory = std::move(childDirectory);
+      parent = std::move(candidate);
+    }
+  }
+
+  void resumeDeferredImports(const std::vector<std::string> &prefix) {
+    if (!diagnostics.empty())
+      return;
+    if (auto completed = pendingModuleImports.extract(prefix);
+        !completed.empty()) {
+      auto &imports = completed.mapped();
+      readyImports.insert(readyImports.end(),
+                          std::make_move_iterator(imports.begin()),
+                          std::make_move_iterator(imports.end()));
+    }
+    if (resumingDeferredImports || readyImports.empty())
+      return;
+    resumingDeferredImports = true;
+    for (std::size_t i = 0; i < readyImports.size() && diagnostics.empty();
+         ++i) {
+      auto deferred = std::move(readyImports[i]);
+      discoverImport(deferred.path, deferred.itemScope, deferred.span,
+                     deferred.prefix, deferred.depth,
+                     deferred.rootPackageSource);
+    }
+    readyImports.clear();
+    resumingDeferredImports = false;
+  }
+
+  void mountUnitTests() {
+    loadingUnitTests = true;
+    for (const auto &[scope, span] : unitTestScopes) {
+      fs::path directory(library.unitTestDirectory);
+      for (const auto &part : scope)
+        directory /= part;
+      auto input = provider((directory / "tests.mt").generic_string());
+      if (!diagnostics.empty())
+        break;
+      if (!input)
+        continue;
+      auto prefix = scope;
+      prefix.push_back("tests");
+      if (!knownModules.insert(prefix).second) {
+        diagnostics.error("name", span,
+                          "unit test source '" + input->path +
+                              "' conflicts with an existing 'tests' module");
+        break;
+      }
+      Module::ModuleDeclaration declaration;
+      declaration.name = "tests";
+      declaration.item.scope = scope;
+      declaration.span = {0, 0, sourceId(*input)};
+      result.modules.push_back(std::move(declaration));
+      auto depth = static_cast<unsigned>(prefix.size());
+      read(std::move(*input), std::move(prefix), directory / "tests", depth,
+           true);
+      if (!diagnostics.empty())
+        break;
+    }
+    loadingUnitTests = false;
   }
 
   void read(Source source, std::vector<std::string> prefix, fs::path directory,
@@ -1612,7 +1694,7 @@ private:
     if (prefix.empty())
       location.rootSource = source;
     macroModules[prefix] = std::move(location);
-    if (rootPackageSource && sourceModules)
+    if (rootPackageSource && !loadingUnitTests && sourceModules)
       sourceModules->push_back({source, prefix, {}});
     if (allSources)
       allSources->push_back({source, prefix,
@@ -1700,11 +1782,19 @@ private:
     definitionReferences.insert(definitionReferences.end(),
                                 std::make_move_iterator(references.begin()),
                                 std::make_move_iterator(references.end()));
+    const bool collectUnitTests = rootPackageSource && !loadingUnitTests &&
+                                  !library.unitTestDirectory.empty();
+    if (collectUnitTests)
+      unitTestScopes.try_emplace(prefix, Span{0, 0, source.id});
     for (const auto &declaration : tree.modules) {
       auto path = prefix;
       path.insert(path.end(), declaration.item.scope.begin(),
                   declaration.item.scope.end());
       path.push_back(declaration.name);
+      if (collectUnitTests && !declaration.external)
+        unitTestScopes.try_emplace(path, declaration.span);
+      if (declaration.external)
+        pendingModuleImports.try_emplace(path);
       knownModules.insert(std::move(path));
     }
     for (const auto &declaration : tree.modules) {
@@ -1748,6 +1838,7 @@ private:
     }
     if (currentRoot.empty() || currentPackage)
       discoverImports(tree, prefix, depth, rootPackageSource);
+    resumeDeferredImports(prefix);
     auto implementationOffset = static_cast<int>(result.implementations.size());
     for (auto &implementation : tree.implementations.local())
       for (auto &function : implementation.methodFunctions)

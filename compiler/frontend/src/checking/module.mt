@@ -1,0 +1,9 @@
+internal module loans;
+internal module patterns;
+internal module receiver_calls;
+internal module calls;
+internal module value_checks;
+internal module statement_checks;
+internal module places;
+internal module arguments;
+internal module body_checking;
