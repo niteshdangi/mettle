@@ -630,16 +630,17 @@ pub fn explicit_receiver(read bytes: [u8], read parsed: Parsed, parameters: Synt
     if !marker.kind.is(NodeKind.Modifier) ||
         read bytes[marker.span.begin as usize..marker.span.end as usize] != b"receiver" { return none }
     if implicit_modifier { throw unsupported(parameter.span) }
-    let present(operation) = parameter.operation else { throw unsupported(parameter.span) }
-    let access = parsed.tokens[operation as usize].span
     let binding = node(parsed, child(parsed, parameter, 1u32)).span
-    let spelling = read bytes[access.begin as usize..access.end as usize]
     if read bytes[binding.begin as usize..binding.end as usize] != b"self" { throw unsupported(parameter.span) }
+    let annotation = child(parsed, parameter, 2u32)
+    let present(operation) = parameter.operation else { return present((annotation, interfaces.Receiver.Take)) }
+    let access = parsed.tokens[operation as usize].span
+    let spelling = read bytes[access.begin as usize..access.end as usize]
     let mode = if spelling == b"read" { interfaces.Receiver.Read }
         else if spelling == b"mut" { interfaces.Receiver.Mut }
         else if spelling == b"take" { interfaces.Receiver.Take }
         else { throw unsupported(parameter.span) }
-    present((child(parsed, parameter, 2u32), mode))
+    present((annotation, mode))
 }
 
 internal fn signature_syntax(read bytes: [u8], read parsed: Parsed, item: SyntaxNode,

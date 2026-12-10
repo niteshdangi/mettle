@@ -61,8 +61,6 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
             }
             if completes { present(ValueType.Concrete(Scalar.Unit)) } else { none }
         },
-        NodeKind.Block => { return try check_block(context, mut body, item, id, reachable, byte_view, expected_value) },
-        NodeKind.Binding => { return try check_binding(context, mut body, item, id, reachable, byte_view, expected_value) },
         NodeKind.Assign => { return try check_assignment(context, mut body, item, id, reachable, byte_view) },
         NodeKind.Return => {
             let signature = read context.declarations[context.owner.module_index].functions[context.owner.index]
@@ -228,7 +226,7 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
 }
 
 
-fn check_binding<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
+internal fn check_binding<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
     reachable: bool, byte_view: bool, expected_value: ValueType?): ValueType? throws CheckError {
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
@@ -277,7 +275,8 @@ fn check_binding<region r>(read context: Context<region r>, mut body: Body, item
                 present(ValueType.from_data(value))
             } else { none }
             let view = if let present(expected) = annotation { expected.is_byte_view() } else { false }
-            let actual = try expression(context, mut body, initializer, reachable, view, false, annotation)
+            let let_else_projecting = node(parsed, ungroup(parsed, initializer)).kind.is(NodeKind.Field)
+            let actual = try expression(context, mut body, initializer, reachable, view, false, annotation, false, false, let_else_projecting)
             let scalar = if let present(expected) = annotation {
                 try require_type(mut body, actual, expected, item.span)
                 present(expected)
@@ -293,8 +292,12 @@ fn check_binding<region r>(read context: Context<region r>, mut body: Body, item
                         if !pattern.kind.is(NodeKind.PatternVariant) || arity == 0u32 { throw unsupported(pattern.span) }
                         let tag = node(parsed, child(parsed, pattern, 0u32)).span
                         let alternate = try optional_pattern(read bytes[tag.begin as usize..tag.end as usize], arity, pattern.span)
+                        let pay_dt = if let_else_projecting, let mettle_types.CopyPayload.Product(p) = payload,
+                            !context.declarations[p.module_index].products[p.index].copyable {
+                            DataType.ReadProductPlace(p)
+                        } else { payload.value_type() }
                         let index = if !alternate {
-                            try bind_variant_payload(context, mut body, pattern, payload.value_type(), true,
+                            try bind_variant_payload(context, mut body, pattern, pay_dt, true,
                                 writable || is_mut_borrow_expr(bytes, parsed, initializer))
                         } else { none }
                         body.record(pattern_id, Fact(none, present(Binding.TaggedPattern(alternate, index)), none))
@@ -321,12 +324,13 @@ fn check_binding<region r>(read context: Context<region r>, mut body: Body, item
                         body.record(pattern_id, Fact(none, present(Binding.TaggedPattern(alternate, index)), none))
                     },
                     ValueType.Enumeration(owner) => {
+                        let enum_read_payload = let_else_projecting && !context.declarations[owner.module_index].enumerations[owner.index].copyable
                         if pattern.kind.is(NodeKind.PatternOr) {
                             for pi in pattern.children.begin..pattern.children.end {
-                                let _ = try pattern_variant(context, mut body, parsed.children[pi as usize], owner, true, false, pi == pattern.children.begin)
+                                let _ = try pattern_variant(context, mut body, parsed.children[pi as usize], owner, true, enum_read_payload, pi == pattern.children.begin)
                             }
                         } else {
-                            let _ = try pattern_variant(context, mut body, pattern_id, owner, true, false)
+                            let _ = try pattern_variant(context, mut body, pattern_id, owner, true, enum_read_payload)
                         }
                     },
                     _ => { throw unsupported(pattern.span) }
@@ -358,7 +362,24 @@ fn check_binding<region r>(read context: Context<region r>, mut body: Body, item
             } else {
                 let value = try signature_type(context.sources, context.declarations, context.layouts, context.mounts,
                     context.libraries, context.owner.module_index, syntax, true, false, false, true)
-                present(ValueType.from_data(value))
+                if let DataType.Product(product) = value,
+                    context.layouts[product.module_index][product.index].region_field.is_present() {
+                    var backing = SliceBacking.Anonymous
+                    if syntax.kind.is(NodeKind.TypeApply) {
+                        let arguments = node(parsed, child(parsed, syntax, 1u32))
+                        for position in arguments.children.begin..arguments.children.end {
+                            let argument = node(parsed, parsed.children[position as usize])
+                            if argument.kind.is(NodeKind.TypeRegionArgument) {
+                                let origin = node(parsed, child(parsed, argument, 0u32))
+                                if read bytes[origin.span.begin as usize..origin.span.end as usize] != b"static" {
+                                    throw unsupported(origin.span)
+                                }
+                                backing = SliceBacking.Static
+                            }
+                        }
+                    }
+                    present(ValueType.RegionProduct(product, backing))
+                } else { present(ValueType.from_data(value)) }
             }
         } else { none }
         let index = body.local_count
@@ -377,7 +398,8 @@ fn check_binding<region r>(read context: Context<region r>, mut body: Body, item
             if !coerce_placeholder_value(context, mut body, initializer, actual, expected) {
                 try require_type(mut body, actual, expected, item.span)
             }
-            present(expected)
+            if let ValueType.RegionProduct(_, _) = expected,
+                let present(ValueType.RegionProduct(_, _)) = actual { actual } else { present(expected) }
         } else { actual }
         if tuple {
             if let present(value) = scalar {
@@ -395,9 +417,8 @@ fn check_binding<region r>(read context: Context<region r>, mut body: Body, item
         let local_type = if let present(ValueType.MutReceiverResult(product)) = scalar {
             let loan_local = index
             let _ = body.receiver_loan_locals.insert(loan_local)
-            if reachable {
+            if reachable && !wildcard, let present(uses) = body.receiver_loan_uses.as_view() {
                 let identifier = try name(bytes, parsed, pattern)
-                let present(uses) = body.receiver_loan_uses.as_view() else { throw unsupported(item.span) }
                 let end = if let present(statement) = uses.get(identifier), *statement > id.index { *statement } else { id.index }
                 body.expire_receiver_loan_at(end)
             }
@@ -410,13 +431,13 @@ fn check_binding<region r>(read context: Context<region r>, mut body: Body, item
                 let _ = body.addressed_locals.insert(addressed)
             }
         } else if writable, let present(actual) = scalar {
-            if let ValueType.Product(_) | ValueType.ReadProduct(_) = actual {
+            if let ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.RegionProduct(_, _) = actual {
                 if !wildcard {
                     let addressed = index
                     let _ = body.addressed_locals.insert(addressed)
                 }
             } else if let ValueType.Optional(_) | ValueType.Enumeration(_) | ValueType.Outcome(_) = actual {
-            } else if let ValueType.Pointer(_) | ValueType.ByteSlicePointer(_) | ValueType.BorrowedText | ValueType.StaticText | ValueType.BorrowedBytes | ValueType.StaticBytes | ValueType.TrackedSlice(_, _) = actual {
+            } else if let ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) | ValueType.BorrowedText | ValueType.StaticText | ValueType.BorrowedBytes | ValueType.StaticBytes | ValueType.BorrowedProducts(_) | ValueType.TrackedSlice(_, _) | ValueType.MutableBytes(_) = actual {
             } else if actual.is_non_scalar() || context.owns_value(scalar) { throw unsupported(item.span) }
         }
         if !wildcard {
@@ -587,7 +608,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
     finish_expression(mut body, id, scalar, binding, byte_view)
 }
 
-fn check_block<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
+internal fn check_block<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
     reachable: bool, byte_view: bool, expected_value: ValueType?): ValueType? throws CheckError {
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax

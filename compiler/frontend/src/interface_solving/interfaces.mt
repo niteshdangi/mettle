@@ -51,17 +51,19 @@ extend ContractType {
 pub copy enum ContractParameter { Value(Scalar), Read(Scalar), ReadSelf, ReadArgument(usize) }
 
 pub fn witness_value(ty: Pointee): DataType {
-    match ty {
-        Pointee.Scalar(scalar) => DataType.Scalar(scalar),
-        Pointee.Product(product) => DataType.Product(product),
-        Pointee.Enumeration(id) => DataType.Enumeration(id)
-    }
+    ty.value_type()
 }
 
 pub type Contract {
     has_receiver: bool
     result: ContractResult
     pub parameters: List<ContractParameter>
+}
+
+extend Contract {
+    pub fn borrows_receiver(): bool {
+        if let ContractResult.ReceiverBorrow(_) = self.result { true } else { false }
+    }
 }
 
 pub copy enum Receiver { Static, Read, Mut, Take }
@@ -200,12 +202,13 @@ pub fn unsafe_extension(read bytes: [u8], read parsed: Parsed, declaration: Acti
     first.kind.is(NodeKind.Modifier) && read bytes[first.span.begin as usize..first.span.end as usize] == b"unsafe"
 }
 
-copy enum AssociatedValue { Deferred(NodeId), Resolved(Pointee) }
+copy enum AssociatedValue { Deferred(NodeId), Resolved(Pointee), ReadProduct(ProductId) }
 
 type Instance { arguments: List<Pointee>; types: List<AssociatedValue?>; methods: Map<List<u8>, FunctionId> }
 
 extend Instance {
     fn associated_type(index: usize): Pointee {
+        if let present(AssociatedValue.ReadProduct(id)) = self.types[index] { return Pointee.Product(id) }
         let present(AssociatedValue.Resolved(ty)) = self.types[index] else { panic("unresolved interface associated type") }
         ty
     }
@@ -549,7 +552,7 @@ extend Table {
                     if part.kind.is(NodeKind.GenericParameters) || part.kind.is(NodeKind.Constraints) ||
                         part.kind.is(NodeKind.TypeApply) || part.kind.is(NodeKind.TypeEffect) ||
                         part.kind.is(NodeKind.TypeSources) || part.kind.is(NodeKind.TypeBorrow) ||
-                        part.kind.is(NodeKind.TypeOptional) || part.kind.is(NodeKind.TypeOutcome) ||
+                        part.kind.is(NodeKind.TypeOutcome) ||
                         part.kind.is(NodeKind.TypeErased) || part.kind.is(NodeKind.TypePinned) {
                         abstract_parameters = false
                         break
@@ -728,6 +731,13 @@ extend Table {
         present(self.instances[instance_index].associated_type(*slot))
     }
 
+    pub fn instance_associated_read(interface_index: usize, instance: usize, read spelling: List<u8>): DataType? {
+        let present(slot) = self.declarations[interface_index].associated.get(spelling) else { return none }
+        if let present(AssociatedValue.ReadProduct(id)) = self.instances[instance].types[*slot] {
+            present(DataType.ReadProductPlace(id))
+        } else { none }
+    }
+
     pub fn require_applied_parent(index: usize, subject: Target, take arguments: List<Pointee>, span: Span): Unit throws CheckError {
         let definition = read self.declarations[index]
         var complete = take arguments
@@ -789,10 +799,10 @@ extend Table {
     }
 
     pub mut fn register(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem, target: Target,
-        module_index: usize, take resolved: (usize, List<Pointee>)? = none): Implementation throws CheckError {
+        module_index: usize, take resolved: (usize, List<Pointee>)? = none, region_binder: bool = false): Implementation throws CheckError {
         let item = node(parsed, declaration.id)
         let marked_unsafe = unsafe_extension(bytes, parsed, declaration)
-        let offset = declaration.offset + (marked_unsafe as u32)
+        let offset = declaration.offset + (marked_unsafe as u32) + (region_binder as u32)
         for index in offset..item.children.end - item.children.begin {
             let header = node(parsed, child(parsed, item, index))
             if header.kind.is(NodeKind.GenericParameters) || header.kind.is(NodeKind.Constraints) {
@@ -1049,6 +1059,22 @@ extend Table {
         result
     }
 
+    pub fn typed_instance_contract(target: ProductId, read method: List<u8>, span: Span): (NodeId, usize, usize)? throws CheckError {
+        let key = Target.Product(target).key(List<Pointee>().as_slice())
+        var result: (NodeId, usize, usize)? = none
+        for index in 0usize..self.declarations.len() {
+            let definition = read self.declarations[index]
+            if !definition.parameters.is_empty() || definition.unsafe_interface { continue }
+            let present(declaration) = definition.typed_methods.get(method) else { continue }
+            let instance = if let present(ordinary) = definition.ordinary.get(key) { *ordinary }
+                else if let present(fallback) = definition.fallbacks.get(key) { *fallback }
+                else { continue }
+            if result.is_present() { throw CheckError(CheckPhase.Type, span, "receiver method is ambiguous across interfaces") }
+            result = present((*declaration, index, instance))
+        }
+        result
+    }
+
     pub fn scalar_instance_method(target: Scalar, read method: List<u8>, span: Span): FunctionId? throws CheckError {
         let key = Target.Scalar(target).key(List<Pointee>().as_slice())
         var result: FunctionId? = none
@@ -1232,6 +1258,16 @@ extend Table {
 
     pub mut fn resolve_associated_type(instance: usize, slot: usize, ty: Pointee): Unit {
         self.instances[instance].types[slot] = present(AssociatedValue.Resolved(ty))
+    }
+
+    pub mut fn resolve_associated_read(instance: usize, slot: usize, product: ProductId): Unit {
+        self.instances[instance].types[slot] = present(AssociatedValue.ReadProduct(product))
+    }
+
+    pub fn associated_value_type(instance: usize, slot: usize): DataType {
+        if let present(AssociatedValue.ReadProduct(id)) = self.instances[instance].types[slot] {
+            DataType.ReadProductPlace(id)
+        } else { witness_value(self.associated_type(instance, slot)) }
     }
 
     pub fn associated_type(instance: usize, slot: usize): Pointee { self.instances[instance].associated_type(slot) }

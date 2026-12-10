@@ -10,6 +10,21 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
     let k = op.kind
     let parameters = read function.parameters
     if k == 3u8 || k == 23u8 || k == 24u8 { return }
+    if k == 26u8 {
+        let cell_val = value_at(block, block_id, base, op.a)
+        append_format(mut out, f"  %optcell.tag.{index} = load i32, ptr ")
+        append_value(mut out, cell_val)
+        append_format(mut out, f"\n  %optcell.ok.{index} = icmp eq i32 %optcell.tag.{index}, 1\n  %optcell.ptr.{index} = getelementptr {{ i32, ")
+        if op.flags == 1u8 {
+            append_enum_type(mut out, EnumId(op.b, op.c))
+        } else {
+            append_product_type(mut out, ProductId(op.b, op.c))
+        }
+        out.push_str(" }, ptr ")
+        append_value(mut out, cell_val)
+        append_format(mut out, f", i32 0, i32 1\n  %optcell.sel.{index} = select i1 %optcell.ok.{index}, ptr %optcell.ptr.{index}, ptr null\n  %optcell.t0.{index} = insertvalue {{ i32, ptr }} zeroinitializer, i32 %optcell.tag.{index}, 0\n  %v{index} = insertvalue {{ i32, ptr }} %optcell.t0.{index}, ptr %optcell.sel.{index}, 1\n")
+        return
+    }
     if k == 25u8 {
         if is_llvm_ptr_slot(program, function, block, op.a) {
             append_format(mut out, f"  %asptr.deref.{index} = load {{ ptr, i64 }}, ptr ")
@@ -55,7 +70,16 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
     if k == 5u8 {
         let ty = op.decode_type()
         if !ty.is_scalar(Scalar.Unit) {
-            if ty.is_scalar(Scalar.Bool) {
+            if !is_llvm_ptr_slot(program, function, block, op.a) && is_llvm_fat_ptr_type(program, ty) &&
+                is_llvm_fat_ptr_slot(program, function, block, op.a) {
+                append_format(mut out, f"  %v{index} = select i1 true, ")
+                append_data_type(mut out, program, ty)
+                out.push_str(" ")
+                append_value(mut out, value_at(block, block_id, base, op.a))
+                out.push_str(", ")
+                append_data_type(mut out, program, ty)
+                out.push_str(" zeroinitializer\n")
+            } else if ty.is_scalar(Scalar.Bool) {
                 append_format(mut out, f"  %pread{index} = load i8, ptr ")
                 append_value(mut out, value_at(block, block_id, base, op.a))
                 append_format(mut out, f"\n  %v{index} = trunc i8 %pread{index} to i1\n")
@@ -564,6 +588,9 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 }
                 append_format(mut out, f"  store i32 0, ptr %opt.drop.{index}\n")
             },
+            Operation.OwnedOptionalPresent(root) => {
+                append_format(mut out, f"  %owned.tag.{index} = load i32, ptr %root{root}\n  %v{index} = icmp eq i32 %owned.tag.{index}, 1\n")
+            },
             Operation.SplitOwned(id, source, fields) => {
                 append_format(mut out, f"  store i1 false, ptr %live{source}\n")
                 let present(item) = mettle_ir.nominal_product(program, id) else { continue }
@@ -790,6 +817,12 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 append_format(mut out, f" %byte.parts{index}, i64 %byte.len{index}, 1\n")
             },
             Operation.SliceIndex(operand, subscript, scalar, element, writable) => {
+                let by_address = writable || element.is_read_place() ||
+                    (if let DataType.RawOptionalCell(_) = element { true } else { false })
+                let stored = match element {
+                    DataType.RawOptionalCell(product) => DataType.Optional(mettle_types.CopyPayload.Product(product)),
+                    other => other.stored_type().or(other)
+                }
                 let raw_bytes = value_at(block, block_id, base, operand)
                 let op_ty = slot_data_type(program, signature, block, operand)
                 let arr_info: (ScalarArray, bool)? = match op_ty {
@@ -839,9 +872,9 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 }
                 append_guard(mut out, index, "bounds")
                 if let present((_, is_place)) = arr_info {
-                    if writable { append_format(mut out, f"  %v{index} = getelementptr inbounds ") }
+                    if by_address { append_format(mut out, f"  %v{index} = getelementptr inbounds ") }
                     else { append_format(mut out, f"  %element{index} = getelementptr inbounds ") }
-                    append_data_type(mut out, program, element)
+                    append_data_type(mut out, program, stored)
                     out.push_str(", ptr ")
                     if is_place { append_value(mut out, raw_bytes) } else { append_format(mut out, f"%sidx.arr.{index}") }
                     out.push_str(", i64 ")
@@ -850,16 +883,16 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 } else {
                     append_format(mut out, f"  %bytes{index} = extractvalue {{ ptr, i64 }} ")
                     if deref { append_format(mut out, f"%sidx.deref.{index}") } else { append_value(mut out, raw_bytes) }
-                    if writable { append_format(mut out, f", 0\n  %v{index} = getelementptr inbounds ") }
+                    if by_address { append_format(mut out, f", 0\n  %v{index} = getelementptr inbounds ") }
                     else { append_format(mut out, f", 0\n  %element{index} = getelementptr inbounds ") }
-                    append_data_type(mut out, program, element)
+                    append_data_type(mut out, program, stored)
                     append_format(mut out, f", ptr %bytes{index}, i64 ")
                     append_value(mut out, offset)
                     out.push_str("\n")
                 }
-                if !writable {
+                if !by_address {
                     append_format(mut out, f"  %v{index} = load ")
-                    append_data_type(mut out, program, element)
+                    append_data_type(mut out, program, stored)
                     append_format(mut out, f", ptr %element{index}\n")
                 }
             },

@@ -1,11 +1,11 @@
 import alloc.vec.{ List, with_capacity }
-import mettle_foundation.Span
+import mettle_foundation.{ Diagnostics, Span }
 import mettle_frontend.{ Binding, BodyFacts, CheckedModule, IntegerMethod, SourceFile, SourceModule, source_file }
 import mettle_frontend as frontend
 import mettle_ir.{ Arithmetic, ArrayArgument, Bitwise, Comparison, Edge, ExtOp, FunctionId, Instruction, Operation, Terminator }
-import mettle_syntax.{ NodeId, NodeKind, Parsed }
+import mettle_syntax.{ NodeId, NodeKind, Parsed, text_literal }
 import mettle_types.{ CopyPayload, DataType, FieldType, Pointee, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
-import super.{ Builder, LocalEvent, LoweringError, Value, Work, binary, callee_param_names, child, coerce_call_arg, emit_zero_value, lower_bytes_eq, operator, owns_value, value_type }
+import super.{ Builder, LocalEvent, LoweringError, Value, Work, binary, callee_param_names, child, coerce_call_arg, emit_zero_value, lower_bytes_eq, operator, owns_value, unwrap_byte_list_chain, value_type }
 import super.places.storage_place
 import super.match_arms.optional_cell_pointer;
 import super.patterns.{ field_data_type }
@@ -71,6 +71,7 @@ pub parent fn lower_value_work(mut builder: Builder, task: Work, read sources: L
             builder.emit_value(Operation.StackSlice(site, element, take operands),
                 DataType.TrackedSlice(SliceElement.Product(element), SliceBacking.Temporary(site)), span)
         },
+        Work.FormatRecipe(id) => { try lower_format_recipe(mut builder, source, parsed, expressions, checked, id) },
         Work.CallWithArrays(id, has_receiver) => {
             let item = parsed.nodes[id.index as usize]
             let at = item.span
@@ -213,10 +214,16 @@ pub parent fn lower_aggregate_work(mut builder: Builder, task: Work, read source
             let FieldType.ThinPointer(_, elem_pt) = fields[0usize].field_type else { throw LoweringError.Inconsistent(at) }
             let cp = match elem_pt {
                 Pointee.Scalar(scalar) => CopyPayload.Scalar(scalar),
-                Pointee.Product(product) => CopyPayload.Product(product),
-                Pointee.Enumeration(enumeration) => CopyPayload.Enumeration(enumeration)
+                Pointee.Product(product) =>
+                    if checked[product.module_index].products[product.index].copyable {
+                        CopyPayload.Product(product)
+                    } else {
+                        CopyPayload.ReadProduct(product)
+                    },
+                Pointee.Enumeration(enumeration) => CopyPayload.Enumeration(enumeration),
+                _ => { throw LoweringError.Inconsistent(at) }
             }
-            let elem_ty = cp.value_type()
+            let elem_ty = elem_pt.value_type()
             let opt_ty = DataType.Optional(cp)
             let place = if base.root.is_present() { try builder.read_value(base, at, false) } else { base }
             let ptr_dt = try field_data_type(fields[0usize].field_type, at)
@@ -257,8 +264,18 @@ pub parent fn lower_aggregate_work(mut builder: Builder, task: Work, read source
             }
             builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_ty, pointer.slot, index.slot)), ptr_dt, at)
             let element_pointer = try builder.pop_value(at)
-            builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem_ty, element_pointer.slot)), elem_ty, at)
-            let element = try builder.pop_value(at)
+            let element = if let CopyPayload.ReadProduct(rp_id) = cp {
+                let rp_ty = DataType.ReadProductPlace(rp_id)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, rp_ty, element_pointer.slot)), rp_ty, at)
+                try builder.pop_value(at)
+            } else if let CopyPayload.ReadEnumeration(re_id) = cp {
+                let re_ty = DataType.ReadEnumPlace(re_id)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, re_ty, element_pointer.slot)), re_ty, at)
+                try builder.pop_value(at)
+            } else {
+                builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem_ty, element_pointer.slot)), elem_ty, at)
+                try builder.pop_value(at)
+            }
             builder.emit_value(Operation.ConstructOptional(cp, present(element.slot)), opt_ty, at)
             let some_join = builder.edge(done)
             builder.close(Terminator.Jump(take some_join))
@@ -272,6 +289,7 @@ pub parent fn lower_assignment(mut builder: Builder, read source: SourceFile, re
     let item = parsed.nodes[id.index as usize]
     let at = item.span
     let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
+    let spelling = try operator(source, item)
     if let present(Binding.ListIndex(product)) = fact.binding {
         let idx_val = try builder.pop_value(at)
         let val = try builder.pop_value(at)
@@ -292,6 +310,13 @@ pub parent fn lower_assignment(mut builder: Builder, read source: SourceFile, re
         }
         builder.emit_value(Operation.Ext(ExtOp.make(4u8, raw_val.value_type, ptr_val.slot, idx_val.slot)), ptr_dt, at)
         let elem_ptr = try builder.pop_value(at)
+        if spelling != b"=" {
+            builder.emit_value(Operation.Ext(ExtOp.make(5u8, raw_val.value_type, elem_ptr.slot)), raw_val.value_type, at)
+            let cur_val = try builder.pop_value(at)
+            let operation = try binary(read spelling[0usize..spelling.len() - 1usize], cur_val, raw_val, at)
+            builder.emit(take operation, try cur_val.scalar(at), at)
+            raw_val = try builder.pop_value(at)
+        }
         builder.emit(Operation.Ext(ExtOp.make(6u8, raw_val.value_type, elem_ptr.slot, raw_val.slot)), Scalar.Unit, at)
         return
     }
@@ -305,7 +330,15 @@ pub parent fn lower_assignment(mut builder: Builder, read source: SourceFile, re
             target = child(parsed, parsed.nodes[target.index as usize], 0usize)
         }
         let base = try storage_place(mut builder, source, parsed, checked, expressions, signature, child(parsed, parsed.nodes[target.index as usize], 0usize), true)
-        let raw_right = try builder.take_value(right, at)
+        var raw_right = try builder.take_value(right, at)
+        if spelling != b"=" {
+            let fty = try field_data_type(checked[owner.module_index].products[owner.index].fields[member].field_type, at)
+            builder.emit_value(Operation.LoadField(owner, member, base.slot), fty, at)
+            let cur_val = try builder.pop_value(at)
+            let operation = try binary(read spelling[0usize..spelling.len() - 1usize], cur_val, raw_right, at)
+            builder.emit(take operation, try cur_val.scalar(at), at)
+            raw_right = try builder.pop_value(at)
+        }
         builder.emit(Operation.Ext(ExtOp(17u8, 0u8, 1u8, Scalar.Unit, owner.module_index, owner.index, base.slot, raw_right.slot, member)), Scalar.Unit, at)
         return
     }
@@ -354,13 +387,20 @@ pub parent fn lower_assignment(mut builder: Builder, read source: SourceFile, re
             let owner_place = try storage_place(mut builder, source, parsed, checked, expressions, signature, child(parsed, f_node, 0usize), true)
             if let present(ff) = expressions.expression(base_f),
                 let present(Binding.Project(owner, member) | Binding.ProjectPlace(owner, member) | Binding.LoadField(owner, member)) = ff.binding {
-                let raw_right = try builder.take_value(right, at)
+                var raw_right = try builder.take_value(right, at)
+                if spelling != b"=" {
+                    let fty = try field_data_type(checked[owner.module_index].products[owner.index].fields[member].field_type, at)
+                    builder.emit_value(Operation.LoadField(owner, member, owner_place.slot), fty, at)
+                    let cur_val = try builder.pop_value(at)
+                    let operation = try binary(read spelling[0usize..spelling.len() - 1usize], cur_val, raw_right, at)
+                    builder.emit(take operation, try cur_val.scalar(at), at)
+                    raw_right = try builder.pop_value(at)
+                }
                 builder.emit(Operation.Ext(ExtOp(17u8, 0u8, 1u8, Scalar.Unit, owner.module_index, owner.index, owner_place.slot, raw_right.slot, member)), Scalar.Unit, at)
                 return
             }
             throw LoweringError.Inconsistent(at)
         } else { throw LoweringError.Inconsistent(at) }
-    let spelling = try operator(source, item)
     if let present(Binding.Local(slot)) = fact.binding {
         if spelling != b"=" {
             let target = parsed.nodes[child(parsed, item, 0usize).index as usize].span
@@ -380,7 +420,7 @@ pub parent fn lower_assignment(mut builder: Builder, read source: SourceFile, re
             let raw = try builder.take_value(value, at)
             builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(dest_root, raw.slot), at))
         }
-    } else if let DataType.Pointer(_) = destination.value_type {
+    } else if let DataType.Pointer(_) = destination.value_type, position.is_none() {
         let raw = try builder.take_value(value, at)
         builder.emit(Operation.Ext(ExtOp.make(6u8, raw.value_type, destination.slot, raw.slot)), Scalar.Unit, at)
         let _ = try builder.pop_value(at)
@@ -399,6 +439,332 @@ pub parent fn lower_assignment(mut builder: Builder, read source: SourceFile, re
     builder.emit(Operation.Unit, Scalar.Unit, at)
 }
 
+fn comparison_bytes(mut builder: Builder, read checked: List<CheckedModule>, operand: Value,
+    at: Span): Value? throws LoweringError {
+    if operand.value_type.is_byte_view() || operand.value_type.is_text() { return present(operand) }
+    if let DataType.ReadByteProduct(rp) = operand.value_type {
+        builder.emit_value(Operation.ProjectByteTail(rp, operand.slot), DataType.BorrowedBytes, at)
+        return present(try builder.pop_value(at))
+    }
+    let id = match operand.value_type {
+        DataType.Product(product) | DataType.ProductPlace(product) | DataType.ReadProductPlace(product) => product,
+        _ => { return none }
+    }
+    let present(chain) = take unwrap_byte_list_chain(checked, id) else { return none }
+    var place = try builder.read_value(operand, at)
+    if place.value_type.stored_type().is_none() {
+        try builder.address(place, at)
+        place = try builder.pop_value(at)
+    }
+    for index in 1usize..chain.len() {
+        let outer = chain[index - 1usize]
+        let inner = chain[index]
+        builder.emit_value(Operation.ProjectStorage(outer, 0usize, place.slot), DataType.ReadProductPlace(inner), at)
+        place = try builder.pop_value(at)
+    }
+    let list = chain[chain.len() - 1usize]
+    let pointer = try field_data_type(checked[list.module_index].products[list.index].fields[0usize].field_type, at)
+    builder.emit_value(Operation.LoadField(list, 0usize, place.slot), pointer, at)
+    let bytes = try builder.pop_value(at)
+    builder.emit(Operation.LoadField(list, 1usize, place.slot), Scalar.Usize, at)
+    let length = try builder.pop_value(at)
+    builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, bytes.slot, length.slot)), DataType.BorrowedBytes, at)
+    present(try builder.pop_value(at))
+}
+
+fn finish_byte_comparison(mut builder: Builder, left: Value, right: Value, at: Span): Unit throws LoweringError {
+    let result = try builder.pop_value(at)
+    for operand in [right, left] {
+        if operand.root.is_none() { continue }
+        var bound = false
+        for binding in builder.locals.as_slice() {
+            if binding.value.root == operand.root { bound = true; break }
+        }
+        if !bound { builder.drop_value(operand, at) }
+    }
+    builder.values.push(result)
+}
+
+pub parent fn lower_value_eq(mut builder: Builder, read checked: List<CheckedModule>, left_in: Value, right_in: Value,
+    want_eq: bool, at: Span): Unit throws LoweringError {
+    var left = left_in
+    var right = right_in
+    if let present(lbytes) = try comparison_bytes(mut builder, checked, left, at),
+        let present(rbytes) = try comparison_bytes(mut builder, checked, right, at) {
+        try lower_bytes_eq(mut builder, lbytes, rbytes, want_eq, at)
+        try finish_byte_comparison(mut builder, left, right, at)
+        return
+    }
+    if let present(st) = left.value_type.stored_type(), !owns_value(checked, st) {
+        left = try builder.load(left, at)
+    }
+    if let present(st) = right.value_type.stored_type(), !owns_value(checked, st) {
+        right = try builder.load(right, at)
+    }
+    if let DataType.Scalar(sc) = left.value_type {
+        let cmp = if want_eq { Comparison.Equal } else { Comparison.NotEqual }
+        builder.emit(Operation.Compare(cmp, sc, left.slot, right.slot), Scalar.Bool, at)
+        return
+    }
+    if let DataType.Pointer(_) = left.value_type {
+        builder.emit(Operation.PointerEqual(want_eq, left.slot, right.slot), Scalar.Bool, at)
+        return
+    }
+    if let DataType.Enumeration(owner) = left.value_type {
+        let enum_def = read checked[owner.module_index].enumerations[owner.index]
+        if let present(tag) = enum_def.representation.tag() {
+            let cmp = if want_eq { Comparison.Equal } else { Comparison.NotEqual }
+            builder.emit(Operation.Cast(tag, tag, left.slot), tag, at)
+            let lt = try builder.pop_value(at)
+            builder.emit(Operation.Cast(tag, tag, right.slot), tag, at)
+            let rt = try builder.pop_value(at)
+            builder.emit(Operation.Compare(cmp, tag, lt.slot, rt.slot), Scalar.Bool, at)
+            return
+        }
+    }
+    if let present(elem_ty) = left.value_type.slice_element() {
+        builder.emit(Operation.SliceLength(left.slot), Scalar.Usize, at)
+        let llen = try builder.pop_value(at)
+        builder.emit(Operation.SliceLength(right.slot), Scalar.Usize, at)
+        let rlen = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Equal, Scalar.Usize, llen.slot, rlen.slot), Scalar.Bool, at)
+        let same_len = try builder.pop_value(at)
+        let done = builder.continuation(present(DataType.Scalar(Scalar.Bool)), at)
+        let mismatch = builder.continuation(none, at)
+        builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
+        let zero = try builder.pop_value(at)
+        let base_vals = builder.values.len()
+        let no_len = builder.edge(mismatch)
+        builder.values.push(zero)
+        builder.values.push(llen)
+        builder.values.push(left)
+        builder.values.push(right)
+        let header = builder.continuation(none, at)
+        let go_loop = builder.edge(header)
+        builder.close(Terminator.Branch(same_len.slot, take go_loop, take no_len))
+        builder.enter(header)
+        let cur_i = builder.values[base_vals]
+        let cur_len = builder.values[base_vals + 1usize]
+        builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, cur_i.slot, cur_len.slot), Scalar.Bool, at)
+        let in_bounds = try builder.pop_value(at)
+        let step_blk = builder.continuation(none, at)
+        let go_step = builder.edge(step_blk)
+        builder.values.truncate(base_vals)
+        let eq_blk = builder.continuation(none, at)
+        let go_eq = builder.edge(eq_blk)
+        builder.close(Terminator.Branch(in_bounds.slot, take go_step, take go_eq))
+        builder.enter(step_blk)
+        let s_i = builder.values[base_vals]
+        let s_len = builder.values[base_vals + 1usize]
+        let s_lhs = builder.values[base_vals + 2usize]
+        let s_rhs = builder.values[base_vals + 3usize]
+        let (li, ri) = if let DataType.Product(ep) = elem_ty {
+            builder.emit_value(Operation.Ext(ExtOp(21u8, 0u8, 1u8, Scalar.Unit, ep.module_index, ep.index, s_lhs.slot, s_i.slot, 0usize)), DataType.ReadProductPlace(ep), at)
+            let lv = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp(21u8, 0u8, 1u8, Scalar.Unit, ep.module_index, ep.index, s_rhs.slot, s_i.slot, 0usize)), DataType.ReadProductPlace(ep), at)
+            (lv, try builder.pop_value(at))
+        } else {
+            builder.emit_value(Operation.SliceIndex(s_lhs.slot, s_i.slot, Scalar.Usize, elem_ty, false), elem_ty, at)
+            let lv = try builder.pop_value(at)
+            builder.emit_value(Operation.SliceIndex(s_rhs.slot, s_i.slot, Scalar.Usize, elem_ty, false), elem_ty, at)
+            (lv, try builder.pop_value(at))
+        }
+        try lower_value_eq(mut builder, checked, li, ri, true, at)
+        let b_eq = try builder.pop_value(at)
+        builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, at)
+        let one = try builder.pop_value(at)
+        builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, s_i.slot, one.slot), Scalar.Usize, at)
+        let next_i = try builder.pop_value(at)
+        builder.values.truncate(base_vals)
+        let go_bad = builder.edge(mismatch)
+        builder.values.push(next_i)
+        builder.values.push(s_len)
+        builder.values.push(s_lhs)
+        builder.values.push(s_rhs)
+        let go_next = builder.edge(header)
+        builder.close(Terminator.Branch(b_eq.slot, take go_next, take go_bad))
+        builder.enter(mismatch)
+        builder.emit(Operation.Boolean(!want_eq), Scalar.Bool, at)
+        let e1 = builder.edge(done)
+        builder.close(Terminator.Jump(take e1))
+        builder.enter(eq_blk)
+        builder.emit(Operation.Boolean(want_eq), Scalar.Bool, at)
+        let e2 = builder.edge(done)
+        builder.close(Terminator.Jump(take e2))
+        builder.enter(done)
+        return
+    }
+    if let present(p) = match left.value_type {
+        DataType.Product(p) | DataType.ReadProductPlace(p) | DataType.ProductPlace(p) => present(p),
+        _ => none
+    } {
+        let fields = read checked[p.module_index].products[p.index].fields
+        if fields.len() == 4usize,
+            let FieldType.ThinPointer(_, elem_pt) = fields[0usize].field_type,
+            let FieldType.Scalar(Scalar.Usize) = fields[1usize].field_type,
+            let FieldType.Scalar(Scalar.Usize) = fields[2usize].field_type {
+            var l_pl = try builder.read_value(left, at)
+            if l_pl.value_type.stored_type().is_none() {
+                try builder.address(l_pl, at)
+                l_pl = try builder.pop_value(at)
+            }
+            var r_pl = try builder.read_value(right, at)
+            if r_pl.value_type.stored_type().is_none() {
+                try builder.address(r_pl, at)
+                r_pl = try builder.pop_value(at)
+            }
+            let ptr_dt = try field_data_type(fields[0usize].field_type, at)
+            builder.emit_value(Operation.LoadField(p, 0usize, l_pl.slot), ptr_dt, at)
+            let l_ptr = try builder.pop_value(at)
+            builder.emit_value(Operation.LoadField(p, 1usize, l_pl.slot), DataType.Scalar(Scalar.Usize), at)
+            let l_len = try builder.pop_value(at)
+            builder.emit_value(Operation.LoadField(p, 0usize, r_pl.slot), ptr_dt, at)
+            let r_ptr = try builder.pop_value(at)
+            builder.emit_value(Operation.LoadField(p, 1usize, r_pl.slot), DataType.Scalar(Scalar.Usize), at)
+            let r_len = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.Equal, Scalar.Usize, l_len.slot, r_len.slot), Scalar.Bool, at)
+            let same_len = try builder.pop_value(at)
+            let done = builder.continuation(present(DataType.Scalar(Scalar.Bool)), at)
+            let mismatch = builder.continuation(none, at)
+            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
+            let zero = try builder.pop_value(at)
+            let base_vals = builder.values.len()
+            let no_len = builder.edge(mismatch)
+            builder.values.push(zero)
+            builder.values.push(l_len)
+            builder.values.push(l_ptr)
+            builder.values.push(r_ptr)
+            let header = builder.continuation(none, at)
+            let go_loop = builder.edge(header)
+            builder.close(Terminator.Branch(same_len.slot, take go_loop, take no_len))
+            builder.enter(header)
+            let cur_i = builder.values[base_vals]
+            let cur_len = builder.values[base_vals + 1usize]
+            builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, cur_i.slot, cur_len.slot), Scalar.Bool, at)
+            let in_bounds = try builder.pop_value(at)
+            let step_blk = builder.continuation(none, at)
+            let go_step = builder.edge(step_blk)
+            builder.values.truncate(base_vals)
+            let eq_blk = builder.continuation(none, at)
+            let go_eq = builder.edge(eq_blk)
+            builder.close(Terminator.Branch(in_bounds.slot, take go_step, take go_eq))
+            builder.enter(step_blk)
+            let s_i = builder.values[base_vals]
+            let s_len = builder.values[base_vals + 1usize]
+            let s_lp = builder.values[base_vals + 2usize]
+            let s_rp = builder.values[base_vals + 3usize]
+            let elem_ty = elem_pt.value_type()
+            builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_ty, s_lp.slot, s_i.slot)), ptr_dt, at)
+            let lep = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_ty, s_rp.slot, s_i.slot)), ptr_dt, at)
+            let rep = try builder.pop_value(at)
+            let (li, ri) = if let DataType.Product(ep) = elem_ty {
+                let rp_ty = DataType.ReadProductPlace(ep)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, rp_ty, lep.slot)), rp_ty, at)
+                let lv = try builder.pop_value(at)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, rp_ty, rep.slot)), rp_ty, at)
+                (lv, try builder.pop_value(at))
+            } else {
+                builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem_ty, lep.slot)), elem_ty, at)
+                let lv = try builder.pop_value(at)
+                builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem_ty, rep.slot)), elem_ty, at)
+                (lv, try builder.pop_value(at))
+            }
+            try lower_value_eq(mut builder, checked, li, ri, true, at)
+            let b_eq = try builder.pop_value(at)
+            builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, at)
+            let one = try builder.pop_value(at)
+            builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, s_i.slot, one.slot), Scalar.Usize, at)
+            let next_i = try builder.pop_value(at)
+            builder.values.truncate(base_vals)
+            let go_bad = builder.edge(mismatch)
+            builder.values.push(next_i)
+            builder.values.push(s_len)
+            builder.values.push(s_lp)
+            builder.values.push(s_rp)
+            let go_next = builder.edge(header)
+            builder.close(Terminator.Branch(b_eq.slot, take go_next, take go_bad))
+            builder.enter(mismatch)
+            builder.emit(Operation.Boolean(!want_eq), Scalar.Bool, at)
+            let e1 = builder.edge(done)
+            builder.close(Terminator.Jump(take e1))
+            builder.enter(eq_blk)
+            builder.emit(Operation.Boolean(want_eq), Scalar.Bool, at)
+            let e2 = builder.edge(done)
+            builder.close(Terminator.Jump(take e2))
+            builder.enter(done)
+            return
+        }
+        if fields.is_empty() {
+            builder.emit(Operation.Boolean(want_eq), Scalar.Bool, at)
+            return
+        }
+        var l_base = try builder.read_value(left, at)
+        let l_is_place = l_base.value_type.stored_type().is_present()
+        var r_base = try builder.read_value(right, at)
+        let r_is_place = r_base.value_type.stored_type().is_present()
+        var acc: Value? = none
+        for fi in 0usize..fields.len() {
+            let fdt = try field_data_type(fields[fi].field_type, at)
+            let lf = if l_is_place {
+                if let DataType.Product(fp) = fdt, !checked[fp.module_index].products[fp.index].copyable {
+                    builder.emit_value(Operation.ProjectStorage(p, fi, l_base.slot), DataType.ReadProductPlace(fp), at)
+                    try builder.pop_value(at)
+                } else {
+                    builder.emit_value(Operation.LoadField(p, fi, l_base.slot), fdt, at)
+                    try builder.pop_value(at)
+                }
+            } else {
+                builder.emit_value(Operation.Project(p, fi, l_base.slot), fdt, at)
+                try builder.pop_value(at)
+            }
+            let rf = if r_is_place {
+                if let DataType.Product(fp) = fdt, !checked[fp.module_index].products[fp.index].copyable {
+                    builder.emit_value(Operation.ProjectStorage(p, fi, r_base.slot), DataType.ReadProductPlace(fp), at)
+                    try builder.pop_value(at)
+                } else {
+                    builder.emit_value(Operation.LoadField(p, fi, r_base.slot), fdt, at)
+                    try builder.pop_value(at)
+                }
+            } else {
+                builder.emit_value(Operation.Project(p, fi, r_base.slot), fdt, at)
+                try builder.pop_value(at)
+            }
+            let base_vals = builder.values.len()
+            if let present(prev) = acc { builder.values.push(prev) }
+            builder.values.push(l_base)
+            builder.values.push(r_base)
+            try lower_value_eq(mut builder, checked, lf, rf, true, at)
+            let feq = try builder.pop_value(at)
+            r_base = try builder.pop_value(at)
+            l_base = try builder.pop_value(at)
+            let prev_opt = if builder.values.len() > base_vals { present(try builder.pop_value(at)) } else { none }
+            acc = if let present(prev) = prev_opt {
+                builder.emit(Operation.Bitwise(Bitwise.And, Scalar.Bool, prev.slot, feq.slot), Scalar.Bool, at)
+                present(try builder.pop_value(at))
+            } else { present(feq) }
+        }
+        let eq_val = acc.or_panic()
+        if want_eq {
+            builder.values.push(eq_val)
+        } else {
+            builder.emit(Operation.Boolean(false), Scalar.Bool, at)
+            let f_v = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.Equal, Scalar.Bool, eq_val.slot, f_v.slot), Scalar.Bool, at)
+        }
+        for operand in [right, left] {
+            if operand.root.is_none() { continue }
+            var bound = false
+            for binding in builder.locals.as_slice() {
+                if binding.value.root == operand.root { bound = true; break }
+            }
+            if !bound { builder.drop_value(operand, at) }
+        }
+        return
+    }
+    builder.emit(Operation.Boolean(want_eq), Scalar.Bool, at)
+}
+
 pub parent fn lower_binary(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>, id: NodeId): Unit throws LoweringError {
     let item = parsed.nodes[id.index as usize]
     let at = item.span
@@ -407,8 +773,12 @@ pub parent fn lower_binary(mut builder: Builder, read source: SourceFile, read p
     let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
     let present(scalar) = fact.scalar else { throw LoweringError.Inconsistent(at) }
     let op = try operator(source, item)
-    if (op == b"==" || op == b"!=") && (left.value_type.is_byte_view() || left.value_type.is_text()) {
-        try lower_bytes_eq(mut builder, left, right, op == b"==", at)
+    if (op == b"==" || op == b"!=") &&
+        (left.value_type.is_byte_view() || left.value_type.is_text() || right.value_type.is_byte_view() || right.value_type.is_text()) {
+        let present(lhs) = try comparison_bytes(mut builder, checked, left, at) else { throw LoweringError.Unsupported(at) }
+        let present(rhs) = try comparison_bytes(mut builder, checked, right, at) else { throw LoweringError.Unsupported(at) }
+        try lower_bytes_eq(mut builder, lhs, rhs, op == b"==", at)
+        try finish_byte_comparison(mut builder, left, right, at)
         return
     }
     if (op == b"<" || op == b"<=" || op == b">" || op == b">=") && (left.value_type.is_byte_view() || left.value_type.is_text()) {
@@ -647,7 +1017,7 @@ pub parent fn lower_binary(mut builder: Builder, read source: SourceFile, read p
             try lower_bytes_eq(mut builder, lbytes, rbytes, true, at)
             try builder.pop_value(at)
         } else {
-            builder.emit(Operation.Boolean(true), Scalar.Bool, at)
+            try lower_value_eq(mut builder, checked, lp, rp, true, at)
             try builder.pop_value(at)
         }
         builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, at)
@@ -679,53 +1049,10 @@ pub parent fn lower_binary(mut builder: Builder, read source: SourceFile, read p
     } {
         let want_eq = op == b"=="
         let fields = read checked[p.module_index].products[p.index].fields
-        let mut_list_p = {
-            var cur_p = p
-            var found_list: ProductId? = none
-            var depth = 0usize
-            while depth < 4usize {
-                let cf = read checked[cur_p.module_index].products[cur_p.index].fields
-                if cf.len() == 4usize, let FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8)) = cf[0usize].field_type {
-                    found_list = present(cur_p)
-                    break
-                }
-                if cf.len() == 1usize, let FieldType.Product(inner) = cf[0usize].field_type {
-                    cur_p = inner
-                    depth += 1usize
-                } else { break }
-            }
-            found_list
-        }
-        if let present(list_p) = mut_list_p {
-            var lp = if left.root.is_present() { try builder.read_value(left, at, false) } else { left }
-            var rp = if right.root.is_present() { try builder.read_value(right, at, false) } else { right }
-            var cur_p = p
-            while !cur_p.is(list_p) {
-                let FieldType.Product(inner) = checked[cur_p.module_index].products[cur_p.index].fields[0usize].field_type else { break }
-                builder.emit_value(Operation.ProjectStorage(cur_p, 0usize, lp.slot), DataType.ReadProductPlace(inner), at)
-                lp = try builder.pop_value(at)
-                builder.emit_value(Operation.ProjectStorage(cur_p, 0usize, rp.slot), DataType.ReadProductPlace(inner), at)
-                rp = try builder.pop_value(at)
-                cur_p = inner
-            }
-            let ptr_dt = try field_data_type(checked[list_p.module_index].products[list_p.index].fields[0usize].field_type, at)
-            builder.emit_value(Operation.LoadField(list_p, 0usize, lp.slot), ptr_dt, at)
-            let lptr = try builder.pop_value(at)
-            builder.emit_value(Operation.LoadField(list_p, 1usize, lp.slot), DataType.Scalar(Scalar.Usize), at)
-            let llen = try builder.pop_value(at)
-            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, lptr.slot, llen.slot)), DataType.BorrowedBytes, at)
-            let lbytes = try builder.pop_value(at)
-            builder.emit_value(Operation.LoadField(list_p, 0usize, rp.slot), ptr_dt, at)
-            let rptr = try builder.pop_value(at)
-            builder.emit_value(Operation.LoadField(list_p, 1usize, rp.slot), DataType.Scalar(Scalar.Usize), at)
-            let rlen = try builder.pop_value(at)
-            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, rptr.slot, rlen.slot)), DataType.BorrowedBytes, at)
-            let rbytes = try builder.pop_value(at)
+        if let present(lbytes) = try comparison_bytes(mut builder, checked, left, at) {
+            let present(rbytes) = try comparison_bytes(mut builder, checked, right, at) else { throw LoweringError.Unsupported(at) }
             try lower_bytes_eq(mut builder, lbytes, rbytes, want_eq, at)
-            let res = try builder.pop_value(at)
-            builder.drop_value(left, at)
-            builder.drop_value(right, at)
-            builder.values.push(res)
+            try finish_byte_comparison(mut builder, left, right, at)
             return
         }
         var all_scalar = !fields.is_empty()
@@ -809,20 +1136,7 @@ pub parent fn lower_binary(mut builder: Builder, read source: SourceFile, read p
         let rv = try builder.pop_value(at)
         let lv2 = builder.values[base_vals]
         builder.values.truncate(base_vals)
-        if let DataType.Scalar(sc) = lv2.value_type {
-            let cmp = if want_eq { Comparison.Equal } else { Comparison.NotEqual }
-            builder.emit(Operation.Compare(cmp, sc, lv2.slot, rv.slot), Scalar.Bool, at)
-        } else if let DataType.Enumeration(owner) = lv2.value_type,
-            let present(tag) = checked[owner.module_index].enumerations[owner.index].representation.tag() {
-            builder.emit(Operation.Cast(tag, tag, lv2.slot), tag, at)
-            let lt = try builder.pop_value(at)
-            builder.emit(Operation.Cast(tag, tag, rv.slot), tag, at)
-            let rt = try builder.pop_value(at)
-            let cmp = if want_eq { Comparison.Equal } else { Comparison.NotEqual }
-            builder.emit(Operation.Compare(cmp, tag, lt.slot, rt.slot), Scalar.Bool, at)
-        } else {
-            builder.emit(Operation.Boolean(want_eq), Scalar.Bool, at)
-        }
+        try lower_value_eq(mut builder, checked, lv2, rv, want_eq, at)
         let j4 = builder.edge(done)
         builder.close(Terminator.Jump(take j4))
         builder.enter(done)
@@ -1097,6 +1411,18 @@ pub parent fn lower_call(mut builder: Builder, read sources: List<SourceModule>,
                                     let hpty = helper_fn.parameters[hi]
                                     if hpty.stored_type().is_present() {
                                         ha = (try builder.read_value(mval, item.span, !hpty.is_read_place())).slot
+                                    } else if let DataType.Optional(CopyPayload.ReadProduct(dst_p)) = hpty,
+                                        let DataType.Optional(CopyPayload.Product(src_p)) = mval.value_type, src_p.is(dst_p) {
+                                        try builder.borrow_owned_optional(mval, item.span)
+                                        let cell_v = try builder.pop_value(item.span)
+                                        builder.emit_value(Operation.Ext(ExtOp(26u8, 0u8, 1u8, Scalar.Unit, dst_p.module_index, dst_p.index, cell_v.slot, src_p.module_index, src_p.index)), hpty, item.span)
+                                        ha = (try builder.pop_value(item.span)).slot
+                                    } else if let DataType.Optional(CopyPayload.ReadEnumeration(dst_e)) = hpty,
+                                        let DataType.Optional(CopyPayload.Enumeration(src_e)) = mval.value_type, src_e.is(dst_e) {
+                                        builder.emit_value(Operation.BorrowOwned(mr, false), mval.value_type, item.span)
+                                        let bv = try builder.pop_value(item.span)
+                                        builder.emit_value(Operation.Ext(ExtOp(26u8, 1u8, 1u8, Scalar.Unit, dst_e.module_index, dst_e.index, bv.slot, src_e.module_index, src_e.index)), hpty, item.span)
+                                        ha = (try builder.pop_value(item.span)).slot
                                     } else {
                                         builder.emit_value(Operation.BorrowOwned(mr, false), mval.value_type, item.span)
                                         let bv = try builder.pop_value(item.span)
@@ -1156,6 +1482,10 @@ pub parent fn lower_call(mut builder: Builder, read sources: List<SourceModule>,
         let raw = try builder.take_value(value, item.span)
         arguments[position] = raw.slot
     }
+    let fmt_roots = core.mem.replace(mut builder.format_roots, List<usize>())
+    for fmt_r in fmt_roots.as_slice() {
+        temp_borrowed_roots.push(fmt_r)
+    }
     match fact.binding {
         present(Binding.RawWitnessCall(target, _, field)) => {
             builder.emit_value(Operation.RawWitnessCall(FunctionId(target.module_index, target.index), field, take arguments),
@@ -1178,12 +1508,31 @@ pub parent fn lower_call(mut builder: Builder, read sources: List<SourceModule>,
         present(Binding.Function(target) | Binding.ValueReceiverCall(target)) => {
             let id = FunctionId(target.module_index, target.index)
             let callee_res = checked[target.module_index].functions[target.index].result
-            let call_res = if let DataType.Product(_) = callee_res { present(callee_res) } else { value_type(fact) }
+            let fact_res = value_type(fact)
+            let sret_value = if let DataType.ProductPlace(pid) = callee_res,
+                checked[target.module_index].functions[target.index].result_source.is_none(),
+                source_file(sources, target.module_index).syntax.nodes[checked[target.module_index].functions[target.index].declaration.index as usize].kind.is(NodeKind.Constructor),
+                let present(DataType.Product(fpid)) = fact_res, fpid.is(pid) {
+                present(DataType.Product(pid))
+            } else { none }
+            let call_res = if sret_value.is_present() { present(callee_res) }
+                else if let DataType.Product(_) = callee_res { present(callee_res) }
+                else { fact_res }
             if let present(result) = call_res {
                 let operation = if variadic.is_empty() { Operation.Call(id, take arguments) }
                     else { Operation.CallVariadic(id, take arguments, take variadic) }
                 builder.emit_value(take operation, result, item.span)
-                if owns_value(checked, result) { try builder.protect(result, item.span) }
+                if let present(prod_ty) = sret_value {
+                    if owns_value(checked, prod_ty) {
+                        try builder.protect(prod_ty, item.span)
+                    } else {
+                        let place = try builder.pop_value(item.span)
+                        let loaded = try builder.load(place, item.span)
+                        builder.values.push(loaded)
+                    }
+                } else if owns_value(checked, result) {
+                    try builder.protect(result, item.span)
+                }
                 let root = builder.values[builder.values.len() - 1usize].root
                 builder.drop_roots(first_default, item.span, root)
                 for tr in temp_borrowed_roots.as_slice() {
@@ -1447,4 +1796,195 @@ pub parent fn lower_call(mut builder: Builder, read sources: List<SourceModule>,
             throw LoweringError.Inconsistent(item.span)
         }
     }
+}
+
+fn decode_format_piece(read raw_quoted: [u8], span: Span): List<u8> throws LoweringError {
+    var diagnostics = Diagnostics()
+    let present(bytes) = text_literal(raw_quoted, span, mut diagnostics) else {
+        throw LoweringError.Inconsistent(span)
+    }
+    bytes
+}
+
+fn push_unescaped_format_piece(mut dst: List<u8>, read raw: [u8]): Unit {
+    var pos = 0usize
+    while pos < raw.len() {
+        let byte = raw[pos]
+        pos += 1usize
+        if (byte == b'{' || byte == b'}') && pos < raw.len() && raw[pos] == byte {
+            pos += 1usize
+        }
+        dst.push(byte)
+    }
+}
+
+fn track_temp_format_root(mut builder: Builder, root: usize): Unit {
+    if builder.owned[root].parameter.is_present() { return }
+    for lv in builder.locals.as_slice() {
+        if lv.value.root == present(root) { return }
+    }
+    builder.format_roots.push(root)
+}
+
+fn lower_format_recipe(mut builder: Builder, read source: SourceFile, read parsed: Parsed,
+    read expressions: BodyFacts, read checked: List<CheckedModule>, id: NodeId): Unit throws LoweringError {
+    let item = parsed.nodes[id.index as usize]
+    let span = item.span
+    let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(span) }
+    let present(Binding.FormatRecipe(msg_fn, tf_fn, piece_fn, field_prod)) = fact.binding else {
+        throw LoweringError.Inconsistent(span)
+    }
+    let present(view) = fact.view else { throw LoweringError.Inconsistent(span) }
+    var hole_count = 0usize
+    for index in item.children.begin..item.children.end {
+        let part = parsed.nodes[parsed.children[index as usize].index as usize]
+        if part.kind.is(NodeKind.FormatHole) && part.children.end > part.children.begin {
+            hole_count += 1usize
+        }
+    }
+    var hole_vals = with_capacity<Value>(hole_count)
+    for _ in 0usize..hole_count {
+        hole_vals.push(try builder.pop_value(span))
+    }
+    hole_vals.reverse()
+    let piece_ty = try field_data_type(checked[field_prod.module_index].products[field_prod.index].fields[0usize].field_type, span)
+    let DataType.Callable(render_contract) = try field_data_type(
+        checked[field_prod.module_index].products[field_prod.index].fields[3usize].field_type, span) else {
+        throw LoweringError.Inconsistent(span)
+    }
+    var raw_piece = b"\"".to_vec()
+    var hole_idx = 0usize
+    var field_slots = with_capacity<usize>(hole_count)
+    for index in item.children.begin..item.children.end {
+        let part_id = parsed.children[index as usize]
+        let part = parsed.nodes[part_id.index as usize]
+        if part.kind.is(NodeKind.FormatPiece) {
+            push_unescaped_format_piece(mut raw_piece, read source.bytes.as_slice()[part.span.begin as usize..part.span.end as usize])
+            continue
+        }
+        if !(part.kind.is(NodeKind.FormatHole) && part.children.end > part.children.begin) { continue }
+        raw_piece.push(b'"')
+        let prefix_bytes = try decode_format_piece(raw_piece.as_slice(), span)
+        raw_piece = b"\"".to_vec()
+        builder.emit_value(Operation.StaticView(take prefix_bytes, true), DataType.StaticText, span)
+        let prefix_text = try builder.pop_value(span)
+        let hv = hole_vals[hole_idx]
+        hole_idx += 1usize
+        let part_fact = expressions.expression(part_id)
+        if let present(pf) = part_fact, let present(Binding.FunctionAddress(render_target)) = pf.binding {
+            let addr = if let present(r) = hv.root {
+                track_temp_format_root(mut builder, r)
+                try builder.read_value(hv, span, false)
+            } else if hv.value_type.stored_type().is_present() ||
+                (if let DataType.Pointer(_) = hv.value_type { true } else { false }) {
+                hv
+            } else if let DataType.Enumeration(e) = hv.value_type {
+                let tag_sc = checked[e.module_index].enumerations[e.index].representation.tag().or(Scalar.I32)
+                builder.emit(Operation.Cast(tag_sc, tag_sc, hv.slot), tag_sc, span)
+                let cast_v = try builder.pop_value(span)
+                try builder.address(cast_v, span)
+                try builder.pop_value(span)
+            } else {
+                try builder.address(hv, span)
+                try builder.pop_value(span)
+            }
+            let ptr_u8_ty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, ptr_u8_ty, addr.slot)), ptr_u8_ty, span)
+            let ptr_u8 = try builder.pop_value(span)
+            builder.emit_value(Operation.Call(FunctionId(piece_fn.module_index, piece_fn.index),
+                alloc.vec.from_array([prefix_text.slot])), piece_ty, span)
+            let piece_val = try builder.pop_value(span)
+            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
+            let zero_val = try builder.pop_value(span)
+            builder.emit_value(Operation.FunctionAddress(FunctionId(render_target.module_index, render_target.index), render_contract),
+                DataType.Callable(render_contract), span)
+            let fn_val = try builder.pop_value(span)
+            builder.emit_value(Operation.Construct(field_prod,
+                alloc.vec.from_array([piece_val.slot, ptr_u8.slot, zero_val.slot, fn_val.slot])),
+                DataType.Product(field_prod), span)
+            field_slots.push((try builder.pop_value(span)).slot)
+        } else {
+            let text_val = if hv.value_type.is_text() {
+                hv
+            } else if let DataType.ReadByteProduct(bp) = hv.value_type {
+                builder.emit_value(Operation.ProjectByteTail(bp, hv.slot), DataType.BorrowedBytes, span)
+                let bv = try builder.pop_value(span)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedText, bv.slot)), DataType.BorrowedText, span)
+                try builder.pop_value(span)
+            } else if let DataType.RegionProduct(rp, _) = hv.value_type,
+                checked[rp.module_index].products[rp.index].fields.len() == 1usize,
+                let FieldType.RegionReadProduct(bp, 0usize) = checked[rp.module_index].products[rp.index].fields[0usize].field_type,
+                checked[bp.module_index].products[bp.index].layout.is_none() {
+                let place_v = if let present(r) = hv.root {
+                    track_temp_format_root(mut builder, r)
+                    let borrowed_disp = try builder.read_value(hv, span, false)
+                    builder.emit_value(Operation.LoadField(rp, 0usize, borrowed_disp.slot), DataType.ReadProductPlace(bp), span)
+                    try builder.pop_value(span)
+                } else {
+                    builder.emit_value(Operation.Project(rp, 0usize, hv.slot), DataType.ReadProductPlace(bp), span)
+                    try builder.pop_value(span)
+                }
+                builder.emit_value(Operation.ProjectByteTail(bp, place_v.slot), DataType.BorrowedBytes, span)
+                let bv = try builder.pop_value(span)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedText, bv.slot)), DataType.BorrowedText, span)
+                try builder.pop_value(span)
+            } else if let DataType.ReadProductPlace(bp) | DataType.ProductPlace(bp) = hv.value_type,
+                checked[bp.module_index].products[bp.index].layout.is_none() {
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.ReadByteProduct(bp), hv.slot)), DataType.ReadByteProduct(bp), span)
+                let rbp = try builder.pop_value(span)
+                builder.emit_value(Operation.ProjectByteTail(bp, rbp.slot), DataType.BorrowedBytes, span)
+                let bv = try builder.pop_value(span)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedText, bv.slot)), DataType.BorrowedText, span)
+                try builder.pop_value(span)
+            } else {
+                let prod_opt: (ProductId, bool)? = match hv.value_type {
+                    DataType.Product(p) => present((p, false)),
+                    DataType.ReadProductPlace(p) | DataType.ProductPlace(p) => present((p, true)),
+                    _ => none
+                }
+                let present((p, is_pl)) = prod_opt else { throw LoweringError.Inconsistent(span) }
+                let present(chain) = unwrap_byte_list_chain(checked, p) else { throw LoweringError.Inconsistent(span) }
+                var cur_v = if let present(r) = hv.root {
+                    track_temp_format_root(mut builder, r)
+                    try builder.read_value(hv, span, false)
+                } else if is_pl {
+                    hv
+                } else {
+                    try builder.address(hv, span)
+                    try builder.pop_value(span)
+                }
+                var ci = 0usize
+                while ci + 1usize < chain.len() {
+                    let outer = chain[ci]
+                    let inner = chain[ci + 1usize]
+                    builder.emit_value(Operation.ProjectStorage(outer, 0usize, cur_v.slot), DataType.ReadProductPlace(inner), span)
+                    cur_v = try builder.pop_value(span)
+                    ci += 1usize
+                }
+                let list_p = chain[chain.len() - 1usize]
+                let ptr_dt = try field_data_type(checked[list_p.module_index].products[list_p.index].fields[0usize].field_type, span)
+                builder.emit_value(Operation.LoadField(list_p, 0usize, cur_v.slot), ptr_dt, span)
+                let p_v = try builder.pop_value(span)
+                builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.Scalar(Scalar.Usize), span)
+                let l_v = try builder.pop_value(span)
+                builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, p_v.slot, l_v.slot)), DataType.BorrowedBytes, span)
+                let b_v = try builder.pop_value(span)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedText, b_v.slot)), DataType.BorrowedText, span)
+                try builder.pop_value(span)
+            }
+            builder.emit_value(Operation.Call(FunctionId(tf_fn.module_index, tf_fn.index),
+                alloc.vec.from_array([text_val.slot, prefix_text.slot])), DataType.Product(field_prod), span)
+            field_slots.push((try builder.pop_value(span)).slot)
+        }
+    }
+    raw_piece.push(b'"')
+    let tail_bytes = try decode_format_piece(raw_piece.as_slice(), span)
+    builder.emit_value(Operation.StaticView(take tail_bytes, true), DataType.StaticText, span)
+    let tail_text = try builder.pop_value(span)
+    let site = 0x8000_0000u32 | id.index
+    builder.emit_value(Operation.StackSlice(site, field_prod, take field_slots),
+        DataType.TrackedSlice(SliceElement.Product(field_prod), SliceBacking.Temporary(site)), span)
+    let slice_val = try builder.pop_value(span)
+    builder.emit_value(Operation.Call(FunctionId(msg_fn.module_index, msg_fn.index),
+        alloc.vec.from_array([slice_val.slot, tail_text.slot])), view, span)
 }

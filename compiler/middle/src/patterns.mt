@@ -7,26 +7,34 @@ import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
 import mettle_types.{ DataType, EnumId, FieldType, Pointee, ProductId, Scalar, SliceBacking, SliceElement }
 import super.{ Builder, LocalValue, LoweringError, Value, Work, child, find_local_slot_in_subtree, owns_value, value_type }
 
-fn lower_let_else(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts,
+fn lower_let_else(mut builder: Builder, read parsed: Parsed, read expressions: BodyFacts,
     read checked: List<CheckedModule>, id: NodeId, value: Value, at: Span, body_root: NodeId): Unit throws LoweringError {
     let item = parsed.nodes[id.index as usize]
     let pattern_id = child(parsed, item, 0usize)
     let else_node = parsed.nodes[parsed.children[(item.children.end - 1u32) as usize].index as usize]
     let else_block = child(parsed, else_node, 0usize)
-    if parsed.nodes[pattern_id.index as usize].kind.is(NodeKind.PatternOr) {
+    let pattern_node = parsed.nodes[pattern_id.index as usize]
+    let pattern = expressions.expression(pattern_id)
+    let nested = if let present(fact) = pattern, let present(Binding.PayloadPattern(_, first)) = fact.binding {
+        can_fail_nested(parsed, expressions, first, pattern_node.children.end)
+    } else { false }
+    if pattern_node.kind.is(NodeKind.PatternOr) || nested {
         let else_target = builder.continuation(none, else_node.span)
         let mark = builder.locals.len()
-        try lower_nested_pattern(mut builder, source, parsed, expressions, checked, pattern_id, value, present(else_target), mark, present(body_root))
-        let after_match = builder.continuation(none, at)
-        let to_after = builder.edge(after_match)
-        builder.close(Terminator.Jump(take to_after))
+        let input_root = value.root
+        builder.values.push(value)
+        let dispatch = builder.continuation(none, at)
+        let to_dispatch = builder.edge(dispatch)
+        builder.close(Terminator.Jump(take to_dispatch))
         builder.work.push(Work.Unit(at))
-        builder.work.push(Work.Enter(after_match))
+        builder.work.push(Work.BindNestedPattern(pattern_id, present(else_target), none, mark, present(body_root)))
+        builder.work.push(Work.Enter(dispatch))
         builder.work.push(Work.Evaluate(else_block))
+        if let present(root) = input_root { builder.work.push(Work.DropRoot(root, else_node.span)) }
         builder.work.push(Work.Enter(else_target))
         return
     }
-    let present(pattern) = expressions.expression(pattern_id) else { throw LoweringError.Inconsistent(at) }
+    let present(pattern) = pattern else { throw LoweringError.Inconsistent(at) }
     match pattern.binding {
         present(Binding.TaggedPattern(_, _) | Binding.OptionalPattern(_)) => {
             let (alternate, binding_index) = match pattern.binding {
@@ -196,34 +204,8 @@ fn lower_let_else(mut builder: Builder, read source: SourceFile, read parsed: Pa
                 builder.work.push(Work.DropRoot(source_root, else_node.span))
                 builder.work.push(Work.Enter(else_target))
             } else {
-                var has_nested = false
-                for position in first..end {
-                    let child_id = parsed.children[position as usize]
-                    let slot = if let present(field) = expressions.expression(child_id), let present(Binding.Local(s)) = field.binding { present(s) } else { none }
-                    let cnode = parsed.nodes[child_id.index as usize]
-                    if slot.is_none() && !cnode.kind.is(NodeKind.PatternWildcard) { has_nested = true; break }
-                }
-                if has_nested {
-                    let mark = builder.locals.len()
-                    try lower_nested_pattern(mut builder, source, parsed, expressions, checked, pattern_id, value, present(else_target), mark, present(body_root))
-                    let after_match = builder.continuation(none, at)
-                    let to_after = builder.edge(after_match)
-                    builder.close(Terminator.Jump(take to_after))
-                    builder.work.push(Work.Unit(at))
-                    builder.work.push(Work.Enter(after_match))
-                    builder.work.push(Work.Evaluate(else_block))
-                    builder.work.push(Work.Enter(else_target))
-                    return
-                }
                 let vtypes = read checked[owner.module_index].enumerations[owner.index].variants[ordinal].types
-                for position in first..end {
-                    let fidx = (position - first) as usize
-                    let child_id = parsed.children[position as usize]
-                    let ty = if let present(field) = expressions.expression(child_id), let present(t) = value_type(field) { t }
-                        else if fidx < vtypes.len() { vtypes[fidx] }
-                        else { throw LoweringError.Inconsistent(at) }
-                    builder.blocks[matched_block].parameters.push(ty)
-                }
+                for field in vtypes.as_slice() { builder.blocks[matched_block].parameters.push(field) }
                 builder.close(Terminator.BranchVariant(owner, ordinal, value.slot, take yes, take no))
                 builder.work.push(Work.Unit(at))
                 for position in first..end {
@@ -250,28 +232,51 @@ fn lower_let_else(mut builder: Builder, read source: SourceFile, read parsed: Pa
             builder.work.push(Work.Evaluate(else_block))
             builder.work.push(Work.Enter(else_target))
         },
-        _ => {
-            let pnode = parsed.nodes[pattern_id.index as usize]
-            if pnode.kind.is(NodeKind.PatternOr) {
-                let matched_block = builder.continuation(none, at)
-                let else_target = builder.continuation(none, else_node.span)
-                builder.values.push(value)
-                try dispatch_pattern(mut builder, parsed, expressions, checked, pattern_id, matched_block, else_target)
-                builder.work.push(Work.Unit(at))
-                builder.work.push(Work.Enter(matched_block))
-                builder.work.push(Work.Evaluate(else_block))
-                builder.work.push(Work.Enter(else_target))
-                return
-            }
-            throw LoweringError.Inconsistent(at)
-        }
+        _ => { throw LoweringError.Inconsistent(at) }
     }
+}
+
+fn can_fail_nested(read parsed: Parsed, read expressions: BodyFacts, first: u32, end: u32): bool {
+    for position in first..end {
+        let child_id = parsed.children[position as usize]
+        if parsed.nodes[child_id.index as usize].kind.is(NodeKind.PatternWildcard) { continue }
+        if let present(field) = expressions.expression(child_id), let present(Binding.Local(_)) = field.binding { continue }
+        return true
+    }
+    false
 }
 
 pub parent fn lower_pattern_work(mut builder: Builder, task: Work, read source: SourceFile,
     read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
     read signature: frontend.Function): Unit throws LoweringError {
     match task {
+        Work.StageArmPayloads(count) => {
+            var popped = with_capacity<Value>(count)
+            for _ in 0usize..count { popped.push(try builder.pop_value(Span(0, 0, 0))) }
+            popped.reverse()
+            for i in 0usize..count {
+                builder.locals.push(LocalValue(1000000000usize + i, popped[i]))
+            }
+        },
+        Work.LoadStagedPayload(sentinel_id) => {
+            var found_pos: usize? = none
+            var li = builder.locals.len()
+            while li > 0usize {
+                li -= 1usize
+                if builder.locals[li].id == sentinel_id { found_pos = present(li); break }
+            }
+            let present(pos) = found_pos else { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
+            let val = builder.locals[pos].value
+            for shift in (pos + 1usize)..builder.locals.len() {
+                let entry = builder.locals[shift]
+                builder.locals[shift - 1usize] = entry
+                if entry.id < builder.local_indices.len() {
+                    builder.local_indices[entry.id] = present(shift - 1usize)
+                }
+            }
+            let _ = builder.locals.pop()
+            builder.values.push(val)
+        },
         Work.BindPayload(id, at) => {
             let payload = try builder.pop_value(at)
             let stored = if expressions.local_is_addressed(id) && payload.value_type.stored_type().is_none() && payload.value_type.as_place().is_present() {
@@ -318,7 +323,7 @@ pub parent fn lower_pattern_work(mut builder: Builder, task: Work, read source: 
                     try lower_tuple_pattern(mut builder, source, parsed, expressions, checked, pattern, value)
                 },
                 present(Binding.LetElse) => {
-                    try lower_let_else(mut builder, source, parsed, expressions, checked, id, value, at, signature.body)
+                    try lower_let_else(mut builder, parsed, expressions, checked, id, value, at, signature.body)
                     return
                 },
                 none => builder.drop_value(value, at),
@@ -365,14 +370,7 @@ pub parent fn dispatch_pattern(mut builder: Builder, read parsed: Parsed, read e
             let accept = builder.continuation(none, at)
             let yes = builder.edge(accept)
             let variant_types = read checked[owner.module_index].enumerations[owner.index].variants[ordinal].types
-            for pos in first..end {
-                let fidx = (pos - first) as usize
-                let fid = parsed.children[pos as usize]
-                let fty = if let present(ff) = expressions.expression(fid), let present(t) = value_type(ff) { t }
-                    else if fidx < variant_types.len() { variant_types[fidx] }
-                    else { throw LoweringError.Inconsistent(at) }
-                builder.blocks[accept].parameters.push(fty)
-            }
+            for field in variant_types.as_slice() { builder.blocks[accept].parameters.push(field) }
             let in_slot = input.slot
             builder.values.push(input)
             let next = if last { missed } else { builder.continuation(none, at) }
@@ -440,17 +438,17 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
                 let vtypes = read checked[owner.module_index].enumerations[owner.index].variants[ordinal].types
                 let inner_ok = builder.continuation(none, sub_node.span)
                 let yes_edge = builder.edge(inner_ok)
-                for pp in first..sub_end {
-                    let fidx = (pp - first) as usize
-                    let cid = parsed.children[pp as usize]
-                    let cty = if let present(cf) = expressions.expression(cid), let present(t) = value_type(cf) { t }
-                        else if fidx < vtypes.len() { vtypes[fidx] }
-                        else { throw LoweringError.Inconsistent(sub_node.span) }
-                    builder.blocks[inner_ok].parameters.push(cty)
-                }
                 let inner_miss = builder.continuation(none, sub_node.span)
                 let no_edge = builder.edge(inner_miss)
-                builder.close(Terminator.BranchVariant(owner, ordinal, data.slot, take yes_edge, take no_edge))
+                if let DataType.ReadEnumPlace(_) = data.value_type {
+                    for field in vtypes.as_slice() {
+                        builder.blocks[inner_ok].parameters.push(if owns_value(checked, field) { field.borrowed_field() } else { field })
+                    }
+                    builder.close(Terminator.BranchReadVariant(owner, ordinal, data.slot, take yes_edge, take no_edge))
+                } else {
+                    for field in vtypes.as_slice() { builder.blocks[inner_ok].parameters.push(field) }
+                    builder.close(Terminator.BranchVariant(owner, ordinal, data.slot, take yes_edge, take no_edge))
+                }
                 builder.enter(inner_miss)
                 builder.emit(Operation.Boolean(false), Scalar.Bool, span)
                 let jno = builder.edge(joined)
@@ -498,14 +496,7 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
             let joined = builder.continuation(present(DataType.Scalar(Scalar.Bool)), span)
             let matched = builder.continuation(none, span)
             let yes_edge = builder.edge(matched)
-            for pp in first..p_end {
-                let fidx = (pp - first) as usize
-                let cid = parsed.children[pp as usize]
-                let cty = if let present(cf) = expressions.expression(cid), let present(t) = value_type(cf) { t }
-                    else if fidx < vtypes.len() { vtypes[fidx] }
-                    else { throw LoweringError.Inconsistent(span) }
-                builder.blocks[matched].parameters.push(cty)
-            }
+            for field in vtypes.as_slice() { builder.blocks[matched].parameters.push(field) }
             let missed = builder.continuation(none, span)
             let no_edge = builder.edge(missed)
             builder.close(Terminator.BranchVariant(owner, ordinal, input.slot, take yes_edge, take no_edge))
@@ -549,10 +540,15 @@ pub parent fn field_data_type(field: FieldType, span: Span): DataType throws Low
         FieldType.Enumeration(target) => DataType.Enumeration(target),
         FieldType.StaticBytes => DataType.StaticBytes,
         FieldType.StaticText => DataType.StaticText,
-        FieldType.RegionSlice(pointee, 0usize) => {
+        FieldType.BorrowedText => DataType.BorrowedText,
+        FieldType.RegionText(0usize) => DataType.BorrowedText,
+        FieldType.RegionSlice(pointee, 0usize) | FieldType.RegionSlice(pointee, 1usize) => {
             let present(element) = SliceElement.from_pointee(pointee) else { throw LoweringError.Inconsistent(span) }
             SliceBacking.Anonymous.view(element)
         },
+        FieldType.RegionReadProduct(target, 0usize) => DataType.ReadProductPlace(target),
+        FieldType.RegionMutProduct(target, 0usize) => DataType.ProductPlace(target),
+        FieldType.ErasedMutWrite(target, 0usize) => DataType.Product(target),
         FieldType.Optional(payload) => DataType.Optional(payload),
         FieldType.Outcome(outcome) => DataType.Outcome(outcome),
         FieldType.Callable(id) => DataType.Callable(id),
@@ -563,22 +559,28 @@ pub parent fn field_data_type(field: FieldType, span: Span): DataType throws Low
 }
 
 pub parent fn split_owned_product(mut builder: Builder, read checked: List<CheckedModule>, product: ProductId,
-    source_root: usize, span: Span): List<Value> throws LoweringError {
+    source_root: usize, span: Span, retain_field_drop_order: bool = false): List<Value> throws LoweringError {
     let fields = read checked[product.module_index].products[product.index].fields
     var types = with_capacity<DataType>(fields.len())
     var needs_borrow = false
+    var mutable_borrow = false
     for field in fields.as_slice() {
         let ty = try field_data_type(field.field_type, span)
-        if !owns_value(checked, ty) { needs_borrow = true }
+        if !owns_value(checked, ty) {
+            needs_borrow = true
+            if let DataType.ProductPlace(_) = ty { mutable_borrow = true }
+        }
         types.push(ty)
     }
     let borrowed = if needs_borrow {
-        builder.emit_value(Operation.BorrowOwned(source_root, false), DataType.ReadProductPlace(product), span)
+        let place_ty = if mutable_borrow { DataType.ProductPlace(product) } else { DataType.ReadProductPlace(product) }
+        builder.emit_value(Operation.BorrowOwned(source_root, mutable_borrow), place_ty, span)
         present((try builder.pop_value(span)).slot)
     } else { none }
     var results = with_capacity<Value>(types.len())
     var destinations = with_capacity<usize?>(types.len())
-    for index in 0usize..types.len() {
+    for position in 0usize..types.len() {
+        let index = if retain_field_drop_order { types.len() - 1usize - position } else { position }
         let ty = types[index]
         if owns_value(checked, ty) {
             let dest = builder.new_root(ty)
@@ -588,10 +590,13 @@ pub parent fn split_owned_product(mut builder: Builder, read checked: List<Check
         } else {
             let present(place) = borrowed else { throw LoweringError.Inconsistent(span) }
             builder.emit_value(Operation.LoadField(product, index, place), ty, span)
-            let loaded = try builder.pop_value(span)
             destinations.push(none)
-            results.push(loaded)
+            results.push(try builder.pop_value(span))
         }
+    }
+    if retain_field_drop_order {
+        results.reverse()
+        destinations.reverse()
     }
     builder.blocks[builder.current].instructions.push(Instruction(Operation.SplitOwned(product, source_root, take destinations), span))
     results
@@ -722,7 +727,7 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
                     var seen = false
                     for s in slots.as_slice() { if s == slot { seen = true; break } }
                     if !seen {
-                        let stored_ty = if read_mode && owns_value(checked, ty) { ty.as_read_place().or(ty) } else { ty }
+                        let stored_ty = if read_mode && owns_value(checked, ty) { ty.borrowed_field() } else { ty }
                         slots.push(slot)
                         types.push(stored_ty)
                     }
@@ -742,7 +747,7 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
                 var seen = false
                 for s in slots.as_slice() { if s == slot { seen = true; break } }
                 if !seen {
-                    let stored_ty = if read_mode && owns_value(checked, ty) { ty.as_read_place().or(ty) } else { ty }
+                    let stored_ty = if read_mode && owns_value(checked, ty) { ty.borrowed_field() } else { ty }
                     slots.push(slot)
                     types.push(stored_ty)
                 }
@@ -774,7 +779,7 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
                             var seen = false
                             for s in slots.as_slice() { if s == slot { seen = true; break } }
                             if !seen {
-                                let stored_ty = if read_mode && owns_value(checked, ty) { ty.as_read_place().or(ty) } else { ty }
+                                let stored_ty = if read_mode && owns_value(checked, ty) { ty.borrowed_field() } else { ty }
                                 slots.push(slot)
                                 types.push(stored_ty)
                             }
@@ -808,7 +813,7 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
             var seen = false
             for s in slots.as_slice() { if s == slot { seen = true; break } }
             if !seen {
-                let stored_ty = if read_mode && owns_value(checked, ty) { ty.as_read_place().or(ty) } else { ty }
+                let stored_ty = if read_mode && owns_value(checked, ty) { ty.borrowed_field() } else { ty }
                 slots.push(slot)
                 types.push(stored_ty)
             }
@@ -1054,9 +1059,9 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
                         let cid = parsed.children[pos as usize]
                         let fty = if fidx < vtypes.len() {
                             let ft = vtypes[fidx]
-                            if owns_value(checked, ft) { ft.as_read_place().or(ft) } else { ft }
+                            if owns_value(checked, ft) { ft.borrowed_field() } else { ft }
                         } else if let present(cf) = expressions.expression(cid), let present(t) = value_type(cf) {
-                            if owns_value(checked, t) { t.as_read_place().or(t) } else { t }
+                            if owns_value(checked, t) { t.borrowed_field() } else { t }
                         } else { throw LoweringError.Inconsistent(at) }
                         field_types.push(fty)
                     }
@@ -1114,9 +1119,9 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
                             let cid = parsed.children[pos as usize]
                             let fty = if fidx < vtypes.len() {
                                 let ft = vtypes[fidx]
-                                if owns_value(checked, ft) { ft.as_read_place().or(ft) } else { ft }
+                                if owns_value(checked, ft) { ft.borrowed_field() } else { ft }
                             } else if let present(cf) = expressions.expression(cid), let present(t) = value_type(cf) {
-                                if owns_value(checked, t) { t.as_read_place().or(t) } else { t }
+                                if owns_value(checked, t) { t.borrowed_field() } else { t }
                             } else { throw LoweringError.Inconsistent(at) }
                             field_types.push(fty)
                         }
@@ -1205,14 +1210,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
                 } else {
                     let inner_blk = builder.continuation(none, at)
                     let yes_e = builder.edge(inner_blk)
-                    for pos in first..end {
-                        let fidx = (pos - first) as usize
-                        let cid = parsed.children[pos as usize]
-                        let fty = if let present(cf) = expressions.expression(cid), let present(t) = value_type(cf) { t }
-                            else if fidx < vtypes.len() { vtypes[fidx] }
-                            else { throw LoweringError.Inconsistent(at) }
-                        builder.blocks[inner_blk].parameters.push(fty)
-                    }
+                    for field in vtypes.as_slice() { builder.blocks[inner_blk].parameters.push(field) }
                     builder.close(Terminator.BranchVariant(owner, ordinal, value.slot, take yes_e, take no_e))
                     builder.enter(inner_blk)
                     let fcount = (end - first) as usize
@@ -1287,7 +1285,9 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
         let DataType.Scalar(sc) = value.value_type {
         let lit_id = if pnode.kind.is(NodeKind.PatternLiteral) && pnode.children.end > pnode.children.begin { child(parsed, pnode, 0usize) } else { pat_id }
         if let present(lf) = expressions.expression(lit_id), let present(bits) = lf.integer {
-            builder.emit(Operation.Integer(sc, bits), sc, at)
+            let literal = if sc.is(Scalar.Bool) { Operation.Boolean(bits != 0u128) }
+                else { Operation.Integer(sc, bits) }
+            builder.emit(literal, sc, at)
             let lit = try builder.pop_value(at)
             builder.emit(Operation.Compare(Comparison.Equal, sc, value.slot, lit.slot), Scalar.Bool, at)
             let cond = try builder.pop_value(at)
@@ -1451,7 +1451,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
                 var field_types = with_capacity<DataType>(vtypes.len())
                 for fidx in 0usize..vtypes.len() {
                     let ft = vtypes[fidx]
-                    field_types.push(if owns_value(checked, ft) { ft.as_read_place().or(ft) } else { ft })
+                    field_types.push(if owns_value(checked, ft) { ft.borrowed_field() } else { ft })
                 }
                 let fcount = field_types.len()
                 let rd_blk = builder.continuation(none, at, false, take field_types)

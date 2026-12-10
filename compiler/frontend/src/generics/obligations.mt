@@ -3,7 +3,7 @@ import alloc.vec.{ List, with_capacity };
 import core.iter.Iterator;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode };
-import mettle_types.{ DataType, EnumId, Pointee, ProductId, Scalar };
+import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar };
 import mettle_types.TypeIdentity;
 import super.super.interface_solving.interface_conformance.require_interface_proof;
 import super.super.interface_solving.interface_signatures.typed_interface_signature;
@@ -12,7 +12,9 @@ import super.super.{ CheckError, CheckPhase, Context, Declarations, GenericArgum
     GenericPayload, GenericSignature, GenericType, InterfaceRequirement, LayoutValue, NominalType, RegionalEquality, SourceModule,
     child, has_byte_tail, name, node, scalar_type, source_file, unsupported };
 import super.super.types.nominal_types.{ annotation_nominal, product_pointee, sourced_borrow };
-import super.super.declaration.declaration_syntax.generic_parameter;
+import super.super.declaration.declaration_syntax.{ generic_parameter, parameter_annotation };
+import super.super.checking.places.ungroup;
+import super.super.checking.arguments.format_literal_choice;
 import super.generic_bodies.{ check_generic_value, generic_payload, generic_region, generic_type_argument, require_call_safety,
     require_generic_type };
 import super.specialization.{ require_generic_bounds, static_argument };
@@ -42,7 +44,8 @@ internal fn require_nominal_argument_bounds(read sources: List<SourceModule>, re
         let target = match pointee {
             Pointee.Product(product) => interfaces.Target.Product(product),
             Pointee.Scalar(scalar) => interfaces.Target.Scalar(scalar),
-            Pointee.Enumeration(id) => interfaces.Target.Enumeration(id)
+            Pointee.Enumeration(id) => interfaces.Target.Enumeration(id),
+            _ => { throw unsupported(span) }
         }
         let contract = try nominal_bound(sources, declarations, module_mounts, libraries, scope, bound)
         try declarations[contract.module_index].interfaces.require_instance(contract.index, target, Map<usize, Pointee>(), span)
@@ -274,12 +277,44 @@ internal fn typed_bound_method(read declarations: List<Declarations>, read bound
     method
 }
 
+internal fn check_generic_format_argument<region r>(read context: Context<region r>, read signature: GenericSignature,
+    read parameters: Map<List<u8>, usize>, mut moved: GenericMoves, argument: NodeId,
+    message: ProductId): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    let span = node(parsed, argument).span
+    let site = node(parsed, ungroup(parsed, argument))
+    if site.kind.is(NodeKind.Text) { return }
+    if site.kind.is(NodeKind.Interpolation) {
+        for index in site.children.begin..site.children.end {
+            let part = node(parsed, parsed.children[index as usize])
+            if part.kind.is(NodeKind.FormatHole) && part.children.end > part.children.begin {
+                let hole = child(parsed, part, 0u32)
+                let _ = try check_generic_value(context, signature, parameters, mut moved, hole, false, false)
+            }
+        }
+        return
+    }
+    if format_literal_choice(parsed, argument) {
+        let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, false)
+        try require_generic_type(actual, GenericType.StaticText, span)
+        return
+    }
+    if site.kind.is(NodeKind.Name) {
+        let name = try name(context.source.bytes.as_slice(), parsed, site)
+        if moved.find_local(name.as_slice()).is_none(), let present(slot) = parameters.get(name),
+            let GenericType.FormatMessage(ty) = signature.parameters[*slot], ty.is(message) { return }
+    }
+    throw CheckError(CheckPhase.Feature, span, "native format recipe construction is not supported yet")
+}
+
 internal fn check_generic_mut_method<region r>(read context: Context<region r>, read signature: GenericSignature,
     read parameters: Map<List<u8>, usize>, mut moved: GenericMoves, index: usize, method: SyntaxNode,
-    arguments: SyntaxNode, capturing: Span?): GenericType throws CheckError {
+    arguments: SyntaxNode, capturing: Span?, declared: (interfaces.InterfaceId, NodeId)? = none): GenericType throws CheckError {
     let parsed = read context.source.syntax
     let spelling = try name(context.source.bytes.as_slice(), parsed, method)
-    let present((contract, declaration)) = try typed_bound_method(context.declarations, signature.bounds[index], spelling, method.span) else {
+    let resolution = if declared.is_present() { declared }
+        else { try typed_bound_method(context.declarations, signature.bounds[index], spelling, method.span) }
+    let present((contract, declaration)) = resolution else {
         throw CheckError(CheckPhase.Type, method.span, "method is not declared by this type parameter's bounds")
     }
     let source = source_file(context.sources, contract.module_index)
@@ -293,15 +328,62 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
         throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
     }
     var completes = true
+    var mutable_roots = Set<usize>()
     for position in 0usize..inputs.len() {
         let argument = child(parsed, arguments, position as u32)
         let span = node(parsed, argument).span
+        let parameter = node(source.syntax, shape.parameters[position])
+        let offset = parameter_annotation(source.syntax, parameter)
+        if let DataType.RegionProduct(message, _) = inputs[position], offset == 2u32 {
+            try check_generic_format_argument(context, signature, parameters, mut moved, argument, message)
+            continue
+        }
+        if let DataType.ByteSlicePointer(PointerAccess.Read) = inputs[position] {
+            let annotation = node(source.syntax, child(source.syntax, parameter, offset))
+            if annotation.kind.is(NodeKind.TypeName),
+                let present(NominalType.Interface(bound)) = try annotation_nominal(context.sources, context.declarations,
+                    context.package_mounts[context.sources[contract.module_index].package_index],
+                    context.libraries, contract.module_index, annotation) {
+                let value = try check_generic_value(context, signature, parameters, mut moved, argument, false, false, none, true)
+                let actual = match value {
+                    GenericType.Product(id) | GenericType.ReadProduct(id) | GenericType.ReadByteProduct(id) => interfaces.Target.Product(id),
+                    GenericType.Scalar(scalar) => interfaces.Target.Scalar(scalar),
+                    GenericType.Enumeration(id) => interfaces.Target.Enumeration(id),
+                    _ => { throw unsupported(span) }
+                }
+                try require_interface_proof(context.sources, context.declarations, context.layouts, context.libraries, bound,
+                    actual, Map<usize, Pointee>(), span)
+                continue
+            }
+        }
+        if let DataType.ByteSlicePointer(PointerAccess.Mut) | DataType.MutableBytes(_) = inputs[position] {
+            let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, false)
+            let GenericType.ByteView(root, true) = actual else { throw unsupported(span) }
+            if moved.slots[root] || !mutable_roots.insert(root) {
+                throw CheckError(CheckPhase.Ownership, span, "mutable slice conflicts with an earlier use")
+            }
+            continue
+        }
         let (required, scalar) = match inputs[position] {
             DataType.Scalar(scalar) => (GenericType.Scalar(scalar), present(scalar)),
             DataType.BorrowedBytes => (GenericType.Bytes, none),
+            DataType.BorrowedText => (GenericType.StaticText, none),
+            DataType.ReadProductPlace(id) => (GenericType.ReadProduct(id), none),
+            DataType.ReadByteProduct(id) => (GenericType.ReadByteProduct(id), none),
             _ => { throw unsupported(span) }
         }
         let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, false, scalar)
+        let borrowed = match (required, actual) {
+            (GenericType.Bytes, GenericType.BorrowedBytes(origin)) => present(origin),
+            (GenericType.StaticText, GenericType.BorrowedText(origin)) => present(origin),
+            _ => none
+        }
+        if let present(origin) = borrowed {
+            if declared.is_present() && moved.origins[origin].contains(index) {
+                throw CheckError(CheckPhase.Ownership, span, "borrowed argument conflicts with the mutable receiver")
+            }
+            continue
+        }
         try require_generic_type(actual, required, span)
         if let GenericType.Scalar(Scalar.Never) = actual {
             if position + 1usize != inputs.len() { throw unsupported(span) }

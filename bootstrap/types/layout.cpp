@@ -204,7 +204,6 @@ std::optional<ObjectLayout> objectLayout(const TypeStore &types, Type type) {
       return result;
     }
     if (record.kind == AggregateKind::Enumeration &&
-        !record.layout.discriminants.empty() &&
         record.layout.kind != LayoutKind::Transparent) {
       auto tag = visit(record.layout.tag);
       if (!tag) {
@@ -306,7 +305,9 @@ bool customRepresentation(const TypeStore &types, Type type) {
     const auto &layout = record.layout;
     if (record.kind == AggregateKind::Array && record.fields.empty())
       return true;
-    if (layout.kind != LayoutKind::Native || layout.alignment ||
+    if ((record.kind == AggregateKind::Enumeration &&
+         !fieldlessEnumeration(types, current)) ||
+        layout.kind != LayoutKind::Native || layout.alignment ||
         layout.packing || layout.unionType || !layout.discriminants.empty())
       return true;
     for (const auto &field : record.fields)

@@ -252,14 +252,16 @@ internal fn field_effect_payload(read sources: List<SourceModule>, read declarat
             Pointee.Scalar(Scalar.Never) => { throw unsupported(inner.span) },
             Pointee.Scalar(scalar) => EffectPayload.OptionalScalar(scalar),
             Pointee.Product(target) => EffectPayload.OptionalProduct(target),
-            Pointee.Enumeration(target) => EffectPayload.OptionalEnumeration(target)
+            Pointee.Enumeration(target) => EffectPayload.OptionalEnumeration(target),
+            _ => { throw unsupported(inner.span) }
         }
     }
     match try product_pointee(sources, declarations, mounts, libraries, from, self_type, annotation) {
         Pointee.Scalar(Scalar.Never) => { throw unsupported(annotation.span) },
         Pointee.Scalar(scalar) => EffectPayload.Scalar(scalar),
         Pointee.Product(target) => EffectPayload.Product(target),
-        Pointee.Enumeration(target) => EffectPayload.Enumeration(target)
+        Pointee.Enumeration(target) => EffectPayload.Enumeration(target),
+        other => other.optional_payload().or_panic().as_effect(true)
     }
 }
 
@@ -370,14 +372,15 @@ internal fn product_field_type(read sources: List<SourceModule>, read declaratio
                 let header = read declarations[target.module_index].enumerations[target.index]
                 if owner_copy && !header.copyable { throw CheckError(CheckPhase.Type, inner.span, "Optional field payload is not Copy") }
                 mettle_types.CopyPayload.Enumeration(target)
-            }
+            },
+            _ => { throw unsupported(inner.span) }
         }
         return FieldType.Optional(payload)
     }
     if let present((pointee, origin)) = try sourced_borrow(bytes, parsed, annotation, b"mut") {
         let present(owner) = self_type else { throw unsupported(annotation.span) }
         let header = read declarations[owner.module_index].products[owner.index]
-        if !header.regions.contains_key(try name(bytes, parsed, origin)) {
+        let present(binder) = header.regions.get(try name(bytes, parsed, origin)) else {
             throw CheckError(CheckPhase.Region, origin.span, "unknown region or view source")
         }
         if header.copyable {
@@ -386,6 +389,12 @@ internal fn product_field_type(read sources: List<SourceModule>, read declaratio
         if byte_slice_annotation(bytes, parsed, pointee) && header.regions.len() == 1usize &&
             !header.c_layout && header.members.children.end - header.members.children.begin == 1u32 {
             return FieldType.MutableRegionBytes
+        }
+        if pointee.kind.is(NodeKind.TypeErased),
+            header.regions.len() == 1usize && !header.c_layout,
+            let present(found_sink) = declarations[from].type_names.get(b"Sink".to_vec()),
+            let NominalType.Product(sink_id) = *found_sink {
+            return FieldType.ErasedMutWrite(sink_id, *binder)
         }
         if pointee.kind.is(NodeKind.TypeSlice) || pointee.kind.is(NodeKind.TypeErased) {
             return FieldType.ByteSlicePointer(PointerAccess.Mut)
@@ -402,7 +411,11 @@ internal fn product_field_type(read sources: List<SourceModule>, read declaratio
             declarations[from].enum_applications.get(pointee.span.begin).is_none() {
             return FieldType.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8))
         }
-        return FieldType.ThinPointer(PointerAccess.Mut, try product_pointee(sources, declarations, mounts, libraries, from, self_type, pointee))
+        let target = try product_pointee(sources, declarations, mounts, libraries, from, self_type, pointee)
+        if let Pointee.Product(product) = target, header.regions.len() == 1usize && !header.c_layout {
+            return FieldType.RegionMutProduct(product, *binder)
+        }
+        return FieldType.ThinPointer(PointerAccess.Mut, target)
     }
     if let present((pointee, origin)) = try sourced_borrow(bytes, parsed, annotation, b"read") {
         if read bytes[origin.span.begin as usize..origin.span.end as usize] == b"static" {
@@ -429,14 +442,11 @@ internal fn product_field_type(read sources: List<SourceModule>, read declaratio
             }
             if pointee.kind.is(NodeKind.TypeName),
                 let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, from, pointee) {
-                return FieldType.StaticText
+                return FieldType.RegionText(*binder)
             }
-            if pointee.kind.is(NodeKind.TypeApply),
-                declarations[from].product_applications.get(pointee.span.begin).is_none() &&
-                declarations[from].enum_applications.get(pointee.span.begin).is_none() {
-                return FieldType.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8))
-            }
-            return FieldType.ThinPointer(PointerAccess.Read, try product_pointee(sources, declarations, mounts, libraries, from, self_type, pointee))
+            let resolved = try product_pointee(sources, declarations, mounts, libraries, from, self_type, pointee)
+            if let Pointee.Product(target) = resolved { return FieldType.RegionReadProduct(target, *binder) }
+            return FieldType.ThinPointer(PointerAccess.Read, resolved)
         }
     }
     if !annotation.kind.is(NodeKind.TypePointer) {
@@ -459,7 +469,8 @@ internal fn product_field_type(read sources: List<SourceModule>, read declaratio
         return match try product_pointee(sources, declarations, mounts, libraries, from, self_type, annotation) {
             Pointee.Scalar(scalar) => FieldType.Scalar(scalar),
             Pointee.Product(target) => FieldType.Product(target),
-            Pointee.Enumeration(target) => FieldType.Enumeration(target)
+            Pointee.Enumeration(target) => FieldType.Enumeration(target),
+            other => FieldType.Optional(other.optional_payload().or_panic())
         }
     }
     let present(index) = annotation.operation else { throw unsupported(annotation.span) }
@@ -470,6 +481,9 @@ internal fn product_field_type(read sources: List<SourceModule>, read declaratio
     let pointee = node(parsed, child(parsed, annotation, 0u32))
     if pointee.kind.is(NodeKind.TypeSlice) || pointee.kind.is(NodeKind.TypeErased) {
         return FieldType.ByteSlicePointer(access)
+    }
+    if pointee.kind.is(NodeKind.TypePointer) {
+        return FieldType.ThinPointer(access, Pointee.Scalar(Scalar.Usize))
     }
     if pointee.kind.is(NodeKind.TypeName),
         let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, from, pointee) {
@@ -690,7 +704,8 @@ internal fn canonical_format_message(read sources: List<SourceModule>, read decl
 
 internal fn region_product_type(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
-    owner: usize, annotation: SyntaxNode, binder: NodeId?, source: usize?, exclusive: bool = false): DataType? throws CheckError {
+    owner: usize, annotation: SyntaxNode, binder: NodeId?, source: usize?, exclusive: bool = false,
+    receiver_source: bool = false): DataType? throws CheckError {
     if !annotation.kind.is(NodeKind.TypeApply) { return none }
     let file = source_file(sources, owner)
     let parsed = read file.syntax
@@ -706,10 +721,15 @@ internal fn region_product_type(read sources: List<SourceModule>, read declarati
     if exclusive {
         if state.fields.len() != 1usize { return none }
         let FieldType.MutableRegionBytes = state.fields[0usize].field_type else { return none }
-    } else if state.region_field.is_none() { return none }
+    } else if state.region_field.is_none() {
+        return none
+    }
     let origin = node(parsed, child(parsed, actual, 0u32))
-    let backing = if read bytes[origin.span.begin as usize..origin.span.end as usize] == b"static" {
+    let spelling = read bytes[origin.span.begin as usize..origin.span.end as usize]
+    let backing = if spelling == b"static" {
         SliceBacking.Static
+    } else if receiver_source && spelling == b"self" {
+        SliceBacking.Parameter(0usize)
     } else if let present(binder_id) = binder, let present(index) = source,
         (try name(bytes, parsed, origin)).as_slice() == (try name(bytes, parsed, node(parsed, binder_id))).as_slice() {
         SliceBacking.Parameter(index)
@@ -730,7 +750,7 @@ internal fn thin_pointee(target: Pointee, read layouts: List<List<ProductState>>
             let state = read layouts[id.module_index][id.index]
             state.layout.is_present() && (state.value_eligible || state.read_eligible) && state.region_field.is_none()
         },
-        Pointee.Enumeration(_) => true
+        _ => true
     }
 }
 
@@ -761,6 +781,9 @@ internal fn signature_type(read sources: List<SourceModule>, read declarations: 
                 DataType.ReadProductPlace(id) | DataType.ProductPlace(id) =>
                     DataType.Optional(mettle_types.CopyPayload.ReadProduct(id)),
                 DataType.Enumeration(id) => DataType.Optional(mettle_types.CopyPayload.Enumeration(id)),
+                DataType.ReadEnumPlace(id) =>
+                    if declarations[id.module_index].enumerations[id.index].copyable { DataType.Optional(mettle_types.CopyPayload.Enumeration(id)) }
+                    else { DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(id)) },
                 DataType.Scalar(s) => DataType.Optional(mettle_types.CopyPayload.Scalar(s)),
                 DataType.BorrowedText | DataType.StaticText | DataType.NamedText(_) => DataType.Optional(mettle_types.CopyPayload.Text),
                 _ => DataType.ByteSlicePointer(PointerAccess.Read)
@@ -882,7 +905,10 @@ internal fn signature_type(read sources: List<SourceModule>, read declarations: 
         let access = try thin_pointer_access(bytes, parsed, annotation)
         let pointee = node(parsed, child(parsed, annotation, 0u32))
         if pointee.kind.is(NodeKind.TypeSlice) || pointee.kind.is(NodeKind.TypeErased) { return DataType.ByteSlicePointer(access) }
-        if pointee.kind.is(NodeKind.TypePointer) || pointee.kind.is(NodeKind.TypeCallable) {
+        if pointee.kind.is(NodeKind.TypePointer) {
+            return DataType.Pointer(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize)))
+        }
+        if pointee.kind.is(NodeKind.TypeCallable) {
             return DataType.Pointer(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8)))
         }
         if let present(scalar) = try atomic_scalar_field(sources, declarations, mounts, libraries, module_index, pointee) {
@@ -927,7 +953,8 @@ internal fn signature_type(read sources: List<SourceModule>, read declarations: 
                 throw unsupported(annotation.span)
             }
             DataType.Enumeration(id)
-        }
+        },
+        other => other.value_type()
     }
 }
 

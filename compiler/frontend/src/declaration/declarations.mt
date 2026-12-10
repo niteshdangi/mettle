@@ -282,8 +282,7 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
                     continue
                 }
                 if annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypeApply) {
-                    constants.push(Constant(index, initializer, ConstantType.StaticProduct(child(parsed, item, offset + 1u32), static_count), visibility, none))
-                    static_count += 1usize
+                    constants.push(Constant(index, initializer, ConstantType.StaticProduct, visibility, none))
                     continue
                 }
                 throw unsupported(annotation.span)
@@ -350,7 +349,8 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
         Map<usize, Map<List<u8>, TypeIdentity>>())
 }
 
-internal fn resolve_defaults(read sources: List<SourceModule>, mut declarations: List<Declarations>): Unit throws CheckError {
+internal fn resolve_defaults(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    read layouts: List<List<super.super.ProductState>>): Unit throws CheckError {
     for owner in 0usize..declarations.len() {
         let parsed = read source_file(sources, owner).syntax
         let (plans, helpers) = {
@@ -393,7 +393,23 @@ internal fn resolve_defaults(read sources: List<SourceModule>, mut declarations:
                     var earlier = with_capacity<DataType>(position + recv_offset)
                     for p in 0usize..(position + recv_offset) {
                         let data_type = function.parameters[p]
-                        earlier.push(take data_type)
+                        let helper_param = match data_type {
+                            DataType.Product(id) =>
+                                if declarations[id.module_index].products[id.index].copyable { data_type }
+                                else if layouts[id.module_index][id.index].layout.is_none() { DataType.ReadByteProduct(id) }
+                                else { DataType.ReadProductPlace(id) },
+                            DataType.Enumeration(id) =>
+                                if declarations[id.module_index].enumerations[id.index].copyable { data_type }
+                                else { DataType.ReadEnumPlace(id) },
+                            DataType.Optional(mettle_types.CopyPayload.Product(id)) =>
+                                if declarations[id.module_index].products[id.index].copyable { data_type }
+                                else { DataType.Optional(mettle_types.CopyPayload.ReadProduct(id)) },
+                            DataType.Optional(mettle_types.CopyPayload.Enumeration(id)) =>
+                                if declarations[id.module_index].enumerations[id.index].copyable { data_type }
+                                else { DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(id)) },
+                            _ => data_type
+                        }
+                        earlier.push(take helper_param)
                     }
                     let data_type = function.parameters[position + recv_offset]
                     let result = match data_type {

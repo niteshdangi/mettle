@@ -13,7 +13,7 @@ fn successors(read terminator: Terminator): (usize?, usize?) {
             (present(yes.block), present(no.block)),
         Terminator.Invoke(_, _, normal, error, _) => (
             if let present(edge) = normal { present(edge.block) } else { none }, present(error.block)),
-        Terminator.Return(_) | Terminator.Raise(_) | Terminator.Abort | Terminator.CallNever(_, _, _, _) => (none, none)
+        Terminator.Return(_) | Terminator.Raise(_) | Terminator.Abort | Terminator.Panic(_) | Terminator.CallNever(_, _, _, _) => (none, none)
     }
 }
 

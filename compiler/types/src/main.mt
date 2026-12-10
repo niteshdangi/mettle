@@ -161,12 +161,7 @@ pub copy type ThinPointer { pub access: PointerAccess; pub pointee: Pointee }
 extend ThinPointer {
     pub fn is(other: ThinPointer): bool {
         if self.access as u32 != other.access as u32 { return false }
-        match (self.pointee, other.pointee) {
-            (Pointee.Scalar(left), Pointee.Scalar(right)) => left.is(right),
-            (Pointee.Product(left), Pointee.Product(right)) => left.is(right),
-            (Pointee.Enumeration(left), Pointee.Enumeration(right)) => left.is(right),
-            _ => false
-        }
+        self.pointee.identity_key() == other.pointee.identity_key()
     }
 
     pub fn scalar(): Scalar? {
@@ -193,7 +188,8 @@ extend SliceElement {
             Pointee.Scalar(Scalar.U8) => present(SliceElement.Byte),
             Pointee.Scalar(scalar) => present(SliceElement.Scalar(scalar)),
             Pointee.Product(id) => present(SliceElement.Product(id)),
-            Pointee.Enumeration(id) => present(SliceElement.Enumeration(id))
+            Pointee.Enumeration(id) => present(SliceElement.Enumeration(id)),
+            _ => present(SliceElement.Optional(pointee.optional_payload().or_panic()))
         }
     }
 
@@ -242,12 +238,30 @@ extend SliceBacking {
         }
     }
 
+    pub fn common(other: SliceBacking): SliceBacking? {
+        if self.is(other) { return present(self) }
+        if let SliceBacking.Static = self { return present(other) }
+        if let SliceBacking.Static = other { return present(self) }
+        if let SliceBacking.Temporary(_) = self { return none }
+        if let SliceBacking.Temporary(_) = other { return none }
+        present(SliceBacking.Anonymous)
+    }
+
     pub fn view(element: SliceElement): DataType {
         match (element, self) {
             (SliceElement.Byte, SliceBacking.Static) => DataType.StaticBytes,
             (SliceElement.Byte, SliceBacking.Anonymous) => DataType.BorrowedBytes,
             (SliceElement.Product(id), SliceBacking.Anonymous) => DataType.BorrowedProducts(id),
             _ => DataType.TrackedSlice(element, self)
+        }
+    }
+
+    pub fn text_view(): DataType? {
+        match self {
+            SliceBacking.Static => present(DataType.StaticText),
+            SliceBacking.Anonymous => present(DataType.BorrowedText),
+            SliceBacking.Parameter(index) => present(DataType.NamedText(index)),
+            SliceBacking.Temporary(_) => none
         }
     }
 
@@ -280,10 +294,10 @@ pub copy enum DataType {
     ReadOptionalCell(ProductId), RawOptionalCell(ProductId)
 }
 
-pub copy enum CopyPayload { Scalar(Scalar), Product(ProductId), ReadProduct(ProductId), Enumeration(EnumId), Text }
+pub copy enum CopyPayload { Scalar(Scalar), Product(ProductId), ReadProduct(ProductId), Enumeration(EnumId), ReadEnumeration(EnumId), Callable(usize), Text }
 pub copy enum EffectPayload {
     Scalar(Scalar), Product(ProductId), Enumeration(EnumId), Pointer(ThinPointer),
-    OptionalScalar(Scalar), OptionalProduct(ProductId), OptionalEnumeration(EnumId), Text
+    OptionalScalar(Scalar), OptionalProduct(ProductId), OptionalEnumeration(EnumId), Callable(usize), OptionalCallable(usize), Text, ByteSlicePointer(PointerAccess)
 }
 pub copy type OutcomeType { pub ok: EffectPayload; pub err: EffectPayload }
 
@@ -294,6 +308,8 @@ extend CopyPayload {
             CopyPayload.Product(id) => DataType.Product(id),
             CopyPayload.ReadProduct(id) => DataType.ReadProductPlace(id),
             CopyPayload.Enumeration(id) => DataType.Enumeration(id),
+            CopyPayload.ReadEnumeration(id) => DataType.ReadEnumPlace(id),
+            CopyPayload.Callable(id) => DataType.Callable(id),
             CopyPayload.Text => DataType.BorrowedText
         }
     }
@@ -301,7 +317,8 @@ extend CopyPayload {
         match self {
             CopyPayload.Scalar(scalar) => if optional { EffectPayload.OptionalScalar(scalar) } else { EffectPayload.Scalar(scalar) },
             CopyPayload.Product(id) | CopyPayload.ReadProduct(id) => if optional { EffectPayload.OptionalProduct(id) } else { EffectPayload.Product(id) },
-            CopyPayload.Enumeration(id) => if optional { EffectPayload.OptionalEnumeration(id) } else { EffectPayload.Enumeration(id) },
+            CopyPayload.Enumeration(id) | CopyPayload.ReadEnumeration(id) => if optional { EffectPayload.OptionalEnumeration(id) } else { EffectPayload.Enumeration(id) },
+            CopyPayload.Callable(id) => if optional { EffectPayload.OptionalCallable(id) } else { EffectPayload.Callable(id) },
             CopyPayload.Text => EffectPayload.Text
         }
     }
@@ -317,7 +334,10 @@ extend EffectPayload {
             EffectPayload.OptionalScalar(scalar) => DataType.Optional(CopyPayload.Scalar(scalar)),
             EffectPayload.OptionalProduct(id) => DataType.Optional(CopyPayload.Product(id)),
             EffectPayload.OptionalEnumeration(id) => DataType.Optional(CopyPayload.Enumeration(id)),
-            EffectPayload.Text => DataType.BorrowedText
+            EffectPayload.Callable(id) => DataType.Callable(id),
+            EffectPayload.OptionalCallable(id) => DataType.Optional(CopyPayload.Callable(id)),
+            EffectPayload.Text => DataType.BorrowedText,
+            EffectPayload.ByteSlicePointer(access) => DataType.ByteSlicePointer(access)
         }
     }
 
@@ -333,7 +353,10 @@ extend EffectPayload {
             EffectPayload.OptionalScalar(scalar) => (9usize, scalar as usize, 0usize),
             EffectPayload.OptionalProduct(id) => (10usize, id.module_index, id.index),
             EffectPayload.OptionalEnumeration(id) => (11usize, id.module_index, id.index),
-            EffectPayload.Text => (12usize, 0usize, 0usize)
+            EffectPayload.Text => (12usize, 0usize, 0usize),
+            EffectPayload.Callable(id) => (13usize, id, 0usize),
+            EffectPayload.OptionalCallable(id) => (14usize, id, 0usize),
+            EffectPayload.ByteSlicePointer(access) => (15usize, access as usize, 0usize)
         }
     }
 }
@@ -480,6 +503,7 @@ extend DataType {
 
     pub fn effect_payload(): EffectPayload? {
         if let DataType.Pointer(pointer) = self { return present(EffectPayload.Pointer(pointer)) }
+        if let DataType.ByteSlicePointer(access) = self { return present(EffectPayload.ByteSlicePointer(access)) }
         if let DataType.Optional(payload) = self { return present(payload.as_effect(true)) }
         if let present(payload) = self.copy_payload() { present(payload.as_effect()) } else { none }
     }
@@ -495,6 +519,8 @@ extend DataType {
             DataType.Product(id) | DataType.ReadByteProduct(id) => present(CopyPayload.Product(id)),
             DataType.ReadProductPlace(id) => present(CopyPayload.ReadProduct(id)),
             DataType.Enumeration(id) => present(CopyPayload.Enumeration(id)),
+            DataType.ReadEnumPlace(id) => present(CopyPayload.ReadEnumeration(id)),
+            DataType.Callable(id) => present(CopyPayload.Callable(id)),
             DataType.BorrowedText | DataType.StaticText | DataType.NamedText(_) => present(CopyPayload.Text),
             _ => none
         }
@@ -543,6 +569,11 @@ extend DataType {
         }
     }
 
+    pub fn borrowed_field(): DataType {
+        if let DataType.Optional(CopyPayload.Product(id)) = self { return DataType.RawOptionalCell(id) }
+        if let present(place) = self.as_read_place() { place } else { self }
+    }
+
     pub fn is_scalar(expected: Scalar): bool {
         if let DataType.Scalar(actual) = self { actual.is(expected) } else { false }
     }
@@ -586,13 +617,59 @@ extend EnumRepresentation {
     }
 }
 
-pub copy enum Pointee { Scalar(Scalar), Product(ProductId), Enumeration(EnumId) }
+pub copy enum Pointee {
+    Scalar(Scalar), Product(ProductId), Enumeration(EnumId),
+    OptionalScalar(Scalar), OptionalProduct(ProductId), OptionalReadProduct(ProductId),
+    OptionalEnumeration(EnumId), OptionalReadEnumeration(EnumId), OptionalCallable(usize), OptionalText
+}
 extend Pointee {
+    pub static fn from_optional(payload: CopyPayload): Pointee {
+        match payload {
+            CopyPayload.Scalar(scalar) => Pointee.OptionalScalar(scalar),
+            CopyPayload.Product(id) => Pointee.OptionalProduct(id),
+            CopyPayload.ReadProduct(id) => Pointee.OptionalReadProduct(id),
+            CopyPayload.Enumeration(id) => Pointee.OptionalEnumeration(id),
+            CopyPayload.ReadEnumeration(id) => Pointee.OptionalReadEnumeration(id),
+            CopyPayload.Callable(id) => Pointee.OptionalCallable(id),
+            CopyPayload.Text => Pointee.OptionalText
+        }
+    }
+
+    pub fn optional_payload(): CopyPayload? {
+        match self {
+            Pointee.OptionalScalar(scalar) => present(CopyPayload.Scalar(scalar)),
+            Pointee.OptionalProduct(id) => present(CopyPayload.Product(id)),
+            Pointee.OptionalReadProduct(id) => present(CopyPayload.ReadProduct(id)),
+            Pointee.OptionalEnumeration(id) => present(CopyPayload.Enumeration(id)),
+            Pointee.OptionalReadEnumeration(id) => present(CopyPayload.ReadEnumeration(id)),
+            Pointee.OptionalCallable(id) => present(CopyPayload.Callable(id)),
+            Pointee.OptionalText => present(CopyPayload.Text),
+            _ => none
+        }
+    }
+
+    pub fn value_type(): DataType {
+        match self {
+            Pointee.Scalar(scalar) => DataType.Scalar(scalar),
+            Pointee.Product(id) => DataType.Product(id),
+            Pointee.Enumeration(id) => DataType.Enumeration(id),
+            _ => DataType.Optional(self.optional_payload().or_panic())
+        }
+    }
+
     pub fn identity_key(tag: usize = 0usize): (usize, usize, usize) {
+        let optional = 21usize + tag * 7usize
         match self {
             Pointee.Scalar(scalar) => (tag, scalar as usize, 0usize),
             Pointee.Product(id) => (tag + 1usize, id.module_index, id.index),
-            Pointee.Enumeration(id) => (tag + 2usize, id.module_index, id.index)
+            Pointee.Enumeration(id) => (tag + 2usize, id.module_index, id.index),
+            Pointee.OptionalScalar(scalar) => (optional, scalar as usize, 0usize),
+            Pointee.OptionalProduct(id) => (optional + 1usize, id.module_index, id.index),
+            Pointee.OptionalEnumeration(id) => (optional + 2usize, id.module_index, id.index),
+            Pointee.OptionalReadProduct(id) => (optional + 3usize, id.module_index, id.index),
+            Pointee.OptionalCallable(id) => (optional + 4usize, 0usize, id),
+            Pointee.OptionalText => (optional + 5usize, 0usize, 0usize),
+            Pointee.OptionalReadEnumeration(id) => (optional + 6usize, id.module_index, id.index)
         }
     }
 }
@@ -613,7 +690,8 @@ extend TypeIdentity {
 
 pub copy enum FieldType {
     Scalar(Scalar), ThinPointer(PointerAccess, Pointee), ByteSlicePointer(PointerAccess), Product(ProductId), Enumeration(EnumId), StaticBytes,
-    Optional(CopyPayload), Outcome(OutcomeType), StaticText, RegionSlice(Pointee, usize), MutableRegionBytes, ByteTail, Callable(usize), Array(ScalarArray)
+    Optional(CopyPayload), Outcome(OutcomeType), StaticText, BorrowedText, RegionText(usize), RegionSlice(Pointee, usize), RegionReadProduct(ProductId, usize), RegionMutProduct(ProductId, usize),
+    ErasedMutWrite(ProductId, usize), MutableRegionBytes, ByteTail, Callable(usize), Array(ScalarArray)
 }
 
 pub copy type ObjectLayout {

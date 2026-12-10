@@ -115,11 +115,24 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                         Operation.ProjectStorage(_, _, base) | Operation.IndexArray(_, base, _, _) => {
                             place = base
                         },
-                        Operation.ByteReborrow(_, base) | Operation.ByteTransmute(_, base) | Operation.ByteFromRef(base) | Operation.TextBytes(base) | Operation.RawToByteSlice(base) | Operation.ByteSliceToRaw(_, base) => {
+                        Operation.RawToByteSlice(base) => {
+                            if function.unsafe_call && slice_result && source.is_present() {
+                                if let DataType.Product(_) = values[base] { break }
+                                if base >= block.parameters.len(), let DataType.ByteSlicePointer(_) = values[base] {
+                                    match read block.instructions[base - block.parameters.len()].operation {
+                                        Operation.Ext(raw) => { if raw.kind == 8u8 && raw.flags == 1u8 { break } },
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            if source.is_none() && !byte_receiver { throw InvalidIr(Violation.Return, block.span) }
+                            place = base
+                        },
+                        Operation.ByteReborrow(_, base) | Operation.ByteTransmute(_, base) | Operation.ByteFromRef(base) | Operation.TextBytes(base) | Operation.ByteSliceToRaw(_, base) => {
                             if function.result_source.is_none() && !byte_receiver { throw InvalidIr(Violation.Return, block.span) }
                             place = base
                         },
-                        Operation.SliceRange(base, _, _, _, _) | Operation.SliceIndex(base, _, _, _, true) | Operation.ByteSliceReborrow(_, base, _, _) | Operation.BorrowOptionalField(_, _, base) | Operation.ByteArrayView(_, _, base, _, _) => {
+                        Operation.SliceRange(base, _, _, _, _) | Operation.SliceIndex(base, _, _, _, _) | Operation.ByteSliceReborrow(_, base, _, _) | Operation.BorrowOptionalField(_, _, base) | Operation.ByteArrayView(_, _, base, _, _) => {
                             if !byte_receiver && source.is_none() { throw InvalidIr(Violation.Return, block.span) }
                             place = base
                         },
@@ -172,14 +185,17 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
             if value >= values.len() || !compatible_operand(error, values[value]) { throw InvalidIr(Violation.Effect, block.span) }
         },
         Terminator.Abort => {},
+        Terminator.Panic(message) => {
+            if message >= values.len() || !values[message].is_text() { throw InvalidIr(Violation.Operand, block.span) }
+        },
         Terminator.CallNever(target, arguments, variadic, span) => {
-            let (result, error) = try verify_call(program, values, mut live, target, arguments, span, variadic: variadic)
+            let (result, error) = try verify_call(program, block, values, mut live, target, arguments, span, variadic: variadic)
             if error.is_present() || !result.is_scalar(Scalar.Never) { throw InvalidIr(Violation.CallTarget, span) }
         },
         Terminator.Invoke(target, arguments, succeeded, failed, span) => {
             let (result, effect) = match target {
                 InvokeTarget.Direct(id) | InvokeTarget.DirectOwned(id, _, _) =>
-                    try verify_call(program, values, mut live, id, arguments, span),
+                    try verify_call(program, block, values, mut live, id, arguments, span),
                 InvokeTarget.Indirect(operand, contract) => {
                     let (result, error) = try verify_indirect(program, values, operand, contract, arguments, span)
                     (result, if let present(error) = error { present(error.value_type()) } else { none })
@@ -249,7 +265,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                 throw InvalidIr(Violation.Operand, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
-            try verify_edge_fields(function, values, live, yes, block.span, item.variants[variant].types.as_slice())
+            try verify_edge_fields(function, values, live, yes, block.span, item.variants[variant].types.as_slice(), exact_fields: true)
             try verify_edge(function, values, live, no, block.span)
         },
         Terminator.BranchOwnedVariant(id, variant, source, fields, yes, no) => {

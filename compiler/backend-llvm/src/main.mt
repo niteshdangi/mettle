@@ -4,7 +4,7 @@ import alloc.vec.List
 import core.fmt.Message
 import mettle_foundation.Span
 import mettle_ir.{ ArrayArgument, Assembly, Arithmetic, Bitwise, Block, Comparison, ExtOp, Function, FunctionId, Operation, Program,
-    Shift, Terminator, VerifiedProgram, enumeration, product }
+    Shift, Terminator, VerifiedProgram, enumeration, nominal_product }
 import mettle_types.{ AssemblyOperand, AssemblyPiece, DataType, EnumId, InlineHint, ProductId, Scalar, ScalarArray, TypeIdentity }
 
 module link
@@ -79,7 +79,7 @@ fn reachable_blocks(read function: Function): List<bool> {
         if id >= visited.len() || visited[id] { continue }
         visited[id] = true
         match read function.blocks[id].terminator {
-            Terminator.Return(_) | Terminator.Raise(_) | Terminator.Abort | Terminator.CallNever(_, _, _, _) => {},
+            Terminator.Return(_) | Terminator.Raise(_) | Terminator.Abort | Terminator.Panic(_) | Terminator.CallNever(_, _, _, _) => {},
             Terminator.Jump(edge) => pending.push(edge.block),
             Terminator.Branch(_, yes, no) | Terminator.SwitchOutcome(_, _, yes, no) | Terminator.SwitchOwnedOutcome(_, _, _, _, yes, no) | Terminator.SwitchOptional(_, _, yes, no) | Terminator.SwitchOwnedOptional(_, _, _, yes, no) | Terminator.BranchVariant(_, _, _, yes, no) | Terminator.BranchOwnedVariant(_, _, _, _, yes, no) | Terminator.BranchReadVariant(_, _, _, yes, no) | Terminator.BranchOptionalCell(_, _, yes, no) => {
                 pending.push(no.block)
@@ -535,7 +535,9 @@ fn is_llvm_ptr_slot(read program: Program, read function: Function, read block: 
             },
             Operation.Parameter(p) => { return p < function.parameters.len() && is_llvm_ptr_type(program, function.parameters[p]) },
             Operation.LocalStorage(_, _) | Operation.ConstructStorage(_, _) | Operation.BorrowOwned(_, _) | Operation.BorrowOptionalField(_, _, _) | Operation.ProjectStorage(_, _, _) | Operation.FinishResult | Operation.IndexArray(_, _, _, _) | Operation.StaticAddress(_) | Operation.NullPointer(_) | Operation.PointerAdd(_, _, _) | Operation.PointerCast(_, _) | Operation.AtomicLoad(_, _) | Operation.FunctionAddress(_, _) | Operation.ConstructArray(_, _) | Operation.IntegerBigEndianBytes(_, _) | Operation.RepeatArray(_, _) => { return true },
-            Operation.SliceIndex(_, _, _, _, true) => { return true },
+            Operation.SliceIndex(_, _, _, element, writable) => {
+                return writable || element.is_read_place() || (if let DataType.RawOptionalCell(_) = element { true } else { false })
+            },
             Operation.ReadResultField(id, member) => { return product_field_type(program, id, member).scalar().is_none() },
             Operation.LoadField(id, member, _) => {
                 let field_ty = product_field_type(program, id, member)
@@ -651,19 +653,33 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                     return DataType.Scalar(ext.scalar)
                 } else if ext.kind == 15u8 {
                     return DataType.Scalar(if ext.flags == 0u8 || ext.flags == 1u8 { Scalar.U32 } else { ext.scalar })
+                } else if ext.kind == 26u8 {
+                    if ext.flags == 1u8 {
+                        return DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(EnumId(ext.mod_idx, ext.type_idx)))
+                    }
+                    return DataType.Optional(mettle_types.CopyPayload.ReadProduct(ProductId(ext.mod_idx, ext.type_idx)))
                 } else {
                     return DataType.Scalar(Scalar.Unit)
                 }
             },
             Operation.Parameter(p) => { return if p < function.parameters.len() { function.parameters[p] } else { DataType.Scalar(Scalar.Unit) } },
             Operation.Integer(s, _) | Operation.Float(s, _) | Operation.Arithmetic(_, s, _, _) | Operation.WrappingSub(s, _, _) | Operation.WrappingAdd(s, _, _) | Operation.WrappingMul(s, _, _) | Operation.RotateRight(s, _, _) | Operation.Bitwise(_, s, _, _) | Operation.Shift(_, s, _, _, _) | Operation.Negate(s, _) | Operation.Cast(_, s, _) | Operation.PointerReadUnaligned(s, _) => { return DataType.Scalar(s) },
-            Operation.Boolean(_) | Operation.Compare(_, _, _, _) | Operation.EnumTest(_, _, _) | Operation.PointerEqual(_, _, _) => { return DataType.Scalar(Scalar.Bool) },
+            Operation.Boolean(_) | Operation.Compare(_, _, _, _) | Operation.EnumTest(_, _, _) | Operation.PointerEqual(_, _, _) | Operation.OwnedOptionalPresent(_) => { return DataType.Scalar(Scalar.Bool) },
             Operation.TrailingZeros(_, _) => { return DataType.Scalar(Scalar.U32) },
             Operation.TypeIdentity(_) | Operation.SliceLength(_) => { return DataType.Scalar(Scalar.Usize) },
             Operation.AtomicOrder(_) => { return DataType.AtomicOrdering },
             Operation.EnumVariant(id, _) | Operation.ConstructVariant(id, _, _) => { return DataType.Enumeration(id) },
             Operation.Construct(id, _) | Operation.CallerLocation(id) | Operation.ByteParts(id, _) => { return DataType.Product(id) },
             Operation.ConstructStorage(id, _) => { return DataType.ProductPlace(id) },
+            Operation.LocalStorage(ty, _) => { return ty.as_place().or(ty) },
+            Operation.ProjectStorage(id, member, _) => {
+                let fty = product_field_type(program, id, member)
+                return fty.as_place().or(fty)
+            },
+            Operation.ConstructArray(arr, _) | Operation.RepeatArray(arr, _) => { return DataType.Array(arr) },
+            Operation.IntegerBigEndianBytes(sc, _) => {
+                return DataType.Array(ScalarArray(Scalar.U8, (sc.integer_width() / 8u32) as usize))
+            },
             Operation.ConstructOutcome(o, _, _) => { return DataType.Outcome(o) },
             Operation.ConstructOptional(p, _) => { return DataType.Optional(p) },
             Operation.StaticView(_, _) | Operation.StaticArrayView(_) | Operation.ByteArrayView(_, _, _, _, _) | Operation.SliceRange(_, _, _, _, _) | Operation.StackSlice(_, _, _) | Operation.SliceLiteral(_, _) => { return DataType.BorrowedBytes },
@@ -905,11 +921,7 @@ fn storage_type(read program: Program, read function: Function, read block: Bloc
             let dt = ext.decode_type()
             if let present(st) = dt.stored_type() { st }
             else if let DataType.Pointer(pt) = dt {
-                match pt.pointee {
-                    mettle_types.Pointee.Scalar(s) => DataType.Scalar(s),
-                    mettle_types.Pointee.Product(p) => DataType.Product(p),
-                    mettle_types.Pointee.Enumeration(e) => DataType.Enumeration(e)
-                }
+                pt.pointee.value_type()
             } else { dt }
         },
         _ => DataType.Scalar(Scalar.U8)
@@ -1399,6 +1411,7 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
         }
     }
     var can_panic = false
+    var message_panic = false
     var has_overflow = false
     var has_drop_glue = false
     var has_frame = false
@@ -1499,6 +1512,7 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
                 }
                 let term_target: FunctionId? = match read block.terminator {
                     Terminator.CallNever(id, _, _, _) | Terminator.Invoke(mettle_ir.InvokeTarget.Direct(id) | mettle_ir.InvokeTarget.DirectOwned(id, _, _), _, _, _, _) => present(id),
+                    Terminator.Panic(_) => { message_panic = true; none },
                     _ => none
                 }
                 if let present(id) = term_target, let present(callee) = lookup_function(program, id), callee.blocks.is_empty() && callee.c_symbol.is_none() {
@@ -1562,7 +1576,7 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
         let products = read program.modules[owner].products
         for index in 0usize..products.len() {
             let id = ProductId(owner, index)
-            if let present(item) = product(program, id), !item.copyable {
+            if let present(item) = nominal_product(program, id), !item.copyable && !item.byte_tail {
                 has_drop_glue = true
                 append_product_drop(mut out, program, id, item)
                 if cell_replacements.contains((owner, index)) { append_cell_replace(mut out, program, id) }
@@ -1623,6 +1637,9 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
     if can_panic {
         out.push_str("declare void @mettle_rt_panic(i32) noreturn\n")
     }
+    if message_panic {
+        out.push_str("declare void @mettle_rt_panic_message(ptr, i64, ptr, i64, i64, i64) noreturn\n")
+    }
     let present(entry) = program.entry else { return take out }
     let module_index = entry.module_index
     let function_index = entry.index
@@ -1633,7 +1650,7 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
         try callers.append(mut argument, entry_function.span, false)
     }
     let operand = argument.as_text()
-    if can_panic || has_frame {
+    if can_panic || message_panic || has_frame {
         out.push_str("declare i32 @mettle_rt_main(ptr, ptr)\n\n")
         out.push_str("define internal void @mettle.entry(ptr %slot) uwtable {\nentry:\n")
         append_format(mut out, f"  %result = call i32 @mettle.{module_index}.{function_index}({operand})\n")

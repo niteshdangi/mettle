@@ -3,7 +3,7 @@ import alloc.vec.List;
 import core.iter.Iterator;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
-import mettle_types.{ DataType, Pointee, ProductId };
+import mettle_types.{ DataType, FieldType, Pointee, ProductId, Scalar, TypeIdentity };
 import super.loans.{ LoanMode, PlacePath };
 import super.super.{ Binding, Body, CellSource, CheckError, CheckPhase, CheckedPlace, ConstantType, Context, Fact, Local, MutArgument,
     NominalType, SourceFile, ValueType, child, integer_magnitude, name, node, place_key, source_file, unsupported, value_field_type };
@@ -62,6 +62,29 @@ internal fn product_field_index<region r>(read context: Context<region r>, produ
 internal fn product_field<region r>(read context: Context<region r>, product: ProductId, field: SyntaxNode): (usize, ValueType) throws CheckError {
     let index = try product_field_index(context, product, field)
     let member = context.layouts[product.module_index][product.index].fields[index].field_type
+    if let FieldType.ThinPointer(access, Pointee.Scalar(Scalar.Usize)) = member,
+        let present(app) = context.declarations[product.module_index].products[product.index].application.as_view() {
+        let origin = app.origin
+        let origin_hdr = read context.declarations[origin.module_index].products[origin.index]
+        if index < app.fields.len() && origin_hdr.parameters.len() == app.arguments.len() {
+            let origin_src = source_file(context.sources, origin.module_index)
+            let fdecl = node(origin_src.syntax, app.fields[index].declaration)
+            if fdecl.children.end - fdecl.children.begin >= 2u32 {
+                var ann = node(origin_src.syntax, child(origin_src.syntax, fdecl, (fdecl.children.end - fdecl.children.begin) - 1u32))
+                while ann.kind.is(NodeKind.TypeGroup) { ann = node(origin_src.syntax, child(origin_src.syntax, ann, 0u32)) }
+                if ann.kind.is(NodeKind.TypePointer) && ann.children.end > ann.children.begin {
+                    let target = node(origin_src.syntax, child(origin_src.syntax, ann, 0u32))
+                    let tbytes = read origin_src.bytes[target.span.begin as usize..target.span.end as usize]
+                    for pi in 0usize..origin_hdr.parameters.len() {
+                        if origin_hdr.parameters[pi].name.as_slice() == tbytes,
+                            let TypeIdentity.Pointer(inner_acc, inner_pt) = app.arguments[pi] {
+                            return (index, ValueType.DoublePointer(access, mettle_types.ThinPointer(inner_acc, inner_pt)))
+                        }
+                    }
+                }
+            }
+        }
+    }
     (index, try value_field_type(member, field.span))
 }
 
@@ -100,7 +123,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
         throw CheckError(CheckPhase.Type, item.span, "a 'format' parameter can only be forwarded to another 'format' parameter or used as a method receiver")
     }
     let present(root) = place_key(found.binding) else { return none }
-    let read_only = if !found.writable, let present(ValueType.ReadProduct(_)) = found.scalar { true }
+    var read_only = if !found.writable, let present(ValueType.ReadProduct(_)) = found.scalar { true }
     else if root.parameter {
         let fn_params = read context.declarations[context.owner.module_index].functions[context.owner.index].parameters
         if root.index >= fn_params.len() { return none }
@@ -109,10 +132,12 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
         else { parameter.is_read_place() || parameter.is_receiver_borrow() || context.owns_value(found.scalar) ||
             (if let DataType.ReadAtomicPointer(_) = parameter { true } else { false }) }
     } else if let present(ValueType.Product(id)) = found.scalar,
-        context.declarations[id.module_index].constructors.contains_key(id.index) { false }
+        !context.layouts[id.module_index][id.index].value_eligible &&
+        !context.owns_value(present(ValueType.Product(id))) { false }
     else { !found.writable && context.owns_value(found.scalar) }
     var path = PlacePath(root, List<usize>())
     var target = found
+    var borrowed_field = false
     body.record(cursor, Fact(target.scalar, present(target.binding), none))
     while let present(step) = steps.pop() {
         let projection = node(parsed, step)
@@ -120,7 +145,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
             body.record(step, Fact(target.scalar, none, none))
             continue
         }
-        if let present(ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.ExclusiveByteDescriptor(_, _)) = target.scalar {
+        if let present(ValueType.ReadByteProduct(_) | ValueType.ExclusiveByteDescriptor(_, _)) = target.scalar {
             return none
         }
         if let present(sc) = target.scalar, sc.is_text() { return none }
@@ -128,6 +153,14 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
         let owner = match take value {
             present(ValueType.Product(owner)) => owner,
             present(ValueType.ReadProduct(owner)) => owner,
+            present(ValueType.RegionProduct(owner, _)) => {
+                let member = try product_field_index(context, owner, projection)
+                let field = context.layouts[owner.module_index][owner.index].fields[member].field_type
+                if let FieldType.RegionSlice(_, _) | FieldType.RegionText(_) | FieldType.RegionReadProduct(_, _) = field { return none }
+                if let FieldType.Product(nested) = field,
+                    context.layouts[nested.module_index][nested.index].region_field.is_present() { return none }
+                owner
+            },
             present(ValueType.Pointer(thin)) => {
                 let Pointee.Product(owner) = thin.pointee else { throw unsupported(projection.span) }
                 owner
@@ -135,6 +168,11 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
             _ => throw unsupported(projection.span)
         }
         let (index, value) = try product_field(context, owner, projection)
+        let field_type = context.layouts[owner.module_index][owner.index].fields[index].field_type
+        let mutable_field = if let FieldType.RegionMutProduct(_, _) = field_type { true } else { false }
+        borrowed_field = borrowed_field || mutable_field
+        if mutable_field && !target.writable { read_only = true }
+        if let ValueType.ReadProduct(_) = value { read_only = true }
         let member = index
         path.fields.push(member)
         let static_bytes = if let ValueType.StaticBytes = value { true } else { false }
@@ -148,14 +186,20 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
             (if let ValueType.Callable(_) | ValueType.Pointer(_) = value { true }
              else { !place_eligible && !context.owns_value(present(value)) }) {
             Binding.LoadField(owner, index)
-        } else if (target.writable || read_only || context.declarations[owner.module_index].constructors.contains_key(owner.index)) &&
+        } else if (target.writable || read_only || (!context.layouts[owner.module_index][owner.index].value_eligible &&
+            !context.owns_value(present(ValueType.Product(owner))))) &&
             place_eligible && !(read_only && static_bytes) {
             Binding.ProjectPlace(owner, index)
         } else { Binding.Project(owner, index) }
-        target = Local(present(value), binding, target.writable)
+        let selected = if read_only, let ValueType.Product(nested) = value,
+            mutable_field || context.layouts[nested.module_index][nested.index].region_field.is_present() {
+            ValueType.ReadProduct(nested)
+        } else { value }
+        let writable = if let ValueType.ReadProduct(_) = selected { false } else { target.writable }
+        target = Local(present(selected), binding, writable)
         body.record(step, Fact(target.scalar, present(target.binding), none))
     }
-    present(CheckedPlace(take path, target, read_only))
+    present(CheckedPlace(take path, target, read_only, borrowed_field))
 }
 
 internal fn field_value_base<region r>(read context: Context<region r>, read body: Body, base: SyntaxNode): bool throws CheckError {
@@ -314,6 +358,7 @@ internal fn optional_cell_match<region r>(read context: Context<region r>, read 
 
 internal fn place_is_borrowed<region r>(read context: Context<region r>, read body: Body,
     id: NodeId, read place: CheckedPlace): bool throws CheckError {
+    if place.borrowed_field { return true }
     if place.path.root.parameter {
         let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[place.path.root.index]
         return parameter.stored_type().is_present()
@@ -329,8 +374,8 @@ internal fn place_is_borrowed<region r>(read context: Context<region r>, read bo
     false
 }
 
-internal fn owned_tuple_field_place<region r>(read context: Context<region r>, read body: Body,
-    id: NodeId, read place: CheckedPlace): usize? throws CheckError {
+internal fn owned_product_field_place<region r>(read context: Context<region r>, read body: Body,
+    id: NodeId, read place: CheckedPlace, explicit: bool = false): (usize, bool)? throws CheckError {
     if place.path.fields.len() != 1usize { return none }
     let parsed = read context.source.syntax
     let item = node(parsed, ungroup(parsed, id))
@@ -339,10 +384,11 @@ internal fn owned_tuple_field_place<region r>(read context: Context<region r>, r
     if !base.kind.is(NodeKind.Name) { return none }
     let spelling = try name(context.source.bytes.as_slice(), parsed, base)
     let present(entry) = context.resolve(body, spelling) else { return none }
-    let present(ValueType.Product(product)) = entry.scalar else { return none }
+    let present(ValueType.Product(product) | ValueType.RegionProduct(product, _)) = entry.scalar else { return none }
     let header = read context.declarations[product.module_index].products[product.index]
-    if !header.members.kind.is(NodeKind.TypeTuple) || header.copyable { return none }
-    present(place.path.fields[0usize])
+    if header.copyable || header.destructor.is_present() { return none }
+    let split_on_binding = header.members.kind.is(NodeKind.TypeTuple) || context.layouts[product.module_index][product.index].region_field.is_present()
+    present((place.path.fields[0usize], split_on_binding))
 }
 
 internal fn take_owned_place<region r>(read context: Context<region r>, mut body: Body,
@@ -361,7 +407,7 @@ internal fn take_owned_place<region r>(read context: Context<region r>, mut body
         return none
     }
     if source.kind.is(NodeKind.Field) {
-        let present(member) = try owned_tuple_field_place(context, body, operand, place) else { return none }
+        let present((member, split_on_binding)) = try owned_product_field_place(context, body, operand, place, true) else { return none }
         let owned = context.owns_value(place.target.scalar)
         if !owned {
             let present(ValueType.Outcome(_)) = place.target.scalar else { return none }
@@ -372,7 +418,7 @@ internal fn take_owned_place<region r>(read context: Context<region r>, mut body
         }
         let _ = body.taken_places.insert((key.parameter, key.index))
         try body.check_unloaned(key, place.path.fields.as_slice(), source.span, reachable, LoanMode.Exclusive)
-        body.record(result, Fact(place.target.scalar, present(Binding.TakeTupleField(key.parameter, key.index, member)), none))
+        body.record(result, Fact(place.target.scalar, present(Binding.TakeProductField(key.parameter, key.index, member, split_on_binding)), none))
         return place.target.scalar
     }
     if let present(ValueType.AtomicPlace(_)) = place.target.scalar {
@@ -426,9 +472,24 @@ internal fn receiver_loan_initializer(read bytes: [u8], read parsed: Parsed, sta
         !node(parsed, child(parsed, statement, 0u32)).kind.is(NodeKind.Name) { return none }
     let operand = ungroup(parsed, child(parsed, statement, 1u32))
     let call = node(parsed, operand)
+    if call.kind.is(NodeKind.Unary) {
+        let operator = try operator_span(parsed, call)
+        if read bytes[operator.begin as usize..operator.end as usize] == b"mut" { return present(operand) }
+    }
     if !call.kind.is(NodeKind.Call) || !node(parsed, child(parsed, call, 0u32)).kind.is(NodeKind.Projection) { return none }
     let operator = try operator_span(parsed, statement)
     if read bytes[operator.begin as usize..operator.end as usize] == b"var" { present(operand) } else { none }
+}
+
+internal fn indexed_loan_base(read parsed: Parsed, id: NodeId): NodeId {
+    var cursor = id
+    var base = id
+    while node(parsed, cursor).kind.is(NodeKind.Field) || node(parsed, cursor).kind.is(NodeKind.Index) {
+        let item = node(parsed, cursor)
+        cursor = ungroup(parsed, child(parsed, item, 0u32))
+        if item.kind.is(NodeKind.Index) { base = cursor }
+    }
+    base
 }
 
 internal fn receiver_loan_uses(read bytes: [u8], read parsed: Parsed, block: SyntaxNode): Map<List<u8>, u32> {
@@ -501,6 +562,7 @@ internal fn require_byte_result_source<region r>(read context: Context<region r>
     loop {
         let item = node(parsed, cursor)
         if let present(fact) = checked_fact(body, cursor) {
+            if let present(ValueType.StaticText | ValueType.StaticBytes) = fact.scalar { return }
             match fact.binding {
                 present(Binding.ByteReborrow(_, _, source)) => {
                     if !from_self && source == present(expected) { return }

@@ -12,7 +12,7 @@ fn append_frame_type(mut out: String, id: FunctionId): Unit {
 
 pub parent fn append_drop_address(mut out: String, ty: DataType, guarded: bool): Unit {
     let (owner, index, family) = match ty {
-        DataType.Product(id) | DataType.ProductPlace(id) => (id.module_index, id.index, "product"),
+        DataType.Product(id) | DataType.ProductPlace(id) | DataType.RegionProduct(id, _) => (id.module_index, id.index, "product"),
         DataType.Enumeration(id) => (id.module_index, id.index, "enum"),
         _ => core.panic.panic("missing verified owned aggregate"),
     }

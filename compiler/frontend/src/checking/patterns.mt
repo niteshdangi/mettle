@@ -1,7 +1,7 @@
 import alloc.hash_map.{ Map, Set }
 import alloc.vec.List
-import mettle_foundation.Span
-import mettle_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode }
+import mettle_foundation.{ Diagnostics, Span }
+import mettle_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode, character_value }
 import mettle_types.{ DataType, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking }
 import super.super.{ Binding, Body, CellSource, CheckError, CheckPhase, Context, Fact, Local, ModuleVisibility, NominalType, ProductDemand, TupleComponent, ValueType, checked_fact, checked_place, child, enumeration, expression, integer, macro_reference_scope, module_path_target, module_target, name, node, operator_span, optional_cell_match, owned_product_value, require_cell_result_source, require_type, take_owned_place, tuple_key, ungroup, unsupported, visible_at }
 import super.loans.LoanMode
@@ -118,6 +118,11 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
             let child_id = parsed.children[position as usize + index]
             let subpattern = node(parsed, child_id)
             let ty = fields[index]
+            if let DataType.Scalar(scalar) = ty,
+                subpattern.kind.is(NodeKind.PatternLiteral) || subpattern.kind.is(NodeKind.PatternOr) {
+                try check_scalar_pattern(context, mut body, child_id, scalar)
+                continue
+            }
             let value = present(match ty {
                 DataType.Product(product) => {
                     if read_payload && !context.declarations[product.module_index].products[product.index].copyable {
@@ -136,8 +141,8 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
                     if sub_arity == 0u32 { throw unsupported(subpattern.span) }
                     let sub_tag = node(parsed, child(parsed, subpattern, 0u32)).span
                     let sub_alt = try optional_pattern(read bytes[sub_tag.begin as usize..sub_tag.end as usize], sub_arity, subpattern.span)
-                    if !sub_alt && register_bindings {
-                        let _ = try bind_variant_payload(context, mut body, subpattern, opt_payload.value_type(), true)
+                    if !sub_alt {
+                        let _ = try bind_variant_payload(context, mut body, subpattern, opt_payload.value_type(), true, false, register_bindings)
                     }
                 } else { throw unsupported(subpattern.span) }
                 none
@@ -149,10 +154,8 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
                 }
                 none
             } else if subpattern.kind.is(NodeKind.PatternTuple) {
-                if register_bindings {
-                    let DataType.Product(tuple_prod) = ty else { throw unsupported(subpattern.span) }
-                    try bind_copy_tuple_pattern(context, mut body, child_id, tuple_prod)
-                }
+                let DataType.Product(tuple_prod) = ty else { throw unsupported(subpattern.span) }
+                try bind_copy_tuple_pattern(context, mut body, child_id, tuple_prod, register_bindings)
                 none
             } else if subpattern.kind.is(NodeKind.PatternLiteral) || subpattern.kind.is(NodeKind.Boolean) ||
                 subpattern.kind.is(NodeKind.Integer) || subpattern.kind.is(NodeKind.Character) ||
@@ -187,8 +190,8 @@ internal fn collect_tuple_pattern<region r>(read context: Context<region r>, id:
     mut entries: List<(NodeId, TupleComponent)>, mut names: Set<List<u8>>): Unit throws CheckError {
     let parsed = read context.source.syntax
     let pattern = node(parsed, id)
-    if pattern.kind.is(NodeKind.PatternWildcard) || pattern.kind.is(NodeKind.PatternLiteral) { return }
-    if pattern.kind.is(NodeKind.PatternVariant) {
+    if pattern.kind.is(NodeKind.PatternWildcard) { return }
+    if pattern.kind.is(NodeKind.PatternVariant) || pattern.kind.is(NodeKind.PatternLiteral) {
         entries.push((id, ty))
         return
     }
@@ -227,6 +230,7 @@ internal fn collect_tuple_pattern<region r>(read context: Context<region r>, id:
             FieldType.Optional(payload) => TupleComponent.Optional(payload),
             FieldType.ThinPointer(access, pointee) => TupleComponent.Pointer(access, pointee),
             FieldType.StaticText => TupleComponent.StaticText,
+            FieldType.BorrowedText => TupleComponent.BorrowedText,
             FieldType.StaticBytes => TupleComponent.StaticBytes,
             FieldType.ByteSlicePointer(PointerAccess.Mut) => TupleComponent.MutBytes,
             FieldType.ByteSlicePointer(PointerAccess.Read) => TupleComponent.StaticBytes,
@@ -237,7 +241,7 @@ internal fn collect_tuple_pattern<region r>(read context: Context<region r>, id:
 }
 
 internal fn bind_copy_tuple_pattern<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
-    product: ProductId): Unit throws CheckError {
+    product: ProductId, register_bindings: bool = true): Unit throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     var entries = List<(NodeId, TupleComponent)>()
@@ -245,16 +249,20 @@ internal fn bind_copy_tuple_pattern<region r>(read context: Context<region r>, m
     try collect_tuple_pattern(context, id, TupleComponent.Pointee(Pointee.Product(product)), mut entries, mut names)
     for (element, ty) in entries.as_slice() {
         let pattern = node(parsed, element)
+        if pattern.kind.is(NodeKind.PatternLiteral), let TupleComponent.Pointee(Pointee.Scalar(scalar)) = ty {
+            try check_scalar_pattern(context, mut body, element, scalar)
+            continue
+        }
         if pattern.kind.is(NodeKind.PatternVariant) {
             if let TupleComponent.Pointee(Pointee.Enumeration(owner)) = ty {
-                let _ = try pattern_variant(context, mut body, element, owner, true, false, true)
+                let _ = try pattern_variant(context, mut body, element, owner, true, false, register_bindings)
             } else if let TupleComponent.Optional(payload) = ty {
                 let arity = pattern.children.end - pattern.children.begin
                 if arity > 0u32 {
                     let tag = node(parsed, child(parsed, pattern, 0u32)).span
                     let alt = try optional_pattern(read bytes[tag.begin as usize..tag.end as usize], arity, pattern.span)
                     if !alt {
-                        let _ = try bind_variant_payload(context, mut body, pattern, payload.value_type(), true)
+                        let _ = try bind_variant_payload(context, mut body, pattern, payload.value_type(), true, false, register_bindings)
                     }
                 }
             }
@@ -262,10 +270,16 @@ internal fn bind_copy_tuple_pattern<region r>(read context: Context<region r>, m
         }
         let value = present(ty.value_type())
         let binding = if pattern.kind.is(NodeKind.Name) {
-            let slot = Binding.Local(body.local_count)
-            body.local_count += 1usize
-            body.bind_local(try name(bytes, parsed, pattern), Local(value, slot, false))
-            slot
+            let spelling = try name(bytes, parsed, pattern)
+            if register_bindings {
+                let slot = Binding.Local(body.local_count)
+                body.local_count += 1usize
+                body.bind_local(take spelling, Local(value, slot, false))
+                slot
+            } else {
+                let present(existing) = context.resolve(body, spelling) else { throw unsupported(pattern.span) }
+                existing.binding
+            }
         } else { Binding.TuplePattern }
         body.record(element, Fact(value, present(binding), none))
     }
@@ -295,23 +309,28 @@ internal fn is_mut_borrow_expr(read bytes: [u8], read parsed: Parsed, id: NodeId
 }
 
 internal fn bind_variant_payload<region r>(read context: Context<region r>, mut body: Body, pattern: SyntaxNode,
-    payload: DataType, tuple: bool = false, writable: bool = false): usize? throws CheckError {
+    payload: DataType, tuple: bool = false, writable: bool = false, register_bindings: bool = true): usize? throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let id = child(parsed, pattern, 1u32)
     let subpattern = node(parsed, id)
     if subpattern.kind.is(NodeKind.PatternWildcard) { return none }
+    if let DataType.Scalar(scalar) = payload,
+        subpattern.kind.is(NodeKind.PatternLiteral) || subpattern.kind.is(NodeKind.PatternOr) {
+        try check_scalar_pattern(context, mut body, id, scalar)
+        return none
+    }
     if tuple && subpattern.kind.is(NodeKind.PatternTuple) {
         if let DataType.ReadProductPlace(_) = payload { throw unsupported(subpattern.span) }
         let DataType.Product(product) = payload else {
             throw CheckError(CheckPhase.Type, subpattern.span, "tuple pattern requires a tuple value")
         }
-        try bind_copy_tuple_pattern(context, mut body, id, product)
+        try bind_copy_tuple_pattern(context, mut body, id, product, register_bindings)
         return none
     }
     if subpattern.kind.is(NodeKind.PatternVariant) {
         if let DataType.Enumeration(nested) = payload {
-            let _ = try pattern_variant(context, mut body, id, nested, true, false)
+            let _ = try pattern_variant(context, mut body, id, nested, true, false, register_bindings)
             return none
         }
         if let DataType.Optional(opt_payload) = payload {
@@ -320,7 +339,7 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
             let sub_tag = node(parsed, child(parsed, subpattern, 0u32)).span
             let sub_alt = try optional_pattern(read bytes[sub_tag.begin as usize..sub_tag.end as usize], sub_arity, subpattern.span)
             if !sub_alt {
-                let _ = try bind_variant_payload(context, mut body, subpattern, opt_payload.value_type(), true)
+                let _ = try bind_variant_payload(context, mut body, subpattern, opt_payload.value_type(), true, false, register_bindings)
             }
             return none
         }
@@ -328,7 +347,8 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
     if subpattern.kind.is(NodeKind.PatternOr) {
         if let DataType.Enumeration(nested) = payload {
             for oi in subpattern.children.begin..subpattern.children.end {
-                let _ = try pattern_variant(context, mut body, parsed.children[oi as usize], nested, true, false, oi == subpattern.children.begin)
+                let _ = try pattern_variant(context, mut body, parsed.children[oi as usize], nested, true, false,
+                    register_bindings && oi == subpattern.children.begin)
             }
             return none
         }
@@ -338,6 +358,11 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
         return none
     }
     if !subpattern.kind.is(NodeKind.Name) { throw unsupported(subpattern.span) }
+    if !register_bindings {
+        let spelling = try name(bytes, parsed, subpattern)
+        if let present(existing) = context.resolve(body, spelling), let Binding.Local(index) = existing.binding { return present(index) }
+        throw unsupported(subpattern.span)
+    }
     let index = body.local_count
     body.local_count += 1usize
     let local_val = if writable {
@@ -418,9 +443,9 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
                 let sub_sp = read bytes[sub_tag.begin as usize..sub_tag.end as usize]
                 let sub_alt = if negative.is_present() { sub_sp == b"failure" } else { try optional_pattern(sub_sp, sub_arity, sub.span) }
                 if sub_alt { nested_err += 1usize } else { nested_ok += 1usize }
-                if ai == 0u32 {
-                    let payload = if sub_alt { negative } else { present(positive) }
-                    if let present(ty) = payload { let _ = try bind_variant_payload(context, mut body, sub, ty, true) }
+                let payload = if sub_alt { negative } else { present(positive) }
+                if sub_arity > 1u32, let present(ty) = payload {
+                    let _ = try bind_variant_payload(context, mut body, sub, ty, true, false, ai == 0u32)
                 }
             }
             let branch = child(parsed, arm, arm_count - 1u32)
@@ -706,6 +731,7 @@ fn field_to_tuple_component(field: FieldType): TupleComponent? {
         FieldType.Optional(cp) => present(TupleComponent.Optional(cp)),
         FieldType.ThinPointer(acc, pt) => present(TupleComponent.Pointer(acc, pt)),
         FieldType.StaticText => present(TupleComponent.StaticText),
+        FieldType.BorrowedText => present(TupleComponent.BorrowedText),
         FieldType.StaticBytes => present(TupleComponent.StaticBytes),
         FieldType.ByteSlicePointer(PointerAccess.Mut) => present(TupleComponent.MutBytes),
         FieldType.ByteSlicePointer(PointerAccess.Read) => present(TupleComponent.StaticBytes),
@@ -749,12 +775,17 @@ internal fn join_tuple_products<region r>(read context: Context<region r>, left:
             (FieldType.ThinPointer(ax, px), FieldType.ThinPointer(ay, py)) =>
                 mettle_types.ThinPointer(ax, px).is(mettle_types.ThinPointer(ay, py)),
             (FieldType.StaticText, FieldType.StaticText) => true,
+            (FieldType.BorrowedText, FieldType.BorrowedText) => true,
+            (FieldType.StaticText, FieldType.BorrowedText) => true,
+            (FieldType.BorrowedText, FieldType.StaticText) => true,
             (FieldType.StaticBytes, FieldType.StaticBytes) => true,
             (FieldType.ByteSlicePointer(ax), FieldType.ByteSlicePointer(ay)) => (ax as u32) == (ay as u32),
             _ => false
         }
         if !ok { return none }
-        let chosen = if a_ph { b } else { a }
+        let chosen = if a_ph { b }
+            else if (if let (FieldType.StaticText, FieldType.BorrowedText) = (a, b) { true } else { false }) { b }
+            else { a }
         if let present(c) = field_to_tuple_component(chosen) { merged.push(c) } else { can_merge = false }
     }
     if l_only && r_only && can_merge {
@@ -841,6 +872,44 @@ fn join_match(mut body: Body, result: ValueType?, branch: ValueType?, span: Span
     let joined = join_view_types(previous, value)
     if joined.is_present() { return joined }
     throw CheckError(CheckPhase.Type, span, "match arms must have the same result type")
+}
+
+fn check_scalar_pattern<region r>(read context: Context<region r>, mut body: Body,
+    id: NodeId, scalar: Scalar): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    let pattern = node(parsed, id)
+    if pattern.kind.is(NodeKind.PatternOr) {
+        for position in pattern.children.begin..pattern.children.end {
+            try check_scalar_pattern(context, mut body, parsed.children[position as usize], scalar)
+        }
+        return
+    }
+    if pattern.kind.is(NodeKind.PatternWildcard) || pattern.kind.is(NodeKind.Name) { return }
+    if !pattern.kind.is(NodeKind.PatternLiteral) { throw unsupported(pattern.span) }
+    let token = parsed.tokens[(pattern.tokens.end - 1u32) as usize]
+    let spelling = read context.source.bytes.as_slice()[token.span.begin as usize..token.span.end as usize]
+    let bits = if token.kind.is(Kind.Byte) || token.kind.is(Kind.Character) {
+        let byte = token.kind.is(Kind.Byte)
+        if !scalar.is(if byte { Scalar.U8 } else { Scalar.Char }) {
+            throw CheckError(CheckPhase.Type, pattern.span, "literal pattern type does not match the scrutinee")
+        }
+        var diagnostics = Diagnostics()
+        let present(value) = character_value(spelling, byte, token.span, mut diagnostics) else { throw unsupported(pattern.span) }
+        value as u128
+    } else if token.kind.is(Kind.Integer) && scalar.integer_width() != 0u32 {
+        let (suffix, magnitude) = try integer(spelling, token.span)
+        let negative = pattern.tokens.end - pattern.tokens.begin == 2u32
+        let mask = scalar.integer_mask()
+        let limit = if scalar.is_signed() { (mask >> 1u32) + (negative as u128) } else { mask }
+        let mismatched_suffix = if let present(declared) = suffix { !declared.is(scalar) } else { false }
+        if mismatched_suffix || (negative && !scalar.is_signed()) || magnitude > limit {
+            throw CheckError(CheckPhase.Type, pattern.span, "integer pattern does not fit the scrutinee type")
+        }
+        if negative { 0u128.wrapping_sub(magnitude) & mask } else { magnitude }
+    } else if scalar.is(Scalar.Bool) && (spelling == b"true" || spelling == b"false") {
+        (spelling == b"true") as u128
+    } else { throw unsupported(pattern.span) }
+    body.record(id, Fact(present(ValueType.Concrete(scalar)), none, present(bits)))
 }
 
 internal fn check_match<region r>(read context: Context<region r>, mut body: Body, id: NodeId, item: SyntaxNode,
@@ -1028,6 +1097,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         for position in (item.children.begin + 1u32)..item.children.end {
             let arm = node(parsed, parsed.children[position as usize])
             if arm.children.end - arm.children.begin != 2u32 { throw unsupported(arm.span) }
+            try check_scalar_pattern(context, mut body, child(parsed, arm, 0u32), sc)
             let branch = child(parsed, arm, 1u32)
             let arm_expected = if expected.is_present() { expected }
                 else if tuple_has_placeholder(context, result) { none }

@@ -91,6 +91,14 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
     append_terminator_edge_derefs(mut out, program, signature, block, block_id, base)
     match read block.terminator {
         Terminator.Abort => out.push_str("  call void @llvm.trap()\n  unreachable\n"),
+        Terminator.Panic(message) => {
+            let view = value_at(block, block_id, base, message)
+            append_format(mut out, f"  %panic.message.{block_id} = extractvalue {{ ptr, i64 }} ")
+            append_value(mut out, view)
+            append_format(mut out, f", 0\n  %panic.length.{block_id} = extractvalue {{ ptr, i64 }} ")
+            append_value(mut out, view)
+            append_format(mut out, f", 1\n  call void @mettle_rt_panic_message(ptr %panic.message.{block_id}, i64 %panic.length.{block_id}, ptr null, i64 0, i64 0, i64 0)\n  unreachable\n")
+        },
         Terminator.CallNever(target, arguments, variadic, span) => {
             try append_call(mut out, program, signature, block, block_id, base, target, arguments, none, span, tracking, mut callers, variadic: variadic)
             out.push_str("  unreachable\n")

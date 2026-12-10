@@ -6,6 +6,7 @@ import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, ProductId, Sc
 import mettle_types.TypeIdentity;
 import super.super.{ Binding, Body, CheckError, CheckPhase, Context, Fact, GenericArgument, NominalType, SourceFile, ValueType,
     byte_input_source, child, has_byte_tail, name, node, require_type, scalar_type, unsupported };
+import super.super.types.type_resolution.copy_payload_from_pointee;
 import super.super.types.nominal_types.{ annotation_nominal, atomic_scalar, product_pointee };
 import super.super.declaration.declaration_syntax.generic_parameter;
 import super.super.generics.generic_bodies.{ generic_type_argument, require_call_safety };
@@ -222,8 +223,8 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
             let ident_val = *ident
             match ident_val {
                 TypeIdentity.Named(pt) => present(pt),
-                TypeIdentity.Optional(pt) => present(pt),
-                TypeIdentity.Pointer(_, pt) => present(pt),
+                TypeIdentity.Optional(pt) => present(Pointee.from_optional(try copy_payload_from_pointee(pt, inner.span))),
+                TypeIdentity.Pointer(_, _) => present(Pointee.Scalar(Scalar.Usize)),
                 TypeIdentity.Slice(pt) => present(pt),
                 _ => present(Pointee.Scalar(Scalar.U8))
             }
@@ -236,7 +237,8 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
             let resolved_arg = try generic_call_argument(context, inner)
             match resolved_arg {
                 GenericArgument.Named(pt) => present(pt),
-                GenericArgument.Optional(pt) => present(pt),
+                GenericArgument.Optional(pt) => present(Pointee.from_optional(try copy_payload_from_pointee(pt, inner.span))),
+                GenericArgument.Pointer(_, _) => present(Pointee.Scalar(Scalar.Usize)),
                 GenericArgument.Slice(pt) => present(pt),
                 _ => present(Pointee.Scalar(Scalar.U8))
             }
@@ -253,9 +255,186 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
     else { present(ValueType.Concrete(pointer.scalar().or_panic())) }
 }
 
+fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
+    path: SyntaxNode, arguments: SyntaxNode, scope: usize?, reachable: bool,
+    expected: ValueType?, byte_view: bool): bool throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let is_ptr_write = try intrinsic_path(context, body, path, b"write", scope, b"ptr")
+    let is_ptr_read = (try intrinsic_path(context, body, path, b"read", scope, b"ptr")) ||
+        (try intrinsic_path(context, body, path, b"read_volatile", scope, b"ptr"))
+    let is_ptr_replace = try intrinsic_path(context, body, path, b"replace", scope, b"ptr")
+    let is_ptr_swap = try intrinsic_path(context, body, path, b"swap", scope, b"ptr")
+    let is_ptr_copy_ov = try intrinsic_path(context, body, path, b"copy", scope, b"ptr")
+    let is_ptr_copy_no = try intrinsic_path(context, body, path, b"copy_nonoverlapping", scope, b"ptr")
+    let is_ptr_write_bytes = try intrinsic_path(context, body, path, b"write_bytes", scope, b"ptr")
+    let is_ptr_drop = try intrinsic_path(context, body, path, b"drop_in_place", scope, b"ptr")
+    let is_mem_forget = try intrinsic_path(context, body, path, b"forget", scope, b"mem")
+    let is_mem_drop = try intrinsic_path(context, body, path, b"drop", scope, b"mem")
+    let member = node(parsed, child(parsed, path, 1u32)).span
+    let spelling = read bytes[member.begin as usize..member.end as usize]
+    let writable_slice = spelling == b"from_raw_parts_mut"
+    let is_from_raw = (try intrinsic_path(context, body, path, b"from_raw_parts", scope, b"slice")) ||
+        (try intrinsic_path(context, body, path, b"from_raw_parts_mut", scope, b"slice")) ||
+        {
+            if (spelling == b"from_raw_parts" || writable_slice),
+                let present(core_root) = context.libraries.get(b"core".to_vec()),
+                let present(slice_mod) = declared_module(context.sources, *core_root, b"slice".to_vec()),
+                let success(m_idx) = capture module_target(context, body, node(parsed, child(parsed, path, 0u32)), path.span) {
+                m_idx == slice_mod.index
+            } else { false }
+        }
+    if is_ptr_write && arguments.children.end - arguments.children.begin == 2u32 {
+        let p_id = child(parsed, arguments, 0u32)
+        let v_id = child(parsed, arguments, 1u32)
+        let pv = try expression(context, mut body, p_id, reachable, false, false, none, false, false, true)
+        let vv = try expression(context, mut body, v_id, reachable && pv.is_present(), false, false, none, false, false, true)
+        let res = if vv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+        body.record(id, Fact(res, present(Binding.Ext(6u8, 0u8, p_id, v_id, NodeId(0u32))), none))
+        return true
+    }
+    if (is_ptr_copy_ov || is_ptr_copy_no) && arguments.children.end - arguments.children.begin == 3u32 {
+        let s_id = child(parsed, arguments, 0u32)
+        let d_id = child(parsed, arguments, 1u32)
+        let c_id = child(parsed, arguments, 2u32)
+        let sv = try expression(context, mut body, s_id, reachable, false, false, none, false, false, true)
+        let dv = try expression(context, mut body, d_id, reachable && sv.is_present(), false, false, none, false, false, true)
+        let cv = try expression(context, mut body, c_id, reachable && dv.is_present(), false, false, present(ValueType.Concrete(Scalar.Usize)))
+        let res = if cv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+        body.record(id, Fact(res, present(Binding.Ext(7u8, is_ptr_copy_ov as u8, s_id, d_id, c_id)), none))
+        return true
+    }
+    if is_ptr_drop && arguments.children.end - arguments.children.begin == 1u32 {
+        let p_id = child(parsed, arguments, 0u32)
+        let pv = try expression(context, mut body, p_id, reachable, false, false, none, false, false, true)
+        let res = if pv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+        body.record(id, Fact(res, present(Binding.Ext(19u8, 0u8, p_id, NodeId(0u32), NodeId(0u32))), none))
+        return true
+    }
+    if is_ptr_write_bytes && arguments.children.end - arguments.children.begin == 3u32 {
+        let d_id = child(parsed, arguments, 0u32)
+        let v_id = child(parsed, arguments, 1u32)
+        let c_id = child(parsed, arguments, 2u32)
+        let dv = try expression(context, mut body, d_id, reachable, false, false, none, false, false, true)
+        let vv = try expression(context, mut body, v_id, reachable && dv.is_present(), false, false, present(ValueType.Concrete(Scalar.U8)))
+        let cv = try expression(context, mut body, c_id, reachable && vv.is_present(), false, false, present(ValueType.Concrete(Scalar.Usize)))
+        let res = if cv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+        body.record(id, Fact(res, present(Binding.Ext(7u8, 2u8, d_id, v_id, c_id)), none))
+        return true
+    }
+    if is_mem_forget && arguments.children.end - arguments.children.begin == 1u32 {
+        let a0 = child(parsed, arguments, 0u32)
+        let av = try expression(context, mut body, a0, reachable, false, false, none, false, false, true)
+        let res = if av.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+        body.record(id, Fact(res, present(Binding.Ext(20u8, 1u8, a0, NodeId(0u32), NodeId(0u32))), none))
+        return true
+    }
+    if is_mem_drop && arguments.children.end - arguments.children.begin == 1u32 {
+        let a0 = child(parsed, arguments, 0u32)
+        let av = try expression(context, mut body, a0, reachable, false, false, none, false, false, true)
+        let res = if av.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+        body.record(id, Fact(res, present(Binding.Ext(20u8, 2u8, a0, NodeId(0u32), NodeId(0u32))), none))
+        return true
+    }
+    if is_ptr_swap && arguments.children.end - arguments.children.begin == 2u32 {
+        let a_id = child(parsed, arguments, 0u32)
+        let b_id = child(parsed, arguments, 1u32)
+        let av = try expression(context, mut body, a_id, reachable, false, false, none, false, false, true)
+        let bv = try expression(context, mut body, b_id, reachable && av.is_present(), false, false, none, false, false, true)
+        let res = if bv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+        body.record(id, Fact(res, present(Binding.Ext(40u8, 0u8, a_id, b_id, NodeId(0u32))), none))
+        return true
+    }
+    if is_ptr_drop || is_mem_forget {
+        var completes = true
+        for ai in arguments.children.begin..arguments.children.end {
+            let av = try expression(context, mut body, parsed.children[ai as usize], reachable && completes, false, false, none, false, false, true)
+            completes = completes && av.is_present()
+        }
+        let res = if completes { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+        body.record(id, Fact(res, present(Binding.Ext(20u8, 0u8, NodeId(0u32), NodeId(0u32), NodeId(0u32))), none))
+        return true
+    }
+    if is_ptr_replace && arguments.children.end - arguments.children.begin == 2u32 {
+        let p_id = child(parsed, arguments, 0u32)
+        let v_id = child(parsed, arguments, 1u32)
+        let p_val = try expression(context, mut body, p_id, reachable, false, false, none, false, false, true)
+        let v_val = try expression(context, mut body, v_id, reachable && p_val.is_present(), false, false, none, false, false, true)
+        let res = if v_val.is_present() { v_val } else { none }
+        body.record(id, Fact(res, present(Binding.Ext(30u8, 0u8, p_id, v_id, NodeId(0u32))), none))
+        return true
+    }
+    if is_from_raw && arguments.children.end - arguments.children.begin == 2u32 {
+        try require_call_safety(true, body.unsafe_context, path.span)
+        let p_id = child(parsed, arguments, 0u32)
+        let l_id = child(parsed, arguments, 1u32)
+        let p_val = try expression(context, mut body, p_id, reachable)
+        let l_val = try expression(context, mut body, l_id, reachable && p_val.is_present())
+        let res = if !l_val.is_present() { none }
+            else if writable_slice, let present(ValueType.Pointer(pointer)) = p_val,
+                let Pointee.Scalar(Scalar.U8) = pointer.pointee {
+                if let PointerAccess.Read = pointer.access {
+                    throw CheckError(CheckPhase.Type, node(parsed, p_id).span, "mutable slice requires a mutable pointer")
+                }
+                present(ValueType.MutableBytes(SliceBacking.Anonymous))
+            }
+            else if byte_view { present(ValueType.BorrowedBytes) }
+            else if let present(ValueType.ByteSlicePointer(acc)) = expected { present(ValueType.ByteSlicePointer(acc)) }
+            else if let present(exp) = expected, exp.is_bytes() { present(ValueType.BorrowedBytes) }
+            else if let present(exp) = expected, let present((se, _)) = exp.slice() {
+                present(ValueType.from_data(SliceBacking.Anonymous.view(se)))
+            } else if let present(ValueType.Pointer(pt)) = p_val, let present(se) = SliceElement.from_pointee(pt.pointee) {
+                present(ValueType.from_data(SliceBacking.Anonymous.view(se)))
+            } else { present(ValueType.BorrowedBytes) }
+        body.record(id, Fact(res, present(Binding.Ext(8u8, 0u8, p_id, l_id, NodeId(0u32))), none))
+        return true
+    }
+    if is_ptr_read && arguments.children.end - arguments.children.begin == 1u32 {
+        let arg_id = child(parsed, arguments, 0u32)
+        let av = try expression(context, mut body, arg_id, reachable, false, false, none, false, false, true)
+        let res = match av {
+            present(ValueType.DoublePointer(_, inner)) => present(ValueType.Pointer(inner)),
+            present(ValueType.Pointer(thin)) => present(match thin.pointee {
+                Pointee.Scalar(s) => ValueType.Concrete(s),
+                Pointee.Product(p) => ValueType.Product(p),
+                Pointee.Enumeration(e) => ValueType.Enumeration(e),
+                other => ValueType.from_data(other.value_type())
+            }),
+            other => other
+        }
+        body.record(id, Fact(res, present(Binding.Ext(5u8, 0u8, arg_id, NodeId(0u32), NodeId(0u32))), none))
+        return true
+    }
+    false
+}
+
 internal fn byte_pointer_intrinsic<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
     callee: SyntaxNode, path: SyntaxNode, arguments: SyntaxNode, reachable: bool,
     expected: ValueType? = none, byte_view: bool = false): bool throws CheckError {
+    let parsed = read context.source.syntax
+    let member = if path.kind.is(NodeKind.Field) { node(parsed, child(parsed, path, 1u32)).span } else { path.span }
+    let bytes = context.source.bytes.as_slice()
+    let quoted = path.kind.is(NodeKind.Field) && member.end - member.begin >= 2u32 &&
+        bytes[member.begin as usize] == b'`' && bytes[(member.end - 1u32) as usize] == b'`'
+    let trim = quoted as usize
+    let spelling = read bytes[(member.begin as usize + trim)..(member.end as usize - trim)]
+    if path.kind.is(NodeKind.Field) {
+        if spelling != b"from_ref" && spelling != b"from_mut" && spelling != b"replace" && spelling != b"transmute" &&
+            spelling != b"without_provenance" && spelling != b"without_provenance_mut" && spelling != b"write" &&
+            spelling != b"read" && spelling != b"read_volatile" && spelling != b"swap" && spelling != b"copy" &&
+            spelling != b"copy_nonoverlapping" && spelling != b"write_bytes" && spelling != b"drop_in_place" &&
+            spelling != b"forget" && spelling != b"drop" && spelling != b"from_raw_parts" &&
+            spelling != b"from_raw_parts_mut" { return false }
+    } else if !callee.kind.is(NodeKind.Name) ||
+        (spelling != b"min" && spelling != b"max" && spelling != b"slice_ptr" && spelling != b"slice_ptr_mut") {
+        return false
+    }
+    try check_byte_pointer_intrinsic(context, mut body, id, callee, path, arguments, reachable, expected, byte_view)
+}
+
+fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
+    callee: SyntaxNode, path: SyntaxNode, arguments: SyntaxNode, reachable: bool,
+    expected: ValueType?, byte_view: bool): bool throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let scope = macro_reference_scope(context.source, path.span.begin)
@@ -330,141 +509,9 @@ internal fn byte_pointer_intrinsic<region r>(read context: Context<region r>, mu
             return true
         }
     }
-    if callee.kind.is(NodeKind.Field) {
-        let is_ptr_write = try intrinsic_path(context, body, path, b"write", scope, b"ptr")
-        let is_ptr_read = (try intrinsic_path(context, body, path, b"read", scope, b"ptr")) ||
-            (try intrinsic_path(context, body, path, b"read_volatile", scope, b"ptr"))
-        let is_ptr_replace = try intrinsic_path(context, body, path, b"replace", scope, b"ptr")
-        let is_ptr_swap = try intrinsic_path(context, body, path, b"swap", scope, b"ptr")
-        let is_ptr_copy_ov = try intrinsic_path(context, body, path, b"copy", scope, b"ptr")
-        let is_ptr_copy_no = try intrinsic_path(context, body, path, b"copy_nonoverlapping", scope, b"ptr")
-        let is_ptr_write_bytes = try intrinsic_path(context, body, path, b"write_bytes", scope, b"ptr")
-        let is_ptr_drop = try intrinsic_path(context, body, path, b"drop_in_place", scope, b"ptr")
-        let is_mem_forget = try intrinsic_path(context, body, path, b"forget", scope, b"mem")
-        let is_mem_drop = try intrinsic_path(context, body, path, b"drop", scope, b"mem")
-        let member = node(parsed, child(parsed, path, 1u32)).span
-        let spelling = read bytes[member.begin as usize..member.end as usize]
-        let writable_slice = spelling == b"from_raw_parts_mut"
-        let is_from_raw = (try intrinsic_path(context, body, path, b"from_raw_parts", scope, b"slice")) ||
-            (try intrinsic_path(context, body, path, b"from_raw_parts_mut", scope, b"slice")) ||
-            {
-                if (spelling == b"from_raw_parts" || writable_slice),
-                    let present(core_root) = context.libraries.get(b"core".to_vec()),
-                    let present(slice_mod) = declared_module(context.sources, *core_root, b"slice".to_vec()),
-                    let success(m_idx) = capture module_target(context, body, node(parsed, child(parsed, path, 0u32)), path.span) {
-                    m_idx == slice_mod.index
-                } else { false }
-            }
-        if is_ptr_write && arguments.children.end - arguments.children.begin == 2u32 {
-            let p_id = child(parsed, arguments, 0u32)
-            let v_id = child(parsed, arguments, 1u32)
-            let pv = try expression(context, mut body, p_id, reachable, false, false, none, false, false, true)
-            let vv = try expression(context, mut body, v_id, reachable && pv.is_present(), false, false, none, false, false, true)
-            let res = if vv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
-            body.record(id, Fact(res, present(Binding.Ext(6u8, 0u8, p_id, v_id, NodeId(0u32))), none))
-            return true
-        }
-        if (is_ptr_copy_ov || is_ptr_copy_no) && arguments.children.end - arguments.children.begin == 3u32 {
-            let s_id = child(parsed, arguments, 0u32)
-            let d_id = child(parsed, arguments, 1u32)
-            let c_id = child(parsed, arguments, 2u32)
-            let sv = try expression(context, mut body, s_id, reachable, false, false, none, false, false, true)
-            let dv = try expression(context, mut body, d_id, reachable && sv.is_present(), false, false, none, false, false, true)
-            let cv = try expression(context, mut body, c_id, reachable && dv.is_present(), false, false, present(ValueType.Concrete(Scalar.Usize)))
-            let res = if cv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
-            body.record(id, Fact(res, present(Binding.Ext(7u8, is_ptr_copy_ov as u8, s_id, d_id, c_id)), none))
-            return true
-        }
-        if is_ptr_drop && arguments.children.end - arguments.children.begin == 1u32 {
-            let p_id = child(parsed, arguments, 0u32)
-            let pv = try expression(context, mut body, p_id, reachable, false, false, none, false, false, true)
-            let res = if pv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
-            body.record(id, Fact(res, present(Binding.Ext(19u8, 0u8, p_id, NodeId(0u32), NodeId(0u32))), none))
-            return true
-        }
-        if is_ptr_write_bytes && arguments.children.end - arguments.children.begin == 3u32 {
-            let d_id = child(parsed, arguments, 0u32)
-            let v_id = child(parsed, arguments, 1u32)
-            let c_id = child(parsed, arguments, 2u32)
-            let dv = try expression(context, mut body, d_id, reachable, false, false, none, false, false, true)
-            let vv = try expression(context, mut body, v_id, reachable && dv.is_present(), false, false, present(ValueType.Concrete(Scalar.U8)))
-            let cv = try expression(context, mut body, c_id, reachable && vv.is_present(), false, false, present(ValueType.Concrete(Scalar.Usize)))
-            let res = if cv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
-            body.record(id, Fact(res, present(Binding.Ext(7u8, 2u8, d_id, v_id, c_id)), none))
-            return true
-        }
-        if is_mem_forget && arguments.children.end - arguments.children.begin == 1u32 {
-            let a0 = child(parsed, arguments, 0u32)
-            let av = try expression(context, mut body, a0, reachable, false, false, none, false, false, true)
-            let res = if av.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
-            body.record(id, Fact(res, present(Binding.Ext(20u8, 1u8, a0, NodeId(0u32), NodeId(0u32))), none))
-            return true
-        }
-        if is_mem_drop && arguments.children.end - arguments.children.begin == 1u32 {
-            let a0 = child(parsed, arguments, 0u32)
-            let av = try expression(context, mut body, a0, reachable, false, false, none, false, false, true)
-            let res = if av.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
-            body.record(id, Fact(res, present(Binding.Ext(20u8, 2u8, a0, NodeId(0u32), NodeId(0u32))), none))
-            return true
-        }
-        if is_ptr_swap || is_ptr_drop || is_mem_forget {
-            var completes = true
-            for ai in arguments.children.begin..arguments.children.end {
-                let av = try expression(context, mut body, parsed.children[ai as usize], reachable && completes, false, false, none, false, false, true)
-                completes = completes && av.is_present()
-            }
-            let res = if completes { present(ValueType.Concrete(Scalar.Unit)) } else { none }
-            body.record(id, Fact(res, present(Binding.Ext(20u8, 0u8, NodeId(0u32), NodeId(0u32), NodeId(0u32))), none))
-            return true
-        }
-        if is_ptr_replace && arguments.children.end - arguments.children.begin == 2u32 {
-            let p_id = child(parsed, arguments, 0u32)
-            let v_id = child(parsed, arguments, 1u32)
-            let p_val = try expression(context, mut body, p_id, reachable, false, false, none, false, false, true)
-            let v_val = try expression(context, mut body, v_id, reachable && p_val.is_present(), false, false, none, false, false, true)
-            let res = if v_val.is_present() { v_val } else { none }
-            body.record(id, Fact(res, present(Binding.Ext(30u8, 0u8, p_id, v_id, NodeId(0u32))), none))
-            return true
-        }
-        if is_from_raw && arguments.children.end - arguments.children.begin == 2u32 {
-            try require_call_safety(true, body.unsafe_context, path.span)
-            let p_id = child(parsed, arguments, 0u32)
-            let l_id = child(parsed, arguments, 1u32)
-            let p_val = try expression(context, mut body, p_id, reachable)
-            let l_val = try expression(context, mut body, l_id, reachable && p_val.is_present())
-            let res = if !l_val.is_present() { none }
-                else if writable_slice, let present(ValueType.Pointer(pointer)) = p_val,
-                    let Pointee.Scalar(Scalar.U8) = pointer.pointee {
-                    if let PointerAccess.Read = pointer.access {
-                        throw CheckError(CheckPhase.Type, node(parsed, p_id).span, "mutable slice requires a mutable pointer")
-                    }
-                    present(ValueType.MutableBytes(SliceBacking.Anonymous))
-                }
-                else if byte_view { present(ValueType.BorrowedBytes) }
-                else if let present(ValueType.ByteSlicePointer(acc)) = expected { present(ValueType.ByteSlicePointer(acc)) }
-                else if let present(exp) = expected, exp.is_bytes() { present(ValueType.BorrowedBytes) }
-                else if let present(exp) = expected, let present((se, _)) = exp.slice() {
-                    present(ValueType.from_data(SliceBacking.Anonymous.view(se)))
-                } else if let present(ValueType.Pointer(pt)) = p_val, let present(se) = SliceElement.from_pointee(pt.pointee) {
-                    present(ValueType.from_data(SliceBacking.Anonymous.view(se)))
-                } else { present(ValueType.BorrowedBytes) }
-            body.record(id, Fact(res, present(Binding.Ext(8u8, 0u8, p_id, l_id, NodeId(0u32))), none))
-            return true
-        }
-        if is_ptr_read && arguments.children.end - arguments.children.begin == 1u32 {
-            let arg_id = child(parsed, arguments, 0u32)
-            let av = try expression(context, mut body, arg_id, reachable, false, false, none, false, false, true)
-            let res = match av {
-                present(ValueType.Pointer(thin)) => present(match thin.pointee {
-                    Pointee.Scalar(s) => ValueType.Concrete(s),
-                    Pointee.Product(p) => ValueType.Product(p),
-                    Pointee.Enumeration(e) => ValueType.Enumeration(e)
-                }),
-                other => other
-            }
-            body.record(id, Fact(res, present(Binding.Ext(5u8, 0u8, arg_id, NodeId(0u32), NodeId(0u32))), none))
-            return true
-        }
+    if callee.kind.is(NodeKind.Field) &&
+        (try pointer_module_call(context, mut body, id, path, arguments, scope, reachable, expected, byte_view)) {
+        return true
     }
     if callee.kind.is(NodeKind.Name) && arguments.children.end - arguments.children.begin == 2u32 {
         let csp = read bytes[callee.span.begin as usize..callee.span.end as usize]
@@ -547,19 +594,20 @@ internal fn byte_pointer_intrinsic<region r>(read context: Context<region r>, mu
             let Pointee.Product(product) = target_pt else { throw unsupported(pointer.span) }
             let parts = read context.layouts[product.module_index][product.index]
             if !parts.value_eligible || parts.fields.len() != 2usize { throw unsupported(pointer.span) }
-            let FieldType.ThinPointer(PointerAccess.Read | PointerAccess.Mut, Pointee.Scalar(Scalar.U8)) = parts.fields[0usize].field_type else {
+            let FieldType.ThinPointer(access, Pointee.Scalar(Scalar.U8)) = parts.fields[0usize].field_type else {
                 throw unsupported(pointer.span)
             }
             let FieldType.Scalar(Scalar.Usize) = parts.fields[1usize].field_type else { throw unsupported(pointer.span) }
             let value = try expression(context, mut body, operand, reachable)
-            let (result, bind) = match value {
-                present(ValueType.RawBytePointer(none, _)) => (present(ValueType.Product(product)), present(Binding.ByteParts(operand, product))),
-                present(ValueType.ByteSlicePointer(_) | ValueType.MutableBytes(_) | ValueType.BorrowedBytes | ValueType.StaticBytes) =>
-                    (present(ValueType.Product(product)), present(Binding.Ext(3u8, 0u8, operand, NodeId(0u32), NodeId(0u32)))),
-                none => (none, present(Binding.ByteParts(operand, product))),
-                _ => { throw unsupported(node(parsed, operand).span) }
+            let valid = match (access, value) {
+                (_, none) => true,
+                (PointerAccess.Mut, present(ValueType.ByteSlicePointer(PointerAccess.Mut) | ValueType.MutableBytes(_))) => true,
+                (PointerAccess.Read, present(ValueType.RawBytePointer(none, _) | ValueType.ByteSlicePointer(_) | ValueType.MutableBytes(_) | ValueType.BorrowedBytes | ValueType.StaticBytes)) => true,
+                _ => false
             }
-            body.record(id, Fact(result, bind, none))
+            if !valid { throw unsupported(node(parsed, operand).span) }
+            let result = if value.is_present() { present(ValueType.Product(product)) } else { none }
+            body.record(id, Fact(result, present(Binding.ByteParts(operand, product)), none))
             return true
         }
         if !pointer.kind.is(NodeKind.TypePointer) || pointer.children.end - pointer.children.begin != 1u32 {

@@ -75,7 +75,7 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
 pub parent fn lower_async_constructor(read plan: CoroutinePlan, coro_id: ProductId, read signature: frontend.Function,
     read checked: List<CheckedModule>, span: Span): Function throws LoweringError {
     var builder = Builder(List<PendingBlock>(), 0usize, List<Value>(), List<LocalValue>(), List<usize?>(),
-        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), Set<usize>(), Map<usize, usize>(), none)
+        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), Set<usize>(), Map<usize, usize>(), List<usize>(), none)
     let _ = builder.add_block(List<DataType>(), span)
     var args = with_capacity<usize>(plan.fields.len())
     builder.emit(Operation.Integer(Scalar.I32, 0u128), Scalar.I32, span)

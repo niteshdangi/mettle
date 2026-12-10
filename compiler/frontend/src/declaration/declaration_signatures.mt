@@ -7,6 +7,7 @@ import super.super.interface_solving.interfaces
 import super.super.interface_solving.interface_signatures.{ resolve_interface_contracts, resolve_superinterfaces }
 import super.super.interface_solving.interface_conformance.{ InterfaceDefault, check_associated_bounds, implement_abstract_scalar, implement_typed_interface, materialize_interface_default, register_generic_implementations, register_nominal_implementations }
 import super.super.interface_solving.interface_defaults.{ check_abstract_interface_defaults, check_safe_typed_contracts }
+import super.super.generics.generic_bodies.dependent_product_parts
 
 fn register_constructor(read bytes: [u8], read parsed: Parsed, has_parent: bool, owner: usize, product: ProductId,
     id: NodeId, read layouts: List<List<ProductState>>, mut declarations: List<Declarations>): Unit throws CheckError {
@@ -22,6 +23,36 @@ fn register_constructor(read bytes: [u8], read parsed: Parsed, has_parent: bool,
     let _ = declarations[product.module_index].constructors.insert(product.index, target)
     declarations[owner].function_headers.push(take function)
     declarations[owner].parameters.push(take parameters)
+}
+
+internal fn register_product_destructor(read parsed: Parsed, mut declarations: List<Declarations>,
+    read layouts: List<List<ProductState>>, product: ProductId): Unit {
+    let owner = product.module_index
+    let header = read declarations[owner].products[product.index]
+    let present(destructor) = header.destructor else { return }
+    if !header.parameters.is_empty() || !owned_product_value(declarations, layouts, product) { return }
+    let body = child(parsed, node(parsed, destructor), 0u32)
+    let index = declarations[owner].functions.len()
+    var substitutions = Map<List<u8>, TypeIdentity>()
+    if let present(app) = header.application.as_view() {
+        let template = read declarations[app.origin.module_index].products[app.origin.index]
+        for pi in 0usize..template.parameters.len() {
+            let argument = app.arguments[pi]
+            let _ = substitutions.insert(template.parameters[pi].name.as_slice().to_vec(), argument)
+        }
+    }
+    let _ = substitutions.insert(b"Self".to_vec(), TypeIdentity.Named(Pointee.Product(product)))
+    let signature_index = index
+    let _ = declarations[owner].member_substitutions.insert(signature_index, take substitutions)
+    var bindings = Map<List<u8>, usize>()
+    let _ = bindings.insert(b"self".to_vec(), 0usize)
+    let parameter_owner = declarations[owner].parameters.len()
+    declarations[owner].parameter_owners.push(parameter_owner)
+    declarations[owner].parameters.push(take bindings)
+    declarations[owner].functions.push(Function(destructor, body, DataType.Scalar(Scalar.Unit),
+        alloc.vec.from_array([DataType.ProductPlace(product)]), false, 0usize,
+        InlineHint.Default, false, false, none, none, none, none, List<usize>()))
+    declarations[owner].products[product.index].destructor_function = present(FunctionId(owner, index))
 }
 
 internal fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<Declarations>,
@@ -78,8 +109,37 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 }
             }
         }
-        for index in 0usize..declarations[module_index].inherent_extensions.len() {
-            let extension = declarations[module_index].inherent_extensions[index]
+        var inherent = List<(ActiveItem, NodeId?)>()
+        for extension in declarations[module_index].inherent_extensions.as_slice() { inherent.push((extension, none)) }
+        for extension in declarations[module_index].generic_extensions.as_slice() {
+            let item = node(parsed, extension.id)
+            let offset = extension.offset
+            if !item.kind.is(NodeKind.Extension) || item.children.end - item.children.begin != offset + 3u32 { continue }
+            let binder = node(parsed, child(parsed, item, offset))
+            let target = node(parsed, child(parsed, item, offset + 1u32))
+            let members = node(parsed, child(parsed, item, offset + 2u32))
+            if !binder.kind.is(NodeKind.GenericParameters) || binder.children.end - binder.children.begin != 1u32 ||
+                !target.kind.is(NodeKind.TypeApply) || !members.kind.is(NodeKind.Members) { continue }
+            let base = node(parsed, child(parsed, target, 0u32))
+            let success(present(NominalType.Enumeration(id))) = capture annotation_nominal(sources, declarations,
+                mounts[package_index], libraries, module_index, base) else { continue }
+            let enumeration = read declarations[id.module_index].enumerations[id.index]
+            if !enumeration.parameters.is_empty() || enumeration.regions.len() != 1usize { continue }
+            let parameter = node(parsed, child(parsed, binder, 0u32))
+            let present(operation) = parameter.operation else { continue }
+            let marker = parsed.tokens[operation as usize].span
+            if read bytes[marker.begin as usize..marker.end as usize] != b"region" ||
+                parameter.children.end - parameter.children.begin != 1u32 { continue }
+            let parameter_id = child(parsed, parameter, 0u32)
+            let arguments = node(parsed, child(parsed, target, 1u32))
+            if arguments.children.end - arguments.children.begin != 1u32 { continue }
+            let argument = node(parsed, child(parsed, arguments, 0u32))
+            if !argument.kind.is(NodeKind.TypeRegionArgument) || argument.children.end - argument.children.begin != 1u32 ||
+                (try name(bytes, parsed, node(parsed, child(parsed, argument, 0u32)))) !=
+                (try name(bytes, parsed, node(parsed, parameter_id))) { continue }
+            inherent.push((ActiveItem(extension.id, offset + 1u32, extension.test_entry), present(parameter_id)))
+        }
+        for (extension, region_binder) in inherent.as_slice() {
             let item = node(parsed, extension.id)
             let annotation = node(parsed, child(parsed, item, extension.offset))
             if annotation.kind.is(NodeKind.TypeSlice) { continue }
@@ -129,7 +189,8 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                         }
                         InherentOwner.Enumeration(enumeration)
                     },
-                    Pointee.Scalar(scalar) => InherentOwner.Scalar(scalar)
+                    Pointee.Scalar(scalar) => InherentOwner.Scalar(scalar),
+                    _ => { throw unsupported(annotation.span) }
                 }
             }
             let (owner_module, owner_kind, owner_index) = owner.identity()
@@ -178,7 +239,9 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 if declarations[target_module].inherent_methods.insert(take key, target).is_present() {
                     throw CheckError(CheckPhase.Type, node(parsed, id).span, "overlapping inherent method declarations")
                 }
-                declarations[module_index].function_headers.push(take header)
+                var method_header = take header
+                if method_header.region_binder.is_none() { method_header.region_binder = region_binder }
+                declarations[module_index].function_headers.push(take method_header)
                 declarations[module_index].parameters.push(take parameters)
             }
         }
@@ -250,6 +313,11 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                             let annotation = node(parsed, id)
                             let resolved = if annotation.kind.is(NodeKind.TypeSlice) {
                                 GenericType.ByteSlicePointer(PointerAccess.Mut)
+                            } else if annotation.kind.is(NodeKind.TypeApply),
+                                let success(dependent) = capture dependent_product_type(sources, declarations, mounts, libraries, module_index, generic, annotation, false),
+                                let present((origin, slot)) = dependent_product_parts(dependent),
+                                declarations[origin.module_index].products[origin.index].parameters.len() == 1usize {
+                                GenericType.MutDependentProduct(origin, slot)
                             } else {
                                 match capture signature_type(sources, declarations, layouts,
                                     module_mounts, libraries, module_index, annotation, true, false, false, true) {
@@ -318,6 +386,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                                         },
                                         success(Pointee.Enumeration(id)) => GenericType.Enumeration(id),
                                         success(Pointee.Scalar(scalar)) => GenericType.Scalar(scalar),
+                                        success(_) => GenericType.Scalar(Scalar.Unit),
                                         failure(_) => GenericType.Scalar(Scalar.Unit)
                                     }
                                 }
@@ -537,7 +606,10 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                             if region_source.is_present() { throw unsupported(annotation.span) }
                             region_source = present(index)
                         }
-                        parameters.push(descriptor)
+                        if access == b"read", let DataType.RegionProduct(product, _) = descriptor,
+                            !declarations[product.module_index].products[product.index].copyable {
+                            parameters.push(DataType.ReadProductPlace(product))
+                        } else { parameters.push(descriptor) }
                         continue
                     }
                     if (access == b"read" || access == b"mut") && annotation.kind.is(NodeKind.TypeSources) &&
@@ -612,6 +684,27 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                         parameters.push(DataType.ReadProductPlace(id))
                         continue
                     }
+                    if access == b"read", annotation.kind.is(NodeKind.TypeApply),
+                        let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, module_mounts,
+                            libraries, module_index, none, annotation),
+                        layouts[id.module_index][id.index].read_eligible &&
+                        layouts[id.module_index][id.index].region_field.is_present() {
+                        let arguments = node(parsed, child(parsed, annotation, 1u32))
+                        if arguments.children.end - arguments.children.begin != 1u32 { throw unsupported(annotation.span) }
+                        let argument = node(parsed, child(parsed, arguments, 0u32))
+                        if !argument.kind.is(NodeKind.TypeRegionArgument) { throw unsupported(argument.span) }
+                        let origin = try name(bytes, parsed, node(parsed, child(parsed, argument, 0u32)))
+                        if origin.as_slice() != b"static" {
+                            let present(binder) = header.region_binder else {
+                                throw CheckError(CheckPhase.Region, argument.span, "unknown region or view source")
+                            }
+                            if origin.as_slice() != (try name(bytes, parsed, node(parsed, binder))).as_slice() {
+                                throw CheckError(CheckPhase.Region, argument.span, "unknown region or view source")
+                            }
+                        }
+                        parameters.push(DataType.ReadProductPlace(id))
+                        continue
+                    }
                 }
                 let mutable = if parameter.operation.is_present() {
                     if foreign || (access != b"mut" && access != b"take" && access != b"read") {
@@ -653,7 +746,13 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                         throw unsupported(annotation.span)
                     }
                     let place = if let present(place) = resolved.as_read_place() { place }
-                        else { resolved }
+                        else if let DataType.Optional(mettle_types.CopyPayload.Product(product)) = resolved,
+                            !declarations[product.module_index].products[product.index].copyable {
+                            DataType.Optional(mettle_types.CopyPayload.ReadProduct(product))
+                        } else if let DataType.Optional(mettle_types.CopyPayload.Enumeration(enumeration)) = resolved,
+                            !declarations[enumeration.module_index].enumerations[enumeration.index].copyable {
+                            DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(enumeration))
+                        } else { resolved }
                     parameters.push(place)
                 } else if mutable {
                     let place = if let present(place) = resolved.as_place() { place }
@@ -755,6 +854,22 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                     try region_product_type(sources, declarations, layouts, module_mounts, libraries, module_index,
                         annotation, header.region_binder, region_source)
                 }
+            } else if !foreign, let present(method) = header.method_receiver,
+                let InherentOwner.Text = method.owner, let interfaces.Receiver.Read = method.access {
+                let descriptor = try region_product_type(sources, declarations, layouts, module_mounts, libraries,
+                    module_index, annotation, none, none, false, true)
+                if let present(DataType.RegionProduct(_, SliceBacking.Parameter(_))) = descriptor {
+                    parameters[0usize] = DataType.NamedText(0usize)
+                }
+                descriptor
+            } else if !foreign, let present(method) = header.method_receiver,
+                let InherentOwner.Product(_) = method.owner, let interfaces.Receiver.Read = method.access {
+                let binder = if let present(receiver_type) = method.annotation, let present(binder_id) = header.region_binder,
+                    let receiver_annotation = node(parsed, receiver_type), receiver_annotation.kind.is(NodeKind.TypeSources),
+                    (try name(bytes, parsed, node(parsed, child(parsed, receiver_annotation, 1u32)))).as_slice() ==
+                    (try name(bytes, parsed, node(parsed, binder_id))).as_slice() { present(binder_id) } else { none }
+                try region_product_type(sources, declarations, layouts, module_mounts, libraries, module_index,
+                    annotation, binder, present(0usize), false, true)
             } else { none }
             let result = if let present(product) = header.constructor { DataType.ProductPlace(product) }
                 else if annotation.kind.is(NodeKind.Block) { DataType.Scalar(Scalar.Unit) }
@@ -973,43 +1088,13 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
             }
         }
         for index in first_implementation..parameters.len() { parameter_owners.push(index) }
-        for index in 0usize..declarations[module_index].products.len() {
-            let product = ProductId(module_index, index)
-            let header = read declarations[module_index].products[index]
-            let destructor_body = if let present(application) = header.application.as_view() {
-                application.destructor_body
-            } else if header.parameters.is_empty(), let present(destructor) = header.destructor {
-                present(child(parsed, node(parsed, destructor), 0u32))
-            } else { none }
-            if let present(body) = destructor_body, let present(destructor) = header.destructor {
-                if !owned_product_value(declarations, layouts, product) { continue }
-                let id = FunctionId(module_index, functions.len())
-                var bindings = Map<List<u8>, usize>()
-                let _ = bindings.insert(b"self".to_vec(), 0usize)
-                parameter_owners.push(parameters.len())
-                parameters.push(take bindings)
-                functions.push(Function(destructor, body, DataType.Scalar(Scalar.Unit),
-                    alloc.vec.from_array([DataType.ProductPlace(product)]), false, 0usize,
-                    InlineHint.Default, false, false, none, none, none, none, List<usize>()))
-                let dtor_idx = id.index
-                if let present(app) = declarations[module_index].products[index].application.as_view() {
-                    var subs = Map<List<u8>, TypeIdentity>()
-                    let origin = app.origin
-                    let template = read declarations[origin.module_index].products[origin.index]
-                    let n = if template.parameters.len() < app.arguments.len() { template.parameters.len() } else { app.arguments.len() }
-                    for pi in 0usize..n {
-                        let arg_copy = app.arguments[pi]
-                        let _ = subs.insert(template.parameters[pi].name.as_slice().to_vec(), arg_copy)
-                    }
-                    let _ = declarations[module_index].member_substitutions.insert(dtor_idx, take subs)
-                }
-                declarations[module_index].products[index].destructor_function = present(id)
-            }
-        }
         declarations[module_index].definition_ids = take definitions
         declarations[module_index].parameter_owners = take parameter_owners
         declarations[module_index].parameters = take parameters
         declarations[module_index].functions = take functions
+        for index in 0usize..declarations[module_index].products.len() {
+            register_product_destructor(parsed, mut declarations, layouts, ProductId(module_index, index))
+        }
     }
     for request in interface_defaults.as_slice() {
         match capture materialize_interface_default(sources, mut declarations, layouts, mounts, libraries, request) {

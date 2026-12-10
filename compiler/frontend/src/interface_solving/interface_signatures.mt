@@ -155,7 +155,7 @@ fn pointee_interface_type(pointee: Pointee, read layouts: List<List<ProductState
             else if read access == b"mut" { DataType.ProductPlace(product) }
             else { DataType.Product(product) }
         },
-        Pointee.Enumeration(id) => DataType.Enumeration(id)
+        _ => pointee.value_type()
     }
 }
 
@@ -207,10 +207,9 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
     if node_syntax.kind.is(NodeKind.TypeOptional) {
         var inner = node(source.syntax, child(source.syntax, node_syntax, 0u32))
         while inner.kind.is(NodeKind.TypeGroup) { inner = node(source.syntax, child(source.syntax, inner, 0u32)) }
-        if inner.kind.is(NodeKind.TypeSources) || inner.kind.is(NodeKind.TypeBorrow) || inner.kind.is(NodeKind.TypeErased) {
-            return DataType.ByteSlicePointer(PointerAccess.Read)
-        }
+        if inner.kind.is(NodeKind.TypeErased) { return DataType.ByteSlicePointer(PointerAccess.Read) }
         let resolved = try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, target, inner, b"", false, instance)
+        if let DataType.ReadByteProduct(id) = resolved { return DataType.Optional(mettle_types.CopyPayload.ReadProduct(id)) }
         if let present(payload) = resolved.copy_payload() { return DataType.Optional(payload) }
         return DataType.ByteSlicePointer(PointerAccess.Read)
     }
@@ -260,6 +259,9 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
         if (try name(source.bytes.as_slice(), source.syntax, head)).as_slice() == b"Self" {
             let assoc = try name(source.bytes.as_slice(), source.syntax, node(source.syntax, child(source.syntax, node_syntax, 1u32)))
             if let present((def, inst_idx)) = instance {
+                if let present(view) = declarations[def.module_index].interfaces.instance_associated_read(def.index, inst_idx, assoc) {
+                    return view
+                }
                 if let present(pointee) = declarations[def.module_index].interfaces.instance_associated(def.index, inst_idx, assoc) {
                     return pointee_interface_type(pointee, layouts, access)
                 }
@@ -267,9 +269,12 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
                     for edge in declarations[def.module_index].interfaces.parents(def.index) {
                         let parent = edge.contract
                         if let interfaces.Target.Product(p) = subject,
-                            let success(p_inst) = capture declarations[parent.module_index].interfaces.read_instance(parent.index, p, node_syntax.span),
-                            let present(pointee) = declarations[parent.module_index].interfaces.instance_associated(parent.index, p_inst, assoc) {
-                            return pointee_interface_type(pointee, layouts, access)
+                            let success(p_inst) = capture declarations[parent.module_index].interfaces.read_instance(parent.index, p, node_syntax.span) {
+                            let parent_table = read declarations[parent.module_index].interfaces
+                            if let present(view) = parent_table.instance_associated_read(parent.index, p_inst, assoc) { return view }
+                            if let present(pointee) = parent_table.instance_associated(parent.index, p_inst, assoc) {
+                                return pointee_interface_type(pointee, layouts, access)
+                            }
                         }
                     }
                 }
@@ -280,6 +285,9 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
     if node_syntax.kind.is(NodeKind.TypeProjection), let present((def, inst_idx)) = instance {
         let last_id = child(source.syntax, node_syntax, node_syntax.children.end - node_syntax.children.begin - 1u32)
         let assoc = try name(source.bytes.as_slice(), source.syntax, node(source.syntax, last_id))
+        if let present(view) = declarations[def.module_index].interfaces.instance_associated_read(def.index, inst_idx, assoc) {
+            return view
+        }
         if let present(pointee) = declarations[def.module_index].interfaces.instance_associated(def.index, inst_idx, assoc) {
             return pointee_interface_type(pointee, layouts, access)
         }
@@ -289,9 +297,12 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
                 if let success(p_inst) = capture declarations[parent.module_index].interfaces.read_instance(parent.index, match subject {
                     interfaces.Target.Product(p) => p,
                     _ => { continue }
-                }, node_syntax.span),
-                    let present(pointee) = declarations[parent.module_index].interfaces.instance_associated(parent.index, p_inst, assoc) {
-                    return pointee_interface_type(pointee, layouts, access)
+                }, node_syntax.span) {
+                    let parent_table = read declarations[parent.module_index].interfaces
+                    if let present(view) = parent_table.instance_associated_read(parent.index, p_inst, assoc) { return view }
+                    if let present(pointee) = parent_table.instance_associated(parent.index, p_inst, assoc) {
+                        return pointee_interface_type(pointee, layouts, access)
+                    }
                 }
             }
         }

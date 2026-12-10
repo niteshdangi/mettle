@@ -27,9 +27,21 @@ implementation starts; do not create empty packages. The native `frontend`
 entry owns the checked model, compilation state, and pass ordering. Its modules
 group declarations, resolution, types, body checking, generics, and interface
 solving. Signature resolution assembles callable contracts; interface checking
-validates conformance and default methods. `middle` separates lowering, analysis,
+validates conformance and default methods. Receiver checking branches before
+entering nominal or primitive method handling so recursive checks do not retain
+stack storage for unrelated method cases. `middle` separates lowering, analysis,
 cleanup, and instance work. The places module constructs storage places. Match
 lowering owns arm dispatch and shares nested pattern bindings with `let else`.
+Field moves on a diverging branch do not replace the storage of the same
+binding on the alternate branch.
+Nested owned optional patterns test the tag before transferring the payload,
+so a failed arm leaves the optional available to later arms.
+Direct `for` loops over readonly byte-slice `windows(width)` evaluate the
+slice and width once and yield overlapping borrowed subslices. Oversized
+windows yield nothing; a zero width panics. Storing the iterator is not
+supported by this lowering.
+Dependent owned call results require a concrete layout and a specialization of
+any declared destructor before they can enter lowering.
 Their APIs use typed IDs and compilation-owned stores,
 not mutable cross-package pointer graphs. CLI/editor share an in-memory pipeline;
 the driver injects filesystem, process, macro-host and numerical services.
@@ -37,8 +49,11 @@ LLVM handles and foreign calls remain inside the backend adapter.
 
 Within the Mettle IR package, the model owns `VerifiedProgram` and constructs
 it only after structural, layout and ownership verification succeeds. The
-verifier never admits IR after a failed check. The LLVM emitter consumes the
-verified program and separates instructions, terminators, call ABI, and cleanup. Native
+verifier never admits IR after a failed check. Lowering omits layout-only
+nominals that have no supported value or read representation; it does not
+promote a product merely because its individual fields can be encoded. The LLVM
+emitter consumes the verified program and separates instructions, terminators,
+call ABI, and cleanup. Native
 compiler unit tests live under each package's `tests/unit/` directory and are
 loaded only when that package's unit tests run.
 
@@ -281,19 +296,18 @@ annotations also receive nominal product identities for layout and signature
 checking. An explicit argument and an equivalent default produce the same
 identity. Substitution uses the template's defining scope for fields, bounds
 and defaults; bounds on concrete nominal products require the exact interface
-witness. For eligible owned specializations, a destructor that does not
-reference template parameters or `Self` is checked with a mutable receiver of the
-exact concrete type and registered with ordinary drop lowering. A generic
+witness. For eligible owned specializations, a destructor is checked with
+the substituted template arguments and a mutable receiver of the exact
+concrete `Self` type, then registered with ordinary drop lowering. A generic
 function can return a single-parameter dependent owner and construct it by
 its exact template name. A call may infer the owner's type argument from an
 exact nominal product pointer without changing its access or dropping the
-type argument's bounds. The application must already be interned with a
-checked destructor. A direct result or typed success transfers cleanup to the
+type argument's bounds. If the application is created during checking, the
+compiler registers its destructor once it has a concrete layout. A direct
+result or typed success transfers cleanup to the
 caller; failure does not initialize the success root. A `take` parameter may
 use the same unary application form and receives cleanup for the exact
-concrete owner. This does not materialize new applications or admit
-destructors that the compiler cannot check. General constructor inference
-and symbolic destructor bodies remain unsupported.
+concrete owner. General constructor inference remains unsupported.
 
 Native `core.cell.RefCell<T>` construction for supported sized payloads
 uses a compiler-interned, non-Copy product with a private `isize` counter
@@ -347,14 +361,22 @@ returning these borrowed views.
 Scalar fixed-array fields with literal extents participate in product layout,
 including the element alignment of a zero-length field. A borrowed product can
 project an array field as storage for indexing and call-scoped reborrows.
-The IR verifier disallows whole values of array-bearing aggregates, including
-through nested fields. Source construction of these products is not yet supported.
+The IR verifier permits whole-object transfers of plain array-bearing products
+and applies the same restrictions through nested fields. A product with borrowed
+fields or a destructor cannot use that transfer path.
 Products with unconstrained region parameters can lay out readonly slice fields
 that name one of those parameters. Each such field occupies a pointer and a
 length, regardless of the element or region argument. Layout queries may omit
 region arguments or supply `region static`. Eligible Copy products can carry
-one readonly byte or nominal Copy-product slice tied to a single named region.
-Construction, projection and subslicing preserve the pointee and backing.
+multiple readonly slices tied to one named region. The aggregate's backing
+must be valid for every slice. Readonly parameters can borrow non-Copy products
+made up of slices tied to that region. Projection and subslicing preserve
+the slice element type.
+Readonly `Text` fields tied to a named region carry the same backing as the
+containing product; they are not treated as static text.
+A regional product can store an exclusive view of a sized product borrowed
+from a mutable parameter. The source loan covers destruction of the holder.
+Projection through a shared view of the holder yields a shared place.
 A named result borrows from its declared slice or descriptor parameter; calls
 substitute the actual argument's backing. Only static backing can satisfy a
 static result.
@@ -447,9 +469,10 @@ can instead be captured as a stored `Outcome<T, E>` with the same private
 representation. Context-typed `success` and `failure` construct this value,
 and an exhaustive two-arm match supplies only the selected typed payload to
 its arm. Compound capture, nested outcomes, general payload patterns, outcome
-places, and `Never` as a stored payload remain unsupported. Hosted entry and
-C ABI cannot expose typed failure; `throws Never` and direct pointer or view
-payloads remain unsupported. Product eligibility is unchanged.
+places, and `Never` as a stored payload remain unsupported. Capturing a raw
+byte-slice pointer preserves its address, length, access mode, and unsafe
+dereference requirements. Hosted entry and C ABI cannot expose typed failure.
+`throws Never` remains unsupported.
 Native typed-generic functions check `throw` against the abstract error
 annotation before specialization. Direct instantiations with supported
 parameter and payload types carry the exact instantiated error type into
@@ -533,6 +556,9 @@ the bound's witness.
 Flat tuple results can use bare generic parameters as components when the
 specialization makes the tuple Copy, with the same structural identity as an
 equivalent nongeneric tuple annotation.
+Tuples with owned elements support readonly access when every field has a
+readable representation. Their structural layout retains each element's drop
+requirements.
 Concrete applied readonly witnesses distinguish positional nominal type
 identities as well as scalars. Explicit interface calls resolve the contract
 through normal imports and check borrowed arguments and associated results
@@ -600,11 +626,16 @@ local storage; repeats evaluate their operand once and fill with a loop.
 Whole-array copies use disjoint storage and a byte copy, not LLVM aggregate SSA.
 Array values do not cross IR block boundaries; indexed places preserve access
 mode and are produced only after a bounds check.
+Array literals of owned products or enums move each selected element into its
+iteration. An early exit drops the elements that have yet to be visited.
 For sized address-only products with scalar and fixed-array fields and no
 destructor or region field, IR can construct a place from one initialized
 operand of the exact type for each field. LLVM stores the scalar fields and
 copies the arrays into the product's stack slot without forming a whole product
-SSA value. A function without a receiver-borrow source can return such a place
+SSA value. Plain products made entirely of scalars, fixed arrays and other
+plain products also support whole-object transfers. This does not admit
+destructors, borrowed fields or tagged storage into the array-backed value path.
+A function without a receiver-borrow source can return such a place
 only by directly constructing it or by finishing field-wise construction. In
 either case LLVM writes into a fresh caller-provided result slot, never a
 returned callee stack address. The IR verifier checks that each field is
@@ -657,7 +688,10 @@ derive from their fields; a nominal opt-out for either marker blocks that proof
 transitively without creating a witness. Unsupported structural shapes do not
 silently satisfy the bound.
 Raw-pointer parameters and results can substitute a sized type argument or a
-byte slice while preserving access and exact pointee identity. A raw byte-slice
+byte slice while preserving access and exact pointee identity. Optional pointees
+retain their tag and payload layout for pointer arithmetic, copies, and drops.
+Borrowing an optional slice element checks the index before computing its
+address and retains the slice's borrow origin. A raw byte-slice
 pointer carries an address and length, not a language loan or the restricted
 byte-tail witness capability. Recovering a read view requires an unsafe context
 and valid initialized storage for the duration of use. This does not add general

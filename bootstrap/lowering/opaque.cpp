@@ -386,11 +386,11 @@ void erasedAdapters(ir::Program &program, TypeStore &types,
                            0,
                            {}};
       call.target = emit(std::move(witness), signature);
-      call.indirectType = signature;
       call.erasedDispatch = true;
       // As in direct erased dispatch, an access parameter without a declared
       // region is call-local and the implementation cannot retain it.
       const auto regionSignature = declaration.regionSignature;
+      call.indirectType = regionSignature;
       if (types.isFunctionPointer(regionSignature)) {
         const auto &regions = types.callable(regionSignature);
         for (std::size_t p = 0; p < regions.parameters.size() &&

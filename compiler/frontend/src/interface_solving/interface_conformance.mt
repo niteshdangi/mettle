@@ -5,6 +5,8 @@ import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, FieldType, Pointee, ProductId, Scalar, TypeIdentity }
 import super.super.{ ActiveItem, AssociatedEquality, AssociatedRequirement, CheckError, CheckPhase, Declarations, Enumeration, Function, FunctionId, NominalType, ProductState, SourceModule, annotation_nominal, atomic_scalar_field, child, declared_module, function_attributes, generic_type_argument, has_byte_tail, inside_module, name, node, nominal_bound, owned_product_value, parameter_annotation, product_pointee, read_product_type, signature_type, source_file, unsupported }
 import super.interfaces
+import super.super.{ ProductApplications, sourced_borrow }
+import super.super.generics.materialization.materialize_implementation_types
 import super.interface_signatures.{ consuming_associated_slot, family_method_error, typed_interface_signature }
 
 copy enum UnwindMarker { UnwindSafe, RefUnwindSafe }
@@ -99,6 +101,50 @@ internal fn interface_application(read sources: List<SourceModule>, read declara
     (bound, take supplied)
 }
 
+internal fn require_text_interface_proof(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, bound: interfaces.InterfaceId,
+    span: Span): Unit throws CheckError {
+    let package_index = sources[bound.module_index].package_index
+    for owner in 0usize..sources.len() {
+        if sources[owner].package_index != package_index { continue }
+        let source = source_file(sources, owner)
+        let parsed = read source.syntax
+        let bytes = source.bytes.as_slice()
+        let scope = read mounts[package_index]
+        for extension in declarations[owner].nominal_implementations.as_slice() {
+            let item = node(parsed, extension.id)
+            if item.kind.is(NodeKind.NegativeExtension) { continue }
+            let offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
+            let annotation = node(parsed, child(parsed, item, offset))
+            if !annotation.kind.is(NodeKind.TypeName) { continue }
+            if let success(present(NominalType.Text)) = capture annotation_nominal(sources, declarations,
+                scope, libraries, owner, annotation) {
+                let contract = node(parsed, child(parsed, item, offset + 1u32))
+                if contract.kind.is(NodeKind.TypeName),
+                    let success(found) = capture nominal_bound(sources, declarations, scope, libraries, owner, contract),
+                    found.module_index == bound.module_index && found.index == bound.index { return }
+            }
+        }
+    }
+    throw CheckError(CheckPhase.Type, span, "Text does not implement this interface")
+}
+
+fn require_implementation_owner(read sources: List<SourceModule>, read libraries: Map<List<u8>, usize>,
+    package_index: usize, owned_here: bool, contract_owner: usize, span: Span): Unit throws CheckError {
+    let contract_package = sources[contract_owner].package_index
+    if owned_here || contract_package == package_index { return }
+    var native_owner = false
+    var native_contract = false
+    for root in libraries {
+        let root_package = sources[root.value].package_index
+        native_owner = native_owner || root_package == package_index
+        native_contract = native_contract || root_package == contract_package
+    }
+    if !native_owner || !native_contract {
+        throw CheckError(CheckPhase.Type, span, "orphan interface implementation has no local owner")
+    }
+}
+
 internal fn register_nominal_implementations(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>): Unit throws CheckError {
@@ -171,7 +217,8 @@ internal fn register_nominal_implementations(read sources: List<SourceModule>, m
                         sources[product.module_index].package_index == package_index)
                 },
                 Pointee.Enumeration(id) => (interfaces.Target.Enumeration(id), none, false,
-                    sources[id.module_index].package_index == package_index)
+                    sources[id.module_index].package_index == package_index),
+                _ => { throw unsupported(annotation.span) }
             }
             let contract = node(parsed, child(parsed, item, offset + 1u32))
             if contract.kind.is(NodeKind.TypeName) && contract.children.end - contract.children.begin == 1u32 {
@@ -199,19 +246,7 @@ internal fn register_nominal_implementations(read sources: List<SourceModule>, m
             }
             let (bound, arguments) = try interface_application(sources, declarations, module_mounts, libraries, owner, contract)
             if unwind_marker(sources, declarations, libraries, bound).is_present() { throw unsupported(contract.span) }
-            let contract_package = sources[bound.module_index].package_index
-            if !owned_here && contract_package != package_index {
-                var native_owner = false
-                var native_contract = false
-                for root in libraries {
-                    let root_package = sources[root.value].package_index
-                    native_owner = native_owner || root_package == package_index
-                    native_contract = native_contract || root_package == contract_package
-                }
-                if !native_owner || !native_contract {
-                    throw CheckError(CheckPhase.Type, item.span, "orphan interface implementation has no local owner")
-                }
-            }
+            try require_implementation_owner(sources, libraries, package_index, owned_here, bound.module_index, item.span)
             let implementation = try declarations[bound.module_index].interfaces.register(bytes, parsed, extension,
                 target, bound.module_index, present((bound.index, take arguments)))
             let definition = implementation.definition
@@ -339,7 +374,8 @@ internal fn check_associated_bounds(read sources: List<SourceModule>, read decla
                 let target = match table.associated_type(implementation.index, requirement.slot) {
                     Pointee.Product(product) => interfaces.Target.Product(product),
                     Pointee.Scalar(scalar) => interfaces.Target.Scalar(scalar),
-                    Pointee.Enumeration(id) => interfaces.Target.Enumeration(id)
+                    Pointee.Enumeration(id) => interfaces.Target.Enumeration(id),
+                    _ => { throw unsupported(implementation.span) }
                 }
                 var equalities = Map<usize, Pointee>()
                 for equality in requirement.equalities {
@@ -383,7 +419,7 @@ fn abstract_scalar_signature(read sources: List<SourceModule>, read declarations
             Pointee.Scalar(Scalar.Never) => DataType.Scalar(Scalar.Never),
             Pointee.Scalar(scalar) => DataType.ReadScalarPlace(scalar),
             Pointee.Product(product) => read_product_type(product, layouts[product.module_index][product.index]),
-            Pointee.Enumeration(id) => DataType.Enumeration(id)
+            _ => argument.value_type()
         }
         parameters.push(param)
     }
@@ -627,6 +663,106 @@ internal copy type InterfaceDefault {
     instance: usize
     target: interfaces.Target
     declaration: NodeId
+}
+
+internal fn materialize_regional_witness(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    mut applications: ProductApplications,
+    contract: interfaces.InterfaceId, product: ProductId, span: Span): (usize, usize) throws CheckError {
+    var selected: (usize, ActiveItem, Span)? = none
+    for owner in 0usize..sources.len() {
+        if declarations[owner].generic_extensions.is_empty() { continue }
+        let source = source_file(sources, owner)
+        let parsed = read source.syntax
+        let bytes = source.bytes.as_slice()
+        let module_mounts = read mounts[sources[owner].package_index]
+        for extension in declarations[owner].generic_extensions.as_slice() {
+            let item = node(parsed, extension.id)
+            let offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
+            if !item.kind.is(NodeKind.Extension) || item.children.end - item.children.begin != offset + 4u32 { continue }
+            let target = node(parsed, child(parsed, item, offset + 1u32))
+            if !target.kind.is(NodeKind.TypeApply) { continue }
+            let head = node(parsed, child(parsed, target, 0u32))
+            if let success(present(NominalType.Product(found))) = capture annotation_nominal(sources, declarations,
+                module_mounts, libraries, owner, head), found.is(product) {} else { continue }
+            let annotation = node(parsed, child(parsed, item, offset + 2u32))
+            let success(present(NominalType.Interface(found))) = capture annotation_nominal(sources, declarations,
+                module_mounts, libraries, owner, annotation) else { continue }
+            if found.module_index != contract.module_index || found.index != contract.index { continue }
+            let binder = node(parsed, child(parsed, item, offset))
+            let arguments = node(parsed, child(parsed, target, 1u32))
+            if binder.children.end - binder.children.begin != 1u32 || arguments.children.end - arguments.children.begin != 1u32 { continue }
+            let input = node(parsed, child(parsed, binder, 0u32))
+            let argument = node(parsed, child(parsed, arguments, 0u32))
+            if !argument.kind.is(NodeKind.TypeRegionArgument) || argument.children.end - argument.children.begin != 1u32 { continue }
+            let present(operation) = input.operation else { continue }
+            let marker = parsed.tokens[operation as usize].span
+            if read bytes[marker.begin as usize..marker.end as usize] != b"region" || input.children.end - input.children.begin != 1u32 { continue }
+            let declaration = node(parsed, child(parsed, input, 0u32))
+            let supplied = node(parsed, child(parsed, argument, 0u32))
+            if read bytes[declaration.span.begin as usize..declaration.span.end as usize] !=
+                read bytes[supplied.span.begin as usize..supplied.span.end as usize] { continue }
+            if selected.is_present() { throw CheckError(CheckPhase.Type, item.span, "overlapping interface implementation") }
+            selected = present((owner, extension, declaration.span))
+        }
+    }
+    let present((owner, extension, binder)) = selected else {
+        throw CheckError(CheckPhase.Type, span, "type does not implement this interface")
+    }
+    let source = source_file(sources, owner)
+    let bytes = source.bytes.as_slice()
+    let region_name = read bytes[binder.begin as usize..binder.end as usize]
+    let item = node(source.syntax, extension.id)
+    let package_index = sources[owner].package_index
+    try require_implementation_owner(sources, libraries, package_index,
+        sources[product.module_index].package_index == package_index, contract.module_index, item.span)
+    let members = node(source.syntax, child(source.syntax, item, item.children.end - item.children.begin - 1u32))
+    try materialize_implementation_types(sources, mut declarations, mut layouts, mounts, libraries, mut applications, owner, members)
+    let target = interfaces.Target.Product(product)
+    let implementation = try declarations[contract.module_index].interfaces.register(source.bytes.as_slice(), source.syntax,
+        extension, target, contract.module_index, present((contract.index, List<Pointee>())), true)
+    for slot in 0usize..declarations[contract.module_index].interfaces.associated_count(contract.index) {
+        if let present(id) = declarations[contract.module_index].interfaces.deferred_associated_type(implementation.index, slot) {
+            let annotation = node(source.syntax, id)
+            if let present((pointee, lifetime)) = try sourced_borrow(bytes, source.syntax, annotation, b"read"),
+                let Pointee.Product(view) = try product_pointee(sources, declarations, mounts[package_index], libraries,
+                    owner, present(product), pointee) {
+                let spelling = read bytes[lifetime.span.begin as usize..lifetime.span.end as usize]
+                if spelling != region_name && spelling != b"static" {
+                    throw CheckError(CheckPhase.Region, lifetime.span, "unknown region or view source")
+                }
+                declarations[contract.module_index].interfaces.resolve_associated_read(implementation.index, slot, view)
+                continue
+            }
+            let ty = try product_pointee(sources, declarations, mounts[sources[owner].package_index], libraries,
+                owner, present(product), annotation)
+            declarations[contract.module_index].interfaces.resolve_associated_type(implementation.index, slot, ty)
+        }
+    }
+    let start = declarations[owner].functions.len()
+    let first_scope = declarations[owner].parameters.len()
+    var functions = core.mem.replace(mut declarations[owner].functions, List<Function>())
+    var scopes = core.mem.replace(mut declarations[owner].parameters, List<Map<List<u8>, usize>>())
+    var defaults = List<InterfaceDefault>()
+    let methods = {
+        let present(contracts) = declarations[contract.module_index].interfaces.typed_methods(contract.index) else { throw unsupported(span) }
+        try implement_typed_interface(sources, declarations, layouts, mounts, libraries, owner, implementation,
+            contracts, mut functions, mut scopes, mut defaults)
+    }
+    for index in start..functions.len() {
+        declarations[owner].parameter_owners.push(first_scope + index - start)
+        if let DataType.Optional(mettle_types.CopyPayload.ReadProduct(_)) = functions[index].result,
+            functions[index].parameters.len() == 1usize, functions[index].parameters[0usize].is(DataType.ProductPlace(product)) {
+            functions[index].result_source = present(0usize)
+        }
+    }
+    declarations[owner].functions = take functions
+    declarations[owner].parameters = take scopes
+    declarations[contract.module_index].interfaces.set_typed_methods(implementation, take methods)
+    for request in defaults.as_slice() {
+        try materialize_interface_default(sources, mut declarations, layouts, mounts, libraries, request)
+    }
+    (owner, start)
 }
 
 internal fn materialize_interface_default(read sources: List<SourceModule>, mut declarations: List<Declarations>,

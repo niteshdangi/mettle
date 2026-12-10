@@ -595,7 +595,8 @@ only for the active alternative; inactive representation bytes establish no owne
 value or destructor obligation. Origin propagation removes impossible payload
 storage on edges of an immediate tag test of uniquely resolved precise storage;
 independent aliases and SSA values retain their origins, and joins union the
-remaining possibilities. Default/native enum storage remains private.
+remaining possibilities. Default/native payload enums share storage across
+alternatives. Their tag and field offsets remain private.
 Explicit C, integer and transparent representations instead use their checked
 layout and physical C ABI; logical alternatives do not become stored tags in a
 transparent single-variant enum.

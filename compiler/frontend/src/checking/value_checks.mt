@@ -3,10 +3,11 @@ import alloc.vec.{ List, with_capacity }
 import core.text.Text
 import mettle_foundation.Diagnostics
 import mettle_syntax.{ Kind, NodeId, NodeKind, SyntaxNode, byte_string_length, character_value }
-import mettle_types.{ DataType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement, TypeIdentity }
-import super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, GenericArgument, Literal, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType, atomic_path, byte_slice_annotation, check_slice_range, checked_place, child, const_array_count, constant_target, constructor_field, enumeration, expression, field_value_base, finish_expression, floating_literal, function_target, generic_call_argument, generic_type_argument, has_generic_extension_member, integer, module_target, name, node, operator_span, owned_tuple_field_place, place_is_borrowed, place_key, primitive_scalar, product_field, require_borrow_field, require_type, substitute, take_owned_place, thin_pointer_access, ungroup, unsupported }
+import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement, TypeIdentity }
+import super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, GenericArgument, Literal, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType, atomic_path, byte_slice_annotation, check_slice_range, checked_place, child, const_array_count, constant_target, constructor_field, enumeration, expression, field_value_base, finish_expression, floating_literal, function_target, generic_call_argument, generic_type_argument, has_generic_extension_member, integer, module_target, name, node, operator_span, owned_product_field_place, place_is_borrowed, place_key, primitive_scalar, product_field, require_borrow_field, require_type, substitute, take_owned_place, thin_pointer_access, ungroup, unsupported }
 import super.patterns.{ enum_owner, enum_type }
 import super.loans.LoanMode
+import super.places.{ indexed_loan_base, loan_place }
 import super.super.types.type_resolution.copy_payload_from_pointee
 import super.super.interface_solving.interfaces
 
@@ -99,7 +100,6 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                 }
             }
         },
-        NodeKind.Index => { return try check_index(context, mut body, item, id, reachable, byte_view, expected_value, projecting) },
         NodeKind.Unit => present(ValueType.Concrete(Scalar.Unit)),
         NodeKind.Cast => {
             let operand = child(parsed, item, 0u32)
@@ -160,7 +160,7 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                     ident_node = node(parsed, child(parsed, path, 1u32))
                 }
             }
-            let res_vt = match expected_value {
+            var res_vt = match expected_value {
                 present(ValueType.Callable(contract)) => ValueType.Callable(contract),
                 present(ValueType.Pointer(pt)) => ValueType.Pointer(pt),
                 _ => ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
@@ -179,6 +179,11 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                     } else { ok = false; break }
                 }
                 if ok {
+                    if expected_value.is_none(),
+                        let present(contract) = inferred_callable(context, generic, actual_types.as_slice(),
+                            context.declarations[declaration.module_index].function_headers[declaration.index].unsafe_call) {
+                        res_vt = ValueType.Callable(contract)
+                    }
                     let fallback_res = if let ValueType.Callable(contract) = res_vt {
                         let c_sig = read context.declarations[0usize].callables[contract]
                         if let present(o) = c_sig.outcome { DataType.Outcome(o) } else { DataType.Scalar(c_sig.result) }
@@ -202,7 +207,6 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
             body.record(id, Fact(res, none, none))
             return res
         },
-        NodeKind.Name | NodeKind.Field => { return try check_name_or_field(context, mut body, item, id, reachable, byte_view, expected_value, projecting, array_operand) },
         NodeKind.Group | NodeKind.DefaultValue =>
             try expression(context, mut body, child(parsed, item, 0), reachable, byte_view, false, expected_value,
                 capturing, false, projecting, scoped_argument && item.kind.is(NodeKind.Group),
@@ -210,6 +214,248 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
         _ => { throw unsupported(item.span) }
     }
     finish_expression(mut body, id, scalar, binding, byte_view)
+}
+
+fn inferred_callable<region r>(read context: Context<region r>, read generic: super.super.GenericSignature,
+    read arguments: [GenericArgument], unsafe_call: bool): usize? {
+    let present(DataType.Scalar(result)) = substitute(generic.result, arguments, context.layouts) else { return none }
+    if generic.error.is_present() || !generic.regions.is_empty() { return none }
+    let callables = read context.declarations[0usize].callables
+    for index in 0usize..callables.len() {
+        let signature = read callables[index]
+        if signature.unsafe_call != unsafe_call || !signature.result.is(result) ||
+            signature.error.is_present() || signature.outcome.is_present() ||
+            signature.parameters.len() != generic.parameters.len() { continue }
+        var matches = true
+        for slot in 0usize..signature.parameters.len() {
+            if let present(parameter) = substitute(generic.parameters[slot], arguments, context.layouts),
+                parameter.is(signature.parameters[slot]) {} else { matches = false; break }
+        }
+        if matches { return present(index) }
+    }
+    none
+}
+
+fn mark_borrowed_deref_field_chain(read parsed: mettle_syntax.Parsed, mut body: Body, operand: NodeId, mutable: bool): bool {
+    let top = ungroup(parsed, operand)
+    if !node(parsed, top).kind.is(NodeKind.Field) { return false }
+    var cursor = top
+    while node(parsed, cursor).kind.is(NodeKind.Field) {
+        cursor = ungroup(parsed, child(parsed, node(parsed, cursor), 0u32))
+    }
+    if node(parsed, cursor).kind.is(NodeKind.Unary) {
+        let present(root_fact) = body.expressions[cursor.index as usize - body.first] else { return false }
+        let present(Binding.Ext(26u8, _, ptr_op, b, c)) = root_fact.binding else { return false }
+        let present(ValueType.Product(base_p) | ValueType.ReadProduct(base_p) | ValueType.MutReceiverResult(base_p)) = root_fact.scalar else { return false }
+        let new_root_ty = if mutable { ValueType.MutReceiverResult(base_p) } else { ValueType.ReadProduct(base_p) }
+        body.record(cursor, Fact(present(new_root_ty), present(Binding.Ext(26u8, if mutable { 1u8 } else { 2u8 }, ptr_op, b, c)), root_fact.integer))
+    } else if !mutable && node(parsed, cursor).kind.is(NodeKind.Name) {
+        let present(root_fact) = body.expressions[cursor.index as usize - body.first] else { return false }
+        let present(ValueType.ReadProduct(_)) = root_fact.scalar else { return false }
+    } else { return false }
+    var step = top
+    while node(parsed, step).kind.is(NodeKind.Field) {
+        if let present(sf) = body.expressions[step.index as usize - body.first],
+            let present(ValueType.Product(sp) | ValueType.ReadProduct(sp)) = sf.scalar {
+            let new_st = if mutable { ValueType.MutReceiverResult(sp) } else { ValueType.ReadProduct(sp) }
+            body.record(step, Fact(present(new_st), sf.binding, sf.integer))
+        }
+        step = ungroup(parsed, child(parsed, node(parsed, step), 0u32))
+    }
+    true
+}
+
+fn check_read_operand<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
+    reachable: bool, expected_value: ValueType?): ValueType? throws CheckError {
+    let bytes = context.source.bytes.as_slice()
+    let parsed = read context.source.syntax
+    let input = ungroup(parsed, child(parsed, item, 0u32))
+    let dereference = node(parsed, input)
+    if dereference.kind.is(NodeKind.Unary) {
+        let op = try operator_span(parsed, dereference)
+        if read bytes[op.begin as usize..op.end as usize] == b"*" {
+            if !body.unsafe_context {
+                throw CheckError(CheckPhase.Unsafe, op, "operation requires an unsafe block or unsafe function")
+            }
+            let operand = child(parsed, dereference, 0u32)
+            let value = try expression(context, mut body, operand, reachable)
+            if let present(ValueType.RawBytePointer(present(product), origin)) = value {
+                let result = present(ValueType.ReadByteProduct(product))
+                body.record(id, Fact(result, present(Binding.ByteReborrow(operand, product, origin)), none))
+                return result
+            }
+            if let present(ValueType.ByteSlicePointer(_)) = value {
+                let result = if let present(ValueType.ByteSlicePointer(_)) = expected_value {
+                    expected_value
+                } else if let present(ValueType.TrackedSlice(se, backing)) = expected_value {
+                    present(ValueType.TrackedSlice(se, backing))
+                } else if let present(exp) = expected_value, exp.is_text() {
+                    present(exp)
+                } else { present(ValueType.BorrowedBytes) }
+                body.record(input, Fact(result, none, none))
+                body.record(id, Fact(result, present(Binding.RawToByteSlice(operand)), none))
+                return result
+            }
+            if let present(v) = value, v.slice().is_present() || v.is_bytes() {
+                let res = if let present(ValueType.TrackedSlice(se, backing)) = expected_value,
+                    let present((found, _)) = v.slice(), se.is(found) {
+                    present(ValueType.TrackedSlice(se, backing))
+                } else { value }
+                body.record(input, Fact(res, none, none))
+                body.record(id, Fact(res, none, none))
+                return res
+            }
+            if let present(ValueType.Pointer(pt)) = value {
+                let res = if let present(ValueType.Pointer(_) | ValueType.ByteSlicePointer(_)) = expected_value,
+                    let Pointee.Scalar(Scalar.U8) = pt.pointee {
+                    expected_value
+                } else {
+                    present(match pt.pointee {
+                        Pointee.Scalar(s) => ValueType.Concrete(s),
+                        Pointee.Product(p) => ValueType.ReadProduct(p),
+                        Pointee.Enumeration(e) => ValueType.Enumeration(e),
+                        other => ValueType.from_data(other.value_type())
+                    })
+                }
+                let bind = present(Binding.Ext(26u8, 0u8, operand, NodeId(0u32), NodeId(0u32)))
+                body.record(input, Fact(res, bind, none))
+                body.record(id, Fact(res, bind, none))
+                return res
+            }
+            if value.is_none() {
+                body.record(id, Fact(none, none, none))
+                return none
+            }
+            throw unsupported(dereference.span)
+        }
+    }
+    if let present(expected) = expected_value, let present(operand_type) = expected.receiver_borrow_operand() {
+        let operand = child(parsed, item, 0u32)
+        if let present(place) = try checked_place(context, mut body, operand) {
+            let function = read context.declarations[context.owner.module_index].functions[context.owner.index]
+            if let present(source) = function.result_source,
+                let DataType.ReadOptionalCell(_) = function.parameters[source] {
+                let root = place.path.root
+                let origin = if let present(index) = body.cell_arm_sources.get(root.index) { present(*index) } else { none }
+                if !place.read_only || root.parameter || !place.path.fields.is_empty() || origin != present(source) {
+                    throw CheckError(CheckPhase.Region, item.span, "returned cell payload must come from the declared input source")
+                }
+                try require_type(mut body, place.target.scalar, expected, item.span)
+                body.record(id, Fact(present(expected), present(Binding.BorrowReceiver(operand)), none))
+                return present(expected)
+            }
+            let is_byte_prod = if let ValueType.ReadByteProduct(_) = expected { true } else { false }
+            let valid_source = place.read_only && (
+                (place.path.root.parameter && (is_byte_prod || place.path.root.index == 0usize || function.result_source == present(place.path.root.index))) ||
+                (!place.path.root.parameter && function.result_source.is_present())
+            )
+            if !valid_source {
+                throw CheckError(CheckPhase.Ownership, item.span, "returned read place must come from the receiver")
+            }
+            try require_type(mut body, place.target.scalar, operand_type, item.span)
+            let result = present(expected)
+            body.record(id, Fact(result, present(Binding.BorrowReceiver(operand)), none))
+            return result
+        }
+        let ev = try expression(context, mut body, operand, reachable, false, false, none, false, false, true)
+        if let present(actual_ev) = ev {
+            let _ = mark_borrowed_deref_field_chain(parsed, mut body, operand, false)
+            try require_type(mut body, ev, operand_type, item.span)
+            let result = present(expected)
+            body.record(id, Fact(result, none, none))
+            return result
+        }
+        throw CheckError(CheckPhase.Ownership, item.span, "returned read place must come from the receiver")
+    }
+    let operand0 = child(parsed, item, 0)
+    let value = try expression(context, mut body, operand0, reachable, true,
+        false, expected_value, false, false, true)
+    let _ = mark_borrowed_deref_field_chain(parsed, mut body, operand0, false)
+    let viewed = match value {
+        present(ValueType.Product(product)) => present(ValueType.ReadProduct(product)),
+        present(other) => present(other),
+        none => none
+    }
+    body.record(id, Fact(viewed, none, none))
+    viewed
+}
+
+fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
+    reachable: bool, expected_value: ValueType?): ValueType? throws CheckError {
+    let bytes = context.source.bytes.as_slice()
+    let parsed = read context.source.syntax
+    let operand = child(parsed, item, 0u32)
+    let inner_id = ungroup(parsed, operand)
+    let inner_node = node(parsed, inner_id)
+    if inner_node.kind.is(NodeKind.Unary) {
+        let u_op = try operator_span(parsed, inner_node)
+        if read bytes[u_op.begin as usize..u_op.end as usize] == b"*" {
+            let ptr_id = child(parsed, inner_node, 0u32)
+            let pv = try expression(context, mut body, ptr_id, reachable)
+            if let present(ValueType.ByteSlicePointer(PointerAccess.Mut) | ValueType.MutableBytes(_)) = pv {
+                let res = if expected_value.is_present() { expected_value } else { present(ValueType.MutableBytes(SliceBacking.Anonymous)) }
+                body.record(inner_id, Fact(res, none, none))
+                body.record(id, Fact(res, none, none))
+                return res
+            }
+            if !body.unsafe_context {
+                throw CheckError(CheckPhase.Unsafe, u_op, "operation requires an unsafe block or unsafe function")
+            }
+            if let present(ValueType.ByteSlicePointer(_)) = pv {
+                let res = if expected_value.is_present() { expected_value } else { present(ValueType.MutableBytes(SliceBacking.Anonymous)) }
+                body.record(inner_id, Fact(res, none, none))
+                body.record(id, Fact(res, none, none))
+                return res
+            }
+            if let present(ValueType.Pointer(pt)) = pv, let Pointee.Product(p) = pt.pointee {
+                let res = present(ValueType.Product(p))
+                let bind = present(Binding.Ext(26u8, 1u8, ptr_id, NodeId(0u32), NodeId(0u32)))
+                body.record(inner_id, Fact(res, bind, none))
+                body.record(id, Fact(res, bind, none))
+                return res
+            }
+        }
+    }
+    if let present(ValueType.MutReceiverResult(product)) = expected_value {
+        if let present(place) = try checked_place(context, mut body, operand) {
+            if !place.target.writable || !place.path.root.parameter || place.path.root.index != 0usize {
+                throw CheckError(CheckPhase.Region, item.span, "returned mutable place must come from the receiver")
+            }
+            try require_type(mut body, place.target.scalar, ValueType.Product(product), item.span)
+            try body.check_unloaned(place.path.root, place.path.fields.as_slice(), item.span, reachable)
+            body.record(id, Fact(expected_value, present(Binding.BorrowReceiver(operand)), none))
+            return expected_value
+        }
+        if body.unsafe_context {
+            let ev = try expression(context, mut body, operand, reachable, false, false, none, false, false, true)
+            if ev.is_present() {
+                let _ = mark_borrowed_deref_field_chain(parsed, mut body, operand, true)
+                try require_type(mut body, ev, ValueType.Product(product), item.span)
+                body.record(id, Fact(expected_value, none, none))
+                return expected_value
+            }
+        }
+        throw CheckError(CheckPhase.Region, item.span, "returned mutable place must come from the receiver")
+    }
+    let val = try expression(context, mut body, operand, reachable, false, false, expected_value, false, false, true)
+    let deref_mut_chain = mark_borrowed_deref_field_chain(parsed, mut body, operand, true)
+    if node(parsed, inner_id).kind.is(NodeKind.Index),
+        let present(initializer) = body.receiver_loan_initializer, initializer.index == id.index,
+        let present(ValueType.Product(product) | ValueType.ReadProduct(product) | ValueType.RegionProduct(product, _)) = val {
+        let lender = indexed_loan_base(parsed, inner_id)
+        let present(place) = try checked_place(context, mut body, lender) else {
+            throw CheckError(CheckPhase.Ownership, item.span, "mut view requires a mutable place")
+        }
+        try loan_place(mut body, place, id, lender, item.span, reachable, LoanMode.Exclusive)
+        let result = present(ValueType.MutReceiverResult(product))
+        body.record(id, Fact(result, present(Binding.BorrowReceiver(operand)), none))
+        return result
+    }
+    let mut_viewed = if deref_mut_chain, let present(ValueType.Product(p)) = val {
+        present(ValueType.ReadProduct(p))
+    } else { val }
+    body.record(id, Fact(mut_viewed, none, none))
+    return mut_viewed
 }
 
 fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
@@ -224,168 +470,10 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
             let operator = try operator_span(parsed, item)
             let spelling = read bytes[operator.begin as usize..operator.end as usize]
             if spelling == b"read" && !body.required_constant {
-                let input = ungroup(parsed, child(parsed, item, 0u32))
-                let dereference = node(parsed, input)
-                if dereference.kind.is(NodeKind.Unary) {
-                    let op = try operator_span(parsed, dereference)
-                    if read bytes[op.begin as usize..op.end as usize] == b"*" {
-                        if !body.unsafe_context {
-                            throw CheckError(CheckPhase.Unsafe, op, "operation requires an unsafe block or unsafe function")
-                        }
-                        let operand = child(parsed, dereference, 0u32)
-                        let value = try expression(context, mut body, operand, reachable)
-                        if let present(ValueType.RawBytePointer(present(product), origin)) = value {
-                            let result = present(ValueType.ReadByteProduct(product))
-                            body.record(id, Fact(result, present(Binding.ByteReborrow(operand, product, origin)), none))
-                            return result
-                        }
-                        if let present(ValueType.ByteSlicePointer(_)) = value {
-                            let result = if let present(ValueType.ByteSlicePointer(_)) = expected_value {
-                                expected_value
-                            } else if let present(ValueType.TrackedSlice(se, backing)) = expected_value {
-                                present(ValueType.TrackedSlice(se, backing))
-                            } else if let present(exp) = expected_value, exp.is_text() {
-                                present(exp)
-                            } else { present(ValueType.BorrowedBytes) }
-                            body.record(input, Fact(result, none, none))
-                            body.record(id, Fact(result, present(Binding.RawToByteSlice(operand)), none))
-                            return result
-                        }
-                        if let present(v) = value, v.slice().is_present() || v.is_bytes() {
-                            let res = if let present(ValueType.TrackedSlice(se, backing)) = expected_value,
-                                let present((found, _)) = v.slice(), se.is(found) {
-                                present(ValueType.TrackedSlice(se, backing))
-                            } else { value }
-                            body.record(input, Fact(res, none, none))
-                            body.record(id, Fact(res, none, none))
-                            return res
-                        }
-                        if let present(ValueType.Pointer(pt)) = value {
-                            let res = if let present(ValueType.Pointer(_) | ValueType.ByteSlicePointer(_)) = expected_value,
-                                let Pointee.Scalar(Scalar.U8) = pt.pointee {
-                                expected_value
-                            } else {
-                                present(match pt.pointee {
-                                    Pointee.Scalar(s) => ValueType.Concrete(s),
-                                    Pointee.Product(p) => ValueType.ReadProduct(p),
-                                    Pointee.Enumeration(e) => ValueType.Enumeration(e)
-                                })
-                            }
-                            let bind = present(Binding.Ext(26u8, 0u8, operand, NodeId(0u32), NodeId(0u32)))
-                            body.record(input, Fact(res, bind, none))
-                            body.record(id, Fact(res, bind, none))
-                            return res
-                        }
-                        if value.is_none() {
-                            body.record(id, Fact(none, none, none))
-                            return none
-                        }
-                        throw unsupported(dereference.span)
-                    }
-                }
-                if let present(expected) = expected_value, let present(operand_type) = expected.receiver_borrow_operand() {
-                    let operand = child(parsed, item, 0u32)
-                    if let present(place) = try checked_place(context, mut body, operand) {
-                        let function = read context.declarations[context.owner.module_index].functions[context.owner.index]
-                        if let present(source) = function.result_source,
-                            let DataType.ReadOptionalCell(_) = function.parameters[source] {
-                            let root = place.path.root
-                            let origin = if let present(index) = body.cell_arm_sources.get(root.index) { present(*index) } else { none }
-                            if !place.read_only || root.parameter || !place.path.fields.is_empty() || origin != present(source) {
-                                throw CheckError(CheckPhase.Region, item.span, "returned cell payload must come from the declared input source")
-                            }
-                            try require_type(mut body, place.target.scalar, expected, item.span)
-                            body.record(id, Fact(present(expected), present(Binding.BorrowReceiver(operand)), none))
-                            return present(expected)
-                        }
-                        let is_byte_prod = if let ValueType.ReadByteProduct(_) = expected { true } else { false }
-                        let valid_source = place.read_only && (
-                            (place.path.root.parameter && (is_byte_prod || place.path.root.index == 0usize || function.result_source == present(place.path.root.index))) ||
-                            (!place.path.root.parameter && function.result_source.is_present())
-                        )
-                        if !valid_source {
-                            throw CheckError(CheckPhase.Ownership, item.span, "returned read place must come from the receiver")
-                        }
-                        try require_type(mut body, place.target.scalar, operand_type, item.span)
-                        let result = present(expected)
-                        body.record(id, Fact(result, present(Binding.BorrowReceiver(operand)), none))
-                        return result
-                    }
-                    let ev = try expression(context, mut body, operand, reachable, false, false, none, false, false, true)
-                    if let present(actual_ev) = ev {
-                        try require_type(mut body, ev, operand_type, item.span)
-                        let result = present(expected)
-                        body.record(id, Fact(result, none, none))
-                        return result
-                    }
-                    throw CheckError(CheckPhase.Ownership, item.span, "returned read place must come from the receiver")
-                }
-                let value = try expression(context, mut body, child(parsed, item, 0), reachable, true,
-                    false, expected_value, false, false, true)
-                let viewed = match value {
-                    present(ValueType.Product(product)) => present(ValueType.ReadProduct(product)),
-                    present(other) => present(other),
-                    none => none
-                }
-                body.record(id, Fact(viewed, none, none))
-                return viewed
+                return try check_read_operand(context, mut body, item, id, reachable, expected_value)
             }
             if spelling == b"mut" {
-                let operand = child(parsed, item, 0u32)
-                let inner_id = ungroup(parsed, operand)
-                let inner_node = node(parsed, inner_id)
-                if inner_node.kind.is(NodeKind.Unary) {
-                    let u_op = try operator_span(parsed, inner_node)
-                    if read bytes[u_op.begin as usize..u_op.end as usize] == b"*" {
-                        let ptr_id = child(parsed, inner_node, 0u32)
-                        let pv = try expression(context, mut body, ptr_id, reachable)
-                        if let present(ValueType.ByteSlicePointer(PointerAccess.Mut) | ValueType.MutableBytes(_)) = pv {
-                            let res = if expected_value.is_present() { expected_value } else { present(ValueType.MutableBytes(SliceBacking.Anonymous)) }
-                            body.record(inner_id, Fact(res, none, none))
-                            body.record(id, Fact(res, none, none))
-                            return res
-                        }
-                        if !body.unsafe_context {
-                            throw CheckError(CheckPhase.Unsafe, u_op, "operation requires an unsafe block or unsafe function")
-                        }
-                        if let present(ValueType.ByteSlicePointer(_)) = pv {
-                            let res = if expected_value.is_present() { expected_value } else { present(ValueType.MutableBytes(SliceBacking.Anonymous)) }
-                            body.record(inner_id, Fact(res, none, none))
-                            body.record(id, Fact(res, none, none))
-                            return res
-                        }
-                        if let present(ValueType.Pointer(pt)) = pv, let Pointee.Product(p) = pt.pointee {
-                            let res = present(ValueType.Product(p))
-                            let bind = present(Binding.Ext(26u8, 1u8, ptr_id, NodeId(0u32), NodeId(0u32)))
-                            body.record(inner_id, Fact(res, bind, none))
-                            body.record(id, Fact(res, bind, none))
-                            return res
-                        }
-                    }
-                }
-                if let present(ValueType.MutReceiverResult(product)) = expected_value {
-                    if let present(place) = try checked_place(context, mut body, operand) {
-                        if !place.target.writable || !place.path.root.parameter || place.path.root.index != 0usize {
-                            throw CheckError(CheckPhase.Region, item.span, "returned mutable place must come from the receiver")
-                        }
-                        try require_type(mut body, place.target.scalar, ValueType.Product(product), item.span)
-                        try body.check_unloaned(place.path.root, place.path.fields.as_slice(), item.span, reachable)
-                        body.record(id, Fact(expected_value, present(Binding.BorrowReceiver(operand)), none))
-                        return expected_value
-                    }
-                    if body.unsafe_context {
-                        let ev = try expression(context, mut body, operand, reachable, false, false, none, false, false, true)
-                        if ev.is_present() {
-                            try require_type(mut body, ev, ValueType.Product(product), item.span)
-                            body.record(id, Fact(expected_value, none, none))
-                            return expected_value
-                        }
-                    }
-                    throw CheckError(CheckPhase.Region, item.span, "returned mutable place must come from the receiver")
-                }
-                let val = try expression(context, mut body, operand, reachable, false, false, expected_value, false, false, true)
-                body.record(id, Fact(val, none, none))
-                return val
+                return try check_mut_operand(context, mut body, item, id, reachable, expected_value)
             }
             if spelling == b"take" {
                 let operand = child(parsed, item, 0u32)
@@ -434,7 +522,8 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
                         (present(match thin.pointee {
                             Pointee.Scalar(s) => ValueType.Concrete(s),
                             Pointee.Product(p) => ValueType.Product(p),
-                            Pointee.Enumeration(e) => ValueType.Enumeration(e)
+                            Pointee.Enumeration(e) => ValueType.Enumeration(e),
+                            other => ValueType.from_data(other.value_type())
                         }), present(Binding.Ext(if let Pointee.Product(_) = thin.pointee { 26u8 } else { 5u8 }, 0u8, operand, NodeId(0u32), NodeId(0u32))))
                     },
                     present(ValueType.ByteSlicePointer(PointerAccess.Mut)) => {
@@ -505,7 +594,7 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
     finish_expression(mut body, id, scalar, none, byte_view)
 }
 
-fn check_index<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
+internal fn check_index<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
     reachable: bool, byte_view: bool, expected_value: ValueType?, projecting: bool): ValueType? throws CheckError {
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
@@ -572,6 +661,7 @@ fn check_index<region r>(read context: Context<region r>, mut body: Body, item: 
                                 if copyable { ValueType.Product(p) } else { ValueType.ReadProduct(p) }
                             },
                             TypeIdentity.Named(Pointee.Enumeration(e)) => ValueType.Enumeration(e),
+                            TypeIdentity.Named(other) => ValueType.from_data(other.value_type()),
                             TypeIdentity.Optional(p) => ValueType.Optional(try copy_payload_from_pointee(p, item.span)),
                             TypeIdentity.Pointer(acc, p) => ValueType.Pointer(mettle_types.ThinPointer(acc, p)),
                             TypeIdentity.Text => ValueType.StaticText,
@@ -599,6 +689,7 @@ fn check_index<region r>(read context: Context<region r>, mut body: Body, item: 
                                 if copyable { ValueType.Product(p) } else { ValueType.ReadProduct(p) }
                             },
                             TypeIdentity.Named(Pointee.Enumeration(e)) => ValueType.Enumeration(e),
+                            TypeIdentity.Named(other) => ValueType.from_data(other.value_type()),
                             TypeIdentity.Optional(p) => ValueType.Optional(try copy_payload_from_pointee(p, item.span)),
                             TypeIdentity.Pointer(acc, p) => ValueType.Pointer(mettle_types.ThinPointer(acc, p)),
                             TypeIdentity.Text => ValueType.StaticText,
@@ -659,7 +750,7 @@ fn check_index<region r>(read context: Context<region r>, mut body: Body, item: 
     finish_expression(mut body, id, scalar, binding, byte_view)
 }
 
-fn check_name_or_field<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
+internal fn check_name_or_field<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
     reachable: bool, byte_view: bool, expected_value: ValueType?, projecting: bool, array_operand: ArrayOperand): ValueType? throws CheckError {
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
@@ -688,9 +779,12 @@ fn check_name_or_field<region r>(read context: Context<region r>, mut body: Body
                 return result
             }
             if let present(found) = try checked_place(context, mut body, id) {
-                if let present(member) = try owned_tuple_field_place(context, body, id, found) {
+                if found.borrowed_field && !projecting && context.owns_value(found.target.scalar) {
+                    throw CheckError(CheckPhase.Ownership, item.span, "cannot move from a borrowed place")
+                }
+                if !projecting, let present((member, split_on_binding)) = try owned_product_field_place(context, body, id, found) {
                     let owned = context.owns_value(found.target.scalar)
-                    let outcome = if let present(ValueType.Outcome(_)) = found.target.scalar { true } else { false }
+                    let outcome = if let present(ValueType.Outcome(_)) = found.target.scalar { split_on_binding } else { false }
                     if owned || outcome {
                         if try place_is_borrowed(context, body, id, found) {
                             throw CheckError(CheckPhase.Ownership, item.span, "cannot move from a borrowed place")
@@ -698,7 +792,7 @@ fn check_name_or_field<region r>(read context: Context<region r>, mut body: Body
                         let _ = body.taken_places.insert((found.path.root.parameter, found.path.root.index))
                         try body.check_unloaned(found.path.root, found.path.fields.as_slice(), item.span, reachable, LoanMode.Exclusive)
                         body.record(id, Fact(found.target.scalar,
-                            present(Binding.TakeTupleField(found.path.root.parameter, found.path.root.index, member)), none))
+                            present(Binding.TakeProductField(found.path.root.parameter, found.path.root.index, member, split_on_binding)), none))
                         return found.target.scalar
                     }
                 }
@@ -716,7 +810,10 @@ fn check_name_or_field<region r>(read context: Context<region r>, mut body: Body
                 if actual.is_text() {
                     let member = node(parsed, child(parsed, item, 1u32)).span
                     if read bytes[member.begin as usize..member.end as usize] == b"bytes" {
-                        let result = present(ValueType.BorrowedBytes)
+                        let result = if let ValueType.NamedText(source) = actual {
+                            present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Parameter(source)))
+                        } else if let ValueType.StaticText = actual { present(ValueType.StaticBytes) }
+                        else { present(ValueType.BorrowedBytes) }
                         body.record(id, Fact(result, present(Binding.TextBytes(base)), none))
                         return result
                     }
@@ -734,9 +831,11 @@ fn check_name_or_field<region r>(read context: Context<region r>, mut body: Body
                 }
                 let (field_index, value) = try product_field(context, product, item)
                 if borrowed { try require_borrow_field(value, item.span) }
-                let value = if let ValueType.RegionProduct(_, backing) = actual,
-                    context.layouts[product.module_index][product.index].region_field == present(field_index) {
-                    if let present((element, _)) = value.slice() {
+                let field_type = context.layouts[product.module_index][product.index].fields[field_index].field_type
+                let value = if let ValueType.RegionProduct(_, backing) = actual {
+                    if let FieldType.RegionText(_) = field_type, let present(text) = backing.text_view() {
+                        ValueType.from_data(text)
+                    } else if let FieldType.RegionSlice(_, _) = field_type, let present((element, _)) = value.slice() {
                         ValueType.from_data(backing.view(element))
                     } else { value }
                 } else { value }
@@ -837,7 +936,7 @@ fn check_name_or_field<region r>(read context: Context<region r>, mut body: Body
                 present(ValueType.AtomicPlace(scalar))
             } else if let ConstantType.StaticOptionalCell(_, _) = constant.ty {
                 throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of static storage")
-            } else if let ConstantType.StaticProduct(_, _) | ConstantType.Deferred(_) = constant.ty {
+            } else if let ConstantType.StaticProduct | ConstantType.Deferred(_) = constant.ty {
                 throw unsupported(item.span)
             } else if let present(elements) = constant.elements {
                 if !body.required_constant && elements.static_storage {

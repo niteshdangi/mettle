@@ -236,7 +236,9 @@ llvm::Value *LoweringContext::enumTag(Type owner, llvm::Value *address,
 llvm::Value *LoweringContext::variant(Type owner, unsigned ordinal,
                                       llvm::ArrayRef<llvm::Value *> values) {
   const auto &record = program.types->product(owner);
-  if (record.layout.discriminants.empty()) {
+  if (record.layout.discriminants.empty() &&
+      (record.kind != AggregateKind::Enumeration ||
+       fieldlessEnumeration(*program.types, owner))) {
     std::vector<llvm::Value *> fields;
     for (const auto &field : record.fields)
       fields.push_back(zero(field.type));
@@ -253,13 +255,16 @@ llvm::Value *LoweringContext::variant(Type owner, unsigned ordinal,
     builder.CreateStore(llvm::Constant::getNullValue(layoutType(owner)),
                         storage);
   if (record.layout.kind != LayoutKind::Transparent) {
-    const auto &discriminant = record.layout.discriminants[ordinal];
-    llvm::APInt bits(
-        integerWidth(record.layout.tag),
-        llvm::ArrayRef<std::uint64_t>(discriminant.magnitude)
-            .take_front(integerWidth(record.layout.tag) > 64 ? 2 : 1));
-    if (discriminant.negative)
-      bits = -bits;
+    const auto width = integerWidth(record.layout.tag);
+    llvm::APInt bits(width, ordinal);
+    if (!record.layout.discriminants.empty()) {
+      const auto &discriminant = record.layout.discriminants[ordinal];
+      bits = llvm::APInt(width,
+                         llvm::ArrayRef<std::uint64_t>(discriminant.magnitude)
+                             .take_front(width > 64 ? 2 : 1));
+      if (discriminant.negative)
+        bits = -bits;
+    }
     builder.CreateAlignedStore(llvm::ConstantInt::get(context, bits), storage,
                                llvm::Align(1));
   }

@@ -11,6 +11,10 @@ import super.patterns.{ field_data_type }
 pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedModule>, value: Value, pty: DataType,
     site: u32, span: Span, mut temp_forget_roots: List<usize>): Value? throws LoweringError {
     if value.value_type.is(pty) { return none }
+    if let DataType.Pointer(_) = pty, let DataType.Pointer(_) = value.value_type {
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, value.slot)), pty, span)
+        return present(try builder.pop_value(span))
+    }
     if let DataType.Optional(ep) = pty,
         let DataType.Optional(CopyPayload.Scalar(Scalar.Usize)) = value.value_type,
         value.root.is_none(), !ep.value_type().is(DataType.Scalar(Scalar.Usize)) {
@@ -160,7 +164,7 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
             return present(try builder.pop_value(span))
         }
         if let DataType.ReadProductPlace(pp) | DataType.ProductPlace(pp) = value.value_type, pp.is(bp) {
-            builder.emit_value(Operation.Ext(ExtOp.make(5u8, pty, value.slot)), pty, span)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, value.slot)), pty, span)
             return present(try builder.pop_value(span))
         }
         if value.value_type.is_text() {
@@ -280,25 +284,26 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
             return present(try builder.pop_value(span))
         }
     }
-    if let DataType.RawOptionalCell(prod) = value.value_type,
+    let raw_cell_val = if let DataType.Optional(CopyPayload.Product(prod)) = value.value_type,
+        let DataType.Optional(CopyPayload.ReadProduct(dst_p)) = pty, prod.is(dst_p), value.root.is_present() {
+        try builder.borrow_owned_optional(value, span)
+        present(try builder.pop_value(span))
+    } else if let DataType.RawOptionalCell(_) = value.value_type {
+        present(value)
+    } else { none }
+    if let present(cell_v) = raw_cell_val, let DataType.RawOptionalCell(prod) = cell_v.value_type,
         let DataType.Optional(CopyPayload.ReadProduct(dst_p)) = pty, prod.is(dst_p) {
         let opt_ty = DataType.Optional(CopyPayload.ReadProduct(dst_p))
-        let yes_blk = builder.continuation(none, span, false, alloc.vec.from_array([DataType.ReadProductPlace(prod)]))
-        let no_blk = builder.continuation(none, span)
-        let done = builder.continuation(present(opt_ty), span)
-        let ye = builder.edge(yes_blk)
-        let ne = builder.edge(no_blk)
-        builder.close(Terminator.BranchOptionalCell(prod, value.slot, take ye, take ne))
-        builder.enter(yes_blk, 1usize)
-        let elem = try builder.pop_value(span)
-        builder.emit_value(Operation.ConstructOptional(CopyPayload.ReadProduct(dst_p), present(elem.slot)), opt_ty, span)
-        let j1 = builder.edge(done)
-        builder.close(Terminator.Jump(take j1))
-        builder.enter(no_blk)
-        builder.emit_value(Operation.ConstructOptional(CopyPayload.ReadProduct(dst_p), none), opt_ty, span)
-        let j2 = builder.edge(done)
-        builder.close(Terminator.Jump(take j2))
-        builder.enter(done)
+        builder.emit_value(Operation.Ext(ExtOp(26u8, 0u8, 1u8, Scalar.Unit, dst_p.module_index, dst_p.index, cell_v.slot, prod.module_index, prod.index)), opt_ty, span)
+        return present(try builder.pop_value(span))
+    }
+    if let DataType.Optional(CopyPayload.Enumeration(src_e)) = value.value_type,
+        let DataType.Optional(CopyPayload.ReadEnumeration(dst_e)) = pty, src_e.is(dst_e),
+        let present(root) = value.root {
+        builder.emit_value(Operation.BorrowOwned(root, false), value.value_type, span)
+        let bv = try builder.pop_value(span)
+        let opt_ty = DataType.Optional(CopyPayload.ReadEnumeration(dst_e))
+        builder.emit_value(Operation.Ext(ExtOp(26u8, 1u8, 1u8, Scalar.Unit, dst_e.module_index, dst_e.index, bv.slot, src_e.module_index, src_e.index)), opt_ty, span)
         return present(try builder.pop_value(span))
     }
     if let DataType.Pointer(pt) = pty, let Pointee.Product(target_p) = pt.pointee {
@@ -311,6 +316,7 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
     }
     if let DataType.ProductPlace(target_p) | DataType.ReadProductPlace(target_p) = pty {
         if let DataType.ReadByteProduct(src_p) = value.value_type, src_p.is(target_p) {
+            if pty.is_read_place() { return present(value) }
             builder.emit_value(Operation.LocalStorage(DataType.Product(src_p), value.slot), DataType.ProductPlace(src_p), span)
             return present(try builder.pop_value(span))
         }
@@ -503,6 +509,10 @@ pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedMo
         }
     }
     if let DataType.ByteSlicePointer(acc) = expected {
+        if let DataType.BorrowedProducts(_) | DataType.TrackedSlice(_, _) = value.value_type {
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, value.slot)), expected, span)
+            return try builder.pop_value(span)
+        }
         if value.value_type.is_byte_view() || (if let DataType.MutableBytes(_) = value.value_type { true } else { false }) {
             builder.emit_value(Operation.ByteSliceToRaw(acc, value.slot), expected, span)
             return try builder.pop_value(span)
@@ -523,6 +533,10 @@ pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedMo
             return try emit_zero_value(mut builder, checked, expected, span)
         }
     }
+    if let DataType.Pointer(_) = expected, let DataType.Pointer(_) = value.value_type, !value.value_type.is(expected) {
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, value.slot)), expected, span)
+        return try builder.pop_value(span)
+    }
     if let DataType.RegionProduct(ep, _) = expected {
         let same_p = match value.value_type {
             DataType.ReadProductPlace(ap) | DataType.ProductPlace(ap) | DataType.Product(ap) => ep.is(ap),
@@ -537,22 +551,7 @@ pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedMo
     if let DataType.Optional(CopyPayload.ReadProduct(dst_p)) = expected,
         let DataType.RawOptionalCell(src_p) = value.value_type, src_p.is(dst_p) {
         let opt_ty = DataType.Optional(CopyPayload.ReadProduct(dst_p))
-        let yes_blk = builder.continuation(none, span, false, alloc.vec.from_array([DataType.ReadProductPlace(src_p)]))
-        let no_blk = builder.continuation(none, span)
-        let done = builder.continuation(present(opt_ty), span)
-        let ye = builder.edge(yes_blk)
-        let ne = builder.edge(no_blk)
-        builder.close(Terminator.BranchOptionalCell(src_p, value.slot, take ye, take ne))
-        builder.enter(yes_blk, 1usize)
-        let elem = try builder.pop_value(span)
-        builder.emit_value(Operation.ConstructOptional(CopyPayload.ReadProduct(dst_p), present(elem.slot)), opt_ty, span)
-        let j1 = builder.edge(done)
-        builder.close(Terminator.Jump(take j1))
-        builder.enter(no_blk)
-        builder.emit_value(Operation.ConstructOptional(CopyPayload.ReadProduct(dst_p), none), opt_ty, span)
-        let j2 = builder.edge(done)
-        builder.close(Terminator.Jump(take j2))
-        builder.enter(done)
+        builder.emit_value(Operation.Ext(ExtOp(26u8, 0u8, 1u8, Scalar.Unit, dst_p.module_index, dst_p.index, value.slot, src_p.module_index, src_p.index)), opt_ty, span)
         return try builder.pop_value(span)
     }
     if let DataType.ReadProductPlace(ep) | DataType.ProductPlace(ep) = expected {

@@ -8,10 +8,19 @@ import mettle_types.TypeIdentity;
 import super.super.{ Body, CheckError, CheckPhase, Context, Declarations, GenericArgument, GenericLayouts, LayoutValue, NominalType,
     ProductState, child, has_byte_tail, name, node, source_file, unsupported };
 import super.nominal_types.{ annotation_nominal, product_field_type, product_member, product_pointee, ref_cell_application };
+import super.type_resolution.copy_payload_from_pointee;
 import super.super.declaration.declaration_syntax.generic_parameter;
 import super.super.generics.generic_bodies.generic_type_argument;
 import super.super.resolution.intrinsics.unshadowed_core;
 import super.super.generics.obligations.require_product_argument_bounds;
+
+fn optional_payload_copyable(read declarations: List<Declarations>, payload: mettle_types.CopyPayload): bool {
+    match payload {
+        mettle_types.CopyPayload.Product(id) => declarations[id.module_index].products[id.index].copyable,
+        mettle_types.CopyPayload.Enumeration(id) => declarations[id.module_index].enumerations[id.index].copyable,
+        _ => true
+    }
+}
 
 fn generic_layout_value<region r>(read context: Context<region r>, mut instances: GenericLayouts, scope: usize,
     read bindings: Map<List<u8>, LayoutValue>, annotation: SyntaxNode, depth: usize): LayoutValue throws CheckError {
@@ -106,7 +115,11 @@ fn generic_layout_value<region r>(read context: Context<region r>, mut instances
         Pointee.Product(id) => ((1usize, id.module_index, id.index), FieldType.Product(id),
             context.declarations[id.module_index].products[id.index].copyable),
         Pointee.Enumeration(id) => ((2usize, id.module_index, id.index), FieldType.Enumeration(id),
-            context.declarations[id.module_index].enumerations[id.index].copyable)
+            context.declarations[id.module_index].enumerations[id.index].copyable),
+        other => {
+            let payload = other.optional_payload().or_panic()
+            (other.identity_key(), FieldType.Optional(payload), optional_payload_copyable(context.declarations, payload))
+        }
     }
     LayoutValue(key, try field_layout(context.layouts, context.declarations, field, annotation.span), copyable)
 }
@@ -154,8 +167,8 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                 let present(signature) = context.declarations[context.owner.module_index].function_headers[origin].generics.as_view() {
                 if let present(index) = try generic_parameter(bytes, parsed, annotation, signature.names) {
                     owned = match context.type_arguments[index] {
-                        GenericArgument.Named(Pointee.Product(p)) => !context.declarations[p.module_index].products[p.index].copyable,
-                        GenericArgument.Named(Pointee.Enumeration(e)) => !context.declarations[e.module_index].enumerations[e.index].copyable,
+                        GenericArgument.Named(Pointee.Product(p) | Pointee.OptionalProduct(p)) | GenericArgument.Optional(Pointee.Product(p)) => !context.declarations[p.module_index].products[p.index].copyable,
+                        GenericArgument.Named(Pointee.Enumeration(e) | Pointee.OptionalEnumeration(e)) | GenericArgument.Optional(Pointee.Enumeration(e)) => !context.declarations[e.module_index].enumerations[e.index].copyable,
                         _ => false
                     }
                     return present(if owned { 0xfffffffffffffffe_u64 } else { 0xfffffffffffffffd_u64 })
@@ -164,8 +177,8 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
             if let present(subs) = context.declarations[context.owner.module_index].member_substitutions.get(context.owner.index),
                 let present(ident) = subs.get(sp) {
                 owned = match *ident {
-                    TypeIdentity.Named(Pointee.Product(p)) => !context.declarations[p.module_index].products[p.index].copyable,
-                    TypeIdentity.Named(Pointee.Enumeration(e)) => !context.declarations[e.module_index].enumerations[e.index].copyable,
+                    TypeIdentity.Named(Pointee.Product(p) | Pointee.OptionalProduct(p)) | TypeIdentity.Optional(Pointee.Product(p)) => !context.declarations[p.module_index].products[p.index].copyable,
+                    TypeIdentity.Named(Pointee.Enumeration(e) | Pointee.OptionalEnumeration(e)) | TypeIdentity.Optional(Pointee.Enumeration(e)) => !context.declarations[e.module_index].enumerations[e.index].copyable,
                     _ => false
                 }
                 return present(if owned { 0xfffffffffffffffe_u64 } else { 0xfffffffffffffffd_u64 })
@@ -173,8 +186,8 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
         }
         if let success(ft) = capture product_field_type(context.sources, context.declarations, context.mounts, context.libraries, context.owner.module_index, none, annotation) {
             owned = match ft {
-                FieldType.Product(p) => !context.declarations[p.module_index].products[p.index].copyable,
-                FieldType.Enumeration(e) => !context.declarations[e.module_index].enumerations[e.index].copyable,
+                FieldType.Product(p) | FieldType.Optional(mettle_types.CopyPayload.Product(p)) => !context.declarations[p.module_index].products[p.index].copyable,
+                FieldType.Enumeration(e) | FieldType.Optional(mettle_types.CopyPayload.Enumeration(e)) => !context.declarations[e.module_index].enumerations[e.index].copyable,
                 _ => false
             }
         }
@@ -201,7 +214,11 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                             el.or(ObjectLayout(8u64, 8u64))
                         }
                     },
-                    GenericArgument.Optional(_) | GenericArgument.Text | GenericArgument.Slice(_) => ObjectLayout(16u64, 8u64),
+                    GenericArgument.Named(other) =>
+                        try field_layout(context.layouts, context.declarations, FieldType.Optional(other.optional_payload().or_panic()), annotation.span),
+                    GenericArgument.Optional(pointee) =>
+                        try field_layout(context.layouts, context.declarations, FieldType.Optional(try copy_payload_from_pointee(pointee, annotation.span)), annotation.span),
+                    GenericArgument.Text | GenericArgument.Slice(_) => ObjectLayout(16u64, 8u64),
                     GenericArgument.DirectCallback(_) | GenericArgument.Pointer(_, _) => ObjectLayout(8u64, 8u64)
                 }
                 return present(if size { layout.size } else { layout.alignment })
@@ -223,7 +240,10 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                     }
                 },
                 TypeIdentity.Pointer(_, _) => ObjectLayout(8u64, 8u64),
-                TypeIdentity.Optional(_) | TypeIdentity.Text | TypeIdentity.Slice(_) | TypeIdentity.Erased => ObjectLayout(16u64, 8u64)
+                TypeIdentity.Optional(pointee) =>
+                    try field_layout(context.layouts, context.declarations, FieldType.Optional(try copy_payload_from_pointee(pointee, annotation.span)), annotation.span),
+                TypeIdentity.Named(other) => try field_layout(context.layouts, context.declarations, FieldType.Optional(other.optional_payload().or_panic()), annotation.span),
+                TypeIdentity.Text | TypeIdentity.Slice(_) | TypeIdentity.Erased => ObjectLayout(16u64, 8u64)
             }
             return present(if size { layout.size } else { layout.alignment })
         }
@@ -257,7 +277,17 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                             let el = en.payload_layout
                             (if !en.has_payloads { en.representation.hosted_layout() } else { el.or(ObjectLayout(8u64, 8u64)) }, en.copyable)
                         },
-                        GenericArgument.Optional(_) | GenericArgument.Text | GenericArgument.Slice(_) => (ObjectLayout(16u64, 8u64), true),
+                        GenericArgument.Named(other) => {
+                            let payload = other.optional_payload().or_panic()
+                            (try field_layout(context.layouts, context.declarations, FieldType.Optional(payload), annotation.span),
+                                optional_payload_copyable(context.declarations, payload))
+                        },
+                        GenericArgument.Optional(pointee) => {
+                            let payload = try copy_payload_from_pointee(pointee, annotation.span)
+                            (try field_layout(context.layouts, context.declarations, FieldType.Optional(payload), annotation.span),
+                                optional_payload_copyable(context.declarations, payload))
+                        },
+                        GenericArgument.Text | GenericArgument.Slice(_) => (ObjectLayout(16u64, 8u64), true),
                         GenericArgument.DirectCallback(_) | GenericArgument.Pointer(_, _) => (ObjectLayout(8u64, 8u64), true)
                     }
                     let _ = bindings.insert(signature.names[ti].as_slice().to_vec(), LayoutValue(arg.key(), lay, cop))
@@ -279,6 +309,16 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                             ((2usize, e.module_index, e.index), if !en.has_payloads { en.representation.hosted_layout() } else { el.or(ObjectLayout(8u64, 8u64)) }, en.copyable)
                         },
                         TypeIdentity.Pointer(_, _) => ((3usize, 0usize, 0usize), ObjectLayout(8u64, 8u64), true),
+                        TypeIdentity.Named(other) => {
+                            let payload = other.optional_payload().or_panic()
+                            (entry.value.key(), try field_layout(context.layouts, context.declarations, FieldType.Optional(payload), annotation.span),
+                                optional_payload_copyable(context.declarations, payload))
+                        },
+                        TypeIdentity.Optional(pointee) => {
+                            let payload = try copy_payload_from_pointee(pointee, annotation.span)
+                            (entry.value.key(), try field_layout(context.layouts, context.declarations, FieldType.Optional(payload), annotation.span),
+                                optional_payload_copyable(context.declarations, payload))
+                        },
                         _ => ((4usize, 0usize, 0usize), ObjectLayout(16u64, 8u64), true)
                     }
                     let _ = bindings.insert(entry.key.as_slice().to_vec(), LayoutValue(key, lay, cop))
@@ -329,7 +369,11 @@ internal fn field_layout(read layouts: List<List<ProductState>>, read declaratio
             }
         },
         FieldType.Callable(_) => ObjectLayout(8u64, 8u64),
-        FieldType.StaticBytes | FieldType.StaticText | FieldType.RegionSlice(_, _) | FieldType.MutableRegionBytes | FieldType.ByteSlicePointer(_) =>
+        FieldType.RegionMutProduct(_, _) => ObjectLayout(8u64, 8u64),
+        FieldType.RegionReadProduct(target, _) =>
+            if has_byte_tail(layouts[target.module_index][target.index]) { ObjectLayout(16u64, 8u64) }
+            else { ObjectLayout(8u64, 8u64) },
+        FieldType.StaticBytes | FieldType.StaticText | FieldType.BorrowedText | FieldType.RegionText(_) | FieldType.RegionSlice(_, _) | FieldType.MutableRegionBytes | FieldType.ByteSlicePointer(_) =>
             ObjectLayout(16u64, 8u64),
         FieldType.Enumeration(target) => {
             let item = read declarations[target.module_index].enumerations[target.index]
@@ -340,7 +384,7 @@ internal fn field_layout(read layouts: List<List<ProductState>>, read declaratio
                 layout
             }
         },
-        FieldType.Product(target) => {
+        FieldType.Product(target) | FieldType.ErasedMutWrite(target, _) => {
             let present(layout) = layouts[target.module_index][target.index].layout else {
                 throw CheckError(CheckPhase.Type, span, "unsized product has no static layout")
             }
@@ -361,7 +405,8 @@ internal fn field_layout(read layouts: List<List<ProductState>>, read declaratio
                     }
                     layout
                 },
-                mettle_types.CopyPayload.ReadProduct(_) => ObjectLayout(8u64, 8u64),
+                mettle_types.CopyPayload.ReadProduct(_) | mettle_types.CopyPayload.ReadEnumeration(_) => ObjectLayout(8u64, 8u64),
+                mettle_types.CopyPayload.Callable(_) => ObjectLayout(8u64, 8u64),
                 mettle_types.CopyPayload.Text => ObjectLayout(16u64, 8u64)
             }
             let present(tagged) = data.tagged_optional() else {
@@ -420,7 +465,7 @@ fn effect_payload_layout(read layouts: List<List<ProductState>>, read declaratio
             }
             tagged
         },
-        EffectPayload.Pointer(_) => ObjectLayout(8u64, 8u64),
-        EffectPayload.Text => ObjectLayout(16u64, 8u64)
+        EffectPayload.Pointer(_) | EffectPayload.Callable(_) => ObjectLayout(8u64, 8u64),
+        EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.ByteSlicePointer(_) => ObjectLayout(16u64, 8u64)
     }
 }

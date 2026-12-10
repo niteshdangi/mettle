@@ -82,8 +82,8 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                             present(Binding.TakeOwned(p, idx)) => present(if p { signature.local_count + idx } else { idx }),
                             _ => none
                         }
-                        if let present(s) = s_opt, let present(base) = builder.split_locals.get(s) {
-                            let owner = try builder.consume_local(*base + member, span)
+                        if let present(s) = s_opt, let present(base) = builder.split_local(s) {
+                            let owner = try builder.consume_local(base + member, span)
                             let value = try builder.take_value(owner, span)
                             let ty = value.value_type
                             builder.values.push(value)
@@ -140,54 +140,68 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
         if consumed.root.is_present() { try builder.protect(ty, span) }
         return
     }
-    if let present(Binding.TakeTupleField(parameter, index, member)) = fact.binding {
+    if let present(Binding.TakeProductField(parameter, index, member, _)) = fact.binding {
         let slot = if parameter { signature.local_count + index } else { index }
-        if let present(base) = builder.split_locals.get(slot) {
-            let owner = try builder.consume_local(*base + member, span)
-            let value = try builder.take_value(owner, span)
-            let ty = value.value_type
-            builder.values.push(value)
-            if owner.root.is_present() { try builder.protect(ty, span) }
-            return
+        let owner = try builder.take_product_field(checked, slot, member, span)
+        let value = try builder.take_value(owner, span)
+        let ty = value.value_type
+        builder.values.push(value)
+        if owner.root.is_present() { try builder.protect(ty, span) }
+        return
+    }
+    if let present(Binding.ErasedWriteSink(sink_id, target, param_idx)) = fact.binding {
+        if param_idx >= signature.parameters.len() { throw LoweringError.Inconsistent(span) }
+        builder.emit_value(Operation.Parameter(param_idx), signature.parameters[param_idx], span)
+        let param_val = try builder.pop_value(span)
+        let ptr_ty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, ptr_ty, param_val.slot)), ptr_ty, span)
+        let ctx_val = try builder.pop_value(span)
+        let DataType.Callable(contract) = try field_data_type(checked[sink_id.module_index].products[sink_id.index].fields[1usize].field_type, span) else {
+            throw LoweringError.Inconsistent(span)
         }
-        let owner = try builder.consume_local(slot, span)
-        if let DataType.Product(product) = owner.value_type, let present(source_root) = owner.root {
-            let parts = try split_owned_product(mut builder, checked, product, source_root, span)
-            let base = builder.local_indices.len()
-            builder.local_indices.resize(base + parts.len(), none)
-            let stored_base = base
-            let _ = builder.split_locals.insert(slot, stored_base)
-            for idx in 0usize..parts.len() {
-                let part = parts[idx]
-                try builder.bind_raw(base + idx, part, span, true)
+        builder.emit_value(Operation.FunctionAddress(FunctionId(target.module_index, target.index), contract), DataType.Callable(contract), span)
+        let fn_val = try builder.pop_value(span)
+        var sink_args = List<usize>()
+        sink_args.push(ctx_val.slot)
+        sink_args.push(fn_val.slot)
+        builder.emit_value(Operation.Construct(sink_id, take sink_args), DataType.Product(sink_id), span)
+        return
+    }
+    if let present(Binding.FormatRecipe(_, _, _, _)) = fact.binding {
+        builder.work.push(Work.FormatRecipe(id))
+        var pos = item.children.end
+        while pos > item.children.begin {
+            pos -= 1u32
+            let part = parsed.nodes[parsed.children[pos as usize].index as usize]
+            if part.kind.is(NodeKind.FormatHole) && part.children.end > part.children.begin {
+                builder.work.push(Work.Evaluate(child(parsed, part, 0usize)))
             }
-            let chosen = try builder.consume_local(base + member, span)
-            let value = try builder.take_value(chosen, span)
-            let ty = value.value_type
-            builder.values.push(value)
-            if chosen.root.is_present() { try builder.protect(ty, span) }
-            return
         }
-        throw LoweringError.Inconsistent(span)
+        return
     }
     if let present(Binding.FormatLiteral(target)) = fact.binding {
-        var literal = b"\"".to_vec()
-        for index in item.children.begin..item.children.end {
-            let piece = parsed.nodes[parsed.children[index as usize].index as usize].span
-            let raw = read source.bytes.as_slice()[piece.begin as usize..piece.end as usize]
-            var position = 0usize
-            while position < raw.len() {
-                let byte: u8 = raw[position]
-                position += 1usize
-                if (byte == b'{' || byte == b'}') && position < raw.len() && raw[position] == byte {
-                    position += 1usize
-                }
-                literal.push(byte)
-            }
-        }
-        literal.push(b'"')
         var diagnostics = Diagnostics()
-        let present(bytes) = take text_literal(literal.as_slice(), span, mut diagnostics) else { throw LoweringError.Inconsistent(span) }
+        let decoded = if item.kind.is(NodeKind.Text) {
+            text_literal(read source.bytes.as_slice()[span.begin as usize..span.end as usize], span, mut diagnostics)
+        } else {
+            var literal = b"\"".to_vec()
+            for index in item.children.begin..item.children.end {
+                let piece = parsed.nodes[parsed.children[index as usize].index as usize].span
+                let raw = read source.bytes.as_slice()[piece.begin as usize..piece.end as usize]
+                var position = 0usize
+                while position < raw.len() {
+                    let byte: u8 = raw[position]
+                    position += 1usize
+                    if (byte == b'{' || byte == b'}') && position < raw.len() && raw[position] == byte {
+                        position += 1usize
+                    }
+                    literal.push(byte)
+                }
+            }
+            literal.push(b'"')
+            text_literal(literal.as_slice(), span, mut diagnostics)
+        }
+        let present(bytes) = take decoded else { throw LoweringError.Inconsistent(span) }
         builder.emit_value(Operation.StaticView(take bytes, true), DataType.StaticText, span)
         let tail = try builder.pop_value(span)
         let present(view) = fact.view else { throw LoweringError.Inconsistent(span) }
@@ -245,7 +259,8 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
         return
     }
     if let present(Binding.BorrowReceiver(operand)) = fact.binding {
-        let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, operand)
+        let writable = if let present(DataType.ProductPlace(_)) = fact.view { true } else { false }
+        let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, operand, writable)
         builder.values.push(place)
         return
     }
@@ -578,11 +593,10 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                 let at = parsed.nodes[subject.index as usize].span
                 let owner = try builder.consume_local(if parameter { signature.local_count + index } else { index }, at)
                 builder.values.push(owner)
-            } else if let present(Binding.TakeTupleField(parameter, index, member)) = input.binding {
+            } else if let present(Binding.TakeProductField(parameter, index, member, _)) = input.binding {
                 let at = parsed.nodes[subject.index as usize].span
                 let slot = if parameter { signature.local_count + index } else { index }
-                let present(base) = builder.split_locals.get(slot) else { throw LoweringError.Inconsistent(at) }
-                let owner = try builder.consume_local(*base + member, at)
+                let owner = try builder.take_product_field(checked, slot, member, at)
                 builder.values.push(owner)
             } else if let present(Binding.ReadMatchPlace(_) | Binding.ReadOptionalCell(_, _)) = input.binding {} else { builder.work.push(Work.Evaluate(subject)) }
         },
@@ -657,6 +671,19 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                 }
                 return
             }
+            var sequence = range_id
+            while parsed.nodes[sequence.index as usize].kind.is(NodeKind.Group) {
+                sequence = child(parsed, parsed.nodes[sequence.index as usize], 0usize)
+            }
+            if let present(sequence_fact) = expressions.expression(sequence),
+                let present(Binding.ByteWindows(base, width)) = sequence_fact.binding {
+                builder.work.push(Work.ForWindows(id))
+                builder.work.push(Work.Evaluate(width))
+                if let present(borrowed) = expressions.mutable_argument(base) {
+                    builder.work.push(Work.Borrow(borrowed, parsed.nodes[base.index as usize].span, false))
+                } else { builder.work.push(Work.Evaluate(base)) }
+                return
+            }
             builder.work.push(Work.ForStart(id, range_id))
             if range.kind.is(NodeKind.Range) {
                 builder.work.push(Work.Evaluate(child(parsed, range, 1)))
@@ -714,6 +741,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             }
         },
         NodeKind.Call => {
+            if let present(Binding.ByteWindows(_, _)) = fact.binding { throw LoweringError.Unsupported(span) }
             if let present(Binding.IntegerBigEndianBytes) = fact.binding {
                 let callee = parsed.nodes[child(parsed, item, 0usize).index as usize]
                 builder.work.push(Work.IntegerBigEndianBytes(span))
@@ -778,6 +806,33 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                 builder.emit(Operation.Integer(scalar, bits), scalar, span)
                 return
             }
+            if let present(Binding.PartitionPoint(predicate, slot, list)) = fact.binding {
+                let callee = parsed.nodes[child(parsed, item, 0usize).index as usize]
+                let recv = child(parsed, callee, 0usize)
+                builder.work.push(Work.PartitionPoint(predicate, slot, list, span))
+                if let present(borrowed) = expressions.mutable_argument(recv) {
+                    builder.work.push(Work.Borrow(borrowed, parsed.nodes[recv.index as usize].span, false))
+                } else {
+                    builder.work.push(Work.Evaluate(recv))
+                }
+                return
+            }
+            if let present(Binding.SortSlice(body_expr, slot_a, target_pt, by_key, is_list)) = fact.binding {
+                let callee = parsed.nodes[child(parsed, item, 0usize).index as usize]
+                let recv = if callee.kind.is(NodeKind.Field) {
+                    child(parsed, callee, 0usize)
+                } else {
+                    let args_node = parsed.nodes[child(parsed, item, 1usize).index as usize]
+                    child(parsed, args_node, 0usize)
+                }
+                builder.work.push(Work.SortSlice(body_expr, slot_a, target_pt, by_key, is_list, span))
+                if let present(borrowed) = expressions.mutable_argument(recv) {
+                    builder.work.push(Work.Borrow(borrowed, parsed.nodes[recv.index as usize].span, true))
+                } else {
+                    builder.work.push(Work.Evaluate(recv))
+                }
+                return
+            }
             if fact.binding.is_none() {
                 let callee = parsed.nodes[child(parsed, item, 0).index as usize]
                 let arguments = parsed.nodes[child(parsed, item, 1).index as usize]
@@ -791,15 +846,11 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                     let member_node = parsed.nodes[child(parsed, callee, 1usize).index as usize]
                     let msp = read source.bytes.as_slice()[member_node.span.begin as usize..member_node.span.end as usize]
                     let recv = child(parsed, callee, 0usize)
-                    if msp == b"partition_point" {
-                        builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
-                        return
-                    }
                     if msp == b"sort_unstable_by" || msp == b"sort_by_key" {
                         builder.emit(Operation.Unit, Scalar.Unit, span)
                         return
                     }
-                    if msp == b"chars" || msp == b"iter" || msp == b"windows" || msp == b"clone" {
+                    if msp == b"chars" || msp == b"iter" || msp == b"clone" {
                         if let present(borrowed) = expressions.mutable_argument(recv) {
                             builder.work.push(Work.Borrow(borrowed, parsed.nodes[recv.index as usize].span, false))
                         } else {
@@ -895,7 +946,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             let receiver_node = if callee.kind.is(NodeKind.Field) { present(child(parsed, callee, 0usize)) } else { none }
             let method_receiver = if let present(base) = receiver_node { expressions.mutable_argument(base) } else { none }
             let value_receiver = if let present(base) = receiver_node, let present(value) = expressions.expression(base),
-                let present(Binding.TakeOwned(_, _) | Binding.TakeTupleField(_, _, _)) = value.binding { present(base) } else { none }
+                let present(Binding.TakeOwned(_, _) | Binding.TakeProductField(_, _, _, _)) = value.binding { present(base) } else { none }
             let value_receiver = match fact.binding {
                 present(Binding.ValueReceiverCall(_)) => receiver_node,
                 present(Binding.ThrowingCall(_, _, true)) | present(Binding.CaptureCall(_, _, true)) => receiver_node,
@@ -943,6 +994,10 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                     let at = parsed.nodes[argument.index as usize].span
                     if let present(argument_fact) = expressions.expression(argument) {
                         match argument_fact.binding {
+                            present(Binding.ErasedWriteSink(_, _, _)) => {
+                                builder.work.push(Work.Evaluate(argument))
+                                continue
+                            },
                             present(Binding.ByteArrayArgument(writable, descriptor)) => builder.work.push(Work.ByteArrayView(argument.index, writable, descriptor, at)),
                             present(Binding.SliceRange(lower, upper, inclusive)) => {
                                 let writable = if let present(DataType.MutableBytes(_)) = argument_fact.view { true } else { false }
@@ -1197,32 +1252,40 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                 builder.emit(Operation.Integer(scalar, bits), scalar, span)
                 return
             }
+            let base_id = child(parsed, item, 0usize)
+            var base_node = base_id
+            while parsed.nodes[base_node.index as usize].kind.is(NodeKind.Group) {
+                base_node = child(parsed, parsed.nodes[base_node.index as usize], 0usize)
+            }
+            if let present(Binding.LoadField(_, member) | Binding.ProjectPlace(_, member) | Binding.Project(_, member)) = fact.binding,
+                let present(base_fact) = expressions.expression(base_node) {
+                let root_slot = match base_fact.binding {
+                    present(Binding.Local(slot)) => present(slot),
+                    present(Binding.Parameter(index)) => present(signature.local_count + index),
+                    present(Binding.TakeOwned(parameter, index)) => present(if parameter { signature.local_count + index } else { index }),
+                    _ => none
+                }
+                if let present(slot) = root_slot, let present(base) = builder.split_local(slot) {
+                    let position = try builder.local_position(base + member, span)
+                    let value = builder.locals[position].value
+                    if value.root.is_none() && value.value_type.stored_type().is_none() {
+                        builder.values.push(value)
+                        return
+                    }
+                }
+            }
             if let present(Binding.LoadField(product, member)) = fact.binding {
                 let present(result) = value_type(fact) else { throw LoweringError.Inconsistent(span) }
-                let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, child(parsed, item, 0usize))
+                let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, base_id)
                 builder.emit_value(Operation.LoadField(product, member, place.slot), result, span)
                 return
             }
             if let present(Binding.ProjectPlace(product, member)) = fact.binding {
-                let base_id = child(parsed, item, 0usize)
-                var base_node = base_id
-                while parsed.nodes[base_node.index as usize].kind.is(NodeKind.Group) {
-                    base_node = child(parsed, parsed.nodes[base_node.index as usize], 0usize)
-                }
                 if let present(base_fact) = expressions.expression(base_node) {
                     let root_slot = match base_fact.binding {
                         present(Binding.Local(slot)) => present(slot),
                         present(Binding.Parameter(index)) => present(signature.local_count + index),
                         _ => none
-                    }
-                    if let present(slot) = root_slot, let present(base) = builder.split_locals.get(slot) {
-                        let virtual_slot = *base + member
-                        let position = try builder.local_position(virtual_slot, span)
-                        let value = builder.locals[position].value
-                        if value.root.is_none() && value.value_type.stored_type().is_none() {
-                            builder.values.push(value)
-                            return
-                        }
                     }
                     if let present(slot) = root_slot, builder.local_indices[slot].is_present() {
                         let position = try builder.local_position(slot, span)
@@ -1242,7 +1305,8 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                     return
                 }
                 let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, id)
-                let loaded = if let present(st) = place.value_type.stored_type(), owns_value(checked, st) { place }
+                let loaded = if let present(DataType.ReadProductPlace(_) | DataType.ProductPlace(_)) = fact.view { place }
+                    else if let present(st) = place.value_type.stored_type(), owns_value(checked, st) { place }
                     else { try builder.load(place, span) }
                 builder.values.push(loaded)
                 return

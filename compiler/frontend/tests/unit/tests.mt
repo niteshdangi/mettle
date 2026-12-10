@@ -532,19 +532,16 @@ fn alias_application_dependency_cycles(): Unit {
 
 @test
 fn aliases_of_owned_tuple_layouts(): Unit {
-    let source = b"type Buffer<T> { value: T; drop {} }\nalias Buffer32 = Buffer<u32>\nalias Key = (bool, usize, usize, Buffer32)\nalias Same = (bool, usize, usize, Buffer<u32>)\nfn size(): usize { core.mem.size_of<Key>() + core.mem.size_of<Same>() }"
+    let source = b"type Buffer<T> { value: T; drop {} }\nalias Buffer32 = Buffer<u32>\nalias Key = (bool, usize, usize, Buffer32)\nalias Same = (bool, usize, usize, Buffer<u32>)\nfn size(): usize { core.mem.size_of<Key>() + core.mem.size_of<Same>() }\nfn read_key(read key: Key): usize { key.1 }"
     let (_, checked) = (capture check_test_source(source)).or_panic()
     assert(checked.products.len() == 3usize, "equivalent application spellings must use one tuple layout")
     let tuple = read checked.products[2usize]
     let present(layout) = tuple.layout else { panic("expected a tuple layout") }
     assert(layout.size == 32u64 && tuple.fields[3usize].offset == 24u64 &&
-        !tuple.copyable && !tuple.value_eligible && !tuple.read_eligible,
-        "non-Copy tuple needs a layout without gaining value or borrow support")
-    let failure(error) = take capture check_test_source(
-        b"type Buffer<T> { value: T; drop {} }\nalias Key = (usize, Buffer<u32>)\nfn read_key(read key: Key): Unit {}") else {
-        panic("layout-only tuple admitted as a readonly parameter")
-    }
-    let CheckPhase.Feature = error.phase else { panic("expected a feature boundary for layout-only tuples") }
+        !tuple.copyable && !tuple.value_eligible && tuple.read_eligible,
+        "a readable tuple with owned fields must retain its non-Copy layout")
+    assert(checked.functions[1usize].parameters[0usize].is(DataType.ReadProductPlace(ProductId(0usize, 2usize))),
+        "borrowed tuple argument must retain the concrete tuple identity")
 }
 
 @test
@@ -623,8 +620,6 @@ fn inherent_static_diagnostics(): Unit {
     let cases = [
         ("copy type X { n: i32 }\nextend X { static fn f(): i32 { 0 } }\nextend X { static fn f(n: i32): i32 { n } }",
             CheckPhase.Type, "overlapping inherent method declarations"),
-        ("copy type X { n: i32 }\nextend X { static fn f(): i32 { 0 }; take fn get(): i32 { self.n } }",
-            CheckPhase.Feature, "native semantic checking does not support this construct yet"),
         ("copy type X { n: i32 }\nextend X { static fn f(): i32 { 0 } }\nfn main(): i32 { let X = X(1); X.f() }",
             CheckPhase.Feature, "native semantic checking does not support this construct yet")
     ]
@@ -632,6 +627,7 @@ fn inherent_static_diagnostics(): Unit {
         let failure(error) = capture check_test_source(source.as_bytes()) else { panic("invalid inherent method accepted") }
         assert((error.phase as u32) == (phase as u32) && error.message == message, "wrong inherent method diagnostic")
     }
+    let _ = (capture check_test_source(b"copy type X { n: i32 }\nextend X { take fn get(): i32 { self.n } }\nfn run(): i32 { X(1).get() }")).or_panic()
 }
 
 @test
@@ -893,6 +889,18 @@ fn mixed_product_region_storage_declarations(): Unit {
 }
 
 @test
+fn check_multiple_regional_slice_fields(): Unit {
+    let source = b"copy type Views<region r> { first: read [u8] from r; second: read [u8] from r }\nfn split<region r>(read bytes: [u8] from r): Views<region r> { Views(bytes, bytes) }\nfn size(read views: Views): usize { views.first.len() + views.second.len() }"
+    let (_, checked) = (capture check_test_source(source)).or_panic()
+    let DataType.RegionProduct(result, mettle_types.SliceBacking.Parameter(0usize)) =
+        checked.functions[0usize].result else { panic("construction lost its declared backing") }
+    let DataType.ReadProductPlace(parameter) =
+        checked.functions[1usize].parameters[0usize] else { panic("readonly parameter lost place access") }
+    assert(result.is(parameter) && checked.products[result.index].fields.len() == 2usize,
+        "both slice fields must share the same regional product")
+}
+
+@test
 fn generic_region_text_identity(): Unit {
     let prefix = """
         import core.text.Text as CanonicalText
@@ -971,6 +979,74 @@ fn generic_static_unsized_obligations(): Unit {
 }
 
 @test
+fn check_generic_mutable_scalar_local(): Unit {
+    let good = b"interface Input { fn width(): usize }\ncopy type File { width: usize }\nextend File implements Input { fn width(): usize { self.width } }\ninterface Sink { mut fn push(read bytes: [u8]): Unit throws i32; mut fn set_input(read source: Input): Unit throws i32 }\nfn next_index(read bytes: [u8]): usize? { if bytes.is_empty() { none } else { present(0usize) } }\nfn count(mut sink: Sink, read file: File, read bytes: [u8], read widths: [usize]): usize throws i32 { try sink.set_input(file); var n = 0usize; while let present(index) = next_index(read bytes[n..]) { try sink.push(read bytes[n..]); n += index + 1usize }; for byte in bytes[..n] { if (byte & 128u8) != 0u8 { n += widths[0usize]; try sink.push([b'a']) } }; n }"
+    let _ = (capture check_test_source(good)).or_panic()
+    let forwarding = b"interface Sink { mut fn push(read bytes: [u8]): Unit throws i32 }\nfn send(mut sink: Sink, read data: [u8]): Unit throws i32 { try sink.push(data) }\nfn offset(read data: [u8]): u32? { if data.is_empty() { none } else { present(0u32) } }\nfn relay(mut sink: Sink, read data: [u8]): Unit throws i32 { if let present(n) = offset(data), n as usize <= data.len() { try send(mut sink, data); return }; try send(mut sink, data) }"
+    let _ = (capture check_test_source(forwarding)).or_panic()
+    let range = b"fn count<T>(take item: T): usize { var n = 0usize; for index in 0usize..4usize { if index < 2usize { continue }; n += index }; n }"
+    let _ = (capture check_test_source(range)).or_panic()
+    let bad = b"fn count<T>(take value: T): usize { let n = 0usize; n += 1usize; n }"
+    let failure(error) = take capture check_test_source(bad) else { panic("accepted assignment to an immutable generic local") }
+    let CheckPhase.Ownership = error.phase else { panic("expected an ownership diagnostic") }
+}
+
+@test
+fn check_generic_continue_preserves_moves(): Unit {
+    let source = b"fn repeat<T>(take value: T): Unit { loop { let consumed = take value; continue } }"
+    let failure(error) = take capture check_test_source(source) else { panic("accepted a repeated move through continue") }
+    let CheckPhase.Ownership = error.phase else { panic("expected a move diagnostic") }
+}
+
+@test
+fn check_generic_mutable_array_split(): Unit {
+    let good = b"interface Reader { mut fn fill(mut bytes: [u8]): usize throws i32 }\nfn load(mut input: Reader, limit: usize): usize throws i32 { var buffer = [0u8; 8]; try input.fill(buffer.split_at_mut(limit).0) }"
+    match take capture check_test_source(good) {
+        success(_) => {},
+        failure(error) => core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}")
+    }
+    let bad = b"interface Reader { mut fn fill(mut bytes: [u8]): usize throws i32 }\nfn load(mut input: Reader, limit: usize): usize throws i32 { let buffer = [0u8; 8]; try input.fill(buffer.split_at_mut(limit).0) }"
+    let failure(error) = take capture check_test_source(bad) else { panic("accepted a mutable slice of an immutable array") }
+    let CheckPhase.Ownership = error.phase else { panic("expected an ownership diagnostic") }
+}
+
+@test
+fn check_generic_read_outcome_keeps_its_owner(): Unit {
+    let good = b"interface Probe { fn sample(): usize }\ncopy type Entry { value: usize }\ncopy type Container { item: Entry }\nextend Container { fn view(): read Entry from self { read self.item } }\nfn create(): Container throws i32 { Container(Entry(7usize)) }\nfn scan(read probe: Probe): usize { let stored = capture create(); let selected = match read stored { success(value) => value.view(), failure(_) => { return 0usize } }; selected.value }"
+    match take capture check_test_source(good) {
+        success(_) => {},
+        failure(error) => core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}")
+    }
+    let bad = b"interface Probe { fn sample(): usize }\ncopy type Entry { value: usize }\nfn create(): Entry throws i32 { Entry(7usize) }\nfn scan(read probe: Probe): usize { let stored = capture create(); let selected = match read stored { success(value) => value, failure(_) => { return 0usize } }; let moved = take stored; selected.value }"
+    let failure(error) = take capture check_test_source(bad) else { panic("accepted a view of a moved outcome") }
+    if let CheckPhase.Region = error.phase {} else { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+}
+
+@test
+fn generic_text_view_keeps_its_receiver(): Unit {
+    let source = b"import core.text.Text\ninterface Probe { fn sample(): usize }\ncopy type Label { text: read Text from static }\nextend Label { fn view(): read Text from self { self.text } }\nfn scan(read probe: Probe, read owner: Label): usize { owner.view().as_bytes().len() }"
+    if let failure(error) = take capture check_text_bound_modules(source) {
+        core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}")
+    }
+}
+
+@test
+fn generic_scalar_match_infers_optional_payload(): Unit {
+    let source = b"interface Probe { fn sample(): usize }\nfn scan(read probe: Probe, byte: u8): u8 { let selected = match byte { b'a' => present(b'b'), _ => none }; if let present(value) = selected { return value }; 0u8 }"
+    if let failure(error) = take capture check_test_source(source) {
+        core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}")
+    }
+}
+
+@test
+fn generic_capture_block_infers_its_error(): Unit {
+    let source = b"interface Probe { fn sample(): usize }\nfn step(): usize throws u8 { 3usize }\nfn scan(read probe: Probe): usize { let result = capture { let value = try step(); value + 1usize }; match take result { success(value) => value, failure(code) => code as usize } }"
+    if let failure(error) = take capture check_test_source(source) {
+        core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}")
+    }
+}
+
+@test
 fn unused_generic_body_requires_owned_abstract_values(): Unit {
     let failure(error) = take capture check_test_source(b"fn bad<T>(x: T): T { x }\nfn run(): i32 { 42 }") else {
         panic("accepted an invalid unused generic")
@@ -980,7 +1056,7 @@ fn unused_generic_body_requires_owned_abstract_values(): Unit {
 
 @test
 fn scalar_associated_type_selection(): Unit {
-    let source = b"const OFFSET: i32 = 0\nfn keep(value: i32.(Pick<bool>).Output): i32.(Pick<bool>).Output { value }\ntype Flag { value: i32.(Pick<i32>).Output }\ninterface Pick<T> { static fn make(): Self.Output; type Output }\n@fallback\nextend i32 implements Pick<bool> { static fn make(): Self.Output { 1 }; type Output = bool }\nextend i32 implements Pick<bool> { type Output = i32; static fn make(): Self.Output { 7 } }\n@fallback\nextend i32 implements Pick<i32> { type Output = bool; static fn make(): bool { true } }\nfn run(): i32 { let n: i32.(Pick<bool>).Output = i32.(Pick<bool>).make(); if i32.(Pick<i32>).make() { keep(n + OFFSET) } else { 0 } }"
+    let source = b"const OFFSET: i32 = 0\nfn keep(value: i32.(Pick<bool>).Output): i32.(Pick<bool>).Output { value }\ntype Flag { value: i32.(Pick<i32>).Output }\ninterface Pick<T> { static fn make(): Self.Output; type Output }\n@fallback\nextend i32 implements Pick<bool> { static fn make(): Self.Output { true }; type Output = bool }\nextend i32 implements Pick<bool> { type Output = i32; static fn make(): Self.Output { 7 } }\n@fallback\nextend i32 implements Pick<i32> { type Output = bool; static fn make(): bool { true } }\nfn run(): i32 { let n: i32.(Pick<bool>).Output = i32.(Pick<bool>).make(); if i32.(Pick<i32>).make() { keep(n + OFFSET) } else { 0 } }"
     let (parsed, checked) = (capture check_test_source(source)).or_panic()
     let FieldType.Scalar(Scalar.Bool) = checked.products[0usize].fields[0usize].field_type else {
         panic("field did not use the fallback's associated type")
@@ -1587,9 +1663,7 @@ fn scalar_local_diagnostics(): Unit {
         ("fn f(): bool { var n = true; n %= false; n }", CheckPhase.Type, "n %= false", "operator is not available for this scalar type"),
         ("fn f(): i32 { let n = n; n }", CheckPhase.Name, "n", "unresolved value"),
         ("fn f(): i32 { let _ = { let hidden = 1; hidden }; hidden }", CheckPhase.Name, "hidden", "unresolved value"),
-        ("fn f(): i32 { 1 }\nfn g(): Unit { let _ = f }", CheckPhase.Feature, "f", "native semantic checking does not support this construct yet"),
-        ("fn f(): Unit { var n: i32; () }", CheckPhase.Feature, "i32", "native semantic checking does not support this construct yet"),
-        ("fn f(): i32 { var n = 1; n &= 2; n }", CheckPhase.Feature, "&=", "native semantic checking does not support this construct yet")
+        ("fn f(): i32 { 1 }\nfn g(): Unit { let _ = f }", CheckPhase.Feature, "f", "native semantic checking does not support this construct yet")
     ]
     for (source, phase, lexeme, message) in read cases {
         let failure(error) = capture check_test_source(source.as_bytes()) else { panic("invalid scalar local accepted") }
@@ -1598,6 +1672,8 @@ fn scalar_local_diagnostics(): Unit {
         assert((error.phase as u32) == (phase as u32) && error.message == message &&
             read bytes[span.begin as usize..span.end as usize] == lexeme.as_bytes(), "wrong local diagnostic")
     }
+    let _ = (capture check_test_source(b"fn f(): Unit { var n: i32; () }")).or_panic()
+    let _ = (capture check_test_source(b"fn f(): i32 { var n = 1; n &= 2; n }")).or_panic()
 }
 
 @test

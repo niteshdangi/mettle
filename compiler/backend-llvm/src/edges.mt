@@ -46,7 +46,7 @@ pub parent fn plan_blocks(read function: Function, checks: OverflowChecks): (Lis
     for id in 0usize..function.blocks.len() {
         if !reachable[id] { continue }
         match read function.blocks[id].terminator {
-            Terminator.Return(_) | Terminator.Raise(_) | Terminator.Abort | Terminator.CallNever(_, _, _, _) => {},
+            Terminator.Return(_) | Terminator.Raise(_) | Terminator.Abort | Terminator.Panic(_) | Terminator.CallNever(_, _, _, _) => {},
             Terminator.Jump(edge) => { if edge.block < blocks.len() { blocks[edge.block].incoming.push(Incoming(id, false)) } },
             Terminator.Branch(_, yes, no) | Terminator.SwitchOutcome(_, _, yes, no) | Terminator.SwitchOwnedOutcome(_, _, _, _, yes, no) | Terminator.SwitchOptional(_, _, yes, no) | Terminator.SwitchOwnedOptional(_, _, _, yes, no) | Terminator.BranchVariant(_, _, _, yes, no) | Terminator.BranchOwnedVariant(_, _, _, _, yes, no) | Terminator.BranchReadVariant(_, _, _, yes, no) | Terminator.BranchOptionalCell(_, _, yes, no) => {
                 if yes.block < blocks.len() { blocks[yes.block].incoming.push(Incoming(id, false)) }

@@ -88,10 +88,73 @@ fn lower_dependent_byte_slice_pointer(): Unit throws LoweringError {
 }
 
 @test
+fn lower_partition_point_with_capture(): Unit {
+    let verified = match take capture lower_mounted_test(
+        b"fn boundary(read values: [u8], limit: u8): usize { values.partition_point(fn(read item: u8): bool { item <= limit }) }\nfn main(): i32 { if boundary(b\"abcd\", b'b') == 2usize { 0 } else { 1 } }",
+        b"") {
+        success(program) => take program,
+        failure(LoweringError.Invalid(error)) =>
+            core.panic.panic_fmt(f"invalid verified partition flow at {error.span.begin}, violation {error.violation as u32}"),
+        failure(LoweringError.Inconsistent(span)) => core.panic.panic_fmt(f"inconsistent partition facts at {span.begin}"),
+        failure(LoweringError.Uninitialized(span)) => core.panic.panic_fmt(f"uninitialized partition value at {span.begin}"),
+        failure(LoweringError.Unsupported(span)) => core.panic.panic_fmt(f"unsupported partition lowering at {span.begin}")
+    }
+    let program = verified.program()
+    let function = read program.modules[0usize].functions[0usize]
+    var indexes = false
+    var compares = false
+    for block in function.blocks.as_slice() {
+        for instruction in block.instructions.as_slice() {
+            if let Operation.SliceIndex(_, _, _, _, _) = instruction.operation { indexes = true }
+            if let Operation.Compare(mettle_ir.Comparison.LessEqual, Scalar.U8, _, _) = instruction.operation { compares = true }
+        }
+    }
+    assert(indexes && compares, "the binary search must load an element and evaluate the capturing predicate")
+}
+
+@test
+fn lower_owned_regional_cursor(): Unit throws LoweringError {
+    let app = b"type Cursor<region r> { values: read [usize] from r; index: usize }\nextend<region r> Cursor<region r> { mut fn next(): usize { let value = self.values[self.index]; self.index += 1usize; value } }\nfn sum<region r>(read values: [usize] from r): usize { var cursor = Cursor(read values, 0usize); cursor.next() + cursor.next() }\nfn main(): i32 { let entries = [7usize, 11usize]; if sum(read entries[..]) == 18usize { 0 } else { 1 } }"
+    let verified = try lower_mounted_test(app, b"")
+    var keeps_region = false
+    for function in verified.program().modules[0usize].functions.as_slice() {
+        for root in function.owned.as_slice() {
+            if let DataType.RegionProduct(_, mettle_types.SliceBacking.Parameter(0usize)) = root.value_type {
+                keeps_region = true
+            }
+        }
+    }
+    assert(keeps_region, "owned cursor storage must keep the incoming slice region")
+}
+
+@test
+fn lower_readonly_regional_product_fields(): Unit throws LoweringError {
+    let verified = try lower_mounted_test(
+        b"type Entry { value: usize; drop {} }\ntype Views<region r> { bytes: read [u8] from r; entries: read [Entry] from r }\ntype Cursor<region r> { views: Views<region r>; offset: usize; entry: read Entry from r }\nfn size<region r>(read cursor: Cursor<region r>): usize { cursor.views.bytes.len() + cursor.views.entries[cursor.offset].value + cursor.entry.value }\nfn main(): i32 { 0 }",
+        b"")
+    let program = verified.program()
+    let size = read program.modules[0usize].functions[0usize]
+    let DataType.ReadProductPlace(cursor) = size.parameters[0usize] else {
+        core.panic.panic("regional owner must enter the function as a readonly place")
+    }
+    let DataType.Product(id) = mettle_ir.nominal_product(program, cursor).or_panic().fields[0usize] else {
+        core.panic.panic("the nested storage must retain its product identity")
+    }
+    assert(mettle_ir.nominal_product(program, cursor).or_panic().fields[2usize].is(DataType.ReadProductPlace(ProductId(0usize, 0usize))),
+        "a stored readonly reference must retain its pointee identity")
+    let fields = read mettle_ir.nominal_product(program, id).or_panic().fields
+    let DataType.BorrowedProducts(entry) = fields[1usize] else {
+        core.panic.panic("the non-Copy slice element must keep its nominal identity")
+    }
+    assert(fields[0usize].is(DataType.BorrowedBytes) && entry.is(ProductId(0usize, 0usize)),
+        "both readonly fields must retain their element types")
+}
+
+@test
 fn lower_concrete_specialized_destructor(): Unit throws LoweringError {
     let verified = try lower_mounted_test(
         b"import dependency.Guard32\nfn dispose(take guard: Guard32): Unit { let _ = take guard }\nfn main(): i32 { 42 }",
-        b"pub type Guard<T> { value: T; drop { self.value = 42 } }\npub alias Guard32 = Guard<i32>")
+        b"copy type T {}\npub type Guard<T> { value: T; other: usize; drop { self.other = core.mem.size_of<T>() + core.mem.size_of<Self>() } }\npub alias Guard32 = Guard<i32>")
     let program = verified.program()
     let user = read program.modules[0usize].functions[0usize]
     let DataType.Product(product) = user.parameters[0usize] else { core.panic.panic("expected an owned specialized parameter") }
@@ -100,36 +163,22 @@ fn lower_concrete_specialized_destructor(): Unit throws LoweringError {
     let destructor = destructor_id.or_panic()
     assert(destructor.module_index == product.module_index && !specialized.copyable,
         "specialization must retain its owned destructor from the declaring module")
+    let body = read program.modules[destructor.module_index].functions[destructor.index]
+    var element_size = false
+    var guard_size = false
+    for block in body.blocks.as_slice() {
+        for instruction in block.instructions.as_slice() {
+            if let Operation.Integer(Scalar.Usize, 4) = instruction.operation { element_size = true }
+            if let Operation.Integer(Scalar.Usize, 16) = instruction.operation { guard_size = true }
+        }
+    }
+    assert(element_size && guard_size, "destructor must use the concrete layouts of T and Self")
     for block in user.blocks.as_slice() {
         for instruction in block.instructions.as_slice() {
             if let Operation.DropOwned(_) = instruction.operation { return }
         }
     }
     core.panic.panic("owned specialized argument was not dropped")
-}
-
-@test
-fn reject_symbolic_specialized_destructor(): Unit {
-    let prefix = b"copy type T {}\ntype Guard<T> { value: T; drop { let _ = core.mem.size_of<T>() } }\n"
-    let mounts = alloc.vec.from_array([Map<List<u8>, usize>()])
-    let cases = [
-        (b"type LayoutOnly { guard: Guard<i32> }".to_vec(), true),
-        (b"fn consume(take guard: Guard<i32>): Unit { let _ = take guard }".to_vec(), false)
-    ]
-    for (suffix, layout_only) in cases {
-        var source = prefix.to_vec()
-        source.extend_from_slice(suffix.as_slice())
-        let sources = alloc.vec.from_array([mounted_test_source(source.as_slice(), 0usize)])
-        let result = take capture frontend.check_modules(sources, mounts, false)
-        if layout_only {
-            if let failure(error) = take result { core.panic.panic(error.message) }
-        } else {
-            let failure(error) = take result else {
-                core.panic.panic("resolved the destructor's type parameter as a module type")
-            }
-            let frontend.CheckPhase.Feature = error.phase else { core.panic.panic(error.message) }
-        }
-    }
 }
 
 @test
@@ -388,16 +437,26 @@ fn dependent_owned_result_checks_constructor_access(): Unit {
 }
 
 @test
-fn dependent_owned_result_requires_existing_application(): Unit {
-    let source = b"copy type Global {}\ntype Guard<A> { pointer: ptr<mut A>; drop {} }\nunsafe const fn make<A>(p: ptr<mut A>): Guard<A> { Guard(p) }\nfn consume(p: ptr<mut Global>): Unit { let guard = unsafe { make(p) }; let _ = take guard }"
-    let mounts = alloc.vec.from_array([Map<List<u8>, usize>()])
-    let sources = alloc.vec.from_array([mounted_test_source(source, 0usize)])
-    let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
-        core.panic.panic("admitted a dependent owner without a concrete layout or destructor")
+fn lower_new_dependent_owner_with_destructor(): Unit throws LoweringError {
+    let verified = try lower_mounted_test(
+        b"copy type Global {}\ntype Guard<A> { pointer: ptr<mut A>; drop { let _ = core.mem.size_of<A>() } }\nunsafe const fn make<A>(p: ptr<mut A>): Guard<A> { Guard(p) }\nfn consume(p: ptr<mut Global>): Unit { let guard = unsafe { make(p) }; let _ = take guard }\nfn main(): i32 { 0 }", b"")
+    let program = verified.program()
+    let consumer = read program.modules[0usize].functions[0usize]
+    for block in consumer.blocks.as_slice() {
+        for instruction in block.instructions.as_slice() {
+            if let Operation.DropOwned(root) = instruction.operation {
+                let DataType.Product(product) = consumer.owned[root].value_type else {
+                    core.panic.panic("expected the inferred owner")
+                }
+                let destructor_id = mettle_ir.product(program, product).or_panic().destructor
+                let destructor = destructor_id.or_panic()
+                assert(!program.modules[destructor.module_index].functions[destructor.index].blocks.is_empty(),
+                    "the inferred owner must have a checked destructor body")
+                return
+            }
+        }
     }
-    let frontend.CheckPhase.Feature = error.phase else { core.panic.panic(error.message) }
-    assert(error.message == "dependent owned result requires an existing concrete product application",
-        "unexpected diagnostic for a missing dependent application")
+    core.panic.panic("the inferred owner was not dropped by the caller")
 }
 
 @test

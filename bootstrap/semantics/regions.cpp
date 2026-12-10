@@ -1671,6 +1671,10 @@ void RegionPass::pattern(const Pattern &syntax, Type type, RegionId region) {
     storage[slot] = region;
   }
   for (std::size_t i = 0; i < syntax.children.size(); ++i) {
+    if (syntax.kind == PatternKind::Or || syntax.kind == PatternKind::At) {
+      pattern(syntax.children[i], type, region);
+      continue;
+    }
     auto child = type;
     while (types.isView(child))
       child = types.view(child).payload;

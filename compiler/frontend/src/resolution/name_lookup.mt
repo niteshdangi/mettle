@@ -230,12 +230,7 @@ internal fn constructor_target<region r>(read context: Context<region r>, scope:
 }
 
 fn same_pointee(a: Pointee, b: Pointee): bool {
-    match (a, b) {
-        (Pointee.Scalar(x), Pointee.Scalar(y)) => x.is(y),
-        (Pointee.Product(x), Pointee.Product(y)) => x.is(y),
-        (Pointee.Enumeration(x), Pointee.Enumeration(y)) => x.is(y),
-        _ => false
-    }
+    a.identity_key() == b.identity_key()
 }
 
 internal fn same_type_identity(a: TypeIdentity, b: TypeIdentity): bool {
@@ -255,7 +250,7 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
         if context.declarations[target.module_index].constructors.contains_key(target.index) { throw unsupported(span) }
         var id = target
         if !context.declarations[target.module_index].products[target.index].parameters.is_empty(),
-            let present(ValueType.Product(exp)) = expected_value,
+            let present(ValueType.Product(exp) | ValueType.RegionProduct(exp, _)) = expected_value,
             let present(app) = context.declarations[exp.module_index].products[exp.index].application.as_view(),
             app.origin.is(target) {
             id = exp

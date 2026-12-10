@@ -34,6 +34,7 @@
 #include "llvm/Transforms/IPO/StripDeadPrototypes.h"
 #include "llvm/Transforms/Instrumentation/AddressSanitizer.h"
 #include "llvm/Transforms/Instrumentation/ThreadSanitizer.h"
+#include "llvm/Transforms/Scalar/SROA.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 
@@ -495,6 +496,8 @@ static llvm::Error optimizeObject(llvm::Module &module,
         foldX86InductionOffsets(module);
     } else {
       pipeline.addPass(llvm::GlobalDCEPass());
+      pipeline.addPass(llvm::createModuleToFunctionPassAdaptor(
+          llvm::SROAPass(llvm::SROAOptions::PreserveCFG)));
       pipeline.run(module, modules);
       if (auto error =
               instrumentModule(module, sanitizeAddress, sanitizeThread))

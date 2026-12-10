@@ -680,8 +680,15 @@ OriginInfo origins(const ir::Function &function, const ir::Program &program,
         for (auto source : function.resultSources) {
           const auto &sources = parameterInputs[static_cast<int>(source)];
           for (auto backing : sources) {
-            if (contentsOnlyPaths.contains(path) && backing.fields.empty())
-              continue;
+            if (contentsOnlyPaths.contains(path)) {
+              if (backing.fields.empty())
+                continue;
+              auto inputPath = backing.fields;
+              inputPath.pop_back();
+              if (source < staticInputs.size() &&
+                  !staticInputs[source].contains(logicalViewPath(inputPath)))
+                continue;
+            }
             backing.fields.push_back(Projection::opaque(
                 types.isView(type) ? types.view(type).payload : Type::Unknown));
             result.effects.returns[path].insert(std::move(backing));
@@ -2110,9 +2117,7 @@ OriginInfo origins(const ir::Function &function, const ir::Program &program,
                 }
             Origins shadowed, retained;
             for (auto source : callee.resultSources) {
-              if ((!callee.blocks.empty() ||
-                   summaries.bodied(instruction.callee)) &&
-                  contentsOnlyCallPaths.contains(paths[path].first) &&
+              if (contentsOnlyCallPaths.contains(paths[path].first) &&
                   !returnedSources.contains(static_cast<int>(source)))
                 continue;
               const auto borrow =

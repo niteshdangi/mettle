@@ -78,9 +78,6 @@ public:
         items[index] =
             std::make_shared<const FunctionEffects>(std::move(*effects));
         stored[index] = true;
-        if (bodies.size() <= index)
-          bodies.resize(items.size());
-        bodies[index] = true;
       }
     }
     return supplied(index);
@@ -88,18 +85,9 @@ public:
   bool supplied(std::size_t index) const {
     return index < stored.size() && stored[index];
   }
-  // The summary was computed from a CFG the program record does not hold.
-  bool bodied(std::size_t index) const {
-    return index < bodies.size() && bodies[index];
-  }
-  void setBodied(std::size_t index, bool value) {
-    if (bodies.size() <= index)
-      bodies.resize(items.size());
-    bodies[index] = value;
-  }
 
 private:
-  mutable std::vector<bool> bodies, attempted, stored;
+  mutable std::vector<bool> attempted, stored;
   Loader loader;
   const FunctionEffects &read(std::size_t index, const Shared &value) const {
     if (reads)

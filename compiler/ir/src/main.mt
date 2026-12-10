@@ -42,7 +42,20 @@ extend ExtOp {
                 match pt.pointee {
                     mettle_types.Pointee.Scalar(s) => (3u8 + acc, s, 0usize, 0usize),
                     mettle_types.Pointee.Product(p) => (4u8 + acc, Scalar.Unit, p.module_index, p.index),
-                    mettle_types.Pointee.Enumeration(e) => (5u8 + acc, Scalar.Unit, e.module_index, e.index)
+                    mettle_types.Pointee.Enumeration(e) => (5u8 + acc, Scalar.Unit, e.module_index, e.index),
+                    other => {
+                        let payload = other.optional_payload().or_panic()
+                        let base = if acc == 0u8 { 50u8 } else { 56u8 }
+                        match payload {
+                            CopyPayload.Scalar(s) => (base, s, 0usize, 0usize),
+                            CopyPayload.Product(p) => (base + 1u8, Scalar.Unit, p.module_index, p.index),
+                            CopyPayload.ReadProduct(p) => (base + 2u8, Scalar.Unit, p.module_index, p.index),
+                            CopyPayload.Enumeration(e) => (base + 3u8, Scalar.Unit, e.module_index, e.index),
+                            CopyPayload.ReadEnumeration(e) => (64u8 + acc, Scalar.Unit, e.module_index, e.index),
+                            CopyPayload.Text => (base + 4u8, Scalar.Unit, 0usize, 0usize),
+                            CopyPayload.Callable(id) => (base + 5u8, Scalar.Unit, 0usize, id)
+                        }
+                    }
                 }
             },
             DataType.BorrowedBytes => (6u8, Scalar.U8, 0usize, 0usize),
@@ -57,6 +70,7 @@ extend ExtOp {
             DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Product(p)), _) => (34u8, Scalar.Unit, p.module_index, p.index),
             DataType.TrackedSlice(SliceElement.Optional(CopyPayload.ReadProduct(p)), _) => (35u8, Scalar.Unit, p.module_index, p.index),
             DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Enumeration(e)), _) => (36u8, Scalar.Unit, e.module_index, e.index),
+            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.ReadEnumeration(e)), _) => (63u8, Scalar.Unit, e.module_index, e.index),
             DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Text), _) => (37u8, Scalar.Unit, 0usize, 0usize),
             DataType.ReadProductPlace(p) => (10u8, Scalar.Unit, p.module_index, p.index),
             DataType.ProductPlace(p) => (11u8, Scalar.Unit, p.module_index, p.index),
@@ -73,7 +87,10 @@ extend ExtOp {
             DataType.Optional(CopyPayload.Product(p)) => (26u8, Scalar.Unit, p.module_index, p.index),
             DataType.Optional(CopyPayload.ReadProduct(p)) => (27u8, Scalar.Unit, p.module_index, p.index),
             DataType.Optional(CopyPayload.Enumeration(e)) => (28u8, Scalar.Unit, e.module_index, e.index),
+            DataType.Optional(CopyPayload.ReadEnumeration(e)) => (62u8, Scalar.Unit, e.module_index, e.index),
             DataType.Optional(CopyPayload.Text) => (29u8, Scalar.Unit, 0usize, 0usize),
+            DataType.Optional(CopyPayload.Callable(id)) => (48u8, Scalar.Unit, 0usize, id),
+            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Callable(id)), _) => (49u8, Scalar.Unit, 0usize, id),
             DataType.RegionProduct(p, _) => (30u8, Scalar.Unit, p.module_index, p.index),
             DataType.Callable(c) => (31u8, Scalar.Unit, 0usize, c),
             DataType.ReadOptionalCell(p) => (32u8, Scalar.Unit, p.module_index, p.index),
@@ -90,6 +107,25 @@ extend ExtOp {
     }
 
     pub fn decode_type(): DataType {
+        if self.type_kind == 64u8 || self.type_kind == 65u8 {
+            let access = if self.type_kind == 65u8 { mettle_types.PointerAccess.Mut } else { mettle_types.PointerAccess.Read }
+            let payload = CopyPayload.ReadEnumeration(EnumId(self.mod_idx, self.type_idx))
+            return DataType.Pointer(mettle_types.ThinPointer(access, mettle_types.Pointee.from_optional(payload)))
+        }
+        if self.type_kind >= 50u8 && self.type_kind <= 61u8 {
+            let (access, payload_kind) = if self.type_kind >= 56u8 {
+                (mettle_types.PointerAccess.Mut, self.type_kind - 56u8)
+            } else { (mettle_types.PointerAccess.Read, self.type_kind - 50u8) }
+            let payload = match payload_kind {
+                0u8 => CopyPayload.Scalar(self.scalar),
+                1u8 => CopyPayload.Product(ProductId(self.mod_idx, self.type_idx)),
+                2u8 => CopyPayload.ReadProduct(ProductId(self.mod_idx, self.type_idx)),
+                3u8 => CopyPayload.Enumeration(EnumId(self.mod_idx, self.type_idx)),
+                4u8 => CopyPayload.Text,
+                _ => CopyPayload.Callable(self.type_idx)
+            }
+            return DataType.Pointer(mettle_types.ThinPointer(access, mettle_types.Pointee.from_optional(payload)))
+        }
         match self.type_kind {
             0u8 => DataType.Scalar(self.scalar),
             1u8 => DataType.Product(ProductId(self.mod_idx, self.type_idx)),
@@ -128,6 +164,8 @@ extend ExtOp {
             34u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Product(ProductId(self.mod_idx, self.type_idx))), SliceBacking.Anonymous),
             35u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.ReadProduct(ProductId(self.mod_idx, self.type_idx))), SliceBacking.Anonymous),
             36u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Enumeration(EnumId(self.mod_idx, self.type_idx))), SliceBacking.Anonymous),
+            62u8 => DataType.Optional(CopyPayload.ReadEnumeration(EnumId(self.mod_idx, self.type_idx))),
+            63u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.ReadEnumeration(EnumId(self.mod_idx, self.type_idx))), SliceBacking.Anonymous),
             37u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Text), SliceBacking.Anonymous),
             38u8 => DataType.Array(ScalarArray(self.scalar, self.mod_idx)),
             39u8 => DataType.ArrayPlace(ScalarArray(self.scalar, self.mod_idx)),
@@ -139,6 +177,8 @@ extend ExtOp {
             45u8 => DataType.ExclusiveByteDescriptor(ProductId(self.mod_idx, self.type_idx), SliceBacking.Anonymous),
             46u8 => DataType.StaticBytes,
             47u8 => DataType.StaticText,
+            48u8 => DataType.Optional(CopyPayload.Callable(self.type_idx)),
+            49u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Callable(self.type_idx)), SliceBacking.Anonymous),
             _ => DataType.Scalar(Scalar.Unit)
         }
     }
@@ -161,6 +201,7 @@ pub enum Operation {
     IntegerBigEndianBytes(Scalar, usize),
     InitOwned(usize, usize), MoveOwned(usize), BorrowOwned(usize, bool), DropOwned(usize),
     SplitOwned(ProductId, usize, List<usize?>),
+    OwnedOptionalPresent(usize),
     StoreOptionalField(ProductId, usize, usize, usize?), BorrowOptionalField(ProductId, usize, usize),
     DropOptionalField(ProductId, usize, usize),
     ProjectStorage(ProductId, usize, usize), LoadField(ProductId, usize, usize), ProjectByteTail(ProductId, usize),
@@ -211,7 +252,7 @@ pub type Instruction { pub operation: Operation; pub span: Span }
 pub type Edge { pub block: usize; pub arguments: List<usize> }
 pub copy enum InvokeTarget { Direct(FunctionId), DirectOwned(FunctionId, usize?, usize?), Indirect(usize, usize) }
 pub enum Terminator {
-    Return(usize), Raise(usize), Jump(Edge), Branch(usize, Edge, Edge), Abort,
+    Return(usize), Raise(usize), Jump(Edge), Branch(usize, Edge, Edge), Abort, Panic(usize),
     CallNever(FunctionId, List<usize>, List<DataType>, Span), Invoke(InvokeTarget, List<usize>, Edge?, Edge, Span),
     SwitchOutcome(OutcomeType, usize, Edge, Edge), SwitchOptional(CopyPayload, usize, Edge, Edge),
     SwitchOwnedOutcome(OutcomeType, usize, usize?, usize?, Edge, Edge),
@@ -258,6 +299,18 @@ extend Function {
     }
 }
 pub type Product { pub fields: List<DataType>; pub span: Span; pub byte_tail: bool; pub region_field: usize?; pub copyable: bool; pub destructor: FunctionId? }
+
+extend Product {
+    internal fn regional_text(index: usize): bool {
+        self.region_field.is_present() && self.fields[index].is(DataType.BorrowedText)
+    }
+
+    internal fn regional_slice(index: usize): SliceElement? {
+        if self.region_field.is_none() { return none }
+        if let present((element, SliceBacking.Anonymous)) = self.fields[index].slice() { return present(element) }
+        none
+    }
+}
 pub type VariantFields { pub first: usize; pub types: List<DataType> }
 pub type Enumeration {
     pub representation: EnumRepresentation
@@ -314,11 +367,12 @@ pub fn enumeration(read program: Program, id: EnumId): (read Enumeration from pr
 }
 
 pub fn read_variant_field(read program: Program, field: DataType): DataType {
-    if is_owned(program, field) { field.as_read_place().or(field) } else { field }
+    if is_owned(program, field) { field.borrowed_field() } else { field }
 }
 
 pub fn is_owned(read program: Program, value: DataType): bool {
-    if let DataType.Product(id) = value, let present(item) = product(program, id) { return !item.copyable && !item.byte_tail }
+    if let DataType.Product(id) | DataType.RegionProduct(id, _) = value,
+        let present(item) = nominal_product(program, id) { return !item.copyable && !item.byte_tail }
     if let DataType.Enumeration(id) = value, let present(item) = enumeration(program, id) { return !item.copyable }
     if let DataType.Optional(payload) = value { return is_owned(program, payload.value_type()) }
     if let DataType.Outcome(outcome) = value {

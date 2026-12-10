@@ -10,18 +10,19 @@ using ir::Op;
 // rerunning it after later passes add calls reuses the existing contracts.
 void callableContracts(ir::Program &program, std::size_t firstFunction) {
   auto key = [&](const ir::Instruction &instruction) {
-    const auto &signature = program.types->callable(instruction.indirectType);
+    const auto type = instruction.erasedDispatch ? instruction.target.type
+                                                 : instruction.indirectType;
+    const auto regionSignature =
+        instruction.erasedDispatch ? instruction.indirectType : Type::Unknown;
+    const auto &signature = program.types->callable(type);
     bool twoPhase = instruction.erasedDispatch &&
                     !signature.parameters.empty() &&
                     signature.parameters[0].mode == ParameterMode::Mut;
-    return std::tuple{instruction.indirectType, twoPhase,
+    return std::tuple{type, regionSignature, twoPhase,
                       instruction.callLocalParameters};
   };
-  auto externalName = [](Type type, bool twoPhase) {
-    return "mettle.indirect." + std::to_string(type.index()) +
-           (twoPhase ? ".two-phase" : "");
-  };
-  std::map<std::tuple<Type, bool, std::vector<std::size_t>>, int> contracts;
+  using ContractKey = std::tuple<Type, Type, bool, std::vector<std::size_t>>;
+  std::map<ContractKey, int> contracts;
   std::vector<std::size_t> pending;
   for (std::size_t f = firstFunction; f < program.functions.size(); ++f) {
     if (auto index = program.deferredFunctionIndex(f);
@@ -37,35 +38,38 @@ void callableContracts(ir::Program &program, std::size_t firstFunction) {
   }
   if (contracts.empty())
     return;
-  std::map<std::pair<std::string, std::vector<std::size_t>>, int> existing;
+  std::map<std::string, int> existing;
   for (std::size_t f = 0; f < program.functions.size(); ++f) {
     if (auto index = program.deferredFunctionIndex(f);
         index && !index->indirectContract)
       continue;
     const auto &function = program.functions[f];
     if (function.indirectContract)
-      existing.emplace(
-          std::pair{function.externalName, function.callLocalParameters},
-          static_cast<int>(f));
+      existing.emplace(function.externalName, static_cast<int>(f));
   }
   for (auto &[identity, index] : contracts) {
-    const auto &[type, twoPhase, local] = identity;
-    if (auto found = existing.find({externalName(type, twoPhase), local});
-        found != existing.end()) {
+    const auto &[type, regionSignature, twoPhase, local] = identity;
+    auto name = "mettle.indirect." + std::to_string(type.index());
+    if (regionSignature != Type::Unknown)
+      name += ".region." + std::to_string(regionSignature.index());
+    if (twoPhase)
+      name += ".two-phase";
+    for (auto parameter : local)
+      name += ".local." + std::to_string(parameter);
+    if (auto found = existing.find(name); found != existing.end()) {
       index = found->second;
       continue;
     }
     const auto &signature = program.types->callable(type);
-    auto suffix = twoPhase ? ".two-phase" : "";
-    ir::Function contract{"<indirect-" + std::to_string(type.index()) + suffix +
-                              ">",
+    ir::Function contract{"<" + name + ">",
                           signature.abiResult,
                           signature.parameters.size(),
                           {},
                           {},
                           0};
-    contract.externalName = externalName(type, twoPhase);
+    contract.externalName = name;
     contract.indirectContract = true;
+    contract.regionSignature = regionSignature;
     contract.abi = signature.abi;
     contract.variadic = signature.variadic;
     contract.unsafeFunction = signature.unsafeCall;
@@ -84,7 +88,9 @@ void callableContracts(ir::Program &program, std::size_t firstFunction) {
     for (auto &block : program.functions.edit(f).blocks)
       for (auto &instruction : block.instructions)
         if (instruction.op == Op::IndirectCall && instruction.callee < 0) {
-          instruction.callee = contracts.at(key(instruction));
+          const auto identity = key(instruction);
+          instruction.callee = contracts.at(identity);
+          instruction.indirectType = std::get<0>(identity);
           instruction.typeArguments =
               program.functions[instruction.callee].genericParameters;
           if (f < program.libraryBodies.size())

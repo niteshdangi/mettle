@@ -130,7 +130,6 @@ void Builder::dynamicDispatch(Instruction &call, const NodeFacts &facts,
   witness.interfaceMethod = facts.interfaceMethod;
   call.target = emit(std::move(witness), signature);
   call.op = ir::Op::IndirectCall;
-  call.indirectType = signature;
   call.erasedDispatch = true;
   // An access parameter without a declared region is call-local in the
   // interface declaration, so the dispatched implementation cannot retain it.
@@ -141,6 +140,7 @@ void Builder::dynamicDispatch(Instruction &call, const NodeFacts &facts,
                             .methods[descriptor.methodSlots[slot]]
                             .function;
   const auto regionSignature = module.function(declared).regionSignature;
+  call.indirectType = regionSignature;
   call.callLocalParameters.clear();
   if (types.isFunctionPointer(regionSignature)) {
     const auto &contract = types.callable(regionSignature);

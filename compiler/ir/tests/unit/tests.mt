@@ -269,13 +269,13 @@ fn constructed_storage_result_cannot_alias_parameter(): Unit {
 }
 
 @test
-fn reject_whole_value_of_array_bearing_product(): Unit {
+fn reject_whole_value_of_array_bearing_product_with_borrowed_storage(): Unit {
     let span = Span(1, 2, 3)
     let inner = ProductId(0usize, 0usize)
     let outer = ProductId(0usize, 1usize)
     let scalar = DataType.Scalar(Scalar.I32)
     for load in [false, true] {
-        let fields = alloc.vec.from_array([DataType.Array(ScalarArray(Scalar.U8, 8usize))])
+        let fields = alloc.vec.from_array([DataType.Array(ScalarArray(Scalar.U8, 8usize)), DataType.BorrowedText])
         let products = alloc.vec.from_array([
             present(Product(take fields, span, false, none, true, none)),
             present(Product(alloc.vec.from_array([DataType.Product(inner)]), span, false, none, true, none))
@@ -554,14 +554,16 @@ fn reject_region_product_escape(): Unit {
             DataType.BorrowedBytes
         ])
         let ops = alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
             Instruction(Operation.Parameter(operand), span),
-            Instruction(Operation.Construct(id, alloc.vec.from_array([0usize])), span)
+            Instruction(Operation.Construct(id, alloc.vec.from_array([0usize, 1usize])), span)
         ])
-        let blocks = alloc.vec.from_array([Block(List<DataType>(), take ops, Terminator.Return(1usize), span)])
+        let blocks = alloc.vec.from_array([Block(List<DataType>(), take ops, Terminator.Return(2usize), span)])
         let function = Function(take parameters, DataType.RegionProduct(id, backing), take blocks,
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
         let products = alloc.vec.from_array([
-            present(Product(alloc.vec.from_array([DataType.BorrowedBytes]), span, false, present(0usize), true, none))
+            present(Product(alloc.vec.from_array([DataType.BorrowedBytes, DataType.BorrowedBytes]),
+                span, false, present(0usize), true, none))
         ])
         let module_ir = Module(alloc.vec.from_array([take function]), take products, List<Enumeration?>())
         let verdict = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>()))

@@ -678,8 +678,6 @@ loans(const ir::Program &program, Diagnostics &diagnostics,
         if (previous->analyzed[f]) {
           reusable[f] = true;
           summaries.share(f, previous->effects[f]);
-          summaries.setBodied(f, f < program.lazyFunctionRecords.size() &&
-                                     program.lazyFunctionRecords[f]);
         }
     if (prepared && previous)
       for (std::size_t f = 0; f < program.declarationSources.size(); ++f)
@@ -758,7 +756,6 @@ loans(const ir::Program &program, Diagnostics &diagnostics,
       if (declared[f]) {
         reusable[f] = true;
         summaries.share(f, previous->effects[*program.declarationSources[f]]);
-        summaries.setBodied(f, true);
       }
     const auto rank = calleeFirstRank(program);
     std::set<std::pair<std::size_t, std::size_t>> pending;
@@ -794,10 +791,7 @@ loans(const ir::Program &program, Diagnostics &diagnostics,
             f < program.lazyFunctionRecords.size() &&
             program.lazyFunctionRecords[f] &&
             program.functions[f].blocks.empty())
-          if ((bodies[f] = loadBody(f)) && !bodies[f]->blocks.empty()) {
-            summaries.setBodied(f, true);
-            loaded = true;
-          }
+          loaded = (bodies[f] = loadBody(f)) && !bodies[f]->blocks.empty();
         std::set<std::size_t> reads;
         summaries.record(&reads);
         auto &function =
