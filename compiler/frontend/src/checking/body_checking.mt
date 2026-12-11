@@ -19,6 +19,7 @@ import super.super.{ ArrayOperand, Binding, Body, BodyFacts, CheckError, CheckPh
     value_field_type };
 import super.super.declaration.declaration_syntax.enumeration;
 import super.super.FunctionId;
+import super.super.interfaces;
 import super.super.resolution.name_lookup.declared_module;
 import super.super.resolution.intrinsics.operator_span;
 import super.places.{ cell_result_match, checked_fact, checked_place, consuming_operand, loan_place, require_byte_result_source,
@@ -235,15 +236,21 @@ internal fn expression<region r>(read context: Context<region r>, mut body: Body
                 body.binary.push(left)
                 left = next
             }
-            var lhs = try expression(context, mut body, left, reachable)
+            let first = if body.binary.len() > mark { node(parsed, body.binary[body.binary.len() - 1usize]) } else { item }
+            let op = try operator_span(parsed, first)
+            let bytes = context.source.bytes.as_slice()
+            let spelling = read bytes[op.begin as usize..op.end as usize]
+            var lhs = try expression(context, mut body, left, reachable, projecting: spelling == b"==" || spelling == b"!=")
             while body.binary.len() > mark {
                 let nested = body.binary.pop().or_panic()
                 let binary = node(parsed, nested)
-                lhs = try binary_rhs(context, mut body, binary, lhs, reachable)
-                body.record(nested, Fact(lhs, none, none))
+                lhs = try binary_rhs(context, mut body, nested, binary, lhs, reachable)
+                let binding = if let present(fact) = checked_fact(body, nested) { fact.binding } else { none }
+                body.record(nested, Fact(lhs, binding, none))
             }
-            let scalar = try binary_rhs(context, mut body, item, lhs, reachable)
-            finish_expression(mut body, id, scalar, none, byte_view)
+            let scalar = try binary_rhs(context, mut body, id, item, lhs, reachable)
+            let binding = if let present(fact) = checked_fact(body, id) { fact.binding } else { none }
+            finish_expression(mut body, id, scalar, binding, byte_view)
         },
         NodeKind.Index => try check_index(context, mut body, item, id, reachable, byte_view, expected_value, projecting),
         NodeKind.Name | NodeKind.Field =>
@@ -788,7 +795,7 @@ fn check_if<region r>(read context: Context<region r>, mut body: Body, item: Syn
     else { joined }
 }
 
-fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
+fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: NodeId, item: SyntaxNode,
     lhs: ValueType?, reachable: bool): ValueType? throws CheckError {
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
@@ -797,9 +804,27 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, item: S
     let logical = spelling == b"&&" || spelling == b"||"
     let literal = if logical { literal_condition(context.source, child(parsed, item, 0)) } else { none }
     let skips = literal == present(spelling == b"||")
-    let rhs_expected = if spelling == b"==" || spelling == b"!=" { lhs } else { none }
+    let equality = spelling == b"==" || spelling == b"!="
+    let rhs_expected = if equality { lhs } else { none }
     let rhs = try expression(context, mut body, child(parsed, item, 1), reachable && lhs.is_present() && !skips,
-        false, false, rhs_expected)
+        false, false, rhs_expected, projecting: equality)
+    if !body.required_constant && equality, let present(ValueType.Enumeration(left)) = lhs,
+        let present(ValueType.Enumeration(right)) = rhs, left.is(right),
+        let present(core_root) = context.libraries.get(b"core".to_vec()),
+        let present(cmp) = declared_module(context.sources, *core_root, b"cmp".to_vec()),
+        let present(nominal) = context.declarations[cmp.index].type_names.get(b"PartialEq".to_vec()),
+        let NominalType.Interface(contract) = *nominal {
+        let method = if spelling == b"==" { b"eq".to_vec() } else { b"ne".to_vec() }
+        if let success(target) = capture context.declarations[contract.module_index].interfaces.select(contract.index,
+            interfaces.Target.Enumeration(left), List<Pointee>(), method, operator) {
+            let result = present(ValueType.Concrete(Scalar.Bool))
+            body.record(id, Fact(result, present(Binding.EnumComparison(target)), none))
+            return result
+        }
+        if context.owns_value(lhs) {
+            throw CheckError(CheckPhase.Type, operator, "enum does not implement PartialEq")
+        }
+    }
     if !body.required_constant && (spelling == b"==" || spelling == b"!=") &&
         (if let present(ValueType.Pointer(_) | ValueType.DoublePointer(_, _)) = lhs { true }
          else if let present(ValueType.Pointer(_) | ValueType.DoublePointer(_, _)) = rhs { true } else { false }) {
@@ -943,7 +968,7 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
         List<LoopScope>(), none, 0usize, required_constant, unsafe_context, node(parsed, root).kind.is(NodeKind.DefaultValue),
         LoanIndex.new(), none, Set<usize>(), none, Map<u32, List<usize>>(), Map<u32, MutArgument>(),
-        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), false, none, asynchronous)
+        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), false, none, asynchronous)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
     let result = match take capture expression(context, mut body, root, true, expected.is_byte_view(), false, present(expected)) {

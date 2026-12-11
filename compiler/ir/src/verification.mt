@@ -853,7 +853,8 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 let present(item) = enumeration(program, id) else { throw InvalidIr(Violation.Enumeration, span) }
                 let tag_ok = if item.variants.is_empty() { item.tags.contains(bits) }
                     else { item.tags.contains(bits) || bits < (item.variants.len() as u128) }
-                if operand >= values.len() || !compatible_operand(DataType.Enumeration(id), values[operand]) || !tag_ok {
+                if operand >= values.len() || !tag_ok ||
+                    !(values[operand].is(DataType.ReadEnumPlace(id)) || compatible_operand(DataType.Enumeration(id), values[operand])) {
                     throw InvalidIr(Violation.Operand, span)
                 }
                 DataType.Scalar(Scalar.Bool)
@@ -2119,7 +2120,6 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
             for tag in item.tags.iter() {
                 if *tag > mask { throw InvalidIr(Violation.Enumeration, item.span) }
             }
-            if !item.copyable && item.variants.is_empty() { throw InvalidIr(Violation.Ownership, item.span) }
             if !item.variants.is_empty() {
                 let EnumRepresentation.Native = item.representation else { throw InvalidIr(Violation.Enumeration, item.span) }
                 if item.variants.len() != item.tags.len() { throw InvalidIr(Violation.Enumeration, item.span) }

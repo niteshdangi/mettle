@@ -72,6 +72,9 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
             let b = Binding.Local(body.local_count)
             body.local_count += 1usize
             body.bind_local(take sp, Local(present(vt), b, false))
+            if read_payload && context.owns_value(present(vt)) {
+                let _ = body.read_enum_bindings.insert(body.local_count - 1usize)
+            }
             b
         } else {
             let present(existing) = context.resolve(body, sp) else {
@@ -88,6 +91,9 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
             let slot = Binding.Local(body.local_count)
             body.local_count += 1usize
             body.bind_local(take sp, Local(present(ValueType.Enumeration(owner)), slot, false))
+            if read_payload && !context.declarations[owner.module_index].enumerations[owner.index].copyable {
+                let _ = body.read_enum_bindings.insert(body.local_count - 1usize)
+            }
             body.record(id, Fact(present(ValueType.Enumeration(owner)), present(slot), none))
         }
         return none
@@ -203,6 +209,10 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
                     let binding = Binding.Local(body.local_count)
                     body.local_count += 1usize
                     body.bind_local(take spelling, Local(value, binding, false))
+                    if read_payload, let present(ValueType.Enumeration(nested)) = value,
+                        !context.declarations[nested.module_index].enumerations[nested.index].copyable {
+                        let _ = body.read_enum_bindings.insert(body.local_count - 1usize)
+                    }
                     present(binding)
                 } else if let present(existing) = context.resolve(body, spelling) {
                     present(existing.binding)
@@ -449,6 +459,9 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
     var failed = false
     var nested_ok = 0usize
     var nested_err = 0usize
+    var covered_errors = Set<usize>()
+    let owned_error = if let present(DataType.Enumeration(owner)) = negative,
+        !context.declarations[owner.module_index].enumerations[owner.index].copyable { present(owner) } else { none }
     var result: ValueType? = none
     for position in (item.children.begin + 1u32)..item.children.end {
         let arm = node(parsed, parsed.children[position as usize])
@@ -589,6 +602,20 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
         let mark = body.shadows.len()
         let payload = if alternate { negative } else { present(positive) }
         let index = if let present(ty) = payload { try bind_variant_payload(context, mut body, pattern, ty, true) } else { none }
+        if alternate && arm_count == 2u32, let present(owner) = owned_error, nested_sub {
+            let sub = child(parsed, pattern, 1u32)
+            if let present(fact) = checked_fact(body, sub), let present(Binding.PayloadPattern(ordinal, first)) = fact.binding {
+                var irrefutable = true
+                for position in first..node(parsed, sub).children.end {
+                    let kind = node(parsed, parsed.children[position as usize]).kind
+                    if !kind.is(NodeKind.Name) && !kind.is(NodeKind.PatternWildcard) { irrefutable = false; break }
+                }
+                if irrefutable { let _ = covered_errors.insert(ordinal) }
+            }
+            if covered_errors.len() == context.declarations[owner.module_index].enumerations[owner.index].variants.len() {
+                failed = true
+            }
+        }
         if has_source, let present(index) = index {
             let origin = source_index
             let _ = body.cell_arm_sources.insert(index, origin)
@@ -633,7 +660,9 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
         }
         body.restore_scope(mark)
     }
-    if (!succeeded && nested_ok < 2usize) || (!failed && nested_err < 2usize) { throw CheckError(CheckPhase.Type, item.span, "nonexhaustive match") }
+    if (!succeeded && nested_ok < 2usize) || (!failed && (owned_error.is_present() || nested_err < 2usize)) {
+        throw CheckError(CheckPhase.Type, item.span, "nonexhaustive match")
+    }
     if let present(final_val) = result {
         for position in (item.children.begin + 1u32)..item.children.end {
             let arm = node(parsed, parsed.children[position as usize])
@@ -1307,7 +1336,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             expected, source, returning)
     }
     let loan_mark = body.exclusive_loans.mark()
-    let read_payload = source.kind.is(NodeKind.Unary) && {
+    let explicit_read = source.kind.is(NodeKind.Unary) && {
         let access = try operator_span(parsed, source)
         read bytes[access.begin as usize..access.end as usize] == b"read"
     }
@@ -1429,7 +1458,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
     let input = if taking {
         let value = try take_owned_place(context, mut body, scrutinee, scrutinee, reachable, true)
         if value.is_present() { value } else { try expression(context, mut body, scrutinee, reachable) }
-    } else if read_payload {
+    } else if explicit_read {
         let operand = child(parsed, source, 0u32)
         if let present(place) = try checked_place(context, mut body, operand, true) {
             if let present(ValueType.Optional(payload)) = place.target.scalar {
@@ -1447,7 +1476,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             } else {
                 let owner = try pattern_enum(place.target.scalar, source.span)
                 let definition = read context.declarations[owner.module_index].enumerations[owner.index]
-                if !definition.has_payloads { throw unsupported(source.span) }
+                if definition.copyable && !definition.has_payloads { throw unsupported(source.span) }
                 try body.check_unloaned(place.path.root, place.path.fields.as_slice(), source.span, reachable, LoanMode.Shared)
                 if reachable { body.exclusive_loans.acquire(place.path, LoanMode.Shared) }
                 body.record(scrutinee, Fact(place.target.scalar, present(Binding.ReadMatchPlace(operand)), none))
@@ -1593,6 +1622,14 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         return result
     }
     let owner = try pattern_enum(input, node(parsed, scrutinee).span)
+    let read_payload = explicit_read || (!taking && context.owns_value(input))
+    if read_payload && !explicit_read, let present(fact) = checked_fact(body, ungroup(parsed, scrutinee)),
+        let present(Binding.Local(_) | Binding.Parameter(_) | Binding.Project(_, _) |
+            Binding.ProjectPlace(_, _) | Binding.LoadField(_, _)) = fact.binding,
+        let present(place) = try checked_place(context, mut body, scrutinee, true) {
+        try body.check_unloaned(place.path.root, place.path.fields.as_slice(), source.span, reachable, LoanMode.Shared)
+        if reachable { body.exclusive_loans.acquire(place.path, LoanMode.Shared) }
+    }
     var remaining = context.declarations[owner.module_index].enumerations[owner.index].variants.len()
     var cover = Set<usize>()
     var nested_counts = Map<usize, usize>()

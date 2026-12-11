@@ -515,11 +515,14 @@ pub parent fn lower_value_eq(mut builder: Builder, read checked: List<CheckedMod
         if !enum_def.has_payloads {
             if let present(tag) = enum_def.representation.tag() {
                 let cmp = if want_eq { Comparison.Equal } else { Comparison.NotEqual }
-                builder.emit(Operation.Cast(tag, tag, left.slot), tag, at)
+                let l_tag = try builder.read_value(left, at)
+                let r_tag = try builder.read_value(right, at)
+                builder.emit(Operation.Cast(tag, tag, l_tag.slot), tag, at)
                 let lt = try builder.pop_value(at)
-                builder.emit(Operation.Cast(tag, tag, right.slot), tag, at)
+                builder.emit(Operation.Cast(tag, tag, r_tag.slot), tag, at)
                 let rt = try builder.pop_value(at)
                 builder.emit(Operation.Compare(cmp, tag, lt.slot, rt.slot), Scalar.Bool, at)
+                try finish_byte_comparison(mut builder, left_in, right_in, at)
                 return
             }
             builder.emit(Operation.Boolean(want_eq), Scalar.Bool, at)
@@ -1268,6 +1271,16 @@ pub parent fn lower_binary(mut builder: Builder, read source: SourceFile, read p
     let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
     let present(scalar) = fact.scalar else { throw LoweringError.Inconsistent(at) }
     let op = try operator(source, item)
+    if let present(Binding.EnumComparison(target)) = fact.binding {
+        let parameters = read checked[target.module_index].functions[target.index].parameters
+        let l = if let DataType.ReadEnumPlace(_) = parameters[0usize] { try builder.read_value(left, at) }
+            else { try builder.load(left, at) }
+        let r = if let DataType.ReadEnumPlace(_) = parameters[1usize] { try builder.read_value(right, at) }
+            else { try builder.load(right, at) }
+        builder.emit(Operation.Call(FunctionId(target.module_index, target.index), alloc.vec.from_array([l.slot, r.slot])), Scalar.Bool, at)
+        try finish_byte_comparison(mut builder, left, right, at)
+        return
+    }
     if (op == b"==" || op == b"!=") &&
         (left.value_type.is_byte_view() || left.value_type.is_text() || right.value_type.is_byte_view() || right.value_type.is_text()) {
         let present(lhs) = try comparison_bytes(mut builder, checked, left, at) else { throw LoweringError.Unsupported(at) }

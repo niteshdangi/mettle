@@ -438,7 +438,10 @@ fn abstract_scalar_signature(read sources: List<SourceModule>, read declarations
         interfaces.Target.Product(product) => if contract.shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 {
             DataType.ProductPlace(product)
         } else { read_product_type(product, layouts[product.module_index][product.index]) },
-        interfaces.Target.Enumeration(id) => DataType.Enumeration(id)
+        interfaces.Target.Enumeration(id) => {
+            if declarations[id.module_index].enumerations[id.index].copyable { DataType.Enumeration(id) }
+            else { DataType.ReadEnumPlace(id) }
+        }
     }
     let arguments = declarations[owner].interfaces.instance_arguments(instance)
     let has_receiver = contract.shape.receiver_mode as u32 != interfaces.Receiver.Static as u32
@@ -450,6 +453,7 @@ fn abstract_scalar_signature(read sources: List<SourceModule>, read declarations
             Pointee.Scalar(Scalar.Never) => DataType.Scalar(Scalar.Never),
             Pointee.Scalar(scalar) => DataType.ReadScalarPlace(scalar),
             Pointee.Product(product) => read_product_type(product, layouts[product.module_index][product.index]),
+            Pointee.Enumeration(id) if !declarations[id.module_index].enumerations[id.index].copyable => DataType.ReadEnumPlace(id),
             _ => argument.value_type()
         }
         parameters.push(param)
@@ -524,6 +528,7 @@ internal fn implement_abstract_scalar(read sources: List<SourceModule>, read dec
                     DataType.Scalar(scalar) => DataType.ReadScalarPlace(scalar),
                     DataType.Product(product) => read_product_type(product, layouts[product.module_index][product.index]),
                     DataType.ReadByteProduct(product) => DataType.ReadByteProduct(product),
+                    DataType.Enumeration(id) if !declarations[id.module_index].enumerations[id.index].copyable => DataType.ReadEnumPlace(id),
                     DataType.Enumeration(id) => DataType.Enumeration(id),
                     _ => { throw mismatch }
                 }

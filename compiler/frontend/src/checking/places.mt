@@ -430,6 +430,9 @@ internal fn take_owned_place<region r>(read context: Context<region r>, mut body
     let key = place.path.root
     let owned = context.owns_value(place.target.scalar)
     if owned {
+        if !key.parameter && body.read_enum_bindings.contains(key.index) {
+            throw CheckError(CheckPhase.Ownership, source.span, "cannot move from a borrowed place")
+        }
         if key.parameter {
             let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[key.index]
             if parameter.stored_type().is_present() {

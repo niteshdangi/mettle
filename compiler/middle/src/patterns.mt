@@ -1511,8 +1511,19 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
             present(Binding.PayloadPattern(ordinal, first)) => {
                 let present(owner) = pf.enumeration else { throw LoweringError.Inconsistent(at) }
                 let end = pnode.children.end
-                let vtypes = read checked[owner.module_index].enumerations[owner.index].variants[ordinal].types
+                let definition = read checked[owner.module_index].enumerations[owner.index]
+                let vtypes = read definition.variants[ordinal].types
                 let no_e = nested_miss_edge(mut builder, missed_blk, mark, at)
+                if !definition.has_payloads {
+                    let subject = try builder.read_value(value, at)
+                    builder.emit(Operation.EnumTest(owner, definition.variants[ordinal].discriminant_bits, subject.slot), Scalar.Bool, at)
+                    let condition = try builder.pop_value(at)
+                    let matched = builder.continuation(none, at)
+                    let yes_e = builder.edge(matched)
+                    builder.close(Terminator.Branch(condition.slot, take yes_e, take no_e))
+                    builder.enter(matched)
+                    return
+                }
                 if let DataType.ReadEnumPlace(_) = value.value_type {
                     var field_types = with_capacity<DataType>((end - first) as usize)
                     for pos in first..end {
@@ -1950,7 +1961,8 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
             let no_e = nested_miss_edge(mut builder, missed_blk, mark, at)
             if vtypes.is_empty() {
                 let bits = checked[owner.module_index].enumerations[owner.index].variants[ordinal].discriminant_bits
-                builder.emit(Operation.EnumTest(owner, bits, value.slot), Scalar.Bool, at)
+                let subject = try builder.read_value(value, at)
+                builder.emit(Operation.EnumTest(owner, bits, subject.slot), Scalar.Bool, at)
                 let cond = try builder.pop_value(at)
                 let yes_blk = builder.continuation(none, at)
                 let yes_e = builder.edge(yes_blk)

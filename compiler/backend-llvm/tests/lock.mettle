@@ -32,7 +32,7 @@ packages: [
         version: "0.1.0"
         id: "mettle-ir@0.1.0|path+../../ir|target"
         source: "path+../../ir"
-        checksum: "sha256-tree-2:a7d99f12897a7293d10c32e9b48762c660f6eab2c94a276cd4bcf50e8c08fae4"
+        checksum: "sha256-tree-2:66641cadb314ddf278aa01008e7eb3f9768fb425a10a18ac76912871b96d3673"
         features: []
         dependencies: ["mettle-foundation@0.1.0|path+../../foundation|target", "mettle-types@0.1.0|path+../../types|target"]
     }

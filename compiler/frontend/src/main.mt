@@ -391,6 +391,7 @@ enum CheckedDefinition { Body(BodyFacts, usize, List<Specialization>), Product(P
 
 pub copy enum Binding {
     Function(FunctionId), ValueReceiverCall(FunctionId), ThrowingCall(FunctionId, DataType, bool),
+    EnumComparison(FunctionId),
     Parameter(usize), Local(usize), Loop(NodeId), Abort, BlackBox(NodeId), Constant(usize), DiscardPlace,
     ConstantText(usize, Span), StaticScalar(usize), StaticAtomic(usize), AtomicOrder(mettle_types.AtomicOrdering),
     AtomicLoad(NodeId), AtomicCompareExchange(NodeId),
@@ -979,6 +980,7 @@ type Body {
     addressed_locals: Set<usize>
     addressed_parameters: Set<usize>
     taken_places: Set<(bool, usize)>
+    read_enum_bindings: Set<usize>
     propagating: bool
     effect: DataType?
     asynchronous: bool
@@ -2004,7 +2006,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
             for entry in facts.expressions.as_slice() {
                 if let present(expr) = entry {
                     let ref_fn = match expr.binding {
-                        present(Binding.Function(t)) => present(t),
+                        present(Binding.Function(t) | Binding.EnumComparison(t)) => present(t),
                         present(Binding.ValueReceiverCall(t)) => present(t),
                         present(Binding.ThrowingCall(t, _, _)) => present(t),
                         present(Binding.CaptureCall(t, _, _)) => present(t),

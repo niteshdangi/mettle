@@ -472,6 +472,10 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
                 if let present(index) = root { builder.work.push(Work.BindOwnedTuplePattern(subpattern, index)) }
                 else { builder.work.push(Work.BindTuplePattern(subpattern)) }
             } else if nested {
+                if let present(index) = root, let DataType.Enumeration(_) = payload.or_panic(),
+                    parsed.nodes[subpattern.index as usize].kind.is(NodeKind.PatternVariant) {
+                    builder.work.push(Work.DropRoot(index, arm.span))
+                }
                 builder.work.push(Work.BindNestedPattern(subpattern, none, root, mark, present(arm_id)))
             } else {
                 builder.work.push(if let present(index) = root { Work.BindOwnedPayload(binding_index, index, arm.span) }
@@ -531,6 +535,18 @@ pub parent fn optional_cell_pointer(mut builder: Builder, source: frontend.CellS
     let address = try builder.pop_value(span)
     builder.emit_value(Operation.ProjectOptionalCell(address.slot), DataType.RawOptionalCell(payload), span)
     try builder.pop_value(span)
+}
+
+fn branch_read_enum(mut builder: Builder, read checked: List<CheckedModule>, owner: EnumId,
+    ordinal: usize, operand: usize, take yes: Edge, take no: Edge, span: Span): Unit throws LoweringError {
+    let definition = read checked[owner.module_index].enumerations[owner.index]
+    if definition.has_payloads {
+        builder.close(Terminator.BranchReadVariant(owner, ordinal, operand, take yes, take no))
+    } else {
+        builder.emit(Operation.EnumTest(owner, definition.variants[ordinal].discriminant_bits, operand), Scalar.Bool, span)
+        let condition = try builder.pop_value(span)
+        builder.close(Terminator.Branch(condition.slot, take yes, take no))
+    }
 }
 
 fn read_arm(mut builder: Builder, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
@@ -903,12 +919,21 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
     }
     let present(subject) = expressions.expression(scrutinee) else { throw LoweringError.Inconsistent(span) }
     let readonly = if let present(Binding.ReadMatchPlace(place)) = subject.binding { present(place) } else { none }
-    let input = if let present(Binding.ReadOptionalCell(storage, payload)) = subject.binding {
+    let evaluated = if let present(Binding.ReadOptionalCell(storage, payload)) = subject.binding {
         present(try optional_cell_pointer(mut builder, storage, payload, span))
     } else if readonly.is_none() { present(try builder.pop_value(span)) } else { none }
     let joined = if let present(result) = value_type(fact) {
         present(builder.continuation(present(result), span, owns_value(checked, result)))
     } else { none }
+    var temporary: usize? = none
+    let input = if item.operation.is_none(), let present(owner) = evaluated,
+        let DataType.Enumeration(_) = owner.value_type, let present(root) = owner.root {
+        temporary = present(root)
+        for binding in builder.locals.as_slice() {
+            if binding.value.root == present(root) { temporary = none; break }
+        }
+        present(try builder.read_value(owner, span))
+    } else { evaluated }
     if let present(input) = input, let DataType.Outcome(_) | DataType.Optional(_) | DataType.RawOptionalCell(_) | DataType.ByteSlicePointer(_) = input.value_type {
         return try lower_tagged_match(mut builder, source, parsed, expressions, item, input, joined, checked)
     }
@@ -1073,7 +1098,7 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
                         let missed = builder.continuation(none, arm.span)
                         let yes = builder.edge(target)
                         let no = builder.edge(missed)
-                        builder.close(Terminator.BranchReadVariant(owner, ordinal, address.slot, take yes, take no))
+                        try branch_read_enum(mut builder, checked, owner, ordinal, address.slot, take yes, take no, arm.span)
                         builder.enter(target, fields)
                         var popped = with_capacity<Value>(fields)
                         for _ in 0usize..fields { popped.push(try builder.pop_value(arm.span)) }
@@ -1132,7 +1157,7 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
                 let missed = builder.continuation(none, arm.span)
                 let yes = builder.edge(target)
                 let no = builder.edge(missed)
-                builder.close(Terminator.BranchReadVariant(owner, ordinal, address.slot, take yes, take no))
+                try branch_read_enum(mut builder, checked, owner, ordinal, address.slot, take yes, take no, arm.span)
                 arms.push((branch_id, pattern, target, fields, List<usize?>(), none, guard_id, present(missed), List<usize>(), List<(usize, usize)>(), false))
                 builder.enter(missed)
             } else {
@@ -1171,7 +1196,7 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
                         let missed = builder.continuation(none, arm.span)
                         let no = builder.edge(missed)
                         let _ = builder.values.pop()
-                        builder.close(Terminator.BranchReadVariant(owner, ordinal, cur_slot, take yes, take no))
+                        try branch_read_enum(mut builder, checked, owner, ordinal, cur_slot, take yes, take no, arm.span)
                         builder.enter(target, fields)
                         var popped = with_capacity<Value>(fields)
                         for _ in 0usize..fields { popped.push(try builder.pop_value(arm.span)) }
@@ -1240,7 +1265,7 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
                 let missed = builder.continuation(none, arm.span)
                 let no = builder.edge(missed)
                 let _ = builder.values.pop()
-                builder.close(Terminator.BranchReadVariant(owner, ordinal, cur_slot, take yes, take no))
+                try branch_read_enum(mut builder, checked, owner, ordinal, cur_slot, take yes, take no, arm.span)
                 arms.push((branch_id, pattern, target, fields, List<usize?>(), none, guard_id, if can_miss_rd { present(missed) } else { none }, List<usize>(), List<(usize, usize)>(), can_miss_rd))
                 builder.enter(missed)
                 let next_in = try builder.pop_value(arm.span)
@@ -1272,7 +1297,24 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
             let vtypes = read checked[owner.module_index].enumerations[owner.index].variants[ordinal].types
             let input_root = input.root
             let has_nested_arm = arm_has_nested_subpattern(parsed, expressions, pattern, first)
-            if let present(source_root) = input_root {
+            if let present(source_root) = input_root, !checked[owner.module_index].enumerations[owner.index].has_payloads {
+                let can_miss = guard_id.is_present() && !last
+                let subject = try builder.read_value(input, arm.span)
+                let yes = if can_miss {
+                    builder.values.push(input)
+                    builder.edge(matched)
+                } else {
+                    let edge = builder.edge(matched)
+                    if !last { builder.values.push(input) }
+                    take edge
+                }
+                let missed = builder.continuation(none, arm.span)
+                let no = builder.edge(missed)
+                try branch_read_enum(mut builder, checked, owner, ordinal, subject.slot, take yes, take no, arm.span)
+                arms.push((branch_id, pattern, matched, 0usize, List<usize?>(), present(source_root), guard_id, if can_miss { present(missed) } else { none }, List<usize>(), List<(usize, usize)>(), can_miss))
+                builder.enter(missed)
+                if last { builder.close(Terminator.Abort) }
+            } else if let present(source_root) = input_root {
                 var any_owned_field = false
                 for fty in vtypes.as_slice() {
                     if owns_value(checked, fty) { any_owned_field = true; break }
@@ -1412,7 +1454,10 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
             builder.enter(missed)
         }
     }
-    if let present(block) = joined { builder.work.push(Work.Enter(block)) }
+    if let present(block) = joined {
+        if let present(root) = temporary { builder.work.push(Work.DropRoot(root, span)) }
+        builder.work.push(Work.Enter(block))
+    }
     while let present((branch, pattern, block, prefix, owned_fields, drop_root, guard_opt, missed_opt, or_slots, or_owned, pop_scrutinee)) = arms.pop() {
         let pat_span = parsed.nodes[pattern.index as usize].span
         let payload = if or_slots.is_empty() && or_owned.is_empty(), let present(fact) = expressions.expression(pattern),

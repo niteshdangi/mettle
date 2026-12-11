@@ -67,6 +67,17 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
     runtime = os.environ.get("METTLE_RUNTIME", str(Path(executable).parent / "libmettle_runtime.a"))
     llvm_env = {"PATH": os.pathsep.join((str(llvm), os.environ.get("PATH", ""))),
                 "METTLE_RUNTIME": runtime}
+    for name, expected in (("owned-error", "ABABC\n"), ("owned-match-eq", "CDBA")):
+        label = f"build-native-{name}"
+        if selected(label):
+            path = ROOT / "selfhost" / "fixtures" / f"{name}.mt"
+            output = directory / label
+            for tool in (executable, native):
+                run([tool, "build", str(path), "--library-dir", str(ROOT.parent / "library"),
+                     "-o", str(output)], env=llvm_env)
+                result = run([str(output)])
+                assert result.stdout == expected, result.stdout
+            evidence["cases"].append({"name": label})
     if selected("package-file-module-visibility"):
         import shutil
 

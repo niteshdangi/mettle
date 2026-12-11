@@ -255,6 +255,12 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             return try check_nominal_receiver(context, mut body, id, callee, arguments, member,
                 base, receiver_node, receiver_id, operand, placed, input, product, sized,
                 explicit, reachable, mark, capturing, byte_view)
+        } else if let present(ValueType.Enumeration(_)) = input, let present(place) = placed.as_view(),
+            let present(target) = try default_witness_method(context, place, member) {
+            try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared, false)
+            record_read_wrappers(mut body, parsed, base, receiver_id, input)
+            value_receiver = true
+            instance = present(target)
         } else if let present(ValueType.Enumeration(enumeration)) = input,
             let present(target) = try inherent_instance_target(context, InherentOwner.Enumeration(enumeration), member) {
             let scope = read context.declarations[target.module_index]
