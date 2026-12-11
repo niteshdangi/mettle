@@ -27,15 +27,6 @@ fn field_end(read text: Text, start: usize, separator: u8): usize {
     start + text.split_at(start).1.find_byte(separator).or(text.len() - start)
 }
 
-// Trims by index: the native compiler mislowers `trim_matches` on a borrowed field.
-fn trim_spaces(read text: Text): read Text from text {
-    var start = 0usize
-    var end = text.len()
-    while start < end && text.as_bytes()[start] == b' ' { start += 1usize }
-    while end > start && text.as_bytes()[end - 1usize] == b' ' { end -= 1usize }
-    text.split_at(end).0.split_at(start).1
-}
-
 fn field(read text: Text, start: usize, end: usize): read Text from text {
     text.split_at(start).1.split_at(end - start).0
 }
@@ -143,12 +134,12 @@ pub fn matches(read requirement: Text, read candidate: Version): bool? {
         let end = field_end(requirement, start, b',')
         let term = field(requirement, start, end)
         start = end + 1
-        let trimmed = trim_spaces(term)
+        let trimmed = term.trim_matches(' ')
         let op = if trimmed.starts_with(">=") { ">=" } else if trimmed.starts_with("<=") { "<=" }
             else if trimmed.starts_with(">") { ">" } else if trimmed.starts_with("<") { "<" }
             else if trimmed.starts_with("=") { "=" } else if trimmed.starts_with("^") { "^" }
             else if trimmed.starts_with("~") { "~" } else { "" }
-        let rest = trim_spaces(trimmed.split_at(op.len()).1)
+        let rest = trimmed.split_at(op.len()).1.trim_matches(' ')
         let present(p) = partial(rest, false) else { return none }
         let core = p.version.core
         let count = p.components

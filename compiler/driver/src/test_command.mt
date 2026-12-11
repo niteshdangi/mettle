@@ -571,10 +571,7 @@ fn run_doctests(read source: path.Path, read entry_name: Text, read pkg_options:
         }
         file_doctests.push((i, take list))
     }
-    // Copy filters one by one: the native compiler mislowers `to_vec` on nested lists.
-    var doc_filters = List<List<u8>>()
-    for filter in requested.filters.as_slice() { doc_filters.push(filter.as_slice().to_vec()) }
-    var doc_options = TestOptions(take doc_filters, requested.exact, false, false,
+    var doc_options = TestOptions(requested.filters.as_slice().to_vec(), requested.exact, false, false,
         requested.doc_only, requested.json, requested.jobs, requested.timeout_seconds)
     var entries = List<TestEntry>()
     var selected = List<usize>()

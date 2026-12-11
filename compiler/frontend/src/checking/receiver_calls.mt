@@ -1128,7 +1128,21 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                     SliceElement.Text => none
                 }
             } else { none }
-        if let present(arg) = elem_arg,
+        // Owned elements are cloned one by one through the element's own clone method.
+        var owned_element = false
+        var clone_fn: FunctionId? = none
+        if let present((SliceElement.Product(p), _)) = actual.slice(), context.owns_value(present(ValueType.Product(p))) {
+            owned_element = true
+            if let present(d) = context.declarations[p.module_index].inherent_methods.get((0u8, p.index, b"clone".to_vec())),
+                let present(fi) = context.declarations[d.module_index].definition_ids[d.index] {
+                clone_fn = present(FunctionId(d.module_index, fi))
+            } else if has_generic_extension_member(context.sources, context.declarations, context.package_mounts,
+                context.libraries, p, b"clone".to_vec(), false) {
+                body.product_demand = present(ProductDemand.GenericMethod(p, b"clone".to_vec(), callee.span))
+                throw unsupported(callee.span)
+            }
+        }
+        if let present(arg) = elem_arg, !owned_element || clone_fn.is_present(),
             let present(alloc_root) = context.libraries.get(b"alloc".to_vec()),
             let present(vec_mod) = declared_module(context.sources, *alloc_root, b"vec".to_vec()),
             let present(found_list) = context.declarations[vec_mod.index].type_names.get(b"List".to_vec()),
@@ -1139,7 +1153,9 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             }
             let init_binding = if let present(push_d) = context.declarations[list_inst.module_index].inherent_methods.get((0u8, list_inst.index, b"push".to_vec())),
                 let present(push_idx) = context.declarations[push_d.module_index].definition_ids[push_d.index] {
-                present(Binding.ToVec(FunctionId(push_d.module_index, push_idx), receiver_id))
+                let push_fn = FunctionId(push_d.module_index, push_idx)
+                if let present(clone) = clone_fn { present(Binding.ClonedToVec(push_fn, clone, receiver_id)) }
+                else { present(Binding.ToVec(push_fn, receiver_id)) }
             } else {
                 body.product_demand = present(ProductDemand.GenericMethod(list_inst, b"push".to_vec(), callee.span))
                 throw unsupported(callee.span)

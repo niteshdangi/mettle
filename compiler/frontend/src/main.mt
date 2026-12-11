@@ -417,7 +417,7 @@ pub copy enum Binding {
     CaptureCall(FunctionId, OutcomeType, bool), UnwrapOutcome, Await(FunctionId, ProductId),
     TaggedPattern(bool, usize?), TuplePattern, OptionalPattern(usize?), OptionalCheck(NodeId, bool), OptionalUnwrap(NodeId), OptionalOr(NodeId, NodeId), OutcomeCheck(NodeId, bool), OutcomeUnwrap(NodeId), EnumCast(EnumId), LetElse, TakeLocal(usize),
     TakeOwned(bool, usize), TakeProductField(bool, usize, usize, bool),
-    Ext(u8, u8, NodeId, NodeId, NodeId), ListIndex(ProductId), ToVec(FunctionId, NodeId),
+    Ext(u8, u8, NodeId, NodeId, NodeId), ListIndex(ProductId), ToVec(FunctionId, NodeId), ClonedToVec(FunctionId, FunctionId, NodeId),
     HashWrite(FunctionId, NodeId, NodeId), MapIndex(FunctionId, NodeId, NodeId),
     OptionalFieldCell(usize, NodeId, NodeId), ScalarMethod(u8, NodeId, NodeId, NodeId),
     TextSplit(u8, NodeId, NodeId), TextIterNext(NodeId), SizeOfVal(u8, NodeId)
@@ -2031,6 +2031,13 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                     if let present(Binding.ToVec(push_fn, _)) = expr.binding {
                         if enqueued.insert((push_fn.module_index, push_fn.index)) {
                             pending.push_back(DefinitionWork(push_fn, List<GenericArgument>()))
+                        }
+                    }
+                    if let present(Binding.ClonedToVec(push_fn, clone_fn, _)) = expr.binding {
+                        for fn_id in [push_fn, clone_fn] {
+                            if enqueued.insert((fn_id.module_index, fn_id.index)) {
+                                pending.push_back(DefinitionWork(fn_id, List<GenericArgument>()))
+                            }
                         }
                     }
                     if let present(Binding.HashWrite(wf, _, _) | Binding.MapIndex(wf, _, _)) = expr.binding {

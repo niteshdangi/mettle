@@ -244,7 +244,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
         return
     }
     if schedule_ptr_intrinsic(mut builder, parsed, id, fact.binding, span) { return }
-    if let present(Binding.ToVec(push_fn, recv_id)) = fact.binding {
+    if let present(Binding.ToVec(push_fn, recv_id) | Binding.ClonedToVec(push_fn, _, recv_id)) = fact.binding {
         let rn = parsed.nodes[recv_id.index as usize]
         builder.work.push(Work.ToVec(FunctionId(push_fn.module_index, push_fn.index), id, span))
         if rn.kind.is(NodeKind.Array) {

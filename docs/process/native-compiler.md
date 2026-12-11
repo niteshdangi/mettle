@@ -531,10 +531,15 @@ from static` results preserve static backing through calls and branch joins.
 An `if` or exhaustive `match` may shorten a static input to an anonymous Text
 loan when another branch supplies a loan; such a join cannot then be returned
 as static. Text supports byte length and emptiness but not indexing.
-`split_once` with a Text or `char`
-pattern lowers inline: each loop and join passes exactly the values live at
-that edge, and the results borrow the receiver. Iterating `split`, `lines` and
+`split_once` with a Text or `char` pattern and `trim_matches` with a `char`
+pattern lower inline: each loop and join passes exactly the values live at
+that edge, and the results borrow the receiver. A `char` pattern is UTF-8
+encoded without branching. Iterating `split`, `lines` and
 `split_ascii_whitespace` results is not yet supported natively.
+An `if` whose branches both yield a borrow of the same product (for example
+`map.get(key).or_panic()`) joins the borrow itself; it does not copy into an
+owned temporary. `to_vec` on a slice of owned products clones each element
+through the element type's `clone` method.
 Ordinary safe direct functions may declare trailing scalar, borrowed Text or
 readonly Copy product defaults. A Text default must have static backing.
 A Copy product default returning a fresh value is materialized in caller

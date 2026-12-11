@@ -2200,15 +2200,11 @@ extend LspSession {
     }
 
     fn file_lines(read entry: WorkspaceRef): read LineIndex from self {
-        // Early return: the native compiler mislowers a borrowed result chosen by `if`.
-        if entry.is_open { return self.documents.get(entry.uri).or_panic() }
-        self.disk_documents.get(entry.path).or_panic()
+        if entry.is_open { self.documents.get(entry.uri).or_panic() } else { self.disk_documents.get(entry.path).or_panic() }
     }
 
     fn file_index(read entry: WorkspaceRef): read SymbolIndex from self {
-        // Early return: the native compiler mislowers a borrowed result chosen by `if`.
-        if entry.is_open { return self.open_indices.get(entry.uri).or_panic() }
-        self.disk_indices.get(entry.path).or_panic()
+        if entry.is_open { self.open_indices.get(entry.uri).or_panic() } else { self.disk_indices.get(entry.path).or_panic() }
     }
 
     fn build_workspace(read target_uri: [u8]): Workspace {

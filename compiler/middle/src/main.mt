@@ -64,6 +64,25 @@ extend Value {
     }
 }
 
+// The borrowed view a branch yields: its own fact's view, or that of a block's tail.
+fn branch_view(read parsed: Parsed, read expressions: BodyFacts, start: NodeId): DataType? {
+    var node = start
+    loop {
+        if let present(fact) = expressions.expression(node) {
+            if let present(view) = fact.view { return present(view) }
+            // `optional.or_panic()` on an optional borrow yields the borrow.
+            if let present(Binding.OptionalUnwrap(source_id)) = fact.binding,
+                let present(source_fact) = expressions.expression(source_id),
+                let present(CopyPayload.ReadProduct(product)) = source_fact.optional {
+                return present(DataType.ReadProductPlace(product))
+            }
+        }
+        let item = parsed.nodes[node.index as usize]
+        if !item.kind.is(NodeKind.Block) || item.children.begin == item.children.end { return none }
+        node = parsed.children[(item.children.end - 1u32) as usize]
+    }
+}
+
 fn value_type(fact: Expression): DataType? {
     if fact.view.is_present() { fact.view }
     else if let present(id) = fact.product { present(DataType.Product(id)) }
@@ -1002,7 +1021,11 @@ fn lower_unwrap_outcome(mut builder: Builder, read checked: List<CheckedModule>,
 fn lower_to_vec(mut builder: Builder, read parsed: Parsed, read checked: List<CheckedModule>, read expressions: BodyFacts,
     push_fn: FunctionId, id: NodeId, span: Span): Unit throws LoweringError {
     let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(span) }
-    let present(Binding.ToVec(_, recv_id)) = fact.binding else { throw LoweringError.Inconsistent(span) }
+    let (recv_id, clone_fn) = match fact.binding {
+        present(Binding.ToVec(_, recv)) => (recv, none),
+        present(Binding.ClonedToVec(_, clone, recv)) => (recv, present(clone)),
+        _ => { throw LoweringError.Inconsistent(span) }
+    }
     let present(DataType.Product(list_id) | DataType.ProductPlace(list_id) | DataType.ReadProductPlace(list_id)) = value_type(fact) else {
         throw LoweringError.Inconsistent(span)
     }
@@ -1076,8 +1099,18 @@ fn lower_to_vec(mut builder: Builder, read parsed: Parsed, read checked: List<Ch
     let b_len = builder.values[base_vals + 1usize]
     let b_slice = builder.values[base_vals + 2usize]
     let present(elem_ty) = b_slice.value_type.slice_element() else { throw LoweringError.Inconsistent(span) }
-    builder.emit_value(Operation.SliceIndex(b_slice.slot, b_idx.slot, Scalar.Usize, elem_ty, false), elem_ty, span)
-    let elem = try builder.pop_value(span)
+    let elem = if let present(clone) = clone_fn {
+        // Owned elements: borrow each in place and push its clone.
+        let DataType.Product(elem_id) = elem_ty.stored_type().or(elem_ty) else { throw LoweringError.Inconsistent(span) }
+        let place_ty = DataType.ReadProductPlace(elem_id)
+        builder.emit_value(Operation.SliceIndex(b_slice.slot, b_idx.slot, Scalar.Usize, place_ty, false), place_ty, span)
+        let place = try builder.pop_value(span)
+        builder.emit_value(Operation.Call(FunctionId(clone.module_index, clone.index), alloc.vec.from_array([place.slot])), DataType.Product(elem_id), span)
+        try builder.pop_value(span)
+    } else {
+        builder.emit_value(Operation.SliceIndex(b_slice.slot, b_idx.slot, Scalar.Usize, elem_ty, false), elem_ty, span)
+        try builder.pop_value(span)
+    }
     builder.emit_value(Operation.BorrowOwned(list_root, true), DataType.ProductPlace(list_id), span)
     let place = try builder.pop_value(span)
     builder.emit_value(Operation.Call(FunctionId(push_fn.module_index, push_fn.index), alloc.vec.from_array([place.slot, elem.slot])), DataType.Scalar(Scalar.Unit), span)
@@ -1539,7 +1572,14 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                     let _ = try builder.pop_value(item.span)
                     builder.work.push(if literal { yes } else { no })
                 } else {
-                    let result = value_type(fact)
+                    var result = value_type(fact)
+                    // An if choosing between borrowed products joins the borrow, not an owned copy.
+                    if let present(DataType.Product(pid)) = result, item.children.end - item.children.begin == 3u32,
+                        let present(DataType.ReadProductPlace(yes_id)) = branch_view(parsed, expressions, child(parsed, item, 1)),
+                        let present(DataType.ReadProductPlace(no_id)) = branch_view(parsed, expressions, child(parsed, item, 2)),
+                        yes_id.is(pid) && no_id.is(pid) {
+                        result = present(DataType.ReadProductPlace(pid))
+                    }
                     let owned = if let present(ty) = result { owns_value(checked, ty) } else { false }
                     try builder.select(yes, no, result, item.span, owned)
                 }
