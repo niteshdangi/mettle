@@ -404,10 +404,10 @@ panic cleanup through the wrapper. Source checking does not yet register
 concrete destructors or admit non-Copy product defaults.
 
 Native layout queries accept unannotated positional enums with supported field
-layouts, including nested enums and non-Copy products. Source construction and
-matching of non-Copy enum values are not yet supported. Named region enum
-declarations check their view sources and compute thin or fat product view
-layout; their applications and runtime values remain unsupported.
+layouts, including nested enums and non-Copy products. Supported non-Copy
+fieldless and positional payload enums can be constructed as owned values.
+Named region enum declarations check their view sources and compute thin or
+fat product view layout. Their general applications remain unsupported.
 Generic regional enum declarations can check a borrowed type parameter and a
 payload projected from its direct interface bound. These abstract declarations
 have no concrete layout and cannot construct or match runtime values.
@@ -425,9 +425,11 @@ before projecting or forwarding a loan, and joins require the same root and
 projection. Move and drop invalidate loans, and projected places cannot escape
 as return values. Product and enum layout dependencies are checked together
 before emitting storage or drop glue. Source `match read` accepts a payload
-enum field rooted in a readonly product parameter. Owning product bindings
-are lexical readonly loans and require concrete storage metadata. Consuming
-patterns and borrowed nested non-Copy enum bindings are not admitted here.
+enum field rooted in a readonly product parameter. Ordinary matches also
+borrow non-Copy enum scrutinees and leave named scrutinees usable after the
+match. Copy payload bindings are values. Non-Copy product and enum payload
+bindings are lexical readonly loans and require concrete storage metadata.
+Explicit `match take` can transfer positional payloads.
 
 Inhabited Copy fieldless enum variants retain their own nominal identity in
 locals, CFG joins and ordinary function signatures. The verifier checks variant
@@ -436,8 +438,10 @@ Unguarded `match`, `if let` and `while let` accept qualified fieldless variants,
 wildcards and or-patterns. Exhaustiveness uses declaration-local variant
 ordinals; lowering evaluates each scrutinee once per test and joins only
 completing arms. A verified tag test requires an operand of the exact nominal
-enum type and a declared tag. Guards, nested payload patterns, other explicit
-match access modes, general enum comparison and C signatures remain unsupported.
+enum type and a declared tag. Concrete enum `==` and `!=` can dispatch to the
+corresponding `core.cmp.PartialEq` methods, including for enums implementing
+`Eq`. Non-Copy operands lend readonly places to the methods. Mutable enum
+matching and C signatures remain unsupported.
 Native `char` has distinct type identity and four-byte storage. Verified
 constants must be Unicode scalars; casts to `char` accept only `u8`, and
 comparisons and integer casts out of `char` use unsigned code points. Native
@@ -458,7 +462,10 @@ the initial value where the declaration or temporary executes. Unit and static
 byte fields cannot yet be used as storage projections. Instance receivers are
 not yet supported.
 Ordinary nongeneric native functions support scalar (including Unit), eligible
-Copy product and supported inhabited Copy enum success and failure payloads.
+Copy product and supported inhabited enum success and failure payloads.
+Non-Copy enums retain their ownership when raised or propagated. Direct
+capture stores the active payload in an owned outcome when either payload is
+non-Copy. A failure arm can bind the enum or test a positional variant.
 A propagating `try` requires the exact declared error type, including nominal
 identity, and `throw` exits with that type. A verified invoke supplies
 the selected payload as the last parameter of its success or failure edge;

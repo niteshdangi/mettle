@@ -303,6 +303,10 @@ pub parent fn append_enum_drop(mut out: String, read program: Program, id: EnumI
     out.push_str("define internal void ")
     append_drop_address(mut out, ty, false)
     out.push_str("(ptr %object, i32 %unwinding) uwtable {\nentry:\n")
+    if item.variants.is_empty() {
+        out.push_str("  ret void\n}\n\n")
+        return
+    }
     out.push_str("  %context = alloca { ptr, i32 }\n  store ptr %object, ptr %context\n")
     out.push_str("  %state = getelementptr { ptr, i32 }, ptr %context, i32 0, i32 1\n  store i32 0, ptr %state\n")
     append_format(mut out, f"  call void @mettle_rt_cleanup(ptr %context, ptr @mettle.drop.enum.steps.{owner}.{index}, i32 %unwinding)\n")

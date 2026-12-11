@@ -213,7 +213,7 @@ internal fn enumeration(read bytes: [u8], read parsed: Parsed, declaration: Acti
     let single_template = if type_parameters.len() == 1usize && !regions.is_empty() && !copyable { type_parameter } else { none }
     Enumeration(declaration.id, try name(bytes, parsed, identifier), take variants, representation,
         copyable, visibility, take variant_indices, has_payloads, none,
-        copyable && !has_payloads && !empty && regions.is_empty() && type_parameters.is_empty(),
+        !has_payloads && !empty && regions.is_empty() && type_parameters.is_empty(),
         take regions, single_template, take type_parameters, none)
 }
 

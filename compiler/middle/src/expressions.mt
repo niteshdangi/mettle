@@ -302,7 +302,9 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             builder.emit_value(Operation.ConstructVariant(id, ordinal, List<usize>()), ty, span)
             if owns_value(checked, ty) { try builder.protect(ty, span) }
         } else {
-            builder.emit_value(Operation.EnumVariant(id, bits), DataType.Enumeration(id), span)
+            let ty = DataType.Enumeration(id)
+            builder.emit_value(Operation.EnumVariant(id, bits), ty, span)
+            if owns_value(checked, ty) { try builder.protect(ty, span) }
         }
         return
     }

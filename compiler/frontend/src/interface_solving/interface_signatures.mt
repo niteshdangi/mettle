@@ -148,7 +148,7 @@ internal fn resolve_interface_contracts(read sources: List<SourceModule>, mut de
     }
 }
 
-fn pointee_interface_type(pointee: Pointee, read layouts: List<List<ProductState>>, read access: [u8]): DataType {
+fn pointee_interface_type(pointee: Pointee, read declarations: List<Declarations>, read layouts: List<List<ProductState>>, read access: [u8]): DataType {
     match pointee {
         Pointee.Scalar(scalar) => {
             if read access == b"read" && scalar.has_scalar_storage() { DataType.ReadScalarPlace(scalar) }
@@ -161,6 +161,7 @@ fn pointee_interface_type(pointee: Pointee, read layouts: List<List<ProductState
             else if read access == b"mut" { DataType.ProductPlace(product) }
             else { DataType.Product(product) }
         },
+        Pointee.Enumeration(id) if read access == b"read" && !declarations[id.module_index].enumerations[id.index].copyable => DataType.ReadEnumPlace(id),
         _ => pointee.value_type()
     }
 }
@@ -252,12 +253,12 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
                     else if read access == b"mut" && scalar.has_scalar_storage() { DataType.ScalarPlace(scalar) }
                     else { DataType.Scalar(scalar) }
                 },
-                interfaces.Target.Enumeration(id) => DataType.Enumeration(id)
+                interfaces.Target.Enumeration(id) => pointee_interface_type(Pointee.Enumeration(id), declarations, layouts, access)
             }
         }
         if let present((def, inst_idx)) = instance,
             let present(pointee) = declarations[def.module_index].interfaces.instance_parameter(def.index, inst_idx, spelling.to_vec()) {
-            return pointee_interface_type(pointee, layouts, access)
+            return pointee_interface_type(pointee, declarations, layouts, access)
         }
     }
     if node_syntax.kind.is(NodeKind.TypeName) && node_syntax.children.end - node_syntax.children.begin == 2u32 {
@@ -269,7 +270,7 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
                     return view
                 }
                 if let present(pointee) = declarations[def.module_index].interfaces.instance_associated(def.index, inst_idx, assoc) {
-                    return pointee_interface_type(pointee, layouts, access)
+                    return pointee_interface_type(pointee, declarations, layouts, access)
                 }
                 if let present(subject) = target {
                     for edge in declarations[def.module_index].interfaces.parents(def.index) {
@@ -279,7 +280,7 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
                             let parent_table = read declarations[parent.module_index].interfaces
                             if let present(view) = parent_table.instance_associated_read(parent.index, p_inst, assoc) { return view }
                             if let present(pointee) = parent_table.instance_associated(parent.index, p_inst, assoc) {
-                                return pointee_interface_type(pointee, layouts, access)
+                                return pointee_interface_type(pointee, declarations, layouts, access)
                             }
                         }
                     }
@@ -295,7 +296,7 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
             return view
         }
         if let present(pointee) = declarations[def.module_index].interfaces.instance_associated(def.index, inst_idx, assoc) {
-            return pointee_interface_type(pointee, layouts, access)
+            return pointee_interface_type(pointee, declarations, layouts, access)
         }
         if let present(subject) = target {
             for edge in declarations[def.module_index].interfaces.parents(def.index) {
@@ -307,7 +308,7 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
                     let parent_table = read declarations[parent.module_index].interfaces
                     if let present(view) = parent_table.instance_associated_read(parent.index, p_inst, assoc) { return view }
                     if let present(pointee) = parent_table.instance_associated(parent.index, p_inst, assoc) {
-                        return pointee_interface_type(pointee, layouts, access)
+                        return pointee_interface_type(pointee, declarations, layouts, access)
                     }
                 }
             }
@@ -331,7 +332,7 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
     let ty = try signature_type(sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
         owner, node_syntax, true, result, read access == b"read" || read access == b"mut", true)
     if read access == b"read" {
-        if let DataType.Enumeration(_) = ty { return ty }
+        if let DataType.Enumeration(id) = ty, declarations[id.module_index].enumerations[id.index].copyable { return ty }
         if let present(place) = ty.as_read_place() { return place }
         return ty
     }
@@ -487,7 +488,11 @@ internal fn typed_interface_signature(read sources: List<SourceModule>, read dec
                         else if shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 { DataType.ScalarPlace(scalar) }
                         else { DataType.ReadScalarPlace(scalar) }
                     },
-                    interfaces.Target.Enumeration(id) => DataType.Enumeration(id)
+                    interfaces.Target.Enumeration(id) => {
+                        if shape.receiver_mode as u32 == interfaces.Receiver.Read as u32 &&
+                            !declarations[id.module_index].enumerations[id.index].copyable { DataType.ReadEnumPlace(id) }
+                        else { DataType.Enumeration(id) }
+                    }
                 }
                 parameters.push(param)
             }
