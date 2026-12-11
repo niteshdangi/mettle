@@ -64,6 +64,7 @@ internal fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: S
         names.push(take identifier)
         var static_bound: NodeId? = none
         var unsized = false
+        var copyable = false
         var nominal = List<NodeId>()
         var callback: CallbackBound? = none
         if count == 2u32 {
@@ -124,13 +125,14 @@ internal fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: S
                 let spelling = read bytes[bound.span.begin as usize..bound.span.end as usize]
                 if spelling == b"Static" { static_bound = present(id) }
                 else if spelling == b"unsized" { unsized = true }
+                else if spelling == b"Copy" { copyable = true }
                 else { nominal.push(id) }
             }
         }
         if callback.is_present() && unsized {
             throw unsupported(parameter.span)
         }
-        bounds.push(GenericBounds(static_bound, unsized, GenericObligations.Unresolved(take nominal), callback))
+        bounds.push(GenericBounds(static_bound, unsized, copyable, GenericObligations.Unresolved(take nominal), callback))
     }
     if names.is_empty() { throw unsupported(generics.span) }
     if let present(where_id) = constraints {
@@ -336,6 +338,7 @@ fn same_generic_type(lhs: GenericType, rhs: GenericType): bool {
         (GenericType.TupleResult(left), GenericType.TupleResult(right)) => left.index == right.index,
         (GenericType.DependentProduct(left, a), GenericType.DependentProduct(right, b)) => left.is(right) && a == b,
         (GenericType.CopyProductParameter(left, a), GenericType.CopyProductParameter(right, b)) => left.is(right) && a == b,
+        (GenericType.DependentEnumeration(left, a), GenericType.DependentEnumeration(right, b)) => left.is(right) && a == b,
         (GenericType.ReadProduct(left), GenericType.ReadProduct(right)) => left.is(right),
         (GenericType.ReadByteProduct(left), GenericType.ReadByteProduct(right)) => left.is(right),
         (GenericType.Enumeration(left), GenericType.Enumeration(right)) => left.is(right),
@@ -350,6 +353,7 @@ fn same_generic_type(lhs: GenericType, rhs: GenericType): bool {
         (GenericType.Bytes, GenericType.Bytes) => true,
         (GenericType.ReadSlice(a), GenericType.ReadSlice(b)) => a.is(b),
         (GenericType.Optional(a), GenericType.Optional(b)) => a.value_type().is(b.value_type()),
+        (GenericType.OptionalParameter(a), GenericType.OptionalParameter(b)) => a == b,
         (GenericType.FixedArray(a), GenericType.FixedArray(b)) => DataType.Array(a).is(DataType.Array(b)),
         _ => false
     }
@@ -2033,7 +2037,10 @@ internal fn check_generic_value<region r>(read context: Context<region r>, read 
             GenericType.FixedArray(array)
         },
         NodeKind.None => {
-            if tail, let GenericType.Optional(_) = signature.result { return signature.result }
+            if tail,
+                let GenericType.Optional(_) | GenericType.OptionalParameter(_) = signature.result {
+                return signature.result
+            }
             throw unsupported(item.span)
         },
         NodeKind.Present => {
@@ -2636,6 +2643,14 @@ fn check_generic_present<region r>(read context: Context<region r>, read signatu
         try require_generic_type(value, required, node(parsed, operand).span)
         return signature.result
     }
+    if tail, let GenericType.OptionalParameter(slot) = signature.result {
+        let required = GenericType.Parameter(slot)
+        let value = try check_generic_value(context, signature, parameters, mut moved, operand, false,
+            signature.bounds[slot].copyable)
+        if let GenericType.Scalar(Scalar.Never) = value { return value }
+        try require_generic_type(value, required, node(parsed, operand).span)
+        return signature.result
+    }
     let value = try check_generic_value(context, signature, parameters, mut moved, operand, false, false)
     if let GenericType.Scalar(Scalar.Never) = value { return value }
     let present(concrete) = concrete_generic_type(value) else { throw unsupported(item.span) }
@@ -2753,6 +2768,23 @@ fn check_generic_match<region r>(read context: Context<region r>, read signature
     var borrowed_root: usize? = none
     var read_outcome: GenericType? = none
     let expression = node(parsed, ungroup(parsed, source))
+    let ordinary_tagged = if item.operation.is_none(), expression.kind.is(NodeKind.Name) {
+        let spelling = try name(bytes, parsed, expression)
+        if let present(binding_index) = moved.find_local(spelling.as_slice()) {
+            let value = moved.locals[binding_index].value
+            try moved.require_live_view(value, moved.slots.len(), expression.span)
+            if let GenericType.Optional(_) | GenericType.OptionalParameter(_) | GenericType.Outcome(_, _) | GenericType.CapturedOutcome(_, _) = value {
+                present(value)
+            } else { none }
+        } else if let present(parameter) = parameters.get(spelling) {
+            let slot = *parameter
+            if moved.slots[slot] { throw CheckError(CheckPhase.Ownership, expression.span, "generic binding has already been moved") }
+            let value = signature.parameters[slot]
+            if let GenericType.Optional(_) | GenericType.OptionalParameter(_) | GenericType.Outcome(_, _) | GenericType.CapturedOutcome(_, _) = value {
+                present(value)
+            } else { none }
+        } else { none }
+    } else { none }
     if item.operation.is_none() && expression.kind.is(NodeKind.Unary) {
         let access = try operator_span(parsed, expression)
         if read bytes[access.begin as usize..access.end as usize] == b"read" {
@@ -2781,6 +2813,7 @@ fn check_generic_match<region r>(read context: Context<region r>, read signature
         else { throw unsupported(node(parsed, source).span) }
         value
     } else if let present(value) = read_outcome { value }
+    else if let present(value) = ordinary_tagged { value }
     else {
         if let present((operand, unsafe_context, discarded)) = try optional_cell_read(context.source, source, moved.unsafe_context),
             let present((parameter, slot)) = try generic_cell_deref(context, signature, parameters, moved, operand, unsafe_context) {
@@ -2794,11 +2827,7 @@ fn check_generic_match<region r>(read context: Context<region r>, read signature
                     return try check_generic_scalar_match(context, signature, parameters, mut moved, item, tail, expected, scalar)
                 }
             }
-            if let GenericType.Optional(_) = value {
-                let present(concrete) = concrete_generic_type(value) else { throw unsupported(item.span) }
-                if context.owns_value(present(ValueType.from_data(concrete))) {
-                    throw CheckError(CheckPhase.Ownership, node(parsed, source).span, "matching an owned Optional requires take")
-                }
+            if let GenericType.Optional(_) | GenericType.OptionalParameter(_) = value {
                 value
             } else { throw unsupported(item.span) }
         }
@@ -2816,7 +2845,9 @@ fn check_generic_match<region r>(read context: Context<region r>, read signature
             arity == 0u32 { throw unsupported(pattern.span) }
         let tag = node(parsed, child(parsed, pattern, 0u32)).span
         let spelling = read bytes[tag.begin as usize..tag.end as usize]
-        let alternate = if let GenericType.OptionalRefCell(_, _) | GenericType.Optional(_) = outcome { try optional_pattern(spelling, arity, pattern.span) } else {
+        let alternate = if let GenericType.OptionalRefCell(_, _) | GenericType.Optional(_) | GenericType.OptionalParameter(_) = outcome {
+            try optional_pattern(spelling, arity, pattern.span)
+        } else {
             if arity != 2u32 || (spelling != b"success" && spelling != b"failure") { throw unsupported(pattern.span) }
             spelling == b"failure"
         }
@@ -2836,6 +2867,7 @@ fn check_generic_match<region r>(read context: Context<region r>, read signature
                         let present(effect) = payload.value_type().effect_payload() else { throw unsupported(binding.span) }
                         try generic_payload(effect, binding.span)
                     },
+                    GenericType.OptionalParameter(slot) => GenericType.Parameter(slot),
                     GenericType.Outcome(slot, err) =>
                         if alternate { try generic_payload(err, binding.span) } else { GenericType.Parameter(slot) },
                     GenericType.CapturedOutcome(ok, err) => match if alternate { err } else { ok } {
@@ -2852,6 +2884,14 @@ fn check_generic_match<region r>(read context: Context<region r>, read signature
                         },
                         GenericType.Scalar(_) => ty,
                         _ => { throw unsupported(binding.span) }
+                    }
+                } else if ordinary_tagged.is_present() {
+                    match ty {
+                        GenericType.Product(product) => {
+                            if context.declarations[product.module_index].products[product.index].copyable { ty }
+                            else { GenericType.ReadProduct(product) }
+                        },
+                        _ => ty
                     }
                 } else { ty }
                 try bind_generic_pattern(context, mut moved, binding_id, payload)

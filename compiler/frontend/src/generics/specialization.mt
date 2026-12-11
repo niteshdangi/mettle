@@ -20,7 +20,8 @@ import super.super.declaration.declaration_syntax.{ contains_generic_parameter, 
 import super.generic_bodies.{ dependent_product_parts, generic_type_argument, require_call_safety };
 import super.super.resolution.name_lookup.{ function_target, module_target, same_type_identity, static_method_path };
 import super.super.resolution.intrinsics.macro_reference_scope;
-import super.obligations.{ dependent_copy_product, dependent_product_instance, require_all_concrete_bounds, require_concrete_bounds, typed_bound_method };
+import super.obligations.{ dependent_copy_product, dependent_enum_instance, dependent_product_instance,
+    require_all_concrete_bounds, require_concrete_bounds, typed_bound_method };
 import super.super.checking.places.{ checked_place, ungroup };
 import super.super.checking.body_checking.expression;
 import super.super.checking.arguments.{ call_argument, format_argument, optional_cell_argument, place_argument };
@@ -86,6 +87,11 @@ internal fn substitute(value: GenericType, read arguments: [GenericArgument], re
             let present(value) = generic_value_argument(arguments[index]) else { return none }
             let present(ok) = value.effect_payload() else { return none }
             present(DataType.Outcome(OutcomeType(ok, error)))
+        },
+        GenericType.OptionalParameter(index) => {
+            let present(value) = generic_value_argument(arguments[index]) else { return none }
+            let present(payload) = value.copy_payload() else { return none }
+            present(DataType.Optional(payload))
         },
         _ => concrete_generic_type(value)
     }
@@ -937,6 +943,16 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                 }
                 present(DataType.Product(product))
             },
+            GenericType.DependentEnumeration(origin, slot) => {
+                let present(actual) = inferred[slot] else {
+                    throw CheckError(CheckPhase.Type, span, "cannot infer generic type argument")
+                }
+                let present(enumeration) = dependent_enum_instance(context.declarations, origin, actual) else {
+                    body.product_demand = present(ProductDemand.UnaryEnumDefault(origin, actual, span))
+                    throw unsupported(span)
+                }
+                present(DataType.Enumeration(enumeration))
+            },
             GenericType.CopyProductParameter(origin, slot) => {
                 let present(actual) = inferred[slot] else {
                     throw CheckError(CheckPhase.Type, span, "cannot infer generic type argument")
@@ -1141,6 +1157,12 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
         DataType.Product(product)
     } else if let GenericType.CopyProductParameter(origin, slot) = generic.result {
         DataType.Product(try dependent_copy_product(context, mut body, origin, actual_types[slot], arguments.span))
+    } else if let GenericType.DependentEnumeration(origin, slot) = generic.result {
+        let present(enumeration) = dependent_enum_instance(context.declarations, origin, actual_types[slot]) else {
+            body.product_demand = present(ProductDemand.UnaryEnumDefault(origin, actual_types[slot], arguments.span))
+            throw unsupported(arguments.span)
+        }
+        DataType.Enumeration(enumeration)
     } else if let GenericType.ReadSliceParameter(slot, region_slot) = generic.result {
         let GenericArgument.Named(pt) = actual_types[slot] else { throw unsupported(arguments.span) }
         let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(arguments.span) }

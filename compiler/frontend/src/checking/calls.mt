@@ -8,7 +8,7 @@ import super.super.interface_solving.interface_conformance.interface_application
 import super.super.types.nominal_types.{ byte_slice_annotation, product_field_type, product_member, read_product_type }
 import super.super.types.type_resolution.copy_payload_from_pointee
 import super.super.declaration.declaration_syntax.generic_parameter
-import super.super.generics.obligations.{ dependent_copy_product, require_concrete_bounds }
+import super.super.generics.obligations.{ dependent_copy_product, dependent_enum_instance, require_concrete_bounds }
 import super.patterns.coerce_placeholder_value
 import super.arguments.place_argument
 import super.receiver_calls.{ ReceiverCall, check_receiver_call, check_sort_call }
@@ -1149,6 +1149,14 @@ fn infer_from_expected_result<region r>(read context: Context<region r>, mut bod
                 hints[slot] = present(arg)
             }
         },
+        GenericType.DependentEnumeration(origin, slot) => {
+            if hints[slot].is_none(), let ValueType.Enumeration(exp) = expected,
+                let present(app) = context.declarations[exp.module_index].enumerations[exp.index].application.as_view(),
+                app.origin.is(origin), !app.arguments.is_empty(),
+                let present(arg) = generic_arg_from_identity(app.arguments[0usize]) {
+                hints[slot] = present(arg)
+            }
+        },
         GenericType.TupleResult(res_id) => {
             if let ValueType.Product(exp) = expected {
                 let decl_src = source_file(context.sources, declaration.module_index)
@@ -1381,6 +1389,26 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                     completes = completes && actual.is_present()
                 }
             },
+            GenericType.DependentEnumeration(origin, slot) => {
+                if let present(actual_arg) = inferred[slot] {
+                    let present(enumeration) = dependent_enum_instance(context.declarations, origin, actual_arg) else {
+                        body.product_demand = present(ProductDemand.UnaryEnumDefault(origin, actual_arg, span))
+                        throw unsupported(span)
+                    }
+                    completes = (try call_argument(context, mut body, argument, reachable && completes,
+                        DataType.Enumeration(enumeration))) && completes
+                } else {
+                    let actual = try expression(context, mut body, argument, reachable && completes)
+                    if let present(ValueType.Enumeration(found)) = actual,
+                        let present(app) = context.declarations[found.module_index].enumerations[found.index].application.as_view(),
+                        app.origin.is(origin), !app.arguments.is_empty(),
+                        let present(identity) = generic_arg_from_identity(app.arguments[0usize]) {
+                        try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                        inferred[slot] = present(identity)
+                    }
+                    completes = completes && actual.is_present()
+                }
+            },
             GenericType.ReadSliceParameter(slot, _) => {
                 let actual = try expression(context, mut body, argument, reachable && completes, false, false, none, false, false, true)
                 if let present(value) = actual, let present((se, _)) = value.slice() {
@@ -1490,6 +1518,12 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
         DataType.Product(product)
     } else if let GenericType.CopyProductParameter(origin, slot) = signature.result {
         DataType.Product(try dependent_copy_product(context, mut body, origin, actual_types[slot], arguments.span))
+    } else if let GenericType.DependentEnumeration(origin, slot) = signature.result {
+        let present(enumeration) = dependent_enum_instance(context.declarations, origin, actual_types[slot]) else {
+            body.product_demand = present(ProductDemand.UnaryEnumDefault(origin, actual_types[slot], arguments.span))
+            throw unsupported(arguments.span)
+        }
+        DataType.Enumeration(enumeration)
     } else if let GenericType.TupleResult(_) = signature.result {
         body.exclusive_loans.release_to(mark)
         return try specialize_typed_call(context, mut body, id, declaration, signature, none,

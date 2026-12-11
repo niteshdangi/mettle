@@ -41,7 +41,7 @@ packages: [
         version: "0.1.0"
         id: "mettle-frontend@0.1.0|path+../frontend|target"
         source: "path+../frontend"
-        checksum: "sha256-tree-2:f0f3265cdb8d0a0ec64ce3e15b23405d4dc9671e68bb7957d8aec2b95c0e1af7"
+        checksum: "sha256-tree-2:842a74429834e44b5f82e2bc2a4bac40f5a7eb3799ff01b3771d362e336ed7f0"
         features: []
         dependencies: ["mettle-foundation@0.1.0|path+../foundation|target", "mettle-syntax@0.1.0|path+../syntax|target", "mettle-types@0.1.0|path+../types|target"]
     }
@@ -59,7 +59,7 @@ packages: [
         version: "0.1.0"
         id: "mettle-middle@0.1.0|path+../middle|target"
         source: "path+../middle"
-        checksum: "sha256-tree-2:a197ccb6f2e5cb833a24d2f16d1f804a5494098b7032395a060108ada10dcf54"
+        checksum: "sha256-tree-2:15710b0126498120c5ff92c5e2495db8a6c875cabf4b65e3733bddd2ead7d553"
         features: []
         dependencies: ["mettle-foundation@0.1.0|path+../foundation|target", "mettle-frontend@0.1.0|path+../frontend|target", "mettle-ir@0.1.0|path+../ir|target", "mettle-syntax@0.1.0|path+../syntax|target", "mettle-types@0.1.0|path+../types|target"]
     }

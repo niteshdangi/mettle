@@ -4,7 +4,7 @@ import mettle_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile }
 import mettle_frontend as frontend
 import mettle_ir.{ Comparison, Edge, ExtOp, Operation, StaticId, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
-import mettle_types.{ DataType, EnumId, Pointee, ProductId, Scalar }
+import mettle_types.{ CopyPayload, DataType, EnumId, Pointee, ProductId, Scalar }
 import super.{ Builder, LocalValue, LoweringError, Value, Work, child, owns_value, value_type }
 import super.places.storage_place
 import super.patterns.{ collect_pattern_bindings, dispatch_pattern, field_data_type, lower_nested_pattern,
@@ -35,7 +35,7 @@ fn arm_has_nested_subpattern(read parsed: Parsed, read expressions: BodyFacts, p
 }
 
 fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, item: SyntaxNode,
-    input: Value, joined: usize?, read checked: List<CheckedModule>): Unit throws LoweringError {
+    input: Value, joined: usize?, read checked: List<CheckedModule>, temporary: usize?): Unit throws LoweringError {
     let (positive, negative) = match input.value_type {
         DataType.Outcome(outcome) => (outcome.ok.value_type(), present(outcome.err.value_type())),
         DataType.Optional(payload) => (payload.value_type(), none),
@@ -420,6 +420,7 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
         } else { false }
         while let present((branch_id, blk, slots, owned_slots)) = deferred.pop() {
             if let present(join) = joined { builder.work.push(Work.Jump(join)) }
+            if let present(root) = temporary { builder.work.push(Work.DropRoot(root, item.span)) }
             builder.work.push(if borrowed_result { Work.LeaveScopeKeep(mark) } else { Work.LeaveScope(mark, item.span) })
             builder.work.push(Work.Evaluate(branch_id))
             for (slot, root) in owned_slots.as_slice() { builder.work.push(Work.BindOwnedPayload(present(slot), root, item.span)) }
@@ -459,6 +460,7 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
         if alternate { failed = present(builder.edge(block)); failure_root = root }
         else { succeeded = present(builder.edge(block)); success_root = root; success_blk = present(block) }
         if let present(join) = joined { builder.work.push(Work.Jump(join)) }
+        if let present(root) = temporary { builder.work.push(Work.DropRoot(root, item.span)) }
         builder.work.push(if borrowed_result { Work.LeaveScopeKeep(mark) } else { Work.LeaveScope(mark, arm.span) })
         builder.work.push(Work.Evaluate(child(parsed, arm, 1usize)))
         if payload.is_present() {
@@ -926,16 +928,24 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
         present(builder.continuation(present(result), span, owns_value(checked, result)))
     } else { none }
     var temporary: usize? = none
-    let input = if item.operation.is_none(), let present(owner) = evaluated,
-        let DataType.Enumeration(_) = owner.value_type, let present(root) = owner.root {
-        temporary = present(root)
-        for binding in builder.locals.as_slice() {
-            if binding.value.root == present(root) { temporary = none; break }
+    let input = if item.operation.is_none(), let present(owner) = evaluated, let present(root) = owner.root {
+        var candidate: Value? = none
+        if let DataType.Enumeration(_) = owner.value_type {
+            candidate = present(try builder.read_value(owner, span))
+        } else if let DataType.Optional(CopyPayload.Product(_)) = owner.value_type, owns_value(checked, owner.value_type) {
+            try builder.borrow_owned_optional(owner, span)
+            candidate = present(try builder.pop_value(span))
         }
-        present(try builder.read_value(owner, span))
+        if let present(value) = candidate {
+            temporary = present(root)
+            for binding in builder.locals.as_slice() {
+                if binding.value.root == present(root) { temporary = none; break }
+            }
+            candidate
+        } else { evaluated }
     } else { evaluated }
     if let present(input) = input, let DataType.Outcome(_) | DataType.Optional(_) | DataType.RawOptionalCell(_) | DataType.ByteSlicePointer(_) = input.value_type {
-        return try lower_tagged_match(mut builder, source, parsed, expressions, item, input, joined, checked)
+        return try lower_tagged_match(mut builder, source, parsed, expressions, item, input, joined, checked, temporary)
     }
     if let present(input) = input, let DataType.Product(tuple_id) = input.value_type, input.root.is_none() {
         return try lower_tuple_match(mut builder, source, parsed, expressions, checked, item, input, tuple_id, joined)
