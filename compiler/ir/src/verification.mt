@@ -182,7 +182,7 @@ pub parent fn verify_outcome(read program: Program, outcome: OutcomeType, span: 
 
 fn verify_effect_payload(read program: Program, effect: EffectPayload, span: Span): Unit throws InvalidIr {
     let ty = effect.value_type()
-    if let DataType.ByteSlicePointer(_) = ty { return }
+    if let DataType.ByteSlicePointer(_) | DataType.BorrowedBytes = ty { return }
     if let DataType.Pointer(pointer) = ty {
         try verify_thin_pointer(program, pointer, span)
         return
@@ -2032,7 +2032,7 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
         try verify_value_storage(program, layouts, error, function.span)
         let ok_result = function.result.is_effect_success() || function.result.is_byte_view() || function.result.slice().is_present() || function.result.is_text() || function.result.stored_type().is_present() || function.result.is_receiver_borrow() ||
             (if let DataType.RegionProduct(_, _) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.Callable(_) = function.result { true } else { false })
-        if let DataType.Pointer(_) = error { throw InvalidIr(Violation.Effect, function.span) }
+        if let DataType.Pointer(_) | DataType.BorrowedBytes = error { throw InvalidIr(Violation.Effect, function.span) }
         if !error.is_effect_payload() || !ok_result {
             throw InvalidIr(Violation.Effect, function.span)
         }

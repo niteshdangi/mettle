@@ -125,21 +125,10 @@ type Measurement {
     samples: List<u64>
 }
 
-fn ascii_space(byte: u8): bool {
-    byte == b' ' || byte == b'\t' || byte == b'\n' || byte == 12u8 || byte == b'\r'
-}
-
 fn measurement(read bytes: [u8]): Measurement? {
     let success(text) = core.text.from_utf8(bytes) else { return none }
-    // Words are cut by index: the native compiler does not yet lower `split_ascii_whitespace`.
     var numbers = List<u64>()
-    var cursor = 0usize
-    while cursor < bytes.len() {
-        if ascii_space(bytes[cursor]) { cursor += 1usize; continue }
-        var end = cursor
-        while end < bytes.len() && !ascii_space(bytes[end]) { end += 1usize }
-        let word = text.split_at(end).0.split_at(cursor).1
-        cursor = end
+    for word in text.split_ascii_whitespace() {
         let success(value) = capture core.num.parse<u64>(word) else {
             if numbers.is_empty() { return none }
             break

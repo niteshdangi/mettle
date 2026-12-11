@@ -775,7 +775,23 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             }
         } else { try inherent_instance_target(context, InherentOwner.Product(product), member) }
     } else { bound }
-    let witness = if inherent.is_none() {
+    let regional_witness = if inherent.is_none() &&
+        (spelling == b"fill_buf" && context.declarations[product.module_index].products[product.index].name.as_slice() == b"SliceReader" ||
+        spelling == b"next" &&
+        context.declarations[product.module_index].products[product.index].name.as_slice() == b"TextParts"),
+        let present(root) = context.libraries.get(if spelling == b"next" { b"core".to_vec() } else { b"std".to_vec() }),
+        let present(defining_module) = declared_module(context.sources, *root, if spelling == b"next" { b"iter".to_vec() } else { b"io".to_vec() }),
+        let present(nominal) = context.declarations[defining_module.index].type_names.get(if spelling == b"next" { b"Iterator".to_vec() } else { b"BufRead".to_vec() }),
+        let NominalType.Interface(contract) = *nominal {
+        let table = read context.declarations[contract.module_index].interfaces
+        let success(instance) = capture table.read_instance(contract.index, product, callee.span) else {
+            body.product_demand = present(ProductDemand.RegionalWitness(contract, product, callee.span))
+            throw unsupported(callee.span)
+        }
+        let present(next) = table.witness_method(instance, spelling.to_vec()) else { throw unsupported(callee.span) }
+        present(interfaces.InstanceMethod.Concrete(next))
+    } else { none }
+    let witness = if regional_witness.is_present() { regional_witness } else if inherent.is_none() {
         let mname = try name(bytes, parsed, member)
         let w0 = try context.declarations[context.owner.module_index].interfaces.safe_instance_method(
             product, mname.as_slice().to_vec(), member.span, !returned_view)
@@ -1467,16 +1483,36 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             body.record(id, Fact(res, none, none))
             return ReceiverCall.Checked(res)
         }
-        if (spelling == b"split_ascii_whitespace" || spelling == b"lines") && actual.is_text() {
-            if arguments.children.begin != arguments.children.end {
+        if actual.is_text() && (spelling == b"split" || spelling == b"lines" || spelling == b"split_ascii_whitespace"),
+            let present(core) = context.libraries.get(b"core".to_vec()),
+            let present(text_module) = declared_module(context.sources, *core, b"text".to_vec()),
+            let present(nominal) = context.declarations[text_module.index].type_names.get(b"TextParts".to_vec()),
+            let NominalType.Product(parts) = *nominal {
+            let splitting = spelling == b"split"
+            let count = if splitting { 1u32 } else { 0u32 }
+            if arguments.children.end - arguments.children.begin != count {
                 throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
             }
-            let kind: u8 = if spelling == b"split_ascii_whitespace" { 1u8 } else { 2u8 }
-            let res = present(ValueType.TrackedSlice(SliceElement.Text, SliceBacking.Anonymous))
-            body.record(id, Fact(res, present(Binding.TextSplit(kind, receiver_id, NodeId(0u32))), none))
-            return ReceiverCall.Checked(res)
+            let mut_kind = if splitting { 0u8 } else if spelling == b"lines" { 2u8 } else { 1u8 }
+            let arg = if splitting { child(parsed, arguments, 0u32) } else { NodeId(0u32) }
+            var backing = if let ValueType.StaticText = actual { SliceBacking.Static } else if let ValueType.NamedText(i) = actual { SliceBacking.Parameter(i) } else { SliceBacking.Anonymous }
+            if splitting {
+                let input = try expression(context, mut body, arg, reachable)
+                let present(value) = input else { return ReceiverCall.Checked(none) }
+                if value.is_text() {
+                    let actual_backing = if let ValueType.StaticText = value { SliceBacking.Static }
+                        else if let ValueType.NamedText(i) = value { SliceBacking.Parameter(i) } else { SliceBacking.Anonymous }
+                    let present(common) = backing.common(actual_backing) else { throw unsupported(item.span) }
+                    backing = common
+                } else if !(if let ValueType.Concrete(Scalar.Char) = value { true } else { false }) {
+                    throw CheckError(CheckPhase.Type, node(parsed, arg).span, "split pattern must be Text or char")
+                }
+            }
+            let result = present(ValueType.RegionProduct(parts, backing))
+            body.record(id, Fact(result, present(Binding.TextSplit(mut_kind, receiver_id, arg)), none))
+            return ReceiverCall.Checked(result)
         }
-        if (spelling == b"split" || spelling == b"split_once") && actual.is_text() {
+        if spelling == b"split_once" && actual.is_text() {
             if arguments.children.end - arguments.children.begin != 1u32 {
                 throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
             }
@@ -1484,11 +1520,6 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             let av = try expression(context, mut body, arg0, reachable)
             if let present(v) = av, !v.is_text() && !(if let ValueType.Concrete(Scalar.Char) = v { true } else { false }) {
                 throw CheckError(CheckPhase.Type, node(parsed, arg0).span, "split pattern must be Text or char")
-            }
-            if spelling == b"split" {
-                let res = if av.is_present() { present(ValueType.TrackedSlice(SliceElement.Text, SliceBacking.Anonymous)) } else { none }
-                body.record(id, Fact(res, present(Binding.TextSplit(0u8, receiver_id, arg0)), none))
-                return ReceiverCall.Checked(res)
             }
             var key = List<(usize, usize, usize)>()
             TupleComponent.StaticText.append_key(mut key)

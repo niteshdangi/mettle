@@ -297,7 +297,7 @@ pub copy enum DataType {
 pub copy enum CopyPayload { Scalar(Scalar), Product(ProductId), ReadProduct(ProductId), Enumeration(EnumId), ReadEnumeration(EnumId), Callable(usize), Text }
 pub copy enum EffectPayload {
     Scalar(Scalar), Product(ProductId), Enumeration(EnumId), Pointer(ThinPointer),
-    OptionalScalar(Scalar), OptionalProduct(ProductId), OptionalEnumeration(EnumId), Callable(usize), OptionalCallable(usize), Text, ByteSlicePointer(PointerAccess)
+    OptionalScalar(Scalar), OptionalProduct(ProductId), OptionalEnumeration(EnumId), Callable(usize), OptionalCallable(usize), Text, ByteSlicePointer(PointerAccess), BorrowedBytes
 }
 pub copy type OutcomeType { pub ok: EffectPayload; pub err: EffectPayload }
 
@@ -337,6 +337,7 @@ extend EffectPayload {
             EffectPayload.Callable(id) => DataType.Callable(id),
             EffectPayload.OptionalCallable(id) => DataType.Optional(CopyPayload.Callable(id)),
             EffectPayload.Text => DataType.BorrowedText,
+            EffectPayload.BorrowedBytes => DataType.BorrowedBytes,
             EffectPayload.ByteSlicePointer(access) => DataType.ByteSlicePointer(access)
         }
     }
@@ -356,7 +357,8 @@ extend EffectPayload {
             EffectPayload.Text => (12usize, 0usize, 0usize),
             EffectPayload.Callable(id) => (13usize, id, 0usize),
             EffectPayload.OptionalCallable(id) => (14usize, id, 0usize),
-            EffectPayload.ByteSlicePointer(access) => (15usize, access as usize, 0usize)
+            EffectPayload.ByteSlicePointer(access) => (15usize, access as usize, 0usize),
+            EffectPayload.BorrowedBytes => (16usize, 0usize, 0usize)
         }
     }
 }
@@ -502,6 +504,7 @@ extend DataType {
     }
 
     pub fn effect_payload(): EffectPayload? {
+        if let DataType.BorrowedBytes = self { return present(EffectPayload.BorrowedBytes) }
         if let DataType.Pointer(pointer) = self { return present(EffectPayload.Pointer(pointer)) }
         if let DataType.ByteSlicePointer(access) = self { return present(EffectPayload.ByteSlicePointer(access)) }
         if let DataType.Optional(payload) = self { return present(payload.as_effect(true)) }

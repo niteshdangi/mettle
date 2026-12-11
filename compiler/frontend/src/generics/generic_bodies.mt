@@ -2360,6 +2360,7 @@ internal fn generic_payload(payload: EffectPayload, span: Span): GenericType thr
         EffectPayload.Product(id) => GenericType.Product(id),
         EffectPayload.Enumeration(id) => GenericType.Enumeration(id),
         EffectPayload.Pointer(pointer) => GenericType.Pointer(pointer),
+        EffectPayload.BorrowedBytes => GenericType.Bytes,
         EffectPayload.OptionalScalar(scalar) => GenericType.Optional(mettle_types.CopyPayload.Scalar(scalar)),
         EffectPayload.OptionalProduct(id) => GenericType.Optional(mettle_types.CopyPayload.Product(id)),
         EffectPayload.OptionalEnumeration(id) => GenericType.Optional(mettle_types.CopyPayload.Enumeration(id)),

@@ -968,7 +968,7 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
         List<LoopScope>(), none, 0usize, required_constant, unsafe_context, node(parsed, root).kind.is(NodeKind.DefaultValue),
         LoanIndex.new(), none, Set<usize>(), none, Map<u32, List<usize>>(), Map<u32, MutArgument>(),
-        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), false, none, asynchronous)
+        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), none, false, none, asynchronous)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
     let result = match take capture expression(context, mut body, root, true, expected.is_byte_view(), false, present(expected)) {

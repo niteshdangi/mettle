@@ -903,7 +903,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 let effect = node(parsed, id)
                 let resolved = try signature_type(sources, declarations, layouts, module_mounts, libraries, module_index,
                     effect, true, true, false, true)
-                if !resolved.is_effect_payload() {
+                if !resolved.is_effect_payload() || resolved.is(DataType.BorrowedBytes) {
                     throw unsupported(effect.span)
                 }
                 present(resolved)

@@ -549,6 +549,6 @@ fn effect_payload_layout(read layouts: List<List<ProductState>>, read declaratio
             tagged
         },
         EffectPayload.Pointer(_) | EffectPayload.Callable(_) => ObjectLayout(8u64, 8u64),
-        EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.ByteSlicePointer(_) => ObjectLayout(16u64, 8u64)
+        EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) => ObjectLayout(16u64, 8u64)
     }
 }

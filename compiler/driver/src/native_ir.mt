@@ -108,6 +108,7 @@ fn append_effect_payload(mut out: String, payload: EffectPayload): Unit {
         EffectPayload.Callable(id) => append_format(mut out, f"callable#{id}"),
         EffectPayload.OptionalCallable(id) => append_format(mut out, f"callable#{id}?"),
         EffectPayload.Text => out.push_str("Text"),
+        EffectPayload.BorrowedBytes => out.push_str("read [u8]"),
         EffectPayload.ByteSlicePointer(access) => {
             out.push_str("ptr<")
             append_access(mut out, access)

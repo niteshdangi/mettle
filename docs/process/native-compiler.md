@@ -478,7 +478,10 @@ and an exhaustive two-arm match supplies only the selected typed payload to
 its arm. Compound capture, nested outcomes, general payload patterns, outcome
 places, and `Never` as a stored payload remain unsupported. Capturing a raw
 byte-slice pointer preserves its address, length, access mode, and unsafe
-dereference requirements. Hosted entry and C ABI cannot expose typed failure.
+dereference requirements. An immediate match can capture a throwing method
+with a readonly byte-slice result. The match borrows the stable receiver
+through the selected arm, and the success binding is a readonly slice.
+Hosted entry and C ABI cannot expose typed failure.
 `throws Never` remains unsupported.
 Native typed-generic functions check `throw` against the abstract error
 annotation before specialization. Direct instantiations with supported
@@ -534,8 +537,10 @@ as static. Text supports byte length and emptiness but not indexing.
 `split_once` with a Text or `char` pattern and `trim_matches` with a `char`
 pattern lower inline: each loop and join passes exactly the values live at
 that edge, and the results borrow the receiver. A `char` pattern is UTF-8
-encoded without branching. Iterating `split`, `lines` and
-`split_ascii_whitespace` results is not yet supported natively.
+encoded without branching. Native forward iteration over `split` with a Text
+or `char` separator, `lines`, and `split_ascii_whitespace` retains the
+receiver and cursor in the iterator; each step returns a borrowed view of the
+current part.
 An `if` whose branches both yield a borrow of the same product (for example
 `map.get(key).or_panic()`) joins the borrow itself; it does not copy into an
 owned temporary. `to_vec` on a slice of owned products clones each element

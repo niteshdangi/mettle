@@ -74,13 +74,8 @@ fn safe_relative_url(read relative: Text): bool {
     for byte in relative.as_bytes() {
         if byte <= 32u8 || byte == 127u8 || byte == b'\\' { return false }
     }
-    // Segments are cut by index: the native compiler does not yet lower `Text.split`.
-    var start = 0usize
-    while start <= relative.len() {
-        let rest = relative.split_at(start).1
-        let length = rest.find_byte(b'/').or(rest.len())
-        if rest.split_at(length).0 == ".." { return false }
-        start += length + 1usize
+    for segment in relative.split('/') {
+        if segment == ".." { return false }
     }
     true
 }
@@ -244,17 +239,7 @@ fn verify_archive_entries(read archive: Path, read name: Text, read version_text
     }
     let out_bytes = take output.stdout
     let listing = from_utf8_lossy(out_bytes.as_slice())
-    // Lines are cut by index: the native compiler does not yet lower `Text.lines`.
-    let text = listing.as_text()
-    var start = 0usize
-    while start < text.len() {
-        let rest = text.split_at(start).1
-        let length = rest.find_byte(b'\n').or(rest.len())
-        let raw_line = rest.split_at(length).0
-        start += length + 1usize
-        let line = if !raw_line.is_empty() && raw_line.as_bytes()[raw_line.len() - 1usize] == b'\r' {
-            raw_line.split_at(raw_line.len() - 1usize).0
-        } else { raw_line }
+    for line in listing.as_text().lines() {
         if !safe_archive_entry(line) {
             throw error_at(origin, span, format(f"package archive for '{name}' {version_text} contains unsafe path '{line}'"), PackagePhase.Package)
         }

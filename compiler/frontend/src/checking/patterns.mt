@@ -2,7 +2,7 @@ import alloc.hash_map.{ Map, Set }
 import alloc.vec.List
 import mettle_foundation.{ Diagnostics, Span }
 import mettle_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode, character_value }
-import mettle_types.{ DataType, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
+import mettle_types.{ DataType, EffectPayload, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
 import super.super.{ Binding, Body, CellSource, CheckError, CheckPhase, Context, Fact, Local, ModuleVisibility, NominalType, ProductDemand, TupleComponent, ValueType, checked_fact, checked_place, child, enumeration, expression, integer, macro_reference_scope, module_path_target, module_target, name, node, operator_span, optional_cell_match, owned_product_value, require_cell_result_source, require_type, take_owned_place, tuple_key, ungroup, unsupported, visible_at }
 import super.loans.LoanMode
 
@@ -1455,6 +1455,10 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         body.exclusive_loans.release_to(loan_mark)
         return result
     }
+    let enclosing_capture = body.scoped_slice_capture
+    body.scoped_slice_capture = if source.kind.is(NodeKind.Capture) {
+        present(ungroup(parsed, child(parsed, source, 0u32)))
+    } else { none }
     let input = if taking {
         let value = try take_owned_place(context, mut body, scrutinee, scrutinee, reachable, true)
         if value.is_present() { value } else { try expression(context, mut body, scrutinee, reachable) }
@@ -1488,6 +1492,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             v
         }
     } else { try expression(context, mut body, scrutinee, reachable, false, false, none, false, false, true) }
+    body.scoped_slice_capture = enclosing_capture
     if let present(ValueType.Optional(payload)) = input {
         let as_view_call = source.kind.is(NodeKind.Call) && {
             let c = node(parsed, child(parsed, source, 0u32))
@@ -1523,6 +1528,9 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         }
         let res = try check_tagged_match(context, mut body, item, outcome.ok.value_type(), present(outcome.err.value_type()),
             reachable, byte_view, expected, none, false, input)
+        if let EffectPayload.BorrowedBytes = outcome.ok, let present(value) = res, value.slice().is_present() {
+            throw CheckError(CheckPhase.Region, item.span, "captured receiver slice cannot escape its match")
+        }
         body.exclusive_loans.release_to(loan_mark)
         return res
     }

@@ -297,7 +297,6 @@ pub parent fn run_serve(read args: env.ArgsOs): i32 throws io.Error {
     var input = io.buf_reader(io.stdin().lock())
     var output = io.buf_writer(io.stdout().lock())
     var line = List<u8>()
-    // Read with `read_until`: the native compiler does not yet lower `read_bytes_line_into`.
     loop {
         line.clear()
         if try input.read_until(10u8, mut line) == 0usize { break }
