@@ -1711,15 +1711,27 @@ fn owned_product_value(read declarations: List<Declarations>, read layouts: List
     }
 }
 
+// With METTLE_TIMINGS set, prints the time since `clock` for one checking phase and restarts it.
+pub fn phase_time(read phase: Text, mut clock: std.time.Instant): Unit {
+    if std.env.var_os(std.ffi.os_str_from_text("METTLE_TIMINGS")).is_none() { return }
+    let millis = clock.elapsed().as_millis()
+    std.io.eprint(f"timing: {phase} {millis} ms\n")
+    clock = std.time.now()
+}
+
 pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
     executable: bool, read libraries: Map<List<u8>, usize> = Map<List<u8>, usize>()): List<CheckedModule> throws CheckError {
     if sources.is_empty() { throw unsupported(Span(0, 0, 0)) }
+    var clock = std.time.now()
     let (scopes, constant_items) = try collect_scopes(sources, mounts, libraries, false)
+    phase_time("scopes", mut clock)
     var declarations = take scopes
     var applications = try collect_product_applications(sources, mut declarations, mounts, libraries, constant_items)
     collect_callable_types(sources, mut declarations, mounts, libraries)
     var product_states = try layout_products(sources, mut declarations, mounts, libraries)
+    phase_time("types and layouts", mut clock)
     try resolve_signatures(sources, mut declarations, mut product_states, mounts, libraries)
+    phase_time("signatures", mut clock)
     match capture resolve_defaults(sources, mut declarations, product_states) {
         success(_) => {},
         failure(error) => { throw error }
@@ -1861,6 +1873,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         bodies.push(take owner_bodies)
         counts.push(take owner_counts)
     }
+    phase_time("defaults and setup", mut clock)
     while !pending.is_empty() {
         let work = pending.pop_front().or_panic()
         let id = work.id
@@ -2093,6 +2106,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
             counts[owner].push(0usize)
         }
     }
+    phase_time("check bodies", mut clock)
     let values = try constants.evaluate(sources, constant_items, initializers)
     var constant_arrays = List<CheckedConstantArray>()
     var statics = List<(mettle_types.StaticInitializer, Span)>()
@@ -2136,6 +2150,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
     }
     bodies.reverse()
     product_states.reverse()
+    phase_time("finish", mut clock)
     var result = List<CheckedModule>()
     for scope in take declarations {
         let locals = read counts[result.len()]
