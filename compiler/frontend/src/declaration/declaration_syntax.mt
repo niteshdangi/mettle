@@ -5,7 +5,7 @@ import mettle_foundation.Span;
 import mettle_syntax.{ IndexRange, Kind, NodeId, NodeKind, Parsed, SyntaxNode };
 import mettle_types.{ CSymbol, DataType, EnumRepresentation, InlineHint, PointerAccess, ProductId, Scalar, SliceElement };
 import super.super.interface_solving.interfaces;
-import super.super.{ ActiveItem, CheckError, CheckPhase, Context, Declarations, EnumVariant, Enumeration, FunctionHeader, GenericBounds,
+import super.super.{ ActiveItem, CheckError, CheckPhase, Context, Declarations, EnumVariant, Enumeration, FunctionHeader, GenericArgument, GenericBounds,
     GenericSignature, GenericType, InherentOwner, MethodReceiver, ModuleVisibility, NominalType, ProductParameter, ProductState,
     SourceModule, child, integer, integer_magnitude, integer_type, name, node, scalar_type, source_file, unsupported };
 import super.super.types.nominal_types.{ annotation_nominal, atomic_scalar_field, byte_slice_annotation, layout_representation, nominal_header,
@@ -370,8 +370,10 @@ fn generic_annotation(read bytes: [u8], read parsed: Parsed, annotation: SyntaxN
 }
 
 internal fn generic_parameter(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode, read names: List<List<u8>>): usize? throws CheckError {
-    if !annotation.kind.is(NodeKind.TypeName) || annotation.children.end - annotation.children.begin != 1u32 { return none }
-    let identifier = try name(bytes, parsed, node(parsed, child(parsed, annotation, 0u32)))
+    let identifier = if annotation.kind.is(NodeKind.Name) { try name(bytes, parsed, annotation) }
+        else if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32 {
+            try name(bytes, parsed, node(parsed, child(parsed, annotation, 0u32)))
+        } else { return none }
     for index in 0usize..names.len() {
         if names[index].as_slice() == identifier.as_slice() { return present(index) }
     }
@@ -508,7 +510,7 @@ internal fn bare_signature(read sources: List<SourceModule>, read declarations: 
             _ => present(GenericType.DeferredResult(id))
         }
     } else { none }
-    present(GenericSignature(true, false, List<List<u8>>(), List<List<u8>>(), List<GenericBounds>(), take parameters,
+    present(GenericSignature(true, false, List<List<u8>>(), List<List<u8>>(), List<GenericBounds>(), Map<usize, super.super.ConstParameter>(), take parameters,
         take takes, result, error))
 }
 
@@ -721,6 +723,24 @@ internal fn const_array_count<region r>(read context: Context<region r>, module_
     if item.kind.is(NodeKind.Integer) { return try literal_array_count(bytes, item) }
     if item.kind.is(NodeKind.Name) {
         let spelling = try name(bytes, parsed, item)
+        if module_index == context.owner.module_index && !context.type_arguments.is_empty() {
+            let origin = context.declarations[module_index].parameter_owners[context.owner.index]
+            if let present(signature) = context.declarations[module_index].function_headers[origin].generics.as_view() {
+                for slot in 0usize..signature.names.len() {
+                    if signature.names[slot] == spelling && slot < context.type_arguments.len(),
+                        let GenericArgument.Constant(scalar, count) = context.type_arguments[slot] {
+                        if scalar.integer_width() == 0u32 {
+                            throw CheckError(CheckPhase.Type, item.span, "array length must have an integer type")
+                        }
+                        if (scalar.is_signed() && (count & (1u128 << (scalar.integer_width() - 1u32))) != 0u128) ||
+                            count > usize.MAX as u128 {
+                            throw CheckError(CheckPhase.Type, item.span, "array size exceeds target address space")
+                        }
+                        return count as usize
+                    }
+                }
+            }
+        }
         let decls = read context.declarations[module_index]
         let cidx = if let present(i) = decls.constant_names.get(spelling) { present(*i) }
             else if let present(imp) = decls.imports.get(spelling) { imp.constant }

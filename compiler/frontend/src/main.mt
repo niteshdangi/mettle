@@ -153,9 +153,9 @@ copy enum GenericType {
     Pointer(mettle_types.ThinPointer), ByteSlicePointer(PointerAccess), PointerParameter(PointerAccess, usize),
     DirectCallback(usize, CallbackBound), BorrowedProduct(ProductId, usize), BorrowedMutProduct(ProductId, usize),
     BorrowedText(usize), BorrowedBytes(usize),
-    FixedArray(mettle_types.ScalarArray), ByteHalves(usize, bool), ByteView(usize, bool)
+    FixedArray(mettle_types.ScalarArray), ConstArray(Scalar, usize, u8), ByteHalves(usize, bool), ByteView(usize, bool)
 }
-copy enum GenericArgument { Named(Pointee), Text, Slice(Pointee), Optional(Pointee), Pointer(PointerAccess, Pointee), DirectCallback(FunctionId) }
+copy enum GenericArgument { Named(Pointee), Text, Slice(Pointee), Optional(Pointee), Pointer(PointerAccess, Pointee), DirectCallback(FunctionId), Constant(Scalar, u128) }
 
 extend GenericArgument {
     fn identity(): TypeIdentity? {
@@ -164,13 +164,16 @@ extend GenericArgument {
             GenericArgument.Text => present(TypeIdentity.Text),
             GenericArgument.Slice(ty) => present(TypeIdentity.Slice(ty)),
             GenericArgument.Pointer(acc, ty) => present(TypeIdentity.Pointer(acc, ty)),
-            GenericArgument.Optional(_) | GenericArgument.DirectCallback(_) => none
+            GenericArgument.Optional(_) | GenericArgument.DirectCallback(_) | GenericArgument.Constant(_, _) => none
         }
     }
 
     fn key(): (usize, usize, usize) {
         if let GenericArgument.Optional(ty) = self { return ty.identity_key(7usize) }
         if let GenericArgument.DirectCallback(target) = self { return (10usize, target.module_index, target.index) }
+        if let GenericArgument.Constant(scalar, bits) = self {
+            return (1000usize + scalar as usize, bits as usize, (bits >> 64u32) as usize)
+        }
         self.identity().or_panic().key()
     }
 }
@@ -307,7 +310,9 @@ type AssociatedRequirement { slot: usize; contract: interfaces.InterfaceId; equa
 
 enum GenericObligations { Unresolved(List<NodeId>), Resolved(List<InterfaceRequirement>) }
 
-type GenericBounds { static_bound: NodeId?; unsized: bool; nominal: GenericObligations; callback: CallbackBound? }
+type GenericBounds { static_bound: NodeId?; unsized: bool; nominal: GenericObligations; callback: CallbackBound?; copyable: bool }
+
+copy type ConstParameter { scalar: Scalar; default_value: NodeId? }
 
 type GenericSignature {
     implicit_read: bool
@@ -315,6 +320,7 @@ type GenericSignature {
     regions: List<List<u8>>
     names: List<List<u8>>
     bounds: List<GenericBounds>
+    const_parameters: Map<usize, ConstParameter>
     parameters: List<GenericType>
     takes: List<bool>
     result: GenericType
