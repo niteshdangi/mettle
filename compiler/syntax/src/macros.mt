@@ -82,17 +82,17 @@ pub fn generated_edit(site: Span, take bytes: List<u8>, read mappings: List<Gene
     var origin = Span(site.source, site.begin, site.begin)
     for mapping in mappings.as_slice() {
         if position < mapping.begin {
-            pieces.push(Piece(read bytes.as_slice()[position..mapping.begin].to_vec(), origin, PieceOrigin.Template, false))
+            pieces.push(Piece(bytes.as_slice()[position..mapping.begin].to_vec(), origin, PieceOrigin.Template, false))
         }
         let span = Span(mapping.source.source, mapping.source.begin, mapping.source.begin)
         if mapping.begin == mapping.end { origin = span }
         else {
-            pieces.push(Piece(read bytes.as_slice()[mapping.begin..mapping.end].to_vec(), span, PieceOrigin.Template, false))
+            pieces.push(Piece(bytes.as_slice()[mapping.begin..mapping.end].to_vec(), span, PieceOrigin.Template, false))
         }
         position = mapping.end
     }
     if position < bytes.len() {
-        pieces.push(Piece(read bytes.as_slice()[position..bytes.len()].to_vec(), origin, PieceOrigin.Template, false))
+        pieces.push(Piece(bytes.as_slice()[position..bytes.len()].to_vec(), origin, PieceOrigin.Template, false))
     }
     Edit(site, take pieces, true, true)
 }
