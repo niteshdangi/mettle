@@ -141,6 +141,11 @@ type Builder {
     split_locals: Map<usize, usize>
     format_roots: List<usize>
     async_state: AsyncState?
+    // Block shared by failing calls when owned roots exist, with its error type.
+    // It is filled in once lowering ends, so it drops every root of the function;
+    // live flags make drops of roots that are not initialized no-ops.
+    failure_cleanup: usize?
+    failure_error: DataType
 }
 
 extend Builder {
@@ -470,7 +475,16 @@ extend Builder {
         let succeeded = if result.is_present() { present(self.continuation(result, span, owned_result)) } else { none }
         let success_root = if let present(block) = succeeded, let present(value) = self.blocks[block].result_root { value.root } else { none }
         let failure_root = if let present(value) = failed_owner { value.root } else { none }
-        let failed = if !self.owned.is_empty() {
+        let shared_failure = !owned_error && self.async_state.is_none() &&
+            (self.failure_cleanup.is_none() || self.failure_error.is(error))
+        let failed = if !self.owned.is_empty() && shared_failure {
+            if let present(block) = self.failure_cleanup { block } else {
+                let block = self.add_block(alloc.vec.from_array([error]), span)
+                self.failure_cleanup = present(block)
+                self.failure_error = error
+                block
+            }
+        } else if !self.owned.is_empty() {
             let block = self.add_block(if owned_error { List<DataType>() } else { alloc.vec.from_array([error]) }, span)
             let previous = self.current
             self.current = block
@@ -1180,7 +1194,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
     local_indices.resize(signature.local_count + param_slots, none)
     let split_targets = places.split_bindings(source, parsed, expressions, signature.local_count)
     var builder = Builder(List<PendingBlock>(), 0usize, List<Value>(), List<LocalValue>(), take local_indices,
-        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), take split_targets, Map<usize, usize>(), List<usize>(), none)
+        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), take split_targets, Map<usize, usize>(), List<usize>(), none, none, DataType.Scalar(Scalar.Unit))
     let _ = builder.add_block(List<DataType>(), span)
     match take async_setup {
         present((plan, coro_id, poll_enum, body_error, body_params, body_result)) => {
@@ -1701,6 +1715,10 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
         if !builder.values.is_empty() { throw LoweringError.Inconsistent(span) }
     }
     if builder.locals.len() != parameter_locals { throw LoweringError.Inconsistent(span) }
+    if let present(block) = builder.failure_cleanup {
+        builder.current = block
+        try builder.finish(Value(0usize, builder.failure_error, none), true, span)
+    }
     if expressions.has_place_takes() || !builder.owned.is_empty() { try verify_initialization(builder.blocks) }
     var blocks = List<Block>()
     for pending in take builder.blocks {
