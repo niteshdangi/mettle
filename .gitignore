@@ -2,3 +2,6 @@
 /build/
 __pycache__/
 *.pyc
+# Fixture output from tools/test_tooling.py run with a relative output directory.
+/SelfHost/
+/tooling-evidence/
