@@ -1,9 +1,12 @@
 import std.env
-import std.ffi.os_string_from_text
+import std.ffi.{ os_str_from_text, os_string_from_text }
 import std.fs
 import std.io
+import std.macros.format
 import std.path.{ Path, PathBuf, path_from_text }
-import std.process.{ ExitStatus, command }
+import std.process.{ Child, ExitStatus, command }
+import std.thread.available_parallelism
+import alloc.vec.List
 
 pub copy enum OptLevel { Debug, Release }
 
@@ -20,11 +23,7 @@ fn absolute_path(read path: Path): PathBuf throws io.Error {
     cwd.join(path)
 }
 
-fn invoke_clang<region r>(read clang: Path, read input: Path, read output: Path,
-    mode: ToolMode<region r>, opt: OptLevel): ExitStatus throws io.Error {
-    let clang_path = try absolute_path(clang)
-    let input_path = try absolute_path(input)
-    let output_path = try absolute_path(output)
+fn clang_command(read clang_path: Path, opt: OptLevel): std.process.Command {
     var child = command(clang_path.as_os_str())
     child.arg_text("--no-default-config")
     child.arg_text("--driver-mode=g++")
@@ -38,9 +37,33 @@ fn invoke_clang<region r>(read clang: Path, read input: Path, read output: Path,
             child.arg_text("-disable-llvm-passes")
         }
     }
-    child.arg_text("-x")
-    child.arg_text("ir")
-    child.arg(input_path.as_os_str())
+    child
+}
+
+// Debug modules at least this large are split and compiled in parallel.
+const PARALLEL_CODEGEN_BYTES: u64 = 16777216u64
+
+fn invoke_clang<region r>(read clang: Path, read input: Path, read output: Path,
+    mode: ToolMode<region r>, opt: OptLevel): ExitStatus throws io.Error {
+    let input_path = try absolute_path(input)
+    var inputs = List<PathBuf>()
+    inputs.push(take input_path)
+    try invoke_clang_inputs(clang, inputs, true, output, mode, opt)
+}
+
+// Runs clang over IR inputs (`ir`) or over objects already compiled from them.
+fn invoke_clang_inputs<region r>(read clang: Path, read inputs: List<PathBuf>, ir: bool, read output: Path,
+    mode: ToolMode<region r>, opt: OptLevel): ExitStatus throws io.Error {
+    let clang_path = try absolute_path(clang)
+    let output_path = try absolute_path(output)
+    var child = clang_command(clang_path.as_path(), opt)
+    if ir {
+        child.arg_text("-x")
+        child.arg_text("ir")
+    }
+    for input_position in 0usize..inputs.len() {
+        child.arg(inputs[input_position].as_os_str())
+    }
     match mode {
         ToolMode.Object => { child.arg_text("-c") },
         ToolMode.PicObject => {
@@ -91,12 +114,87 @@ fn run_clang<region r>(read clang: Path, read input: Path, read output: Path, mo
     if env.consts.OS != "linux" || env.consts.ARCH != "x86_64" {
         throw LinkError.UnsupportedHost
     }
+    let linking = match mode {
+        ToolMode.Shared(_) => true,
+        ToolMode.Executable(_) => true,
+        _ => false
+    }
+    let debug = match opt { OptLevel.Debug => true, OptLevel.Release => false }
+    if linking && debug {
+        if let success(meta) = take capture fs.metadata(input), meta.len() >= PARALLEL_CODEGEN_BYTES {
+            return try link_in_parts(clang, input, output, mode, opt)
+        }
+    }
     match take capture invoke_clang(clang, input, output, mode, opt) {
         success(status) => {
             if !status.succeeded() { throw LinkError.Failed(status) }
         },
         failure(error) => { throw LinkError.Io(take error) }
     }
+}
+
+fn io_failure<T>(take result: Outcome<T, io.Error>): T throws LinkError {
+    match take result {
+        success(value) => take value,
+        failure(error) => throw LinkError.Io(take error)
+    }
+}
+
+fn require_success(status: ExitStatus): Unit throws LinkError {
+    if !status.succeeded() { throw LinkError.Failed(status) }
+}
+
+// Code generation of one large module runs on a single core. Debug builds split
+// the module with llvm-split, compile the parts in parallel and link the objects;
+// release builds keep one module so optimization sees the whole program.
+fn link_in_parts<region r>(read clang: Path, read input: Path, read output: Path,
+    mode: ToolMode<region r>, opt: OptLevel): Unit throws LinkError {
+    let clang_path = try io_failure(take capture absolute_path(clang))
+    let input_path = try io_failure(take capture absolute_path(input))
+    let present(tool_dir) = clang_path.parent() else { throw LinkError.Io(io.from_kind(io.ErrorKind.InvalidInput)) }
+    let splitter = tool_dir.join(path_from_text("llvm-split"))
+    let present(work) = input_path.parent() else { throw LinkError.Io(io.from_kind(io.ErrorKind.InvalidInput)) }
+    let parts = work.join(path_from_text("codegen-parts"))
+    try io_failure(take capture fs.create_dir_all(parts.as_path()))
+    var workers = available_parallelism()
+    if workers == 0usize { workers = 1usize }
+    // Several parts per worker keep the cores busy when one part is slow.
+    let count = workers * 4usize
+    let prefix = parts.join(path_from_text("part"))
+    var split = command(splitter.as_os_str())
+    split.arg_text("-j")
+    split.arg_text(format(f"{count}").as_text())
+    split.arg_text("-o")
+    split.arg(prefix.as_os_str())
+    split.arg(input_path.as_os_str())
+    try require_success(try io_failure(take capture split.status()))
+    var objects = List<PathBuf>()
+    var children = List<Child>()
+    var finished = 0usize
+    for part in 0usize..count {
+        let source = parts.join(path_from_text(format(f"part{part}").as_text()))
+        let object = parts.join(path_from_text(format(f"part{part}.o").as_text()))
+        var compile = clang_command(clang_path.as_path(), opt)
+        compile.arg_text("-x")
+        compile.arg_text("ir")
+        compile.arg(source.as_os_str())
+        compile.arg_text("-c")
+        compile.arg_text("-o")
+        compile.arg(object.as_os_str())
+        children.push(try io_failure(take capture compile.spawn()))
+        objects.push(take object)
+        if children.len() - finished >= workers {
+            try require_success(try io_failure(take capture children[finished].wait()))
+            finished += 1usize
+        }
+    }
+    while finished < children.len() {
+        try require_success(try io_failure(take capture children[finished].wait()))
+        finished += 1usize
+    }
+    let status = try io_failure(take capture invoke_clang_inputs(clang_path.as_path(), objects, false, output, mode, opt))
+    let _ = capture fs.remove_dir_all(parts.as_path())
+    try require_success(status)
 }
 
 pub fn compile_object(read clang: Path, read input: Path, read output: Path, opt: OptLevel = OptLevel.Debug): Unit throws LinkError {
