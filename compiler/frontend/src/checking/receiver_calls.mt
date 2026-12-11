@@ -710,7 +710,9 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 body.product_demand = present(ProductDemand.GenericMethod(product, take hm, callee.span))
                 throw unsupported(callee.span)
             } else {
-                let wname = if !sized { b"write".to_vec() } else { b"write_u64".to_vec() }
+                // Structural hashing feeds every field through `write(bytes)` so each
+                // scalar keeps its own width, exactly as the library `Hash` impls do.
+                let wname = b"write".to_vec()
                 let hash_mod = if let present(core_root) = context.libraries.get(b"core".to_vec()),
                     let present(hm_mod) = declared_module(context.sources, *core_root, b"hash".to_vec()) { present(hm_mod.index) } else { none }
                 let wf = if let present(d) = context.declarations[h_prod.module_index].inherent_methods.get((0u8, h_prod.index, wname.as_slice().to_vec())),
@@ -1155,8 +1157,10 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             _ => none
         }
         if let present(h_prod) = h_prod_opt {
+            // Compound values (bytes, text, slices, enums) go through `write(bytes)`;
+            // a scalar calls the writer of its own width, as its library impl does.
             let wname = if actual.is_bytes() || actual.is_text() || actual.slice().is_present() { b"write".to_vec() }
-                else if let ValueType.Enumeration(_) = actual { b"write_u64".to_vec() }
+                else if let ValueType.Enumeration(_) = actual { b"write".to_vec() }
                 else {
                     let sc = body.integers.known(actual).or(Scalar.I32)
                     match sc {

@@ -6,7 +6,7 @@ import mettle_syntax.{ NodeId, NodeKind, Parsed }
 import mettle_types.{ CopyPayload, DataType, EffectPayload, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
 import mettle_frontend as frontend
 import super.{ Builder, LocalEvent, LoweringError, Value, Work, child, emit_zero_value, owns_value, parameter_value, unwrap_byte_list_chain, value_type }
-import super.places.storage_place
+import super.places.{ lower_read_slice_element, storage_place }
 import super.coercions.{ coerce_call_arg, coerce_value_to }
 import super.patterns.{ field_data_type, split_owned_product }
 import super.values.lower_value_eq
@@ -2344,33 +2344,99 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
     throw LoweringError.Inconsistent(at)
 }
 
-fn emit_hash_u64(mut builder: Builder, wf: FunctionId, wf_param: DataType, state_place: Value, raw_val: Value, span: Span): Unit throws LoweringError {
-    // Lengths arrive as usize; every hashed integer is widened to u64 first.
-    let u64_val = if let DataType.Scalar(sc) = raw_val.value_type, !sc.is(Scalar.U64) {
-        builder.emit(Operation.Cast(sc, Scalar.U64, raw_val.slot), Scalar.U64, span)
-        try builder.pop_value(span)
-    } else { raw_val }
-    if let DataType.Scalar(wf_sc) = wf_param {
-        let arg_val = if wf_sc.is(Scalar.U64) {
-            u64_val
-        } else {
-            builder.emit(Operation.Cast(Scalar.U64, wf_sc, u64_val.slot), wf_sc, span)
-            try builder.pop_value(span)
-        }
-        builder.emit_value(Operation.Call(wf, alloc.vec.from_array([state_place.slot, arg_val.slot])), DataType.Scalar(Scalar.Unit), span)
-        let _ = try builder.pop_value(span)
-    } else {
-        builder.emit_value(Operation.IntegerBigEndianBytes(Scalar.U64, u64_val.slot), DataType.Array(ScalarArray(Scalar.U8, 8usize)), span)
-        let arr = try builder.pop_value(span)
-        builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
-        let z = try builder.pop_value(span)
-        builder.emit_value(Operation.SliceRange(arr.slot, z.slot, none, false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, span)
-        let bytes = try builder.pop_value(span)
-        builder.emit_value(Operation.Call(wf, alloc.vec.from_array([state_place.slot, bytes.slot])), DataType.Scalar(Scalar.Unit), span)
-        let _ = try builder.pop_value(span)
+// Structural hashing feeds the hasher exactly the bytes the library `Hash`
+// impls in core.hash (and List, String) feed it, so native-built and seed-built
+// code agree: scalars at their own width, little-endian, with usize/isize
+// widened to 8 bytes (`write_usize`); bool as one byte; char as four.
+// `wf` is normally the hasher's `write(bytes)`. A scalar `write_uN` writer is
+// only chosen for a scalar receiver of that width, where calling it is exact.
+// Never starts a block, so callers' values stay valid across it.
+fn emit_hash_scalar(mut builder: Builder, wf: FunctionId, wf_param: DataType, state_place: Value, raw_val: Value, span: Span): Unit throws LoweringError {
+    let DataType.Scalar(raw_sc) = raw_val.value_type else { throw LoweringError.Inconsistent(span) }
+    var sc = raw_sc
+    var v = raw_val
+    if sc.is(Scalar.Unit) || sc.is(Scalar.Never) { return }
+    if sc.is(Scalar.Bool) {
+        builder.emit(Operation.Cast(Scalar.Bool, Scalar.U8, v.slot), Scalar.U8, span)
+        v = try builder.pop_value(span)
+        sc = Scalar.U8
+    } else if sc.is(Scalar.Char) {
+        builder.emit(Operation.Cast(Scalar.Char, Scalar.U32, v.slot), Scalar.U32, span)
+        v = try builder.pop_value(span)
+        sc = Scalar.U32
+    } else if sc.is(Scalar.F32) || sc.is(Scalar.F64) {
+        let bits = if sc.is(Scalar.F32) { Scalar.U32 } else { Scalar.U64 }
+        builder.emit(Operation.Ext(ExtOp.make(22u8, DataType.Scalar(bits), v.slot)), bits, span)
+        v = try builder.pop_value(span)
+        sc = bits
     }
+    if wf_param.is_scalar(sc) {
+        builder.emit_value(Operation.Call(wf, alloc.vec.from_array([state_place.slot, v.slot])), DataType.Scalar(Scalar.Unit), span)
+        let _ = try builder.pop_value(span)
+        return
+    }
+    if !wf_param.is_byte_view() {
+        // A scalar writer of another width: the frontend only pairs these with
+        // scalar receivers, so this is a last resort that converts the value.
+        let DataType.Scalar(wf_sc) = wf_param else { throw LoweringError.Unsupported(span) }
+        builder.emit(Operation.Cast(sc, wf_sc, v.slot), wf_sc, span)
+        let arg = try builder.pop_value(span)
+        builder.emit_value(Operation.Call(wf, alloc.vec.from_array([state_place.slot, arg.slot])), DataType.Scalar(Scalar.Unit), span)
+        let _ = try builder.pop_value(span)
+        return
+    }
+    if sc.is(Scalar.Usize) || sc.is(Scalar.Isize) {
+        builder.emit(Operation.Cast(sc, Scalar.U64, v.slot), Scalar.U64, span)
+        v = try builder.pop_value(span)
+        sc = Scalar.U64
+    }
+    let width = sc.integer_width()
+    if width == 0u32 { throw LoweringError.Unsupported(span) }
+    // Byte-swapped big-endian bytes are the little-endian bytes.
+    let ordered = if width == 8u32 { v } else {
+        builder.emit(Operation.Ext(ExtOp.make(15u8, DataType.Scalar(sc), v.slot, 0usize, 0usize, 2u8)), sc, span)
+        try builder.pop_value(span)
+    }
+    builder.emit_value(Operation.IntegerBigEndianBytes(sc, ordered.slot), DataType.Array(ScalarArray(Scalar.U8, (width / 8u32) as usize)), span)
+    let arr = try builder.pop_value(span)
+    builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
+    let z = try builder.pop_value(span)
+    builder.emit_value(Operation.SliceRange(arr.slot, z.slot, none, false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, span)
+    let bytes = try builder.pop_value(span)
+    builder.emit_value(Operation.Call(wf, alloc.vec.from_array([state_place.slot, bytes.slot])), DataType.Scalar(Scalar.Unit), span)
+    let _ = try builder.pop_value(span)
 }
 
+// Writes a constant of scalar `sc` (a tag, a length or a terminator byte).
+fn emit_hash_constant(mut builder: Builder, wf: FunctionId, wf_param: DataType, state_place: Value, sc: Scalar, bits: u128, span: Span): Unit throws LoweringError {
+    builder.emit(Operation.Integer(sc, bits), sc, span)
+    let v = try builder.pop_value(span)
+    try emit_hash_scalar(mut builder, wf, wf_param, state_place, v, span)
+}
+
+// `[u8]` hashes as `write_usize(len)` followed by the bytes.
+fn emit_hash_byte_slice(mut builder: Builder, wf: FunctionId, wf_param: DataType, state_place: Value, bytes_val: Value, span: Span): Unit throws LoweringError {
+    builder.emit(Operation.SliceLength(bytes_val.slot), Scalar.Usize, span)
+    let len_v = try builder.pop_value(span)
+    try emit_hash_scalar(mut builder, wf, wf_param, state_place, len_v, span)
+    try emit_hash_bytes(mut builder, wf, wf_param, state_place, bytes_val, span)
+}
+
+// `Text` hashes as its bytes followed by a 0xff terminator.
+fn emit_hash_text_bytes(mut builder: Builder, wf: FunctionId, wf_param: DataType, state_place: Value, bytes_val: Value, span: Span): Unit throws LoweringError {
+    let base_vals = builder.values.len()
+    let st_save = state_place
+    let st_call = state_place
+    builder.values.push(st_save)
+    try emit_hash_bytes(mut builder, wf, wf_param, st_call, bytes_val, span)
+    let st = try builder.pop_value(span)
+    if builder.values.len() != base_vals { throw LoweringError.Inconsistent(span) }
+    try emit_hash_constant(mut builder, wf, wf_param, st, Scalar.U8, 0xffu128, span)
+}
+
+// Feeds the bytes themselves, with no length: one `write` call, or one
+// single-byte write each when only a scalar writer is available (this loop
+// starts blocks, so callers keep any later-needed values on the stack).
 fn emit_hash_bytes(mut builder: Builder, wf: FunctionId, wf_param: DataType, state_place: Value, bytes_val: Value, span: Span): Unit throws LoweringError {
     if wf_param.is_byte_view() {
         builder.emit_value(Operation.Call(wf, alloc.vec.from_array([state_place.slot, bytes_val.slot])), DataType.Scalar(Scalar.Unit), span)
@@ -2379,7 +2445,6 @@ fn emit_hash_bytes(mut builder: Builder, wf: FunctionId, wf_param: DataType, sta
     }
     builder.emit(Operation.SliceLength(bytes_val.slot), Scalar.Usize, span)
     let len_v = try builder.pop_value(span)
-    try emit_hash_u64(mut builder, wf, wf_param, state_place, len_v, span)
     builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
     let zero = try builder.pop_value(span)
     let base_vals = builder.values.len()
@@ -2409,9 +2474,7 @@ fn emit_hash_bytes(mut builder: Builder, wf: FunctionId, wf_param: DataType, sta
     let s_st = builder.values[base_vals + 3usize]
     builder.emit_value(Operation.SliceIndex(s_b.slot, s_i.slot, Scalar.Usize, DataType.Scalar(Scalar.U8), false), DataType.Scalar(Scalar.U8), span)
     let bv = try builder.pop_value(span)
-    builder.emit(Operation.Cast(Scalar.U8, Scalar.U64, bv.slot), Scalar.U64, span)
-    let bv64 = try builder.pop_value(span)
-    try emit_hash_u64(mut builder, wf, wf_param, s_st, bv64, span)
+    try emit_hash_scalar(mut builder, wf, wf_param, s_st, bv, span)
     builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
     let one = try builder.pop_value(span)
     builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, s_i.slot, one.slot), Scalar.Usize, span)
@@ -2426,6 +2489,55 @@ fn emit_hash_bytes(mut builder: Builder, wf: FunctionId, wf_param: DataType, sta
     builder.enter(done)
 }
 
+// The element pointee of an alloc.vec.List instance ({ ptr, len, cap, allocator }).
+fn hash_list_element(read checked: List<CheckedModule>, prod: ProductId): Pointee? {
+    let def = read checked[prod.module_index].products[prod.index]
+    if def.name.as_slice() == b"List" && def.fields.len() == 4usize,
+        let FieldType.ThinPointer(_, pointee) = def.fields[0usize].field_type,
+        let FieldType.Scalar(Scalar.Usize) = def.fields[1usize].field_type,
+        let FieldType.Scalar(Scalar.Usize) = def.fields[2usize].field_type {
+        return present(pointee)
+    }
+    none
+}
+
+// The List<u8> inside an alloc.string.String instance.
+fn hash_string_list(read checked: List<CheckedModule>, prod: ProductId): ProductId? {
+    let def = read checked[prod.module_index].products[prod.index]
+    if def.name.as_slice() == b"String" && def.fields.len() == 1usize,
+        let FieldType.Product(inner) = def.fields[0usize].field_type,
+        let present(Pointee.Scalar(Scalar.U8)) = hash_list_element(checked, inner) {
+        return present(inner)
+    }
+    none
+}
+
+fn hash_opaque_product(read checked: List<CheckedModule>, prod: ProductId): bool {
+    let def = read checked[prod.module_index].products[prod.index]
+    if def.copyable { return false }
+    for field in def.fields.as_slice() {
+        match field.field_type {
+            FieldType.ThinPointer(_, _) | FieldType.ByteSlicePointer(_) | FieldType.ErasedMutWrite(_, _) => { return true },
+            _ => {}
+        }
+    }
+    false
+}
+
+// A borrowed slice over a List place's live elements (BorrowedBytes for List<u8>).
+fn hash_list_view(mut builder: Builder, read checked: List<CheckedModule>, list: ProductId, place: Value, span: Span): Value throws LoweringError {
+    let present(pointee) = hash_list_element(checked, list) else { throw LoweringError.Inconsistent(span) }
+    let present(element) = SliceElement.from_pointee(pointee) else { throw LoweringError.Unsupported(span) }
+    let ptr_dt = try field_data_type(checked[list.module_index].products[list.index].fields[0usize].field_type, span)
+    builder.emit_value(Operation.LoadField(list, 0usize, place.slot), ptr_dt, span)
+    let data = try builder.pop_value(span)
+    builder.emit_value(Operation.LoadField(list, 1usize, place.slot), DataType.Scalar(Scalar.Usize), span)
+    let length = try builder.pop_value(span)
+    let view_ty = SliceBacking.Anonymous.view(element)
+    builder.emit_value(Operation.Ext(ExtOp.make(8u8, view_ty, data.slot, length.slot)), view_ty, span)
+    try builder.pop_value(span)
+}
+
 fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf: FunctionId, wf_param: DataType,
     state_place: Value, val_in: Value, span: Span): Unit throws LoweringError {
     var val = val_in
@@ -2436,13 +2548,14 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
     if val.value_type.is_text() {
         builder.emit_value(Operation.TextBytes(val.slot), DataType.BorrowedBytes, span)
         let tb = try builder.pop_value(span)
-        try emit_hash_bytes(mut builder, wf, wf_param, state_place, tb, span)
+        try emit_hash_text_bytes(mut builder, wf, wf_param, state_place, tb, span)
         return
     }
     if let DataType.ReadByteProduct(prod) = val.value_type {
+        // Byte-tail products (OsStr, CStr) hash as their byte slice.
         builder.emit_value(Operation.ProjectByteTail(prod, val.slot), DataType.BorrowedBytes, span)
         let pb = try builder.pop_value(span)
-        try emit_hash_bytes(mut builder, wf, wf_param, state_place, pb, span)
+        try emit_hash_byte_slice(mut builder, wf, wf_param, state_place, pb, span)
         return
     }
     if val.value_type.is_byte_view() || (if let DataType.MutableBytes(_) = val.value_type { true } else { false }) {
@@ -2450,13 +2563,13 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedBytes, val.slot)), DataType.BorrowedBytes, span)
             try builder.pop_value(span)
         }
-        try emit_hash_bytes(mut builder, wf, wf_param, state_place, bval, span)
+        try emit_hash_byte_slice(mut builder, wf, wf_param, state_place, bval, span)
         return
     }
     if let present(elem_ty) = val.value_type.slice_element() {
         builder.emit(Operation.SliceLength(val.slot), Scalar.Usize, span)
         let len_v = try builder.pop_value(span)
-        try emit_hash_u64(mut builder, wf, wf_param, state_place, len_v, span)
+        try emit_hash_scalar(mut builder, wf, wf_param, state_place, len_v, span)
         builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
         let zero = try builder.pop_value(span)
         let base_vals = builder.values.len()
@@ -2484,11 +2597,13 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
         let s_len = builder.values[base_vals + 1usize]
         let s_sl = builder.values[base_vals + 2usize]
         let s_st = builder.values[base_vals + 3usize]
+        // Owned elements (enums, optionals of owned products) are viewed in
+        // place rather than copied out of the slice.
         let el_val = if let DataType.Product(ep) = elem_ty {
             builder.emit_value(Operation.Ext(ExtOp(21u8, 0u8, 1u8, Scalar.Unit, ep.module_index, ep.index, s_sl.slot, s_i.slot, 0usize)), DataType.ReadProductPlace(ep), span)
             try builder.pop_value(span)
         } else {
-            builder.emit_value(Operation.SliceIndex(s_sl.slot, s_i.slot, Scalar.Usize, elem_ty, false), elem_ty, span)
+            try lower_read_slice_element(mut builder, checked, s_sl, s_i, elem_ty, span)
             try builder.pop_value(span)
         }
         // Keep the loop values across the call: hashing an element may start new blocks.
@@ -2523,12 +2638,13 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
             let z = try builder.pop_value(span)
             builder.emit_value(Operation.SliceRange(val.slot, z.slot, none, false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, span)
             let bs = try builder.pop_value(span)
-            try emit_hash_bytes(mut builder, wf, wf_param, state_place, bs, span)
+            try emit_hash_byte_slice(mut builder, wf, wf_param, state_place, bs, span)
             return
         }
+        // `[T; N]` hashes as its slice view: length first.
         builder.emit(Operation.Integer(Scalar.Usize, arr.count as u128), Scalar.Usize, span)
         let len_v = try builder.pop_value(span)
-        try emit_hash_u64(mut builder, wf, wf_param, state_place, len_v, span)
+        try emit_hash_scalar(mut builder, wf, wf_param, state_place, len_v, span)
         builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
         let zero = try builder.pop_value(span)
         let base_vals = builder.values.len()
@@ -2585,33 +2701,39 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
         return
     }
     if let DataType.Product(prod) | DataType.ReadProductPlace(prod) | DataType.ProductPlace(prod) = val.value_type {
+        if prod.module_index >= checked.len() || prod.index >= checked[prod.module_index].products.len() { throw LoweringError.Unsupported(span) }
         var p_val = if val.root.is_present() { try builder.read_value(val, span, false) } else { val }
         if p_val.value_type.stored_type().is_none() && !checked[prod.module_index].products[prod.index].copyable {
             try builder.address(p_val, span)
             p_val = try builder.pop_value(span)
         }
-        if prod.module_index >= checked.len() || prod.index >= checked[prod.module_index].products.len() { throw LoweringError.Unsupported(span) }
-        let pfields = read checked[prod.module_index].products[prod.index].fields
-        if pfields.is_empty() {
-            builder.emit(Operation.Integer(Scalar.U64, 0u128), Scalar.U64, span)
-            let zv = try builder.pop_value(span)
-            try emit_hash_u64(mut builder, wf, wf_param, state_place, zv, span)
+        let is_place = p_val.value_type.stored_type().is_present()
+        // List<T> hashes exactly like its slice view (length, then each element).
+        if is_place && hash_list_element(checked, prod).is_present() {
+            let view = try hash_list_view(mut builder, checked, prod, p_val, span)
+            try lower_hash_write(mut builder, checked, wf, wf_param, state_place, view, span)
             return
         }
-        let is_place = p_val.value_type.stored_type().is_present()
+        // String hashes as its Text: the bytes, then 0xff.
+        if is_place, let present(inner) = hash_string_list(checked, prod) {
+            builder.emit_value(Operation.ProjectStorage(prod, 0usize, p_val.slot), DataType.ReadProductPlace(inner), span)
+            let list_place = try builder.pop_value(span)
+            let bytes = try hash_list_view(mut builder, checked, inner, list_place, span)
+            if !bytes.value_type.is(DataType.BorrowedBytes) { throw LoweringError.Inconsistent(span) }
+            try emit_hash_text_bytes(mut builder, wf, wf_param, state_place, bytes, span)
+            return
+        }
+        // Any other owned product that holds a raw pointer (Map, Heap, ...)
+        // cannot be hashed by structure: its address would make equal values
+        // hash differently. It contributes nothing, as it always has.
+        if hash_opaque_product(checked, prod) { return }
+        // Plain products and tuples hash each field in turn; no fields, no bytes.
+        let pfields = read checked[prod.module_index].products[prod.index].fields
+        if pfields.is_empty() { return }
         var cur_p_val = p_val
         var cur_st = state_place
         for fi in 0usize..pfields.len() {
             let fdt = try field_data_type(pfields[fi].field_type, span)
-            // Owned fields (List, String, ...) would hash their heap pointer, so equal
-            // values would hash differently; skip them as the structural hash always has.
-            let owned_field = match fdt {
-                DataType.Product(fp) => !checked[fp.module_index].products[fp.index].copyable,
-                DataType.Enumeration(fe) => !checked[fe.module_index].enumerations[fe.index].copyable,
-                DataType.Optional(CopyPayload.Product(op)) => !checked[op.module_index].products[op.index].copyable,
-                _ => false
-            }
-            if owned_field { continue }
             let p_slot = cur_p_val.slot
             let p_save = cur_p_val
             let st_save = cur_st
@@ -2687,19 +2809,16 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
             DataType.Optional(op) => builder.close(Terminator.SwitchOptional(op, o_val.slot, take e_some, take e_none)),
             _ => { throw LoweringError.Inconsistent(span) }
         }
+        // `T?`: u8 0 for none; u8 1 then the payload for present.
         builder.enter(none_blk)
         let st_n = try builder.pop_value(span)
-        builder.emit(Operation.Integer(Scalar.U64, 0u128), Scalar.U64, span)
-        let t0 = try builder.pop_value(span)
-        try emit_hash_u64(mut builder, wf, wf_param, st_n, t0, span)
+        try emit_hash_constant(mut builder, wf, wf_param, st_n, Scalar.U8, 0u128, span)
         let j1 = builder.edge(done)
         builder.close(Terminator.Jump(take j1))
         if let DataType.RawOptionalCell(_) = o_val.value_type { builder.enter(some_blk, 1usize) } else { builder.enter(some_blk) }
         let pay_v = try builder.pop_value(span)
         let st_s = try builder.pop_value(span)
-        builder.emit(Operation.Integer(Scalar.U64, 1u128), Scalar.U64, span)
-        let t1 = try builder.pop_value(span)
-        try emit_hash_u64(mut builder, wf, wf_param, st_s, t1, span)
+        try emit_hash_constant(mut builder, wf, wf_param, st_s, Scalar.U8, 1u128, span)
         try lower_hash_write(mut builder, checked, wf, wf_param, st_s, pay_v, span)
         let j2 = builder.edge(done)
         builder.close(Terminator.Jump(take j2))
@@ -2725,21 +2844,18 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
         let e_err = builder.edge(err_blk)
         builder.values.truncate(base_vals)
         builder.close(Terminator.SwitchOutcome(out_ty, o_val.slot, take e_ok, take e_err))
+        // Outcome: u8 0 then the value for success; u8 1 then the error.
         builder.enter(ok_blk)
         let ok_v = try builder.pop_value(span)
         let st_ok = try builder.pop_value(span)
-        builder.emit(Operation.Integer(Scalar.U64, 0u128), Scalar.U64, span)
-        let t0 = try builder.pop_value(span)
-        try emit_hash_u64(mut builder, wf, wf_param, st_ok, t0, span)
+        try emit_hash_constant(mut builder, wf, wf_param, st_ok, Scalar.U8, 0u128, span)
         try lower_hash_write(mut builder, checked, wf, wf_param, st_ok, ok_v, span)
         let j1 = builder.edge(done)
         builder.close(Terminator.Jump(take j1))
         builder.enter(err_blk)
         let err_v = try builder.pop_value(span)
         let st_err = try builder.pop_value(span)
-        builder.emit(Operation.Integer(Scalar.U64, 1u128), Scalar.U64, span)
-        let t1 = try builder.pop_value(span)
-        try emit_hash_u64(mut builder, wf, wf_param, st_err, t1, span)
+        try emit_hash_constant(mut builder, wf, wf_param, st_err, Scalar.U8, 1u128, span)
         try lower_hash_write(mut builder, checked, wf, wf_param, st_err, err_v, span)
         let j2 = builder.edge(done)
         builder.close(Terminator.Jump(take j2))
@@ -2747,18 +2863,24 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
         return
     }
     if let DataType.Enumeration(owner) | DataType.ReadEnumPlace(owner) = val.value_type {
+        // Enums hash like a derived `Hash`: `write_usize(variant ordinal)`, then
+        // each payload field in turn. Hand-written impls (Ordering, ...) differ.
         let enum_def = read checked[owner.module_index].enumerations[owner.index]
         if !enum_def.has_payloads {
-            if let present(tag) = enum_def.representation.tag() {
+            var ordinal_tags = true
+            for ordinal in 0usize..enum_def.variants.len() {
+                if enum_def.variants[ordinal].discriminant_bits != ordinal as u128 { ordinal_tags = false; break }
+            }
+            if enum_def.variants.len() <= 1usize {
+                try emit_hash_constant(mut builder, wf, wf_param, state_place, Scalar.Usize, 0u128, span)
+                return
+            }
+            if ordinal_tags, let present(tag) = enum_def.representation.tag() {
                 builder.emit(Operation.Cast(tag, Scalar.U64, val.slot), Scalar.U64, span)
                 let tv = try builder.pop_value(span)
-                try emit_hash_u64(mut builder, wf, wf_param, state_place, tv, span)
-            } else {
-                builder.emit(Operation.Integer(Scalar.U64, 0u128), Scalar.U64, span)
-                let zv = try builder.pop_value(span)
-                try emit_hash_u64(mut builder, wf, wf_param, state_place, zv, span)
+                try emit_hash_scalar(mut builder, wf, wf_param, state_place, tv, span)
+                return
             }
-            return
         }
         var ev = val
         if ev.root.is_present() { ev = try builder.read_value(ev, span, false) }
@@ -2774,9 +2896,18 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
             let st_c1 = cur_state_place
             let st_c2 = cur_state_place
             builder.values.push(st_c1)
-            let ok_blk = builder.continuation(none, span)
-            for fty in vtypes.as_slice() {
-                builder.blocks[ok_blk].parameters.push(if is_read && owns_value(checked, fty) { fty.borrowed_field() } else { fty })
+            // A read branch passes the variant's fields as the target's leading
+            // parameters; a by-value branch passes them after the carried values.
+            var read_fields = List<DataType>()
+            if is_read {
+                for fty in vtypes.as_slice() {
+                    read_fields.push(if owns_value(checked, fty) { fty.borrowed_field() } else { fty })
+                }
+            }
+            let read_count = read_fields.len()
+            let ok_blk = builder.continuation(none, span, false, take read_fields)
+            if !is_read {
+                for fty in vtypes.as_slice() { builder.blocks[ok_blk].parameters.push(fty) }
             }
             let e_yes = builder.edge(ok_blk)
             builder.values.truncate(base_vals)
@@ -2790,15 +2921,15 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
             } else {
                 builder.close(Terminator.BranchVariant(owner, ordinal, ev_slot, take e_yes, take e_no))
             }
-            builder.enter(ok_blk)
+            // `enter` puts leading (prefix) parameters on top of the value stack,
+            // so both forms pop the fields first, then the carried state.
+            if is_read { builder.enter(ok_blk, read_count) } else { builder.enter(ok_blk) }
             var vfields = with_capacity<Value>(vtypes.len())
             for _ in 0usize..vtypes.len() { vfields.push(try builder.pop_value(span)) }
             vfields.reverse()
             var cur_st = try builder.pop_value(span)
-            builder.emit(Operation.Integer(Scalar.U64, enum_def.variants[ordinal].discriminant_bits), Scalar.U64, span)
-            let tag_v = try builder.pop_value(span)
             let st_tag = cur_st
-            try emit_hash_u64(mut builder, wf, wf_param, st_tag, tag_v, span)
+            try emit_hash_constant(mut builder, wf, wf_param, st_tag, Scalar.Usize, ordinal as u128, span)
             for fi in 0usize..vfields.len() {
                 let fv = vfields[fi]
                 let rem = vfields.len() - fi - 1usize
@@ -2834,14 +2965,15 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
         builder.enter(done)
         return
     }
+    // Raw pointers hash their address with `write_usize`, as `ptr<T>` does.
     if let DataType.Pointer(_) = val.value_type {
         builder.emit(Operation.Ext(ExtOp.make(1u8, DataType.Scalar(Scalar.Usize), val.slot)), Scalar.Usize, span)
         let pv = try builder.pop_value(span)
-        builder.emit(Operation.Cast(Scalar.Usize, Scalar.U64, pv.slot), Scalar.U64, span)
-        let pv64 = try builder.pop_value(span)
-        try emit_hash_u64(mut builder, wf, wf_param, state_place, pv64, span)
+        try emit_hash_scalar(mut builder, wf, wf_param, state_place, pv, span)
         return
     }
+    // A nullable byte-slice pointer is the representation of `[u8]?`: hash it
+    // like `T?` over `[u8]` (u8 0 for none; u8 1, length, bytes for present).
     if let DataType.ByteSlicePointer(acc) = val.value_type {
         let ptr_ty = mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8))
         builder.emit_value(Operation.Ext(ExtOp.make(25u8, DataType.Pointer(ptr_ty), val.slot)), DataType.Pointer(ptr_ty), span)
@@ -2863,98 +2995,25 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
         builder.enter(null_b)
         let st_n = try builder.pop_value(span)
         let _ = try builder.pop_value(span)
-        builder.emit(Operation.Integer(Scalar.U64, 0u128), Scalar.U64, span)
-        let z0 = try builder.pop_value(span)
-        try emit_hash_u64(mut builder, wf, wf_param, st_n, z0, span)
+        try emit_hash_constant(mut builder, wf, wf_param, st_n, Scalar.U8, 0u128, span)
         let j1 = builder.edge(done)
         builder.close(Terminator.Jump(take j1))
         builder.enter(nonnull_b)
         let st_nn = try builder.pop_value(span)
         let v_nn = try builder.pop_value(span)
-        builder.emit(Operation.Integer(Scalar.U64, 1u128), Scalar.U64, span)
-        let t1 = try builder.pop_value(span)
-        try emit_hash_u64(mut builder, wf, wf_param, st_nn, t1, span)
+        try emit_hash_constant(mut builder, wf, wf_param, st_nn, Scalar.U8, 1u128, span)
         builder.emit_value(Operation.RawToByteSlice(v_nn.slot), DataType.BorrowedBytes, span)
         let bs = try builder.pop_value(span)
-        try emit_hash_bytes(mut builder, wf, wf_param, st_nn, bs, span)
+        try emit_hash_byte_slice(mut builder, wf, wf_param, st_nn, bs, span)
         let j2 = builder.edge(done)
         builder.close(Terminator.Jump(take j2))
         builder.enter(done)
         return
     }
-    if let DataType.Scalar(sc) = val.value_type {
-        if sc.is(Scalar.Unit) || sc.is(Scalar.Never) {
-            builder.emit(Operation.Integer(Scalar.U64, 0u128), Scalar.U64, span)
-            let zv = try builder.pop_value(span)
-            try emit_hash_u64(mut builder, wf, wf_param, state_place, zv, span)
-            return
-        }
-        if sc.is(Scalar.F32) {
-            builder.emit(Operation.Ext(ExtOp.make(22u8, DataType.Scalar(Scalar.U32), val.slot)), Scalar.U32, span)
-            let bits32 = try builder.pop_value(span)
-            if wf_param.is_scalar(Scalar.U32) {
-                builder.emit_value(Operation.Call(wf, alloc.vec.from_array([state_place.slot, bits32.slot])), DataType.Scalar(Scalar.Unit), span)
-                let _ = try builder.pop_value(span)
-            } else {
-                builder.emit(Operation.Cast(Scalar.U32, Scalar.U64, bits32.slot), Scalar.U64, span)
-                let bits64 = try builder.pop_value(span)
-                try emit_hash_u64(mut builder, wf, wf_param, state_place, bits64, span)
-            }
-            return
-        }
-        if sc.is(Scalar.F64) {
-            builder.emit(Operation.Ext(ExtOp.make(22u8, DataType.Scalar(Scalar.U64), val.slot)), Scalar.U64, span)
-            let bits64 = try builder.pop_value(span)
-            try emit_hash_u64(mut builder, wf, wf_param, state_place, bits64, span)
-            return
-        }
-        if sc.is(Scalar.Bool) {
-            if wf_param.is_scalar(Scalar.U8) {
-                builder.emit(Operation.Cast(Scalar.Bool, Scalar.U8, val.slot), Scalar.U8, span)
-                let b8 = try builder.pop_value(span)
-                builder.emit_value(Operation.Call(wf, alloc.vec.from_array([state_place.slot, b8.slot])), DataType.Scalar(Scalar.Unit), span)
-                let _ = try builder.pop_value(span)
-            } else {
-                builder.emit(Operation.Cast(Scalar.Bool, Scalar.U64, val.slot), Scalar.U64, span)
-                let b64 = try builder.pop_value(span)
-                try emit_hash_u64(mut builder, wf, wf_param, state_place, b64, span)
-            }
-            return
-        }
-        if sc.is(Scalar.Char) {
-            builder.emit(Operation.Cast(Scalar.Char, Scalar.U32, val.slot), Scalar.U32, span)
-            let c32 = try builder.pop_value(span)
-            if wf_param.is_scalar(Scalar.U32) {
-                builder.emit_value(Operation.Call(wf, alloc.vec.from_array([state_place.slot, c32.slot])), DataType.Scalar(Scalar.Unit), span)
-                let _ = try builder.pop_value(span)
-            } else {
-                builder.emit(Operation.Cast(Scalar.U32, Scalar.U64, c32.slot), Scalar.U64, span)
-                let c64 = try builder.pop_value(span)
-                try emit_hash_u64(mut builder, wf, wf_param, state_place, c64, span)
-            }
-            return
-        }
-        if wf_param.is_scalar(sc) {
-            builder.emit_value(Operation.Call(wf, alloc.vec.from_array([state_place.slot, val.slot])), DataType.Scalar(Scalar.Unit), span)
-            let _ = try builder.pop_value(span)
-            return
-        }
-        if sc.is(Scalar.U128) || sc.is(Scalar.I128) {
-            builder.emit(Operation.Cast(sc, Scalar.U64, val.slot), Scalar.U64, span)
-            let lo = try builder.pop_value(span)
-            try emit_hash_u64(mut builder, wf, wf_param, state_place, lo, span)
-            builder.emit(Operation.Integer(Scalar.U32, 64u128), Scalar.U32, span)
-            let sh64 = try builder.pop_value(span)
-            builder.emit(Operation.Shift(Shift.Right, sc, Scalar.U32, val.slot, sh64.slot), sc, span)
-            let hi_raw = try builder.pop_value(span)
-            builder.emit(Operation.Cast(sc, Scalar.U64, hi_raw.slot), Scalar.U64, span)
-            let hi = try builder.pop_value(span)
-            try emit_hash_u64(mut builder, wf, wf_param, state_place, hi, span)
-            return
-        }
-        builder.emit(Operation.Cast(sc, Scalar.U64, val.slot), Scalar.U64, span)
-        let u64v = try builder.pop_value(span)
-        try emit_hash_u64(mut builder, wf, wf_param, state_place, u64v, span)
+    if let DataType.Scalar(_) = val.value_type {
+        // Unit and Never write nothing; u128/i128 write 16 bytes (low half first),
+        // exactly `write_u128`; floats (no library impl) write their bits.
+        try emit_hash_scalar(mut builder, wf, wf_param, state_place, val, span)
         return
     }
     throw LoweringError.Unsupported(span)
