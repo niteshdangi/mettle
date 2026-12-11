@@ -1241,6 +1241,12 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             }
         },
         NodeKind.Name => {
+            if let present(bits) = fact.integer {
+                let present(scalar) = fact.scalar else { throw LoweringError.Inconsistent(span) }
+                if scalar.is(Scalar.Bool) { builder.emit(Operation.Boolean(bits != 0u128), scalar, span) }
+                else { builder.emit(Operation.Integer(scalar, bits), scalar, span) }
+                return
+            }
             match fact.binding {
                 present(Binding.Parameter(parameter)) => {
                     let value = try parameter_value(mut builder, expressions, signature, parameter, span)

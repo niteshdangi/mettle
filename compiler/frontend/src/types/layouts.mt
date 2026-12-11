@@ -26,7 +26,7 @@ fn product_fields(read sources: List<SourceModule>, read declarations: List<Decl
             if template { throw unsupported(field.span) }
             continue
         }
-        if field.kind.is(NodeKind.Destructor) {
+        if field.kind.is(NodeKind.Destructor) || field.kind.is(NodeKind.Function) {
             continue
         }
         let (spelling, annotation, exported) = try product_member(bytes, parsed, field)

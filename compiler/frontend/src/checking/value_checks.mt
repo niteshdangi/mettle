@@ -788,7 +788,15 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
         if !is_map_index, let present(value) = offset, !body.integers.known(value).or(Scalar.I32).is(Scalar.Usize) {
             try require_type(mut body, offset, ValueType.Concrete(Scalar.I32), span)
         }
-        if let present(length) = fixed_length, subscript_node.kind.is(NodeKind.Integer) {
+        let symbolic_extent = if !context.type_arguments.is_empty(),
+            let present(fact) = body.expressions[ungroup(parsed, base_id).index as usize - body.first],
+            let present(Binding.Parameter(slot)) = fact.binding {
+            let owner = read context.declarations[context.owner.module_index]
+            let header = read owner.function_headers[owner.parameter_owners[context.owner.index]]
+            if let present(generic) = header.generics.as_view(), slot < generic.parameters.len(),
+                let super.super.GenericType.ConstArray(_, _, _) = generic.parameters[slot] { true } else { false }
+        } else { false }
+        if !symbolic_extent, let present(length) = fixed_length, subscript_node.kind.is(NodeKind.Integer) {
             let (_, magnitude) = try integer(read bytes[span.begin as usize..span.end as usize], span)
             if magnitude >= length as u128 {
                 throw CheckError(CheckPhase.Type, span, "array index is out of bounds")
@@ -805,6 +813,22 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
     let parsed = read context.source.syntax
     var binding: Binding? = none
     let scalar = {
+        if item.kind.is(NodeKind.Name) && !context.type_arguments.is_empty() &&
+            resolve_local_binding(body, try name(bytes, parsed, item)).is_none() {
+            let spelling = try name(bytes, parsed, item)
+            let owner = read context.declarations[context.owner.module_index]
+            let header = read owner.function_headers[owner.parameter_owners[context.owner.index]]
+            if let present(generic) = header.generics.as_view() {
+                for entry in generic.const_parameters {
+                    if generic.names[entry.key].as_slice() == spelling.as_slice(),
+                        let GenericArgument.Constant(scalar, bits) = context.type_arguments[entry.key] {
+                        let value = present(ValueType.Concrete(scalar))
+                        body.record(id, Fact(value, none, present(bits)))
+                        return value
+                    }
+                }
+            }
+        }
         if item.kind.is(NodeKind.Field) && !body.required_constant,
             let present(root) = take try atomic_path(context, node(parsed, child(parsed, item, 0u32)), b"Ordering"),
             context.resolve(body, root).is_none() {

@@ -6,7 +6,7 @@ import mettle_syntax.{ NodeKind, SyntaxNode };
 import mettle_types.{ DataType, Pointee, ProductId, Scalar };
 import mettle_types.TypeIdentity;
 import super.super.{ AliasState, Body, CheckError, CheckPhase, Context, Declarations, FunctionDeclaration, FunctionId, GenericArgument,
-    InherentOwner, ModuleLink, ModuleVisibility, NominalType, SourceModule, ValueType, child, has_byte_tail, library_root, name, node,
+    InherentOwner, ModuleLink, ModuleVisibility, NominalType, ProductDemand, SourceModule, ValueType, child, has_byte_tail, library_root, name, node,
     owned_product_value, primitive_scalar, source_file, unsupported };
 import super.super.declaration.declaration_syntax.enumeration;
 import super.super.generics.generic_bodies.dependent_product_parts;
@@ -216,6 +216,11 @@ internal fn visible_nominal<region r>(read context: Context<region r>, scope: us
 internal fn constructor_target<region r>(read context: Context<region r>, scope: usize,
     read spelling: List<u8>, span: Span): ProductId? throws CheckError {
     let owner = read context.declarations[scope]
+    if scope == context.owner.module_index && spelling.as_slice() == b"Self",
+        let present(substitutions) = owner.member_substitutions.get(context.owner.index),
+        let present(TypeIdentity.Named(Pointee.Product(product))) = substitutions.get(spelling) {
+        return present(product)
+    }
     if owner.names.contains_key(spelling) || owner.constant_names.contains_key(spelling) { return none }
     if let present(binding) = owner.imports.get(spelling), binding.function.is_present() || binding.constant.is_present() { return none }
     match try visible_nominal(context, scope, spelling, span) {
@@ -348,7 +353,8 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
     } else { none }
 }
 
-internal fn static_method_path<region r>(read context: Context<region r>, read body: Body, callee: SyntaxNode): FunctionDeclaration? throws CheckError {
+internal fn static_method_path<region r>(read context: Context<region r>, mut body: Body, callee: SyntaxNode,
+    expected: ValueType? = none): FunctionDeclaration? throws CheckError {
     if !callee.kind.is(NodeKind.Field) { return none }
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
@@ -358,8 +364,41 @@ internal fn static_method_path<region r>(read context: Context<region r>, read b
         (try module_target(context, body, node(parsed, child(parsed, base, 0u32)), base.span),
             node(parsed, child(parsed, base, 1u32)))
     } else { (context.owner.module_index, base) }
-    try static_method_declaration(context, scope, try name(bytes, parsed, owner), owner.span,
-        node(parsed, child(parsed, callee, 1u32)))
+    let spelling = try name(bytes, parsed, owner)
+    let member = node(parsed, child(parsed, callee, 1u32))
+    var product = try constructor_target(context, scope, spelling, owner.span)
+    if scope == context.owner.module_index {
+        let declarations = read context.declarations[scope]
+        if let present(substitutions) = declarations.member_substitutions.get(context.owner.index),
+            let present(TypeIdentity.Named(Pointee.Product(actual))) = substitutions.get(spelling) {
+            product = present(actual)
+        } else if !context.type_arguments.is_empty() {
+            let header = read declarations.function_headers[declarations.parameter_owners[context.owner.index]]
+            if let present(generic) = header.generics.as_view() {
+                for slot in 0usize..generic.names.len() {
+                    if generic.names[slot] == spelling,
+                        let GenericArgument.Named(Pointee.Product(actual)) = context.type_arguments[slot] {
+                        product = present(actual)
+                    }
+                }
+            }
+        }
+    }
+    if let present(origin) = product {
+        let actual = if !context.declarations[origin.module_index].products[origin.index].parameters.is_empty() {
+            (try generated_constructor(context, product, owner.span, expected)).or_panic()
+        } else { origin }
+        if let present(method) = try inherent_method_declaration(context, InherentOwner.Product(actual), member, false) {
+            return present(method)
+        }
+        let method_name = try name(bytes, parsed, member)
+        if super.super.generics.materialization.has_generic_extension_member(context.sources, context.declarations,
+            context.package_mounts, context.libraries, actual, method_name, false) {
+            body.product_demand = present(ProductDemand.GenericMethod(actual, take method_name, callee.span))
+            throw unsupported(callee.span)
+        }
+    }
+    try static_method_declaration(context, scope, spelling, owner.span, member)
 }
 
 internal fn static_method_declaration<region r>(read context: Context<region r>, scope: usize, read spelling: List<u8>,

@@ -38,6 +38,7 @@ internal fn concrete_generic_type(value: GenericType): DataType? {
         GenericType.Enumeration(id) => present(DataType.Enumeration(id)),
         GenericType.Optional(payload) => present(DataType.Optional(payload)),
         GenericType.Pointer(pointer) => present(DataType.Pointer(pointer)),
+        GenericType.FixedArray(array) => present(DataType.Array(array)),
         GenericType.ByteSlicePointer(access) => present(DataType.ByteSlicePointer(access)),
         GenericType.StaticText => present(DataType.StaticText),
         GenericType.Bytes => present(DataType.BorrowedBytes),
@@ -73,6 +74,15 @@ fn substitute_pointer(access: PointerAccess, argument: GenericArgument,
 
 internal fn substitute(value: GenericType, read arguments: [GenericArgument], read layouts: List<List<ProductState>>): DataType? {
     match value {
+        GenericType.ConstArray(element, slot, mode) => {
+            let GenericArgument.Constant(scalar, count) = arguments[slot] else { return none }
+            if scalar.integer_width() == 0u32 || count > usize.MAX as u128 ||
+                (scalar.is_signed() && (count & (1u128 << (scalar.integer_width() - 1u32))) != 0u128) { return none }
+            let array = mettle_types.ScalarArray(element, count as usize)
+            if array.hosted_layout().is_none() { return none }
+            present(if mode == 1u8 { DataType.ReadArrayPlace(array) }
+                else if mode == 2u8 { DataType.ArrayPlace(array) } else { DataType.Array(array) })
+        },
         GenericType.DirectCallback(_, _) => present(DataType.Scalar(Scalar.Unit)),
         GenericType.Parameter(index) => generic_value_argument(arguments[index]),
         GenericType.ReadParameter(index) => readonly_generic_type(arguments[index], layouts),
@@ -451,7 +461,7 @@ internal fn static_argument<region r>(read context: Context<region r>, value: Ge
         GenericArgument.Named(value) => pending.push(take value),
         GenericArgument.Optional(value) => pending.push(take value),
         GenericArgument.Slice(value) => pending.push(take value),
-        GenericArgument.Text | GenericArgument.DirectCallback(_) | GenericArgument.Pointer(_, _) => { return true }
+        GenericArgument.Text | GenericArgument.DirectCallback(_) | GenericArgument.Pointer(_, _) | GenericArgument.Constant(_, _) => { return true }
     }
     var seen = Set<(usize, usize, usize)>()
     while let present(value) = pending.pop() {
@@ -676,19 +686,36 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
         if region_arg_nodes.len() > generic.regions.len() {
             throw CheckError(CheckPhase.Region, list.span, "excess explicit region arguments")
         }
-        if type_arg_nodes.len() != generic.names.len() {
-            throw CheckError(CheckPhase.Type, list.span, "generic argument count does not match its type parameters")
+        if type_arg_nodes.len() > generic.names.len() {
+            throw CheckError(CheckPhase.Type, list.span, "excess explicit generic arguments")
         }
     }
     var inferred = with_capacity<GenericArgument?>(generic.names.len())
     for index in 0usize..generic.names.len() {
-        if !type_arg_nodes.is_empty() {
+        if index < type_arg_nodes.len() {
+            let raw = node(parsed, type_arg_nodes[index])
+            if raw.kind.is(NodeKind.TypeArgument), raw.children.end - raw.children.begin == 1u32 {
+                let annotation = node(parsed, child(parsed, raw, 0u32))
+                if read context.source.bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"_" {
+                    inferred.push(none)
+                    continue
+                }
+            }
+            if let present(parameter) = generic.const_parameters.get(index) {
+                let value_id = try super.generic_bodies.constant_argument(parsed, type_arg_nodes[index])
+                let bits = try super.super.declaration.constants.scalar_expression(context, value_id, parameter.scalar)
+                inferred.push(present(GenericArgument.Constant(parameter.scalar, bits)))
+                continue
+            }
             let annotation = try generic_type_argument(parsed, type_arg_nodes[index])
             if generic.bounds[index].callback.is_present() { throw unsupported(annotation.span) }
             let actual = try generic_call_argument(context, annotation)
             try require_concrete_bounds(context, generic.bounds[index], actual, annotation.span)
             inferred.push(present(actual))
         } else { inferred.push(none) }
+    }
+    if let present(expected) = expected_value {
+        try super.super.checking.calls.infer_from_expected_result(context, mut body, declaration, generic, expected, mut inferred)
     }
     let supplied = (arguments.children.end - arguments.children.begin) as usize
     let decl_parsed = read source_file(context.sources, declaration.module_index).syntax
@@ -702,6 +729,45 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
         let argument = child(parsed, arguments, index as u32)
         let parameter = generic.parameters[index]
         let span = node(parsed, argument).span
+        if let GenericType.ConstArray(element, slot, mode) = parameter {
+            let expected = if let present(GenericArgument.Constant(_, count)) = inferred[slot], count <= usize.MAX as u128 {
+                present(ValueType.Array(mettle_types.ScalarArray(element, count as usize)))
+            } else { none }
+            let actual = try expression(context, mut body, argument, reachable && completes, false, false, expected,
+                false, false, true)
+            if let present(value) = actual {
+                let count = match value {
+                    ValueType.Array(array) => {
+                        if !array.element.is(element) {
+                            throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
+                        }
+                        array.count
+                    },
+                    ValueType.ByteArray(count) => {
+                        if !element.is(Scalar.U8) {
+                            throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
+                        }
+                        count
+                    },
+                    _ => { throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type") }
+                }
+                let scalar = generic.const_parameters.get(slot).or_panic().scalar
+                let maximum = if scalar.is_signed() { scalar.integer_mask() >> 1u32 } else { scalar.integer_mask() }
+                if count as u128 > maximum {
+                    throw CheckError(CheckPhase.Type, span, "inferred array length is outside the const parameter type range")
+                }
+                let identity = GenericArgument.Constant(scalar, count as u128)
+                if let present(previous) = inferred[slot], previous.key() != identity.key() {
+                    throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                }
+                inferred[slot] = present(identity)
+                let array = mettle_types.ScalarArray(element, count)
+                let required = if mode == 1u8 { DataType.ReadArrayPlace(array) }
+                    else if mode == 2u8 { DataType.ArrayPlace(array) } else { DataType.Array(array) }
+                completes = (try call_argument(context, mut body, argument, reachable && completes, required)) && completes
+            } else { completes = false }
+            continue
+        }
         if let GenericType.RefCellParameter(owner, slot) = parameter {
             let (source, cell) = try optional_cell_argument(context, body, argument)
             let present(payload) = ref_cell_payload(context.declarations, context.layouts, cell) else {
@@ -1110,18 +1176,14 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
         let argument = inferred[i]
         if let present(actual) = argument {
             actual_types.push(actual)
-        } else if let present(ValueType.Product(exp)) = expected_value,
-            let present(app) = context.declarations[exp.module_index].products[exp.index].application.as_view(),
-            i < app.arguments.len() {
-            let inferred_arg = match app.arguments[i] {
-                TypeIdentity.Named(pt) => GenericArgument.Named(pt),
-                TypeIdentity.Optional(pt) => GenericArgument.Optional(pt),
-                TypeIdentity.Slice(pt) => GenericArgument.Slice(pt),
-                TypeIdentity.Pointer(acc, pt) => GenericArgument.Pointer(acc, pt),
-                TypeIdentity.Text => GenericArgument.Text,
-                _ => GenericArgument.Named(Pointee.Scalar(Scalar.U8))
-            }
-            actual_types.push(inferred_arg)
+        } else if let present(parameter) = generic.const_parameters.get(i), let present(initializer) = parameter.default_value {
+            let owner = declaration.module_index
+            let empty = List<GenericArgument>()
+            let definition = Context(source_file(context.sources, owner), context.sources, FunctionId(owner, declaration.index), context.declarations,
+                context.layouts, context.constants, read context.package_mounts[context.sources[owner].package_index],
+                context.package_mounts, context.libraries, empty.as_slice(), context.tuples)
+            let bits = try super.super.declaration.constants.scalar_expression(definition, initializer, parameter.scalar)
+            actual_types.push(GenericArgument.Constant(parameter.scalar, bits))
         } else {
             throw CheckError(CheckPhase.Type, arguments.span, "cannot infer generic type argument")
         }

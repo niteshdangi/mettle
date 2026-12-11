@@ -1273,3 +1273,73 @@ pub fn evaluate(read sources: List<SourceModule>, read declarations: List<Consta
     }
     take values
 }
+
+internal fn scalar_expression<region r>(read context: super.super.Context<region r>, root: NodeId,
+    scalar: Scalar): u128 throws CheckError {
+    let checked = take try super.super.checking.body_checking.check_body(context, root, ValueType.Concrete(scalar), true, false)
+    let super.super.CheckedDefinition.Body(facts, _, _) = take checked else {
+        throw unsupported(node(context.source.syntax, root).span)
+    }
+    var bodies = with_capacity<BodyFacts>(context.constants.len() + 1usize)
+    var values = with_capacity<Value?>(context.constants.len())
+    var cache = with_capacity<EvalValue?>(context.constants.len())
+    var visiting = List<bool>()
+    visiting.resize(context.constants.len(), false)
+    for _ in 0usize..context.constants.len() {
+        bodies.push(BodyFacts(0usize, List<super.super.Expression?>(), alloc.hash_map.Map<u32, super.super.MutArgument>(),
+            Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
+        values.push(none)
+        cache.push(none)
+    }
+    bodies.push(take facts)
+    var pending = List<usize>()
+    pending.push(context.constants.len())
+    var checked_constants = Set<usize>()
+    while let present(current) = pending.pop() {
+        var dependencies = List<usize>()
+        for expression in bodies[current].expressions.as_slice() {
+            if let present(fact) = expression, let present(Binding.Constant(target)) = fact.binding,
+                checked_constants.insert(target) {
+                dependencies.push(target)
+            }
+        }
+        for target in dependencies.as_slice() {
+            let declaration = context.constants[target]
+            let expected = match declaration.ty {
+                ConstantType.Scalar(value) | ConstantType.StaticScalar(value, _) => value,
+                _ => { throw unsupported(node(context.source.syntax, root).span) }
+            }
+            let empty = List<super.super.GenericArgument>()
+            let owner = declaration.module_index
+            let definition = super.super.Context(source_file(context.sources, owner), context.sources,
+                super.super.FunctionId(owner, 0usize), context.declarations, context.layouts, context.constants,
+                read context.package_mounts[context.sources[owner].package_index], context.package_mounts,
+                context.libraries, empty.as_slice(), context.tuples)
+            let dependency = take try super.super.checking.body_checking.check_body(definition, declaration.initializer,
+                ValueType.Concrete(expected), true, false)
+            let super.super.CheckedDefinition.Body(checked_facts, _, _) = take dependency else {
+                throw unsupported(node(definition.source.syntax, declaration.initializer).span)
+            }
+            bodies[target] = take checked_facts
+            pending.push(target)
+        }
+    }
+    var env = List<(List<u8>, EvalValue)>()
+    var returning = List<EvalValue>()
+    var steps = 65536usize
+    let value = match take capture eval_node(context.sources, context.constants, bodies, mut values, mut cache, mut visiting,
+        present(context.constants.len()), context.owner.module_index, root, mut env, mut returning, 0usize, mut steps) {
+        success(value) => take value,
+        failure(error) => {
+            if let CheckPhase.Constant = error.phase {
+                throw CheckError(CheckPhase.Type, error.span, error.message)
+            }
+            throw error
+        }
+    }
+    let (actual, bits) = try eval_bits(read value, node(context.source.syntax, root).span)
+    if !actual.is(scalar) {
+        throw CheckError(CheckPhase.Type, node(context.source.syntax, root).span, "const argument does not match its declared type")
+    }
+    bits
+}

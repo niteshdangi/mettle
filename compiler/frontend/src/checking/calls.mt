@@ -181,8 +181,9 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
             let target = if annotation.kind.is(NodeKind.TypeCallable) {
                 Pointee.Scalar(Scalar.U8)
             } else {
-                try product_pointee(context.sources, context.declarations, context.mounts, context.libraries,
-                    context.owner.module_index, none, annotation)
+                let argument = try super.super.generics.specialization.generic_call_argument(context, annotation)
+                let GenericArgument.Named(pointee) = argument else { throw unsupported(annotation.span) }
+                pointee
             }
             if !thin_pointee(target, context.layouts) { throw unsupported(annotation.span) }
             let result = present(ValueType.Pointer(mettle_types.ThinPointer(access, target)))
@@ -691,7 +692,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             throw CheckError(CheckPhase.Constant, callee.span, "only const functions can be called in a constant expression")
         }
         FunctionId(method.module_index, index)
-    } else if let present(method) = try static_method_path(context, body, callee) {
+    } else if let present(method) = try static_method_path(context, mut body, callee, expected_value) {
         let present(index) = context.declarations[method.module_index].definition_ids[method.index] else {
             let header = read context.declarations[method.module_index].function_headers[method.index]
             if let present(signature) = header.generics.as_view() {
@@ -1111,10 +1112,22 @@ fn data_from_generic_arg(arg: GenericArgument): DataType? {
     }
 }
 
-fn infer_from_expected_result<region r>(read context: Context<region r>, mut body: Body,
+internal fn infer_from_expected_result<region r>(read context: Context<region r>, mut body: Body,
     declaration: FunctionDeclaration, read signature: GenericSignature, expected: ValueType,
     mut hints: List<GenericArgument?>): Unit throws CheckError {
     match signature.result {
+        GenericType.ConstArray(element, slot, _) => {
+            if hints[slot].is_none(), let ValueType.Array(array) = expected, array.element.is(element) {
+                let scalar = signature.const_parameters.get(slot).or_panic().scalar
+                let maximum = if scalar.is_signed() { scalar.integer_mask() >> 1u32 } else { scalar.integer_mask() }
+                if array.count as u128 > maximum {
+                    let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
+                    throw CheckError(CheckPhase.Type, node(source_file(context.sources, declaration.module_index).syntax, header.result).span,
+                        "inferred array length is outside the const parameter type range")
+                }
+                hints[slot] = present(GenericArgument.Constant(scalar, array.count as u128))
+            }
+        },
         GenericType.Parameter(slot) | GenericType.ReadParameter(slot) | GenericType.MutParameter(slot) => {
             if hints[slot].is_none(), let present(arg) = generic_arg_from_value(mut body, expected) {
                 hints[slot] = present(arg)
@@ -1176,7 +1189,12 @@ fn infer_from_expected_result<region r>(read context: Context<region r>, mut bod
             let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
             let res_node = node(decl_parsed, header.result)
             if res_node.kind.is(NodeKind.TypeApply), let ValueType.Product(exp) = expected,
-                let present(app) = context.declarations[exp.module_index].products[exp.index].application.as_view() {
+                let present(app) = context.declarations[exp.module_index].products[exp.index].application.as_view(),
+                let present(NominalType.Product(origin)) = try super.super.types.nominal_types.annotation_nominal(
+                    context.sources, context.declarations,
+                    read context.package_mounts[context.sources[declaration.module_index].package_index], context.libraries,
+                    declaration.module_index, node(decl_parsed, child(decl_parsed, res_node, 0u32))),
+                app.origin.is(origin) {
                 let res_args = node(decl_parsed, child(decl_parsed, res_node, 1u32))
                 var ai = 0usize
                 for pos in res_args.children.begin..res_args.children.end {
@@ -1211,6 +1229,7 @@ fn infer_from_expected_result<region r>(read context: Context<region r>, mut bod
 
 fn should_delegate_to_specialize<region r>(read context: Context<region r>, read signature: GenericSignature,
     expected_value: ValueType?): bool {
+    if !signature.const_parameters.is_empty() { return true }
     for param in signature.parameters.as_slice() {
         match param {
             GenericType.RefCellParameter(_, _) | GenericType.DirectCallback(_, _) => { return true },
@@ -1825,7 +1844,7 @@ fn generic_application_call<region r>(read context: Context<region r>, mut body:
         return result
     }
     if body.required_constant || (definition_scope.is_present() && ref_scope != context.owner.module_index) {
-        let declaration = if let present(method) = try static_method_path(context, body, path) { method } else {
+        let declaration = if let present(method) = try static_method_path(context, mut body, path) { method } else {
             var module_index = ref_scope
             var identifier = path
             if path.kind.is(NodeKind.Field) {

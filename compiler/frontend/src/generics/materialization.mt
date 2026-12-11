@@ -66,6 +66,28 @@ internal fn materialize_ref_cell(read sources: List<SourceModule>, mut declarati
 fn find_generic_extension_member(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     product: ProductId, read member_name: List<u8>, is_constructor: bool): (usize, ActiveItem, NodeId, Map<List<u8>, TypeIdentity>)? {
+    let concrete = read declarations[product.module_index].products[product.index]
+    let origin = if let present(application) = concrete.application.as_view() { application.origin } else { product }
+    let header = read declarations[origin.module_index].products[origin.index]
+    let definition = source_file(sources, origin.module_index)
+    if !is_constructor && header.members.kind.is(NodeKind.Members) &&
+        (header.parameters.is_empty() || concrete.application.is_present()) {
+        for position in header.members.children.begin..header.members.children.end {
+            let member = node(definition.syntax, definition.syntax.children[position as usize])
+            if !member.kind.is(NodeKind.Function) { continue }
+            let success(shape) = take capture interfaces.method_shape(definition.bytes.as_slice(), definition.syntax, member) else { continue }
+            if shape.type_binder.is_present() { continue }
+            if shape.name != member_name { continue }
+            var substitutions = Map<List<u8>, TypeIdentity>()
+            if let present(application) = concrete.application.as_view() {
+                for slot in 0usize..header.parameters.len() {
+                    let _ = substitutions.insert(header.parameters[slot].name.as_slice().to_vec(), application.arguments[slot])
+                }
+            }
+            return present((origin.module_index, ActiveItem(header.declaration, 0u32, false),
+                definition.syntax.children[position as usize], take substitutions))
+        }
+    }
     let present(app) = declarations[product.module_index].products[product.index].application.as_view() else {
         if is_constructor { return none }
         for owner in 0usize..sources.len() {
@@ -846,7 +868,13 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
     let h_unsafe = header.unsafe_call
     let h_track = header.track_caller
     var stored_header = take header
-    stored_header.visibility = ModuleVisibility.Public
+    let template = if let present(application) = declarations[product.module_index].products[product.index].application.as_view() {
+        application.origin
+    } else { product }
+    if ext_owner != template.module_index ||
+        extension.id.index != declarations[template.module_index].products[template.index].declaration.index {
+        stored_header.visibility = ModuleVisibility.Public
+    }
     declarations[ext_owner].function_headers.push(take stored_header)
     declarations[ext_owner].definition_ids.push(present(fn_idx))
     declarations[ext_owner].parameters.push(take locals)

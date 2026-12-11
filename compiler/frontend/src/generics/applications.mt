@@ -262,7 +262,7 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
     for position in members.children.begin..members.children.end {
         let field_id = definition.syntax.children[position as usize]
         let field = node(definition.syntax, field_id)
-        if field.kind.is(NodeKind.Destructor) { continue }
+        if field.kind.is(NodeKind.Destructor) || field.kind.is(NodeKind.Function) { continue }
         let (spelling, annotation, exported) = try product_member(definition.bytes.as_slice(), definition.syntax, field)
         let ty = if annotation.kind.is(NodeKind.TypePointer) {
             let operator = try operator_span(definition.syntax, annotation)

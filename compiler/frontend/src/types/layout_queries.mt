@@ -288,7 +288,10 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                     GenericArgument.Optional(pointee) =>
                         try field_layout(context.layouts, context.declarations, FieldType.Optional(try copy_payload_from_pointee(pointee, annotation.span)), annotation.span),
                     GenericArgument.Text | GenericArgument.Slice(_) => ObjectLayout(16u64, 8u64),
-                    GenericArgument.DirectCallback(_) | GenericArgument.Pointer(_, _) => ObjectLayout(8u64, 8u64)
+                    GenericArgument.DirectCallback(_) | GenericArgument.Pointer(_, _) => ObjectLayout(8u64, 8u64),
+                    GenericArgument.Constant(_, _) => {
+                        throw CheckError(CheckPhase.Type, annotation.span, "expected a type argument")
+                    }
                 }
                 return present(if size { layout.size } else { layout.alignment })
             }
@@ -339,6 +342,7 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                 for ti in 0usize..signature.names.len() {
                     if ti >= context.type_arguments.len() { break }
                     let arg = context.type_arguments[ti]
+                    if let GenericArgument.Constant(_, _) = arg { continue }
                     let (lay, cop) = match arg {
                         GenericArgument.Named(Pointee.Scalar(s)) => (s.hosted_layout(), true),
                         GenericArgument.Named(Pointee.Product(p)) => {
@@ -366,7 +370,10 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                                 optional_payload_copyable(context.declarations, payload))
                         },
                         GenericArgument.Text | GenericArgument.Slice(_) => (ObjectLayout(16u64, 8u64), true),
-                        GenericArgument.DirectCallback(_) | GenericArgument.Pointer(_, _) => (ObjectLayout(8u64, 8u64), true)
+                        GenericArgument.DirectCallback(_) | GenericArgument.Pointer(_, _) => (ObjectLayout(8u64, 8u64), true),
+                        GenericArgument.Constant(_, _) => {
+                            throw CheckError(CheckPhase.Type, annotation.span, "expected a type argument")
+                        }
                     }
                     let _ = bindings.insert(signature.names[ti].as_slice().to_vec(), LayoutValue(arg.key(), lay, cop))
                 }

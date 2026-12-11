@@ -724,12 +724,35 @@ pointer carries an address and length, not a language loan or the restricted
 byte-tail witness capability. Recovering a read view requires an unsafe context
 and valid initialized storage for the duration of use. This does not add general
 unsized-pointer support or owned generic construction.
-By-value type parameters still specialize only to scalars;
-type-only arguments can also identify supported nominal types, slices and
-canonical `Text`. Concrete functions are interned by declaration and ordered
-exact type arguments, not layout, before checking their instance bodies.
+By-value type parameters specialize to scalars and supported nominal values.
+An unbounded parameter is a viewed place unless declared `take`; consuming it
+requires ownership, while a declared `Copy` bound permits copying. Unused
+viewed parameters are allowed. Type-only arguments can also identify supported
+nominal types, slices and canonical `Text`. Explicit arguments may leave
+trailing parameters or `_` placeholders for inference from value arguments or
+the expected result, including supported dependent products and pointers.
+Concrete functions are interned by declaration and ordered exact arguments,
+not layout, before checking their instance bodies.
+Const function parameters support integer, boolean and character arguments.
+Required scalar expressions retain their full 128-bit value and declared type
+in specialization identity; omitted declaration-scope defaults are checked even
+when the generic function is unused. Const arguments can forward scalar
+expressions through another generic call. A scalar array parameter or result
+can use a const parameter as its length, and array arguments infer that length
+subject to the declared integer range. Generic symbolic indexing retains its
+runtime bounds check after instantiation. Const product parameters, arrays of
+generic or owned elements, general dependent defaults and arbitrary symbolic
+array-length expressions remain unsupported.
 Explicit generic calls to inherent static product methods use the same
 specialization path, after nominal owner and method visibility resolution.
+Members declared inside a product are distinct from its stored fields and can
+be materialized for a concrete generic owner. Static owner lookup also uses a
+matching expected product type or an instantiated type parameter; `Self`
+construction preserves that owner's arguments. Abstract static interface
+projections support declared bounds with scalar or `Self` signatures and no
+method-local binders or throwing effects. Static owner inference solely from
+value arguments and method-local generic binders on product-declared members
+remain unsupported.
 Only concrete functions enter IR. Generic const functions cannot forward to
 runtime-only callees. Calls to unsafe generic free functions require an unsafe
 block or function in both the abstract body and its concrete instance; the
