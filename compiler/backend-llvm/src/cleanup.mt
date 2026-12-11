@@ -3,7 +3,7 @@ import alloc.vec.List
 import mettle_foundation.Span
 import mettle_ir.{ Function, FunctionId, Program, enumeration, product }
 import mettle_types.{ DataType, EnumId, ProductId, Scalar }
-import super.{ EmitError, append_data_type, append_definition, append_enum_type, append_format, append_function_result_type, append_native_parameters, append_product_type, lookup_function }
+import super.{ EmitError, append_data_type, append_definition, append_variant_type, append_format, append_function_result_type, append_native_parameters, append_product_type, lookup_function }
 
 fn append_frame_type(mut out: String, id: FunctionId): Unit {
     let owner = id.module_index
@@ -339,9 +339,10 @@ pub parent fn append_enum_drop(mut out: String, read program: Program, id: EnumI
             let next = step + 1usize
             let offset = fields[step]
             let field = variant.first + offset
+            let member = offset + 2usize
             append_format(mut out, f"drop{ordinal}.{step}:\n  store i32 {next}, ptr %state\n  %field{field} = getelementptr ")
-            append_enum_type(mut out, id)
-            append_format(mut out, f", ptr %object, i32 0, i32 {field}\n  call void ")
+            append_variant_type(mut out, id, ordinal)
+            append_format(mut out, f", ptr %object, i32 0, i32 {member}\n  call void ")
             let child = variant.types[offset]
             if let DataType.Outcome(_) | DataType.Optional(_) = child {
                 append_format(mut out, f"@mettle.drop.enum.field.{owner}.{index}.{field}")

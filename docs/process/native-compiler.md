@@ -406,6 +406,11 @@ concrete destructors or admit non-Copy product defaults.
 Native layout queries accept unannotated positional enums with supported field
 layouts, including nested enums and non-Copy products. Supported non-Copy
 fieldless and positional payload enums can be constructed as owned values.
+A payload enum is laid out as its `i32` tag followed by storage shared by all
+variants, aligned for the most aligned payload and sized for the largest. In
+LLVM the value type is `{ i32, [N x iA] }`; each variant is read and written
+through `{ i32, [0 x iA], fields... }`, whose empty array keeps the fields out
+of the tag padding. `size_of` reports the same layout.
 Named region enum declarations check their view sources and compute thin or
 fat product view layout. Their general applications remain unsupported.
 Generic regional enum declarations can check a borrowed type parameter and a

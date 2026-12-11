@@ -2,7 +2,7 @@ import alloc.string.{ String, new }
 import mettle_foundation.Span
 import mettle_ir.{ Arithmetic, Bitwise, Block, Comparison, ExtOp, Function, FunctionId, Operation, Program, Shift, enumeration, product }
 import mettle_types.{ DataType, EnumId, ProductId, Scalar, ScalarArray }
-import super.{ CallerArguments, EmitError, OverflowChecks, Value, append_arithmetic, append_array_copy, append_assembly, append_assembly_type, append_compare, append_data_type, append_enum_type, append_format, append_guard, append_identity_symbol, append_operands, append_product_to_fat_ptr, append_product_type, append_result_type, append_shift, append_value, array_byte_size, check_product_to_fat_ptr, is_llvm_fat_ptr_slot, is_llvm_fat_ptr_type, is_llvm_ptr_slot, is_llvm_ptr_type, llvm_float_name, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_field_type, product_to_fat_ptr_kind, require_product_field_type, returns_construction, slot_data_type, slot_is_i32, storage_type, underlying_place_value, value_at }
+import super.{ CallerArguments, EmitError, OverflowChecks, Value, append_arithmetic, append_array_copy, append_assembly, append_assembly_type, append_compare, append_data_type, append_enum_type, append_format, append_guard, append_variant_type, append_identity_symbol, append_operands, append_product_to_fat_ptr, append_product_type, append_result_type, append_shift, append_value, array_byte_size, check_product_to_fat_ptr, is_llvm_fat_ptr_slot, is_llvm_fat_ptr_type, is_llvm_ptr_slot, is_llvm_ptr_type, llvm_float_name, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_field_type, product_to_fat_ptr_kind, require_product_field_type, returns_construction, slot_data_type, slot_is_i32, storage_type, underlying_place_value, value_at }
 import super.calls.{ append_array_stores, append_call, append_indirect_call }
 import super.cleanup.{ append_drop_address, append_root_drop }
 
@@ -1283,10 +1283,13 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 if ordinal >= item.variants.len() { throw EmitError.InvalidIr(instruction.span) }
                 let variant = read item.variants[ordinal]
                 let limit = if arguments.len() < variant.types.len() { arguments.len() } else { variant.types.len() }
-                if limit == 0usize { append_format(mut out, f"  %v{index}") }
-                else { append_format(mut out, f"  %variant.init.{index}.0") }
-                out.push_str(" = insertvalue ")
-                append_enum_type(mut out, id)
+                if limit == 0usize {
+                    append_format(mut out, f"  %v{index} = insertvalue ")
+                    append_enum_type(mut out, id)
+                    append_format(mut out, f" zeroinitializer, i32 {ordinal}, 0\n")
+                } else {
+                append_format(mut out, f"  %variant.init.{index}.0 = insertvalue ")
+                append_variant_type(mut out, id, ordinal)
                 append_format(mut out, f" zeroinitializer, i32 {ordinal}, 0\n")
                 for member in 0usize..limit {
                     let ty = variant.types[member]
@@ -1316,10 +1319,9 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                         append_product_to_fat_ptr(mut out, program, conv, value_at(block, block_id, base, arg_slot), tag.as_text())
                     }
                     let next = member + 1usize
-                    if next == limit { append_format(mut out, f"  %v{index}") }
-                    else { append_format(mut out, f"  %variant.init.{index}.{next}") }
-                    out.push_str(" = insertvalue ")
-                    append_enum_type(mut out, id)
+                    let position = member + 2usize
+                    append_format(mut out, f"  %variant.init.{index}.{next} = insertvalue ")
+                    append_variant_type(mut out, id, ordinal)
                     append_format(mut out, f" %variant.init.{index}.{member}, ")
                     append_data_type(mut out, program, ty)
                     out.push_str(" ")
@@ -1332,8 +1334,18 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                             else { value_at(block, block_id, base, arg_slot) }
                         append_value(mut out, value)
                     }
-                    let field = variant.first + member
-                    append_format(mut out, f", {field}\n")
+                    append_format(mut out, f", {position}\n")
+                }
+                // Write the variant over a zeroed enum in the function's scratch slot, read the enum back.
+                let owner = id.module_index
+                let item_index = id.index
+                out.push_str("  store ")
+                append_enum_type(mut out, id)
+                append_format(mut out, f" zeroinitializer, ptr %enum.tmp.{owner}.{item_index}\n  store ")
+                append_variant_type(mut out, id, ordinal)
+                append_format(mut out, f" %variant.init.{index}.{limit}, ptr %enum.tmp.{owner}.{item_index}\n  %v{index} = load ")
+                append_enum_type(mut out, id)
+                append_format(mut out, f", ptr %enum.tmp.{owner}.{item_index}\n")
                 }
             },
             Operation.IndirectCall(target, id, arguments, _) => {

@@ -139,12 +139,15 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
     let source = source_file(sources, id.module_index)
     let item = read declarations[id.module_index].enumerations[id.index]
     let package_mounts = read mounts[sources[id.module_index].package_index]
+    // A payload enum is its tag followed by storage shared by every variant, aligned for the
+    // most aligned payload and sized for the largest (the LLVM backend's union layout).
     var layout = ProductLayout.new()
-    let _ = layout.append(item.representation.hosted_layout())
+    var widest = ObjectLayout(0u64, 1u64)
     var variants = with_capacity<List<DataType>>(item.variants.len())
     if item.application.is_present() {
         let span = node(source.syntax, item.declaration).span
         for variant in item.variants.as_slice() {
+            layout = ProductLayout.new()
             var types = with_capacity<DataType>(variant.types.len())
             for field in variant.types.as_slice() {
                 let field_type = match field {
@@ -181,11 +184,13 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 }
                 types.push(field)
             }
+            widest = widest_variant(widest, layout.finish())
             variants.push(take types)
         }
-        return (layout.finish(), take variants)
+        return (finish_widest(widest, item.representation.hosted_layout()), take variants)
     }
     for variant in item.variants.as_slice() {
+        layout = ProductLayout.new()
         let fields = variant.fields
         var types = with_capacity<DataType>((fields.end - fields.begin) as usize)
         var field_nodes = List<SyntaxNode>()
@@ -266,9 +271,22 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
             }
             types.push(field_type)
         }
+        widest = widest_variant(widest, layout.finish())
         variants.push(take types)
     }
-    (layout.finish(), take variants)
+    (finish_widest(widest, item.representation.hosted_layout()), take variants)
+}
+
+fn widest_variant(widest: ObjectLayout, variant: ObjectLayout): ObjectLayout {
+    ObjectLayout(if variant.size > widest.size { variant.size } else { widest.size },
+        if variant.alignment > widest.alignment { variant.alignment } else { widest.alignment })
+}
+
+// The variants' fields start at the first offset after the tag aligned for every variant.
+fn finish_widest(widest: ObjectLayout, tag: ObjectLayout): ObjectLayout {
+    let alignment = if tag.alignment > widest.alignment { tag.alignment } else { widest.alignment }
+    let start = (tag.size + alignment - 1u64) / alignment * alignment
+    ObjectLayout((start + widest.size + alignment - 1u64) / alignment * alignment, alignment)
 }
 
 internal copy type LayoutFrame {

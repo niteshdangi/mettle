@@ -1,7 +1,7 @@
 import alloc.string.{ String, new }
 import mettle_ir.{ Block, Function, Program, Terminator, enumeration }
 import mettle_types.{ DataType, Scalar }
-import super.{ CallerArguments, EmitError, Value, append_data_type, append_enum_type, append_format, append_product_to_fat_ptr, append_product_type, append_result_type, append_value, is_byte_tail_product, is_llvm_ptr_slot, is_llvm_ptr_type, lookup_function, needs_place_deref, needs_place_spill, product_to_fat_ptr_kind, slot_data_type, underlying_place_value, value_at }
+import super.{ CallerArguments, EmitError, Value, append_data_type, append_enum_type, append_format, append_variant_type, append_product_to_fat_ptr, append_product_type, append_result_type, append_value, is_byte_tail_product, is_llvm_ptr_slot, is_llvm_ptr_type, lookup_function, needs_place_deref, needs_place_spill, product_to_fat_ptr_kind, slot_data_type, underlying_place_value, value_at }
 import super.calls.{ append_call, append_indirect_call }
 import super.edges.append_terminator_edge_derefs
 
@@ -224,32 +224,39 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             }
             let variant = read item.variants[ordinal]
             let deref = is_llvm_ptr_slot(program, signature, block, operand)
-            if deref {
-                append_format(mut out, f"  %variant.val.{block_id} = load ")
-                append_enum_type(mut out, id)
-                out.push_str(", ptr ")
-                append_value(mut out, value_at(block, block_id, base, operand))
-                out.push('\n')
-            }
             let value = value_at(block, block_id, base, operand)
-            append_format(mut out, f"  %variant.tag.{block_id} = extractvalue ")
-            append_enum_type(mut out, id)
-            out.push_str(" ")
-            if deref { append_format(mut out, f"%variant.val.{block_id}") }
-            else { append_value(mut out, value) }
-            out.push_str(", 0\n")
+            let owner = id.module_index
+            let item_index = id.index
+            if deref {
+                append_format(mut out, f"  %variant.tag.{block_id} = load i32, ptr ")
+                append_value(mut out, value)
+                out.push('\n')
+            } else {
+                // Payload fields are read through the variant's struct type, so the value goes to memory.
+                append_format(mut out, f"  %variant.tag.{block_id} = extractvalue ")
+                append_enum_type(mut out, id)
+                out.push_str(" ")
+                append_value(mut out, value)
+                out.push_str(", 0\n  store ")
+                append_enum_type(mut out, id)
+                out.push_str(" ")
+                append_value(mut out, value)
+                append_format(mut out, f", ptr %enum.tmp.{owner}.{item_index}\n")
+            }
             append_format(mut out, f"  %variant.active.{block_id} = icmp eq i32 %variant.tag.{block_id}, {ordinal}\n")
             append_format(mut out, f"  br i1 %variant.active.{block_id}, label %variant.ready.{block_id}, label %b{failed}\n")
             append_format(mut out, f"variant.ready.{block_id}:\n")
             for member in 0usize..variant.types.len() {
                 if variant.types[member].is_scalar(Scalar.Unit) { continue }
-                append_format(mut out, f"  %variant.field.{block_id}.{member} = extractvalue ")
-                append_enum_type(mut out, id)
-                out.push_str(" ")
-                if deref { append_format(mut out, f"%variant.val.{block_id}") }
-                else { append_value(mut out, value) }
-                let field = variant.first + member
-                append_format(mut out, f", {field}\n")
+                let field = member + 2usize
+                append_format(mut out, f"  %variant.at.{block_id}.{member} = getelementptr ")
+                append_variant_type(mut out, id, ordinal)
+                out.push_str(", ptr ")
+                if deref { append_value(mut out, value) }
+                else { append_format(mut out, f"%enum.tmp.{owner}.{item_index}") }
+                append_format(mut out, f", i32 0, i32 {field}\n  %variant.field.{block_id}.{member} = load ")
+                append_data_type(mut out, program, variant.types[member])
+                append_format(mut out, f", ptr %variant.at.{block_id}.{member}\n")
             }
             append_format(mut out, f"  br label %b{succeeded}\n")
         },
@@ -273,11 +280,11 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             var copy_index = 0usize
             let limit = if fields.len() < variant.types.len() { fields.len() } else { variant.types.len() }
             for member in 0usize..limit {
-                let field = variant.first + member
+                let field = member + 2usize
                 let ty = variant.types[member]
                 if let present(destination) = fields[member] {
                     append_format(mut out, f"  %variant.src.{block_id}.{member} = getelementptr ")
-                    append_enum_type(mut out, id)
+                    append_variant_type(mut out, id, ordinal)
                     append_format(mut out, f", ptr %root{source}, i32 0, i32 {field}\n  %variant.val.{block_id}.{member} = load ")
                     append_data_type(mut out, program, ty)
                     append_format(mut out, f", ptr %variant.src.{block_id}.{member}\n  store ")
@@ -290,11 +297,11 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                             is_llvm_ptr_type(program, signature.blocks[succeeded].parameters[param_idx]) && !is_llvm_ptr_type(program, ty)
                         if by_ref {
                             append_format(mut out, f"  %variant.field.{block_id}.{copy_index} = getelementptr ")
-                            append_enum_type(mut out, id)
+                            append_variant_type(mut out, id, ordinal)
                             append_format(mut out, f", ptr %root{source}, i32 0, i32 {field}\n")
                         } else {
                             append_format(mut out, f"  %variant.src.{block_id}.{member} = getelementptr ")
-                            append_enum_type(mut out, id)
+                            append_variant_type(mut out, id, ordinal)
                             append_format(mut out, f", ptr %root{source}, i32 0, i32 {field}\n  %variant.field.{block_id}.{copy_index} = load ")
                             append_data_type(mut out, program, ty)
                             append_format(mut out, f", ptr %variant.src.{block_id}.{member}\n")
@@ -334,10 +341,10 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                 } else { false }
                 let name = if by_ref { "field" } else { "address" }
                 append_format(mut out, f"  %variant.{name}.{block_id}.{member} = getelementptr ")
-                append_enum_type(mut out, id)
+                append_variant_type(mut out, id, ordinal)
                 out.push_str(", ptr ")
                 append_value(mut out, address)
-                let field = variant.first + member
+                let field = member + 2usize
                 append_format(mut out, f", i32 0, i32 {field}\n")
                 if !by_ref {
                     append_format(mut out, f"  %variant.field.{block_id}.{member} = load ")

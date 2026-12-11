@@ -1,4 +1,4 @@
-import alloc.hash_map.Set
+import alloc.hash_map.{ Map, Set }
 import alloc.string.{ String, new }
 import alloc.vec.List
 import core.fmt.Message
@@ -201,6 +201,112 @@ fn append_enum_type(mut out: String, id: EnumId): Unit {
     let module_index = id.module_index
     let index = id.index
     append_format(mut out, f"%mettle.enum.{module_index}.{index}")
+}
+
+// An enum value is its i32 tag followed by storage for the largest variant, `{ i32, [N x iA] }`
+// where A is the largest payload alignment. Each variant's payload is read and written through
+// its own struct type `{ i32, [0 x iA], fields... }`: the empty array starts the fields where the
+// storage starts, never in the padding after the tag, which a loaded enum value does not keep.
+// Payload field `k` of a variant is therefore member `k + 2` of its struct.
+fn append_variant_type(mut out: String, id: EnumId, ordinal: usize): Unit {
+    let module_index = id.module_index
+    let index = id.index
+    append_format(mut out, f"%mettle.enum.{module_index}.{index}.v{ordinal}")
+}
+
+// Size and alignment, in bytes, of the LLVM type append_data_type emits, for x86_64.
+fn round_up(value: u64, align: u64): u64 { (value + align - 1u64) / align * align }
+
+fn scalar_layout(scalar: Scalar): (u64, u64) {
+    match scalar {
+        Scalar.Unit | Scalar.Never => (0u64, 1u64),
+        Scalar.Bool | Scalar.I8 | Scalar.U8 => (1u64, 1u64),
+        Scalar.I16 | Scalar.U16 => (2u64, 2u64),
+        Scalar.I32 | Scalar.U32 | Scalar.Char | Scalar.F32 => (4u64, 4u64),
+        Scalar.I64 | Scalar.Isize | Scalar.U64 | Scalar.Usize | Scalar.F64 => (8u64, 8u64),
+        Scalar.I128 | Scalar.U128 => (16u64, 16u64)
+    }
+}
+
+fn add_field(layout: (u64, u64), field: (u64, u64)): (u64, u64) {
+    let align = if field.1 > layout.1 { field.1 } else { layout.1 }
+    (round_up(layout.0, field.1) + field.0, align)
+}
+
+fn finish_struct(layout: (u64, u64)): (u64, u64) { (round_up(layout.0, layout.1), layout.1) }
+
+fn data_layout(read program: Program, value_type: DataType, mut layouts: Map<(usize, usize, usize), (u64, u64)>): (u64, u64) {
+    match value_type {
+        DataType.Scalar(scalar) => scalar_layout(scalar),
+        DataType.Array(array) => {
+            let element = scalar_layout(array.element)
+            (element.0 * array.count as u64, element.1)
+        },
+        DataType.AtomicOrdering => (4u64, 4u64),
+        DataType.Product(id) | DataType.RegionProduct(id, _) => {
+            let present(item) = mettle_ir.nominal_product(program, id) else {
+                core.panic.panic("missing product metadata in LLVM layout")
+            }
+            if item.byte_tail { return (16u64, 8u64) }
+            if let present(known) = layouts.get((0usize, id.module_index, id.index)) { return (known.0, known.1) }
+            var layout = (0u64, 1u64)
+            for field in item.fields.as_slice() { layout = add_field(layout, data_layout(program, field, mut layouts)) }
+            let result = finish_struct(layout)
+            let _ = layouts.insert((0usize, id.module_index, id.index), (result.0, result.1))
+            result
+        },
+        DataType.Enumeration(id) => {
+            let present(item) = enumeration(program, id) else {
+                core.panic.panic("missing enumeration metadata in LLVM layout")
+            }
+            if item.variants.is_empty() {
+                let present(tag) = item.representation.tag() else {
+                    core.panic.panic("uninhabited enumeration in LLVM layout")
+                }
+                return scalar_layout(tag)
+            }
+            let (count, align) = enum_storage(program, id, mut layouts)
+            (round_up(4u64, align) + count * align, align)
+        },
+        DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => {
+            let present(item) = mettle_ir.nominal_product(program, id) else {
+                core.panic.panic("missing product place metadata in LLVM layout")
+            }
+            if item.byte_tail { (16u64, 8u64) } else { (8u64, 8u64) }
+        },
+        DataType.StaticBytes | DataType.BorrowedBytes | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.BorrowedProducts(_) | DataType.StaticText | DataType.BorrowedText | DataType.NamedText(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) =>
+            (16u64, 8u64),
+        DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) | DataType.ReadAtomicPointer(_) | DataType.ReadOptionalCell(_) | DataType.RawOptionalCell(_) | DataType.Callable(_) | DataType.Pointer(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) =>
+            (8u64, 8u64),
+        DataType.Outcome(outcome) => {
+            let ok = outcome.ok.value_type()
+            var layout = add_field((0u64, 1u64), (1u64, 1u64))
+            if !ok.is_scalar(Scalar.Never) { layout = add_field(layout, data_layout(program, ok, mut layouts)) }
+            finish_struct(add_field(layout, data_layout(program, outcome.err.value_type(), mut layouts)))
+        },
+        DataType.Optional(payload) =>
+            finish_struct(add_field((4u64, 4u64), data_layout(program, payload.value_type(), mut layouts))),
+    }
+}
+
+// The storage after an enum's tag: `count` integers of `align` bytes, enough for every variant.
+fn enum_storage(read program: Program, id: EnumId, mut layouts: Map<(usize, usize, usize), (u64, u64)>): (u64, u64) {
+    if let present(known) = layouts.get((1usize, id.module_index, id.index)) { return (known.0, known.1) }
+    let present(item) = enumeration(program, id) else {
+        core.panic.panic("missing enumeration metadata in LLVM layout")
+    }
+    var size = 0u64
+    var align = 4u64
+    for variant in item.variants.as_slice() {
+        var layout = (0u64, 1u64)
+        for field in variant.types.as_slice() { layout = add_field(layout, data_layout(program, field, mut layouts)) }
+        if layout.0 > size { size = layout.0 }
+        if layout.1 > align { align = layout.1 }
+    }
+    let count = round_up(size, align) / align
+    let result = (count, align)
+    let _ = layouts.insert((1usize, id.module_index, id.index), (result.0, result.1))
+    result
 }
 
 fn append_data_type(mut out: String, read program: Program, value_type: DataType): Unit {
@@ -1118,6 +1224,9 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
     mut cell_replacements: Set<(usize, usize)>, mut opt_drops: Set<(u8, usize, usize)>,
     mut outcome_drop_keys: Set<(usize, usize, usize, usize, usize, usize)>, mut outcome_drops: List<mettle_types.OutcomeType>): (bool, bool, bool) throws EmitError {
     var storage = List<(usize, DataType)>()
+    // Enums whose payloads pass through memory in this function; each gets one scratch slot.
+    var enum_slots = List<EnumId>()
+    var enum_seen = Set<(usize, usize)>()
     var array_storage = List<(usize, usize, usize, ProductId)>()
     var slice_storage = List<(usize, usize, mettle_types.SliceElement)>()
     var uses_overflow = false
@@ -1127,8 +1236,14 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
         let block = read function.blocks[block_id]
         let instructions = read block.instructions
         let base = blocks[block_id].base
+        if let Terminator.BranchVariant(eid, _, _, _, _) = block.terminator {
+            if enum_seen.insert((eid.module_index, eid.index)) { enum_slots.push(eid) }
+        }
         for offset in 0usize..instructions.len() {
             match read instructions[offset].operation {
+                Operation.ConstructVariant(eid, _, _) => {
+                    if enum_seen.insert((eid.module_index, eid.index)) { enum_slots.push(eid) }
+                },
                 Operation.AtomicLoad(_, _) => { atomic_load = true },
                 Operation.AtomicCompareExchange(_, _, _, _, _) => { atomic_compare_exchange = true },
                 Operation.ReplaceOptionalCell(id, _, _) => { let _ = cell_replacements.insert((id.module_index, id.index)) },
@@ -1337,6 +1452,13 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
             for (index, value) in storage.as_slice() {
                 append_format(mut out, f"  %v{index} = alloca ")
                 append_data_type(mut out, program, value)
+                out.push_str("\n")
+            }
+            for eid in enum_slots.as_slice() {
+                let owner = eid.module_index
+                let item_index = eid.index
+                append_format(mut out, f"  %enum.tmp.{owner}.{item_index} = alloca ")
+                append_enum_type(mut out, eid)
                 out.push_str("\n")
             }
         }
@@ -1632,6 +1754,7 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
         }
     }
     var identities = Set<(usize, usize, usize)>()
+    var layouts = Map<(usize, usize, usize), (u64, u64)>()
     for module_index in 0usize..program.modules.len() {
         for index in 0usize..program.modules[module_index].products.len() {
             let id = ProductId(module_index, index)
@@ -1649,15 +1772,20 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
             let id = EnumId(module_index, index)
             let present(item) = enumeration(program, id) else { continue }
             if item.variants.is_empty() { continue }
+            let (count, align) = enum_storage(program, id, mut layouts)
+            let bits = align * 8u64
             append_enum_type(mut out, id)
-            out.push_str(" = type {i32")
-            for variant in item.variants.as_slice() {
-                for field in variant.types.as_slice() {
+            append_format(mut out, f" = type {{i32, [{count} x i{bits}]}}\n")
+            for ordinal in 0usize..item.variants.len() {
+                if item.variants[ordinal].types.is_empty() { continue }
+                append_variant_type(mut out, id, ordinal)
+                append_format(mut out, f" = type {{i32, [0 x i{bits}]")
+                for field in item.variants[ordinal].types.as_slice() {
                     out.push_str(", ")
                     append_data_type(mut out, program, field)
                 }
+                out.push_str("}\n")
             }
-            out.push_str("}\n")
         }
     }
     var referenced_empty = Set<(usize, usize)>()
