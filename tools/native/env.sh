@@ -11,7 +11,7 @@ mkdir -p /tmp/mettle-libshim "$W/dev" "$W/bin"
 ln -sf /usr/lib/x86_64-linux-gnu/libxml2.so.16 /tmp/mettle-libshim/libxml2.so.2
 export PATH="$TOOLS/llvm/bin:$PATH" LD_LIBRARY_PATH=/tmp/mettle-libshim METTLE_RUNTIME=$HOME/ref/libmettle_runtime.a
 sync_sources() {
-    rsync -a --delete --exclude /build --exclude /.git --exclude /.tools --exclude /SelfHost --exclude /dev --exclude /bin --exclude /results "$SRC/" "$W/"
+    rsync -a --delete --exclude /build --exclude /.git --exclude /.tools --exclude /SelfHost --exclude /dev --exclude /bin --exclude /results --exclude /verify --exclude /sites "$SRC/" "$W/"
     ln -sfn "$HOME/mettle-wsl/.tools" "$W/.tools"
 }
 # A compiler wrapper that defaults --library-dir to this checkout's library.
