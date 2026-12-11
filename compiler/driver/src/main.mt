@@ -224,6 +224,29 @@ fn report_check_error(read source: path.PathInput, read bytes: [u8], error: Chec
     1
 }
 
+// The standard library used when --library-dir is not given: the nearest `library` directory
+// holding `core` beside the compiler executable or above it, as for a source checkout or an
+// installed toolchain. Empty when there is none, which mounts no libraries.
+pub fn default_library_dir(): path.PathBuf {
+    let executable = match take capture env.current_exe() {
+        success(found) => found,
+        failure(_) => { return path.path_from_text("").to_path_buf() }
+    }
+    var directory = match executable.parent() {
+        present(parent) => parent.to_path_buf(),
+        none => { return path.path_from_text("").to_path_buf() }
+    }
+    loop {
+        let candidate = directory.join("library")
+        if candidate.join("core").is_dir() { return candidate }
+        let next = match directory.parent() {
+            present(parent) => parent.to_path_buf(),
+            none => { return path.path_from_text("").to_path_buf() }
+        }
+        directory = next
+    }
+}
+
 fn check_source(read source: path.Path, read features: List<String>, read library_dir: path.Path,
     debug_assertions: bool): i32 throws io.Error {
     let present(loaded) = try load_single_graph(source, features, library_dir, debug_assertions) else { return 1 }
@@ -419,8 +442,9 @@ fn run_check(read args: env.ArgsOs): i32 throws io.Error {
     }
     let present(index) = input else { return check_usage() }
     let source = path.path_from_os_str(args[index].as_os_str())
-    let library_dir = if let present(index) = libraries { path.path_from_os_str(args[index].as_os_str()) }
-        else { path.path_from_text("") }
+    let library_buf = if let present(index) = libraries { path.path_from_os_str(args[index].as_os_str()).to_path_buf() }
+        else { default_library_dir() }
+    let library_dir = library_buf.as_path()
     let entry = if let present(selected) = package.entry { args[selected].as_os_str().to_str().or_panic() } else { "main" }
     try check_input(source, entry, package.options, package.package_only, library_dir, debug.or(true))
 }

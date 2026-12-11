@@ -60,7 +60,7 @@ import checking.places.{ cell_payload, cell_result_match, checked_fact, checked_
     take_owned_place, ungroup };
 import checking.arguments.{ call_argument, check_slice_range, format_argument, place_argument, raw_witness_call, readonly_array,
     record_read_wrappers };
-import checking.body_checking.{ check_body, expression, finish_expression, tagged_expression };
+import checking.body_checking.{ check_body, infer_body_result, expression, finish_expression, tagged_expression };
 pub import checking.body_checking.{ literal_condition, loop_label };
 import declaration.declarations.{ check_foreign_symbols, collect, resolve_defaults };
 import generics.materialization.{ append_usize_decimal, encode_hash_type, has_generic_extension_member, materialize_binary_product,
@@ -1719,6 +1719,62 @@ pub fn phase_time(read phase: Text, mut clock: std.time.Instant): Unit {
     clock = std.time.now()
 }
 
+// Functions written without a result type take it from their body (the seed's
+// inferFunctionResult). Callees may be inferred too, so this repeats until no result changes,
+// which reaches the result the seed gets by inferring callees first. A body that cannot be
+// checked yet keeps Unit here; checking it for real reports its error.
+fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declarations>, read product_states: List<List<ProductState>>,
+    read constant_items: List<Constant>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    read applications: ProductApplications, read library_packages: Set<usize>): Set<(usize, usize)> throws CheckError {
+    var failed = Set<(usize, usize)>()
+    var candidates = List<FunctionId>()
+    for owner in 0usize..sources.len() {
+        if library_packages.contains(sources[owner].package_index) { continue }
+        for index in 0usize..declarations[owner].functions.len() {
+            let function = read declarations[owner].functions[index]
+            if function.is_c_import() || declarations[owner].async_functions.contains_key(index) { continue }
+            let header_index = declarations[owner].parameter_owners[index]
+            if header_index >= declarations[owner].function_headers.len() { continue }
+            let header = read declarations[owner].function_headers[header_index]
+            if header.body.index != function.body.index || header.result.index != header.body.index { continue }
+            if header.method_receiver.is_present() || !function.result.is_scalar(Scalar.Unit) { continue }
+            let syntax = read source_file(sources, owner).syntax
+            if !node(syntax, function.declaration).kind.is(NodeKind.Function) { continue }
+            candidates.push(FunctionId(owner, index))
+        }
+    }
+    var round = 0usize
+    while !candidates.is_empty() && round < 8usize {
+        round += 1usize
+        var changed = false
+        for id in candidates.as_slice() {
+            let inferred = {
+                let arguments = List<GenericArgument>()
+                let context = Context(source_file(sources, id.module_index), read sources, FunctionId(id.module_index, id.index), read declarations,
+                    read product_states, read constant_items, read mounts[sources[id.module_index].package_index], read mounts, read libraries,
+                    arguments.as_slice(), read applications.tuples)
+                let function = read declarations[id.module_index].functions[id.index]
+                match capture infer_body_result(context, function.body, function.unsafe_call) {
+                    success(result) => {
+                        let _ = failed.remove((id.module_index, id.index))
+                        result
+                    },
+                    failure(_) => {
+                        let _ = failed.insert((id.module_index, id.index))
+                        none
+                    }
+                }
+            }
+            if let present(result) = inferred, !declarations[id.module_index].functions[id.index].result.is(result) {
+                declarations[id.module_index].functions[id.index].result = result
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    failed
+}
+
 pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
     executable: bool, read libraries: Map<List<u8>, usize> = Map<List<u8>, usize>()): List<CheckedModule> throws CheckError {
     if sources.is_empty() { throw unsupported(Span(0, 0, 0)) }
@@ -1746,6 +1802,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         let pkg = sources[*root].package_index
         if pkg != sources[0usize].package_index { let _ = library_packages.insert(pkg) }
     }
+    let uninferred = try infer_results(sources, mut declarations, product_states, constant_items, mounts, libraries, applications, library_packages)
     var pending = vec_deque.new<DefinitionWork>()
     for owner in 0usize..sources.len() {
         if library_packages.contains(sources[owner].package_index) { continue }
@@ -1798,6 +1855,9 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
             throw CheckError(CheckPhase.Type, node(parsed, declarations[0].function_headers[*main].declaration).span,
                 "entry function cannot be generic")
         }
+        // A body that could not be inferred is checked against i32, so its own error is the one
+        // reported, as the seed reports it, rather than the entry signature.
+        if uninferred.contains((0usize, index)) { declarations[0].functions[index].result = DataType.Scalar(Scalar.I32) }
         let function = read declarations[0].functions[index]
         if function.error.is_present() {
             throw CheckError(CheckPhase.Effects, node(parsed, function.declaration).span,

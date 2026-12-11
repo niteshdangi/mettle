@@ -239,8 +239,9 @@ pub parent fn run_doc(read args: env.ArgsOs): i32 throws io.Error {
             success(graph) => take graph,
             failure(error) => { return try report_package_error(error) }
         }
-        let library_dir = if let present(selected) = libraries { path.path_from_os_str(args[selected].as_os_str()) }
-            else { path.path_from_text("") }
+        let library_buf = if let present(selected) = libraries { path.path_from_os_str(args[selected].as_os_str()).to_path_buf() }
+            else { super.default_library_dir() }
+        let library_dir = library_buf.as_path()
         let present(loaded) = take try load_graph(graph, library_dir, true) else { return 1 }
         for owner in 0usize..loaded.sources.len() {
             if loaded.sources[owner].file != owner { continue }

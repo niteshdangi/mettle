@@ -878,8 +878,9 @@ pub parent fn run_test(read args: env.ArgsOs): i32 throws io.Error {
         io.eprint("mettle: error[package]: --entry, --no-default-features, --registry, --locked, --offline and --frozen need a package directory or package.mettle\n")
         return 2
     }
-    let library_dir = if let present(idx) = libraries { path.path_from_os_str(args[idx].as_os_str()) }
-        else { path.path_from_text("library") }
+    let library_buf = if let present(idx) = libraries { path.path_from_os_str(args[idx].as_os_str()).to_path_buf() }
+        else { super.default_library_dir() }
+    let library_dir = library_buf.as_path()
     let debug_assertions = debug.or(true)
     let entry_name = if let present(selected) = package.entry { args[selected].as_os_str().to_str().or_panic() } else { "main" }
     package.options.include_dev = true

@@ -944,6 +944,39 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
     }
 }
 
+// The result type a function without a declared result takes from its body, as the seed's
+// inferFunctionResult does: the body's value type, integer literals defaulting to i32. none
+// keeps the declared Unit (no value, or a value this native port cannot yet name).
+internal fn infer_body_result<region r>(read context: Context<region r>, root: NodeId, unsafe_context: bool): DataType? throws CheckError {
+    let parsed = read context.source.syntax
+    var first = root
+    while node(parsed, first).children.begin != node(parsed, first).children.end {
+        first = child(parsed, node(parsed, first), 0u32)
+    }
+    let begin = first.index as usize
+    let count = root.index as usize - begin + 1usize
+    var body = Body(begin, List<Fact?>(), IntegerTypes(List<IntegerType>()), List<Literal>(), List<NodeId>(),
+        List<(Span, ValueType)>(), List<Specialization>(), none, none,
+        none, Map<usize, usize>(),
+        Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
+        List<LoopScope>(), none, 0usize, false, unsafe_context, false,
+        LoanIndex.new(), none, Set<usize>(), none, Map<u32, List<usize>>(), Map<u32, MutArgument>(),
+        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), none, false, none, false)
+    body.expressions.reserve_exact(count)
+    for _ in 0usize..count { body.expressions.push(none) }
+    let present(value) = try expression(context, mut body, root, true, false, false, none) else { return none }
+    match value {
+        ValueType.Concrete(scalar) => if scalar.is(Scalar.Unit) { none } else { present(DataType.Scalar(scalar)) },
+        ValueType.Integer(_) => present(DataType.Scalar(body.integers.known(value).or(Scalar.I32))),
+        ValueType.Product(id) => present(DataType.Product(id)),
+        ValueType.Enumeration(id) => present(DataType.Enumeration(id)),
+        ValueType.Optional(payload) => present(DataType.Optional(payload)),
+        ValueType.Outcome(outcome) => present(DataType.Outcome(outcome)),
+        ValueType.Array(array) => present(DataType.Array(array)),
+        _ => none
+    }
+}
+
 internal fn check_body<region r>(read context: Context<region r>, root: NodeId, expected: ValueType,
     required_constant: bool, unsafe_context: bool, asynchronous: bool = false): CheckedDefinition throws CheckError {
     let parsed = read context.source.syntax
