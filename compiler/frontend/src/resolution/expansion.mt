@@ -6,7 +6,7 @@ import mettle_foundation.{ Phase, Span }
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
 import mettle_syntax.macros.{ Edit, Expansion, ExpansionError, Origin }
 import super.super.{ CheckError, CheckPhase, Declarations, MacroId, SourceFile, SourceModule, child, declared_module, implicit_module, imported_module, module_step, name, node, parent_scope, source_file, unsupported, inside_module }
-import super.derives.append_derives
+import super.derives.{ append_derives, append_member_extension }
 import super.imports.{ collect_scopes, macro_binding }
 import super.super.declaration.source_items.{ cfg_attribute, module_declarations }
 import super.super.assembly
@@ -311,6 +311,7 @@ pub fn expand_modules(read sources: List<SourceModule>, read mounts: List<Map<Li
             if declaration.offset != 0u32 {
                 try append_derives(source, scope.items, item, mut file_edits[scope.file], mut detail)
             }
+            append_member_extension(source, item, mut file_edits[scope.file])
             if item.kind.is(NodeKind.MacroInvocation) {
                 found.push(item)
             } else if item.kind.is(NodeKind.Extension) {

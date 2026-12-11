@@ -612,3 +612,69 @@ internal fn append_derives(read source: SourceFile, read items: List<ActiveItem>
         edits.push(generated_edit(Span(item.span.source, item.span.end, item.span.end), take bytes, mappings))
     }
 }
+
+// Methods written in a type's body belong to the type as if they were written in an `extend`
+// of it, as the seed's parser attaches them. Move them into a generated extension that keeps
+// their source positions, so the rest of the frontend only sees fields in type bodies.
+internal fn append_member_extension(read source: SourceFile, item: SyntaxNode, mut edits: List<Edit>): Unit {
+    if !item.kind.is(NodeKind.Product) { return }
+    let parsed = read source.syntax
+    var spelling = item.span
+    var generics: SyntaxNode? = none
+    var clause: SyntaxNode? = none
+    var members: SyntaxNode? = none
+    for pos in item.children.begin..item.children.end {
+        let part = node(parsed, parsed.children[pos as usize])
+        if part.kind.is(NodeKind.Name) { spelling = part.span }
+        else if part.kind.is(NodeKind.GenericParameters) { generics = present(part) }
+        else if part.kind.is(NodeKind.Constraints) { clause = present(part) }
+        else if part.kind.is(NodeKind.Members) { members = present(part) }
+    }
+    let present(body) = members else { return }
+    var methods = List<SyntaxNode>()
+    for pos in body.children.begin..body.children.end {
+        let member = node(parsed, parsed.children[pos as usize])
+        if member.kind.is(NodeKind.Function) { methods.push(member) }
+    }
+    if methods.is_empty() { return }
+    var generator = Generator(read source, spelling, false, List<u8>(), List<GeneratedText>())
+    generator.put(b"\nextend")
+    if let present(parameters) = generics {
+        generator.put(b"<")
+        for position in parameters.children.begin..parameters.children.end {
+            if position != parameters.children.begin { generator.put(b", ") }
+            let parameter = node(parsed, parsed.children[position as usize])
+            var end = node(parsed, child(parsed, parameter, 0u32)).span.end
+            for part_index in parameter.children.begin + 1u32..parameter.children.end {
+                let part = node(parsed, parsed.children[part_index as usize])
+                if part.kind.is(NodeKind.DefaultType) || part.kind.is(NodeKind.DefaultValue) { break }
+                end = part.span.end
+            }
+            generator.source_text(Span(parameter.span.source, parameter.span.begin, end))
+        }
+        generator.put(b">")
+    }
+    generator.put(b" ")
+    generator.target(generics)
+    if let present(constraints) = clause {
+        generator.put(b" ")
+        generator.source_text(constraints.span)
+    }
+    generator.put(b" {\n")
+    for method in methods.as_slice() {
+        let base = generator.bytes.len()
+        generator.source_text(method.span)
+        for index in method.tokens.begin..method.tokens.end {
+            let token = parsed.tokens[index as usize].span
+            if token.begin < method.span.begin || token.end > method.span.end { continue }
+            let begin = base + (token.begin - method.span.begin) as usize
+            generator.mapped.push(GeneratedText(begin, begin + (token.end - token.begin) as usize, token))
+        }
+        generator.put(b"\n")
+        edits.push(generated_edit(method.span, List<u8>(), List<GeneratedText>()))
+    }
+    generator.put(b"}\n")
+    let bytes = take generator.bytes
+    let mappings = take generator.mapped
+    edits.push(generated_edit(Span(item.span.source, item.span.end, item.span.end), bytes, mappings))
+}
