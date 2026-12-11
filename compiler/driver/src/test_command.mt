@@ -116,7 +116,7 @@ fn prepare_test_harness(mut loaded: PackageSources, debug_assertions: bool,
     let functions = match take capture prepare_test_functions(mut loaded.sources, 0usize) {
         success(entries) => take entries,
         failure(error) => {
-            if !quiet { let _ = try report_module_error(loaded, error.span.source as usize, error, "") }
+            if !quiet { let _ = try report_module_error(loaded, error.span.source as usize, error) }
             return none
         }
     }
@@ -153,7 +153,7 @@ fn prepare_test_harness(mut loaded: PackageSources, debug_assertions: bool,
     let items = match take capture active_items(bytes.as_slice(), syntax, loaded.root_features, debug_assertions) {
         success(items) => take items,
         failure(error) => {
-            if !quiet { let _ = try report_module_error(loaded, 0usize, error, "") }
+            if !quiet { let _ = try report_module_error(loaded, 0usize, error) }
             return none
         }
     }
@@ -173,11 +173,11 @@ fn prepare_test_harness(mut loaded: PackageSources, debug_assertions: bool,
     let end = loaded.paths[0usize].expansion.bytes.len() as u32
     loaded.paths[0usize].expansion.origins.push(Origin(cutoff, Span(0u32, end, end), none, false))
     if let failure(error) = capture refresh_inline_items(mut loaded.sources, 0usize, loaded.root_features, debug_assertions) {
-        if !quiet { let _ = try report_module_error(loaded, 0usize, error, "") }
+        if !quiet { let _ = try report_module_error(loaded, 0usize, error) }
         return none
     }
     if let failure(error) = take capture prepare_test_functions(mut loaded.sources, 0usize, present(cutoff as u32)) {
-        if !quiet { let _ = try report_module_error(loaded, error.span.source as usize, error, "") }
+        if !quiet { let _ = try report_module_error(loaded, error.span.source as usize, error) }
         return none
     }
     loaded.executable = true

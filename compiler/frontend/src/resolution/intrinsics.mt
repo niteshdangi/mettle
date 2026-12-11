@@ -82,27 +82,23 @@ fn core_ptr_fn<region r>(read context: Context<region r>, path: SyntaxNode, read
     unshadowed_core_module(context, context.owner.module_index, root)
 }
 
-// Built at each throw: one owned error moved on some paths confuses native ownership checks.
-fn invalid_atomic_initializer(span: Span): CheckError {
-    CheckError(CheckPhase.Feature, span, "native atomic static initialization requires AtomicPtr.new with a constant pointer or integer expression")
-}
-
 internal fn atomic_null_initializer<region r>(read context: Context<region r>, id: NodeId, expected: Scalar): Unit throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let item = node(parsed, ungroup(parsed, id))
-    if !item.kind.is(NodeKind.Call) { throw invalid_atomic_initializer(item.span) }
+    let invalid = CheckError(CheckPhase.Feature, item.span, "native atomic static initialization requires AtomicPtr.new with a constant pointer or integer expression")
+    if !item.kind.is(NodeKind.Call) { throw invalid }
     let callee = node(parsed, child(parsed, item, 0u32))
     let arguments = node(parsed, child(parsed, item, 1u32))
     if !callee.kind.is(NodeKind.Field) || arguments.children.end - arguments.children.begin != 1u32 ||
-        (try name(bytes, parsed, node(parsed, child(parsed, callee, 1u32)))).as_slice() != b"new" { throw invalid_atomic_initializer(item.span) }
+        (try name(bytes, parsed, node(parsed, child(parsed, callee, 1u32)))).as_slice() != b"new" { throw invalid }
     let owner = node(parsed, child(parsed, callee, 0u32))
     let pointee = if owner.kind.is(NodeKind.GenericApply) {
-        if (try atomic_path(context, node(parsed, child(parsed, owner, 0u32)), b"AtomicPtr")).is_none() { throw invalid_atomic_initializer(item.span) }
+        if (try atomic_path(context, node(parsed, child(parsed, owner, 0u32)), b"AtomicPtr")).is_none() { throw invalid }
         try atomic_scalar(bytes, parsed, node(parsed, child(parsed, owner, 1u32)))
     } else if (try atomic_path(context, owner, b"AtomicPtr")).is_present() {
         expected
-    } else { throw invalid_atomic_initializer(item.span) }
+    } else { throw invalid }
     if !pointee.is(expected) {
         throw CheckError(CheckPhase.Type, item.span, "atomic pointer initializer does not match the declared pointee")
     }
@@ -115,7 +111,7 @@ internal fn atomic_null_initializer<region r>(read context: Context<region r>, i
             let path = node(parsed, child(parsed, null, 0u32))
             let is_null = (try core_ptr_fn(context, path, b"null_mut")) || (try core_ptr_fn(context, path, b"null"))
             if is_null {
-                if args.children.end != args.children.begin { throw invalid_atomic_initializer(item.span) }
+                if args.children.end != args.children.begin { throw invalid }
                 let actual = try atomic_scalar(bytes, parsed, node(parsed, child(parsed, null, 1u32)))
                 if !actual.is(pointee) || !actual.is(expected) {
                     throw CheckError(CheckPhase.Type, arg.span, "atomic pointer initializer does not match the declared pointee")
@@ -124,7 +120,7 @@ internal fn atomic_null_initializer<region r>(read context: Context<region r>, i
             }
             let is_wp = (try core_ptr_fn(context, path, b"without_provenance_mut")) || (try core_ptr_fn(context, path, b"without_provenance"))
             if is_wp {
-                if args.children.end - args.children.begin != 1u32 { throw invalid_atomic_initializer(item.span) }
+                if args.children.end - args.children.begin != 1u32 { throw invalid }
                 let actual = try atomic_scalar(bytes, parsed, node(parsed, child(parsed, null, 1u32)))
                 if !actual.is(pointee) || !actual.is(expected) {
                     throw CheckError(CheckPhase.Type, arg.span, "atomic pointer initializer does not match the declared pointee")

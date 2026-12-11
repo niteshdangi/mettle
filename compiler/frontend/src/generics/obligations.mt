@@ -48,7 +48,7 @@ internal fn require_nominal_argument_bounds(read sources: List<SourceModule>, re
             _ => { throw unsupported(span) }
         }
         let contract = try nominal_bound(sources, declarations, module_mounts, libraries, scope, bound)
-        try declarations[contract.module_index].interfaces.require_instance(contract.index, target, Map<usize, Pointee>(), span, List<Pointee>())
+        try declarations[contract.module_index].interfaces.require_instance(contract.index, target, Map<usize, Pointee>(), span)
     }
 }
 

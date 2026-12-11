@@ -524,6 +524,10 @@ from static` results preserve static backing through calls and branch joins.
 An `if` or exhaustive `match` may shorten a static input to an anonymous Text
 loan when another branch supplies a loan; such a join cannot then be returned
 as static. Text supports byte length and emptiness but not indexing.
+`split_once` with a Text or `char`
+pattern lowers inline: each loop and join passes exactly the values live at
+that edge, and the results borrow the receiver. Iterating `split`, `lines` and
+`split_ascii_whitespace` results is not yet supported natively.
 Ordinary safe direct functions may declare trailing scalar, borrowed Text or
 readonly Copy product defaults. A Text default must have static backing.
 A Copy product default returning a fresh value is materialized in caller
@@ -536,8 +540,9 @@ declaration order with the values already computed. These calls use the
 ordinary verified IR call contract. A region-only binder may anchor a required
 readonly slice parameter; a default can read that slice without transferring
 its backing. Calls needing a default cannot share affine array temporaries
-between a helper and the target. Named arguments and defaults on methods,
-type-generic functions, or other parameter access modes remain unsupported.
+between a helper and the target. Inherent methods use the same path, including
+an owned `take` default such as an empty `List`. Defaults on type-generic
+functions remain unsupported.
 Unsafe default expressions, typed failure propagation from a default, and caller
 tracking remain unsupported. An otherwise supported direct throwing function
 evaluates its defaults before the call, whether the result is propagated or

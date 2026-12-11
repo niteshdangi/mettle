@@ -3106,12 +3106,13 @@ fn lower_text_split(mut builder: Builder, read checked: List<CheckedModule>, kin
         try lower_byte_view_op(mut builder, hay_c, pat_b_c, 3u8, none, span)
         let idx_opt = try builder.pop_value(span)
         let res_ty = DataType.Optional(CopyPayload.Product(tuple_id))
-        let done = builder.continuation(present(res_ty), span)
         let matched = builder.continuation(present(DataType.Scalar(Scalar.Usize)), span)
         let missed = builder.continuation(none, span)
         let e_hit = builder.edge(matched)
         let e_miss = builder.edge(missed)
         builder.values.truncate(base_vals)
+        // Both arms consume the haystack, pattern and length before joining.
+        let done = builder.continuation(present(res_ty), span)
         builder.close(Terminator.SwitchOptional(CopyPayload.Scalar(Scalar.Usize), idx_opt.slot, take e_hit, take e_miss))
         builder.enter(missed)
         let _ = try builder.pop_value(span)
@@ -5776,9 +5777,10 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
         builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, fi_j.slot, fi_plen.slot), Scalar.Bool, span)
         let fi_more = try builder.pop_value(span)
         let fi_byte = builder.continuation(none, span)
-        let fwd_adv = builder.continuation(none, span)
         let g_fib = builder.edge(fi_byte)
+        // Advancing past a full match drops the inner index before re-entering the header.
         builder.values.truncate(base_vals + 5usize)
+        let fwd_adv = builder.continuation(none, span)
         let go_fadv = builder.edge(fwd_adv)
         let fi_j_slot = fi_j.slot
         let fi_j2 = fi_j
@@ -5848,9 +5850,9 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
         builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, bi_j.slot, bi_plen.slot), Scalar.Bool, span)
         let bi_more = try builder.pop_value(span)
         let bi_byte = builder.continuation(none, span)
-        let bwd_adv = builder.continuation(none, span)
         let g_bib = builder.edge(bi_byte)
         builder.values.truncate(base_vals + 6usize)
+        let bwd_adv = builder.continuation(none, span)
         let go_badv = builder.edge(bwd_adv)
         let bi_j_slot = bi_j.slot
         let bi_j2 = bi_j

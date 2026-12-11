@@ -1045,7 +1045,7 @@ internal fn register_generic_implementations(read sources: List<SourceModule>, m
                         }
                         if let success(req_iface) = capture nominal_bound(sources, declarations, module_mounts, libraries, ext_owner, bhead) {
                             if let failure(_) = capture declarations[req_iface.module_index].interfaces.require_instance(
-                                req_iface.index, sub_target, Map<usize, Pointee>(), bnode.span, List<Pointee>()) {
+                                req_iface.index, sub_target, Map<usize, Pointee>(), bnode.span) {
                                 bounds_satisfied = false
                                 break
                             }

@@ -247,11 +247,11 @@ fn check_loaded(read loaded: PackageSources, executable: bool): i32 throws io.Er
 
 fn report_compile_error(read loaded: PackageSources, error: CompileError): i32 throws io.Error {
     match error {
-        CompileError.Check(error) => try report_module_error(loaded, error.span.source as usize, error, ""),
+        CompileError.Check(error) => try report_module_error(loaded, error.span.source as usize, error),
         CompileError.Lower(LoweringError.Unsupported(span)) => try report_module_error(loaded, span.source as usize,
-            CheckError(CheckPhase.Feature, span, "native lowering does not support this construct yet"), ""),
+            CheckError(CheckPhase.Feature, span, "native lowering does not support this construct yet")),
         CompileError.Lower(LoweringError.Invalid(error)) => {
-            let _ = try report_module_error(loaded, error.span.source as usize, CheckError(CheckPhase.Feature, error.span, "internal compiler error: invalid IR"), "")
+            let _ = try report_module_error(loaded, error.span.source as usize, CheckError(CheckPhase.Feature, error.span, "internal compiler error: invalid IR"))
             let source = error.span.source
             let begin = error.span.begin
             let end = error.span.end
@@ -260,7 +260,7 @@ fn report_compile_error(read loaded: PackageSources, error: CompileError): i32 t
             1
         },
         CompileError.Lower(LoweringError.Inconsistent(span)) => {
-            let _ = try report_module_error(loaded, span.source as usize, CheckError(CheckPhase.Feature, span, "internal compiler error: inconsistent lowering facts"), "")
+            let _ = try report_module_error(loaded, span.source as usize, CheckError(CheckPhase.Feature, span, "internal compiler error: inconsistent lowering facts"))
             let source = span.source
             let begin = span.begin
             let end = span.end

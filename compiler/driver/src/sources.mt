@@ -35,6 +35,8 @@ fn load_module(read source: path.Path, index: usize, package_index: usize, paren
     let items = match take capture active_items(bytes.as_slice(), parsed, features, debug_assertions) {
         success(items) => take items,
         failure(error) => {
+            // Native lowering cannot yet fill default arguments of generic callees
+            // (report_check_error is generic over PathInput), so pass the detail.
             let _ = try report_check_error(source, bytes.as_slice(), error, no_origins.as_slice(), "")
             return none
         }
@@ -173,14 +175,14 @@ fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit
         let declarations = match take capture module_declarations(loaded.sources, owner) {
             success(declarations) => take declarations,
             failure(error) => {
-                let _ = try report_module_error(loaded, owner, error, "")
+                let _ = try report_module_error(loaded, owner, error)
                 return false
             }
         }
         for declaration in take declarations {
             if loaded.sources[owner].modules.contains_key(declaration.name) {
                 let _ = try report_module_error(loaded, owner,
-                    CheckError(CheckPhase.Name, declaration.span, "duplicate module"), "")
+                    CheckError(CheckPhase.Name, declaration.span, "duplicate module"))
                 return false
             }
             let directory = loaded.paths[owner].children.join(path.path_buf_from_bytes(declaration.name.as_slice()))
@@ -191,7 +193,7 @@ fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit
                 let items = match take capture active_items(source.bytes.as_slice(), source.syntax, features, debug_assertions, present(body)) {
                     success(items) => take items,
                     failure(error) => {
-                        let _ = try report_module_error(loaded, owner, error, "")
+                        let _ = try report_module_error(loaded, owner, error)
                         return false
                     }
                 }
@@ -210,13 +212,13 @@ fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit
                 let reason = if flat_exists { "external module matches both source paths" }
                     else { "external module source file does not exist" }
                 let _ = try report_module_error(loaded, owner,
-                    CheckError(CheckPhase.Name, declaration.span, reason), "")
+                    CheckError(CheckPhase.Name, declaration.span, reason))
                 return false
             }
             let source = try fs.canonicalize(if flat_exists { flat.as_path() } else { nested.as_path() })
             if seen.insert(source.to_path_buf(), ()).is_present() {
                 let _ = try report_module_error(loaded, owner,
-                    CheckError(CheckPhase.Name, declaration.span, "source file has more than one module identity"), "")
+                    CheckError(CheckPhase.Name, declaration.span, "source file has more than one module identity"))
                 return false
             }
             let present((module_source, expansion)) = try load_module(source.as_path(), index, package_index, present(owner), features, debug_assertions) else { return false }
@@ -238,7 +240,7 @@ fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit
             if !flat_exists && !nested_exists { continue }
             if flat_exists && nested_exists {
                 let _ = try report_module_error(loaded, target_owner,
-                    CheckError(CheckPhase.Name, candidate_span, "external module matches both source paths"), "")
+                    CheckError(CheckPhase.Name, candidate_span, "external module matches both source paths"))
                 return false
             }
             let source = try fs.canonicalize(if flat_exists { flat.as_path() } else { nested.as_path() })
@@ -269,7 +271,7 @@ fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit
                 let library_package = first_library + root as usize
                 if package_index >= first_library && library_package > package_index {
                     let _ = try report_module_error(loaded, owner,
-                        CheckError(CheckPhase.Name, span, "native library dependency must follow core <- alloc <- std"), "")
+                        CheckError(CheckPhase.Name, span, "native library dependency must follow core <- alloc <- std"))
                     return false
                 }
                 if loaded.libraries.contains_key(spelling) { continue }
@@ -277,13 +279,13 @@ fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit
                 let entry = directory.join("module.mt")
                 if !try regular_source(entry.as_path()) {
                     let _ = try report_module_error(loaded, owner,
-                        CheckError(CheckPhase.Name, span, "native library root requires NAME/module.mt in --library-dir"), "")
+                        CheckError(CheckPhase.Name, span, "native library root requires NAME/module.mt in --library-dir"))
                     return false
                 }
                 let canonical = try fs.canonicalize(entry.as_path())
                 if seen.insert(canonical.to_path_buf(), ()).is_present() {
                     let _ = try report_module_error(loaded, owner,
-                        CheckError(CheckPhase.Name, span, "source file has more than one module identity"), "")
+                        CheckError(CheckPhase.Name, span, "source file has more than one module identity"))
                     return false
                 }
                 let index = loaded.sources.len()
@@ -350,7 +352,7 @@ fn expand_loaded(mut loaded: PackageSources, read packages: [ResolvedPackage],
         loaded.paths[current].expansion = MacroSource(take previous_bytes, take expansion.origins)
         if current == 0usize && harness_build { loaded.root_assemblies = take expansion.assemblies }
         if let failure(error) = capture refresh_inline_items(mut loaded.sources, current, features, debug_assertions) {
-            let _ = try report_module_error(loaded, current, error, "")
+            let _ = try report_module_error(loaded, current, error)
             return false
         }
     }

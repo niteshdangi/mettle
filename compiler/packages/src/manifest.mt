@@ -426,10 +426,7 @@ fn feature_actions(read data: Data, read dependencies: List<Dependency>,
                 if !has_optional {
                     throw DataError(node.key_span, format(f"feature '{name}': '{text}' must name an optional dependency"))
                 }
-            // Cut by index: the native compiler does not yet lower `split_once`.
-            } else if let present(slash) = text.find_byte(b'/') {
-                let target = text.split_at(slash).0
-                let requested = text.split_at(slash + 1usize).1
+            } else if let present((target, requested)) = text.split_once("/") {
                 var found = false
                 if let present(dep) = normal_indices.get(target) {
                     found = true

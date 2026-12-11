@@ -998,7 +998,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                     }
                 } else {
                     match capture declarations[parent.module_index].interfaces.require_instance(parent.index, implementation.target,
-                        Map<usize, Pointee>(), implementation.span, List<Pointee>()) {
+                        Map<usize, Pointee>(), implementation.span) {
                         success(_) => {},
                         failure(error) => { throw error }
                     }
