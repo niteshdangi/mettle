@@ -104,6 +104,14 @@ member-call selectors, implementation method names, and bare interface heads tha
 do not overlap ordinary names in the expansion. Recursive calls can match new
 arguments; exceeding the macro recursion limit reports the active path at the
 original invocation. Expansion preserves token and invocation spans.
+Native `@derive` expands on active type and enum declarations and maps errors in
+generated field operations back to the field declaration. `Copy` uses the
+nominal copy modifier. Generated implementations use the normal interface
+checker. Concrete product `Clone` and `Default` work for supported field
+witnesses. Derived implementations that need compound type projections,
+generic witnesses, or unsupported enum operations are limited by those native
+features. User-code formatting through `BufferWriter` still requires native
+support for storing and returning a mutable slice view alongside other fields.
 A single matcher repetition can drive non-nested template repetitions. Its
 optional matcher suffix must start with a fixed token that cannot start another
 iteration or serve as the repetition separator.

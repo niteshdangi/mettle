@@ -6,6 +6,7 @@ import mettle_foundation.{ Phase, Span }
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
 import mettle_syntax.macros.{ Edit, Expansion, ExpansionError, Origin }
 import super.super.{ CheckError, CheckPhase, Declarations, MacroId, SourceFile, SourceModule, child, declared_module, implicit_module, imported_module, module_step, name, node, parent_scope, source_file, unsupported, inside_module }
+import super.derives.append_derives
 import super.imports.{ collect_scopes, macro_binding }
 import super.super.declaration.source_items.{ cfg_attribute, module_declarations }
 import super.super.assembly
@@ -293,6 +294,8 @@ pub fn expand_modules(read sources: List<SourceModule>, read mounts: List<Map<Li
     var calls = List<List<SyntaxNode>>()
     var local_macros_per_source = List<Map<List<u8>, List<LocalMacro>>>()
     var removed_defs_per_source = List<List<Span>>()
+    var file_edits = with_capacity<List<Edit>>(sources.len())
+    for _ in 0usize..sources.len() { file_edits.push(List<Edit>()) }
     var has_calls = false
     let no_features = List<String>()
     for index in 0usize..sources.len() {
@@ -305,6 +308,9 @@ pub fn expand_modules(read sources: List<SourceModule>, read mounts: List<Map<Li
             else { read no_features }
         for declaration in scope.items.as_slice() {
             let item = node(source.syntax, declaration.id)
+            if declaration.offset != 0u32 {
+                try append_derives(source, scope.items, item, mut file_edits[scope.file], mut detail)
+            }
             if item.kind.is(NodeKind.MacroInvocation) {
                 found.push(item)
             } else if item.kind.is(NodeKind.Extension) {
@@ -320,18 +326,17 @@ pub fn expand_modules(read sources: List<SourceModule>, read mounts: List<Map<Li
         local_macros_per_source.push(take local_macros)
         removed_defs_per_source.push(take removed_defs)
     }
+    for edits in file_edits.as_slice() { has_calls = has_calls || !edits.is_empty() }
     var expansions = List<(Expansion, List<(u32, usize)>)?>()
     if !has_calls {
         for _ in 0usize..sources.len() { expansions.push(none) }
         return expansions
     }
     let (scopes, _) = try collect_scopes(sources, mounts, libraries, true)
-    var file_edits = with_capacity<List<Edit>>(sources.len())
     var file_assembly = with_capacity<List<Span>>(sources.len())
     var item_macros = Map<usize, Map<List<u8>, NodeId>>()
     let no_macros = Map<List<u8>, NodeId>()
     for _ in 0usize..sources.len() {
-        file_edits.push(List<Edit>())
         file_assembly.push(List<Span>())
     }
     for index in 0usize..sources.len() {

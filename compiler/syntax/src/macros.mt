@@ -72,7 +72,30 @@ copy type Follower { text: Span?; variable: bool }
 
 copy enum PieceOrigin { Template, Argument, Forwarded }
 type Piece { bytes: List<u8>; span: Span; origin: PieceOrigin; reference: bool }
-pub type Edit { span: Span; tokens: List<Piece>; item: bool }
+pub type Edit { span: Span; tokens: List<Piece>; item: bool; generated: bool }
+pub copy type GeneratedText { pub begin: usize; pub end: usize; pub source: Span }
+
+// Generated syntax is already laid out. Keep its whitespace and source mappings.
+pub fn generated_edit(site: Span, take bytes: List<u8>, read mappings: List<GeneratedText>): Edit {
+    var pieces = List<Piece>()
+    var position = 0usize
+    var origin = Span(site.source, site.begin, site.begin)
+    for mapping in mappings.as_slice() {
+        if position < mapping.begin {
+            pieces.push(Piece(read bytes.as_slice()[position..mapping.begin].to_vec(), origin, PieceOrigin.Template, false))
+        }
+        let span = Span(mapping.source.source, mapping.source.begin, mapping.source.begin)
+        if mapping.begin == mapping.end { origin = span }
+        else {
+            pieces.push(Piece(read bytes.as_slice()[mapping.begin..mapping.end].to_vec(), span, PieceOrigin.Template, false))
+        }
+        position = mapping.end
+    }
+    if position < bytes.len() {
+        pieces.push(Piece(read bytes.as_slice()[position..bytes.len()].to_vec(), origin, PieceOrigin.Template, false))
+    }
+    Edit(site, take pieces, true, true)
+}
 copy enum NameRole { Other, BareType, CallReceiver, ProjectionReceiver, IntegerConstantReceiver, Interface, Member }
 copy type NameUses { fixed: bool; captured: bool; fixed_other: bool; captured_other: bool; forwarded_interface: bool }
 
@@ -968,7 +991,7 @@ extend<region r> ItemScope<region r> {
             if index >= skip_until { output.push(take piece) }
             index += 1usize
         }
-        Edit(edit.span, take output, true)
+        Edit(edit.span, take output, true, false)
     }
 }
 
@@ -1192,7 +1215,7 @@ fn materialize(read definition: [u8], read definition_syntax: Parsed, declaratio
             let field = if let Substitution.Trivia(_) = nodes[rule.output.root_end - 1usize] { last - 1usize } else { last }
             output.pieces[field].reference = true
         }
-        return Edit(site, take output.pieces, item)
+        return Edit(site, take output.pieces, item, false)
     }
     throw ExpansionError(site, ExpansionFault.NoMatch)
 }
@@ -1286,10 +1309,14 @@ extend Expansion {
     mut fn write_edit(read edit: Edit): Unit throws ExpansionError {
         if !edit.item { try self.group(b'(', edit.span) }
         for token in edit.tokens.as_slice() {
-            try self.append(token.bytes.as_slice(), token.span, present(edit.span), token.reference)
-            try self.group(b' ', edit.span)
+            if edit.generated {
+                try self.append(token.bytes.as_slice(), token.span, none, false)
+            } else {
+                try self.append(token.bytes.as_slice(), token.span, present(edit.span), token.reference)
+                try self.group(b' ', edit.span)
+            }
         }
-        try self.group(if edit.item { b'\n' } else { b')' }, edit.span)
+        if !edit.generated { try self.group(if edit.item { b'\n' } else { b')' }, edit.span) }
     }
 
     mut fn append(read text: [u8], span: Span, invocation: Span?, reference: bool): Unit throws ExpansionError {

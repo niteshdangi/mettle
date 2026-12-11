@@ -23,6 +23,10 @@ pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<S
             if !attribute.kind.is(NodeKind.Attribute) { break }
             let identifier = node(parsed, child(parsed, attribute, 0))
             let spelling = read bytes[identifier.span.begin as usize..identifier.span.end as usize]
+            if spelling == b"derive" {
+                offset += 1u32
+                continue
+            }
             if spelling == b"track_caller" {
                 if tracking.is_none() { tracking = present(attribute.span) }
                 offset += 1u32
@@ -327,6 +331,18 @@ pub fn library_references(read source: SourceFile, read items: List<ActiveItem>)
     for declaration in items.as_slice() {
         let item = node(parsed, declaration.id)
         if item.kind.is(NodeKind.MacroDefinition) || item.kind.is(NodeKind.ModuleDeclaration) { continue }
+        let core_bit = 1u32 << (LibraryRoot.Core as u32)
+        if (seen & core_bit) == 0u32 {
+            for offset in 0u32..declaration.offset {
+                let attribute = node(parsed, child(parsed, item, offset))
+                let id = node(parsed, child(parsed, attribute, 0u32)).span
+                if read bytes[id.begin as usize..id.end as usize] == b"derive" {
+                    references.push((LibraryRoot.Core, id))
+                    seen |= core_bit
+                    break
+                }
+            }
+        }
         if item.kind.is(NodeKind.Import) {
             let first = node(parsed, child(parsed, item, declaration.offset))
             let offset = declaration.offset + if first.kind.is(NodeKind.Visibility) { 1u32 } else { 0u32 }

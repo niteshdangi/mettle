@@ -1158,8 +1158,10 @@ extend Table {
             !definition.abstract_methods.contains_key(method) {
             throw CheckError(CheckPhase.Name, span, "method is not declared by this interface")
         }
-        let index = try definition.selected(key, span)
-        let present(function) = self.witness_method(index, method) else { throw unsupported(span) }
+        let success(instance) = capture definition.selected(key, span) else {
+            throw CheckError(CheckPhase.Type, span, "unsatisfied interface obligation: type does not implement this interface")
+        }
+        let present(function) = self.witness_method(instance, method) else { throw unsupported(span) }
         function
     }
 

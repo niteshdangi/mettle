@@ -1,0 +1,614 @@
+import alloc.hash_map.Set
+import alloc.string.{ String, from_utf8_lossy }
+import alloc.vec.List
+import core.text.Text
+import mettle_foundation.Span
+import mettle_syntax.{ Kind, NodeKind, Parsed, SyntaxNode, Token }
+import mettle_syntax.macros.{ Edit, GeneratedText, generated_edit }
+import super.super.{ ActiveItem, CheckError, CheckPhase, SourceFile, child, node }
+
+copy enum Derive { Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default }
+
+extend Derive {
+    fn path(): read Text from static {
+        match self {
+            Derive.Clone => "core.clone.Clone",
+            Derive.Copy => "core.marker.Copy",
+            Derive.Debug => "core.fmt.Debug",
+            Derive.PartialEq => "core.cmp.PartialEq",
+            Derive.Eq => "core.cmp.Eq",
+            Derive.PartialOrd => "core.cmp.PartialOrd",
+            Derive.Ord => "core.cmp.Ord",
+            Derive.Hash => "core.hash.Hash",
+            Derive.Default => "core.default.Default"
+        }
+    }
+}
+
+fn token_text(read source: SourceFile, span: Span): read [u8] from source {
+    read source.bytes.as_slice()[span.begin as usize..span.end as usize]
+}
+
+fn next_token(read parsed: Parsed, mut position: u32, end: u32): Token? {
+    while position < end {
+        let token = parsed.tokens[position as usize]
+        position += 1u32
+        if !token.kind.is(Kind.Space) && !token.kind.is(Kind.Newline) && !token.kind.is(Kind.Comment) {
+            return present(token)
+        }
+    }
+    none
+}
+
+copy type Request { derive: Derive; span: Span }
+
+fn requests(read source: SourceFile, attribute: SyntaxNode, mut seen: Set<u32>,
+    mut detail: String): List<Request> throws CheckError {
+    let parsed = read source.syntax
+    let count = attribute.children.end - attribute.children.begin
+    if count < 2u32 {
+        throw CheckError(CheckPhase.Attribute, attribute.span, "derive requires a parenthesized list of interfaces")
+    }
+    let tree = node(parsed, child(parsed, attribute, count - 1u32))
+    if !tree.kind.is(NodeKind.TokenTree) {
+        throw CheckError(CheckPhase.Attribute, attribute.span, "derive requires a parenthesized list of interfaces")
+    }
+    var position = tree.tokens.begin + 1u32
+    let end = tree.tokens.end - 1u32
+    var result = List<Request>()
+    var current = next_token(parsed, mut position, end)
+    while let present(first) = current {
+        var part = first
+        var path = List<u8>()
+        loop {
+            if !part.kind.is(Kind.Word) {
+                throw CheckError(CheckPhase.Attribute, part.span, "expected an interface name in derive(...)")
+            }
+            path.extend_from_slice(token_text(source, part.span))
+            current = next_token(parsed, mut position, end)
+            if let present(dot) = current, token_text(source, dot.span) == b"." {
+                path.push(b'.')
+                let present(next) = next_token(parsed, mut position, end) else {
+                    throw CheckError(CheckPhase.Attribute, dot.span, "expected an interface name in derive(...)")
+                }
+                part = next
+            } else { break }
+        }
+        let span = Span(first.span.source, first.span.begin, part.span.end)
+        let spelling = token_text(source, part.span)
+        let derive = if spelling == b"Clone" { present(Derive.Clone) }
+            else if spelling == b"Copy" { present(Derive.Copy) }
+            else if spelling == b"Debug" { present(Derive.Debug) }
+            else if spelling == b"PartialEq" { present(Derive.PartialEq) }
+            else if spelling == b"Eq" { present(Derive.Eq) }
+            else if spelling == b"PartialOrd" { present(Derive.PartialOrd) }
+            else if spelling == b"Ord" { present(Derive.Ord) }
+            else if spelling == b"Hash" { present(Derive.Hash) }
+            else if spelling == b"Default" { present(Derive.Default) }
+            else { none }
+        if let present(trait_kind) = derive,
+            (path.as_slice() == spelling || path.as_slice() == trait_kind.path().as_bytes()) {
+            if !seen.insert(trait_kind as u32) {
+                detail.push_str("'")
+                detail.push_str(from_utf8_lossy(spelling).as_text())
+                detail.push_str("' is already derived on this type")
+                throw CheckError(CheckPhase.Attribute, span, "")
+            }
+            result.push(Request(trait_kind, span))
+        } else {
+            detail.push_str("unknown derive '")
+            detail.push_str(from_utf8_lossy(path.as_slice()).as_text())
+            detail.push_str("'; derivable interfaces are Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash and Default")
+            throw CheckError(CheckPhase.Attribute, span, "")
+        }
+        if let present(separator) = current {
+            if token_text(source, separator.span) != b"," {
+                throw CheckError(CheckPhase.Attribute, separator.span, "expected ',' between derive names")
+            }
+            current = next_token(parsed, mut position, end)
+        }
+    }
+    if result.is_empty() {
+        throw CheckError(CheckPhase.Attribute, attribute.span, "derive requires a parenthesized list of interfaces")
+    }
+    result
+}
+
+copy type Field { spelling: Span; annotation: SyntaxNode; span: Span }
+type Shape { spelling: Span; fields: List<Field>; positional: bool }
+
+fn named_fields(read parsed: Parsed, members: SyntaxNode): List<Field> {
+    var fields = List<Field>()
+    for position in members.children.begin..members.children.end {
+        let field = node(parsed, parsed.children[position as usize])
+        if !field.kind.is(NodeKind.FieldDeclaration) { continue }
+        let count = field.children.end - field.children.begin
+        let spelling = node(parsed, child(parsed, field, count - 2u32)).span
+        let annotation = node(parsed, child(parsed, field, count - 1u32))
+        fields.push(Field(spelling, annotation, field.span))
+    }
+    fields
+}
+
+fn shapes(read parsed: Parsed, item: SyntaxNode, spelling: Span): List<Shape> {
+    var result = List<Shape>()
+    if item.kind.is(NodeKind.Product) {
+        let members = node(parsed, child(parsed, item, item.children.end - item.children.begin - 1u32))
+        result.push(Shape(spelling, named_fields(parsed, members), false))
+        return result
+    }
+    for position in item.children.begin..item.children.end {
+        let variant = node(parsed, parsed.children[position as usize])
+        if !variant.kind.is(NodeKind.VariantDeclaration) { continue }
+        var variant_name = variant.span
+        var fields = List<Field>()
+        var positional = false
+        for index in variant.children.begin..variant.children.end {
+            let part = node(parsed, parsed.children[index as usize])
+            if part.kind.is(NodeKind.Name) { variant_name = part.span }
+            else if part.kind.is(NodeKind.Members) { fields = named_fields(parsed, part) }
+            else if !part.kind.is(NodeKind.Attribute) && !part.kind.is(NodeKind.DefaultValue) {
+                positional = true
+                fields.push(Field(part.span, part, part.span))
+            }
+        }
+        result.push(Shape(variant_name, take fields, positional))
+    }
+    result
+}
+
+fn push_number(mut bytes: List<u8>, value: usize): Unit {
+    if value >= 10usize { push_number(mut bytes, value / 10usize) }
+    bytes.push(b'0' + (value % 10usize) as u8)
+}
+
+type Generator<region r> {
+    source: read SourceFile from r
+    product: Span
+    enumeration: bool
+    bytes: List<u8>
+    mapped: List<GeneratedText>
+}
+
+extend<region r> Generator<region r> {
+    mut fn put(read bytes: [u8]): Unit { self.bytes.extend_from_slice(bytes) }
+    mut fn source_text(span: Span): Unit { self.put(token_text(self.source, span)) }
+
+    mut fn map_field(begin: usize, span: Span): Unit {
+        self.mapped.push(GeneratedText(begin, self.bytes.len(), span))
+    }
+
+    mut fn constructor(read shape: Shape): Unit {
+        self.source_text(self.product)
+        if self.enumeration { self.put(b"."); self.source_text(shape.spelling) }
+    }
+
+    mut fn access(read shape: Shape, field: Field, i: usize, left: bool): Unit {
+        if self.enumeration {
+            self.put(if left { b"__l" } else { b"__r" })
+            push_number(mut self.bytes, i)
+        } else {
+            self.put(if left { b"self." } else { b"other." })
+            self.source_text(field.spelling)
+        }
+    }
+
+    mut fn pattern(read shape: Shape, left: bool, index_only: bool): Unit {
+        self.constructor(shape)
+        if shape.fields.is_empty() { return }
+        if index_only && !shape.positional { self.put(b" { .. }"); return }
+        self.put(if shape.positional { b"(" } else { b" { " })
+        for i in 0usize..shape.fields.len() {
+            if i != 0usize { self.put(b", ") }
+            if !shape.positional {
+                self.source_text(shape.fields[i].spelling)
+                self.put(b": ")
+            }
+            if index_only { self.put(b"_") }
+            else { self.access(shape, shape.fields[i], i, left) }
+        }
+        self.put(if shape.positional { b")" } else { b" }" })
+    }
+
+    mut fn call(read shape: Shape, i: usize, trait_kind: Derive): Unit {
+        let field = shape.fields[i]
+        let begin = self.bytes.len()
+        let group = !field.annotation.kind.is(NodeKind.TypeName) &&
+            !field.annotation.kind.is(NodeKind.TypeApply) && !field.annotation.kind.is(NodeKind.TypeArray) &&
+            !field.annotation.kind.is(NodeKind.TypeSlice) && !field.annotation.kind.is(NodeKind.TypeTuple) &&
+            !field.annotation.kind.is(NodeKind.TypeGroup)
+        if group { self.put(b"(") }
+        self.source_text(field.annotation.span)
+        if group { self.put(b")") }
+        self.put(b".(")
+        self.put(trait_kind.path().as_bytes())
+        if trait_kind as u32 == Derive.PartialEq as u32 || trait_kind as u32 == Derive.PartialOrd as u32 {
+            self.put(b"<"); self.source_text(field.annotation.span); self.put(b">")
+        }
+        self.put(match trait_kind {
+            Derive.Clone => b").clone(", Derive.Default => b").default(", Derive.Debug => b").fmt(",
+            Derive.Hash => b").hash(", Derive.PartialEq => b").eq(", Derive.PartialOrd => b").partial_cmp(",
+            _ => b").cmp("
+        })
+        if trait_kind as u32 != Derive.Default as u32 { self.access(shape, field, i, true) }
+        match trait_kind {
+            Derive.PartialEq | Derive.PartialOrd | Derive.Ord => {
+                self.put(b", read "); self.access(shape, field, i, false)
+            },
+            Derive.Debug => { self.put(b", mut f") },
+            Derive.Hash => { self.put(b", mut state") },
+            _ => {}
+        }
+        self.put(b")")
+        self.map_field(begin, field.span)
+    }
+
+    mut fn construct(read shape: Shape, trait_kind: Derive): Unit {
+        self.constructor(shape)
+        if self.enumeration && shape.fields.is_empty() { return }
+        self.put(b"(")
+        for i in 0usize..shape.fields.len() {
+            if i != 0usize { self.put(b", ") }
+            self.call(shape, i, trait_kind)
+        }
+        self.put(b")")
+    }
+
+    mut fn ordering_equal(partial: bool): Unit {
+        if partial { self.put(b"present(") }
+        self.put(b"core.cmp.Ordering.Equal")
+        if partial { self.put(b")") }
+    }
+
+    mut fn compare(read shape: Shape, trait_kind: Derive): Unit {
+        let equality = trait_kind as u32 == Derive.PartialEq as u32
+        let partial = trait_kind as u32 == Derive.PartialOrd as u32
+        if shape.fields.is_empty() {
+            if equality { self.put(b"true") } else { self.ordering_equal(partial) }
+        }
+        for i in 0usize..shape.fields.len() {
+            if equality && i != 0usize { self.put(b" && ") }
+            let early = !equality && i + 1usize < shape.fields.len()
+            if early { self.put(b"let __comparison = ") }
+            self.call(shape, i, trait_kind)
+            if early {
+                self.put(b"\nmatch __comparison { ")
+                self.ordering_equal(partial)
+                self.put(b" => {}, _ => { return __comparison } }\n")
+            }
+        }
+    }
+
+    mut fn debug(read shape: Shape): Unit {
+        self.put(b"try f.write_str(\"")
+        self.display_name(shape.spelling)
+        self.put(b"\")\n")
+        if shape.fields.is_empty() { return }
+        self.put(if shape.positional { b"try f.debug_open(\"(\")\n" }
+            else { b"try f.debug_open(\" {\")\nif !f.options().alternate { try f.write_str(\" \") }\n" })
+        for i in 0usize..shape.fields.len() {
+            self.put(if i == 0usize { b"try f.debug_item_start(true)\n" } else { b"try f.debug_item_start(false)\n" })
+            if !shape.positional {
+                self.put(b"try f.write_str(\"")
+                self.display_name(shape.fields[i].spelling)
+                self.put(b": \")\n")
+            }
+            self.put(b"try ")
+            self.call(shape, i, Derive.Debug)
+            self.put(b"\ntry f.debug_item_end()\n")
+        }
+        self.put(if shape.positional { b"try f.debug_close(\")\", false)\n" }
+            else { b"if !f.options().alternate { try f.write_str(\" \") }\ntry f.debug_close(\"}\", false)\n" })
+    }
+
+    mut fn display_name(span: Span): Unit {
+        let spelling = token_text(self.source, span)
+        let quoted = !spelling.is_empty() && spelling[0usize] == b'`'
+        let begin = if quoted { 1usize } else { 0usize }
+        let end = if quoted { spelling.len() - 1usize } else { spelling.len() }
+        for i in begin..end {
+            let byte = spelling[i]
+            if byte == b'"' || byte == b'\\' { self.bytes.push(b'\\') }
+            self.bytes.push(byte)
+        }
+    }
+
+    mut fn body(read shape: Shape, i: usize, trait_kind: Derive): Unit {
+        match trait_kind {
+            Derive.Clone | Derive.Default => { self.construct(shape, trait_kind) },
+            Derive.PartialEq | Derive.PartialOrd | Derive.Ord => { self.compare(shape, trait_kind) },
+            Derive.Debug => { self.debug(shape) },
+            Derive.Hash => {
+                if self.enumeration {
+                    self.put(b"usize.(core.hash.Hash).hash(")
+                    push_number(mut self.bytes, i)
+                    self.put(b"usize, mut state)\n")
+                }
+                for index in 0usize..shape.fields.len() {
+                    self.call(shape, index, trait_kind)
+                    self.put(b"\n")
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+fn mentions(read source: SourceFile, read shape_list: List<Shape>, spelling: Span): bool {
+    let parameter = token_text(source, spelling)
+    for shape in shape_list.as_slice() {
+        for field in shape.fields.as_slice() {
+            for index in field.annotation.tokens.begin..field.annotation.tokens.end {
+                let token = source.syntax.tokens[index as usize]
+                if token.kind.is(Kind.Word) && token_text(source, token.span) == parameter { return true }
+            }
+        }
+    }
+    false
+}
+
+extend<region r> Generator<region r> {
+    mut fn target(generics: SyntaxNode?): Unit {
+        self.source_text(self.product)
+        if let present(parameters) = generics {
+            self.put(b"<")
+            let parsed = read self.source.syntax
+            for position in parameters.children.begin..parameters.children.end {
+                if position != parameters.children.begin { self.put(b", ") }
+                let parameter = node(parsed, parsed.children[position as usize])
+                let constant = if let present(index) = parameter.operation {
+                    let span = parsed.tokens[index as usize].span
+                    if token_text(self.source, span) == b"region" { self.put(b"region "); false }
+                    else { self.put(b"{"); true }
+                } else { false }
+                self.source_text(node(parsed, child(parsed, parameter, 0u32)).span)
+                if constant { self.put(b"}") }
+            }
+            self.put(b">")
+        }
+    }
+
+    mut fn header(generics: SyntaxNode?, constraints: SyntaxNode?, read shape_list: List<Shape>,
+        trait_kind: Derive): Unit {
+        self.put(b"\nextend")
+        if let present(parameters) = generics {
+            self.put(b"<")
+            let parsed = read self.source.syntax
+            for position in parameters.children.begin..parameters.children.end {
+                if position != parameters.children.begin { self.put(b", ") }
+                let parameter = node(parsed, parsed.children[position as usize])
+                let id = node(parsed, child(parsed, parameter, 0u32))
+                var end = id.span.end
+                var has_bound = false
+                for part_index in parameter.children.begin + 1u32..parameter.children.end {
+                    let part = node(parsed, parsed.children[part_index as usize])
+                    if part.kind.is(NodeKind.DefaultType) || part.kind.is(NodeKind.DefaultValue) { break }
+                    end = part.span.end
+                    has_bound = true
+                }
+                self.source_text(Span(parameter.span.source, parameter.span.begin, end))
+                if parameter.operation.is_none() && mentions(self.source, shape_list, id.span) {
+                    self.put(if has_bound { b" + " } else { b": " })
+                    self.put(trait_kind.path().as_bytes())
+                }
+            }
+            self.put(b">")
+        }
+        self.put(b" ")
+        self.target(generics)
+        self.put(b" implements ")
+        self.put(trait_kind.path().as_bytes())
+        if let present(clause) = constraints { self.put(b" "); self.source_text(clause.span) }
+        self.put(b" {\n")
+    }
+
+    mut fn hash_header(generics: SyntaxNode?): Unit {
+        var parameter = b"__H".to_vec()
+        if let present(parameters) = generics {
+            let parsed = read self.source.syntax
+            loop {
+                var collision = false
+                for index in parameters.children.begin..parameters.children.end {
+                    let item = node(parsed, parsed.children[index as usize])
+                    let id = node(parsed, child(parsed, item, 0u32))
+                    if token_text(self.source, id.span) == parameter.as_slice() { collision = true; break }
+                }
+                if !collision { break }
+                parameter.push(b'_')
+            }
+        }
+        self.put(b"fn hash<")
+        self.put(parameter.as_slice())
+        self.put(b": core.hash.Hasher>(mut state: ")
+        self.put(parameter.as_slice())
+        self.put(b"): Unit {\n")
+    }
+
+    mut fn variant_indices(read shape_list: List<Shape>, left: bool): Unit {
+        self.put(if left { b"let __li = match self {\n" } else { b"let __ri = match other {\n" })
+        for i in 0usize..shape_list.len() {
+            self.pattern(shape_list[i], left, true)
+            self.put(b" => ")
+            push_number(mut self.bytes, i)
+            self.put(b"usize,\n")
+        }
+        self.put(b"}\n")
+    }
+
+    mut fn method(generics: SyntaxNode?, read shape_list: List<Shape>, trait_kind: Derive): Unit {
+        let comparison = match trait_kind {
+            Derive.PartialEq | Derive.PartialOrd | Derive.Ord => true,
+            _ => false
+        }
+        let partial = trait_kind as u32 == Derive.PartialOrd as u32
+        let equality = trait_kind as u32 == Derive.PartialEq as u32
+        match trait_kind {
+            Derive.Clone | Derive.Default => {
+                self.put(if trait_kind as u32 == Derive.Clone as u32 { b"fn clone(): " } else { b"static fn default(): " })
+                self.target(generics)
+                self.put(b" {\n")
+            },
+            Derive.Debug => { self.put(b"fn fmt(mut f: core.fmt.Formatter): Unit throws core.fmt.Error {\n") },
+            Derive.Hash => { self.hash_header(generics) },
+            Derive.PartialEq | Derive.PartialOrd | Derive.Ord => {
+                self.put(if equality { b"fn eq(read other: " } else if partial { b"fn partial_cmp(read other: " }
+                    else { b"fn cmp(read other: " })
+                self.target(generics)
+                self.put(if equality { b"): bool {\n" }
+                    else if partial { b"): core.cmp.Ordering? {\n" }
+                    else { b"): core.cmp.Ordering {\n" })
+            },
+            _ => { return }
+        }
+        if !self.enumeration {
+            self.body(shape_list[0usize], 0usize, trait_kind)
+        } else {
+            if comparison && !equality && shape_list.len() > 1usize {
+                self.variant_indices(shape_list, true)
+                self.variant_indices(shape_list, false)
+                self.put(if partial { b"if __li != __ri { return usize.(core.cmp.PartialOrd<usize>).partial_cmp(__li, read __ri) }\n" }
+                    else { b"if __li != __ri { return usize.(core.cmp.Ord).cmp(__li, read __ri) }\n" })
+            }
+            self.put(b"match self {\n")
+            for i in 0usize..shape_list.len() {
+                let shape = read shape_list[i]
+                self.pattern(shape, true, false)
+                self.put(b" => {\n")
+                if comparison {
+                    self.put(b"match other {\n")
+                    self.pattern(shape, false, false)
+                    self.put(b" => {\n")
+                }
+                self.body(shape, i, trait_kind)
+                self.put(b"\n},\n")
+                if comparison {
+                    if shape_list.len() > 1usize {
+                        self.put(b"_ => { ")
+                        if equality { self.put(b"false") } else { self.ordering_equal(partial) }
+                        self.put(b" },\n")
+                    }
+                    self.put(b"}\n},\n")
+                }
+            }
+            self.put(b"}")
+        }
+        self.put(b"\n}\n")
+    }
+}
+
+fn has_constructor(read parsed: Parsed, item: SyntaxNode): bool {
+    let count = item.children.end - item.children.begin
+    if count == 0u32 { return false }
+    let members = node(parsed, child(parsed, item, count - 1u32))
+    if !members.kind.is(NodeKind.Members) { return false }
+    for i in members.children.begin..members.children.end {
+        if node(parsed, parsed.children[i as usize]).kind.is(NodeKind.Constructor) { return true }
+    }
+    false
+}
+
+fn extension_constructor(read source: SourceFile, read items: List<ActiveItem>, product: Span): bool {
+    let parsed = read source.syntax
+    for active in items.as_slice() {
+        let item = node(parsed, active.id)
+        if !item.kind.is(NodeKind.Extension) || !has_constructor(parsed, item) { continue }
+        var offset = active.offset
+        var target = node(parsed, child(parsed, item, offset))
+        if target.kind.is(NodeKind.GenericParameters) {
+            offset += 1u32
+            target = node(parsed, child(parsed, item, offset))
+        }
+        if target.kind.is(NodeKind.TypeApply) { target = node(parsed, child(parsed, target, 0u32)) }
+        if token_text(source, target.span) == token_text(source, product) { return true }
+    }
+    false
+}
+
+internal fn append_derives(read source: SourceFile, read items: List<ActiveItem>, item: SyntaxNode,
+    mut edits: List<Edit>, mut detail: String): Unit throws CheckError {
+    let parsed = read source.syntax
+    var offset = 0u32
+    var seen = Set<u32>()
+    var derives = List<Request>()
+    while offset < item.children.end - item.children.begin {
+        let attr = node(parsed, child(parsed, item, offset))
+        if !attr.kind.is(NodeKind.Attribute) { break }
+        offset += 1u32
+        let id = node(parsed, child(parsed, attr, 0u32))
+        if token_text(source, id.span) != b"derive" { continue }
+        if !item.kind.is(NodeKind.Product) && !item.kind.is(NodeKind.Enumeration) && !item.kind.is(NodeKind.Union) {
+            throw CheckError(CheckPhase.Attribute, attr.span, "derive applies to type and enum declarations")
+        }
+        for request in try requests(source, attr, mut seen, mut detail) { derives.push(request) }
+        edits.push(generated_edit(attr.span, List<u8>(), List<GeneratedText>()))
+    }
+    if derives.is_empty() { return }
+    var copy_token: Span? = none
+    var keyword = item.span
+    var spelling = item.span
+    var generics: SyntaxNode? = none
+    var clause: SyntaxNode? = none
+    for pos in item.children.begin + offset..item.children.end {
+        let part = node(parsed, parsed.children[pos as usize])
+        if part.kind.is(NodeKind.Name) { spelling = part.span }
+        else if part.kind.is(NodeKind.GenericParameters) { generics = present(part) }
+        else if part.kind.is(NodeKind.Constraints) { clause = present(part) }
+        else if part.kind.is(NodeKind.Modifier) && token_text(source, part.span) == b"copy" { copy_token = present(part.span) }
+    }
+    for pos in item.tokens.begin..item.tokens.end {
+        let token = parsed.tokens[pos as usize]
+        if token.span.begin >= spelling.begin { break }
+        let text = token_text(source, token.span)
+        if text == b"type" || text == b"enum" || text == b"union" { keyword = token.span }
+    }
+    let enumeration = item.kind.is(NodeKind.Enumeration)
+    let shape_list = shapes(parsed, item, spelling)
+    let has_init = has_constructor(parsed, item) || extension_constructor(source, items, spelling)
+    var bytes = List<u8>()
+    var mappings = List<GeneratedText>()
+    for request in derives.as_slice() {
+        let trait_kind = request.derive
+        if let Derive.Copy = trait_kind {
+            if copy_token.is_present() {
+                detail.push_str("'")
+                detail.push_str(from_utf8_lossy(token_text(source, spelling)).as_text())
+                detail.push_str("' is already a copy type")
+                throw CheckError(CheckPhase.Attribute, request.span, "")
+            }
+            edits.push(generated_edit(Span(keyword.source, keyword.begin, keyword.begin), b"copy ".to_vec(), List<GeneratedText>()))
+            continue
+        }
+        let reason = if enumeration && trait_kind as u32 == Derive.Default as u32 {
+            "is not implemented for enums; implement Default manually to choose the default variant"
+        } else if item.kind.is(NodeKind.Union) {
+            "is not implemented for unions"
+        } else if enumeration && shape_list.is_empty() {
+            "is not implemented for enums without variants"
+        } else if has_init {
+            "is not implemented for types with an init constructor"
+        } else { "" }
+        if !reason.is_empty() {
+            detail.push_str("derive(")
+            let full_path = trait_kind.path()
+            let qualified = full_path.as_bytes()
+            var start = 0usize
+            for index in 0usize..qualified.len() { if qualified[index] == b'.' { start = index + 1usize } }
+            detail.push_str(from_utf8_lossy(read qualified[start..qualified.len()]).as_text())
+            detail.push_str(") ")
+            detail.push_str(reason)
+            throw CheckError(CheckPhase.Feature, request.span, "")
+        }
+        var generator = Generator(read source, spelling, enumeration, take bytes, take mappings)
+        let begin = generator.bytes.len()
+        let first_mapping = generator.mapped.len()
+        generator.header(generics, clause, shape_list, trait_kind)
+        generator.method(generics, shape_list, trait_kind)
+        generator.put(b"}\n")
+        generator.mapped.insert(first_mapping, GeneratedText(begin, begin, request.span))
+        bytes = take generator.bytes
+        mappings = take generator.mapped
+    }
+    if !bytes.is_empty() {
+        edits.push(generated_edit(Span(item.span.source, item.span.end, item.span.end), take bytes, mappings))
+    }
+}
