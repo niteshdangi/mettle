@@ -185,10 +185,10 @@ extend<region r> Generator<region r> {
 
     mut fn access(read shape: Shape, field: Field, i: usize, left: bool): Unit {
         if self.enumeration {
-            self.put(if left { b"__l" } else { b"__r" })
+            if left { self.put(b"__l") } else { self.put(b"__r") }
             push_number(mut self.bytes, i)
         } else {
-            self.put(if left { b"self." } else { b"other." })
+            if left { self.put(b"self.") } else { self.put(b"other.") }
             self.source_text(field.spelling)
         }
     }
@@ -197,7 +197,7 @@ extend<region r> Generator<region r> {
         self.constructor(shape)
         if shape.fields.is_empty() { return }
         if index_only && !shape.positional { self.put(b" { .. }"); return }
-        self.put(if shape.positional { b"(" } else { b" { " })
+        if shape.positional { self.put(b"(") } else { self.put(b" { ") }
         for i in 0usize..shape.fields.len() {
             if i != 0usize { self.put(b", ") }
             if !shape.positional {
@@ -207,7 +207,7 @@ extend<region r> Generator<region r> {
             if index_only { self.put(b"_") }
             else { self.access(shape, shape.fields[i], i, left) }
         }
-        self.put(if shape.positional { b")" } else { b" }" })
+        if shape.positional { self.put(b")") } else { self.put(b" }") }
     }
 
     mut fn call(read shape: Shape, i: usize, trait_kind: Derive): Unit {
@@ -225,11 +225,11 @@ extend<region r> Generator<region r> {
         if trait_kind as u32 == Derive.PartialEq as u32 || trait_kind as u32 == Derive.PartialOrd as u32 {
             self.put(b"<"); self.source_text(field.annotation.span); self.put(b">")
         }
-        self.put(match trait_kind {
-            Derive.Clone => b").clone(", Derive.Default => b").default(", Derive.Debug => b").fmt(",
-            Derive.Hash => b").hash(", Derive.PartialEq => b").eq(", Derive.PartialOrd => b").partial_cmp(",
-            _ => b").cmp("
-        })
+        match trait_kind {
+            Derive.Clone => self.put(b").clone("), Derive.Default => self.put(b").default("), Derive.Debug => self.put(b").fmt("),
+            Derive.Hash => self.put(b").hash("), Derive.PartialEq => self.put(b").eq("), Derive.PartialOrd => self.put(b").partial_cmp("),
+            _ => self.put(b").cmp(")
+        }
         if trait_kind as u32 != Derive.Default as u32 { self.access(shape, field, i, true) }
         match trait_kind {
             Derive.PartialEq | Derive.PartialOrd | Derive.Ord => {
@@ -284,10 +284,10 @@ extend<region r> Generator<region r> {
         self.display_name(shape.spelling)
         self.put(b"\")\n")
         if shape.fields.is_empty() { return }
-        self.put(if shape.positional { b"try f.debug_open(\"(\")\n" }
-            else { b"try f.debug_open(\" {\")\nif !f.options().alternate { try f.write_str(\" \") }\n" })
+        if shape.positional { self.put(b"try f.debug_open(\"(\")\n") }
+            else { self.put(b"try f.debug_open(\" {\")\nif !f.options().alternate { try f.write_str(\" \") }\n") }
         for i in 0usize..shape.fields.len() {
-            self.put(if i == 0usize { b"try f.debug_item_start(true)\n" } else { b"try f.debug_item_start(false)\n" })
+            if i == 0usize { self.put(b"try f.debug_item_start(true)\n") } else { self.put(b"try f.debug_item_start(false)\n") }
             if !shape.positional {
                 self.put(b"try f.write_str(\"")
                 self.display_name(shape.fields[i].spelling)
@@ -297,8 +297,8 @@ extend<region r> Generator<region r> {
             self.call(shape, i, Derive.Debug)
             self.put(b"\ntry f.debug_item_end()\n")
         }
-        self.put(if shape.positional { b"try f.debug_close(\")\", false)\n" }
-            else { b"if !f.options().alternate { try f.write_str(\" \") }\ntry f.debug_close(\"}\", false)\n" })
+        if shape.positional { self.put(b"try f.debug_close(\")\", false)\n") }
+            else { self.put(b"if !f.options().alternate { try f.write_str(\" \") }\ntry f.debug_close(\"}\", false)\n") }
     }
 
     mut fn display_name(span: Span): Unit {
@@ -388,7 +388,7 @@ extend<region r> Generator<region r> {
                 }
                 self.source_text(Span(parameter.span.source, parameter.span.begin, end))
                 if parameter.operation.is_none() && mentions(self.source, shape_list, id.span) {
-                    self.put(if has_bound { b" + " } else { b": " })
+                    if has_bound { self.put(b" + ") } else { self.put(b": ") }
                     self.put(trait_kind.path().as_bytes())
                 }
             }
@@ -425,7 +425,7 @@ extend<region r> Generator<region r> {
     }
 
     mut fn variant_indices(read shape_list: List<Shape>, left: bool): Unit {
-        self.put(if left { b"let __li = match self {\n" } else { b"let __ri = match other {\n" })
+        if left { self.put(b"let __li = match self {\n") } else { self.put(b"let __ri = match other {\n") }
         for i in 0usize..shape_list.len() {
             self.pattern(shape_list[i], left, true)
             self.put(b" => ")
@@ -444,19 +444,19 @@ extend<region r> Generator<region r> {
         let equality = trait_kind as u32 == Derive.PartialEq as u32
         match trait_kind {
             Derive.Clone | Derive.Default => {
-                self.put(if trait_kind as u32 == Derive.Clone as u32 { b"fn clone(): " } else { b"static fn default(): " })
+                if trait_kind as u32 == Derive.Clone as u32 { self.put(b"fn clone(): ") } else { self.put(b"static fn default(): ") }
                 self.target(generics)
                 self.put(b" {\n")
             },
             Derive.Debug => { self.put(b"fn fmt(mut f: core.fmt.Formatter): Unit throws core.fmt.Error {\n") },
             Derive.Hash => { self.hash_header(generics) },
             Derive.PartialEq | Derive.PartialOrd | Derive.Ord => {
-                self.put(if equality { b"fn eq(read other: " } else if partial { b"fn partial_cmp(read other: " }
-                    else { b"fn cmp(read other: " })
+                if equality { self.put(b"fn eq(read other: ") } else if partial { self.put(b"fn partial_cmp(read other: ") }
+                    else { self.put(b"fn cmp(read other: ") }
                 self.target(generics)
-                self.put(if equality { b"): bool {\n" }
-                    else if partial { b"): core.cmp.Ordering? {\n" }
-                    else { b"): core.cmp.Ordering {\n" })
+                if equality { self.put(b"): bool {\n") }
+                    else if partial { self.put(b"): core.cmp.Ordering? {\n") }
+                    else { self.put(b"): core.cmp.Ordering {\n") }
             },
             _ => { return }
         }
@@ -466,8 +466,8 @@ extend<region r> Generator<region r> {
             if comparison && !equality && shape_list.len() > 1usize {
                 self.variant_indices(shape_list, true)
                 self.variant_indices(shape_list, false)
-                self.put(if partial { b"if __li != __ri { return usize.(core.cmp.PartialOrd<usize>).partial_cmp(__li, read __ri) }\n" }
-                    else { b"if __li != __ri { return usize.(core.cmp.Ord).cmp(__li, read __ri) }\n" })
+                if partial { self.put(b"if __li != __ri { return usize.(core.cmp.PartialOrd<usize>).partial_cmp(__li, read __ri) }\n") }
+                    else { self.put(b"if __li != __ri { return usize.(core.cmp.Ord).cmp(__li, read __ri) }\n") }
             }
             self.put(b"match self {\n")
             for i in 0usize..shape_list.len() {
