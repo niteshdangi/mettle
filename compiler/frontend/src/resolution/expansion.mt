@@ -4,10 +4,17 @@ import alloc.vec.{ List, with_capacity }
 import core.iter.Iterator
 import mettle_foundation.{ Phase, Span }
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
-import mettle_syntax.macros.{ Edit, Expansion, ExpansionError, Origin, invocations }
+import mettle_syntax.macros.{ Edit, Expansion, ExpansionError, Origin }
 import super.super.{ CheckError, CheckPhase, Declarations, MacroId, SourceFile, SourceModule, child, declared_module, implicit_module, imported_module, module_step, name, node, parent_scope, source_file, unsupported, inside_module }
 import super.imports.{ collect_scopes, macro_binding }
 import super.super.declaration.source_items.{ cfg_attribute, module_declarations }
+import super.super.assembly
+
+copy type LocalMacro {
+    declaration: NodeId
+    block_span: Span
+    def_span: Span
+}
 
 fn invocation_target(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>, from: usize,
@@ -23,9 +30,6 @@ fn invocation_target(read sources: List<SourceModule>, read declarations: List<D
         while head.kind.is(NodeKind.Attribute) || (builtin && head.kind.is(NodeKind.Visibility)) {
             index += 1u32
             head = node(parsed, child(parsed, invocation, index))
-        }
-        if index != count - 2u32 && !builtin {
-            throw CheckError(CheckPhase.Feature, invocation.span, "native item macro invocations must be unqualified")
         }
         var tail = count - 2u32
         while tail > index {
@@ -75,9 +79,6 @@ fn invocation_target(read sources: List<SourceModule>, read declarations: List<D
     if !link.exported && !inside_module(sources, from, scope) {
         throw CheckError(CheckPhase.Name, invocation.span, "unresolved or inaccessible macro invocation")
     }
-    if qualified && invocation.operation.is_none() {
-        throw CheckError(CheckPhase.Feature, invocation.span, "native item macro invocations must be unqualified")
-    }
     present(link.target)
 }
 
@@ -85,8 +86,54 @@ fn macro_error(error: ExpansionError): CheckError {
     CheckError(if error.fault.unsupported() { CheckPhase.Feature } else { CheckPhase.Macro }, error.span, error.fault.message())
 }
 
+fn walk_node_macros(read source: SourceFile, root_id: NodeId, enclosing_block: Span,
+    mut calls: List<SyntaxNode>, mut local_macros: Map<List<u8>, List<LocalMacro>>,
+    mut removed_defs: List<Span>): Unit throws CheckError {
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    var stack = List<(NodeId, Span)>()
+    stack.push((root_id, enclosing_block))
+    while let present((next, scope_span)) = stack.pop() {
+        let part = node(parsed, next)
+        if part.kind.is(NodeKind.MacroDefinition) {
+            let count = part.children.end - part.children.begin
+            if count >= 2u32 {
+                let identifier = node(parsed, child(parsed, part, count - 2u32))
+                let spelling = try name(bytes, parsed, identifier)
+                var entries = match take local_macros.remove(spelling) {
+                    present(existing) => take existing,
+                    none => List<LocalMacro>()
+                }
+                entries.push(LocalMacro(next, scope_span, part.span))
+                let _ = local_macros.insert(take spelling, take entries)
+                removed_defs.push(part.span)
+            }
+            continue
+        }
+        if part.kind.is(NodeKind.MacroInvocation) {
+            if part.operation.is_none() && mettle_syntax.assembly.candidate(bytes, parsed, part).is_none() {
+                if part.children.end - part.children.begin < 2u32 {
+                    throw CheckError(CheckPhase.Macro, part.span, "native macro expansion requires an expression invocation")
+                }
+            } else if part.operation.is_present() && part.children.end - part.children.begin != 2u32 {
+                throw CheckError(CheckPhase.Macro, part.span, "native macro expansion requires an expression invocation")
+            }
+            calls.push(part)
+            continue
+        }
+        let next_scope = if part.kind.is(NodeKind.Block) { part.span } else { scope_span }
+        var reverse = part.children.end
+        while reverse > part.children.begin {
+            reverse -= 1u32
+            let nested = parsed.children[reverse as usize]
+            stack.push((nested, next_scope))
+        }
+    }
+}
+
 fn append_member_assembly(read source: SourceFile, item: SyntaxNode, read features: List<String>,
-    debug_assertions: bool, mut calls: List<SyntaxNode>): Unit throws CheckError {
+    debug_assertions: bool, mut calls: List<SyntaxNode>, mut local_macros: Map<List<u8>, List<LocalMacro>>,
+    mut removed_defs: List<Span>): Unit throws CheckError {
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
     let members = node(parsed, child(parsed, item, item.children.end - item.children.begin - 1u32))
@@ -95,28 +142,6 @@ fn append_member_assembly(read source: SourceFile, item: SyntaxNode, read featur
         let id = parsed.children[index as usize]
         let member = node(parsed, id)
         if !member.kind.is(NodeKind.Function) && !member.kind.is(NodeKind.Constructor) { continue }
-        var pending = List<NodeId>()
-        var found = List<SyntaxNode>()
-        var local_definition: Span? = none
-        pending.push(id)
-        while let present(next) = pending.pop() {
-            let part = node(parsed, next)
-            if part.kind.is(NodeKind.MacroDefinition) {
-                local_definition = present(part.span)
-            } else if part.kind.is(NodeKind.MacroInvocation) {
-                if part.operation.is_present() && mettle_syntax.assembly.candidate(bytes, parsed, part).is_present() {
-                    found.push(part)
-                }
-            } else {
-                var reverse = part.children.end
-                while reverse > part.children.begin {
-                    reverse -= 1u32
-                    let nested = parsed.children[reverse as usize]
-                    pending.push(nested)
-                }
-            }
-        }
-        if found.is_empty() { continue }
         var active = true
         for offset in 0u32..(member.children.end - member.children.begin) {
             let attribute = node(parsed, child(parsed, member, offset))
@@ -128,18 +153,12 @@ fn append_member_assembly(read source: SourceFile, item: SyntaxNode, read featur
             }
         }
         if !active { continue }
-        if let present(span) = local_definition {
-            throw CheckError(CheckPhase.Feature, span, "native macro expansion requires file-level definitions")
-        }
-        calls.append(mut found)
+        try walk_node_macros(source, id, member.span, mut calls, mut local_macros, mut removed_defs)
     }
 }
 
-fn select_assembly(read bytes: [u8], read parsed: Parsed, invocation: SyntaxNode,
-    call: mettle_syntax.assembly.AssemblyCall): Span throws CheckError {
-    if call.attributed {
-        throw CheckError(CheckPhase.Feature, call.span, "attributes on global assembly are not implemented")
-    }
+fn select_assembly(read source: SourceFile, read bytes: [u8], read parsed: Parsed, invocation: SyntaxNode,
+    call: mettle_syntax.assembly.AssemblyCall): Span? throws CheckError {
     let arguments = mettle_syntax.assembly.arguments(bytes, parsed, call)
     if !arguments.diagnostics.issues.is_empty() {
         let issue = arguments.diagnostics.issues[0usize]
@@ -151,13 +170,87 @@ fn select_assembly(read bytes: [u8], read parsed: Parsed, invocation: SyntaxNode
         }
         throw CheckError(phase, issue.span, issue.message)
     }
+    if invocation.operation.is_none() {
+        let count = invocation.children.end - invocation.children.begin
+        var index = 0u32
+        var first = node(parsed, child(parsed, invocation, 0u32))
+        while first.kind.is(NodeKind.Attribute) || first.kind.is(NodeKind.Visibility) {
+            index += 1u32
+            first = node(parsed, child(parsed, invocation, index))
+        }
+        let leaf = node(parsed, child(parsed, invocation, count - 2u32))
+        let leaf_name = try name(bytes, parsed, leaf)
+        if leaf_name.as_slice() != b"global_asm" {
+            throw CheckError(CheckPhase.Feature, call.span, "expected global_asm at module scope")
+        }
+        let _ = try assembly.describe(source, invocation, true)
+        return none
+    }
     let path = node(parsed, child(parsed, invocation, 0u32))
     let leaf = if path.kind.is(NodeKind.Field) { node(parsed, child(parsed, path, 1u32)) } else { path }
-    if invocation.operation.is_none() ||
-        (try name(bytes, parsed, leaf)).as_slice() != b"asm" {
-        throw CheckError(CheckPhase.Feature, call.span, "native global and naked assembly are not supported")
+    let leaf_name = try name(bytes, parsed, leaf)
+    let slice = leaf_name.as_slice()
+    if slice != b"asm" && slice != b"naked_asm" && slice != b"global_asm" {
+        throw CheckError(CheckPhase.Feature, call.span, "unknown native assembly form")
     }
-    call.arguments
+    present(call.arguments)
+}
+
+fn empty_macro_edit(span: Span, mut detail: String): Edit throws CheckError {
+    let decl_bytes = b"macro _m { () => {} }"
+    let decl_parsed = mettle_syntax.parse(decl_bytes, span.source)
+    let decl_root = decl_parsed.root
+    let decl = node(decl_parsed, child(decl_parsed, node(decl_parsed, decl_root.or_panic()), 0u32))
+    var inv_bytes = with_capacity<u8>(span.end as usize)
+    for _ in 0usize..(span.end as usize) { inv_bytes.push(b' ') }
+    inv_bytes[span.begin as usize] = b'_'
+    inv_bytes[span.begin as usize + 1usize] = b'm'
+    inv_bytes[span.begin as usize + 2usize] = b'!'
+    inv_bytes[span.begin as usize + 3usize] = b'('
+    inv_bytes[span.end as usize - 1usize] = b')'
+    let inv_parsed = mettle_syntax.parse(inv_bytes.as_slice(), span.source)
+    let inv_root = inv_parsed.root
+    let inv = node(inv_parsed, child(inv_parsed, node(inv_parsed, inv_root.or_panic()), 0u32))
+    match take capture mettle_syntax.macros.expand_invocation(decl_bytes, decl_parsed, decl, inv_bytes.as_slice(), inv_parsed, inv, mut detail) {
+        success(edit) => take edit,
+        failure(error) => { throw macro_error(error) }
+    }
+}
+
+fn resolve_local_macro(read source: SourceFile, read local_macros: Map<List<u8>, List<LocalMacro>>,
+    invocation: SyntaxNode): NodeId? throws CheckError {
+    if invocation.operation.is_none() {
+        let count = invocation.children.end - invocation.children.begin
+        var index = 0u32
+        var first = node(source.syntax, child(source.syntax, invocation, 0u32))
+        while first.kind.is(NodeKind.Attribute) || first.kind.is(NodeKind.Visibility) {
+            index += 1u32
+            first = node(source.syntax, child(source.syntax, invocation, index))
+        }
+        if index + 2u32 != count { return none }
+        let spelling = try name(source.bytes.as_slice(), source.syntax, first)
+        let present(entries) = local_macros.get(spelling) else { return none }
+        var matched: NodeId? = none
+        for entry in entries.as_slice() {
+            if entry.block_span.begin <= invocation.span.begin && invocation.span.end <= entry.block_span.end &&
+                entry.def_span.end <= invocation.span.begin {
+                matched = present(entry.declaration)
+            }
+        }
+        return matched
+    }
+    let head = node(source.syntax, child(source.syntax, invocation, 0u32))
+    if !head.kind.is(NodeKind.Name) { return none }
+    let spelling = try name(source.bytes.as_slice(), source.syntax, head)
+    let present(entries) = local_macros.get(spelling) else { return none }
+    var matched: NodeId? = none
+    for entry in entries.as_slice() {
+        if entry.block_span.begin <= invocation.span.begin && invocation.span.end <= entry.block_span.end &&
+            entry.def_span.end <= invocation.span.begin {
+            matched = present(entry.declaration)
+        }
+    }
+    matched
 }
 
 fn macro_reference_scopes(read sources: List<SourceModule>, file: usize, read origins: [Origin]): List<(u32, usize)> throws CheckError {
@@ -198,28 +291,34 @@ pub fn expand_modules(read sources: List<SourceModule>, read mounts: List<Map<Li
     read libraries: Map<List<u8>, usize>, read feature_sets: List<List<String>>,
     debug_assertions: bool, mut detail: String): List<(Expansion, List<(u32, usize)>)?> throws CheckError {
     var calls = List<List<SyntaxNode>>()
+    var local_macros_per_source = List<Map<List<u8>, List<LocalMacro>>>()
+    var removed_defs_per_source = List<List<Span>>()
     var has_calls = false
     let no_features = List<String>()
     for index in 0usize..sources.len() {
         let scope = read sources[index]
         let source = source_file(sources, index)
-        var active = List<NodeId>()
-        for item in scope.items.as_slice() { active.push(item.id) }
-        var found = match take capture invocations(source.syntax, active.as_slice()) {
-            success(found) => take found,
-            failure(error) => { throw macro_error(error) }
-        }
+        var found = List<SyntaxNode>()
+        var local_macros = Map<List<u8>, List<LocalMacro>>()
+        var removed_defs = List<Span>()
         let features = if scope.package_index < feature_sets.len() { read feature_sets[scope.package_index] }
             else { read no_features }
         for declaration in scope.items.as_slice() {
             let item = node(source.syntax, declaration.id)
-            if item.kind.is(NodeKind.Extension) {
-                try append_member_assembly(source, item, features, debug_assertions, mut found)
+            if item.kind.is(NodeKind.MacroInvocation) {
+                found.push(item)
+            } else if item.kind.is(NodeKind.Extension) {
+                try append_member_assembly(source, item, features, debug_assertions, mut found, mut local_macros, mut removed_defs)
+            } else if item.kind.is(NodeKind.Function) || item.kind.is(NodeKind.Constructor) ||
+                item.kind.is(NodeKind.Constant) || item.kind.is(NodeKind.Static) {
+                try walk_node_macros(source, declaration.id, item.span, mut found, mut local_macros, mut removed_defs)
             }
         }
         found.sort_by_key(fn(read invocation: SyntaxNode): u32 { invocation.span.begin })
-        has_calls = has_calls || !found.is_empty()
+        has_calls = has_calls || !found.is_empty() || !removed_defs.is_empty()
         calls.push(take found)
+        local_macros_per_source.push(take local_macros)
+        removed_defs_per_source.push(take removed_defs)
     }
     var expansions = List<(Expansion, List<(u32, usize)>)?>()
     if !has_calls {
@@ -236,14 +335,27 @@ pub fn expand_modules(read sources: List<SourceModule>, read mounts: List<Map<Li
         file_assembly.push(List<Span>())
     }
     for index in 0usize..sources.len() {
-        if calls[index].is_empty() { continue }
         let source = source_file(sources, index)
+        for def_span in removed_defs_per_source[index].as_slice() {
+            file_edits[sources[index].file].push(try empty_macro_edit(def_span, mut detail))
+        }
+        if calls[index].is_empty() { continue }
         for invocation in calls[index].as_slice() {
             let builtin = mettle_syntax.assembly.candidate(source.bytes.as_slice(), source.syntax, invocation)
+            if builtin.is_none(), let present(local_decl) = try resolve_local_macro(source, local_macros_per_source[index], invocation) {
+                let edit = match take capture mettle_syntax.macros.expand_invocation(source.bytes.as_slice(), source.syntax,
+                    node(source.syntax, local_decl), source.bytes.as_slice(), source.syntax, invocation, mut detail, no_macros) {
+                    success(edit) => take edit,
+                    failure(error) => { throw macro_error(error) }
+                }
+                file_edits[sources[index].file].push(take edit)
+                continue
+            }
             let present(target) = try invocation_target(sources, scopes, mounts[sources[index].package_index], libraries, index,
                 invocation, builtin.is_present()) else {
-                let arguments = try select_assembly(source.bytes.as_slice(), source.syntax, invocation, builtin.or_panic())
-                file_assembly[sources[index].file].push(arguments)
+                if let present(arguments) = try select_assembly(source, source.bytes.as_slice(), source.syntax, invocation, builtin.or_panic()) {
+                    file_assembly[sources[index].file].push(arguments)
+                }
                 continue
             }
             let owner = source_file(sources, target.module_index)
@@ -256,6 +368,14 @@ pub fn expand_modules(read sources: List<SourceModule>, read mounts: List<Map<Li
                 while let present(spelling) = names.next() {
                     let declaration = macros.get(spelling).or_panic().declaration
                     let _ = definitions.insert(spelling.as_slice().to_vec(), declaration)
+                }
+                let local_file_macros = read scopes[index].macros
+                var local_names = local_file_macros.keys()
+                while let present(spelling) = local_names.next() {
+                    if !definitions.contains_key(spelling) {
+                        let declaration = local_file_macros.get(spelling).or_panic().declaration
+                        let _ = definitions.insert(spelling.as_slice().to_vec(), declaration)
+                    }
                 }
                 let key = scope
                 let _ = item_macros.insert(key, take definitions)

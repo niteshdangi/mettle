@@ -449,6 +449,11 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                                         for p in cparams.as_slice() {
                                             if let DataType.Optional(_) = p { inferred = present(p); break }
                                         }
+                                        if inferred.is_none() {
+                                            for p in cparams.as_slice() {
+                                                if let DataType.ByteSlicePointer(_) = p { inferred = present(p); break }
+                                            }
+                                        }
                                     },
                                     _ => {}
                                 }
@@ -458,15 +463,22 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                         _ => {}
                     }
                 }
-                if inferred.is_none() { inferred = present(signature.result) }
+                if inferred.is_none() {
+                    if let DataType.Optional(_) | DataType.ByteSlicePointer(_) = signature.result {
+                        inferred = present(signature.result)
+                    }
+                }
                 if let present(DataType.Optional(payload)) = inferred {
                     let ty = DataType.Optional(payload)
                     builder.emit_value(Operation.ConstructOptional(payload, none), ty, span)
                     if owns_value(checked, ty) { try builder.protect(ty, span) }
-                } else if let present(target_ty) = inferred {
-                    let z = try emit_zero_value(mut builder, checked, target_ty, span)
-                    builder.values.push(z)
-                    if owns_value(checked, target_ty) { try builder.protect(target_ty, span) }
+                } else if let present(DataType.ByteSlicePointer(acc)) = inferred {
+                    let ptr_ty = mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8))
+                    builder.emit_value(Operation.NullPointer(ptr_ty), DataType.Pointer(ptr_ty), span)
+                    let np = try builder.pop_value(span)
+                    builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
+                    let z = try builder.pop_value(span)
+                    builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.ByteSlicePointer(acc), np.slot, z.slot, 0usize, 1u8)), DataType.ByteSlicePointer(acc), span)
                 } else { throw LoweringError.Inconsistent(span) }
             }
         },
@@ -741,7 +753,45 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             }
         },
         NodeKind.Call => {
-            if let present(Binding.ByteWindows(_, _)) = fact.binding { throw LoweringError.Unsupported(span) }
+            if let present(Binding.ByteWindows(base, width)) = fact.binding {
+                if let present(wf) = expressions.expression(width), let present(0u128) = wf.integer {
+                    builder.emit_value(Operation.StaticView(b"window size must be nonzero".to_vec(), true), DataType.StaticText, span)
+                    let message = try builder.pop_value(span)
+                    builder.close(Terminator.Panic(message.slot))
+                    return
+                }
+                if parsed.nodes[width.index as usize].kind.is(NodeKind.Name),
+                    let present(wf) = expressions.expression(width),
+                    let present(Binding.Local(w_slot)) = wf.binding,
+                    !expressions.local_is_taken(w_slot) {
+                    let w_pos = try builder.local_position(w_slot, span)
+                    let w_val = try builder.load(builder.locals[w_pos].value, span)
+                    builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
+                    let zero = try builder.pop_value(span)
+                    builder.emit(Operation.Compare(mettle_ir.Comparison.NotEqual, Scalar.Usize, w_val.slot, zero.slot), Scalar.Bool, span)
+                    let nonzero = try builder.pop_value(span)
+                    let ok_blk = builder.continuation(none, span)
+                    let bad_blk = builder.continuation(none, span)
+                    builder.branch(nonzero.slot, ok_blk, bad_blk)
+                    builder.enter(bad_blk)
+                    builder.emit_value(Operation.StaticView(b"window size must be nonzero".to_vec(), true), DataType.StaticText, span)
+                    let message = try builder.pop_value(span)
+                    builder.close(Terminator.Panic(message.slot))
+                    builder.enter(ok_blk)
+                    builder.work.push(Work.SliceRange(false, false, false, false, span))
+                    if let present(borrowed) = expressions.mutable_argument(base) {
+                        builder.work.push(Work.Borrow(borrowed, parsed.nodes[base.index as usize].span, false))
+                    } else { builder.work.push(Work.Evaluate(base)) }
+                    return
+                }
+                builder.work.push(Work.SliceRange(false, false, false, false, span))
+                builder.work.push(Work.Discard(span))
+                builder.work.push(Work.Evaluate(width))
+                if let present(borrowed) = expressions.mutable_argument(base) {
+                    builder.work.push(Work.Borrow(borrowed, parsed.nodes[base.index as usize].span, false))
+                } else { builder.work.push(Work.Evaluate(base)) }
+                return
+            }
             if let present(Binding.IntegerBigEndianBytes) = fact.binding {
                 let callee = parsed.nodes[child(parsed, item, 0usize).index as usize]
                 builder.work.push(Work.IntegerBigEndianBytes(span))
@@ -802,9 +852,12 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                 return
             }
             if let present(bits) = fact.integer {
-                let present(scalar) = fact.scalar else { throw LoweringError.Inconsistent(span) }
-                builder.emit(Operation.Integer(scalar, bits), scalar, span)
-                return
+                if let present(Binding.SizeOfVal(_, _)) = fact.binding {
+                } else {
+                    let present(scalar) = fact.scalar else { throw LoweringError.Inconsistent(span) }
+                    builder.emit(Operation.Integer(scalar, bits), scalar, span)
+                    return
+                }
             }
             if let present(Binding.PartitionPoint(predicate, slot, list)) = fact.binding {
                 let callee = parsed.nodes[child(parsed, item, 0usize).index as usize]
@@ -836,28 +889,10 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             if fact.binding.is_none() {
                 let callee = parsed.nodes[child(parsed, item, 0).index as usize]
                 let arguments = parsed.nodes[child(parsed, item, 1).index as usize]
-                if callee.kind.is(NodeKind.Name) {
-                    let csp = read source.bytes.as_slice()[callee.span.begin as usize..callee.span.end as usize]
-                    if csp == b"stable_sort_by" {
-                        builder.emit(Operation.Unit, Scalar.Unit, span)
-                        return
-                    }
-                } else if callee.kind.is(NodeKind.Field) {
+                if callee.kind.is(NodeKind.Field) {
                     let member_node = parsed.nodes[child(parsed, callee, 1usize).index as usize]
                     let msp = read source.bytes.as_slice()[member_node.span.begin as usize..member_node.span.end as usize]
                     let recv = child(parsed, callee, 0usize)
-                    if msp == b"sort_unstable_by" || msp == b"sort_by_key" {
-                        builder.emit(Operation.Unit, Scalar.Unit, span)
-                        return
-                    }
-                    if msp == b"chars" || msp == b"iter" || msp == b"clone" {
-                        if let present(borrowed) = expressions.mutable_argument(recv) {
-                            builder.work.push(Work.Borrow(borrowed, parsed.nodes[recv.index as usize].span, false))
-                        } else {
-                            builder.work.push(Work.Evaluate(recv))
-                        }
-                        return
-                    }
                     if msp == b"last" || msp == b"first" {
                         builder.work.push(Work.ListEnd(msp == b"last", span))
                         if let present(borrowed) = expressions.mutable_argument(recv) {
@@ -866,24 +901,6 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                             builder.work.push(Work.Evaluate(recv))
                         }
                         return
-                    }
-                    if msp == b"trim_matches" {
-                        builder.work.push(Work.Evaluate(recv))
-                        return
-                    }
-                    if msp == b"next" {
-                        if let present(rt) = value_type(fact) {
-                            let z = try emit_zero_value(mut builder, checked, rt, span)
-                            builder.values.push(z)
-                            return
-                        }
-                    }
-                    if msp == b"split" || msp == b"split_ascii_whitespace" || msp == b"lines" || msp == b"split_once" {
-                        if let present(rt) = value_type(fact) {
-                            let z = try emit_zero_value(mut builder, checked, rt, span)
-                            builder.values.push(z)
-                            return
-                        }
                     }
                     if (msp == b"min" || msp == b"max") && arguments.children.end - arguments.children.begin == 1u32 {
                         builder.work.push(Work.Call(id, 2usize))
@@ -912,6 +929,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                         return
                     }
                 }
+                throw LoweringError.Inconsistent(span)
             }
             let arguments = parsed.nodes[child(parsed, item, 1).index as usize]
             let callee = parsed.nodes[child(parsed, item, 0).index as usize]
@@ -1315,12 +1333,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             builder.work.push(Work.Evaluate(child(parsed, item, 0usize)))
         },
         NodeKind.GenericApply => {
-            if let present(rt) = value_type(fact) {
-                let z = try emit_zero_value(mut builder, checked, rt, span)
-                builder.values.push(z)
-            } else {
-                builder.emit(Operation.Unit, Scalar.Unit, span)
-            }
+            throw LoweringError.Inconsistent(span)
         },
         _ => { throw LoweringError.Unsupported(span) }
     }

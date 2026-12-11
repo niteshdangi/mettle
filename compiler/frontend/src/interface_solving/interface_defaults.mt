@@ -407,9 +407,10 @@ internal fn check_safe_typed_contracts(read sources: List<SourceModule>, read de
             if table.is_unsafe(index) || table.is_generic(index) { continue }
             let present(contracts) = table.typed_methods(index) else { continue }
             let source = source_file(sources, owner)
-            var methods = contracts.values()
-            while let present(method) = methods.next() {
-                let member = node(source.syntax, *method)
+            let methods_ordered = interfaces.source_ordered(contracts)
+            for methods_position in 0usize..methods_ordered.len() {
+                let method = methods_ordered[methods_position]
+                let member = node(source.syntax, method)
                 let shape = try interfaces.method_shape(source.bytes.as_slice(), source.syntax, member)
                 let _ = try function_attributes(source.bytes.as_slice(), source.syntax, member, shape.attributes)
                 if (try table.family_projection(index, source.bytes.as_slice(), source.syntax,

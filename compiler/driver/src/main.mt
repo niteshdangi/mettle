@@ -17,18 +17,27 @@ import mettle_syntax.inspect.{ InspectionError, project, project_recovered }
 
 module inspection;
 module harness;
+module native_ir;
 module format_command;
 module doc_command;
 module lsp_command;
+module lint_command;
+module serve_command;
 module sources;
 module artifacts;
 module build_command;
+module test_command;
 
 import build_command.{ BuildCommand, run_build };
 import sources.{ PackageSources, load_graph, load_single_graph, load_standalone_modules, mount_name, regular_source };
 import format_command.run_fmt;
 import doc_command.run_doc;
 import lsp_command.run_lsp;
+import lint_command.run_lint;
+import serve_command.run_serve;
+import test_command.run_test;
+
+pub const METTLE_VERSION: read Text from static = "0.0.0"
 
 extern "C" {
     unsafe fn statx(directory: i32, name: ptr<read u8>, flags: i32, mask: u32, result: ptr<mut u64>): i32;
@@ -103,18 +112,18 @@ fn write_mapped_issue(mut out: Writer, read display: path.Path, read original: [
         let index = origins.partition_point(fn(read origin: Origin): bool { origin.start <= at })
         let origin = origins[index - 1usize]
         if let present(call) = origin.invocation, origin.spelling.source != call.source {
-            try write_source_issue(mut out, display, original, starts, call.begin as usize, phase, message)
+            try write_source_issue(mut out, display, original, starts, call.begin as usize, phase, message, "error")
             return
         }
         let offset = origin.spelling.begin as usize + if origin.spelling.begin == origin.spelling.end { 0usize } else { at - origin.start }
-        try write_source_issue(mut out, display, original, starts, offset, phase, message)
+        try write_source_issue(mut out, display, original, starts, offset, phase, message, "error")
         if let present(call) = origin.invocation {
             if offset < call.begin as usize || offset >= call.end as usize {
-                try write_source_issue(mut out, display, original, starts, call.begin as usize, "", "expanded from this macro invocation")
+                try write_source_issue(mut out, display, original, starts, call.begin as usize, "", "expanded from this macro invocation", "error")
             }
         }
     } else {
-        try write_source_issue(mut out, display, original, starts, at, phase, message)
+        try write_source_issue(mut out, display, original, starts, at, phase, message, "error")
     }
 }
 
@@ -238,10 +247,11 @@ fn check_loaded(read loaded: PackageSources, executable: bool): i32 throws io.Er
 
 fn report_compile_error(read loaded: PackageSources, error: CompileError): i32 throws io.Error {
     match error {
-        CompileError.Check(error) => try report_module_error(loaded, error.span.source as usize, error),
+        CompileError.Check(error) => try report_module_error(loaded, error.span.source as usize, error, ""),
         CompileError.Lower(LoweringError.Unsupported(span)) => try report_module_error(loaded, span.source as usize,
-            CheckError(CheckPhase.Feature, span, "native lowering does not support this construct yet")),
+            CheckError(CheckPhase.Feature, span, "native lowering does not support this construct yet"), ""),
         CompileError.Lower(LoweringError.Invalid(error)) => {
+            let _ = try report_module_error(loaded, error.span.source as usize, CheckError(CheckPhase.Feature, error.span, "internal compiler error: invalid IR"), "")
             let source = error.span.source
             let begin = error.span.begin
             let end = error.span.end
@@ -250,6 +260,7 @@ fn report_compile_error(read loaded: PackageSources, error: CompileError): i32 t
             1
         },
         CompileError.Lower(LoweringError.Inconsistent(span)) => {
+            let _ = try report_module_error(loaded, span.source as usize, CheckError(CheckPhase.Feature, span, "internal compiler error: inconsistent lowering facts"), "")
             let source = span.source
             let begin = span.begin
             let end = span.end
@@ -328,8 +339,14 @@ extend PackageFlags {
             if index == args.len() { return PackageOption.Invalid }
             let present(value) = args[index].as_os_str().to_str() else { return PackageOption.Invalid }
             if !value.is_empty() && value.as_bytes()[0usize] == b'-' { return PackageOption.Invalid }
-            for feature in value.split(",") {
+            // Fields are cut by index: the native compiler does not yet lower `Text.split`.
+            var start = 0usize
+            while start <= value.len() {
+                let rest = value.split_at(start).1
+                let length = rest.find_byte(b',').or(rest.len())
+                let feature = rest.split_at(length).0
                 if !feature.is_empty() { self.options.features.push(from_text(feature)) }
+                start += length + 1usize
             }
             return PackageOption.Accepted
         } else if option.same(os_str_from_text("--no-default-features")) {
@@ -592,8 +609,33 @@ fn write_tokens(mut out: Writer, read bytes: [u8], read tokens: [Token]): Unit t
     try out.write("\n  ]\n}\n")
 }
 
+fn print_usage(): Unit {
+    io.print("Usage: mettle check|tokens|syntax INPUT\n")
+    io.print("       mettle fmt FILE... [--check]\n")
+    io.print("       mettle doc [PATH...] [-o DIR] [--private] [package options]\n")
+    io.print("       mettle lint INPUT [--format human|json] [--allow|--warn|--deny RULE]... [build options]\n")
+    io.print("       mettle build INPUT -o OUTPUT [--emit executable|static|shared|object|llvm|ir|package] [build options]\n")
+    io.print("       mettle run INPUT [build options] [-- ARGS...]\n")
+    io.print("       mettle test INPUT [FILTER...] [--exact] [--include-ignored|--ignored] [--doc] [--jobs N] [--timeout SECONDS] [--format human|json] [build options]\n")
+    io.print("       mettle bench INPUT [FILTER...] [--exact] [--include-ignored|--ignored] [--jobs N] [--format human|json] [build options]\n")
+    io.print("       mettle lsp [--library-dir DIR] [--target TRIPLE] [--freestanding]\n")
+    io.print("       mettle serve [--stop]\n")
+    io.print("       mettle clean [PACKAGE_DIR] [--cache-dir DIR] [--dry-run]\n")
+    io.print("       mettle --help | --version\n")
+}
+
 fn run(): i32 throws io.Error {
     let args = env.args_os()
+    if args.len() == 2 && (args[1].as_os_str().same(os_str_from_text("--version")) ||
+        args[1].as_os_str().same(os_str_from_text("-V"))) {
+        io.print(f"mettle {METTLE_VERSION} (I02 scalar source compiler; I03 ownership subset)\n")
+        return 0
+    }
+    if args.len() == 2 && (args[1].as_os_str().same(os_str_from_text("--help")) ||
+        args[1].as_os_str().same(os_str_from_text("-h"))) {
+        print_usage()
+        return 0
+    }
     if args.len() >= 2 && args[1].as_os_str().same(os_str_from_text("check")) {
         return try run_check(args)
     }
@@ -603,8 +645,14 @@ fn run(): i32 throws io.Error {
     if args.len() >= 2 && args[1].as_os_str().same(os_str_from_text("run")) {
         return try run_build(args, BuildCommand.Run)
     }
+    if args.len() >= 2 && args[1].as_os_str().same(os_str_from_text("test")) {
+        return try run_test(args)
+    }
     if args.len() >= 2 && args[1].as_os_str().same(os_str_from_text("bench")) {
         return try run_build(args, BuildCommand.Bench)
+    }
+    if args.len() >= 2 && args[1].as_os_str().same(os_str_from_text("lint")) {
+        return try run_lint(args)
     }
     if args.len() >= 2 && args[1].as_os_str().same(os_str_from_text("fmt")) {
         return try run_fmt(args)
@@ -617,6 +665,9 @@ fn run(): i32 throws io.Error {
     }
     if args.len() >= 2 && args[1].as_os_str().same(os_str_from_text("lsp")) {
         return try run_lsp(args)
+    }
+    if args.len() >= 2 && args[1].as_os_str().same(os_str_from_text("serve")) {
+        return try run_serve(args)
     }
     let syntax = args.len() == 3 && args[1].as_os_str().same(std.ffi.os_str_from_text("syntax"))
     let syntax_tree = args.len() == 3 && args[1].as_os_str().same(std.ffi.os_str_from_text("syntax-tree"))

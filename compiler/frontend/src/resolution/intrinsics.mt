@@ -4,16 +4,18 @@ import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
 import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement };
 import mettle_types.TypeIdentity;
-import super.super.{ Binding, Body, CheckError, CheckPhase, Context, Fact, GenericArgument, NominalType, SourceFile, ValueType,
+import super.super.{ Binding, Body, CheckError, CheckPhase, CheckedDefinition, ConstantType, Context, Fact, GenericArgument, NominalType, SourceFile, ValueType,
     byte_input_source, child, has_byte_tail, name, node, require_type, scalar_type, unsupported };
 import super.super.types.type_resolution.copy_payload_from_pointee;
 import super.super.types.nominal_types.{ annotation_nominal, atomic_scalar, product_pointee };
+import super.super.types.layout_queries.field_layout;
 import super.super.declaration.declaration_syntax.generic_parameter;
 import super.super.generics.generic_bodies.{ generic_type_argument, require_call_safety };
-import super.name_lookup.{ declared_module, imported_module, module_target, shadows_library };
+import super.name_lookup.{ declared_module, function_target, imported_module, module_target, shadows_library };
 import super.super.generics.specialization.generic_call_argument;
-import super.super.checking.places.{ field_value_base, ungroup };
-import super.super.checking.body_checking.expression;
+import super.super.checking.places.{ cell_payload, checked_fact, checked_place, field_value_base, indexed_loan_base, loan_place, ungroup };
+import super.super.checking.loans.LoanMode;
+import super.super.checking.body_checking.{ check_body, expression };
 
 internal fn operator_span(read parsed: Parsed, item: SyntaxNode): Span throws CheckError {
     let present(operation) = item.operation else { throw unsupported(item.span) }
@@ -74,47 +76,150 @@ internal fn atomic_path<region r>(read context: Context<region r>, owner: Syntax
     present(take root)
 }
 
+// True when `path` names `core.ptr.<name>` and `core` is not shadowed.
+fn core_ptr_fn<region r>(read context: Context<region r>, path: SyntaxNode, read name: [u8]): bool throws CheckError {
+    let present(root) = take try intrinsic_root(context, path, name, b"ptr") else { return false }
+    unshadowed_core_module(context, context.owner.module_index, root)
+}
+
+// Built at each throw: one owned error moved on some paths confuses native ownership checks.
+fn invalid_atomic_initializer(span: Span): CheckError {
+    CheckError(CheckPhase.Feature, span, "native atomic static initialization requires AtomicPtr.new with a constant pointer or integer expression")
+}
+
 internal fn atomic_null_initializer<region r>(read context: Context<region r>, id: NodeId, expected: Scalar): Unit throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let item = node(parsed, ungroup(parsed, id))
-    let invalid = CheckError(CheckPhase.Feature, item.span, "native atomic static initialization requires AtomicPtr.new with typed null_mut")
-    if !item.kind.is(NodeKind.Call) { throw invalid }
+    if !item.kind.is(NodeKind.Call) { throw invalid_atomic_initializer(item.span) }
     let callee = node(parsed, child(parsed, item, 0u32))
     let arguments = node(parsed, child(parsed, item, 1u32))
     if !callee.kind.is(NodeKind.Field) || arguments.children.end - arguments.children.begin != 1u32 ||
-        (try name(bytes, parsed, node(parsed, child(parsed, callee, 1u32)))).as_slice() != b"new" { throw invalid }
+        (try name(bytes, parsed, node(parsed, child(parsed, callee, 1u32)))).as_slice() != b"new" { throw invalid_atomic_initializer(item.span) }
     let owner = node(parsed, child(parsed, callee, 0u32))
-    if !owner.kind.is(NodeKind.GenericApply) ||
-        (try atomic_path(context, node(parsed, child(parsed, owner, 0u32)), b"AtomicPtr")).is_none() { throw invalid }
-    let pointee = try atomic_scalar(bytes, parsed, node(parsed, child(parsed, owner, 1u32)))
-    let arg = node(parsed, ungroup(parsed, child(parsed, arguments, 0u32)))
-    if !arg.kind.is(NodeKind.Call) { throw invalid }
-    let null = node(parsed, child(parsed, arg, 0u32))
-    let args = node(parsed, child(parsed, arg, 1u32))
-    if !null.kind.is(NodeKind.GenericApply) || args.children.end != args.children.begin { throw invalid }
-    let path = node(parsed, child(parsed, null, 0u32))
-    let present(root) = take try intrinsic_root(context, path, b"null_mut", b"ptr") else { throw invalid }
-    if !unshadowed_core_module(context, context.owner.module_index, root) { throw invalid }
-    let actual = try atomic_scalar(bytes, parsed, node(parsed, child(parsed, null, 1u32)))
+    let pointee = if owner.kind.is(NodeKind.GenericApply) {
+        if (try atomic_path(context, node(parsed, child(parsed, owner, 0u32)), b"AtomicPtr")).is_none() { throw invalid_atomic_initializer(item.span) }
+        try atomic_scalar(bytes, parsed, node(parsed, child(parsed, owner, 1u32)))
+    } else if (try atomic_path(context, owner, b"AtomicPtr")).is_present() {
+        expected
+    } else { throw invalid_atomic_initializer(item.span) }
+    if !pointee.is(expected) {
+        throw CheckError(CheckPhase.Type, item.span, "atomic pointer initializer does not match the declared pointee")
+    }
+    let arg_id = child(parsed, arguments, 0u32)
+    let arg = node(parsed, ungroup(parsed, arg_id))
+    if arg.kind.is(NodeKind.Call) {
+        let null = node(parsed, child(parsed, arg, 0u32))
+        let args = node(parsed, child(parsed, arg, 1u32))
+        if null.kind.is(NodeKind.GenericApply) {
+            let path = node(parsed, child(parsed, null, 0u32))
+            let is_null = (try core_ptr_fn(context, path, b"null_mut")) || (try core_ptr_fn(context, path, b"null"))
+            if is_null {
+                if args.children.end != args.children.begin { throw invalid_atomic_initializer(item.span) }
+                let actual = try atomic_scalar(bytes, parsed, node(parsed, child(parsed, null, 1u32)))
+                if !actual.is(pointee) || !actual.is(expected) {
+                    throw CheckError(CheckPhase.Type, arg.span, "atomic pointer initializer does not match the declared pointee")
+                }
+                return
+            }
+            let is_wp = (try core_ptr_fn(context, path, b"without_provenance_mut")) || (try core_ptr_fn(context, path, b"without_provenance"))
+            if is_wp {
+                if args.children.end - args.children.begin != 1u32 { throw invalid_atomic_initializer(item.span) }
+                let actual = try atomic_scalar(bytes, parsed, node(parsed, child(parsed, null, 1u32)))
+                if !actual.is(pointee) || !actual.is(expected) {
+                    throw CheckError(CheckPhase.Type, arg.span, "atomic pointer initializer does not match the declared pointee")
+                }
+                let _ = try check_body(context, child(parsed, args, 0u32), ValueType.Concrete(Scalar.Usize), true, true)
+                return
+            }
+        }
+    }
+    if try atomic_cast_initializer(context, arg, pointee, expected) { return }
+    try atomic_pointer_expression(context, arg_id, expected)
+}
+
+// `expr as *T`: checks the pointee and the integer operand; false for other casts.
+fn atomic_cast_initializer<region r>(read context: Context<region r>, arg: SyntaxNode, pointee: Scalar,
+    expected: Scalar): bool throws CheckError {
+    if !arg.kind.is(NodeKind.Cast) { return false }
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let target_ann = node(parsed, child(parsed, arg, 1u32))
+    if !target_ann.kind.is(NodeKind.TypePointer) { return false }
+    let actual = try scalar_type(bytes, node(parsed, child(parsed, target_ann, 0u32)))
     if !actual.is(pointee) || !actual.is(expected) {
         throw CheckError(CheckPhase.Type, arg.span, "atomic pointer initializer does not match the declared pointee")
     }
+    let _ = try check_body(context, child(parsed, arg, 0u32), ValueType.Concrete(Scalar.Usize), true, true)
+    true
+}
+
+// Any other initializer: a mutable or read pointer expression, else an integer address.
+fn atomic_pointer_expression<region r>(read context: Context<region r>, arg_id: NodeId, expected: Scalar): Unit throws CheckError {
+    let ptr_expected = ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(expected)))
+    match capture check_body(context, arg_id, ptr_expected, true, true) {
+        success(_) => { return },
+        failure(_) => {}
+    }
+    let read_ptr_expected = ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Read, Pointee.Scalar(expected)))
+    match capture check_body(context, arg_id, read_ptr_expected, true, true) {
+        success(_) => { return },
+        failure(_) => {}
+    }
+    let _ = try check_body(context, arg_id, ValueType.Concrete(Scalar.Usize), true, true)
+}
+
+internal fn unsafe_cell_new_call<region r>(read context: Context<region r>, callee: SyntaxNode): bool throws CheckError {
+    if !callee.kind.is(NodeKind.Field) { return false }
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    if (try name(bytes, parsed, node(parsed, child(parsed, callee, 1u32)))).as_slice() != b"new" { return false }
+    var owner = node(parsed, child(parsed, callee, 0u32))
+    if owner.kind.is(NodeKind.GenericApply) {
+        owner = node(parsed, child(parsed, owner, 0u32))
+    }
+    if owner.kind.is(NodeKind.Field) {
+        let present(root) = take try intrinsic_root(context, owner, b"UnsafeCell", b"cell") else { return false }
+        return unshadowed_core_module(context, context.owner.module_index, root)
+    }
+    if owner.kind.is(NodeKind.Name),
+        let present(imported) = context.declarations[context.owner.module_index].imports.get(try name(bytes, parsed, owner)),
+        let present(NominalType.Product(prod)) = imported.nominal {
+        return context.declarations[prod.module_index].products[prod.index].name.as_slice() == b"UnsafeCell" &&
+            context.libraries.get(b"core".to_vec()).is_present()
+    }
+    false
 }
 
 internal fn empty_cell_initializer<region r>(read context: Context<region r>, id: NodeId): Unit throws CheckError {
     let parsed = read context.source.syntax
-    let bytes = context.source.bytes.as_slice()
     let item = node(parsed, ungroup(parsed, id))
-    let invalid = CheckError(CheckPhase.Feature, item.span, "native optional cell initialization requires UnsafeCell.new(none)")
+    let invalid = CheckError(CheckPhase.Feature, item.span, "native optional cell initialization requires UnsafeCell.new with a constant initializer")
     let core_name = b"core".to_vec()
     if !unshadowed_core_module(context, context.owner.module_index, core_name) || !context.libraries.contains_key(core_name) ||
         !item.kind.is(NodeKind.Call) { throw invalid }
     let callee = node(parsed, child(parsed, item, 0u32))
     let arguments = node(parsed, child(parsed, item, 1u32))
-    if !callee.kind.is(NodeKind.Field) || read bytes[callee.span.begin as usize..callee.span.end as usize] != b"core.cell.UnsafeCell.new" ||
-        arguments.children.end - arguments.children.begin != 1u32 { throw invalid }
-    if !node(parsed, ungroup(parsed, child(parsed, arguments, 0u32))).kind.is(NodeKind.None) { throw invalid }
+    if !(try unsafe_cell_new_call(context, callee)) || arguments.children.end - arguments.children.begin != 1u32 { throw invalid }
+    let arg_id = child(parsed, arguments, 0u32)
+    let arg = node(parsed, ungroup(parsed, arg_id))
+    if arg.kind.is(NodeKind.None) { return }
+    var cell_payload_id: ProductId? = none
+    for constant in context.constants {
+        if constant.module_index == context.owner.module_index && constant.initializer.index == id.index,
+            let ConstantType.StaticOptionalCell(annotation, _) = constant.ty {
+            cell_payload_id = present(try cell_payload(context, context.owner.module_index, annotation))
+            break
+        }
+    }
+    if let present(payload_id) = cell_payload_id {
+        let opt_ty = ValueType.Optional(mettle_types.CopyPayload.Product(payload_id))
+        let _ = try check_body(context, arg_id, opt_ty, true, false)
+    } else if arg.kind.is(NodeKind.Present) {
+        let _ = try check_body(context, child(parsed, arg, 0u32), ValueType.Concrete(Scalar.Unit), true, false)
+    } else {
+        throw invalid
+    }
 }
 
 internal fn type_query<region r>(read context: Context<region r>, callee: SyntaxNode): (List<u8>, bool)? throws CheckError {
@@ -255,14 +360,48 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
     else { present(ValueType.Concrete(pointer.scalar().or_panic())) }
 }
 
+fn pointer_pointee(value: ValueType, require_mut: bool, span: Span): ValueType throws CheckError {
+    match value {
+        ValueType.Pointer(pt) => {
+            if require_mut, let PointerAccess.Read = pt.access {
+                throw CheckError(CheckPhase.Type, span, "operation requires a mutable pointer")
+            }
+            ValueType.from_data(pt.pointee.value_type())
+        },
+        ValueType.DoublePointer(acc, inner) => {
+            if require_mut, let PointerAccess.Read = acc {
+                throw CheckError(CheckPhase.Type, span, "operation requires a mutable pointer")
+            }
+            ValueType.Pointer(inner)
+        },
+        ValueType.ByteSlicePointer(acc) => {
+            if require_mut, let PointerAccess.Read = acc {
+                throw CheckError(CheckPhase.Type, span, "operation requires a mutable pointer")
+            }
+            ValueType.Concrete(Scalar.U8)
+        },
+        _ => throw CheckError(CheckPhase.Type, span, "expected a raw pointer")
+    }
+}
+
+fn require_pointer_value_type(mut body: Body, actual: ValueType?, expected: ValueType, span: Span): Unit throws CheckError {
+    if let ValueType.Concrete(Scalar.Usize) = expected, let present(act) = actual {
+        match act {
+            ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.Callable(_) => { return },
+            _ => {}
+        }
+    }
+    try require_type(mut body, actual, expected, span)
+}
+
 fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
     path: SyntaxNode, arguments: SyntaxNode, scope: usize?, reachable: bool,
     expected: ValueType?, byte_view: bool): bool throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let is_ptr_write = try intrinsic_path(context, body, path, b"write", scope, b"ptr")
-    let is_ptr_read = (try intrinsic_path(context, body, path, b"read", scope, b"ptr")) ||
-        (try intrinsic_path(context, body, path, b"read_volatile", scope, b"ptr"))
+    let is_ptr_read = try intrinsic_path(context, body, path, b"read", scope, b"ptr")
+    let is_ptr_read_volatile = try intrinsic_path(context, body, path, b"read_volatile", scope, b"ptr")
     let is_ptr_replace = try intrinsic_path(context, body, path, b"replace", scope, b"ptr")
     let is_ptr_swap = try intrinsic_path(context, body, path, b"swap", scope, b"ptr")
     let is_ptr_copy_ov = try intrinsic_path(context, body, path, b"copy", scope, b"ptr")
@@ -285,39 +424,67 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
             } else { false }
         }
     if is_ptr_write && arguments.children.end - arguments.children.begin == 2u32 {
+        try require_call_safety(true, body.unsafe_context, path.span)
         let p_id = child(parsed, arguments, 0u32)
         let v_id = child(parsed, arguments, 1u32)
         let pv = try expression(context, mut body, p_id, reachable, false, false, none, false, false, true)
-        let vv = try expression(context, mut body, v_id, reachable && pv.is_present(), false, false, none, false, false, true)
+        let expected_val = if let present(pa) = pv {
+            present(try pointer_pointee(pa, true, node(parsed, p_id).span))
+        } else { none }
+        let vv = try expression(context, mut body, v_id, reachable && pv.is_present(), false, false, expected_val, false, false, true)
+        if let present(exp_v) = expected_val {
+            try require_pointer_value_type(mut body, vv, exp_v, node(parsed, v_id).span)
+        }
         let res = if vv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
         body.record(id, Fact(res, present(Binding.Ext(6u8, 0u8, p_id, v_id, NodeId(0u32))), none))
         return true
     }
     if (is_ptr_copy_ov || is_ptr_copy_no) && arguments.children.end - arguments.children.begin == 3u32 {
+        try require_call_safety(true, body.unsafe_context, path.span)
         let s_id = child(parsed, arguments, 0u32)
         let d_id = child(parsed, arguments, 1u32)
         let c_id = child(parsed, arguments, 2u32)
         let sv = try expression(context, mut body, s_id, reachable, false, false, none, false, false, true)
+        let src_elem = if let present(sa) = sv {
+            present(try pointer_pointee(sa, false, node(parsed, s_id).span))
+        } else { none }
         let dv = try expression(context, mut body, d_id, reachable && sv.is_present(), false, false, none, false, false, true)
+        if let present(da) = dv {
+            let dst_elem = try pointer_pointee(da, true, node(parsed, d_id).span)
+            if let present(se) = src_elem {
+                try require_type(mut body, present(se), dst_elem, node(parsed, d_id).span)
+            }
+        }
         let cv = try expression(context, mut body, c_id, reachable && dv.is_present(), false, false, present(ValueType.Concrete(Scalar.Usize)))
+        try require_type(mut body, cv, ValueType.Concrete(Scalar.Usize), node(parsed, c_id).span)
         let res = if cv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
         body.record(id, Fact(res, present(Binding.Ext(7u8, is_ptr_copy_ov as u8, s_id, d_id, c_id)), none))
         return true
     }
     if is_ptr_drop && arguments.children.end - arguments.children.begin == 1u32 {
+        try require_call_safety(true, body.unsafe_context, path.span)
         let p_id = child(parsed, arguments, 0u32)
         let pv = try expression(context, mut body, p_id, reachable, false, false, none, false, false, true)
+        if let present(pa) = pv {
+            let _ = try pointer_pointee(pa, true, node(parsed, p_id).span)
+        }
         let res = if pv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
         body.record(id, Fact(res, present(Binding.Ext(19u8, 0u8, p_id, NodeId(0u32), NodeId(0u32))), none))
         return true
     }
     if is_ptr_write_bytes && arguments.children.end - arguments.children.begin == 3u32 {
+        try require_call_safety(true, body.unsafe_context, path.span)
         let d_id = child(parsed, arguments, 0u32)
         let v_id = child(parsed, arguments, 1u32)
         let c_id = child(parsed, arguments, 2u32)
         let dv = try expression(context, mut body, d_id, reachable, false, false, none, false, false, true)
+        if let present(da) = dv {
+            let _ = try pointer_pointee(da, true, node(parsed, d_id).span)
+        }
         let vv = try expression(context, mut body, v_id, reachable && dv.is_present(), false, false, present(ValueType.Concrete(Scalar.U8)))
+        try require_type(mut body, vv, ValueType.Concrete(Scalar.U8), node(parsed, v_id).span)
         let cv = try expression(context, mut body, c_id, reachable && vv.is_present(), false, false, present(ValueType.Concrete(Scalar.Usize)))
+        try require_type(mut body, cv, ValueType.Concrete(Scalar.Usize), node(parsed, c_id).span)
         let res = if cv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
         body.record(id, Fact(res, present(Binding.Ext(7u8, 2u8, d_id, v_id, c_id)), none))
         return true
@@ -337,30 +504,39 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         return true
     }
     if is_ptr_swap && arguments.children.end - arguments.children.begin == 2u32 {
+        try require_call_safety(true, body.unsafe_context, path.span)
         let a_id = child(parsed, arguments, 0u32)
         let b_id = child(parsed, arguments, 1u32)
         let av = try expression(context, mut body, a_id, reachable, false, false, none, false, false, true)
-        let bv = try expression(context, mut body, b_id, reachable && av.is_present(), false, false, none, false, false, true)
+        let a_elem = if let present(aa) = av {
+            present(try pointer_pointee(aa, true, node(parsed, a_id).span))
+        } else { none }
+        let bv = try expression(context, mut body, b_id, reachable && av.is_present(), false, false, av, false, false, true)
+        if let present(ba) = bv {
+            let b_elem = try pointer_pointee(ba, true, node(parsed, b_id).span)
+            if let present(ae) = a_elem {
+                try require_type(mut body, present(b_elem), ae, node(parsed, b_id).span)
+            }
+        }
         let res = if bv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
         body.record(id, Fact(res, present(Binding.Ext(40u8, 0u8, a_id, b_id, NodeId(0u32))), none))
         return true
     }
-    if is_ptr_drop || is_mem_forget {
-        var completes = true
-        for ai in arguments.children.begin..arguments.children.end {
-            let av = try expression(context, mut body, parsed.children[ai as usize], reachable && completes, false, false, none, false, false, true)
-            completes = completes && av.is_present()
-        }
-        let res = if completes { present(ValueType.Concrete(Scalar.Unit)) } else { none }
-        body.record(id, Fact(res, present(Binding.Ext(20u8, 0u8, NodeId(0u32), NodeId(0u32), NodeId(0u32))), none))
-        return true
-    }
     if is_ptr_replace && arguments.children.end - arguments.children.begin == 2u32 {
+        try require_call_safety(true, body.unsafe_context, path.span)
         let p_id = child(parsed, arguments, 0u32)
         let v_id = child(parsed, arguments, 1u32)
         let p_val = try expression(context, mut body, p_id, reachable, false, false, none, false, false, true)
-        let v_val = try expression(context, mut body, v_id, reachable && p_val.is_present(), false, false, none, false, false, true)
-        let res = if v_val.is_present() { v_val } else { none }
+        let expected_val = if let present(pa) = p_val {
+            present(try pointer_pointee(pa, true, node(parsed, p_id).span))
+        } else { none }
+        let v_val = try expression(context, mut body, v_id, reachable && p_val.is_present(), false, false, expected_val, false, false, true)
+        if let present(exp_v) = expected_val {
+            try require_pointer_value_type(mut body, v_val, exp_v, node(parsed, v_id).span)
+        }
+        let res = if v_val.is_present() {
+            if expected_val.is_present() { expected_val } else { v_val }
+        } else { none }
         body.record(id, Fact(res, present(Binding.Ext(30u8, 0u8, p_id, v_id, NodeId(0u32))), none))
         return true
     }
@@ -369,13 +545,14 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         let p_id = child(parsed, arguments, 0u32)
         let l_id = child(parsed, arguments, 1u32)
         let p_val = try expression(context, mut body, p_id, reachable)
-        let l_val = try expression(context, mut body, l_id, reachable && p_val.is_present())
+        if let present(pa) = p_val {
+            let _ = try pointer_pointee(pa, writable_slice, node(parsed, p_id).span)
+        }
+        let l_val = try expression(context, mut body, l_id, reachable && p_val.is_present(), false, false, present(ValueType.Concrete(Scalar.Usize)))
+        try require_type(mut body, l_val, ValueType.Concrete(Scalar.Usize), node(parsed, l_id).span)
         let res = if !l_val.is_present() { none }
             else if writable_slice, let present(ValueType.Pointer(pointer)) = p_val,
                 let Pointee.Scalar(Scalar.U8) = pointer.pointee {
-                if let PointerAccess.Read = pointer.access {
-                    throw CheckError(CheckPhase.Type, node(parsed, p_id).span, "mutable slice requires a mutable pointer")
-                }
                 present(ValueType.MutableBytes(SliceBacking.Anonymous))
             }
             else if byte_view { present(ValueType.BorrowedBytes) }
@@ -389,9 +566,13 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         body.record(id, Fact(res, present(Binding.Ext(8u8, 0u8, p_id, l_id, NodeId(0u32))), none))
         return true
     }
-    if is_ptr_read && arguments.children.end - arguments.children.begin == 1u32 {
+    if (is_ptr_read || is_ptr_read_volatile) && arguments.children.end - arguments.children.begin == 1u32 {
+        try require_call_safety(true, body.unsafe_context, path.span)
         let arg_id = child(parsed, arguments, 0u32)
         let av = try expression(context, mut body, arg_id, reachable, false, false, none, false, false, true)
+        if let present(pa) = av {
+            let _ = try pointer_pointee(pa, false, node(parsed, arg_id).span)
+        }
         let res = match av {
             present(ValueType.DoublePointer(_, inner)) => present(ValueType.Pointer(inner)),
             present(ValueType.Pointer(thin)) => present(match thin.pointee {
@@ -402,8 +583,13 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
             }),
             other => other
         }
-        body.record(id, Fact(res, present(Binding.Ext(5u8, 0u8, arg_id, NodeId(0u32), NodeId(0u32))), none))
+        let read_flag: u8 = if is_ptr_read_volatile { 1u8 } else { 0u8 }
+        body.record(id, Fact(res, present(Binding.Ext(5u8, read_flag, arg_id, NodeId(0u32), NodeId(0u32))), none))
         return true
+    }
+    if is_ptr_drop || is_mem_forget || is_mem_drop || is_ptr_write || is_ptr_copy_ov || is_ptr_copy_no ||
+        is_ptr_write_bytes || is_ptr_swap || is_ptr_replace || is_ptr_read || is_ptr_read_volatile || is_from_raw {
+        throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
     }
     false
 }
@@ -448,24 +634,56 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
         }
         let operand = child(parsed, arguments, 0u32)
         let outer = node(parsed, ungroup(parsed, operand))
-        let inner = if outer.kind.is(NodeKind.Unary) && read bytes[outer.span.begin as usize..outer.span.begin as usize + 3usize] == b"mut" {
-            child(parsed, outer, 0u32)
-        } else { operand }
+        let has_mut = outer.kind.is(NodeKind.Unary) && outer.span.end - outer.span.begin >= 3u32 &&
+            read bytes[outer.span.begin as usize..outer.span.begin as usize + 3usize] == b"mut"
+        let inner = if has_mut { child(parsed, outer, 0u32) } else { operand }
+        let inner_span = node(parsed, inner).span
+        let mark = body.exclusive_loans.mark()
+        var from_mut_indexed = false
+        if let present(place) = try checked_place(context, mut body, inner) {
+            try loan_place(mut body, place, inner, inner, inner_span, reachable, LoanMode.Exclusive)
+            body.exclusive_loans.release_to(mark)
+        } else {
+            var root = ungroup(parsed, inner)
+            while node(parsed, root).kind.is(NodeKind.Field) || node(parsed, root).kind.is(NodeKind.Group) {
+                root = child(parsed, node(parsed, root), 0u32)
+            }
+            let rn = node(parsed, root)
+            if rn.kind.is(NodeKind.Index) {
+                let lender = indexed_loan_base(parsed, root)
+                if let present(cplace) = try checked_place(context, mut body, lender) {
+                    try loan_place(mut body, cplace, inner, lender, inner_span, reachable, LoanMode.Exclusive)
+                    body.exclusive_loans.release_to(mark)
+                    from_mut_indexed = true
+                }
+            } else if !rn.kind.is(NodeKind.Unary) && !rn.kind.is(NodeKind.Call) {
+                throw CheckError(CheckPhase.Ownership, inner_span, "from_mut requires a mutable place")
+            }
+        }
         let value = try expression(context, mut body, inner, reachable, false, false, none, false, false, true)
         let result = match value {
             present(ValueType.Concrete(s)) => present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(s)))),
             present(ValueType.Integer(iv)) => {
                 let sc = if let present(ValueType.Pointer(ep)) = expected, let Pointee.Scalar(es) = ep.pointee { es }
                     else { body.integers.known(ValueType.Integer(iv)).or(Scalar.I32) }
-                try require_type(mut body, present(ValueType.Integer(iv)), ValueType.Concrete(sc), node(parsed, inner).span)
+                try require_type(mut body, present(ValueType.Integer(iv)), ValueType.Concrete(sc), inner_span)
                 present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(sc))))
             },
-            present(ValueType.Product(p) | ValueType.ReadProduct(p)) => present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Product(p)))),
+            present(ValueType.Product(p) | ValueType.MutReceiverResult(p)) =>
+                present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Product(p)))),
+            present(ValueType.ReadProduct(p)) =>
+                if from_mut_indexed { present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Product(p)))) }
+                else { throw CheckError(CheckPhase.Ownership, inner_span, "from_mut requires a mutable place") },
             present(ValueType.Enumeration(e)) => present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Enumeration(e)))),
             present(ValueType.Array(a)) => present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(a.element)))),
-            present(ValueType.MutableBytes(_) | ValueType.BorrowedBytes | ValueType.StaticBytes) => present(ValueType.ByteSlicePointer(PointerAccess.Mut)),
+            present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)) =>
+                present(ValueType.ByteSlicePointer(PointerAccess.Mut)),
+            present(ValueType.BorrowedBytes | ValueType.StaticBytes | ValueType.ByteSlicePointer(PointerAccess.Read)) =>
+                throw CheckError(CheckPhase.Ownership, inner_span, "from_mut cannot create a mutable slice pointer from a read-only view"),
+            present(ValueType.ReadByteProduct(_)) =>
+                throw CheckError(CheckPhase.Ownership, inner_span, "from_mut requires a mutable place"),
             none => none,
-            _ => present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8))))
+            _ => throw unsupported(inner_span)
         }
         body.record(id, Fact(result, present(Binding.Ext(18u8, 1u8, inner, NodeId(0u32), NodeId(0u32))), none))
         return true
@@ -476,17 +694,69 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
         }
         let dest_arg = child(parsed, arguments, 0u32)
         let outer = node(parsed, ungroup(parsed, dest_arg))
-        let inner = if outer.kind.is(NodeKind.Unary) && read bytes[outer.span.begin as usize..outer.span.begin as usize + 3usize] == b"mut" {
-            child(parsed, outer, 0u32)
-        } else { dest_arg }
+        let has_mut = outer.kind.is(NodeKind.Unary) && outer.span.end - outer.span.begin >= 3u32 &&
+            read bytes[outer.span.begin as usize..outer.span.begin as usize + 3usize] == b"mut"
+        let inner = if has_mut { child(parsed, outer, 0u32) } else { dest_arg }
+        let dest_span = node(parsed, inner).span
+        let mark = body.exclusive_loans.mark()
+        var replace_indexed = false
+        if let present(place) = try checked_place(context, mut body, inner) {
+            try loan_place(mut body, place, inner, inner, dest_span, reachable, LoanMode.Exclusive)
+            body.exclusive_loans.release_to(mark)
+        } else {
+            var root = ungroup(parsed, inner)
+            while node(parsed, root).kind.is(NodeKind.Field) || node(parsed, root).kind.is(NodeKind.Group) {
+                root = child(parsed, node(parsed, root), 0u32)
+            }
+            let rn = node(parsed, root)
+            if rn.kind.is(NodeKind.Index) {
+                let lender = indexed_loan_base(parsed, root)
+                if let present(cplace) = try checked_place(context, mut body, lender) {
+                    try loan_place(mut body, cplace, inner, lender, dest_span, reachable, LoanMode.Exclusive)
+                    body.exclusive_loans.release_to(mark)
+                    replace_indexed = true
+                }
+            } else if !rn.kind.is(NodeKind.Unary) && !rn.kind.is(NodeKind.Call) {
+                throw CheckError(CheckPhase.Ownership, dest_span, "mem.replace requires a mutable place")
+            }
+        }
         let dest_val = try expression(context, mut body, inner, reachable, false, false, none, false, false, true)
+        if let present(actual_dest) = dest_val {
+            match actual_dest {
+                ValueType.ReadProduct(_) => {
+                    if !replace_indexed {
+                        throw CheckError(CheckPhase.Ownership, dest_span, "mem.replace requires a mutable place")
+                    }
+                },
+                ValueType.ReadByteProduct(_) | ValueType.StaticBytes => {
+                    throw CheckError(CheckPhase.Ownership, dest_span, "mem.replace requires a mutable place")
+                },
+                ValueType.BorrowedBytes | ValueType.StaticText | ValueType.BorrowedText => {
+                    throw CheckError(CheckPhase.Ownership, dest_span, "mem.replace requires a mutable place")
+                },
+                ValueType.NamedText(_) | ValueType.ByteArray(_) | ValueType.ConstantArray(_) => {
+                    throw CheckError(CheckPhase.Ownership, dest_span, "mem.replace requires a mutable place")
+                },
+                ValueType.BorrowedProducts(_) | ValueType.ByteSlicePointer(PointerAccess.Read) => {
+                    throw CheckError(CheckPhase.Ownership, dest_span, "mem.replace requires a mutable place")
+                },
+                _ => {}
+            }
+            let inner_node = node(parsed, ungroup(parsed, inner))
+            if inner_node.kind.is(NodeKind.Call), !(if let ValueType.MutReceiverResult(_) = actual_dest { true } else { false }) {
+                throw CheckError(CheckPhase.Ownership, dest_span, "mem.replace requires a mutable place")
+            }
+        }
         let owned_dest = match dest_val {
-            present(ValueType.ReadProduct(p)) => present(ValueType.Product(p)),
+            present(ValueType.MutReceiverResult(p) | ValueType.ReadProduct(p)) => present(ValueType.Product(p)),
             present(other) => present(other),
             none => none
         }
         let val_id = child(parsed, arguments, 1u32)
         let src_val = try expression(context, mut body, val_id, reachable && owned_dest.is_present(), false, false, owned_dest)
+        if let present(exp_dest) = owned_dest {
+            try require_type(mut body, src_val, exp_dest, node(parsed, val_id).span)
+        }
         let result = if src_val.is_present() { owned_dest } else { none }
         body.record(id, Fact(result, present(Binding.Ext(30u8, 1u8, inner, val_id, NodeId(0u32))), none))
         return true
@@ -497,12 +767,19 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
         if (is_wp || is_wpm) && arguments.children.end - arguments.children.begin == 1u32 {
             let arg_id = child(parsed, arguments, 0u32)
             let av = try expression(context, mut body, arg_id, reachable, false, false, present(ValueType.Concrete(Scalar.Usize)))
+            try require_type(mut body, av, ValueType.Concrete(Scalar.Usize), node(parsed, arg_id).span)
             let types = node(parsed, child(parsed, callee, 1u32))
-            let pt = if types.children.end - types.children.begin == 1u32,
-                let success(ga) = capture generic_call_argument(context, try generic_type_argument(parsed, child(parsed, types, 0u32))),
-                let GenericArgument.Named(p) = ga { p }
-                else if let DataType.Pointer(ep) = context.declarations[context.owner.module_index].functions[context.owner.index].result { ep.pointee }
-                else { Pointee.Scalar(Scalar.U8) }
+            if types.children.end - types.children.begin != 1u32 {
+                throw CheckError(CheckPhase.Type, types.span, "without_provenance requires exactly one type argument")
+            }
+            let ann = try generic_type_argument(parsed, child(parsed, types, 0u32))
+            let ga = try generic_call_argument(context, ann)
+            let pt = match ga {
+                GenericArgument.Named(p) => p,
+                GenericArgument.Optional(p) => Pointee.from_optional(try copy_payload_from_pointee(p, ann.span)),
+                GenericArgument.Pointer(_, _) => Pointee.Scalar(Scalar.Usize),
+                _ => throw unsupported(ann.span)
+            }
             let acc = if is_wpm { PointerAccess.Mut } else { PointerAccess.Read }
             let res = if av.is_present() { present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt))) } else { none }
             body.record(id, Fact(res, present(Binding.Ext(0u8, 0u8, arg_id, NodeId(0u32), NodeId(0u32))), none))
@@ -515,21 +792,29 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
     }
     if callee.kind.is(NodeKind.Name) && arguments.children.end - arguments.children.begin == 2u32 {
         let csp = read bytes[callee.span.begin as usize..callee.span.end as usize]
-        if csp == b"min" || csp == b"max" {
-            let a_id = child(parsed, arguments, 0u32)
-            let b_id = child(parsed, arguments, 1u32)
-            let av = try expression(context, mut body, a_id, reachable, false, false, expected)
-            let bv = try expression(context, mut body, b_id, reachable && av.is_present(), false, false, av)
-            let res = if bv.is_present() { av } else { none }
-            let op_flag = if csp == b"min" { 0u8 } else { 1u8 }
-            body.record(id, Fact(res, present(Binding.Ext(23u8, op_flag, a_id, b_id, NodeId(0u32))), none))
-            return true
-        }
-        if csp == b"slice_ptr" || csp == b"slice_ptr_mut" {
+        let is_minmax = csp == b"min" || csp == b"max"
+        let is_slice_ptr = csp == b"slice_ptr" || csp == b"slice_ptr_mut"
+        if (is_slice_ptr || (is_minmax &&
+            context.resolve(body, csp.to_vec()).is_none() &&
+            (capture function_target(context, context.owner.module_index, csp.to_vec(), callee.span)).is_failure())) {
+            if csp == b"min" || csp == b"max" {
+                let a_id = child(parsed, arguments, 0u32)
+                let b_id = child(parsed, arguments, 1u32)
+                let av = try expression(context, mut body, a_id, reachable, false, false, expected)
+                let bv = try expression(context, mut body, b_id, reachable && av.is_present(), false, false, av)
+                if let present(a_actual) = av {
+                    try require_type(mut body, bv, a_actual, node(parsed, b_id).span)
+                }
+                let res = if bv.is_present() { av } else { none }
+                let op_flag = if csp == b"min" { 0u8 } else { 1u8 }
+                body.record(id, Fact(res, present(Binding.Ext(23u8, op_flag, a_id, b_id, NodeId(0u32))), none))
+                return true
+            }
             let p_id = child(parsed, arguments, 0u32)
             let l_id = child(parsed, arguments, 1u32)
             let p_val = try expression(context, mut body, p_id, reachable)
-            let l_val = try expression(context, mut body, l_id, reachable && p_val.is_present())
+            let l_val = try expression(context, mut body, l_id, reachable && p_val.is_present(), false, false, present(ValueType.Concrete(Scalar.Usize)))
+            try require_type(mut body, l_val, ValueType.Concrete(Scalar.Usize), node(parsed, l_id).span)
             let acc = if csp == b"slice_ptr_mut" { PointerAccess.Mut } else { PointerAccess.Read }
             let res = if !l_val.is_present() { none }
                 else if csp == b"slice_ptr" {
@@ -587,6 +872,47 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 context.libraries, context.owner.module_index, none, pointer)
             if let Pointee.Scalar(s) = target_pt {
                 let value = try expression(context, mut body, operand, reachable)
+                if let present(src_vt) = value {
+                    let target_size = s.hosted_layout().size
+                    let src_size: u64 = match src_vt {
+                        ValueType.Concrete(sc) => sc.hosted_layout().size,
+                        ValueType.Integer(_) => {
+                            let sc = body.integers.known(src_vt).or(Scalar.I32)
+                            try require_type(mut body, value, ValueType.Concrete(sc), node(parsed, operand).span)
+                            sc.hosted_layout().size
+                        },
+                        ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.Callable(_) => 8u64,
+                        ValueType.ByteSlicePointer(_) | ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) => 16u64,
+                        ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) => 16u64,
+                        ValueType.TrackedSlice(_, _) | ValueType.BorrowedProducts(_) => 16u64,
+                        ValueType.Array(a) => {
+                            let present(lay) = a.hosted_layout() else { throw unsupported(node(parsed, operand).span) }
+                            lay.size
+                        },
+                        ValueType.Product(p) | ValueType.ReadProduct(p) => {
+                            let present(lay) = context.layouts[p.module_index][p.index].layout else { throw unsupported(node(parsed, operand).span) }
+                            lay.size
+                        },
+                        ValueType.Enumeration(e) => {
+                            let en = read context.declarations[e.module_index].enumerations[e.index]
+                            if !en.has_payloads { en.representation.hosted_layout().size }
+                            else if let present(lay) = en.payload_layout { lay.size }
+                            else { throw unsupported(node(parsed, operand).span) }
+                        },
+                        ValueType.Optional(cp) => {
+                            let lay = try field_layout(context.layouts, context.declarations, FieldType.Optional(cp), node(parsed, operand).span)
+                            lay.size
+                        },
+                        ValueType.Outcome(oc) => {
+                            let lay = try field_layout(context.layouts, context.declarations, FieldType.Outcome(oc), node(parsed, operand).span)
+                            lay.size
+                        },
+                        _ => throw CheckError(CheckPhase.Type, node(parsed, operand).span, "transmute source and target types must have the same size")
+                    }
+                    if src_size != target_size {
+                        throw CheckError(CheckPhase.Type, node(parsed, operand).span, "transmute source and target types must have the same size")
+                    }
+                }
                 let result = if value.is_present() { present(ValueType.Concrete(s)) } else { none }
                 body.record(id, Fact(result, present(Binding.Ext(3u8, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
                 return true

@@ -249,7 +249,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                 Operation.DropOptionalField(_, _, place) => {
                     try verify_owned_alias(aliases, state, generations, place, span)
                 },
-                Operation.BorrowOptionalField(_, _, base) | Operation.ProjectStorage(_, _, base) | Operation.ByteArrayView(_, _, base, _, _) | Operation.ByteSliceReborrow(_, base, _, _) | Operation.SliceRange(base, _, _, _, _) | Operation.TextBytes(base) | Operation.ProjectByteTail(_, base) | Operation.ByteReborrow(_, base) | Operation.ByteTransmute(_, base) | Operation.ByteFromRef(base) | Operation.RawToByteSlice(base) => {
+                Operation.BorrowOptionalField(_, _, base) | Operation.ProjectStorage(_, _, base) | Operation.ProjectOptionalField(_, _, _, base) | Operation.ByteArrayView(_, _, base, _, _) | Operation.ByteSliceReborrow(_, base, _, _) | Operation.SliceRange(base, _, _, _, _) | Operation.TextBytes(base) | Operation.ProjectByteTail(_, base) | Operation.ByteReborrow(_, base) | Operation.ByteTransmute(_, base) | Operation.ByteFromRef(base) | Operation.RawToByteSlice(base) => {
                     try verify_owned_alias(aliases, state, generations, base, span)
                     origin = aliases[base]
                 },

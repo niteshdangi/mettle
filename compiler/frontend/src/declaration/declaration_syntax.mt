@@ -59,7 +59,7 @@ internal fn function_attributes(read bytes: [u8], read parsed: Parsed, item: Syn
 }
 
 internal fn tracking_requires_native(span: Span): CheckError {
-    CheckError(CheckPhase.Feature, span, "track_caller requires a synchronous native function")
+    CheckError(CheckPhase.Feature, span, "track_caller requires a native function")
 }
 
 fn enum_discriminant(read bytes: [u8], read parsed: Parsed, expression: SyntaxNode,
@@ -323,7 +323,6 @@ internal fn signature_header(read bytes: [u8], read parsed: Parsed,
             region_binder = present(child(parsed, parameter, 0u32))
             none
         } else {
-            if tracking { throw unsupported(generics.span) }
             for id in parameters.as_slice() {
                 let parameter = node(parsed, id)
                 let annotation = parameter_annotation(parsed, parameter)
@@ -437,7 +436,7 @@ internal fn bare_signature(read sources: List<SourceModule>, read declarations: 
     }
     if !found { return none }
     let item = node(parsed, header.declaration)
-    if header.unsafe_call || header.track_caller || header.c_symbol.is_present() { throw unsupported(item.span) }
+    if header.unsafe_call || header.c_symbol.is_present() { throw unsupported(item.span) }
     var takes = with_capacity<bool>(header.parameters.len())
     for index in 0usize..header.parameters.len() {
         let parameter = node(parsed, header.parameters[index])

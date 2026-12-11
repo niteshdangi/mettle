@@ -1,6 +1,7 @@
 import alloc.string.String;
 import alloc.vec.List;
 import core.iter.Iterator;
+import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
 import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement };
 import mettle_types.TypeIdentity;
@@ -10,7 +11,7 @@ import super.super.{ ArrayOperand, Binding, Body, CellSource, CheckError, CheckP
     NominalType, SourceFile, Specialization, SpecializationArguments, SpecializedEffect, ValueType, child, name, node, require_type, source_file, unsupported };
 import super.super.types.nominal_types.product_member;
 import super.super.generics.generic_bodies.{ dependent_constructor_field, require_call_safety };
-import super.super.resolution.name_lookup.{ constructor_target, function_target, inside_module };
+import super.super.resolution.name_lookup.{ constructor_target, declared_module, function_target, inside_module };
 import super.super.resolution.intrinsics.operator_span;
 import super.super.generics.obligations.nominal_bound;
 import super.places.{ checked_fact, checked_place, loan_place, optional_cell_source, product_field_index, ungroup };
@@ -47,6 +48,22 @@ fn mark_format_choice<region r>(read context: Context<region r>, mut body: Body,
     body.record(id, Fact(present(value), binding, none))
 }
 
+fn format_message_product<region r>(read context: Context<region r>, expected: DataType, span: Span): ProductId throws CheckError {
+    match expected {
+        DataType.RegionProduct(message, _) | DataType.Product(message) => message,
+        _ => {
+            if let present(core_root) = context.libraries.get(b"core".to_vec()),
+                let present(fmt_mod) = declared_module(context.sources, *core_root, b"fmt".to_vec()),
+                let present(found_message) = context.declarations[fmt_mod.index].type_names.get(b"Message".to_vec()),
+                let NominalType.Product(message) = *found_message {
+                message
+            } else {
+                throw CheckError(CheckPhase.Signature, span, "a 'format' parameter must have type core.fmt.Message")
+            }
+        }
+    }
+}
+
 internal fn format_argument<region r>(read context: Context<region r>, mut body: Body,
     argument: NodeId, expected: DataType): ValueType? throws CheckError {
     let parsed = read context.source.syntax
@@ -54,6 +71,11 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
     var wrappers = List<NodeId>()
     while true {
         let item = node(parsed, cursor)
+        if item.kind.is(NodeKind.NamedArgument) && item.children.end - item.children.begin == 2u32 {
+            wrappers.push(cursor)
+            cursor = child(parsed, item, 1u32)
+            continue
+        }
         if !(item.kind.is(NodeKind.Group) || item.kind.is(NodeKind.Block)) ||
             item.children.end - item.children.begin != 1u32 { break }
         let inner = child(parsed, item, 0u32)
@@ -70,8 +92,8 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
             return found.scalar
         }
     }
+    let message = try format_message_product(context, expected, item.span)
     if item.kind.is(NodeKind.Interpolation) || item.kind.is(NodeKind.Text) {
-        let DataType.RegionProduct(message, _) = expected else { throw unsupported(item.span) }
         let scope = message.module_index
         let functions = read context.declarations[scope]
         var hole_count = 0usize
@@ -113,7 +135,7 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
                                 try require_type(mut body, actual, ValueType.Concrete(sc), node(parsed, hole_expr).span)
                                 present(GenericArgument.Named(Pointee.Scalar(sc)))
                             },
-                            ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.RegionProduct(p, _) => {
+                            ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.MutReceiverResult(p) | ValueType.RegionProduct(p, _) => {
                                 let is_byte_display = context.layouts[p.module_index][p.index].fields.len() == 1usize &&
                                     (if let FieldType.RegionReadProduct(bp, 0usize) = context.layouts[p.module_index][p.index].fields[0usize].field_type {
                                         context.layouts[bp.module_index][bp.index].layout.is_none()
@@ -122,6 +144,16 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
                                 else { present(GenericArgument.Named(Pointee.Product(p))) }
                             },
                             ValueType.Enumeration(e) => present(GenericArgument.Named(Pointee.Enumeration(e))),
+                            ValueType.Pointer(pt) => present(GenericArgument.Pointer(pt.access, pt.pointee)),
+                            ValueType.Optional(cp) => match cp {
+                                mettle_types.CopyPayload.Scalar(s) => present(GenericArgument.Optional(Pointee.Scalar(s))),
+                                mettle_types.CopyPayload.Product(p) | mettle_types.CopyPayload.ReadProduct(p) =>
+                                    present(GenericArgument.Optional(Pointee.Product(p))),
+                                mettle_types.CopyPayload.Enumeration(e) | mettle_types.CopyPayload.ReadEnumeration(e) =>
+                                    present(GenericArgument.Optional(Pointee.Enumeration(e))),
+                                _ => { throw unsupported(node(parsed, hole_expr).span) }
+                            },
+                            ValueType.StaticBytes | ValueType.BorrowedBytes => present(GenericArgument.Slice(Pointee.Scalar(Scalar.U8))),
                             _ => throw unsupported(node(parsed, hole_expr).span)
                         }
                         if let present(ga) = gen_arg {
@@ -153,8 +185,34 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
         for wrapper in wrappers.as_slice() { body.record(wrapper, Fact(value, none, none)) }
         return value
     }
-    let DataType.RegionProduct(message, _) = expected else {
-        throw CheckError(CheckPhase.Feature, node(parsed, argument).span, "native format recipe construction is not supported yet")
+    if item.kind.is(NodeKind.Unsafe) && item.children.end - item.children.begin == 1u32 {
+        let outer = body.unsafe_context
+        body.unsafe_context = true
+        let inner = try format_argument(context, mut body, child(parsed, item, 0u32), expected)
+        body.unsafe_context = outer
+        body.record(cursor, Fact(inner, none, none))
+        for wrapper in wrappers.as_slice() { body.record(wrapper, Fact(inner, none, none)) }
+        return inner
+    }
+    if item.kind.is(NodeKind.Block) && item.children.end > item.children.begin {
+        let mark = body.shadows.len()
+        var active = true
+        let count = item.children.end - item.children.begin
+        for pos in 0u32..(count - 1u32) {
+            let stmt = child(parsed, item, pos)
+            active = (try expression(context, mut body, stmt, active)).is_present()
+        }
+        let tail = child(parsed, item, count - 1u32)
+        let result = if node(parsed, tail).semicolon {
+            let _ = try expression(context, mut body, tail, active)
+            throw CheckError(CheckPhase.Type, item.span, "an f-string can only be passed to a 'format' parameter")
+        } else {
+            try format_argument(context, mut body, tail, expected)
+        }
+        body.restore_scope(mark)
+        body.record(cursor, Fact(result, none, none))
+        for wrapper in wrappers.as_slice() { body.record(wrapper, Fact(result, none, none)) }
+        return result
     }
     if item.kind.is(NodeKind.If) && format_literal_choice(parsed, cursor) {
         let original = try expression(context, mut body, cursor, true)
@@ -166,11 +224,45 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
         }
         throw unsupported(item.span)
     }
+    if item.kind.is(NodeKind.If) && item.children.end - item.children.begin == 3u32 {
+        let cond_id = child(parsed, item, 0u32)
+        let cond_ty = try expression(context, mut body, cond_id, true, false, true)
+        if let present(value) = cond_ty, !body.integers.unify(value, ValueType.Concrete(Scalar.Bool)) {
+            throw CheckError(CheckPhase.Type, node(parsed, cond_id).span, "if condition must be bool")
+        }
+        let left = try format_argument(context, mut body, child(parsed, item, 1u32), expected)
+        let right = try format_argument(context, mut body, child(parsed, item, 2u32), expected)
+        let joined = match (left, right) {
+            (present(ValueType.RegionProduct(m1, b1)), present(ValueType.RegionProduct(m2, b2))) => {
+                if !m1.is(m2) { throw CheckError(CheckPhase.Type, item.span, "if branches must have the same result type") }
+                let backing = if let present(common) = b1.common(b2) { common } else { SliceBacking.Anonymous }
+                present(ValueType.RegionProduct(m1, backing))
+            },
+            (present(ValueType.RegionProduct(m1, b1)), none) => present(ValueType.RegionProduct(m1, b1)),
+            (none, present(ValueType.RegionProduct(m2, b2))) => present(ValueType.RegionProduct(m2, b2)),
+            (none, none) => none,
+            _ => { throw CheckError(CheckPhase.Type, item.span, "if branches must have the same result type") }
+        }
+        body.record(cursor, Fact(joined, none, none))
+        for wrapper in wrappers.as_slice() { body.record(wrapper, Fact(joined, none, none)) }
+        return joined
+    }
     let fallback = try expression(context, mut body, cursor, true, false, false, present(ValueType.RegionProduct(message, SliceBacking.Anonymous)))
-    if let present(ValueType.RegionProduct(found, _)) = fallback, found.is(message) {
+    let present(actual_val) = fallback else {
+        for wrapper in wrappers.as_slice() { body.record(wrapper, Fact(none, none, none)) }
+        return none
+    }
+    if let ValueType.RegionProduct(found, _) = actual_val, found.is(message) {
+        for wrapper in wrappers.as_slice() { body.record(wrapper, Fact(fallback, none, none)) }
         return fallback
     }
-    throw CheckError(CheckPhase.Feature, node(parsed, argument).span, "native format recipe construction is not supported yet")
+    if let ValueType.Product(found) = actual_val, found.is(message) {
+        let res = present(ValueType.RegionProduct(message, SliceBacking.Anonymous))
+        body.record(cursor, Fact(res, none, none))
+        for wrapper in wrappers.as_slice() { body.record(wrapper, Fact(res, none, none)) }
+        return res
+    }
+    throw CheckError(CheckPhase.Type, node(parsed, argument).span, "argument does not match the expected format message type")
 }
 
 internal fn readonly_array(read source: SourceFile, argument: NodeId): NodeId? throws CheckError {

@@ -3,9 +3,10 @@ import alloc.string.String
 import alloc.vec.List
 import core.text.{ Text, from_utf8 }
 import mettle_foundation.{ Span, SOURCE_BYTES }
+import super.lexer.tokenize
 import super.token.{ Kind, Token }
 import super.tree.{ NodeId, NodeKind, SyntaxNode, Parsed }
-import super.parser.{ is_identifier, is_type_fragment, parse }
+import super.parser.{ is_identifier, is_type_fragment, parse, fragment_end }
 
 pub copy type ExpansionError { pub span: Span; pub fault: ExpansionFault }
 pub copy enum ExpansionFault {
@@ -42,18 +43,33 @@ extend ExpansionFault {
 pub copy type Origin { pub start: usize; pub spelling: Span; pub invocation: Span?; pub reference: bool }
 pub type Expansion { pub bytes: List<u8>; pub origins: List<Origin>; pub assemblies: List<u32> }
 
-copy enum Fragment { Ident, Literal, Symbol, Type }
-copy enum Matcher { Fixed(Span), Capture(Fragment) }
-copy enum Substitution { Fixed(Token), Trivia(Span), Capture(Slot), Repeat(usize) }
+copy enum Fragment { Ident, Literal, Symbol, Type, Expr, Stmt, Pat, Block, Item, Path, Vis, Meta }
 copy enum Quantifier { Star, Plus, Optional }
 copy type Repetition { separator: Span?; quantifier: Quantifier }
-copy type Slot { index: usize; repeated: bool }
-type Pattern { fixed: List<Matcher>; repeated: List<Matcher>; repetition: Repetition?; suffix: List<Matcher> }
-type RepeatTemplate { parts: List<Substitution>; repetition: Repetition }
-type Template { parts: List<Substitution>; repeats: List<RepeatTemplate>; reference: bool }
+copy type Slot { index: usize; depth: usize }
+
+enum MatcherNode {
+    Fixed(Span),
+    Capture(Fragment, usize, Span),
+    Group(Span, Span, usize, usize),
+    Repeat(usize, usize, Repetition, List<usize>)
+}
+type Pattern { nodes: List<MatcherNode>; root_begin: usize; root_end: usize; slot_count: usize }
+
+enum Substitution {
+    Fixed(Token),
+    Trivia(Span),
+    Capture(Slot),
+    BuiltinCapture(Token),
+    Repeat(usize, usize, Repetition, List<usize>)
+}
+type Template { nodes: List<Substitution>; root_begin: usize; root_end: usize; reference: bool }
 type Rule { pattern: Pattern; output: Template }
-copy type CaptureValue { span: Span; identifier: bool }
-type Captures { fixed: List<CaptureValue>; repeated: List<List<CaptureValue>> }
+
+copy type CaptureValue { span: Span; identifier: bool; multi_token: bool }
+type CaptureBinding { depth: usize; value: CaptureValue; fragment: Fragment; item_ids: List<usize> }
+copy type Follower { text: Span?; variable: bool }
+
 copy enum PieceOrigin { Template, Argument, Forwarded }
 type Piece { bytes: List<u8>; span: Span; origin: PieceOrigin; reference: bool }
 pub type Edit { span: Span; tokens: List<Piece>; item: bool }
@@ -80,6 +96,7 @@ extend<region r> Arguments<region r> {
 
     fn capture_origin(value: CaptureValue, span: Span): (Span, PieceOrigin) throws ExpansionError {
         if self.pieces.is_empty() { return (value.span, PieceOrigin.Argument) }
+        if value.span.begin == value.span.end { return (span, PieceOrigin.Argument) }
         let index = self.piece_at(value.span.begin as usize)
         let offset = self.origins[2usize * index].start
         let piece = read self.pieces[index]
@@ -91,6 +108,55 @@ extend<region r> Arguments<region r> {
         } else { PieceOrigin.Argument }
         (Span(piece.span.source, piece.span.begin + (value.span.begin as usize - offset) as u32,
             piece.span.begin + (value.span.end as usize - offset) as u32), origin)
+    }
+
+    fn capture_bounds(value: CaptureValue, span: Span): (Span, Span) throws ExpansionError {
+        if self.pieces.is_empty() || value.span.begin == value.span.end {
+            let (origin_span, _) = try self.capture_origin(value, span)
+            return (Span(origin_span.source, origin_span.begin, origin_span.begin),
+                Span(origin_span.source, origin_span.end, origin_span.end))
+        }
+        let first_idx = self.piece_at(value.span.begin as usize)
+        let first_off = self.origins[2usize * first_idx].start as u32
+        let first_piece = read self.pieces[first_idx]
+        let begin_pos = first_piece.span.begin + (value.span.begin - first_off)
+        let last_idx = self.piece_at((value.span.end - 1u32) as usize)
+        let last_off = self.origins[2usize * last_idx].start as u32
+        let last_piece = read self.pieces[last_idx]
+        let end_pos = last_piece.span.begin + (value.span.end - last_off)
+        (Span(first_piece.span.source, begin_pos, begin_pos),
+            Span(last_piece.span.source, end_pos, end_pos))
+    }
+
+    fn emit_capture(value: CaptureValue, span: Span, mut out: List<Piece>): Unit throws ExpansionError {
+        if value.span.begin == value.span.end { return }
+        if self.pieces.is_empty() {
+            out.push(Piece(spelling(self.bytes, value.span).to_vec(), value.span, PieceOrigin.Argument, false))
+            return
+        }
+        var cursor = value.span.begin
+        while cursor < value.span.end {
+            let index = self.piece_at(cursor as usize)
+            let offset = self.origins[2usize * index].start as u32
+            let piece = read self.pieces[index]
+            let piece_end = offset + piece.bytes.len() as u32
+            let chunk_end = if value.span.end < piece_end { value.span.end } else { piece_end }
+            if chunk_end > cursor {
+                let origin = if value.identifier {
+                    if let PieceOrigin.Argument = piece.origin { PieceOrigin.Argument } else { PieceOrigin.Forwarded }
+                } else { PieceOrigin.Argument }
+                let spelled = Span(piece.span.source, piece.span.begin + (cursor - offset), piece.span.begin + (chunk_end - offset))
+                out.push(Piece(spelling(self.bytes, Span(value.span.source, cursor, chunk_end)).to_vec(), spelled, origin, false))
+            }
+            cursor = chunk_end
+            if cursor < value.span.end {
+                if index + 1usize < self.pieces.len() {
+                    let next_start = self.origins[2usize * (index + 1usize)].start as u32
+                    if next_start > cursor { cursor = next_start }
+                    else { break }
+                } else { break }
+            }
+        }
     }
 }
 
@@ -113,9 +179,46 @@ fn at(read bytes: [u8], read tokens: List<Token>, index: usize, read text: [u8])
     index < tokens.len() && spelling(bytes, tokens[index].span) == text
 }
 
+fn is_opener(read bytes: [u8], token: Token): bool {
+    if !token.kind.is(Kind.Symbol) { return false }
+    let text = spelling(bytes, token.span)
+    text == b"(" || text == b"[" || text == b"{"
+}
+
+fn is_closer(read bytes: [u8], token: Token): bool {
+    if !token.kind.is(Kind.Symbol) { return false }
+    let text = spelling(bytes, token.span)
+    text == b")" || text == b"]" || text == b"}"
+}
+
+fn pair_tokens(read bytes: [u8], read tokens: List<Token>): List<usize>? {
+    var close = List<usize>()
+    var open = List<usize>()
+    var expected = List<u8>()
+    for _ in 0usize..tokens.len() { close.push(tokens.len()) }
+    for i in 0usize..tokens.len() {
+        let token = tokens[i]
+        if !token.kind.is(Kind.Symbol) { continue }
+        let text = spelling(bytes, token.span)
+        if text.len() != 1usize { continue }
+        let byte = text[0usize]
+        if byte == b'(' || byte == b'[' || byte == b'{' {
+            open.push(i)
+            expected.push(if byte == b'(' { b')' } else if byte == b'[' { b']' } else { b'}' })
+        } else if byte == b')' || byte == b']' || byte == b'}' {
+            let present(start) = open.pop() else { return none }
+            let want = expected.pop().or_panic()
+            if byte != want { return none }
+            close[start] = i
+        }
+    }
+    if !open.is_empty() { return none }
+    present(take close)
+}
+
 fn close_group(read bytes: [u8], read tokens: List<Token>, opening: usize): usize {
     let open = spelling(bytes, tokens[opening].span)
-    let close = if open == b"(" { b")" } else { b"}" }
+    let close = if open == b"(" { b")" } else if open == b"[" { b"]" } else { b"}" }
     var depth = 1usize
     for i in (opening + 1usize)..tokens.len() {
         if at(bytes, tokens, i, open) { depth += 1usize }
@@ -127,19 +230,24 @@ fn close_group(read bytes: [u8], read tokens: List<Token>, opening: usize): usiz
     tokens.len()
 }
 
-fn repetition_suffix(read bytes: [u8], read tokens: List<Token>, mut index: usize, error: ExpansionError): Repetition throws ExpansionError {
+fn repetition_suffix(read bytes: [u8], read tokens: List<Token>, mut index: usize, end: usize,
+    malformed: ExpansionError, unsupported: ExpansionError): (Repetition, usize) throws ExpansionError {
+    if index >= end { throw malformed }
     var separator: Span? = none
     if !at(bytes, tokens, index, b"*") && !at(bytes, tokens, index, b"+") && !at(bytes, tokens, index, b"?") {
-        if !at(bytes, tokens, index, b",") && !at(bytes, tokens, index, b";") { throw error }
+        if is_opener(bytes, tokens[index]) || is_closer(bytes, tokens[index]) { throw unsupported }
         separator = present(tokens[index].span)
         index += 1usize
+        if index >= end { throw malformed }
     }
     let quantifier = if at(bytes, tokens, index, b"*") { Quantifier.Star }
         else if at(bytes, tokens, index, b"+") { Quantifier.Plus }
-        else if at(bytes, tokens, index, b"?") && separator.is_none() { Quantifier.Optional }
-        else { throw error }
+        else if at(bytes, tokens, index, b"?") {
+            if separator.is_present() { throw malformed }
+            Quantifier.Optional
+        } else { throw malformed }
     index += 1usize
-    Repetition(separator, quantifier)
+    (Repetition(separator, quantifier), index)
 }
 
 fn literal(read bytes: [u8], token: Token): bool {
@@ -148,13 +256,21 @@ fn literal(read bytes: [u8], token: Token): bool {
         (token.kind.is(Kind.Word) && (spelling(bytes, token.span) == b"true" || spelling(bytes, token.span) == b"false"))
 }
 
-fn template_token(read bytes: [u8], token: Token): bool {
-    if literal(bytes, token) { return true }
-    if !token.kind.is(Kind.Symbol) { return false }
-    let text = spelling(bytes, token.span)
-    text == b"(" || text == b")" || text == b"+" || text == b"-" || text == b"*" ||
-        text == b"/" || text == b"%" || text == b"==" || text == b"!=" || text == b"<=" ||
-        text == b">=" || text == b"&&" || text == b"||" || text == b","
+fn parse_fragment(read text: [u8]): Fragment? {
+    let t = read text
+    if t == b"ident" || t == b"identifier" { present(Fragment.Ident) }
+    else if t == b"literal" { present(Fragment.Literal) }
+    else if t == b"tt" || t == b"token-tree" || t == b"symbol" { present(Fragment.Symbol) }
+    else if t == b"ty" || t == b"type" { present(Fragment.Type) }
+    else if t == b"expr" || t == b"expression" { present(Fragment.Expr) }
+    else if t == b"stmt" || t == b"statement" { present(Fragment.Stmt) }
+    else if t == b"pat" || t == b"pattern" { present(Fragment.Pat) }
+    else if t == b"block" { present(Fragment.Block) }
+    else if t == b"item" { present(Fragment.Item) }
+    else if t == b"path" { present(Fragment.Path) }
+    else if t == b"vis" || t == b"visibility" { present(Fragment.Vis) }
+    else if t == b"meta" { present(Fragment.Meta) }
+    else { none }
 }
 
 fn reference_shape(read bytes: [u8], read tokens: [Token]): bool {
@@ -172,100 +288,221 @@ fn reference_shape(read bytes: [u8], read tokens: [Token]): bool {
     true
 }
 
-fn matcher(read bytes: [u8], read tokens: List<Token>, mut index: usize, end: usize,
-    mut slots: Map<List<u8>, Slot>, repeated: bool, first_slot: usize, error: ExpansionError): List<Matcher> throws ExpansionError {
-    var pattern = List<Matcher>()
-    var count = first_slot
+fn parse_matcher(read bytes: [u8], read tokens: List<Token>, start: usize, end: usize,
+    mut slots: Map<List<u8>, Slot>, mut slot_depths: List<usize>, depth: usize,
+    mut nodes: List<MatcherNode>, mut collected_slots: List<usize>,
+    malformed: ExpansionError, unsupported: ExpansionError): (usize, usize) throws ExpansionError {
+    var index = start
+    var items = List<MatcherNode>()
     while index < end {
         let token = tokens[index]
         let text = spelling(bytes, token.span)
         if text == b"$" {
-            if at(bytes, tokens, index + 1usize, b"(") && !repeated { break }
-            if index + 3usize >= end || !at(bytes, tokens, index + 2usize, b":") { throw error }
-            let present(name) = tokens[index + 1usize].identifier(bytes) else { throw error }
-            let fragment = spelling(bytes, tokens[index + 3usize].span)
-            let kind = if fragment == b"ident" || fragment == b"identifier" { Fragment.Ident }
-                else if fragment == b"literal" { Fragment.Literal }
-                else if fragment == b"tt" || fragment == b"token-tree" { Fragment.Symbol }
-                else if (fragment == b"ty" || fragment == b"type") && index + 4usize < end &&
-                    at(bytes, tokens, index + 4usize, b"=>") { Fragment.Type }
-                else { throw error }
-            if slots.insert(take name, Slot(count, repeated)).is_present() {
-                throw ExpansionError(token.span, ExpansionFault.DuplicateCapture)
+            if index + 1usize >= end { throw malformed }
+            if at(bytes, tokens, index + 1usize, b"(") {
+                let close = close_group(bytes, tokens, index + 1usize)
+                if close >= end { throw malformed }
+                var inner_slots = List<usize>()
+                let (c_begin, c_end) = try parse_matcher(bytes, tokens, index + 2usize, close, mut slots,
+                    mut slot_depths, depth + 1usize, mut nodes, mut inner_slots, malformed, unsupported)
+                let (repetition, next_i) = try repetition_suffix(bytes, tokens, close + 1usize, end, malformed, unsupported)
+                for slot_idx in inner_slots.as_slice() { collected_slots.push(slot_idx) }
+                items.push(MatcherNode.Repeat(c_begin, c_end, repetition, take inner_slots))
+                index = next_i
+            } else {
+                if index + 3usize >= end || !at(bytes, tokens, index + 2usize, b":") { throw malformed }
+                let present(name) = tokens[index + 1usize].identifier(bytes) else { throw malformed }
+                let fragment_text = spelling(bytes, tokens[index + 3usize].span)
+                let present(kind) = parse_fragment(fragment_text) else { throw unsupported }
+                let slot_index = slot_depths.len()
+                if slots.insert(take name, Slot(slot_index, depth)).is_present() {
+                    throw ExpansionError(token.span, ExpansionFault.DuplicateCapture)
+                }
+                let slot_depth = depth
+                slot_depths.push(take slot_depth)
+                let collected = slot_index
+                collected_slots.push(take collected)
+                items.push(MatcherNode.Capture(kind, slot_index, token.span))
+                index += 4usize
             }
-            pattern.push(Matcher.Capture(kind))
-            count += 1usize
-            index += 4usize
+        } else if is_opener(bytes, token) {
+            let close = close_group(bytes, tokens, index)
+            if close >= end { throw malformed }
+            let child_depth = depth
+            let (c_begin, c_end) = try parse_matcher(bytes, tokens, index + 1usize, close, mut slots,
+                mut slot_depths, child_depth, mut nodes, mut collected_slots, malformed, unsupported)
+            items.push(MatcherNode.Group(token.span, tokens[close].span, c_begin, c_end))
+            index = close + 1usize
+        } else if is_closer(bytes, token) {
+            throw malformed
         } else {
-            if text == b"(" || text == b")" || text == b"[" || text == b"{" || text == b"]" || text == b"}" { throw error }
-            pattern.push(Matcher.Fixed(token.span))
+            items.push(MatcherNode.Fixed(token.span))
             index += 1usize
         }
     }
-    pattern
+    let begin = nodes.len()
+    nodes.append(mut items)
+    (begin, nodes.len())
 }
 
-fn repetition_boundary(read bytes: [u8], first: Matcher, repetition: Repetition, token: Token): bool {
-    let text = spelling(bytes, token.span)
-    if let present(separator) = repetition.separator {
-        if text == spelling(bytes, separator) { return false }
+fn matcher(read bytes: [u8], read tokens: List<Token>, index: usize, end: usize,
+    mut slots: Map<List<u8>, Slot>, repeated: bool, first_slot: usize, error: ExpansionError): List<MatcherNode> throws ExpansionError {
+    var slot_depths = List<usize>()
+    for _ in 0usize..first_slot { slot_depths.push(0usize) }
+    var nodes = List<MatcherNode>()
+    var collected = List<usize>()
+    let _ = try parse_matcher(bytes, tokens, index, end, mut slots, mut slot_depths,
+        if repeated { 1usize } else { 0usize }, mut nodes, mut collected, error, error)
+    nodes
+}
+
+fn append_followers(mut target: List<Follower>, read extra: List<Follower>): Unit {
+    for item in extra.as_slice() { target.push(item) }
+}
+
+fn starts(read nodes: List<MatcherNode>, index: usize, end: usize, read outer: List<Follower>): List<Follower> {
+    var result = List<Follower>()
+    if index >= end {
+        append_followers(mut result, outer)
+        return result
     }
-    match first {
-        Matcher.Fixed(span) => spelling(bytes, span) != text,
-        Matcher.Capture(Fragment.Ident) => !is_identifier(bytes, token),
-        Matcher.Capture(Fragment.Literal) => !literal(bytes, token) && text != b"-",
-        Matcher.Capture(Fragment.Symbol) => !token.kind.is(Kind.Symbol),
-        Matcher.Capture(Fragment.Type) => false
+    match read nodes[index] {
+        MatcherNode.Fixed(span) => { result.push(Follower(present(span), false)) },
+        MatcherNode.Group(open_span, _, _, _) => { result.push(Follower(present(open_span), false)) },
+        MatcherNode.Capture(fragment, _, _) => {
+            if let Fragment.Vis = fragment {
+                result.push(Follower(none, true))
+                let skipped = starts(nodes, index + 1usize, end, outer)
+                append_followers(mut result, skipped)
+            } else {
+                result.push(Follower(none, true))
+            }
+        },
+        MatcherNode.Repeat(r_begin, r_end, rep, _) => {
+            let empty_outer = List<Follower>()
+            let inner = starts(nodes, r_begin, r_end, empty_outer)
+            append_followers(mut result, inner)
+            if let Quantifier.Plus = rep.quantifier {} else {
+                let skipped = starts(nodes, index + 1usize, end, outer)
+                append_followers(mut result, skipped)
+            }
+        }
+    }
+    result
+}
+
+fn allowed_after(read bytes: [u8], fragment: Fragment, follower: Follower): bool {
+    match fragment {
+        Fragment.Ident | Fragment.Literal | Fragment.Symbol | Fragment.Block | Fragment.Item | Fragment.Vis | Fragment.Meta => {
+            return true
+        },
+        _ => {}
+    }
+    if follower.variable { return false }
+    let present(span) = follower.text else { return true }
+    let text = spelling(bytes, span)
+    if text == b")" || text == b"]" || text == b"}" || text == b"=>" { return true }
+    match fragment {
+        Fragment.Expr | Fragment.Stmt => text == b"," || text == b";",
+        Fragment.Pat => text == b"," || text == b"=" || text == b"if" || text == b"in",
+        Fragment.Type | Fragment.Path => text == b"," || text == b"=" || text == b";" || text == b":" ||
+            text == b">" || text == b">>" || text == b"{" || text == b"[" || text == b"where",
+        _ => true
     }
 }
 
-fn template_parts(read bytes: [u8], read tokens: List<Token>, begin: usize, end: usize,
-    read slots: Map<List<u8>, Slot>, repeated: bool, item: bool, mut repeats: List<RepeatTemplate>,
-    error: ExpansionError): List<Substitution> throws ExpansionError {
-    var output = List<Substitution>()
+fn check_follow(read bytes: [u8], read nodes: List<MatcherNode>, begin: usize, end: usize,
+    read outer: List<Follower>): Unit throws ExpansionError {
+    for i in begin..end {
+        let next = starts(nodes, i + 1usize, end, outer)
+        match read nodes[i] {
+            MatcherNode.Capture(fragment, _, span) => {
+                for follower in next.as_slice() {
+                    if !allowed_after(bytes, fragment, follower) {
+                        throw ExpansionError(span, ExpansionFault.RuleSubset)
+                    }
+                }
+            },
+            MatcherNode.Group(_, close_span, g_begin, g_end) => {
+                var group_outer = List<Follower>()
+                group_outer.push(Follower(present(close_span), false))
+                try check_follow(bytes, nodes, g_begin, g_end, group_outer)
+            },
+            MatcherNode.Repeat(r_begin, r_end, rep, _) => {
+                var inner = List<Follower>()
+                append_followers(mut inner, next)
+                if let Quantifier.Optional = rep.quantifier {} else {
+                    if let present(sep) = rep.separator {
+                        inner.push(Follower(present(sep), false))
+                    } else {
+                        let empty_outer = List<Follower>()
+                        let again = starts(nodes, r_begin, r_end, empty_outer)
+                        append_followers(mut inner, again)
+                    }
+                }
+                try check_follow(bytes, nodes, r_begin, r_end, inner)
+            },
+            MatcherNode.Fixed(_) => {}
+        }
+    }
+}
+
+fn parse_template(read bytes: [u8], read tokens: List<Token>, begin: usize, end: usize,
+    read slots: Map<List<u8>, Slot>, read slot_depths: List<usize>, depth: usize, item: bool,
+    mut nodes: List<Substitution>, mut used_slots: List<usize>,
+    malformed: ExpansionError, unsupported: ExpansionError): (usize, usize) throws ExpansionError {
+    var items = List<Substitution>()
     var i = begin
     var previous = tokens[begin - 1usize].span.end
-    var has_repeated = false
     while i < end {
         let token = tokens[i]
         if item && previous < token.span.begin {
-            output.push(Substitution.Trivia(Span(token.span.source, previous, token.span.begin)))
+            items.push(Substitution.Trivia(Span(token.span.source, previous, token.span.begin)))
         }
         i += 1usize
         if spelling(bytes, token.span) == b"$" {
-            if i >= end { throw error }
+            if i >= end { throw malformed }
             if at(bytes, tokens, i, b"(") {
-                if repeated { throw error }
                 let close = close_group(bytes, tokens, i)
-                if close >= end { throw error }
-                var nested = List<RepeatTemplate>()
-                let parts = try template_parts(bytes, tokens, i + 1usize, close, slots, true, item, mut nested, error)
-                i = close + 1usize
-                let repetition = try repetition_suffix(bytes, tokens, mut i, error)
-                if i > end { throw error }
-                output.push(Substitution.Repeat(repeats.len()))
-                repeats.push(RepeatTemplate(take parts, repetition))
+                if close >= end { throw malformed }
+                var child_used = List<usize>()
+                let (c_begin, c_end) = try parse_template(bytes, tokens, i + 1usize, close, slots,
+                    slot_depths, depth + 1usize, item, mut nodes, mut child_used, malformed, unsupported)
+                var drives = false
+                for slot_idx in child_used.as_slice() {
+                    if slot_depths[slot_idx] >= depth + 1usize { drives = true; break }
+                }
+                if !drives { throw ExpansionError(token.span, ExpansionFault.Depth) }
+                let (repetition, next_i) = try repetition_suffix(bytes, tokens, close + 1usize, end, malformed, unsupported)
+                for slot_idx in child_used.as_slice() { used_slots.push(slot_idx) }
+                items.push(Substitution.Repeat(c_begin, c_end, repetition, take child_used))
+                i = next_i
+            } else if at(bytes, tokens, i, b"capture") && i + 3usize < end &&
+                at(bytes, tokens, i + 1usize, b"(") && is_identifier(bytes, tokens[i + 2usize]) &&
+                at(bytes, tokens, i + 3usize, b")") {
+                items.push(Substitution.BuiltinCapture(tokens[i + 2usize]))
+                i += 4usize
             } else {
-                let present(name) = tokens[i].identifier(bytes) else { throw error }
+                let present(name) = tokens[i].identifier(bytes) else { throw malformed }
                 let present(slot) = slots.get(name) else {
                     throw ExpansionError(tokens[i].span, ExpansionFault.Unbound)
                 }
-                if slot.repeated && !repeated { throw ExpansionError(tokens[i].span, ExpansionFault.Depth) }
-                has_repeated = has_repeated || slot.repeated
-                output.push(Substitution.Capture(*slot))
+                if slot.depth > depth { throw ExpansionError(tokens[i].span, ExpansionFault.Depth) }
+                used_slots.push(slot.index)
+                items.push(Substitution.Capture(*slot))
                 i += 1usize
             }
         } else {
-            if !item && !template_token(bytes, token) { throw error }
-            output.push(Substitution.Fixed(token))
+            items.push(Substitution.Fixed(token))
         }
         previous = tokens[i - 1usize].span.end
     }
     if item && previous < tokens[end].span.begin {
-        output.push(Substitution.Trivia(Span(tokens[end].span.source, previous, tokens[end].span.begin)))
+        items.push(Substitution.Trivia(Span(tokens[end].span.source, previous, tokens[end].span.begin)))
     }
-    if repeated && !has_repeated { throw ExpansionError(tokens[begin - 1usize].span, ExpansionFault.Depth) }
-    output
+    let out_begin = nodes.len()
+    nodes.append(mut items)
+    (out_begin, nodes.len())
 }
 
 fn rules(read bytes: [u8], read tokens: List<Token>, span: Span, item: bool): List<Rule> throws ExpansionError {
@@ -274,113 +511,34 @@ fn rules(read bytes: [u8], read tokens: List<Token>, span: Span, item: bool): Li
     var result = List<Rule>()
     var i = 0usize
     while i < tokens.len() {
-        if !at(bytes, tokens, i, b"(") { throw unsupported }
+        if !is_opener(bytes, tokens[i]) { throw malformed }
         let end = close_group(bytes, tokens, i)
-        if end == tokens.len() { throw malformed }
+        if end >= tokens.len() { throw malformed }
         i += 1usize
         var slots = Map<List<u8>, Slot>()
-        let fixed = try matcher(bytes, tokens, mut i, end, mut slots, false, 0usize, unsupported)
-        let fixed_count = slots.len()
-        var repeated = List<Matcher>()
-        var repetition: Repetition? = none
-        var suffix = List<Matcher>()
-        if i < end {
-            let close = close_group(bytes, tokens, i + 1usize)
-            if close >= end { throw malformed }
-            i += 2usize
-            repeated = try matcher(bytes, tokens, mut i, close, mut slots, true, 0usize, unsupported)
-            if repeated.is_empty() { throw unsupported }
-            i = close + 1usize
-            let segment = try repetition_suffix(bytes, tokens, mut i, unsupported)
-            repetition = present(segment)
-            if i < end {
-                let boundary = tokens[i]
-                if spelling(bytes, boundary.span) == b"$" ||
-                    !repetition_boundary(bytes, repeated[0usize], segment, boundary) { throw unsupported }
-                suffix = try matcher(bytes, tokens, mut i, end, mut slots, false, fixed_count, unsupported)
-                if i != end { throw unsupported }
-            }
-        }
+        var slot_depths = List<usize>()
+        var matcher_nodes = List<MatcherNode>()
+        var root_slots = List<usize>()
+        let (m_begin, m_end) = try parse_matcher(bytes, tokens, i, end, mut slots, mut slot_depths,
+            0usize, mut matcher_nodes, mut root_slots, malformed, unsupported)
+        var outer = List<Follower>()
+        outer.push(Follower(none, false))
+        try check_follow(bytes, matcher_nodes, m_begin, m_end, outer)
         i = end + 1usize
-        if !at(bytes, tokens, i, b"=>") || !at(bytes, tokens, i + 1usize, b"{") { throw malformed }
+        if !at(bytes, tokens, i, b"=>") || i + 1usize >= tokens.len() || !is_opener(bytes, tokens[i + 1usize]) { throw malformed }
         let close = close_group(bytes, tokens, i + 1usize)
-        if close == tokens.len() { throw malformed }
-        var repeats = List<RepeatTemplate>()
+        if close >= tokens.len() { throw malformed }
+        var template_nodes = List<Substitution>()
+        var template_used = List<usize>()
         let reference = !item && reference_shape(bytes, read tokens.as_slice()[i + 2usize..close])
-        let output = try template_parts(bytes, tokens, i + 2usize, close, slots, false, item || reference, mut repeats, unsupported)
-        if output.is_empty() && !item { throw unsupported }
-        result.push(Rule(Pattern(take fixed, take repeated, repetition, take suffix),
-            Template(take output, take repeats, reference)))
+        let (t_begin, t_end) = try parse_template(bytes, tokens, i + 2usize, close, slots, slot_depths,
+            0usize, item || reference, mut template_nodes, mut template_used, malformed, unsupported)
+        result.push(Rule(Pattern(take matcher_nodes, m_begin, m_end, slot_depths.len()),
+            Template(take template_nodes, t_begin, t_end, reference)))
         i = close + 1usize
         while at(bytes, tokens, i, b";") { i += 1usize }
     }
     result
-}
-
-fn match_type(read bytes: [u8], read arguments: List<Token>, mut i: usize): CaptureValue? {
-    let first = arguments[i].span
-    var depth = 0usize
-    var identifiers = false
-    var end = first.begin
-    while i < arguments.len() {
-        let token = arguments[i]
-        let text = spelling(bytes, token.span)
-        if token.kind.is(Kind.Symbol) {
-            if depth == 0usize && text == b"=>" { break }
-            if text == b"(" || text == b"[" || text == b"{" { depth += 1usize }
-            if text == b")" || text == b"]" || text == b"}" {
-                if depth == 0usize { return none }
-                depth -= 1usize
-            }
-        }
-        identifiers = identifiers || is_identifier(bytes, token)
-        end = token.span.end
-        i += 1usize
-    }
-    if i == arguments.len() || end == first.begin { return none }
-    let span = Span(first.source, first.begin, end)
-    if !is_type_fragment(spelling(bytes, span), first.source) { return none }
-    present(CaptureValue(span, identifiers))
-}
-
-fn match_parts(read definition: [u8], read bytes: [u8], read parts: List<Matcher>,
-    read arguments: List<Token>, mut i: usize): List<CaptureValue>? {
-    var captures = List<CaptureValue>()
-    for part in parts.as_slice() {
-        if i >= arguments.len() { return none }
-        let token = arguments[i]
-        match part {
-            Matcher.Fixed(span) => { if spelling(definition, span) != spelling(bytes, token.span) { return none } },
-            Matcher.Capture(Fragment.Ident) => {
-                if !is_identifier(bytes, token) { return none }
-                captures.push(CaptureValue(token.span, true))
-            },
-            Matcher.Capture(Fragment.Type) => {
-                let present(value) = match_type(bytes, arguments, mut i) else { return none }
-                captures.push(value)
-                continue
-            },
-            Matcher.Capture(Fragment.Literal) => {
-                var span = token.span
-                if spelling(bytes, token.span) == b"-" && i + 1usize < arguments.len() &&
-                    (arguments[i + 1usize].kind.is(Kind.Integer) || arguments[i + 1usize].kind.is(Kind.Floating)) {
-                    i += 1usize
-                    span.end = arguments[i].span.end
-                } else if !literal(bytes, token) { return none }
-                captures.push(CaptureValue(span, false))
-            },
-            Matcher.Capture(Fragment.Symbol) => {
-                if !token.kind.is(Kind.Symbol) { return none }
-                let text = spelling(bytes, token.span)
-                if text == b"(" || text == b")" || text == b"[" || text == b"]" || text == b"{" || text == b"}" {
-                    return none
-                }
-                captures.push(CaptureValue(token.span, false))
-            }
-        }
-        i += 1usize
-    }
-    present(take captures)
 }
 
 fn cardinality(quantifier: Quantifier, count: usize): bool {
@@ -391,34 +549,253 @@ fn cardinality(quantifier: Quantifier, count: usize): bool {
     }
 }
 
-fn match_rule(read definition: [u8], read bytes: [u8], read pattern: Pattern, read arguments: List<Token>): Captures? {
-    var i = 0usize
-    let present(prefix) = match_parts(definition, bytes, pattern.fixed, arguments, mut i) else { return none }
-    var fixed = take prefix
-    var repeated = List<List<CaptureValue>>()
-    if let present(repetition) = pattern.repetition {
-        let boundary = if !pattern.suffix.is_empty(), let Matcher.Fixed(span) = pattern.suffix[0usize] {
-            present(spelling(definition, span))
-        } else { none }
-        while i < arguments.len() {
-            if let present(text) = boundary {
-                if text == spelling(bytes, arguments[i].span) { break }
-            }
-            if !repeated.is_empty(), let present(separator) = repetition.separator {
-                if spelling(definition, separator) != spelling(bytes, arguments[i].span) { return none }
-                i += 1usize
-            }
-            let present(group) = match_parts(definition, bytes, pattern.repeated, arguments, mut i) else { return none }
-            repeated.push(take group)
+type Recognizer<region r> {
+    definition: read [u8] from r
+    bytes: read [u8] from r
+    arguments: read List<Token> from r
+    close: List<usize>
+    text: List<u8>
+    offsets: List<usize>
+    lexed_tokens: List<Token>
+    lex_ok: bool
+    source: u32
+}
+
+extend<region r> Recognizer<region r> {
+    fn span_has_ident(pos: usize, stop: usize): bool {
+        for k in pos..stop {
+            if is_identifier(self.bytes, self.arguments[k]) { return true }
         }
-        if !cardinality(repetition.quantifier, repeated.len()) { return none }
+        false
     }
-    if !pattern.suffix.is_empty() {
-        var present(suffix) = match_parts(definition, bytes, pattern.suffix, arguments, mut i) else { return none }
-        fixed.append(mut suffix)
+
+    fn token_at_offset(pos: usize, end: usize, offset: usize): usize? {
+        for k in pos..=end {
+            if self.offsets[k] == offset { return present(k) }
+        }
+        none
     }
-    if i != arguments.len() { return none }
-    present(Captures(take fixed, take repeated))
+
+    fn match_fragment(fragment: Fragment, pos: usize, end: usize): (CaptureValue, usize)? {
+        if let Fragment.Vis = fragment {
+            if pos < end && spelling(self.bytes, self.arguments[pos].span) == b"internal" {
+                return present((CaptureValue(self.arguments[pos].span, false, false), pos + 1usize))
+            }
+            if pos < end && spelling(self.bytes, self.arguments[pos].span) == b"pub" {
+                var stop = pos + 1usize
+                if pos + 2usize < end && spelling(self.bytes, self.arguments[pos + 1usize].span) == b"parent" &&
+                    (self.arguments[pos + 2usize].kind.is(Kind.Word) || self.arguments[pos + 2usize].kind.is(Kind.QuotedWord)) {
+                    stop = pos + 2usize
+                }
+                let span = Span(self.arguments[pos].span.source, self.arguments[pos].span.begin, self.arguments[stop - 1usize].span.end)
+                return present((CaptureValue(span, false, stop - pos > 1usize), stop))
+            }
+            let empty_span = if pos < self.arguments.len() {
+                Span(self.arguments[pos].span.source, self.arguments[pos].span.begin, self.arguments[pos].span.begin)
+            } else if pos > 0usize {
+                Span(self.arguments[pos - 1usize].span.source, self.arguments[pos - 1usize].span.end, self.arguments[pos - 1usize].span.end)
+            } else {
+                Span(self.source, 0u32, 0u32)
+            }
+            return present((CaptureValue(empty_span, false, false), pos))
+        }
+        if pos >= end { return none }
+        let token = self.arguments[pos]
+        match fragment {
+            Fragment.Ident => {
+                if !is_identifier(self.bytes, token) { return none }
+                present((CaptureValue(token.span, true, false), pos + 1usize))
+            },
+            Fragment.Literal => {
+                var span = token.span
+                var next = pos + 1usize
+                if spelling(self.bytes, token.span) == b"-" && next < end &&
+                    (self.arguments[next].kind.is(Kind.Integer) || self.arguments[next].kind.is(Kind.Floating)) {
+                    span.end = self.arguments[next].span.end
+                    next += 1usize
+                } else if !literal(self.bytes, token) { return none }
+                present((CaptureValue(span, false, next - pos > 1usize), next))
+            },
+            Fragment.Symbol => {
+                if is_closer(self.bytes, token) { return none }
+                if is_opener(self.bytes, token) {
+                    let closing = self.close[pos]
+                    if closing >= end { return none }
+                    let stop = closing + 1usize
+                    let span = Span(token.span.source, token.span.begin, self.arguments[closing].span.end)
+                    return present((CaptureValue(span, self.span_has_ident(pos, stop), stop - pos > 1usize), stop))
+                }
+                if token.kind.is(Kind.FormatOpen) {
+                    var depth = 0usize
+                    var j = pos
+                    while j < end {
+                        if self.arguments[j].kind.is(Kind.FormatOpen) { depth += 1usize }
+                        else if self.arguments[j].kind.is(Kind.FormatClose) {
+                            depth -= 1usize
+                            if depth == 0usize {
+                                let stop = j + 1usize
+                                let span = Span(token.span.source, token.span.begin, self.arguments[j].span.end)
+                                return present((CaptureValue(span, self.span_has_ident(pos, stop), stop - pos > 1usize), stop))
+                            }
+                        }
+                        j += 1usize
+                    }
+                    return none
+                }
+                present((CaptureValue(token.span, is_identifier(self.bytes, token), false), pos + 1usize))
+            },
+            Fragment.Meta => {
+                var j = pos
+                if j < end && spelling(self.bytes, self.arguments[j].span) == b"@" { j += 1usize }
+                if j >= end || !(self.arguments[j].kind.is(Kind.Word) || self.arguments[j].kind.is(Kind.QuotedWord)) {
+                    return none
+                }
+                j += 1usize
+                while j + 1usize < end && spelling(self.bytes, self.arguments[j].span) == b"." &&
+                    (self.arguments[j + 1usize].kind.is(Kind.Word) || self.arguments[j + 1usize].kind.is(Kind.QuotedWord)) {
+                    j += 2usize
+                }
+                if j < end && spelling(self.bytes, self.arguments[j].span) == b"(" {
+                    let closing = self.close[j]
+                    if closing >= end { return none }
+                    j = closing + 1usize
+                } else if j + 1usize < end && spelling(self.bytes, self.arguments[j].span) == b"=" {
+                    j += 1usize
+                    if j + 1usize < end && spelling(self.bytes, self.arguments[j].span) == b"-" &&
+                        (self.arguments[j + 1usize].kind.is(Kind.Integer) || self.arguments[j + 1usize].kind.is(Kind.Floating)) {
+                        j += 2usize
+                    } else if j < end && literal(self.bytes, self.arguments[j]) {
+                        j += 1usize
+                    } else { return none }
+                }
+                let span = Span(token.span.source, token.span.begin, self.arguments[j - 1usize].span.end)
+                present((CaptureValue(span, self.span_has_ident(pos, j), j - pos > 1usize), j))
+            },
+            Fragment.Vis => none,
+            Fragment.Expr | Fragment.Stmt | Fragment.Pat | Fragment.Type | Fragment.Path | Fragment.Block | Fragment.Item => {
+                if !self.lex_ok { return none }
+                let kind_code = match fragment {
+                    Fragment.Expr => 0u32,
+                    Fragment.Stmt => 1u32,
+                    Fragment.Pat => 2u32,
+                    Fragment.Type => 3u32,
+                    Fragment.Path => 4u32,
+                    Fragment.Block => 5u32,
+                    Fragment.Item => 6u32,
+                    _ => { return none }
+                }
+                let present(parsed_end) = fragment_end(self.lexed_tokens.as_slice(), self.text.as_slice(), self.source, kind_code, self.offsets[pos]) else {
+                    return none
+                }
+                let present(stop) = self.token_at_offset(pos, end, parsed_end) else { return none }
+                if stop <= pos || stop > end { return none }
+                let span = Span(token.span.source, token.span.begin, self.arguments[stop - 1usize].span.end)
+                present((CaptureValue(span, self.span_has_ident(pos, stop), stop - pos > 1usize), stop))
+            }
+        }
+    }
+
+    fn match_nodes(read nodes: List<MatcherNode>, begin: usize, end: usize, arg_end: usize,
+        mut pos: usize, mut bindings: List<usize>, mut pool: List<CaptureBinding>): bool {
+        for idx in begin..end {
+            match read nodes[idx] {
+                MatcherNode.Fixed(span) => {
+                    if pos >= arg_end || spelling(self.definition, span) != spelling(self.bytes, self.arguments[pos].span) {
+                        return false
+                    }
+                    pos += 1usize
+                },
+                MatcherNode.Group(open_span, _, c_begin, c_end) => {
+                    if pos >= arg_end || spelling(self.definition, open_span) != spelling(self.bytes, self.arguments[pos].span) {
+                        return false
+                    }
+                    let closing = self.close[pos]
+                    if closing >= arg_end { return false }
+                    var inner_pos = pos + 1usize
+                    if !self.match_nodes(nodes, c_begin, c_end, closing, mut inner_pos, mut bindings, mut pool) ||
+                        inner_pos != closing {
+                        return false
+                    }
+                    pos = closing + 1usize
+                },
+                MatcherNode.Capture(fragment, slot_idx, _) => {
+                    let present((value, next_pos)) = self.match_fragment(fragment, pos, arg_end) else { return false }
+                    let id = pool.len()
+                    pool.push(CaptureBinding(0usize, value, fragment, List<usize>()))
+                    bindings[slot_idx] = id
+                    pos = next_pos
+                },
+                MatcherNode.Repeat(c_begin, c_end, rep, child_slots) => {
+                    var iter_lists = List<List<usize>>()
+                    for _ in 0usize..child_slots.len() { iter_lists.push(List<usize>()) }
+                    var iter_count = 0usize
+                    loop {
+                        if let Quantifier.Optional = rep.quantifier {
+                            if iter_count == 1usize { break }
+                        }
+                        let saved = pos
+                        if iter_count != 0usize {
+                            if let present(sep) = rep.separator {
+                                if pos >= arg_end || spelling(self.definition, sep) != spelling(self.bytes, self.arguments[pos].span) {
+                                    break
+                                }
+                                pos += 1usize
+                            }
+                        }
+                        if pos >= arg_end {
+                            pos = saved
+                            break
+                        }
+                        var inner_bindings = List<usize>()
+                        for b in bindings.as_slice() { inner_bindings.push(b) }
+                        let started = pos
+                        var inner_pos = pos
+                        if !self.match_nodes(nodes, c_begin, c_end, arg_end, mut inner_pos, mut inner_bindings, mut pool) ||
+                            inner_pos == started {
+                            pos = saved
+                            break
+                        }
+                        pos = inner_pos
+                        for k in 0usize..child_slots.len() {
+                            let bound = inner_bindings[child_slots[k]]
+                            iter_lists[k].push(take bound)
+                        }
+                        iter_count += 1usize
+                    }
+                    if !cardinality(rep.quantifier, iter_count) { return false }
+                    let empty_val = CaptureValue(Span(0u32, 0u32, 0u32), false, false)
+                    for k in 0usize..child_slots.len() {
+                        let slot_idx = child_slots[k]
+                        var items = List<usize>()
+                        for item_id in iter_lists[k].as_slice() { items.push(item_id) }
+                        let sub_depth = if items.is_empty() { 1usize } else { pool[items[0usize]].depth + 1usize }
+                        let id = pool.len()
+                        pool.push(CaptureBinding(sub_depth, empty_val, Fragment.Ident, take items))
+                        bindings[slot_idx] = id
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn match_rule(read pattern: Pattern, mut pool: List<CaptureBinding>): List<usize>? {
+        pool.clear()
+        let empty_id = pool.len()
+        pool.push(CaptureBinding(0usize, CaptureValue(Span(0u32, 0u32, 0u32), false, false), Fragment.Ident, List<usize>()))
+        var bindings = List<usize>()
+        for _ in 0usize..pattern.slot_count {
+            let id = empty_id
+            bindings.push(take id)
+        }
+        var pos = 0usize
+        if !self.match_nodes(pattern.nodes, pattern.root_begin, pattern.root_end, self.arguments.len(),
+            mut pos, mut bindings, mut pool) {
+            return none
+        }
+        if pos != self.arguments.len() { return none }
+        present(take bindings)
+    }
 }
 
 type Materializer<region r> {
@@ -428,32 +805,82 @@ type Materializer<region r> {
 }
 
 extend<region r> Materializer<region r> {
-    mut fn emit(read parts: List<Substitution>, read repeats: List<RepeatTemplate>,
-        read captures: Captures, row: usize, span: Span): Unit throws ExpansionError {
-        for part in parts.as_slice() {
-            match part {
+    mut fn emit(read nodes: List<Substitution>, begin: usize, end: usize,
+        mut env: List<usize>, read pool: List<CaptureBinding>, span: Span): Unit throws ExpansionError {
+        for idx in begin..end {
+            match read nodes[idx] {
                 Substitution.Fixed(token) => {
                     self.pieces.push(Piece(spelling(self.definition, token.span).to_vec(), token.span, PieceOrigin.Template, false))
                 },
                 Substitution.Trivia(trivia) => {
                     self.pieces.push(Piece(spelling(self.definition, trivia).to_vec(), trivia, PieceOrigin.Template, false))
                 },
-                Substitution.Capture(slot) => {
-                    let value = if slot.repeated { captures.repeated[row][slot.index] } else { captures.fixed[slot.index] }
-                    let (spelled_at, origin) = try self.arguments.capture_origin(value, span)
-                    self.pieces.push(Piece(spelling(self.arguments.bytes, value.span).to_vec(), spelled_at, origin, false))
+                Substitution.BuiltinCapture(token) => {
+                    self.pieces.push(Piece(spelling(self.definition, token.span).to_vec(), span, PieceOrigin.Argument, false))
                 },
-                Substitution.Repeat(index) => {
-                    let segment = read repeats[index]
-                    let count = captures.repeated.len()
-                    if !cardinality(segment.repetition.quantifier, count) {
+                Substitution.Capture(slot) => {
+                    let binding = read pool[env[slot.index]]
+                    if binding.depth != 0usize {
                         throw ExpansionError(span, ExpansionFault.Depth)
                     }
-                    for row in 0usize..count {
-                        if row != 0usize, let present(separator) = segment.repetition.separator {
+                    let value = binding.value
+                    let is_expr = if let Fragment.Expr = binding.fragment { true } else { false }
+                    let grouped = is_expr && value.multi_token
+                    if grouped {
+                        let (open_span, close_span) = try self.arguments.capture_bounds(value, span)
+                        self.pieces.push(Piece(b"(".to_vec(), open_span, PieceOrigin.Template, false))
+                        try self.arguments.emit_capture(value, span, mut self.pieces)
+                        self.pieces.push(Piece(b")".to_vec(), close_span, PieceOrigin.Template, false))
+                    } else {
+                        try self.arguments.emit_capture(value, span, mut self.pieces)
+                    }
+                },
+                Substitution.Repeat(c_begin, c_end, rep, used_slots) => {
+                    var count: usize? = none
+                    var repeating = List<usize>()
+                    for slot_idx in used_slots.as_slice() {
+                        let binding = read pool[env[slot_idx]]
+                        if binding.depth == 0usize { continue }
+                        var seen = false
+                        for existing in repeating.as_slice() {
+                            if existing == slot_idx { seen = true; break }
+                        }
+                        if seen { continue }
+                        let len = binding.item_ids.len()
+                        if let present(expected) = count {
+                            if expected != len { throw ExpansionError(span, ExpansionFault.Depth) }
+                        } else {
+                            count = present(len)
+                        }
+                        repeating.push(slot_idx)
+                    }
+                    let present(repeat_count) = count else {
+                        throw ExpansionError(span, ExpansionFault.Depth)
+                    }
+                    if !cardinality(rep.quantifier, repeat_count) {
+                        throw ExpansionError(span, ExpansionFault.Depth)
+                    }
+                    var saved = List<usize>()
+                    for slot_idx in repeating.as_slice() {
+                        let id = env[slot_idx]
+                        saved.push(take id)
+                    }
+                    for row in 0usize..repeat_count {
+                        if row != 0usize, let present(separator) = rep.separator {
                             self.pieces.push(Piece(spelling(self.definition, separator).to_vec(), separator, PieceOrigin.Template, false))
                         }
-                        try self.emit(segment.parts, repeats, captures, row, span)
+                        for k in 0usize..repeating.len() {
+                            let slot_idx = repeating[k]
+                            let saved_index = saved[k]
+                            let item = pool[saved_index].item_ids[row]
+                            env[slot_idx] = item
+                        }
+                        try self.emit(nodes, c_begin, c_end, mut env, pool, span)
+                    }
+                    for k in 0usize..repeating.len() {
+                        let slot_idx = repeating[k]
+                        let restored = saved[k]
+                        env[slot_idx] = restored
                     }
                 }
             }
@@ -729,19 +1156,40 @@ fn materialize(read definition: [u8], read definition_syntax: Parsed, declaratio
     let template = child(definition_syntax, declaration, declaration.children.end - declaration.children.begin - 1u32)
     let ruleset = try rules(definition, significant(definition_syntax, template), declaration.span, item)
     let arguments = significant(parsed, child(parsed, invocation, invocation.children.end - invocation.children.begin - 1u32))
+    let present(close) = pair_tokens(input.bytes, arguments) else {
+        throw ExpansionError(site, ExpansionFault.NoMatch)
+    }
+    var rec_text = List<u8>()
+    var rec_offsets = List<usize>()
+    var rec_prev: Token? = none
+    for token in arguments.as_slice() {
+        if let present(p) = rec_prev {
+            if p.span.source != token.span.source || p.span.end != token.span.begin {
+                rec_text.push(b' ')
+            }
+        }
+        rec_offsets.push(rec_text.len())
+        rec_text.extend_from_slice(spelling(input.bytes, token.span))
+        rec_prev = present(token)
+    }
+    rec_offsets.push(rec_text.len())
+    let rec_lexed = tokenize(rec_text.as_slice(), site.source)
+    let rec_lex_ok = rec_lexed.diagnostics.error_count == 0usize
+    let recognizer = Recognizer(read definition, read input.bytes, read arguments, take close, take rec_text, take rec_offsets, take rec_lexed.tokens, rec_lex_ok, site.source)
+    var pool = List<CaptureBinding>()
     for rule in ruleset.as_slice() {
-        let present(captures) = match_rule(definition, input.bytes, rule.pattern, arguments) else { continue }
+        var present(env) = recognizer.match_rule(rule.pattern, mut pool) else { continue }
         if rule.output.reference && declaration.span.source != invocation.span.source {
             throw ExpansionError(site, ExpansionFault.RuleSubset)
         }
         var output = Materializer(read definition, Arguments(input.bytes, input.origins, input.pieces), List<Piece>())
-        try output.emit(rule.output.parts, rule.output.repeats, captures, 0usize, site)
+        try output.emit(rule.output.nodes, rule.output.root_begin, rule.output.root_end, mut env, pool, site)
         if rule.output.reference {
-            let parts = rule.output.parts.as_slice()
-            let index = if let Substitution.Trivia(_) = parts[0usize] { 1usize } else { 0usize }
+            let nodes = rule.output.nodes.as_slice()
+            let index = if let Substitution.Trivia(_) = nodes[rule.output.root_begin] { 1usize } else { 0usize }
             output.pieces[index].reference = true
-            let last = parts.len() - 1usize
-            let field = if let Substitution.Trivia(_) = parts[last] { last - 1usize } else { last }
+            let last = output.pieces.len() - 1usize
+            let field = if let Substitution.Trivia(_) = nodes[rule.output.root_end - 1usize] { last - 1usize } else { last }
             output.pieces[field].reference = true
         }
         return Edit(site, take output.pieces, item)

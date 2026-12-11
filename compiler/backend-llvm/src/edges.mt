@@ -1,9 +1,10 @@
 import alloc.string.{ String, new }
 import alloc.vec.{ List, with_capacity }
+import mettle_foundation.Span
 import mettle_ir.{ Arithmetic, Block, Function, Operation, Program, Terminator }
 import mettle_types.{ DataType, Scalar }
-import super.{ OverflowChecks, append_data_type, append_format, append_product_to_fat_ptr, append_value,
-    needs_place_deref, needs_place_spill, product_to_fat_ptr_kind, reachable_blocks, slot_data_type, underlying_place_value, value_at }
+import super.{ EmitError, OverflowChecks, append_data_type, append_format, append_product_to_fat_ptr, append_value,
+    check_product_to_fat_ptr, needs_place_deref, needs_place_spill, product_to_fat_ptr_kind, reachable_blocks, slot_data_type, underlying_place_value, value_at }
 
 copy type Incoming { block: usize; alternate: bool }
 pub parent type BlockInfo { pub parent base: usize; last_guard: usize?; incoming: List<Incoming>; pub parent reachable: bool }
@@ -62,7 +63,7 @@ pub parent fn plan_blocks(read function: Function, checks: OverflowChecks): (Lis
 }
 
 fn append_incoming_value(mut out: String, read program: Program, read function: Function, read block: Block, source: usize, base: usize,
-    alternate: bool, index: usize, target_count: usize, expected: DataType): Unit {
+    alternate: bool, index: usize, target_count: usize, expected: DataType, span: Span): Unit throws EmitError {
     let slot: usize? = match read block.terminator {
         Terminator.Jump(edge) => if index < edge.arguments.len() { present(edge.arguments[index]) } else { none },
         Terminator.Branch(_, yes, no) | Terminator.SwitchOwnedOptional(_, _, _, yes, no) => {
@@ -122,14 +123,14 @@ fn append_incoming_value(mut out: String, read program: Program, read function: 
                 let alt = alternate as u32
                 append_format(mut out, f"%edge.spill.{source}.{alt}.{index}")
             }
-        } else if product_to_fat_ptr_kind(program, function, block, expected, s).is_present() {
+        } else if (try check_product_to_fat_ptr(program, function, block, expected, s, span)).is_present() {
             let alt = alternate as u32
             append_format(mut out, f"%edge.fat.{source}.{alt}.{index}")
         } else {
             append_value(mut out, value_at(block, source, base, s))
         }
     }
-    else { out.push_str("zeroinitializer") }
+    else { throw EmitError.InvalidIr(span) }
 }
 
 fn append_edge_derefs(mut out: String, read program: Program, read function: Function, read block: Block,
@@ -195,7 +196,7 @@ pub parent fn append_terminator_edge_derefs(mut out: String, read program: Progr
 }
 
 pub parent fn append_phis(mut out: String, read program: Program, read function: Function, read blocks: List<BlockInfo>,
-    block_id: usize): Unit {
+    block_id: usize): Unit throws EmitError {
     let info = read blocks[block_id]
     if info.incoming.is_empty() { return }
     let block = read function.blocks[block_id]
@@ -213,7 +214,7 @@ pub parent fn append_phis(mut out: String, read program: Program, read function:
             let predecessor = read function.blocks[source]
             let plan = read blocks[source]
             out.push_str("[ ")
-            append_incoming_value(mut out, program, function, predecessor, source, plan.base, incoming.alternate, index, block.parameters.len(), value_type)
+            try append_incoming_value(mut out, program, function, predecessor, source, plan.base, incoming.alternate, index, block.parameters.len(), value_type, block.span)
             match read predecessor.terminator {
                 Terminator.SwitchOwnedOutcome(_, _, _, _, _, _) | Terminator.Invoke(mettle_ir.InvokeTarget.DirectOwned(_, _, _), _, _, _, _) => {
                     let arm = if incoming.alternate { "error" } else { "success" }

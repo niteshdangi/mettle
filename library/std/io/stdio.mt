@@ -90,13 +90,10 @@ extern "C" fn stdout_cleanup(): Unit {
     let lock = stream_lock(STDOUT_MUTEX)
     match unsafe { read *STDOUT_STATE.get() } {
         present(state) => {
-            match take state.try_borrow_mut() {
-                success(guard) => {
-                    var guard = guard
-                    let _ = capture guard.get_mut().flush()
-                },
-                failure(_) => {}
-            }
+            // The stream lock is held, so no other borrow is live; the native compiler
+            // does not yet lower `try_borrow_mut`.
+            var guard = state.borrow_mut()
+            let _ = capture guard.get_mut().flush()
         },
         none => {}
     }

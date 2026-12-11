@@ -2,10 +2,10 @@ import alloc.vec.{ List, with_capacity }
 import mettle_foundation.Span
 import mettle_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile, SourceModule, source_file }
 import mettle_frontend as frontend
-import mettle_ir.{ Arithmetic, Bitwise, Comparison, Edge, ExtOp, FunctionId, Instruction, Operation, Terminator }
+import mettle_ir.{ Arithmetic, Bitwise, Comparison, Edge, ExtOp, FunctionId, Instruction, Operation, Shift, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed }
 import mettle_types.{ CopyPayload, DataType, FieldType, Pointee, ProductId, Scalar, SliceBacking, SliceElement }
-import super.{ Builder, LocalValue, LoopFrame, LoweringError, Value, Work, child, emit_zero_value, find_iterator_next, find_local_slot_in_subtree, find_local_type_in_subtree, find_product_by_name, lower, operator, owns_value, value_type }
+import super.{ Builder, LocalValue, LoopFrame, LoweringError, Value, Work, child, find_iterator_next, find_local_slot_in_subtree, find_local_type_in_subtree, find_product_by_name, lower, operator, owns_value, value_type }
 import super.patterns.{ field_data_type, lower_nested_pattern, lower_tuple_pattern, nested_miss_edge, pattern_alternative, pattern_count }
 import super.places.lower_read_slice_element
 
@@ -767,6 +767,35 @@ pub parent fn lower_if_guard(mut builder: Builder, read source: SourceFile, read
     builder.work.push(Work.IfClause(id, cond_id, position + 1u32, end, alternative, joined, mark))
 }
 
+fn decode_utf8_cont_byte(mut builder: Builder, base_slot: usize, index_slot: usize, offset: usize, at: Span): Value throws LoweringError {
+    builder.emit(Operation.Integer(Scalar.Usize, offset as u128), Scalar.Usize, at)
+    let off_v = try builder.pop_value(at)
+    builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, index_slot, off_v.slot), Scalar.Usize, at)
+    let byte_idx = try builder.pop_value(at)
+    builder.emit_value(Operation.SliceIndex(base_slot, byte_idx.slot, Scalar.Usize, DataType.Scalar(Scalar.U8), false), DataType.Scalar(Scalar.U8), at)
+    let b_u8 = try builder.pop_value(at)
+    builder.emit(Operation.Cast(Scalar.U8, Scalar.U32, b_u8.slot), Scalar.U32, at)
+    let b_u32 = try builder.pop_value(at)
+    builder.emit(Operation.Integer(Scalar.U32, 0x3fu128), Scalar.U32, at)
+    let mask = try builder.pop_value(at)
+    builder.emit(Operation.Bitwise(Bitwise.And, Scalar.U32, b_u32.slot, mask.slot), Scalar.U32, at)
+    try builder.pop_value(at)
+}
+
+fn emit_utf8_char_done(mut builder: Builder, cp_u32: Value, index_slot: usize, step: usize, keep_values: usize, utf8_done: usize, at: Span): Unit throws LoweringError {
+    builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.Scalar(Scalar.Char), cp_u32.slot)), DataType.Scalar(Scalar.Char), at)
+    let ch_val = try builder.pop_value(at)
+    builder.emit(Operation.Integer(Scalar.Usize, step as u128), Scalar.Usize, at)
+    let step_v = try builder.pop_value(at)
+    builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, index_slot, step_v.slot), Scalar.Usize, at)
+    let next_idx = try builder.pop_value(at)
+    builder.values.truncate(keep_values)
+    let base_e = builder.edge(utf8_done)
+    var args = alloc.vec.from_array([ch_val.slot, next_idx.slot])
+    for ex in base_e.arguments.as_slice() { args.push(ex) }
+    builder.close(Terminator.Jump(Edge(utf8_done, take args)))
+}
+
 pub parent fn lower_for_start(mut builder: Builder, read sources: List<SourceModule>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>, id: NodeId, range_id: NodeId): Unit throws LoweringError {
     let item = parsed.nodes[id.index as usize]
     let range = parsed.nodes[range_id.index as usize]
@@ -1262,10 +1291,7 @@ pub parent fn lower_for_start(mut builder: Builder, read sources: List<SourceMod
                             if owns_value(checked, DataType.Product(tp)) { try builder.protect(DataType.Product(tp), at) }
                             try builder.pop_value(at)
                         } else {
-                            let z = try emit_zero_value(mut builder, checked, DataType.Product(tp), at)
-                            builder.values.push(z)
-                            if owns_value(checked, DataType.Product(tp)) { try builder.protect(DataType.Product(tp), at) }
-                            try builder.pop_value(at)
+                            throw LoweringError.Inconsistent(at)
                         }
                     } else {
                         builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.ReadByteProduct(tp), seg_in.slot)), DataType.ReadByteProduct(tp), at)
@@ -1435,13 +1461,16 @@ pub parent fn lower_for_start(mut builder: Builder, read sources: List<SourceMod
     let locals = builder.locals.len()
     let pending = builder.values.len()
     let exit = builder.continuation(none, at)
+    let lower_copy = lower
     builder.values.push(lower)
     builder.values.push(upper)
     if let present((base, _)) = array { builder.values.push(base) }
     if let present((_, ctrl_val)) = map_iter { builder.values.push(ctrl_val) }
+    if text_iter { builder.values.push(lower_copy) }
     let header = builder.continuation(none, at)
+    let step_block = if text_iter { present(builder.continuation(none, at)) } else { none }
     let frame = LoopFrame(id.index, header, present(exit), locals, pending, false,
-        2usize + (array.is_present() as usize) + (map_iter.is_present() as usize), none, builder.owned.len())
+        2usize + (array.is_present() as usize) + (map_iter.is_present() as usize) + (text_iter as usize), step_block, builder.owned.len())
     let entry = builder.edge(header)
     builder.close(Terminator.Jump(take entry))
     builder.enter(header)
@@ -1455,7 +1484,212 @@ pub parent fn lower_for_start(mut builder: Builder, read sources: List<SourceMod
     let exit_edge = try builder.loop_edge(exit, frame, pending, none, at)
     builder.loops.push(frame)
     builder.close(Terminator.Branch(condition.slot, take body_edge, take exit_edge))
+    if let present(sb) = step_block {
+        builder.enter(sb)
+        builder.values[pending] = builder.values[pending + 3usize]
+        let back_h = builder.edge(header)
+        builder.close(Terminator.Jump(take back_h))
+    }
     builder.enter(run_body)
+    var decoded_char: Value? = none
+    if text_iter {
+        let keep_values = pending + 4usize
+        let utf8_done = builder.continuation(none, at, false, alloc.vec.from_array([DataType.Scalar(Scalar.Char), DataType.Scalar(Scalar.Usize)]))
+        let index_v = builder.values[pending]
+        let end_v = builder.values[pending + 1usize]
+        let base_v = builder.values[pending + 2usize]
+        builder.emit_value(Operation.SliceIndex(base_v.slot, index_v.slot, Scalar.Usize, DataType.Scalar(Scalar.U8), false), DataType.Scalar(Scalar.U8), at)
+        let b0_u8 = try builder.pop_value(at)
+        builder.emit(Operation.Cast(Scalar.U8, Scalar.U32, b0_u8.slot), Scalar.U32, at)
+        let b0_u32 = try builder.pop_value(at)
+        builder.emit(Operation.Arithmetic(Arithmetic.Subtract, Scalar.Usize, end_v.slot, index_v.slot), Scalar.Usize, at)
+        let remaining = try builder.pop_value(at)
+        let b0_slot = b0_u32.slot
+        builder.values.push(b0_u32)
+        builder.values.push(remaining)
+        builder.emit(Operation.Integer(Scalar.U32, 0x80u128), Scalar.U32, at)
+        let lim1 = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Less, Scalar.U32, b0_slot, lim1.slot), Scalar.Bool, at)
+        let is_1b = try builder.pop_value(at)
+        let b1_blk = builder.continuation(none, at)
+        let try2 = builder.continuation(none, at)
+        let b1_e = builder.edge(b1_blk)
+        let t2_e = builder.edge(try2)
+        builder.close(Terminator.Branch(is_1b.slot, take b1_e, take t2_e))
+        builder.enter(b1_blk)
+        let b1_ch = builder.values[pending + 4usize]
+        let b1_idx = builder.values[pending].slot
+        try emit_utf8_char_done(mut builder, b1_ch, b1_idx, 1usize, keep_values, utf8_done, at)
+        builder.enter(try2)
+        let b0_2 = builder.values[pending + 4usize]
+        builder.emit(Operation.Integer(Scalar.U32, 0xe0u128), Scalar.U32, at)
+        let m2 = try builder.pop_value(at)
+        builder.emit(Operation.Bitwise(Bitwise.And, Scalar.U32, b0_2.slot, m2.slot), Scalar.U32, at)
+        let masked2 = try builder.pop_value(at)
+        builder.emit(Operation.Integer(Scalar.U32, 0xc0u128), Scalar.U32, at)
+        let p2 = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Equal, Scalar.U32, masked2.slot, p2.slot), Scalar.Bool, at)
+        let is_2b = try builder.pop_value(at)
+        let b2_chk = builder.continuation(none, at)
+        let try3 = builder.continuation(none, at)
+        let b2c_e = builder.edge(b2_chk)
+        let t3_e = builder.edge(try3)
+        builder.close(Terminator.Branch(is_2b.slot, take b2c_e, take t3_e))
+        builder.enter(b2_chk)
+        builder.emit(Operation.Integer(Scalar.Usize, 2u128), Scalar.Usize, at)
+        let need2 = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.GreaterEqual, Scalar.Usize, builder.values[pending + 5usize].slot, need2.slot), Scalar.Bool, at)
+        let has2 = try builder.pop_value(at)
+        let b2_ok = builder.continuation(none, at)
+        let b2_bad = builder.continuation(none, at)
+        let b2ok_e = builder.edge(b2_ok)
+        let b2bad_e = builder.edge(b2_bad)
+        builder.close(Terminator.Branch(has2.slot, take b2ok_e, take b2bad_e))
+        builder.enter(b2_bad)
+        builder.emit(Operation.Integer(Scalar.U32, 0xfffdu128), Scalar.U32, at)
+        let rep2 = try builder.pop_value(at)
+        let b2_bad_idx = builder.values[pending].slot
+        try emit_utf8_char_done(mut builder, rep2, b2_bad_idx, 1usize, keep_values, utf8_done, at)
+        builder.enter(b2_ok)
+        let b2_lead = builder.values[pending + 4usize]
+        let b2_idx = builder.values[pending]
+        let b2_base = builder.values[pending + 2usize]
+        builder.emit(Operation.Integer(Scalar.U32, 0x1fu128), Scalar.U32, at)
+        let lm2 = try builder.pop_value(at)
+        builder.emit(Operation.Bitwise(Bitwise.And, Scalar.U32, b2_lead.slot, lm2.slot), Scalar.U32, at)
+        let l2_bits = try builder.pop_value(at)
+        builder.emit(Operation.Integer(Scalar.U32, 6u128), Scalar.U32, at)
+        let sh2 = try builder.pop_value(at)
+        builder.emit(Operation.Shift(Shift.Left, Scalar.U32, Scalar.U32, l2_bits.slot, sh2.slot), Scalar.U32, at)
+        let hi2 = try builder.pop_value(at)
+        let c2_1 = try decode_utf8_cont_byte(mut builder, b2_base.slot, b2_idx.slot, 1usize, at)
+        builder.emit(Operation.Bitwise(Bitwise.Or, Scalar.U32, hi2.slot, c2_1.slot), Scalar.U32, at)
+        let cp2 = try builder.pop_value(at)
+        try emit_utf8_char_done(mut builder, cp2, b2_idx.slot, 2usize, keep_values, utf8_done, at)
+        builder.enter(try3)
+        let b0_3 = builder.values[pending + 4usize]
+        builder.emit(Operation.Integer(Scalar.U32, 0xf0u128), Scalar.U32, at)
+        let m3 = try builder.pop_value(at)
+        builder.emit(Operation.Bitwise(Bitwise.And, Scalar.U32, b0_3.slot, m3.slot), Scalar.U32, at)
+        let masked3 = try builder.pop_value(at)
+        builder.emit(Operation.Integer(Scalar.U32, 0xe0u128), Scalar.U32, at)
+        let p3 = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Equal, Scalar.U32, masked3.slot, p3.slot), Scalar.Bool, at)
+        let is_3b = try builder.pop_value(at)
+        let b3_chk = builder.continuation(none, at)
+        let try4 = builder.continuation(none, at)
+        let b3c_e = builder.edge(b3_chk)
+        let t4_e = builder.edge(try4)
+        builder.close(Terminator.Branch(is_3b.slot, take b3c_e, take t4_e))
+        builder.enter(b3_chk)
+        builder.emit(Operation.Integer(Scalar.Usize, 3u128), Scalar.Usize, at)
+        let need3 = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.GreaterEqual, Scalar.Usize, builder.values[pending + 5usize].slot, need3.slot), Scalar.Bool, at)
+        let has3 = try builder.pop_value(at)
+        let b3_ok = builder.continuation(none, at)
+        let b3_bad = builder.continuation(none, at)
+        let b3ok_e = builder.edge(b3_ok)
+        let b3bad_e = builder.edge(b3_bad)
+        builder.close(Terminator.Branch(has3.slot, take b3ok_e, take b3bad_e))
+        builder.enter(b3_bad)
+        builder.emit(Operation.Integer(Scalar.U32, 0xfffdu128), Scalar.U32, at)
+        let rep3 = try builder.pop_value(at)
+        let b3_bad_idx = builder.values[pending].slot
+        try emit_utf8_char_done(mut builder, rep3, b3_bad_idx, 1usize, keep_values, utf8_done, at)
+        builder.enter(b3_ok)
+        let b3_lead = builder.values[pending + 4usize]
+        let b3_idx = builder.values[pending]
+        let b3_base = builder.values[pending + 2usize]
+        builder.emit(Operation.Integer(Scalar.U32, 0x0fu128), Scalar.U32, at)
+        let lm3 = try builder.pop_value(at)
+        builder.emit(Operation.Bitwise(Bitwise.And, Scalar.U32, b3_lead.slot, lm3.slot), Scalar.U32, at)
+        let l3_bits = try builder.pop_value(at)
+        builder.emit(Operation.Integer(Scalar.U32, 12u128), Scalar.U32, at)
+        let sh3a = try builder.pop_value(at)
+        builder.emit(Operation.Shift(Shift.Left, Scalar.U32, Scalar.U32, l3_bits.slot, sh3a.slot), Scalar.U32, at)
+        let hi3 = try builder.pop_value(at)
+        let c3_1 = try decode_utf8_cont_byte(mut builder, b3_base.slot, b3_idx.slot, 1usize, at)
+        builder.emit(Operation.Integer(Scalar.U32, 6u128), Scalar.U32, at)
+        let sh3b = try builder.pop_value(at)
+        builder.emit(Operation.Shift(Shift.Left, Scalar.U32, Scalar.U32, c3_1.slot, sh3b.slot), Scalar.U32, at)
+        let mid3 = try builder.pop_value(at)
+        builder.emit(Operation.Bitwise(Bitwise.Or, Scalar.U32, hi3.slot, mid3.slot), Scalar.U32, at)
+        let cp3_hi = try builder.pop_value(at)
+        let c3_2 = try decode_utf8_cont_byte(mut builder, b3_base.slot, b3_idx.slot, 2usize, at)
+        builder.emit(Operation.Bitwise(Bitwise.Or, Scalar.U32, cp3_hi.slot, c3_2.slot), Scalar.U32, at)
+        let cp3 = try builder.pop_value(at)
+        try emit_utf8_char_done(mut builder, cp3, b3_idx.slot, 3usize, keep_values, utf8_done, at)
+        builder.enter(try4)
+        let b0_4 = builder.values[pending + 4usize]
+        builder.emit(Operation.Integer(Scalar.U32, 0xf8u128), Scalar.U32, at)
+        let m4 = try builder.pop_value(at)
+        builder.emit(Operation.Bitwise(Bitwise.And, Scalar.U32, b0_4.slot, m4.slot), Scalar.U32, at)
+        let masked4 = try builder.pop_value(at)
+        builder.emit(Operation.Integer(Scalar.U32, 0xf0u128), Scalar.U32, at)
+        let p4 = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Equal, Scalar.U32, masked4.slot, p4.slot), Scalar.Bool, at)
+        let is_4b = try builder.pop_value(at)
+        let b4_chk = builder.continuation(none, at)
+        let b4_bad = builder.continuation(none, at)
+        let b4c_e = builder.edge(b4_chk)
+        let b4b_e = builder.edge(b4_bad)
+        builder.close(Terminator.Branch(is_4b.slot, take b4c_e, take b4b_e))
+        builder.enter(b4_bad)
+        builder.emit(Operation.Integer(Scalar.U32, 0xfffdu128), Scalar.U32, at)
+        let rep4a = try builder.pop_value(at)
+        let b4_bad_idx = builder.values[pending].slot
+        try emit_utf8_char_done(mut builder, rep4a, b4_bad_idx, 1usize, keep_values, utf8_done, at)
+        builder.enter(b4_chk)
+        builder.emit(Operation.Integer(Scalar.Usize, 4u128), Scalar.Usize, at)
+        let need4 = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.GreaterEqual, Scalar.Usize, builder.values[pending + 5usize].slot, need4.slot), Scalar.Bool, at)
+        let has4 = try builder.pop_value(at)
+        let b4_ok = builder.continuation(none, at)
+        let b4_bad2 = builder.continuation(none, at)
+        let b4ok_e = builder.edge(b4_ok)
+        let b4b2_e = builder.edge(b4_bad2)
+        builder.close(Terminator.Branch(has4.slot, take b4ok_e, take b4b2_e))
+        builder.enter(b4_bad2)
+        builder.emit(Operation.Integer(Scalar.U32, 0xfffdu128), Scalar.U32, at)
+        let rep4b = try builder.pop_value(at)
+        let b4_bad2_idx = builder.values[pending].slot
+        try emit_utf8_char_done(mut builder, rep4b, b4_bad2_idx, 1usize, keep_values, utf8_done, at)
+        builder.enter(b4_ok)
+        let b4_lead = builder.values[pending + 4usize]
+        let b4_idx = builder.values[pending]
+        let b4_base = builder.values[pending + 2usize]
+        builder.emit(Operation.Integer(Scalar.U32, 0x07u128), Scalar.U32, at)
+        let lm4 = try builder.pop_value(at)
+        builder.emit(Operation.Bitwise(Bitwise.And, Scalar.U32, b4_lead.slot, lm4.slot), Scalar.U32, at)
+        let l4_bits = try builder.pop_value(at)
+        builder.emit(Operation.Integer(Scalar.U32, 18u128), Scalar.U32, at)
+        let sh4a = try builder.pop_value(at)
+        builder.emit(Operation.Shift(Shift.Left, Scalar.U32, Scalar.U32, l4_bits.slot, sh4a.slot), Scalar.U32, at)
+        let hi4 = try builder.pop_value(at)
+        let c4_1 = try decode_utf8_cont_byte(mut builder, b4_base.slot, b4_idx.slot, 1usize, at)
+        builder.emit(Operation.Integer(Scalar.U32, 12u128), Scalar.U32, at)
+        let sh4b = try builder.pop_value(at)
+        builder.emit(Operation.Shift(Shift.Left, Scalar.U32, Scalar.U32, c4_1.slot, sh4b.slot), Scalar.U32, at)
+        let mid4a = try builder.pop_value(at)
+        builder.emit(Operation.Bitwise(Bitwise.Or, Scalar.U32, hi4.slot, mid4a.slot), Scalar.U32, at)
+        let cp4_a = try builder.pop_value(at)
+        let c4_2 = try decode_utf8_cont_byte(mut builder, b4_base.slot, b4_idx.slot, 2usize, at)
+        builder.emit(Operation.Integer(Scalar.U32, 6u128), Scalar.U32, at)
+        let sh4c = try builder.pop_value(at)
+        builder.emit(Operation.Shift(Shift.Left, Scalar.U32, Scalar.U32, c4_2.slot, sh4c.slot), Scalar.U32, at)
+        let mid4b = try builder.pop_value(at)
+        builder.emit(Operation.Bitwise(Bitwise.Or, Scalar.U32, cp4_a.slot, mid4b.slot), Scalar.U32, at)
+        let cp4_b = try builder.pop_value(at)
+        let c4_3 = try decode_utf8_cont_byte(mut builder, b4_base.slot, b4_idx.slot, 3usize, at)
+        builder.emit(Operation.Bitwise(Bitwise.Or, Scalar.U32, cp4_b.slot, c4_3.slot), Scalar.U32, at)
+        let cp4 = try builder.pop_value(at)
+        try emit_utf8_char_done(mut builder, cp4, b4_idx.slot, 4usize, keep_values, utf8_done, at)
+        builder.enter(utf8_done, 2usize)
+        let next_idx = try builder.pop_value(at)
+        let ch_val = try builder.pop_value(at)
+        builder.values[pending + 3usize] = next_idx
+        decoded_char = present(ch_val)
+    }
     if let present((DataType.Product(bkt_id), _)) = map_iter {
         let index = builder.values[pending]
         let ctrl_ptr = builder.values[pending + 3usize]
@@ -1497,12 +1731,8 @@ pub parent fn lower_for_start(mut builder: Builder, read sources: List<SourceMod
         }
     } else if let present(Binding.Local(slot)) = fact.binding {
         let index = builder.values[pending]
-        var value = if text_iter {
-            let base = builder.values[pending + 2usize]
-            builder.emit_value(Operation.SliceIndex(base.slot, index.slot, Scalar.Usize, DataType.Scalar(Scalar.U8), false), DataType.Scalar(Scalar.U8), at)
-            let b_val = try builder.pop_value(at)
-            builder.emit(Operation.Cast(Scalar.U8, Scalar.Char, b_val.slot), Scalar.Char, at)
-            try builder.pop_value(at)
+        var value = if let present(ch) = decoded_char {
+            ch
         } else if let present((_, present(array))) = array {
             let base = builder.values[pending + 2usize]
             let place = if base.value_type.is_read_place() { DataType.ReadScalarPlace(array.element) }
@@ -1568,7 +1798,7 @@ pub parent fn lower_for_start(mut builder: Builder, read sources: List<SourceMod
         builder.work.push(Work.DropRoot(br, at))
     }
     builder.work.push(Work.LoopEnd(at))
-    builder.work.push(Work.ForStep(at, inclusive))
+    if !text_iter { builder.work.push(Work.ForStep(at, inclusive)) }
     builder.work.push(Work.ContinueLoop(at))
     builder.work.push(Work.Discard(at))
     builder.work.push(Work.LeaveScope(locals, at))

@@ -1,5 +1,6 @@
 import alloc.hash_map.{ Map, Set }
 import alloc.vec.{ List, with_capacity }
+import core.text.Text
 import mettle_foundation.{ Diagnostics, Span }
 import mettle_frontend.{ AsyncKind, Binding, BodyFacts, CheckedModule, Expression, IntegerMethod, ModuleLink, MutArgument, SourceFile, SourceModule, source_file }
 import mettle_frontend as frontend
@@ -1772,11 +1773,43 @@ pub fn check_initialization(read sources: List<SourceModule>, read checked: List
     }
 }
 
+// Prints one lowering failure with its line and source text, so a run can list them all.
+fn report_lowering_issue(read sources: List<SourceModule>, read kind: Text, code: u32, span: Span): Unit {
+    // Opt-in, so ordinary diagnostics stay unchanged: set METTLE_LOWERING_NOTES.
+    if std.env.var_os(std.ffi.os_str_from_text("METTLE_LOWERING_NOTES")).is_none() { return }
+    let index = span.source as usize
+    if index >= sources.len() || sources[index].content.is_none() {
+        std.io.eprint(f"mettle: note: {kind} ({code}) at source {span.source}:{span.begin}\n")
+        return
+    }
+    let bytes = source_file(sources, index).bytes.as_slice()
+    let begin = (span.begin as usize).min(bytes.len())
+    var end = (span.end as usize).min(bytes.len())
+    if end > begin + 100usize { end = begin + 100usize }
+    var line = 1usize
+    for position in 0usize..begin { if bytes[position] == b'\n' { line += 1usize } }
+    let text = match core.text.from_utf8(bytes.split_at(end).0.split_at(begin).1) {
+        success(valid) => valid,
+        failure(_) => ""
+    }
+    std.io.eprint(f"mettle: note: {kind} ({code}) at source {span.source} line {line}: {text}\n")
+}
+
+fn report_lowering_error(read sources: List<SourceModule>, error: LoweringError): Unit {
+    match error {
+        LoweringError.Inconsistent(span) => report_lowering_issue(sources, "inconsistent lowering facts", 0u32, span),
+        LoweringError.Unsupported(span) => report_lowering_issue(sources, "unsupported construct", 0u32, span),
+        LoweringError.Invalid(issue) => report_lowering_issue(sources, "invalid IR", issue.violation as u32, issue.span),
+        LoweringError.Uninitialized(span) => report_lowering_issue(sources, "uninitialized value", 0u32, span)
+    }
+}
+
 pub fn lower(read sources: List<SourceModule>, read checked: List<CheckedModule>): VerifiedProgram throws LoweringError {
     if sources.len() != checked.len() { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
     var modules = List<Module>()
     var entry: FunctionId? = none
     let arrays = static_array_ids(checked)
+    var first_error: LoweringError? = none
     for index in 0usize..sources.len() {
         let source = source_file(sources, index)
         let facts = read checked[index]
@@ -1855,7 +1888,17 @@ pub fn lower(read sources: List<SourceModule>, read checked: List<CheckedModule>
                     none, signature.error, signature.result_source, List<mettle_ir.OwnedRoot>()))
                 continue
             }
-            functions.push(try lower_function(sources, index, facts.bodies[function], signature, checked, arrays))
+            // Keep going after a failed function so one run reports every one.
+            match take capture lower_function(sources, index, facts.bodies[function], signature, checked, arrays) {
+                success(lowered) => functions.push(take lowered),
+                failure(error) => {
+                    report_lowering_error(sources, error)
+                    if first_error.is_none() { first_error = present(error) }
+                    functions.push(Function(List<DataType>(), signature.result, List<Block>(),
+                        Span(0, 0, 0), signature.inline_hint, signature.track_caller, signature.unsafe_call,
+                        none, signature.error, signature.result_source, List<mettle_ir.OwnedRoot>()))
+                }
+            }
         }
         var products = with_capacity<Product?>(facts.products.len())
         for product_idx in 0usize..facts.products.len() {
@@ -1998,8 +2041,16 @@ pub fn lower(read sources: List<SourceModule>, read checked: List<CheckedModule>
             callables.push(mettle_types.CallableSignature(take parameters, signature.result, signature.error, signature.outcome, signature.unsafe_call))
         }
     }
-    match take capture verify(Program(take modules, entry, take callables, take static_arrays, take statics)) {
+    if let present(error) = first_error { throw error }
+    var issues = List<InvalidIr>()
+    match take capture mettle_ir.verify_collecting(Program(take modules, entry, take callables, take static_arrays, take statics), mut issues) {
         success(verified) => verified,
-        failure(error) => throw LoweringError.Invalid(error)
+        failure(error) => {
+            for issue in issues.as_slice() {
+                let violation = issue.violation as u32
+                report_lowering_issue(sources, "invalid IR", violation, issue.span)
+            }
+            throw LoweringError.Invalid(error)
+        }
     }
 }

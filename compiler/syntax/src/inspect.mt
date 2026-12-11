@@ -31,15 +31,23 @@ enum ExpressionWork {
     Visit(SyntaxNode),
     ConditionClause(SyntaxNode),
     FinishAwait(SyntaxNode),
+    FinishOwner(SyntaxNode),
+    FinishInterpolation(SyntaxNode, usize),
     Finish(SyntaxNode, InspectionNode, usize),
     GenericSpan(SyntaxNode)
 }
+
+type DeferredMethod { node: SyntaxNode; prefix: List<u8>; default_receiver: List<u8> }
 
 type Projector<region r> {
     bytes: read [u8] from r
     tree: read Parsed from r
     result: Inspection
     await_ids: Map<u32, u32>
+    extension_count: usize
+    product_methods: List<DeferredMethod>
+    interface_methods: List<DeferredMethod>
+    extension_methods: List<DeferredMethod>
 }
 
 extend<region r> Projector<region r> {
@@ -89,6 +97,7 @@ extend<region r> Projector<region r> {
                 self.name(self.child(node, index))
             },
             NodeKind.TypeTuple | NodeKind.TypeSlice | NodeKind.TypeArray | NodeKind.TypeOwner | NodeKind.TypePinned | NodeKind.TypeBorrow | NodeKind.TypeOptional | NodeKind.TypeOutcome | NodeKind.TypeErased | NodeKind.TypeOpaque | NodeKind.TypeCallable => new<u8>(),
+            NodeKind.Error => new<u8>(),
             _ => throw InspectionError.Unsupported(node.kind, node.span)
         }
     }
@@ -111,6 +120,16 @@ extend<region r> Projector<region r> {
                 ExpressionWork.FinishAwait(awaited) => {
                     let operand = completed.pop().or_panic()
                     let id = self.await_view(awaited, operand)
+                    completed.push(take id)
+                },
+                ExpressionWork.FinishOwner(owner) => {
+                    let operand = completed.pop().or_panic()
+                    let id = self.finish_owner(owner, operand)
+                    completed.push(take id)
+                },
+                ExpressionWork.FinishInterpolation(interpolation, mark) => {
+                    let id = self.finish_interpolation(interpolation, read completed.as_slice()[mark..completed.len()])
+                    completed.truncate(mark)
                     completed.push(take id)
                 },
                 ExpressionWork.Finish(native, view, mark) => {
@@ -145,10 +164,27 @@ extend<region r> Projector<region r> {
             NodeKind.Index => 27u32, NodeKind.Range => 28u32, NodeKind.For => 29u32,
             NodeKind.Coalesce => 30u32, NodeKind.Character | NodeKind.Byte => 31u32,
             NodeKind.Text => 32u32, NodeKind.Closure => 33u32, NodeKind.Floating => 34u32, NodeKind.Cast => 35u32,
-            NodeKind.Unsafe => 36u32, NodeKind.Conditions => 40u32,
+            NodeKind.Unsafe => 36u32, NodeKind.Assembly => 37u32, NodeKind.Conditions => 40u32,
             NodeKind.Await => {
                 work.push(ExpressionWork.FinishAwait(node))
                 work.push(ExpressionWork.Visit(self.child(node, 0usize)))
+                return
+            },
+            NodeKind.Owner => {
+                work.push(ExpressionWork.FinishOwner(node))
+                work.push(ExpressionWork.Visit(self.child(node, count(node) - 1usize)))
+                return
+            },
+            NodeKind.Interpolation => {
+                work.push(ExpressionWork.FinishInterpolation(node, mark))
+                var index = count(node)
+                while index > 0usize {
+                    index -= 1usize
+                    let part = self.child(node, index)
+                    if part.kind.is(NodeKind.FormatHole) && count(part) != 0usize {
+                        work.push(ExpressionWork.Visit(self.child(part, 0usize)))
+                    }
+                }
                 return
             },
             NodeKind.GenericApply => {
@@ -198,13 +234,6 @@ extend<region r> Projector<region r> {
                 }
             },
             NodeKind.Projection | NodeKind.TypeProjection => {
-                let subject = self.child(node, 0usize)
-                if (node.kind.is(NodeKind.Projection) && !subject.kind.is(NodeKind.Name) &&
-                    !subject.kind.is(NodeKind.Field) && !subject.kind.is(NodeKind.GenericApply)) ||
-                    (node.kind.is(NodeKind.TypeProjection) && !subject.kind.is(NodeKind.TypePointer) &&
-                    !subject.kind.is(NodeKind.TypeArray) && !subject.kind.is(NodeKind.TypeSlice)) {
-                    throw InspectionError.Unsupported(node.kind, node.span)
-                }
                 if self.child(node, last - 1usize).kind.is(NodeKind.TypeArguments) { last -= 1 }
                 view.text = self.name(self.child(node, last - 1usize))
                 last = 0usize
@@ -217,7 +246,6 @@ extend<region r> Projector<region r> {
                 first = 1usize
                 if first < last {
                     let next = self.child(node, first)
-                    if next.kind.is(NodeKind.LetElse) { throw InspectionError.Unsupported(node.kind, node.span) }
                     if is_type(next.kind) { first += 1 }
                 }
                 if first == last { view.span.end = self.operation(node).end }
@@ -238,6 +266,17 @@ extend<region r> Projector<region r> {
             let child = self.child(node, index)
             if node.kind.is(NodeKind.Block) && child.kind.is(NodeKind.Error) {
                 continue
+            } else if node.kind.is(NodeKind.Assembly) {
+                if child.kind.is(NodeKind.AssemblyOperand) {
+                    var part_index = count(child)
+                    while part_index != 0usize {
+                        part_index -= 1
+                        let part = self.child(child, part_index)
+                        if !part.kind.is(NodeKind.Name) && !part.kind.is(NodeKind.AssemblyRegister) && !part.kind.is(NodeKind.AssemblyDiscard) {
+                            work.push(ExpressionWork.Visit(part))
+                        }
+                    }
+                }
             } else if node.kind.is(NodeKind.Conditions) {
                 work.push(ExpressionWork.ConditionClause(child))
             } else if child.kind.is(NodeKind.Arguments) {
@@ -298,6 +337,91 @@ extend<region r> Projector<region r> {
         self.result.nodes.push(InspectionNode(kind, text.to_vec(), new<u8>(), span, false, children.to_vec()))
         id
     }
+    mut fn finish_owner(node: SyntaxNode, operand: usize): usize {
+        let first_mod = self.spelling(self.operation(self.child(node, 0usize)))
+        let is_pinned = first_mod == "pinned".as_bytes()
+        let op_node = self.child(node, if is_pinned { 1usize } else { 0usize })
+        let op_span = self.operation(op_node)
+        let kind_bytes = self.spelling(op_span)
+        let operand_end = self.result.nodes[operand].span.end
+        let call_span = Span(op_span.source, op_span.begin, if op_span.end > operand_end { op_span.end } else { operand_end })
+        let empty = "".as_bytes()
+        let no_children = [0usize; 0]
+        let call = if kind_bytes == "weak".as_bytes() {
+            let member = self.synthetic(17u32, call_span, "downgrade".as_bytes(), [operand])
+            self.synthetic(7u32, call_span, empty, [member])
+        } else {
+            var ctor = new<u8>()
+            if kind_bytes == "heap".as_bytes() { ctor.extend_from_slice("alloc::boxed::".as_bytes()) }
+            else if kind_bytes == "shared".as_bytes() { ctor.extend_from_slice("alloc::arc::".as_bytes()) }
+            else { ctor.extend_from_slice("alloc::rc::".as_bytes()) }
+            if is_pinned { ctor.extend_from_slice("pin".as_bytes()) } else { ctor.extend_from_slice("new".as_bytes()) }
+            let callee = self.synthetic(3u32, op_span, ctor.as_slice(), no_children)
+            self.synthetic(7u32, call_span, empty, [callee, operand])
+        }
+        self.result.nodes[call].semicolon = node.semicolon
+        call
+    }
+    mut fn make_format_text(read raw: [u8], span: Span): usize {
+        var quoted = new<u8>()
+        quoted.push(b'"')
+        quoted.extend_from_slice(raw)
+        quoted.push(b'"')
+        let no_children = [0usize; 0]
+        self.synthetic(32u32, span, quoted.as_slice(), no_children)
+    }
+    mut fn finish_interpolation(node: SyntaxNode, read holes: [usize]): usize {
+        let open_span = self.tree.tokens[node.tokens.begin as usize].span
+        var piece_texts = new<List<u8>>()
+        var piece_spans = new<Span>()
+        var cur_text = new<u8>()
+        var cur_span = Span(open_span.source, open_span.end, open_span.end)
+        for index in 0usize..count(node) {
+            let part = self.child(node, index)
+            if part.kind.is(NodeKind.FormatPiece) {
+                cur_text = format_piece_text(read self.bytes[part.span.begin as usize..part.span.end as usize])
+                cur_span = part.span
+            } else if part.kind.is(NodeKind.FormatHole) && count(part) != 0usize {
+                piece_texts.push(take cur_text)
+                piece_spans.push(cur_span)
+                cur_text = new<u8>()
+                cur_span = Span(part.span.source, part.span.end, part.span.end)
+            }
+        }
+        piece_texts.push(take cur_text)
+        piece_spans.push(cur_span)
+        let full_span = node.span
+        let empty = "".as_bytes()
+        let no_children = [0usize; 0]
+        let result = if holes.is_empty() {
+            let tail = self.make_format_text(piece_texts[0usize].as_slice(), piece_spans[0usize])
+            let callee = self.synthetic(3u32, full_span, "core::fmt::literal".as_bytes(), no_children)
+            self.synthetic(7u32, full_span, empty, [callee, tail])
+        } else {
+            var fields = new<usize>()
+            for i in 0usize..holes.len() {
+                let hole_id = holes[i]
+                let hole_span = self.result.nodes[hole_id].span
+                let piece_span = piece_spans[i]
+                let piece_id = self.make_format_text(piece_texts[i].as_slice(), piece_span)
+                let field_callee = self.synthetic(3u32, hole_span, "core::fmt::field".as_bytes(), no_children)
+                let field_end = if hole_span.end > piece_span.end { hole_span.end } else { piece_span.end }
+                let field_span = Span(hole_span.source, hole_span.begin, field_end)
+                let field_call = self.synthetic(7u32, field_span, empty, [field_callee, hole_id, piece_id])
+                self.result.nodes[field_call].loop_label = "f-string-internal".as_bytes().to_vec()
+                fields.push(field_call)
+            }
+            let last_index = piece_texts.len() - 1usize
+            let tail = self.make_format_text(piece_texts[last_index].as_slice(), piece_spans[last_index])
+            let array = self.synthetic(26u32, full_span, empty, fields.as_slice())
+            let view = self.synthetic(5u32, full_span, "read".as_bytes(), [array])
+            let callee = self.synthetic(3u32, full_span, "core::fmt::message".as_bytes(), no_children)
+            self.synthetic(7u32, full_span, empty, [callee, view, tail])
+        }
+        self.result.nodes[result].loop_label = "f-string".as_bytes().to_vec()
+        self.result.nodes[result].semicolon = node.semicolon
+        result
+    }
     mut fn coroutine(span: Span, body: usize, throwing: bool): usize {
         let full_span = Span(span.source, span.begin, self.result.nodes[body].span.end)
         let callee = if throwing { "core::future::throwing_coroutine" } else { "core::future::coroutine" }
@@ -342,6 +466,91 @@ extend<region r> Projector<region r> {
         self.result.nodes[result].semicolon = node.semicolon
         result
     }
+    mut fn add_function(item: SyntaxNode, read prefix_name: [u8], read default_receiver: [u8]): Unit throws InspectionError {
+        let last = self.child(item, count(item) - 1usize)
+        if !last.kind.is(NodeKind.Block) { return }
+        if item.kind.is(NodeKind.Destructor) {
+            var full_name = new<u8>()
+            if !prefix_name.is_empty() {
+                full_name.extend_from_slice(prefix_name)
+                full_name.push(b'.')
+            }
+            full_name.extend_from_slice("drop".as_bytes())
+            let body = try self.expression(last)
+            self.result.functions.push(InspectionFunction(take full_name, "mut".as_bytes().to_vec(), body))
+            return
+        }
+        var index = 0usize
+        var asynchronous = false
+        var recv_mode = new<u8>()
+        while !self.child(item, index).kind.is(NodeKind.Name) {
+            let prefix = self.child(item, index)
+            if prefix.kind.is(NodeKind.Modifier) {
+                let mode = self.spelling(self.operation(prefix))
+                if mode == "async".as_bytes() { asynchronous = true }
+                else if mode == "mut".as_bytes() || mode == "take".as_bytes() || mode == "static".as_bytes() { recv_mode = take mode }
+                else if mode != "unsafe".as_bytes() && mode != "const".as_bytes() { throw InspectionError.Unsupported(item.kind, item.span) }
+            }
+            index += 1
+        }
+        let name_node = self.child(item, index)
+        var full_name = new<u8>()
+        if !prefix_name.is_empty() {
+            full_name.extend_from_slice(prefix_name)
+            full_name.push(b'.')
+        }
+        let short_name = self.name(name_node)
+        full_name.extend_from_slice(short_name.as_slice())
+        if recv_mode.is_empty() && !default_receiver.is_empty() {
+            if item.kind.is(NodeKind.Constructor) {
+                recv_mode = "static".as_bytes().to_vec()
+            } else {
+                var param_index = index + 1usize
+                while param_index < count(item) - 1usize && !self.child(item, param_index).kind.is(NodeKind.Parameters) {
+                    param_index += 1usize
+                }
+                if param_index < count(item) - 1usize {
+                    let params = self.child(item, param_index)
+                    if count(params) > 0usize {
+                        let first_param = self.child(params, 0usize)
+                        if count(first_param) > 0usize && self.child(first_param, 0usize).kind.is(NodeKind.Modifier) {
+                            let mod_text = self.spelling(self.operation(self.child(first_param, 0usize)))
+                            if mod_text == "receiver".as_bytes() {
+                                recv_mode = if first_param.operation.is_present() {
+                                    self.spelling(self.operation(first_param))
+                                } else { "read".as_bytes().to_vec() }
+                            }
+                        }
+                    }
+                }
+                if recv_mode.is_empty() { recv_mode = default_receiver.to_vec() }
+            }
+        }
+        var body = try self.expression(last)
+        if asynchronous {
+            var span = self.function_keyword(name_node)
+            span.end = self.result.nodes[body].span.end
+            body = self.coroutine_block(span, body, self.throws_body(item))
+        }
+        self.result.functions.push(InspectionFunction(take full_name, take recv_mode, body))
+    }
+    mut fn flush_deferred_methods(): Unit throws InspectionError {
+        var products = new<DeferredMethod>()
+        products.append(mut self.product_methods)
+        for method in take products {
+            try self.add_function(method.node, method.prefix.as_slice(), method.default_receiver.as_slice())
+        }
+        var interfaces = new<DeferredMethod>()
+        interfaces.append(mut self.interface_methods)
+        for method in take interfaces {
+            try self.add_function(method.node, method.prefix.as_slice(), method.default_receiver.as_slice())
+        }
+        var extensions = new<DeferredMethod>()
+        extensions.append(mut self.extension_methods)
+        for method in take extensions {
+            try self.add_function(method.node, method.prefix.as_slice(), method.default_receiver.as_slice())
+        }
+    }
     mut fn items(node: SyntaxNode): Unit throws InspectionError {
         for index in 0usize..count(node) {
             let item = self.child(node, index)
@@ -350,33 +559,23 @@ extend<region r> Projector<region r> {
                     let last = self.child(item, count(item) - 1usize)
                     if last.kind.is(NodeKind.ModuleBody) { try self.items(last) }
                 },
-                NodeKind.Error | NodeKind.Import | NodeKind.Constant | NodeKind.Static => {},
+                NodeKind.Error | NodeKind.Import | NodeKind.Constant | NodeKind.Static | NodeKind.NegativeExtension | NodeKind.MacroDefinition => {},
                 NodeKind.Function => {
-                    var index = 0usize
-                    var asynchronous = false
-                    while !self.child(item, index).kind.is(NodeKind.Name) {
-                        let prefix = self.child(item, index)
-                        if prefix.kind.is(NodeKind.Modifier) {
-                            let mode = self.spelling(self.operation(prefix))
-                            if mode == "async".as_bytes() && prefix.span.end == self.operation(prefix).end { asynchronous = true }
-                            else if mode != "unsafe".as_bytes() && mode != "const".as_bytes() { throw InspectionError.Unsupported(item.kind, item.span) }
-                        }
-                        index += 1
-                    }
-                    let name_node = self.child(item, index)
-                    let name = self.name(name_node)
-                    var body = try self.expression(self.child(item, count(item) - 1usize))
-                    if asynchronous {
-                        var span = self.function_keyword(name_node)
-                        span.end = self.result.nodes[body].span.end
-                        body = self.coroutine_block(span, body, self.throws_body(item))
-                    }
-                    self.result.functions.push(InspectionFunction(take name, new<u8>(), body))
+                    try self.add_function(item, "".as_bytes(), "".as_bytes())
                 },
                 NodeKind.Alias => {
                     let name = self.item_name(item)
                     let target = try self.type_name(self.child(item, count(item) - 1usize))
                     self.result.aliases.push(InspectionAlias(take name, take target))
+                },
+                NodeKind.Enumeration => {
+                    let name = self.item_name(item)
+                    var copy_requested = false
+                    for child in 0usize..count(item) {
+                        let prefix = self.child(item, child)
+                        if prefix.kind.is(NodeKind.Modifier) && self.spelling(self.operation(prefix)) == "copy".as_bytes() { copy_requested = true }
+                    }
+                    self.result.products.push(InspectionProduct(take name, copy_requested, new<InspectionField>()))
                 },
                 NodeKind.Product | NodeKind.Union => {
                     let members = self.child(item, count(item) - 1usize)
@@ -393,13 +592,62 @@ extend<region r> Projector<region r> {
                     }
                     var fields = new<InspectionField>()
                     for child in 0usize..count(members) {
-                        let field = self.child(members, child)
-                        if !field.kind.is(NodeKind.FieldDeclaration) { throw InspectionError.Unsupported(field.kind, field.span) }
-                        let field_name = self.item_name(field)
-                        let annotation = try self.type_name(self.child(field, count(field) - 1usize))
-                        fields.push(InspectionField(take field_name, take annotation))
+                        let member = self.child(members, child)
+                        if member.kind.is(NodeKind.FieldDeclaration) {
+                            let field_name = self.item_name(member)
+                            let annotation = try self.type_name(self.child(member, count(member) - 1usize))
+                            fields.push(InspectionField(take field_name, take annotation))
+                        } else if member.kind.is(NodeKind.Function) || member.kind.is(NodeKind.Constructor) || member.kind.is(NodeKind.Destructor) {
+                            self.product_methods.push(DeferredMethod(member, name.as_slice().to_vec(), "read".as_bytes().to_vec()))
+                        } else if !member.kind.is(NodeKind.Constant) && !member.kind.is(NodeKind.AssociatedType) {
+                            throw InspectionError.Unsupported(member.kind, member.span)
+                        }
                     }
                     self.result.products.push(InspectionProduct(take name, copy_requested, take fields))
+                },
+                NodeKind.Interface => {
+                    let name = self.item_name(item)
+                    let members = self.child(item, count(item) - 1usize)
+                    if members.kind.is(NodeKind.Members) {
+                        for child in 0usize..count(members) {
+                            let member = self.child(members, child)
+                            if member.kind.is(NodeKind.Function) {
+                                self.interface_methods.push(DeferredMethod(member, name.as_slice().to_vec(), "read".as_bytes().to_vec()))
+                            } else if !member.kind.is(NodeKind.Constant) && !member.kind.is(NodeKind.AssociatedType) && !member.kind.is(NodeKind.Error) {
+                                throw InspectionError.Unsupported(member.kind, member.span)
+                            }
+                        }
+                    }
+                },
+                NodeKind.Extension => {
+                    let prefix = impl_prefix(self.extension_count)
+                    self.extension_count += 1usize
+                    let members = self.child(item, count(item) - 1usize)
+                    if members.kind.is(NodeKind.Members) {
+                        for child in 0usize..count(members) {
+                            let member = self.child(members, child)
+                            if member.kind.is(NodeKind.Function) || member.kind.is(NodeKind.Constructor) || member.kind.is(NodeKind.Destructor) {
+                                self.extension_methods.push(DeferredMethod(member, prefix.as_slice().to_vec(), "read".as_bytes().to_vec()))
+                            } else if !member.kind.is(NodeKind.Constant) && !member.kind.is(NodeKind.AssociatedType) && !member.kind.is(NodeKind.Error) {
+                                throw InspectionError.Unsupported(member.kind, member.span)
+                            }
+                        }
+                    }
+                },
+                NodeKind.Foreign => {
+                    let last = self.child(item, count(item) - 1usize)
+                    if last.kind.is(NodeKind.Members) {
+                        for child in 0usize..count(last) {
+                            let member = self.child(last, child)
+                            if member.kind.is(NodeKind.Function) {
+                                try self.add_function(member, "".as_bytes(), "".as_bytes())
+                            } else if !member.kind.is(NodeKind.Static) && !member.kind.is(NodeKind.Error) {
+                                throw InspectionError.Unsupported(member.kind, member.span)
+                            }
+                        }
+                    } else if last.kind.is(NodeKind.Function) {
+                        try self.add_function(last, "".as_bytes(), "".as_bytes())
+                    }
                 },
                 _ => { throw InspectionError.Unsupported(item.kind, item.span) }
             }
@@ -413,6 +661,46 @@ extend<region r> Projector<region r> {
 }
 
 fn count(node: SyntaxNode): usize { (node.children.end - node.children.begin) as usize }
+
+fn format_piece_text(read raw: [u8]): List<u8> {
+    var out = new<u8>()
+    var index = 0usize
+    var escaped = false
+    while index < raw.len() {
+        let byte = raw[index]
+        if !escaped && (byte == b'{' || byte == b'}') {
+            let paired = index + 1usize < raw.len() && raw[index + 1usize] == byte
+            if paired {
+                out.push(byte)
+                index += 2usize
+                continue
+            } else if byte == b'}' {
+                index += 1usize
+                continue
+            }
+        }
+        escaped = byte == b'\\' && !escaped
+        out.push(byte)
+        index += 1usize
+    }
+    out
+}
+
+fn impl_prefix(id: usize): List<u8> {
+    var digits = [0u8; 20]
+    var index = digits.len()
+    var remaining = id
+    loop {
+        index -= 1usize
+        digits[index] = b'0' + (remaining % 10usize) as u8
+        remaining /= 10usize
+        if remaining == 0usize { break }
+    }
+    var prefix = "<impl.".as_bytes().to_vec()
+    prefix.extend_from_slice(digits[index..digits.len()])
+    prefix.push(b'>')
+    prefix
+}
 
 fn await_name(read prefix: [u8], id: u32): List<u8> {
     var digits = [0u8; 10]
@@ -464,13 +752,19 @@ pub fn project_recovered(read tree: Parsed, read bytes: [u8]): Inspection throws
             let _ = await_ids.insert(node.span.begin, id)
         }
     }
-    var projector = Projector(read bytes, read tree, Inspection(new<InspectionToken>(), new<InspectionNode>(), new<InspectionFunction>(), new<InspectionAlias>(), new<InspectionProduct>()), take await_ids)
+    var projector = Projector(read bytes, read tree, Inspection(new<InspectionToken>(), new<InspectionNode>(), new<InspectionFunction>(), new<InspectionAlias>(), new<InspectionProduct>()), take await_ids, 0usize, new<DeferredMethod>(), new<DeferredMethod>(), new<DeferredMethod>())
     for token in tree.tokens.as_slice() {
         if token.span.begin > token.span.end || token.span.end as usize > bytes.len() { throw InspectionError.InvalidTree }
-        if token.kind.is(Kind.FormatPiece) { throw InspectionError.Unsupported(NodeKind.Interpolation, token.span) }
-        let text = projector.spelling(token.span)
+        let text = if token.kind.is(Kind.FormatPiece) {
+            format_piece_text(read bytes[token.span.begin as usize..token.span.end as usize])
+        } else {
+            projector.spelling(token.span)
+        }
         projector.result.tokens.push(InspectionToken(reference_kind(token.kind), take text, token.span))
     }
-    if let present(syntax_root) = root { try projector.items(syntax_root) }
+    if let present(syntax_root) = root {
+        try projector.items(syntax_root)
+        try projector.flush_deferred_methods()
+    }
     projector.result
 }

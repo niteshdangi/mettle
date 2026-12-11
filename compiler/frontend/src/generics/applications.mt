@@ -619,9 +619,10 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
         }
         for iface_idx in 0usize..scope.interfaces.declaration_count() {
             if let present(methods) = scope.interfaces.typed_methods(iface_idx) {
-                var iter = methods.values()
-                while let present(method_id) = iter.next() {
-                    let member = node(parsed, *method_id)
+                let iter_ordered = interfaces.source_ordered(methods)
+                for iter_position in 0usize..iter_ordered.len() {
+                    let method_id = iter_ordered[iter_position]
+                    let member = node(parsed, method_id)
                     if has_type_parameters(source.bytes.as_slice(), parsed, member) { continue }
                     for part_pos in member.children.begin..member.children.end {
                         let part = node(parsed, parsed.children[part_pos as usize])
@@ -793,9 +794,10 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
             let annotation = node(parsed, child(parsed, item, offset))
             let definition = source_file(sources, bound.module_index)
             var receiver_type: ProductId? = none
-            var entries = methods.values()
-            while let present(method) = entries.next() {
-                let shape = try interfaces.method_shape(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, *method))
+            let entries_ordered = interfaces.source_ordered(methods)
+            for entries_position in 0usize..entries_ordered.len() {
+                let method = entries_ordered[entries_position]
+                let shape = try interfaces.method_shape(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, method))
                 let result = node(definition.syntax, shape.result)
                 if !result.kind.is(NodeKind.TypeApply) || !shape.parameters.is_empty() ||
                     shape.type_binder.is_present() || shape.receiver_annotation.is_none() { continue }

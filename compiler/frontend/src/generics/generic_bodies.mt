@@ -472,12 +472,6 @@ fn check_effect_target<region r>(read context: Context<region r>, read signature
     }
     let present(ok) = function.result.effect_payload() else { throw unsupported(arguments.span) }
     let present(err) = error.effect_payload() else { throw unsupported(arguments.span) }
-    if let EffectPayload.Product(product) = ok, !context.layouts[product.module_index][product.index].value_eligible {
-        throw unsupported(arguments.span)
-    }
-    if let EffectPayload.Product(product) = err, !context.layouts[product.module_index][product.index].value_eligible {
-        throw unsupported(arguments.span)
-    }
     let args = arguments
     if args.children.end - args.children.begin != function.parameters.len() as u32 {
         throw CheckError(CheckPhase.Type, args.span, "function argument count does not match its parameters")
@@ -486,22 +480,20 @@ fn check_effect_target<region r>(read context: Context<region r>, read signature
     for position in 0usize..function.parameters.len() {
         let argument = child(parsed, args, position as u32)
         let span = node(parsed, argument).span
-        let parameter = match function.parameters[position] {
-            DataType.Scalar(scalar) => GenericType.Scalar(scalar),
-            DataType.Product(product) => {
-                if !context.layouts[product.module_index][product.index].value_eligible { throw unsupported(span) }
-                GenericType.Product(product)
-            },
-            DataType.Enumeration(id) => GenericType.Enumeration(id),
-            _ => { throw unsupported(span) }
-        }
+        let param_dt = function.parameters[position]
+        let present(parameter) = concrete_generic_type_data(param_dt) else { throw unsupported(span) }
         let scalar = if let GenericType.Scalar(value) = parameter { present(value) } else { none }
-        let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, false, scalar)
-        try require_generic_type(actual, parameter, span)
+        let consuming = context.owns_value(present(ValueType.from_data(param_dt)))
+        let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, consuming, scalar)
         if let GenericType.Scalar(Scalar.Never) = actual {
             if position + 1usize != function.parameters.len() { throw unsupported(span) }
             completes = false
+            continue
         }
+        if let DataType.BorrowedBytes = param_dt, let GenericType.BorrowedBytes(_) = actual { continue }
+        if let DataType.BorrowedText = param_dt, let GenericType.BorrowedText(_) = actual { continue }
+        if generic_read_product_matches(actual, parameter) { continue }
+        try require_generic_type(actual, parameter, span)
     }
     if completes { GenericType.CapturedOutcome(GenericPayload.Concrete(ok), GenericPayload.Concrete(err)) }
     else { GenericType.Scalar(Scalar.Never) }
@@ -815,7 +807,7 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
             }
             if let present(at) = capturing {
                 if args.children.begin != args.children.end { throw unsupported(item.span) }
-                return try check_local_effect_method(context, moved, index, owner, method, at)
+                return try check_local_effect_method(context, mut moved, index, owner, method, at)
             }
             let writable = moved.locals[index].writable
             if let present(result) = try check_concrete_plain_method(context, signature, parameters, mut moved,
@@ -905,6 +897,10 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
             let expected_inputs = node(parsed, callback.inputs)
             if args.children.end - args.children.begin != expected_inputs.children.end - expected_inputs.children.begin {
                 throw CheckError(CheckPhase.Type, args.span, "function argument count does not match its parameters")
+            }
+            for arg_pos in args.children.begin..args.children.end {
+                let arg_id = parsed.children[arg_pos as usize]
+                let _ = try check_generic_value(context, signature, parameters, mut moved, arg_id, false, false)
             }
             if callback.taking {
                 if moved.slots[*slot] {
@@ -1037,6 +1033,21 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
         if moved.find_local(spelling.as_slice()).is_present() || parameters.contains_key(spelling) {
             throw unsupported(callee.span)
         }
+        if let success(present(NominalType.Product(origin))) = capture visible_nominal(context, scope, spelling, callee.span),
+            !context.declarations[origin.module_index].products[origin.index].parameters.is_empty() {
+            if let present(at) = capturing {
+                throw CheckError(CheckPhase.Effects, at, "try/capture requires a typed throwing expression")
+            }
+            let args = node(parsed, child(parsed, item, 1u32))
+            for pos in args.children.begin..args.children.end {
+                let _ = try check_generic_value(context, signature, parameters, mut moved, parsed.children[pos as usize], false, true)
+            }
+            if let present(product_ref) = context.declarations[scope].product_applications.get(application.span.begin) {
+                return GenericType.Product(*product_ref)
+            }
+            moved.product_demand = present(ProductDemand.GenericApplyProduct(scope, child(parsed, item, 0u32), application.span))
+            throw unsupported(application.span)
+        }
         try function_target(context, scope, spelling, callee.span)
     }
     let header = read context.declarations[target.module_index].function_headers[target.index]
@@ -1050,21 +1061,23 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
     }
     let types = node(parsed, child(parsed, application, 1u32))
     let region_count = called.regions.len()
-    var region_arguments = with_capacity<usize>(region_count)
+    var inferred_regions = with_capacity<usize?>(region_count)
+    var explicit_region_count = 0usize
     for position in types.children.begin..types.children.end {
         let argument = node(parsed, parsed.children[position as usize])
         if !argument.kind.is(NodeKind.TypeRegionArgument) { continue }
-        if region_arguments.len() == region_count {
+        if explicit_region_count == region_count {
             throw CheckError(CheckPhase.Region, argument.span, "excess explicit region arguments")
         }
         if argument.children.end - argument.children.begin != 1u32 { throw unsupported(argument.span) }
         let region_name = node(parsed, child(parsed, argument, 0u32))
-        region_arguments.push(try generic_region(bytes, parsed, region_name, signature.regions))
+        inferred_regions.push(present(try generic_region(bytes, parsed, region_name, signature.regions)))
+        explicit_region_count += 1usize
     }
-    if region_arguments.len() != region_count {
-        throw CheckError(CheckPhase.Feature, types.span, "native generic region inference is not supported yet")
+    while inferred_regions.len() < region_count {
+        inferred_regions.push(none)
     }
-    if (types.children.end - types.children.begin) as usize - region_count != called.names.len() {
+    if (types.children.end - types.children.begin) as usize - explicit_region_count != called.names.len() {
         throw CheckError(CheckPhase.Type, types.span, "generic argument count does not match its type parameters")
     }
     var arguments = with_capacity<GenericType>(called.names.len())
@@ -1082,7 +1095,6 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
             unchanged = unchanged && slot == index
             arguments.push(GenericType.Parameter(slot))
         } else {
-            if !argument.kind.is(NodeKind.TypeName) { throw unsupported(argument.span) }
             let concrete = try generic_call_argument(context, argument)
             try require_concrete_bounds(context, bound, concrete, argument.span)
             let GenericArgument.Named(ty) = concrete else { throw unsupported(argument.span) }
@@ -1095,12 +1107,17 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
             unchanged = false
         }
     }
+    var pre_regions = with_capacity<usize>(region_count)
+    for ri in 0usize..region_count {
+        let r = inferred_regions[ri]
+        pre_regions.push(r.or(0usize))
+    }
     for index in 0usize..arguments.len() {
         if let GenericType.Parameter(slot) = arguments[index],
             has_resolved_obligations(called.bounds[index]) {
             for obligation in generic_obligations(called.bounds[index]) {
                 if !unchanged { throw unsupported(types.span) }
-                try require_abstract_interface(signature.bounds[slot], obligation, region_arguments.as_slice(), types.span)
+                try require_abstract_interface(signature.bounds[slot], obligation, pre_regions.as_slice(), types.span)
             }
         }
     }
@@ -1112,8 +1129,31 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
     for index in 0usize..called.parameters.len() {
         let operand = child(parsed, args, index as u32)
         let span = node(parsed, operand).span
-        let required = try remap_generic_type(context, mut moved, called.parameters[index], arguments.as_slice(),
-            region_arguments.as_slice(), unchanged, span)
+        let param_ty = called.parameters[index]
+        if let GenericType.ReadSliceParameter(_, region_slot) = param_ty,
+            region_slot < inferred_regions.len() && inferred_regions[region_slot].is_none() {
+            let actual = try check_generic_value(context, signature, parameters, mut moved, operand, false,
+                called.takes[index], none, true)
+            let guessed_region = match actual {
+                GenericType.ReadSliceParameter(_, r) => r,
+                _ => 0usize
+            }
+            inferred_regions[region_slot] = present(guessed_region)
+            var current_regions = with_capacity<usize>(region_count)
+            for ri in 0usize..region_count { let r = inferred_regions[ri]; current_regions.push(r.or(0usize)) }
+            let required = try remap_generic_type(context, mut moved, param_ty, arguments.as_slice(),
+                current_regions.as_slice(), unchanged, span)
+            try require_generic_type(actual, required, span)
+            if let GenericType.Scalar(Scalar.Never) = actual {
+                if index + 1usize != called.parameters.len() { throw unsupported(span) }
+                completes = false
+            }
+            continue
+        }
+        var current_regions = with_capacity<usize>(region_count)
+        for ri in 0usize..region_count { let r = inferred_regions[ri]; current_regions.push(r.or(0usize)) }
+        let required = try remap_generic_type(context, mut moved, param_ty, arguments.as_slice(),
+            current_regions.as_slice(), unchanged, span)
         let expected = if let GenericType.Scalar(scalar) = required { present(scalar) } else { none }
         let actual = try check_generic_value(context, signature, parameters, mut moved, operand, false,
             called.takes[index], expected)
@@ -1122,6 +1162,11 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
             if index + 1usize != called.parameters.len() { throw unsupported(span) }
             completes = false
         }
+    }
+    var region_arguments = with_capacity<usize>(region_count)
+    for ri in 0usize..region_count {
+        let r = inferred_regions[ri]
+        region_arguments.push(r.or(0usize))
     }
     let result = try remap_generic_type(context, mut moved, called.result, arguments.as_slice(), region_arguments.as_slice(), unchanged, item.span)
     if let present(at) = capturing {
@@ -1382,13 +1427,18 @@ fn generic_optional_method<region r>(read context: Context<region r>, mut moved:
 fn concrete_generic_type_data(value: DataType): GenericType? {
     match value {
         DataType.Scalar(scalar) => present(GenericType.Scalar(scalar)),
-        DataType.BorrowedBytes => present(GenericType.Bytes),
-        DataType.StaticText | DataType.BorrowedText => present(GenericType.StaticText),
+        DataType.BorrowedBytes | DataType.StaticBytes => present(GenericType.Bytes),
+        DataType.StaticText | DataType.BorrowedText | DataType.NamedText(_) => present(GenericType.StaticText),
         DataType.Product(id) => present(GenericType.Product(id)),
+        DataType.ProductPlace(id) => present(GenericType.MutProduct(id)),
         DataType.ReadProductPlace(id) => present(GenericType.ReadProduct(id)),
         DataType.ReadByteProduct(id) => present(GenericType.ReadByteProduct(id)),
-        DataType.Enumeration(id) => present(GenericType.Enumeration(id)),
+        DataType.Enumeration(id) | DataType.ReadEnumPlace(id) => present(GenericType.Enumeration(id)),
         DataType.Optional(payload) => present(GenericType.Optional(payload)),
+        DataType.Pointer(pt) => present(GenericType.Pointer(pt)),
+        DataType.ByteSlicePointer(acc) => present(GenericType.ByteSlicePointer(acc)),
+        DataType.TrackedSlice(se, _) => present(GenericType.ReadSlice(se)),
+        DataType.BorrowedProducts(id) => present(GenericType.ReadSlice(SliceElement.Product(id))),
         _ => none,
     }
 }
@@ -1405,7 +1455,7 @@ fn generic_read_product_matches(actual: GenericType, required: GenericType): boo
     product.module_index == id.module_index && product.index == id.index
 }
 
-fn check_local_effect_method<region r>(read context: Context<region r>, read moved: GenericMoves,
+fn check_local_effect_method<region r>(read context: Context<region r>, mut moved: GenericMoves,
     index: usize, owner: ProductId, method: SyntaxNode, span: Span): GenericType throws CheckError {
     let inherent = try inherent_instance_target(context, InherentOwner.Product(owner), method)
     let (receiver_type, output, error) = if let present(target) = inherent {
@@ -2221,9 +2271,13 @@ fn remap_generic_type<region r>(read context: Context<region r>, mut moved: Gene
     }
     match value {
         GenericType.Parameter(slot) => arguments[slot],
-        GenericType.ReadSliceParameter(slot, region_slot) => {
-            let GenericType.Parameter(element) = arguments[slot] else { throw unsupported(span) }
-            GenericType.ReadSliceParameter(element, regions[region_slot])
+        GenericType.ReadSliceParameter(slot, region_slot) => match arguments[slot] {
+            GenericType.Parameter(element) => GenericType.ReadSliceParameter(element, regions[region_slot]),
+            GenericType.Scalar(Scalar.U8) => GenericType.Bytes,
+            GenericType.Scalar(s) => GenericType.ReadSlice(SliceElement.Scalar(s)),
+            GenericType.Product(p) => GenericType.ReadSlice(SliceElement.Product(p)),
+            GenericType.Enumeration(e) => GenericType.ReadSlice(SliceElement.Enumeration(e)),
+            _ => { throw unsupported(span) }
         },
         GenericType.Scalar(_) | GenericType.Product(_) | GenericType.Enumeration(_) | GenericType.Pointer(_) | GenericType.StaticText | GenericType.Bytes => value,
         GenericType.TupleResult(_) => { throw unsupported(span) },

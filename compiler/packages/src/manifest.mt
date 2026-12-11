@@ -37,7 +37,7 @@ pub type Manifest {
     pub build_script: Program?
     pub macros: List<MacroDecl>
     pub features: Map<String, List<FeatureAction>>
-    pub implicit_features: Map<String, usize>
+    pub implicit_features: Map<String, List<usize>>
     pub registry: String?
 }
 
@@ -250,16 +250,27 @@ extend Data {
         let present(table) = self.field(0, "registry") else { return none }
         let node = read self.nodes[table]
         if !node.kind.is(Kind.Object) {
-            throw DataError(node.span, from_text("[registry] must be a table with 'path'"))
+            throw DataError(node.span, from_text("[registry] must be a table with 'path' or 'url'"))
         }
         let path = self.field(table, "path")
-        if node.next != table + 1 && (path.is_none() || node.next != table + 2) {
-            throw DataError(node.span, from_text("[registry] must be a table with 'path'"))
+        let url = self.field(table, "url")
+        if path.is_present() && url.is_present() {
+            throw DataError(node.span, from_text("[registry] cannot specify both 'path' and 'url'"))
         }
-        if let present(index) = path {
-            let value = try self.string(index, "'path'")
-            if value.as_text().find_byte(0u8).is_present() {
-                throw DataError(self.nodes[index].span, from_text("registry path contains a NUL byte"))
+        let chosen = if path.is_present() { path } else { url }
+        if node.next != table + 1 && (chosen.is_none() || node.next != table + 2) {
+            throw DataError(node.span, from_text("[registry] must be a table with 'path' or 'url'"))
+        }
+        if let present(index) = chosen {
+            let field_label = if path.is_present() { "'path'" } else { "'url'" }
+            let value = try self.string(index, field_label)
+            let text = value.as_text()
+            if text.find_byte(0u8).is_present() {
+                let kind = if path.is_present() { "path" } else { "url" }
+                throw DataError(self.nodes[index].span, format(f"registry {kind} contains a NUL byte"))
+            }
+            if url.is_present() && !text.starts_with("https://") && !text.starts_with("http://") && !text.starts_with("git+") {
+                throw DataError(self.nodes[index].span, from_text("registry 'url' must use http://, https://, or git+"))
             }
             return present(take value)
         }
@@ -326,7 +337,8 @@ extend Data {
     }
 }
 
-fn feature_actions(read data: Data, read dependencies: List<Dependency>): (Map<String, List<FeatureAction>>, Map<String, usize>) throws DataError {
+fn feature_actions(read data: Data, read dependencies: List<Dependency>,
+        read build_dependencies: List<Dependency>): (Map<String, List<FeatureAction>>, Map<String, List<usize>>) throws DataError {
     let table = data.field(0, "features").or(0usize)
     var declared = Set<String>()
     var suppressed = Set<String>()
@@ -354,19 +366,37 @@ fn feature_actions(read data: Data, read dependencies: List<Dependency>): (Map<S
             feature = node.next
         }
     }
-    var indices = Map<String, usize>()
-    var implicit = Map<String, usize>()
+    var normal_indices = Map<String, usize>()
+    var build_indices = Map<String, usize>()
+    var implicit = Map<String, List<usize>>()
+    let normal = dependencies.len()
     var i = 0usize
-    while i < dependencies.len() {
+    while i < normal {
         let index = i
         i += 1
         let dep = read dependencies[index]
         let name = dep.name.as_text()
         if dep.optional && !suppressed.contains(name) {
-            let slot = index
-            let _ = implicit.insert(from_text(name), slot)
+            if !implicit.contains_key(name) { let _ = implicit.insert(from_text(name), List<usize>()) }
+            let present(slots) = implicit.get_mut(name) else { panic("missing implicit feature list") }
+            let idx = index
+            slots.push(idx)
         }
-        let _ = indices.insert(from_text(name), index)
+        let _ = normal_indices.insert(from_text(name), index)
+    }
+    var j = 0usize
+    while j < build_dependencies.len() {
+        let slot = normal + j
+        let dep = read build_dependencies[j]
+        j += 1
+        let name = dep.name.as_text()
+        if dep.optional && !suppressed.contains(name) {
+            if !implicit.contains_key(name) { let _ = implicit.insert(from_text(name), List<usize>()) }
+            let present(slots) = implicit.get_mut(name) else { panic("missing implicit feature list") }
+            let idx = slot
+            slots.push(idx)
+        }
+        let _ = build_indices.insert(from_text(name), slot)
     }
     var actions = Map<String, List<FeatureAction>>()
     if table == 0 { return (take actions, take implicit) }
@@ -380,18 +410,38 @@ fn feature_actions(read data: Data, read dependencies: List<Dependency>): (Map<S
             let item = read data.nodes[member]
             let text = item.text.as_text()
             if let present(target) = text.strip_prefix("dep:") {
-                let present(dep) = indices.get(target) else {
+                var has_optional = false
+                if let present(dep) = normal_indices.get(target) {
+                    if dependencies[*dep].optional {
+                        has_optional = true
+                        enables.push(FeatureAction.Activate(*dep))
+                    }
+                }
+                if let present(dep) = build_indices.get(target) {
+                    if build_dependencies[*dep - normal].optional {
+                        has_optional = true
+                        enables.push(FeatureAction.Activate(*dep))
+                    }
+                }
+                if !has_optional {
                     throw DataError(node.key_span, format(f"feature '{name}': '{text}' must name an optional dependency"))
                 }
-                if !dependencies[*dep].optional {
-                    throw DataError(node.key_span, format(f"feature '{name}': '{text}' must name an optional dependency"))
+            // Cut by index: the native compiler does not yet lower `split_once`.
+            } else if let present(slash) = text.find_byte(b'/') {
+                let target = text.split_at(slash).0
+                let requested = text.split_at(slash + 1usize).1
+                var found = false
+                if let present(dep) = normal_indices.get(target) {
+                    found = true
+                    enables.push(FeatureAction.Forward(*dep, from_text(requested)))
                 }
-                enables.push(FeatureAction.Activate(*dep))
-            } else if let present((target, requested)) = text.split_once("/") {
-                let present(dep) = indices.get(target) else {
+                if let present(dep) = build_indices.get(target) {
+                    found = true
+                    enables.push(FeatureAction.Forward(*dep, from_text(requested)))
+                }
+                if !found {
                     throw DataError(node.key_span, format(f"feature '{name}': '{text}' names no dependency"))
                 }
-                enables.push(FeatureAction.Forward(*dep, from_text(requested)))
             } else {
                 if text == name {
                     throw DataError(node.key_span, format(f"feature '{name}': a feature cannot enable itself"))
@@ -450,10 +500,7 @@ pub fn decode(read data: Data, default_entry: bool): Manifest throws DataError {
         if dependency.optional { throw DataError(dependency.span, from_text("development dependencies cannot be optional")) }
     }
     let build_dependencies = try data.dependencies("build-dependencies", package_name, parsed)
-    for dependency in build_dependencies.as_slice() {
-        if dependency.optional { throw DataError(dependency.span, from_text("optional build-dependencies are not supported")) }
-    }
-    let (features, implicit) = try feature_actions(data, dependencies)
+    let (features, implicit) = try feature_actions(data, dependencies, build_dependencies)
     Manifest(take name, take version_text, take parsed, take minimum, span, take targets, take dependencies, take dev_dependencies,
         take build_dependencies, try data.build_script(), try data.macros(), take features, take implicit, try data.registry())
 }

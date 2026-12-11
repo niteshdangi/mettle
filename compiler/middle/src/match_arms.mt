@@ -1,5 +1,5 @@
 import alloc.vec.{ List, with_capacity }
-import mettle_foundation.{ Diagnostics, Span }
+import mettle_foundation.Span
 import mettle_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile }
 import mettle_frontend as frontend
 import mettle_ir.{ Comparison, Edge, ExtOp, Operation, StaticId, Terminator }
@@ -15,6 +15,7 @@ fn is_nested_subpattern(read parsed: Parsed, read expressions: BodyFacts, id: No
     let slot = if let present(field) = expressions.expression(id), let present(Binding.Local(s)) = field.binding { present(s) } else { none }
     slot.is_none() && !pnode.kind.is(NodeKind.PatternWildcard) &&
         (pnode.kind.is(NodeKind.PatternVariant) || pnode.kind.is(NodeKind.PatternTuple) || pnode.kind.is(NodeKind.PatternOr) ||
+            pnode.kind.is(NodeKind.PatternRange) || pnode.kind.is(NodeKind.PatternAt) || pnode.kind.is(NodeKind.PatternArray) ||
             pnode.kind.is(NodeKind.None) || pnode.kind.is(NodeKind.Boolean) || pnode.kind.is(NodeKind.Integer) ||
             pnode.kind.is(NodeKind.Byte) || pnode.kind.is(NodeKind.Character) || pnode.kind.is(NodeKind.PatternLiteral) ||
             (if let present(field) = expressions.expression(id) {
@@ -582,12 +583,22 @@ fn lower_tuple_match_values(mut builder: Builder, read source: SourceFile, read 
         let last = position + 1u32 == item.children.end
         let pnode = parsed.nodes[pattern.index as usize]
         if pnode.kind.is(NodeKind.PatternWildcard) {
-            builder.values.truncate(base_vals)
+            if guard_id.is_none() {
+                builder.values.truncate(base_vals)
+                let matched = builder.continuation(none, arm.span)
+                let edge = builder.edge(matched)
+                builder.close(Terminator.Jump(take edge))
+                arms.push((branch_id, matched, none, none, List<usize>()))
+                break
+            }
             let matched = builder.continuation(none, arm.span)
+            let missed_w = builder.continuation(none, arm.span)
             let edge = builder.edge(matched)
             builder.close(Terminator.Jump(take edge))
-            arms.push((branch_id, matched, guard_id, none, List<usize>()))
-            break
+            arms.push((branch_id, matched, guard_id, present(missed_w), List<usize>()))
+            builder.enter(missed_w)
+            if last { builder.close(Terminator.Abort) }
+            continue
         }
         let alt_count = pattern_count(pnode)
         let missed = builder.continuation(none, arm.span)
@@ -597,12 +608,20 @@ fn lower_tuple_match_values(mut builder: Builder, read source: SourceFile, read 
             let alt_last = ai + 1u32 == alt_count
             let alt_miss = if alt_last { missed } else { builder.continuation(none, anode.span) }
             if anode.kind.is(NodeKind.PatternWildcard) {
-                builder.values.truncate(base_vals)
+                if guard_id.is_none() {
+                    builder.values.truncate(base_vals)
+                    let matched = builder.continuation(none, arm.span)
+                    let edge = builder.edge(matched)
+                    builder.close(Terminator.Jump(take edge))
+                    arms.push((branch_id, matched, none, none, List<usize>()))
+                    break
+                }
                 let matched = builder.continuation(none, arm.span)
                 let edge = builder.edge(matched)
                 builder.close(Terminator.Jump(take edge))
-                arms.push((branch_id, matched, guard_id, none, List<usize>()))
-                break
+                arms.push((branch_id, matched, guard_id, present(alt_miss), List<usize>()))
+                if !alt_last { builder.enter(alt_miss) }
+                continue
             }
             if !anode.kind.is(NodeKind.PatternTuple) || (anode.children.end - anode.children.begin) as usize != arity {
                 throw LoweringError.Inconsistent(anode.span)
@@ -676,64 +695,73 @@ fn lower_tuple_match_values(mut builder: Builder, read source: SourceFile, read 
                             }
                         }
                     }
-                    let cont = builder.continuation(none, sp_node.span, false, take or_types)
-                    for si in 0u32..sub_n {
-                        let sub_id = pattern_alternative(parsed, sp_id, sp_node, si)
-                        let sub_last = si + 1u32 == sub_n
-                        let sub_next = if sub_last { alt_miss } else { builder.continuation(none, sp_node.span) }
-                        let cur_comp = builder.values[base_vals + ci]
-                        let present(sub_f) = expressions.expression(sub_id) else { throw LoweringError.Inconsistent(sp_node.span) }
-                        if let present(Binding.PatternVariant(bits)) = sub_f.binding, let present(owner) = sub_f.enumeration {
-                            builder.emit(Operation.EnumTest(owner, bits, cur_comp.slot), Scalar.Bool, sp_node.span)
-                            let ok = try builder.pop_value(sp_node.span)
-                            let yes = builder.edge(cont)
-                            saved_locals.clear()
-                            if sub_last { while builder.locals.len() > mark { saved_locals.push(builder.locals.pop().or_panic()) } }
-                            let no = builder.edge(sub_next)
-                            while let present(lb) = saved_locals.pop() { builder.locals.push(take lb) }
-                            builder.close(Terminator.Branch(ok.slot, take yes, take no))
-                        } else if let present(Binding.PayloadPattern(ordinal, first)) = sub_f.binding, let present(owner) = sub_f.enumeration {
-                            let sub_n_node = parsed.nodes[sub_id.index as usize]
-                            let sub_end = sub_n_node.children.end
-                            let vtypes = read checked[owner.module_index].enumerations[owner.index].variants[ordinal].types
-                            let acc = builder.continuation(none, sp_node.span)
-                            let yes = builder.edge(acc)
-                            for field in vtypes.as_slice() { builder.blocks[acc].parameters.push(field) }
-                            saved_locals.clear()
-                            if sub_last { while builder.locals.len() > mark { saved_locals.push(builder.locals.pop().or_panic()) } }
-                            let no = builder.edge(sub_next)
-                            while let present(lb) = saved_locals.pop() { builder.locals.push(take lb) }
-                            builder.close(Terminator.BranchVariant(owner, ordinal, cur_comp.slot, take yes, take no))
-                            builder.enter(acc)
-                            var popped = with_capacity<Value>((sub_end - first) as usize)
-                            for _ in first..sub_end { popped.push(try builder.pop_value(sp_node.span)) }
-                            popped.reverse()
-                            var lead_args = List<usize>()
-                            for pp in first..sub_end {
-                                let cid = parsed.children[pp as usize]
-                                if let present(cf) = expressions.expression(cid), let present(Binding.Local(_)) = cf.binding {
-                                    lead_args.push(popped[(pp - first) as usize].slot)
+                    if !or_slots.is_empty() {
+                        let cont = builder.continuation(none, sp_node.span, false, take or_types)
+                        for si in 0u32..sub_n {
+                            let sub_id = pattern_alternative(parsed, sp_id, sp_node, si)
+                            let sub_last = si + 1u32 == sub_n
+                            let sub_next = if sub_last { alt_miss } else { builder.continuation(none, sp_node.span) }
+                            let cur_comp = builder.values[base_vals + ci]
+                            let present(sub_f) = expressions.expression(sub_id) else { throw LoweringError.Inconsistent(sp_node.span) }
+                            if let present(Binding.PatternVariant(bits)) = sub_f.binding, let present(owner) = sub_f.enumeration {
+                                builder.emit(Operation.EnumTest(owner, bits, cur_comp.slot), Scalar.Bool, sp_node.span)
+                                let ok = try builder.pop_value(sp_node.span)
+                                let yes = builder.edge(cont)
+                                saved_locals.clear()
+                                if sub_last { while builder.locals.len() > mark { saved_locals.push(builder.locals.pop().or_panic()) } }
+                                let no = builder.edge(sub_next)
+                                while let present(lb) = saved_locals.pop() { builder.locals.push(take lb) }
+                                builder.close(Terminator.Branch(ok.slot, take yes, take no))
+                            } else if let present(Binding.PayloadPattern(ordinal, first)) = sub_f.binding, let present(owner) = sub_f.enumeration {
+                                let sub_n_node = parsed.nodes[sub_id.index as usize]
+                                let sub_end = sub_n_node.children.end
+                                let vtypes = read checked[owner.module_index].enumerations[owner.index].variants[ordinal].types
+                                let acc = builder.continuation(none, sp_node.span)
+                                let yes = builder.edge(acc)
+                                for field in vtypes.as_slice() { builder.blocks[acc].parameters.push(field) }
+                                saved_locals.clear()
+                                if sub_last { while builder.locals.len() > mark { saved_locals.push(builder.locals.pop().or_panic()) } }
+                                let no = builder.edge(sub_next)
+                                while let present(lb) = saved_locals.pop() { builder.locals.push(take lb) }
+                                builder.close(Terminator.BranchVariant(owner, ordinal, cur_comp.slot, take yes, take no))
+                                builder.enter(acc)
+                                var popped = with_capacity<Value>((sub_end - first) as usize)
+                                for _ in first..sub_end { popped.push(try builder.pop_value(sp_node.span)) }
+                                popped.reverse()
+                                var lead_args = List<usize>()
+                                for pp in first..sub_end {
+                                    let cid = parsed.children[pp as usize]
+                                    if let present(cf) = expressions.expression(cid), let present(Binding.Local(_)) = cf.binding {
+                                        lead_args.push(popped[(pp - first) as usize].slot)
+                                    }
                                 }
+                                let base_e = builder.edge(cont)
+                                for ex in base_e.arguments.as_slice() { lead_args.push(ex) }
+                                builder.close(Terminator.Jump(Edge(cont, take lead_args)))
+                            } else {
+                                let yes = builder.edge(cont)
+                                builder.close(Terminator.Jump(take yes))
+                                break
                             }
-                            let base_e = builder.edge(cont)
-                            for ex in base_e.arguments.as_slice() { lead_args.push(ex) }
-                            builder.close(Terminator.Jump(Edge(cont, take lead_args)))
-                        } else {
-                            let yes = builder.edge(cont)
-                            builder.close(Terminator.Jump(take yes))
-                            break
+                            if !sub_last { builder.enter(sub_next) }
                         }
-                        if !sub_last { builder.enter(sub_next) }
+                        let prefix = or_slots.len()
+                        if prefix == 0usize { builder.enter(cont) }
+                        else {
+                            builder.enter(cont, prefix)
+                            var bound_vals = with_capacity<Value>(prefix)
+                            for _ in 0usize..prefix { bound_vals.push(try builder.pop_value(sp_node.span)) }
+                            bound_vals.reverse()
+                            for bi in 0usize..prefix { try builder.bind(expressions, or_slots[bi], bound_vals[bi], sp_node.span) }
+                        }
+                    } else {
+                        let comp_val = builder.values[base_vals + ci]
+                        try lower_nested_pattern(mut builder, source, parsed, expressions, checked, sp_id, comp_val, present(alt_miss), mark, present(arm_id))
                     }
-                    let prefix = or_slots.len()
-                    if prefix == 0usize { builder.enter(cont) }
-                    else {
-                        builder.enter(cont, prefix)
-                        var bound_vals = with_capacity<Value>(prefix)
-                        for _ in 0usize..prefix { bound_vals.push(try builder.pop_value(sp_node.span)) }
-                        bound_vals.reverse()
-                        for bi in 0usize..prefix { try builder.bind(expressions, or_slots[bi], bound_vals[bi], sp_node.span) }
-                    }
+                    continue
+                }
+                if sp_node.kind.is(NodeKind.PatternRange) || sp_node.kind.is(NodeKind.PatternAt) || sp_node.kind.is(NodeKind.PatternArray) {
+                    try lower_nested_pattern(mut builder, source, parsed, expressions, checked, sp_id, comp, present(alt_miss), mark, present(arm_id))
                     continue
                 }
                 let present(sf) = expressions.expression(sp_id) else { throw LoweringError.Inconsistent(sp_node.span) }
@@ -887,12 +915,27 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
     if let present(input) = input, let DataType.Product(tuple_id) = input.value_type, input.root.is_none() {
         return try lower_tuple_match(mut builder, source, parsed, expressions, checked, item, input, tuple_id, joined)
     }
-    if let present(input) = input, let DataType.Scalar(sc) = input.value_type {
+    let is_scalar_or_seq = if let present(input) = input {
+        match input.value_type {
+            DataType.Scalar(_) | DataType.Array(_) | DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) => true,
+            DataType.StaticBytes | DataType.BorrowedBytes | DataType.MutableBytes(_) => true,
+            DataType.TrackedSlice(_, _) | DataType.BorrowedProducts(_) => true,
+            _ => false
+        }
+    } else { false }
+    if is_scalar_or_seq, let present(raw_input) = input {
+        let subj = if let DataType.Array(_) = raw_input.value_type {
+            try builder.address(raw_input, span)
+            try builder.pop_value(span)
+        } else { raw_input }
+        let subj_ty = subj.value_type
         let subject_position = builder.values.len()
-        builder.values.push(input)
-        var arms = List<(NodeId, usize, NodeId?, usize?)>()
+        builder.values.push(subj)
+        let mark = builder.locals.len()
+        var arms = List<(NodeId, usize, NodeId?, usize?, List<usize>)>()
         for position in (item.children.begin + 1u32)..item.children.end {
-            let arm = parsed.nodes[parsed.children[position as usize].index as usize]
+            let arm_id = parsed.children[position as usize]
+            let arm = parsed.nodes[arm_id.index as usize]
             let arm_count = arm.children.end - arm.children.begin
             let pattern = child(parsed, arm, 0usize)
             let branch_id = child(parsed, arm, (arm_count - 1u32) as usize)
@@ -903,83 +946,96 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
                 } else { g })
             } else { none }
             let pnode = parsed.nodes[pattern.index as usize]
-            let matched = builder.continuation(none, arm.span)
             let last = position + 1u32 == item.children.end
-            if pnode.kind.is(NodeKind.PatternWildcard) || pnode.kind.is(NodeKind.Name) {
+            if pnode.kind.is(NodeKind.PatternWildcard) {
+                if guard_id.is_none() {
+                    builder.values.truncate(subject_position)
+                    let matched = builder.continuation(none, arm.span)
+                    let jump = builder.edge(matched)
+                    builder.close(Terminator.Jump(take jump))
+                    arms.push((branch_id, matched, none, none, List<usize>()))
+                    break
+                }
+                let matched = builder.continuation(none, arm.span)
+                let missed = builder.continuation(none, arm.span)
                 let jump = builder.edge(matched)
                 builder.close(Terminator.Jump(take jump))
-                arms.push((branch_id, matched, guard_id, none))
-                break
+                arms.push((branch_id, matched, guard_id, present(missed), List<usize>()))
+                builder.enter(missed)
+                if last { builder.close(Terminator.Abort) }
+                continue
             }
-            let missed = builder.continuation(none, arm.span)
             let count = pattern_count(pnode)
-            for pi in 0u32..count {
-                let alt_id = pattern_alternative(parsed, pattern, pnode, pi)
-                let alt_node = parsed.nodes[alt_id.index as usize]
-                let alt_span = alt_node.span
-                let alt_last = pi + 1u32 == count
-                let next_blk = if alt_last { missed } else { builder.continuation(none, alt_span) }
-                let lit_bits: u128? = if let present(af) = expressions.expression(alt_id), let present(b) = af.integer {
-                    present(b)
-                } else {
-                    let inner_id = if alt_node.kind.is(NodeKind.PatternLiteral) && alt_node.children.end > alt_node.children.begin {
-                        child(parsed, alt_node, 0usize)
-                    } else { alt_id }
-                    let inner_node = parsed.nodes[inner_id.index as usize]
-                    if let present(inf) = expressions.expression(inner_id), let present(b) = inf.integer {
-                        present(b)
-                    } else if inner_node.kind.is(NodeKind.Byte) || inner_node.kind.is(NodeKind.Character) {
-                        var diags = Diagnostics()
-                        let sp = read source.bytes.as_slice()[inner_node.span.begin as usize..inner_node.span.end as usize]
-                        let ch = mettle_syntax.character_value(sp, inner_node.kind.is(NodeKind.Byte), inner_node.span, mut diags)
-                        if let present(v) = ch { present(v as u128) } else { none }
-                    } else if inner_node.kind.is(NodeKind.Integer) {
-                        let sp = read source.bytes.as_slice()[inner_node.span.begin as usize..inner_node.span.end as usize]
-                        var acc = 0u128
-                        var idx = 0usize
-                        while idx < sp.len() {
-                            let c = sp[idx]
-                            if c >= b'0' && c <= b'9' { acc = acc * 10u128 + (c - b'0') as u128; idx += 1usize }
-                            else if c == b'_' { idx += 1usize }
-                            else { break }
-                        }
-                        present(acc)
-                    } else { none }
+            if count == 1u32 {
+                let missed = builder.continuation(none, arm.span)
+                let cur_subj = builder.values[subject_position]
+                try lower_nested_pattern(mut builder, source, parsed, expressions, checked, pattern, cur_subj, present(missed), mark, present(arm_id))
+                if guard_id.is_none() { builder.values.truncate(subject_position) }
+                var arm_slots = List<usize>()
+                var arm_types = List<DataType>()
+                var arm_vals = List<usize>()
+                for li in mark..builder.locals.len() {
+                    arm_slots.push(builder.locals[li].id)
+                    arm_types.push(builder.locals[li].value.value_type)
+                    arm_vals.push(builder.locals[li].value.slot)
                 }
-                if let present(bits) = lit_bits {
-                    let literal = if sc.is(Scalar.Bool) { Operation.Boolean(bits != 0u128) }
-                        else { Operation.Integer(sc, bits) }
-                    builder.emit(literal, sc, alt_span)
-                    let lit = try builder.pop_value(alt_span)
-                    let subject = builder.values[subject_position]
-                    builder.emit(Operation.Compare(Comparison.Equal, sc, subject.slot, lit.slot), Scalar.Bool, alt_span)
-                    let eq = try builder.pop_value(alt_span)
-                    let yes = builder.edge(matched)
-                    let no = builder.edge(next_blk)
-                    builder.close(Terminator.Branch(eq.slot, take yes, take no))
-                } else {
-                    let yes = builder.edge(matched)
-                    builder.close(Terminator.Jump(take yes))
+                builder.leave_scope(mark, arm.span, false)
+                let matched = builder.continuation(none, arm.span, false, take arm_types)
+                let base_edge = builder.edge(matched)
+                var full_args = take arm_vals
+                for ex in base_edge.arguments.as_slice() { full_args.push(ex) }
+                builder.close(Terminator.Jump(Edge(matched, take full_args)))
+                arms.push((branch_id, matched, guard_id, if guard_id.is_present() { present(missed) } else { none }, take arm_slots))
+                builder.enter(missed)
+                if last { builder.close(Terminator.Abort) }
+            } else {
+                var bound_slots = List<usize>()
+                var bound_types = List<DataType>()
+                collect_pattern_bindings(source, parsed, expressions, checked, pattern, mut bound_slots, mut bound_types, false, present(arm_id), present(subj_ty))
+                let saved_subj = builder.values[subject_position]
+                if guard_id.is_none() { builder.values.truncate(subject_position) }
+                let matched = builder.continuation(none, arm.span, false, take bound_types)
+                if guard_id.is_none() { builder.values.push(saved_subj) }
+                let missed = builder.continuation(none, arm.span)
+                for pi in 0u32..count {
+                    let alt_id = pattern_alternative(parsed, pattern, pnode, pi)
+                    let alt_span = parsed.nodes[alt_id.index as usize].span
+                    let alt_last = pi + 1u32 == count
+                    let alt_miss = if alt_last { missed } else { builder.continuation(none, alt_span) }
+                    let cur_subj = builder.values[subject_position]
+                    try lower_nested_pattern(mut builder, source, parsed, expressions, checked, alt_id, cur_subj, present(alt_miss), mark, present(arm_id))
+                    var full_args = List<usize>()
+                    for bslot in bound_slots.as_slice() {
+                        let bpos = try builder.local_position(bslot, arm.span)
+                        full_args.push(builder.locals[bpos].value.slot)
+                    }
+                    builder.leave_scope(mark, arm.span, false)
+                    if guard_id.is_none() { builder.values.truncate(subject_position) }
+                    let base_edge = builder.edge(matched)
+                    for ex in base_edge.arguments.as_slice() { full_args.push(ex) }
+                    builder.close(Terminator.Jump(Edge(matched, take full_args)))
+                    if !alt_last { builder.enter(alt_miss) }
                 }
-                if !alt_last { builder.enter(next_blk) }
+                arms.push((branch_id, matched, guard_id, if guard_id.is_present() { present(missed) } else { none }, take bound_slots))
+                builder.enter(missed)
+                if last { builder.close(Terminator.Abort) }
             }
-            arms.push((branch_id, matched, guard_id, present(missed)))
-            builder.enter(missed)
-            if last { builder.close(Terminator.Abort) }
         }
         if let present(block) = joined { builder.work.push(Work.Enter(block)) }
-        let mark = builder.locals.len()
-        while let present((branch, target, guard_opt, missed_opt)) = arms.pop() {
+        while let present((branch, target, guard_opt, missed_opt, arm_slots)) = arms.pop() {
             if let present(guard_id) = guard_opt, let present(missed_blk) = missed_opt {
-                builder.work.push(Work.GuardBranch(branch, missed_blk, joined, mark, parsed.nodes[branch.index as usize].span, 1usize, none))
+                builder.work.push(Work.GuardBranch(branch, missed_blk, joined, mark, parsed.nodes[guard_id.index as usize].span, 1usize, none))
                 builder.work.push(Work.Evaluate(guard_id))
             } else {
                 if let present(block) = joined { builder.work.push(Work.Jump(block)) }
                 builder.work.push(Work.LeaveScope(mark, parsed.nodes[branch.index as usize].span))
                 builder.work.push(Work.Evaluate(branch))
-                builder.work.push(Work.Discard(span))
             }
-            builder.work.push(Work.Enter(target))
+            let prefix = arm_slots.len()
+            for slot in arm_slots.as_slice() {
+                builder.work.push(Work.BindPayload(slot, parsed.nodes[branch.index as usize].span))
+            }
+            builder.work.push(if prefix == 0usize { Work.Enter(target) } else { Work.EnterReadArm(target, prefix) })
         }
         return
     }
@@ -1277,7 +1333,7 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
                 builder.enter(missed)
                 if last { builder.close(Terminator.Abort) }
             }
-        } else if input.root.is_none(), parsed.nodes[pattern.index as usize].kind.is(NodeKind.PatternOr),
+        } else if input.root.is_none(), parsed.nodes[pattern.index as usize].kind.is(NodeKind.PatternOr) || parsed.nodes[pattern.index as usize].kind.is(NodeKind.PatternAt),
             let DataType.Enumeration(owner) = input.value_type {
             var bound_slots = List<usize>()
             var bound_types = List<DataType>()
@@ -1312,7 +1368,7 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
                 let base_edge = builder.edge(join_blk)
                 for ex in base_edge.arguments.as_slice() { full_args.push(ex) }
                 builder.close(Terminator.Jump(Edge(join_blk, take full_args)))
-                arms.push((branch_id, pattern, join_blk, bcount, List<usize?>(), none, guard_id, if guard_id.is_present() { present(missed_all) } else { none }, take bound_slots, List<(usize, usize)>(), false))
+                arms.push((branch_id, pattern, join_blk, bcount, List<usize?>(), none, guard_id, if guard_id.is_present() { present(missed_all) } else { none }, take bound_slots, List<(usize, usize)>(), !last && guard_id.is_present()))
                 builder.enter(missed_all)
                 if last { builder.close(Terminator.Abort) }
             } else {

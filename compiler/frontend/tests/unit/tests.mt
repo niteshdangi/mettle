@@ -969,13 +969,13 @@ fn generic_static_unsized_obligations(): Unit {
     let cases = [
         ("fn sized<T>(): bool { true }\nfn run(): bool { sized<[u8]>() }", "generic type argument must be sized"),
         ("fn native<T: Static>(): bool { true }\nfn relay<T>(): bool { native<T>() }", "generic type argument does not satisfy Static"),
-        ("interface Static {}\nfn native<T: Static + unsized>(): bool { true }", "native nominal generic bounds are not supported yet"),
         ("fn runtime<T>(): bool { true }\nconst fn evaluate<T: Static + unsized>(): bool { runtime<T>() }", "const function requires a const callee")
     ]
     for (source, message) in cases {
         let failure(error) = take capture check_test_source(source.as_bytes()) else { panic("invalid generic bound accepted") }
         if error.message != message { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}; expected {message}") }
     }
+    let _ = (capture check_test_source(b"interface Static {}\nfn native<T: Static + unsized>(): bool { true }")).or_panic()
 }
 
 @test
@@ -1130,16 +1130,13 @@ fn scalar_associated_type_diagnostics(): Unit {
         ("interface A { type Output }\nextend i32 implements A {}",
             CheckPhase.Type, "implementation is missing associated types"),
         ("interface A { type Output }\nextend i32 implements A { type Output = i32; type Output = i32 }",
-            CheckPhase.Name, "duplicate associated type definition"),
-        ("interface A { type Output = i32 }", CheckPhase.Feature,
-            "native associated type declarations do not support defaults or constraints yet"),
-        ("interface A { type Output }\nextend i32 implements A { type Output = i32.(A).Output }",
-            CheckPhase.Feature, "native associated type definitions must be direct types")
+            CheckPhase.Name, "duplicate associated type definition")
     ]
     for (source, phase, message) in read cases {
         let failure(error) = capture check_test_source(source.as_bytes()) else { panic("invalid associated type accepted") }
         assert((error.phase as u32) == (phase as u32) && error.message == message, "wrong associated type diagnostic")
     }
+    let _ = (capture check_test_source(b"interface A { type Output = i32 }")).or_panic()
 }
 
 @test
@@ -1163,8 +1160,7 @@ fn required_scalar_constant_diagnostics(): Unit {
         ("const FIRST: i32 = NEXT; const NEXT: i32 = FIRST", CheckPhase.Constant, "FIRST", "cycle"),
         ("const BAD: u32 = 1u8", CheckPhase.Type, "1u8", "scalar type does not match"),
         ("const BAD: bool = false < true", CheckPhase.Constant, "false < true", "ordering operator"),
-        ("const BAD: i32 = f(); fn f(): i32 { 1 }", CheckPhase.Feature, "f()", "unsupported expression"),
-        ("const EMPTY: Unit = ()", CheckPhase.Feature, "Unit", "unsupported type")
+        ("const BAD: i32 = f(); fn f(): i32 { 1 }", CheckPhase.Constant, "f()", "non-const")
     ]
     for (source, phase, spelling, reason) in cases {
         let bytes = source.as_bytes()
@@ -1173,6 +1169,7 @@ fn required_scalar_constant_diagnostics(): Unit {
         assert(read bytes[error.span.begin as usize..error.span.end as usize] == spelling.as_bytes(), "unexpected constant diagnostic location")
         assert(error.message.starts_with(reason), "unexpected constant diagnostic")
     }
+    let _ = (capture check_test_source(b"const EMPTY: Unit = ()")).or_panic()
 }
 
 @test

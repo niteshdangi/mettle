@@ -1,15 +1,65 @@
 import alloc.hash_map.Map
 import alloc.vec.{ List, with_capacity }
 import core.text.Text
-import mettle_foundation.Diagnostics
+import mettle_foundation.{ Diagnostics, Span }
 import mettle_syntax.{ Kind, NodeId, NodeKind, SyntaxNode, byte_string_length, character_value }
 import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement, TypeIdentity }
-import super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, GenericArgument, Literal, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType, atomic_path, byte_slice_annotation, check_slice_range, checked_place, child, const_array_count, constant_target, constructor_field, enumeration, expression, field_value_base, finish_expression, floating_literal, function_target, generic_call_argument, generic_type_argument, has_generic_extension_member, integer, module_target, name, node, operator_span, owned_product_field_place, place_is_borrowed, place_key, primitive_scalar, product_field, require_borrow_field, require_type, substitute, take_owned_place, thin_pointer_access, ungroup, unsupported }
+import super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, Constant, ConstantType, Context, Fact, FunctionId, GenericArgument, Literal, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType, atomic_path, byte_slice_annotation, check_slice_range, checked_place, child, const_array_count, constant_target, constructor_field, enumeration, expression, field_value_base, finish_expression, floating_literal, function_target, generic_call_argument, generic_type_argument, has_generic_extension_member, integer, module_target, name, node, operator_span, owned_product_field_place, place_is_borrowed, place_key, primitive_scalar, product_field, require_borrow_field, require_type, scalar_array_annotation, scalar_type, signature_type, source_file, substitute, take_owned_place, thin_pointer_access, ungroup, unsupported }
 import super.patterns.{ enum_owner, enum_type }
 import super.loans.LoanMode
 import super.places.{ indexed_loan_base, loan_place }
+import super.super.types.nominal_types.static_read_pointee
 import super.super.types.type_resolution.copy_payload_from_pointee
 import super.super.interface_solving.interfaces
+
+fn resolve_local_binding(read body: Body, read spelling: List<u8>): super.super.Local? {
+    if let present(symbol) = body.symbols.get(spelling) {
+        let visible = body.visible[*symbol]
+        if visible != 0usize { return present(body.bindings[visible - 1usize]) }
+    }
+    none
+}
+
+fn deferred_constant_type<region r>(read context: Context<region r>, constant: Constant, span: Span): ValueType throws CheckError {
+    let ConstantType.Deferred(ann_id) = constant.ty else { throw unsupported(span) }
+    let owner = constant.module_index
+    let src = source_file(context.sources, owner)
+    let parsed = read src.syntax
+    let bytes = src.bytes.as_slice()
+    let ann = node(parsed, ann_id)
+    let owner_mounts = read context.package_mounts[context.sources[owner].package_index]
+    if ann.kind.is(NodeKind.TypeArray) {
+        if let success(arr) = capture scalar_array_annotation(bytes, parsed, ann) {
+            return ValueType.Array(arr)
+        }
+        let elem = node(parsed, child(parsed, ann, 0u32))
+        let count = try const_array_count(context, owner, node(parsed, child(parsed, ann, 1u32)))
+        if let success(sc) = capture scalar_type(bytes, elem) {
+            let arr = mettle_types.ScalarArray(sc, count)
+            return ValueType.Array(arr)
+        }
+        let elem_dt = try signature_type(context.sources, context.declarations, context.layouts,
+            owner_mounts, context.libraries, owner, elem, true, true, false, true)
+        let present(se) = SliceElement.from_data(elem_dt) else { throw unsupported(ann.span) }
+        return ValueType.TrackedSlice(se, SliceBacking.Static)
+    }
+    if let present(pt) = try static_read_pointee(bytes, parsed, ann), pt.kind.is(NodeKind.TypeSlice) {
+        if byte_slice_annotation(bytes, parsed, pt) {
+            return ValueType.StaticBytes
+        }
+        let elem = node(parsed, child(parsed, pt, 0u32))
+        let elem_dt = try signature_type(context.sources, context.declarations, context.layouts,
+            owner_mounts, context.libraries, owner, elem, true, true, false, true)
+        let present(se) = SliceElement.from_data(elem_dt) else { throw unsupported(ann.span) }
+        return ValueType.TrackedSlice(se, SliceBacking.Static)
+    }
+    if ann.kind.is(NodeKind.TypeTuple) && ann.children.begin == ann.children.end {
+        return ValueType.Concrete(Scalar.Unit)
+    }
+    let dt = try signature_type(context.sources, context.declarations, context.layouts,
+        owner_mounts, context.libraries, owner, ann, true, true, false, true)
+    ValueType.from_data(dt)
+}
 
 internal fn value_expression<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
     id: NodeId, reachable: bool, byte_view: bool, expected_value: ValueType?,
@@ -87,7 +137,7 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                         ValueType.Optional(cp) => present(ValueType.TrackedSlice(SliceElement.Optional(cp), SliceBacking.Anonymous)),
                         ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) =>
                             present(ValueType.TrackedSlice(SliceElement.Text, SliceBacking.Static)),
-                        _ => present(ValueType.StaticBytes)
+                        _ => { throw unsupported(item.span) }
                     }
                 } else {
                     let scalar = body.integers.known(ty).or(Scalar.I32)
@@ -155,54 +205,46 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
             var module_index = scope
             var ident_node = path
             if path.kind.is(NodeKind.Field) {
-                if let success(m) = capture module_target(context, body, node(parsed, child(parsed, path, 0u32)), path.span) {
-                    module_index = m
-                    ident_node = node(parsed, child(parsed, path, 1u32))
-                }
+                module_index = try module_target(context, body, node(parsed, child(parsed, path, 0u32)), path.span)
+                ident_node = node(parsed, child(parsed, path, 1u32))
+            } else if !path.kind.is(NodeKind.Name) {
+                throw unsupported(path.span)
             }
-            var res_vt = match expected_value {
-                present(ValueType.Callable(contract)) => ValueType.Callable(contract),
-                present(ValueType.Pointer(pt)) => ValueType.Pointer(pt),
-                _ => ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
+            let ident = try name(bytes, parsed, ident_node)
+            let declaration = try function_target(context, module_index, ident, path.span)
+            let present(generic) = context.declarations[declaration.module_index].function_headers[declaration.index].generics.as_view() else {
+                throw CheckError(CheckPhase.Type, item.span, "function does not accept generic type arguments")
             }
-            if ident_node.kind.is(NodeKind.Name),
-                let success(ident) = take capture name(bytes, parsed, ident_node),
-                let success(declaration) = capture function_target(context, module_index, ident, path.span),
-                let present(generic) = context.declarations[declaration.module_index].function_headers[declaration.index].generics.as_view(),
-                types.children.end - types.children.begin == generic.names.len() as u32 {
-                var actual_types = with_capacity<GenericArgument>(generic.names.len())
-                var ok = true
-                for ti in 0usize..generic.names.len() {
-                    if let success(ann) = capture generic_type_argument(parsed, child(parsed, types, ti as u32)),
-                        let success(actual) = capture generic_call_argument(context, ann) {
-                        actual_types.push(actual)
-                    } else { ok = false; break }
-                }
-                if ok {
-                    if expected_value.is_none(),
-                        let present(contract) = inferred_callable(context, generic, actual_types.as_slice(),
-                            context.declarations[declaration.module_index].function_headers[declaration.index].unsafe_call) {
-                        res_vt = ValueType.Callable(contract)
-                    }
-                    let fallback_res = if let ValueType.Callable(contract) = res_vt {
-                        let c_sig = read context.declarations[0usize].callables[contract]
-                        if let present(o) = c_sig.outcome { DataType.Outcome(o) } else { DataType.Scalar(c_sig.result) }
-                    } else { DataType.Scalar(Scalar.Unit) }
-                    let res_ty = if let ValueType.Callable(contract) = res_vt,
-                        let present(o) = context.declarations[0usize].callables[contract].outcome {
-                        DataType.Outcome(o)
-                    } else if let present(rt) = substitute(generic.result, actual_types.as_slice(), context.layouts) { rt }
-                        else { fallback_res }
-                    let err_ty = if let present(abstract_err) = generic.error {
-                        substitute(abstract_err, actual_types.as_slice(), context.layouts)
-                    } else if let ValueType.Callable(contract) = res_vt,
-                        let present(ep) = context.declarations[0usize].callables[contract].error {
-                        present(ep.value_type())
-                    } else { none }
-                    body.specializations.push(Specialization(id, declaration,
-                        SpecializationArguments.Explicit(take actual_types, res_ty, err_ty, none), SpecializedEffect.Plain))
-                }
+            if types.children.end - types.children.begin != generic.names.len() as u32 {
+                throw CheckError(CheckPhase.Type, types.span, "generic argument count does not match its type parameters")
             }
+            var actual_types = with_capacity<GenericArgument>(generic.names.len())
+            for ti in 0usize..generic.names.len() {
+                let ann = try generic_type_argument(parsed, child(parsed, types, ti as u32))
+                let actual = try generic_call_argument(context, ann)
+                actual_types.push(actual)
+            }
+            let res_vt = if let present(contract) = inferred_callable(context, generic, actual_types.as_slice(),
+                context.declarations[declaration.module_index].function_headers[declaration.index].unsafe_call) {
+                ValueType.Callable(contract)
+            } else if let present(ValueType.Callable(contract)) = expected_value {
+                ValueType.Callable(contract)
+            } else {
+                throw unsupported(item.span)
+            }
+            let ValueType.Callable(contract) = res_vt else { throw unsupported(item.span) }
+            let c_sig = read context.declarations[0usize].callables[contract]
+            let res_ty = if let present(o) = c_sig.outcome {
+                DataType.Outcome(o)
+            } else if let present(rt) = substitute(generic.result, actual_types.as_slice(), context.layouts) { rt }
+            else { DataType.Scalar(c_sig.result) }
+            let err_ty = if let present(abstract_err) = generic.error {
+                substitute(abstract_err, actual_types.as_slice(), context.layouts)
+            } else if let present(ep) = c_sig.error {
+                present(ep.value_type())
+            } else { none }
+            body.specializations.push(Specialization(id, declaration,
+                SpecializationArguments.Explicit(take actual_types, res_ty, err_ty, none), SpecializedEffect.Plain))
             let res = present(res_vt)
             body.record(id, Fact(res, none, none))
             return res
@@ -628,7 +670,6 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
             binding = present(Binding.ArrayIndex(addressed))
             present(array.count)
         } else {
-            if body.required_constant { throw unsupported(item.span) }
             if let present(ValueType.ByteArray(length)) = base { present(length) } else { none }
         }
         var map_key_expected: ValueType? = none
@@ -665,7 +706,11 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                             TypeIdentity.Optional(p) => ValueType.Optional(try copy_payload_from_pointee(p, item.span)),
                             TypeIdentity.Pointer(acc, p) => ValueType.Pointer(mettle_types.ThinPointer(acc, p)),
                             TypeIdentity.Text => ValueType.StaticText,
-                            TypeIdentity.Slice(_) | TypeIdentity.Erased => ValueType.Concrete(Scalar.U8)
+                            TypeIdentity.Slice(pt) => {
+                                let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(item.span) }
+                                ValueType.from_data(SliceBacking.Anonymous.view(se))
+                            },
+                            TypeIdentity.Erased => { throw unsupported(item.span) }
                         }
                         if origin_name == b"List" && scalar_index {
                             binding = present(Binding.ListIndex(product))
@@ -693,12 +738,16 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                             TypeIdentity.Optional(p) => ValueType.Optional(try copy_payload_from_pointee(p, item.span)),
                             TypeIdentity.Pointer(acc, p) => ValueType.Pointer(mettle_types.ThinPointer(acc, p)),
                             TypeIdentity.Text => ValueType.StaticText,
-                            TypeIdentity.Slice(_) | TypeIdentity.Erased => ValueType.Concrete(Scalar.U8)
+                            TypeIdentity.Slice(pt) => {
+                                let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(item.span) }
+                                ValueType.from_data(SliceBacking.Anonymous.view(se))
+                            },
+                            TypeIdentity.Erased => { throw unsupported(item.span) }
                         }
                         if scalar_index {
                             if let present(d) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, b"get".to_vec())) {
                                 if let present(fi) = context.declarations[d.module_index].definition_ids[d.index] {
-                                    binding = present(Binding.Ext(35u8, d.module_index as u8, child(parsed, item, 0u32), subscript, NodeId(fi as u32)))
+                                    binding = present(Binding.MapIndex(FunctionId(d.module_index, fi), child(parsed, item, 0u32), subscript))
                                 }
                             } else if has_generic_extension_member(context.sources, context.declarations, context.package_mounts,
                                 context.libraries, product, b"get".to_vec(), false) {
@@ -801,7 +850,10 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             }
             let base = child(parsed, item, 0u32)
             let base_node = node(parsed, base)
-            if try field_value_base(context, body, base_node) {
+            let is_value_field = (try field_value_base(context, body, base_node)) ||
+                (body.required_constant && base_node.kind.is(NodeKind.Name) &&
+                    resolve_local_binding(body, try name(bytes, parsed, base_node)).is_present())
+            if is_value_field {
                 let value = try expression(context, mut body, base, reachable, false, false, none, false, false, true)
                 let present(actual) = value else {
                     body.record(id, Fact(none, none, none))
@@ -881,7 +933,6 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             }
             let expected_enum = if let present(ValueType.Enumeration(id)) = expected_value { present(id) } else { none }
             if let present(owner) = try enum_owner(context, body, base_node, expected_enum) {
-                if body.required_constant { throw unsupported(item.span) }
                 let enumeration = read context.declarations[owner.module_index].enumerations[owner.index]
                 if !enumeration.copyable && !enumeration.value_eligible && enumeration.payload_layout.is_none() { throw unsupported(item.span) }
                 let member = node(parsed, child(parsed, item, 1u32))
@@ -904,7 +955,10 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             try module_target(context, body, node(parsed, child(parsed, item, 0u32)), item.span)
         } else { context.owner.module_index }
         let identifier = try name(bytes, parsed, if qualified { node(parsed, child(parsed, item, 1u32)) } else { item })
-        if !qualified, let present(found) = context.resolve(body, identifier) {
+        let local_found = if !qualified {
+            if body.required_constant { resolve_local_binding(body, identifier) } else { context.resolve(body, identifier) }
+        } else { none }
+        if let present(found) = local_found {
             if context.format_parameter(found.binding) {
                 throw CheckError(CheckPhase.Type, item.span, "a 'format' parameter can only be forwarded to another 'format' parameter or used as a method receiver")
             }
@@ -936,8 +990,36 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                 present(ValueType.AtomicPlace(scalar))
             } else if let ConstantType.StaticOptionalCell(_, _) = constant.ty {
                 throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of static storage")
-            } else if let ConstantType.StaticProduct | ConstantType.Deferred(_) = constant.ty {
+            } else if let ConstantType.StaticProduct = constant.ty {
                 throw unsupported(item.span)
+            } else if let ConstantType.Deferred(_) = constant.ty {
+                let deferred_vt = try deferred_constant_type(context, constant, item.span)
+                if body.required_constant {
+                    binding = present(Binding.Constant(index))
+                    present(deferred_vt)
+                } else if let ValueType.Concrete(Scalar.Unit) = deferred_vt {
+                    binding = present(Binding.DirectCallbackArgument)
+                    present(deferred_vt)
+                } else if let ValueType.Concrete(_) = deferred_vt {
+                    binding = present(Binding.Constant(index))
+                    present(deferred_vt)
+                } else if let ValueType.Enumeration(eid) = deferred_vt,
+                    !context.declarations[eid.module_index].enumerations[eid.index].has_payloads {
+                    let csrc = source_file(context.sources, constant.module_index)
+                    let cnode = node(csrc.syntax, ungroup(csrc.syntax, constant.initializer))
+                    if cnode.kind.is(NodeKind.Field) {
+                        let mnode = node(csrc.syntax, child(csrc.syntax, cnode, 1u32))
+                        let msp = try name(csrc.bytes.as_slice(), csrc.syntax, mnode)
+                        let edef = read context.declarations[eid.module_index].enumerations[eid.index]
+                        if let present(vi) = edef.variant_indices.get(msp) {
+                            binding = present(Binding.EnumVariant(edef.variants[*vi].discriminant_bits))
+                        }
+                    }
+                    if binding.is_none() { throw unsupported(item.span) }
+                    present(deferred_vt)
+                } else {
+                    throw unsupported(item.span)
+                }
             } else if let present(elements) = constant.elements {
                 if !body.required_constant && elements.static_storage {
                     let sc = constant.ty.scalar()
@@ -951,14 +1033,19 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                         present(ValueType.TrackedSlice(SliceElement.Scalar(sc), SliceBacking.Static))
                     }
                 } else {
-                    let ArrayOperand.Index = array_operand else { throw unsupported(item.span) }
+                    if !body.required_constant {
+                        let ArrayOperand.Index = array_operand else { throw unsupported(item.span) }
+                    }
                     present(ValueType.ConstantArray(index))
                 }
             } else {
-                binding = if !body.required_constant, let ConstantType.StaticScalar(_, slot) = constant.ty {
+                let vt = constant.ty.value_type()
+                binding = if !body.required_constant, let ValueType.Concrete(Scalar.Unit) = vt {
+                    present(Binding.DirectCallbackArgument)
+                } else if !body.required_constant, let ConstantType.StaticScalar(_, slot) = constant.ty {
                     present(Binding.StaticScalar(slot))
                 } else { present(Binding.Constant(index)) }
-                present(constant.ty.value_type())
+                present(vt)
             }
         } else if !body.required_constant, let present(ValueType.Callable(contract)) = expected_value {
             let declaration = try function_target(context, scope, identifier, item.span)

@@ -1,8 +1,9 @@
 import alloc.string.String
 import alloc.vec.List
+import mettle_foundation.Span
 import mettle_ir.{ Function, FunctionId, Program, enumeration, product }
 import mettle_types.{ DataType, EnumId, ProductId, Scalar }
-import super.{ append_data_type, append_definition, append_enum_type, append_format, append_function_result_type, append_native_parameters, append_product_type, lookup_function }
+import super.{ EmitError, append_data_type, append_definition, append_enum_type, append_format, append_function_result_type, append_native_parameters, append_product_type, lookup_function }
 
 fn append_frame_type(mut out: String, id: FunctionId): Unit {
     let owner = id.module_index
@@ -76,6 +77,14 @@ fn append_outcome_drop(mut out: String, read program: Program, outcome: mettle_t
             append_format(mut out, f"(ptr %payload.{field}, i32 %unwinding)\n  br label %done\n")
         }
     }
+}
+
+pub parent fn append_outcome_drop_helper(mut out: String, read program: Program, outcome: mettle_types.OutcomeType): Unit {
+    let (ok_t, ok_a, ok_b) = outcome.ok.identity_key()
+    let (err_t, err_a, err_b) = outcome.err.identity_key()
+    append_format(mut out, f"define internal void @mettle.drop.outcome.{ok_t}.{ok_a}.{ok_b}.{err_t}.{err_a}.{err_b}(ptr %object, i32 %unwinding) uwtable {{\nentry:\n")
+    append_outcome_drop(mut out, program, outcome)
+    out.push_str("done:\n  ret void\n}\n\n")
 }
 
 fn append_tagged_root_drop(mut out: String, read program: Program, id: FunctionId, root: usize, ty: DataType): Unit {
@@ -268,11 +277,11 @@ pub parent fn append_product_drop(mut out: String, read program: Program, id: Pr
     out.push_str("done:\n  ret void\n}\n\n")
 }
 
-pub parent fn append_enum_drop(mut out: String, read program: Program, id: EnumId): Unit {
+pub parent fn append_enum_drop(mut out: String, read program: Program, id: EnumId): Unit throws EmitError {
     let owner = id.module_index
     let index = id.index
     let ty = DataType.Enumeration(id)
-    let present(item) = enumeration(program, id) else { return }
+    let present(item) = enumeration(program, id) else { throw EmitError.InvalidIr(Span(0, 0, 0)) }
     for ordinal in 0usize..item.variants.len() {
         let variant = read item.variants[ordinal]
         for offset in 0usize..variant.types.len() {

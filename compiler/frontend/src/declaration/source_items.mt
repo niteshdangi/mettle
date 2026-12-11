@@ -30,7 +30,15 @@ pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<S
             }
             if item.kind.is(NodeKind.Function) &&
                 (spelling == b"test" || spelling == b"bench" || spelling == b"ignore" || spelling == b"should_panic" ||
-                 spelling == b"inline") {
+                 spelling == b"inline" || spelling == b"naked" || spelling == b"cold" || spelling == b"link_section" ||
+                 spelling == b"used" || spelling == b"target_feature") {
+                offset += 1u32
+                continue
+            }
+            if item.kind.is(NodeKind.MacroInvocation) &&
+                mettle_syntax.assembly.candidate(bytes, parsed, item).is_present() &&
+                (spelling == b"link_section" || spelling == b"used" || spelling == b"doc" || spelling == b"allow" ||
+                 spelling == b"warn" || spelling == b"deny" || spelling == b"forbid" || spelling == b"expect") {
                 offset += 1u32
                 continue
             }
@@ -57,15 +65,6 @@ pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<S
                 if item.kind.is(NodeKind.Foreign) { throw tracking_requires_native(span) }
                 if !item.kind.is(NodeKind.Function) {
                     throw CheckError(CheckPhase.Feature, span, "attribute 'track_caller' requires its implementation")
-                }
-                for position in offset..count {
-                    let part = node(parsed, child(parsed, item, position))
-                    if part.kind.is(NodeKind.Visibility) { continue }
-                    if !part.kind.is(NodeKind.Modifier) { break }
-                    let token = parsed.tokens[part.tokens.begin as usize].span
-                    if read bytes[token.begin as usize..token.end as usize] == b"async" {
-                        throw tracking_requires_native(span)
-                    }
                 }
             }
             items.push(ActiveItem(id, offset, false))

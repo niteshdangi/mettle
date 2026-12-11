@@ -10,7 +10,7 @@ import mettle_syntax.parse
 import mettle_syntax.macros.Origin
 import mettle_foundation.Span
 import mettle_pipeline.{ CompileError, LoweringError, ModuleLink, SourceFile, SourceModule, active_items, check_modules }
-import super.{ MacroSource, check_phase_name, phase_name, supported_target }
+import super.{ METTLE_VERSION, MacroSource, check_phase_name, phase_name, supported_target }
 
 import super.sources.load_standalone_modules
 
@@ -144,7 +144,7 @@ pub parent fn run_lsp(read args: env.ArgsOs): i32 throws io.Error {
             }
         }
         let body = packet.as_slice().split_at(frame.begin).1
-        let update = session.receive(body, b"0.0.0")
+        let update = session.receive(body, METTLE_VERSION.as_bytes())
         if let present(reply) = take update.reply {
             let framed = frame_lsp_message(reply.as_slice())
             try output.write_all(framed.as_slice())

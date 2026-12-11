@@ -1,12 +1,307 @@
 import alloc.vec.{ List, with_capacity }
 import mettle_foundation.{ Span }
 import mettle_frontend.{ CheckedModule, SourceModule, source_file }
-import mettle_ir.{ ExtOp, Instruction, Operation, Terminator }
+import mettle_ir.{ Edge, ExtOp, Instruction, Operation, Terminator }
 import mettle_syntax.{ NodeKind }
-import mettle_types.{ CopyPayload, DataType, FieldType, Pointee, ProductId, Scalar, SliceBacking, SliceElement }
+import mettle_types.{ CopyPayload, DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
 import mettle_frontend as frontend
 import super.{ Builder, LoweringError, Value, emit_zero_value, owns_value, unwrap_byte_list_chain }
 import super.patterns.{ field_data_type }
+
+fn is_known_empty_optional(read builder: Builder, slot: usize): bool {
+    let block = read builder.blocks[builder.current]
+    let params = block.parameters.len()
+    if slot < params { return false }
+    let idx = slot - params
+    if idx >= block.instructions.len() { return false }
+    match read block.instructions[idx].operation {
+        Operation.ConstructOptional(_, none) => true,
+        Operation.Project(_, member, base) => {
+            if base < params { return false }
+            let bidx = base - params
+            if bidx >= block.instructions.len() { return false }
+            match read block.instructions[bidx].operation {
+                Operation.Construct(_, args) => {
+                    if member < args.len() {
+                        let arg_slot = args[member]
+                        if arg_slot >= params {
+                            let aidx = arg_slot - params
+                            if aidx < block.instructions.len(),
+                                let Operation.ConstructOptional(_, none) = block.instructions[aidx].operation {
+                                return true
+                            }
+                        }
+                    }
+                },
+                _ => {}
+            }
+            false
+        },
+        _ => false
+    }
+}
+
+fn emit_null_byte_slice_pointer(mut builder: Builder, acc: PointerAccess, expected: DataType, span: Span): Value throws LoweringError {
+    let ptr_ty = mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8))
+    builder.emit_value(Operation.NullPointer(ptr_ty), DataType.Pointer(ptr_ty), span)
+    let null_p = try builder.pop_value(span)
+    builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
+    let zero_l = try builder.pop_value(span)
+    builder.emit_value(Operation.Ext(ExtOp.make(8u8, expected, null_p.slot, zero_l.slot)), expected, span)
+    try builder.pop_value(span)
+}
+
+fn optional_usize_to_optional(mut builder: Builder, read checked: List<CheckedModule>, value: Value, ep: CopyPayload,
+    expected: DataType, span: Span): Value throws LoweringError {
+    if is_known_empty_optional(builder, value.slot) {
+        builder.emit_value(Operation.ConstructOptional(ep, none), expected, span)
+        return try builder.pop_value(span)
+    }
+    let joined = builder.continuation(present(expected), span, owns_value(checked, expected))
+    let joined_root: usize? = if let present(rr) = builder.blocks[joined].result_root { rr.root } else { none }
+    let matched = builder.continuation(present(DataType.Scalar(Scalar.Usize)), span)
+    let missed = builder.continuation(none, span)
+    let taken = builder.edge(matched)
+    let skipped = builder.edge(missed)
+    builder.close(Terminator.SwitchOptional(CopyPayload.Scalar(Scalar.Usize), value.slot, take taken, take skipped))
+    builder.enter(missed)
+    builder.emit_value(Operation.ConstructOptional(ep, none), expected, span)
+    let no_v = try builder.pop_value(span)
+    if let present(root) = joined_root {
+        builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(root, no_v.slot), span))
+    }
+    let jno = builder.edge(joined)
+    builder.close(Terminator.Jump(take jno))
+    builder.enter(matched)
+    let inner = try builder.pop_value(span)
+    let coerced = try coerce_value_to(mut builder, checked, inner, ep.value_type(), span)
+    let raw_coerced = try builder.take_value(coerced, span)
+    builder.emit_value(Operation.ConstructOptional(ep, present(raw_coerced.slot)), expected, span)
+    let yes_v = try builder.pop_value(span)
+    if let present(root) = joined_root {
+        builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(root, yes_v.slot), span))
+    }
+    let jyes = builder.edge(joined)
+    builder.close(Terminator.Jump(take jyes))
+    builder.enter(joined)
+    try builder.pop_value(span)
+}
+
+fn product_has_byte_tail(read checked: List<CheckedModule>, p: ProductId): bool {
+    let product = read checked[p.module_index].products[p.index]
+    if !(product.layout.is_none() && product.fields.len() == 1usize) { return false }
+    var cur_ft = product.fields[0usize].field_type
+    var depth = 0usize
+    while depth < 8usize {
+        match cur_ft {
+            FieldType.ByteTail => { return true },
+            FieldType.Product(inner) => {
+                let ip = read checked[inner.module_index].products[inner.index]
+                if ip.fields.len() == 1usize { cur_ft = ip.fields[0usize].field_type; depth += 1usize }
+                else { return false }
+            },
+            _ => { return false }
+        }
+    }
+    false
+}
+
+fn optional_to_byte_slice_pointer(mut builder: Builder, read checked: List<CheckedModule>, value: Value, acc: PointerAccess,
+    expected: DataType, span: Span): Value throws LoweringError {
+    let DataType.Optional(payload) = value.value_type else { throw LoweringError.Inconsistent(span) }
+    if value.root.is_none() && is_known_empty_optional(builder, value.slot) {
+        return try emit_null_byte_slice_pointer(mut builder, acc, expected, span)
+    }
+    let pay_ty = payload.value_type()
+    let joined = builder.continuation(present(expected), span)
+    let missed = builder.continuation(none, span)
+    if let present(src_root) = value.root {
+        let dest = builder.new_root(pay_ty)
+        let present(dest_root) = dest.root else { throw LoweringError.Inconsistent(span) }
+        let matched = builder.continuation(none, span)
+        let taken = builder.edge(matched)
+        let skipped = builder.edge(missed)
+        builder.close(Terminator.SwitchOwnedOptional(payload, src_root, dest_root, take taken, take skipped))
+        builder.enter(missed)
+        let _ = try emit_null_byte_slice_pointer(mut builder, acc, expected, span)
+        let jno = builder.edge(joined)
+        builder.close(Terminator.Jump(take jno))
+        builder.enter(matched)
+        let _ = dest
+        throw LoweringError.Inconsistent(span)
+    }
+    let matched = builder.continuation(present(pay_ty), span)
+    let taken = builder.edge(matched)
+    let skipped = builder.edge(missed)
+    builder.close(Terminator.SwitchOptional(payload, value.slot, take taken, take skipped))
+    builder.enter(missed)
+    let _ = try emit_null_byte_slice_pointer(mut builder, acc, expected, span)
+    let jno = builder.edge(joined)
+    builder.close(Terminator.Jump(take jno))
+    builder.enter(matched)
+    let inner = try builder.pop_value(span)
+    if inner.value_type.is_byte_view() || (if let DataType.MutableBytes(_) = inner.value_type { true } else { false }) {
+        builder.emit_value(Operation.ByteSliceToRaw(acc, inner.slot), expected, span)
+    } else if inner.value_type.is_text() {
+        builder.emit_value(Operation.TextBytes(inner.slot), DataType.BorrowedBytes, span)
+        let bv = try builder.pop_value(span)
+        builder.emit_value(Operation.ByteSliceToRaw(acc, bv.slot), expected, span)
+    } else if let DataType.ReadByteProduct(src_bp) = inner.value_type {
+        builder.emit_value(Operation.ProjectByteTail(src_bp, inner.slot), DataType.BorrowedBytes, span)
+        let bv = try builder.pop_value(span)
+        builder.emit_value(Operation.ByteSliceToRaw(acc, bv.slot), expected, span)
+    } else if let DataType.Product(p) | DataType.ReadProductPlace(p) | DataType.ProductPlace(p) = inner.value_type {
+        let is_pl = if let DataType.Product(_) = inner.value_type { false } else { true }
+        if product_has_byte_tail(checked, p) {
+            builder.emit_value(Operation.ProjectByteTail(p, inner.slot), DataType.BorrowedBytes, span)
+            let bv = try builder.pop_value(span)
+            builder.emit_value(Operation.ByteSliceToRaw(acc, bv.slot), expected, span)
+        } else if let present(chain) = unwrap_byte_list_chain(checked, p) {
+            var cur_v = if is_pl { inner } else {
+                try builder.address(inner, span)
+                try builder.pop_value(span)
+            }
+            var ci = 0usize
+            while ci + 1usize < chain.len() {
+                let outer = chain[ci]
+                let inner_p = chain[ci + 1usize]
+                builder.emit_value(Operation.ProjectStorage(outer, 0usize, cur_v.slot), DataType.ReadProductPlace(inner_p), span)
+                cur_v = try builder.pop_value(span)
+                ci += 1usize
+            }
+            let list_p = chain[chain.len() - 1usize]
+            let ptr_dt = try field_data_type(checked[list_p.module_index].products[list_p.index].fields[0usize].field_type, span)
+            builder.emit_value(Operation.LoadField(list_p, 0usize, cur_v.slot), ptr_dt, span)
+            let p_v = try builder.pop_value(span)
+            builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.Scalar(Scalar.Usize), span)
+            let l_v = try builder.pop_value(span)
+            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, p_v.slot, l_v.slot)), DataType.BorrowedBytes, span)
+            let b_v = try builder.pop_value(span)
+            builder.emit_value(Operation.ByteSliceToRaw(acc, b_v.slot), expected, span)
+        } else if !is_pl {
+            let pfields = read checked[p.module_index].products[p.index].fields
+            if pfields.len() == 2usize,
+                let FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8)) = pfields[0usize].field_type,
+                let FieldType.Scalar(Scalar.Usize) = pfields[1usize].field_type {
+                let ptr_dt = try field_data_type(pfields[0usize].field_type, span)
+                builder.emit_value(Operation.Project(p, 0usize, inner.slot), ptr_dt, span)
+                let pv = try builder.pop_value(span)
+                builder.emit_value(Operation.Project(p, 1usize, inner.slot), DataType.Scalar(Scalar.Usize), span)
+                let lv = try builder.pop_value(span)
+                builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, pv.slot, lv.slot)), DataType.BorrowedBytes, span)
+                let bv = try builder.pop_value(span)
+                builder.emit_value(Operation.ByteSliceToRaw(acc, bv.slot), expected, span)
+            } else {
+                throw LoweringError.Inconsistent(span)
+            }
+        } else {
+            throw LoweringError.Inconsistent(span)
+        }
+    } else {
+        throw LoweringError.Inconsistent(span)
+    }
+    let _ = try builder.pop_value(span)
+    let jyes = builder.edge(joined)
+    builder.close(Terminator.Jump(take jyes))
+    builder.enter(joined)
+    try builder.pop_value(span)
+}
+
+fn is_compatible_coercion(expected: DataType, actual: DataType): bool {
+    if expected.accepts(actual) { return true }
+    if expected.is_read_place(), let present(stored) = actual.stored_type(),
+        let present(read_place) = stored.as_read_place(), read_place.is(expected) { return true }
+    match expected {
+        DataType.ByteSlicePointer(PointerAccess.Read) =>
+            actual.is_byte_view() || actual.is_text() || actual.slice().is_present() || actual.is_receiver_borrow() || actual.stored_type().is_present() ||
+            (if let DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) = actual { true } else { false }),
+        DataType.ByteSlicePointer(PointerAccess.Mut) | DataType.MutableBytes(_) =>
+            (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(PointerAccess.Mut) | DataType.ArrayPlace(_) | DataType.ProductPlace(_) = actual { true } else { false }),
+        DataType.BorrowedBytes | DataType.TrackedSlice(SliceElement.Byte, _) =>
+            actual.is_byte_view() || match actual {
+                DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.TrackedSlice(SliceElement.Scalar(Scalar.U8), _) => true,
+                DataType.Array(arr) => arr.element.is(Scalar.U8),
+                DataType.ArrayPlace(arr) => arr.element.is(Scalar.U8),
+                DataType.ReadArrayPlace(arr) => arr.element.is(Scalar.U8),
+                _ => false
+            },
+        DataType.BorrowedProducts(ep) => match actual {
+            DataType.TrackedSlice(SliceElement.Product(ap), _) | DataType.BorrowedProducts(ap) => ep.is(ap),
+            DataType.ByteSlicePointer(_) => true,
+            _ => false
+        },
+        DataType.TrackedSlice(el, _) => match actual {
+            DataType.TrackedSlice(al, _) => el.is(al) || el.value_type().is(al.value_type()),
+            DataType.BorrowedProducts(ap) => if let SliceElement.Product(ep) = el { ep.is(ap) } else { false },
+            DataType.BorrowedBytes | DataType.StaticBytes | DataType.MutableBytes(_) => el.value_type().is_scalar(Scalar.U8),
+            DataType.Array(arr) => el.value_type().is_scalar(arr.element),
+            DataType.ArrayPlace(arr) => el.value_type().is_scalar(arr.element),
+            DataType.ReadArrayPlace(arr) => el.value_type().is_scalar(arr.element),
+            DataType.ByteSlicePointer(_) => true,
+            _ => false
+        },
+        DataType.Pointer(_) =>
+            (if let DataType.Pointer(_) | DataType.ProductPlace(_) | DataType.ReadProductPlace(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) | DataType.RawOptionalCell(_) | DataType.ReadOptionalCell(_) = actual { true } else { false }),
+        DataType.ReadByteProduct(ep) =>
+            (if let DataType.Product(ap) | DataType.ReadProductPlace(ap) | DataType.ProductPlace(ap) | DataType.RegionProduct(ap, _) = actual { ep.is(ap) } else { false }),
+        DataType.ProductPlace(ep) => match actual {
+            DataType.ReadProductPlace(ap) | DataType.ReadByteProduct(ap) => ep.is(ap),
+            DataType.Pointer(pt) => if let Pointee.Product(ap) = pt.pointee { ep.is(ap) } else { false },
+            _ => false
+        },
+        DataType.ReadProductPlace(ep) => match actual {
+            DataType.ProductPlace(ap) | DataType.ReadByteProduct(ap) | DataType.Product(ap) | DataType.RegionProduct(ap, _) => ep.is(ap),
+            DataType.Pointer(pt) => if let Pointee.Product(ap) = pt.pointee { ep.is(ap) } else { false },
+            _ => false
+        },
+        DataType.Array(ea) => match actual {
+            DataType.ArrayPlace(aa) | DataType.ReadArrayPlace(aa) => ea.is(aa),
+            _ => false
+        },
+        DataType.ArrayPlace(ea) => match actual {
+            DataType.ReadArrayPlace(aa) => ea.is(aa),
+            _ => false
+        },
+        DataType.ReadScalarPlace(es) => match actual {
+            DataType.ScalarPlace(as_) => es.is(as_),
+            DataType.Pointer(pt) => pt.is_scalar_pointee(es),
+            _ => false
+        },
+        DataType.ScalarPlace(es) => match actual {
+            DataType.ReadScalarPlace(as_) => es.is(as_),
+            DataType.Pointer(pt) => pt.is_scalar_pointee(es),
+            _ => false
+        },
+        DataType.ReadEnumPlace(ee) => match actual {
+            DataType.Enumeration(ae) => ee.is(ae),
+            DataType.Pointer(pt) => if let Pointee.Enumeration(ae) = pt.pointee { ee.is(ae) } else { false },
+            _ => false
+        },
+        DataType.Scalar(es) => match actual {
+            DataType.ScalarPlace(as_) | DataType.ReadScalarPlace(as_) => es.is(as_),
+            _ => false
+        },
+        DataType.Enumeration(ee) => match actual {
+            DataType.ReadEnumPlace(ae) => ee.is(ae),
+            _ => false
+        },
+        DataType.Product(ep) => match actual {
+            DataType.ProductPlace(ap) | DataType.ReadProductPlace(ap) | DataType.ReadByteProduct(ap) | DataType.RegionProduct(ap, _) => ep.is(ap),
+            _ => false
+        },
+        DataType.Optional(CopyPayload.Product(ep)) => match actual {
+            DataType.Optional(CopyPayload.ReadProduct(ap)) | DataType.RawOptionalCell(ap) | DataType.ReadOptionalCell(ap) => ep.is(ap),
+            _ => false
+        },
+        DataType.Optional(CopyPayload.ReadProduct(ep)) =>
+            (if let DataType.Optional(CopyPayload.Product(ap)) = actual { ep.is(ap) } else { false }),
+        DataType.Optional(CopyPayload.Enumeration(ee)) =>
+            (if let DataType.Optional(CopyPayload.ReadEnumeration(ae)) = actual { ee.is(ae) } else { false }),
+        DataType.Optional(CopyPayload.ReadEnumeration(ee)) =>
+            (if let DataType.Optional(CopyPayload.Enumeration(ae)) = actual { ee.is(ae) } else { false }),
+        _ => false
+    }
+}
 
 pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedModule>, value: Value, pty: DataType,
     site: u32, span: Span, mut temp_forget_roots: List<usize>): Value? throws LoweringError {
@@ -18,8 +313,7 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
     if let DataType.Optional(ep) = pty,
         let DataType.Optional(CopyPayload.Scalar(Scalar.Usize)) = value.value_type,
         value.root.is_none(), !ep.value_type().is(DataType.Scalar(Scalar.Usize)) {
-        builder.emit_value(Operation.ConstructOptional(ep, none), pty, span)
-        return present(try builder.pop_value(span))
+        return present(try optional_usize_to_optional(mut builder, checked, value, ep, pty, span))
     }
     if let DataType.Product(ep) = pty, let DataType.Product(ap) = value.value_type, !ep.is(ap) {
         let efields = read checked[ep.module_index].products[ep.index].fields
@@ -32,8 +326,15 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
                 builder.emit_value(Operation.Project(ap, fi, raw.slot), fdt, span)
                 let pv = try builder.pop_value(span)
                 let efdt = try field_data_type(efields[fi].field_type, span)
-                if !pv.value_type.is(efdt), let present(c) = try coerce_call_arg(mut builder, checked, pv, efdt, site, span, mut temp_forget_roots) {
-                    parts.push(c.slot)
+                if !pv.value_type.is(efdt) {
+                    if let present(c) = try coerce_call_arg(mut builder, checked, pv, efdt, site, span, mut temp_forget_roots) {
+                        parts.push(c.slot)
+                    } else if efdt.accepts(pv.value_type) {
+                        parts.push(pv.slot)
+                    } else {
+                        let c = try coerce_value_to(mut builder, checked, pv, efdt, span)
+                        parts.push(c.slot)
+                    }
                 } else {
                     parts.push(pv.slot)
                 }
@@ -104,13 +405,7 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
     }
     if let DataType.ByteSlicePointer(acc) = pty {
         if let DataType.Optional(CopyPayload.Scalar(Scalar.Usize)) = value.value_type, value.root.is_none() {
-            let ptr_ty = mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8))
-            builder.emit_value(Operation.NullPointer(ptr_ty), DataType.Pointer(ptr_ty), span)
-            let null_p = try builder.pop_value(span)
-            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
-            let zero_l = try builder.pop_value(span)
-            builder.emit_value(Operation.Ext(ExtOp.make(8u8, pty, null_p.slot, zero_l.slot)), pty, span)
-            return present(try builder.pop_value(span))
+            return present(try optional_to_byte_slice_pointer(mut builder, checked, value, acc, pty, span))
         }
         if value.value_type.is_byte_view() || value.value_type.is_text() || (if let DataType.MutableBytes(_) = value.value_type { true } else { false }) {
             let src = if value.value_type.is_text() {
@@ -272,16 +567,7 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
                 builder.emit_value(Operation.Ext(ExtOp.make(8u8, pty, p_v.slot, l_v.slot)), pty, span)
                 return present(try builder.pop_value(span))
             }
-            let addr = if value.root.is_present() { try builder.read_value(value, span, true) }
-                else if is_pl { value }
-                else {
-                    try builder.address(value, span)
-                    try builder.pop_value(span)
-                }
-            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
-            let zero_len = try builder.pop_value(span)
-            builder.emit_value(Operation.Ext(ExtOp.make(8u8, pty, addr.slot, zero_len.slot)), pty, span)
-            return present(try builder.pop_value(span))
+            throw LoweringError.Inconsistent(span)
         }
     }
     let raw_cell_val = if let DataType.Optional(CopyPayload.Product(prod)) = value.value_type,
@@ -464,14 +750,17 @@ pub parent fn callee_param_names(read sources: List<SourceModule>, read checked:
     names
 }
 
-pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedModule>, value: Value, expected: DataType,
+pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedModule>, value: Value, raw_expected: DataType,
     span: Span): Value throws LoweringError {
-    if value.value_type.is(expected) { return value }
+    if value.value_type.is(raw_expected) { return value }
+    let expected = if let present(coro) = builder.async_state.as_view(), raw_expected.is(DataType.Enumeration(coro.poll_enum)) {
+        coro.body_result
+    } else { raw_expected }
+    if expected.accepts(value.value_type) { return value }
     if let DataType.Optional(ep) = expected,
         let DataType.Optional(CopyPayload.Scalar(Scalar.Usize)) = value.value_type,
         value.root.is_none(), !ep.value_type().is(DataType.Scalar(Scalar.Usize)) {
-        builder.emit_value(Operation.ConstructOptional(ep, none), expected, span)
-        return try builder.pop_value(span)
+        return try optional_usize_to_optional(mut builder, checked, value, ep, expected, span)
     }
     if let present(st) = value.value_type.stored_type(), st.is(expected), !owns_value(checked, expected) {
         return try builder.load(value, span)
@@ -530,7 +819,7 @@ pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedMo
             return try builder.pop_value(span)
         }
         if let DataType.Optional(_) = value.value_type {
-            return try emit_zero_value(mut builder, checked, expected, span)
+            return try optional_to_byte_slice_pointer(mut builder, checked, value, acc, expected, span)
         }
     }
     if let DataType.Pointer(_) = expected, let DataType.Pointer(_) = value.value_type, !value.value_type.is(expected) {
@@ -584,7 +873,10 @@ pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedMo
                 for fi in 0usize..efields.len() {
                     let fdt = try field_data_type(afields[fi].field_type, span)
                     builder.emit_value(Operation.Project(ap, fi, raw.slot), fdt, span)
-                    parts.push((try builder.pop_value(span)).slot)
+                    let pv = try builder.pop_value(span)
+                    let efdt = try field_data_type(efields[fi].field_type, span)
+                    let coerced = try coerce_value_to(mut builder, checked, pv, efdt, span)
+                    parts.push(coerced.slot)
                 }
                 builder.emit_value(Operation.Construct(ep, take parts), expected, span)
                 if owns_value(checked, expected) { try builder.protect(expected, span) }
@@ -637,5 +929,6 @@ pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedMo
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, bv.slot)), expected, span)
         return try builder.pop_value(span)
     }
-    value
+    if is_compatible_coercion(expected, value.value_type) { return value }
+    throw LoweringError.Inconsistent(span)
 }

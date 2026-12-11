@@ -2,6 +2,7 @@ import alloc.hash_map.Map;
 import alloc.vec.{ List, with_capacity };
 import core.iter.Iterator;
 import core.text.Text;
+import mettle_foundation.Phase;
 import mettle_syntax.NodeKind;
 import mettle_types.{ CallableSignature, DataType, EnumId, InlineHint, ProductId, Scalar, SliceBacking };
 import mettle_types.TypeIdentity;
@@ -291,6 +292,29 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
                 let element = node(parsed, child(parsed, annotation, 0u32))
                 let extent = node(parsed, child(parsed, annotation, 1u32))
                 let array = node(parsed, initializer)
+                if !static_storage {
+                    if extent.kind.is(NodeKind.Integer) && array.kind.is(NodeKind.Array),
+                        let success(scalar) = capture scalar_type(bytes, element),
+                        scalar.has_scalar_storage() {
+                        let (suffix, length) = try integer(read bytes[extent.span.begin as usize..extent.span.end as usize], extent.span)
+                        if let present(kind) = suffix {
+                            let limit = kind.integer_mask() >> (kind.is_signed() as u32)
+                            if length > limit { throw CheckError(CheckPhase.Type, extent.span, "integer literal is outside its type") }
+                        }
+                        let count = (array.children.end - array.children.begin) as usize
+                        if length != count as u128 {
+                            throw CheckError(CheckPhase.Constant, array.span, "constant aggregate length does not match")
+                        }
+                        constants.push(Constant(index, initializer, ConstantType.Scalar(scalar), visibility,
+                            present(ConstantArrayElements(constants.len() + 1usize, count, item.span, static_storage))))
+                        for position in array.children.begin..array.children.end {
+                            constants.push(Constant(index, parsed.children[position as usize], ConstantType.Scalar(scalar), ModuleVisibility.Private, none))
+                        }
+                        continue
+                    }
+                    constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none))
+                    continue
+                }
                 if !extent.kind.is(NodeKind.Integer) || !array.kind.is(NodeKind.Array) { throw unsupported(annotation.span) }
                 let scalar = try scalar_type(bytes, element)
                 if !scalar.has_scalar_storage() { throw unsupported(element.span) }
@@ -310,21 +334,41 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
                 }
                 continue
             }
-            if let present(pointee) = try static_read_pointee(bytes, parsed, annotation), pointee.kind.is(NodeKind.TypeName) {
-                constants.push(Constant(index, initializer, ConstantType.StaticText(child(parsed, item, offset + 1u32)), visibility, none))
+            if let present(pointee) = try static_read_pointee(bytes, parsed, annotation) {
+                if pointee.kind.is(NodeKind.TypeName) &&
+                    read bytes[pointee.span.begin as usize..pointee.span.end as usize] == b"Text" {
+                    constants.push(Constant(index, initializer, ConstantType.StaticText(child(parsed, item, offset + 1u32)), visibility, none))
+                } else {
+                    constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none))
+                }
                 continue
             }
-            if annotation.kind.is(NodeKind.TypeTuple) ||
+            if annotation.kind.is(NodeKind.TypeTuple) || annotation.kind.is(NodeKind.TypeOptional) ||
+                annotation.kind.is(NodeKind.TypePointer) || annotation.kind.is(NodeKind.TypeSlice) ||
+                annotation.kind.is(NodeKind.TypeBorrow) ||
                 (annotation.kind.is(NodeKind.TypeName) && primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]).is_none()) ||
                 annotation.kind.is(NodeKind.TypeApply) {
                 constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none))
                 continue
             }
             let scalar = try scalar_type(bytes, annotation)
-            if scalar.is(Scalar.Unit) {
-                throw CheckError(CheckPhase.Feature, annotation.span, "unsupported type in native required constant")
-            }
             constants.push(Constant(index, initializer, ConstantType.Scalar(scalar), visibility, none))
+            continue
+        }
+        if item.kind.is(NodeKind.MacroInvocation),
+            let present(call) = mettle_syntax.assembly.candidate(bytes, parsed, item) {
+            let arguments = mettle_syntax.assembly.arguments(bytes, parsed, call)
+            if !arguments.diagnostics.issues.is_empty() {
+                let issue = arguments.diagnostics.issues[0usize]
+                let phase = match issue.phase {
+                    Phase.Lex => CheckPhase.Lex,
+                    Phase.Parse => CheckPhase.Parse,
+                    Phase.Feature => CheckPhase.Feature,
+                    Phase.Limit => CheckPhase.Limit
+                }
+                throw CheckError(phase, issue.span, issue.message)
+            }
+            let _ = try super.super.assembly.describe(source, item, true)
             continue
         }
         let (identifier, header, scope) = try signature_header(bytes, parsed, declaration, has_parent)

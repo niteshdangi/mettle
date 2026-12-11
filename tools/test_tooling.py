@@ -135,6 +135,9 @@ shutil.copy2(sys.argv[0], output)
                 self.assertEqual(selfhost.run(args), 0)
                 args.command = "stage2"
                 self.assertEqual(selfhost.run(args), 0)
+                args.command = "stage3"
+                # The fake compiler copies itself, so stage3 reproduces stage2.
+                self.assertEqual(selfhost.run(args), 0)
             self.assertEqual(stage1.with_suffix(".producer").read_text(), str(seed))
             self.assertEqual((output / "stage2/mettle.producer").read_text(), str(stage1))
 

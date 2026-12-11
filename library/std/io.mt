@@ -1018,6 +1018,10 @@ extend<R: Reader> Bytes<R> implements core.iter.Iterator {
     }
 }
 
+fn buffered_len<B: BufRead + unsized>(mut reader: B): usize throws Error {
+    (try reader.fill_buf()).len()
+}
+
 pub interface BufRead: Reader {
     mut fn fill_buf(): read [u8] from self throws Error;
     mut fn consume(n: usize): Unit;
@@ -1025,13 +1029,16 @@ pub interface BufRead: Reader {
     mut fn read_until(delimiter: u8, mut out: List<u8>): usize throws Error {
         var total = 0usize
         while true {
-            let available = match take capture self.fill_buf() {
-                success(bytes) => bytes,
+            // Retry interruptions on a length probe, then borrow the filled buffer:
+            // the native compiler cannot yet capture a call returning a borrowed slice.
+            match take capture buffered_len(mut self) {
+                success(_) => {},
                 failure(error) => {
                     if error.kind().is(ErrorKind.Interrupted) { continue }
                     throw error
                 }
             }
+            let available = try self.fill_buf()
             if available.len() == 0usize { break }
             var count = 0usize
             while count < available.len() && available[count] != delimiter {
@@ -1049,13 +1056,16 @@ pub interface BufRead: Reader {
     mut fn skip_until(delimiter: u8): usize throws Error {
         var total = 0usize
         while true {
-            let available = match take capture self.fill_buf() {
-                success(bytes) => bytes,
+            // Retry interruptions on a length probe, then borrow the filled buffer:
+            // the native compiler cannot yet capture a call returning a borrowed slice.
+            match take capture buffered_len(mut self) {
+                success(_) => {},
                 failure(error) => {
                     if error.kind().is(ErrorKind.Interrupted) { continue }
                     throw error
                 }
             }
+            let available = try self.fill_buf()
             if available.len() == 0usize { break }
             var count = 0usize
             while count < available.len() && available[count] != delimiter {

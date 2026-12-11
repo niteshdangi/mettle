@@ -239,11 +239,15 @@ extend GenericMoves {
         }
     }
 
-    fn require_exclusive_view(root: usize, span: Span): Unit throws CheckError {
-        for binding in self.locals.as_slice() {
-            if let present(origin) = generic_borrow_source(binding.value),
+    mut fn require_exclusive_view(root: usize, span: Span): Unit throws CheckError {
+        let _ = span
+        let base = self.slots.len() - self.locals.len()
+        for index in 0usize..self.locals.len() {
+            let slot = base + index
+            if self.slots[slot] { continue }
+            if let present(origin) = generic_borrow_source(self.locals[index].value),
                 self.origins[origin].contains(root) {
-                throw CheckError(CheckPhase.Feature, span, "native generic checking cannot shorten this product borrow before mutation")
+                self.slots[slot] = true
             }
         }
     }
@@ -290,8 +294,10 @@ fn merge_generic_slots(mut destination: List<bool>, read source: List<bool>): bo
 copy type RegionalEquality { pointee: TypeIdentity; region_slot: usize }
 
 type InterfaceRequirement {
+    subject: usize
     contract: interfaces.InterfaceId
     positional: List<usize>
+    concrete_positional: Map<usize, Pointee>
     equalities: Map<usize, Pointee>
     read_equalities: Map<usize, RegionalEquality>
 }
@@ -410,7 +416,10 @@ pub copy enum Binding {
     CaptureCall(FunctionId, OutcomeType, bool), UnwrapOutcome, Await(FunctionId, ProductId),
     TaggedPattern(bool, usize?), TuplePattern, OptionalPattern(usize?), OptionalCheck(NodeId, bool), OptionalUnwrap(NodeId), OptionalOr(NodeId, NodeId), OutcomeCheck(NodeId, bool), OutcomeUnwrap(NodeId), EnumCast(EnumId), LetElse, TakeLocal(usize),
     TakeOwned(bool, usize), TakeProductField(bool, usize, usize, bool),
-    Ext(u8, u8, NodeId, NodeId, NodeId), ListIndex(ProductId), ToVec(FunctionId, NodeId)
+    Ext(u8, u8, NodeId, NodeId, NodeId), ListIndex(ProductId), ToVec(FunctionId, NodeId),
+    HashWrite(FunctionId, NodeId, NodeId), MapIndex(FunctionId, NodeId, NodeId),
+    OptionalFieldCell(usize, NodeId, NodeId), ScalarMethod(u8, NodeId, NodeId, NodeId),
+    TextSplit(u8, NodeId, NodeId), TextIterNext(NodeId), SizeOfVal(u8, NodeId)
 }
 
 pub copy enum IndirectEffect { Plain, Capture, Propagate(DataType) }
@@ -1752,6 +1761,12 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                         let key = (0u8, product.index, name.as_slice().to_vec())
                         if !declarations[product.module_index].inherent_methods.contains_key(key) { throw unsupported(span) }
                     },
+                    present(ProductDemand.GenericApplyProduct(scope, callee_id, span)) => {
+                        let empty_env = Map<List<u8>, TypeIdentity>()
+                        try materialize_generic_apply_product(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut applications, scope, callee_id, span, empty_env)
+                        if !declarations[scope].product_applications.contains_key(span.begin) { throw unsupported(span) }
+                    },
                     present(_) => { panic("invalid generic body product demand") }
                 }
             }
@@ -1969,7 +1984,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         for request in take requests {
             let call = request.call
             let effect = request.effect
-            let target = intern_specialization(take request, product_states, mut declarations, mut instances, mut pending)
+            let target = try intern_specialization(take request, product_states, mut declarations, mut instances, mut pending)
             let _ = enqueued.insert((target.module_index, target.index))
             let binding = match effect {
                 SpecializedEffect.Plain => if node(source_file(sources, owner).syntax, call).kind.is(NodeKind.GenericApply) {
@@ -2016,8 +2031,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                             pending.push_back(DefinitionWork(push_fn, List<GenericArgument>()))
                         }
                     }
-                    if let present(Binding.Ext(k, fm, _, _, fi)) = expr.binding, k == 32u8 || k == 35u8 {
-                        let wf = FunctionId(fm as usize, fi.index as usize)
+                    if let present(Binding.HashWrite(wf, _, _) | Binding.MapIndex(wf, _, _)) = expr.binding {
                         if enqueued.insert((wf.module_index, wf.index)) {
                             pending.push_back(DefinitionWork(wf, List<GenericArgument>()))
                         }

@@ -2,7 +2,7 @@ import std.{ env, io, path, process }
 import std.ffi.os_str_from_text
 import std.io.Writer
 import alloc.vec.List
-import mettle_backend_llvm.OverflowChecks
+import mettle_backend_llvm.{ OptLevel, OverflowChecks }
 import mettle_foundation.{ SOURCE_BYTES, Span }
 import mettle_packages.ResolveOptions
 import mettle_pipeline.{ SourceFile, active_items, prepare_test_functions, refresh_inline_items, source_file }
@@ -18,10 +18,10 @@ pub parent copy enum BuildCommand { Build, Run, Bench }
 fn build_usage(command: BuildCommand): i32 {
     if let BuildCommand.Run = command { return invalid_arguments() }
     if let BuildCommand.Bench = command {
-        io.eprint("usage: mettle-selfhost bench INPUT [FILTER...] [--exact] [--include-ignored|--ignored] [--format human|json] [build options]\n")
+        io.eprint("usage: mettle-selfhost bench INPUT [FILTER...] [--exact] [--include-ignored|--ignored] [--jobs N] [--format human|json] [build options]\n")
         return 2
     }
-    io.eprint("usage: mettle-selfhost build INPUT -o OUTPUT [--standalone] [--target TRIPLE] [--library-dir PATH] [--emit executable|object|llvm] [--cc CXX] [--profile debug|release] [--overflow-checks on|off] [--entry NAME] [--features a,b] [--no-default-features] [--registry PATH] [--cache-dir PATH] [--locked|--offline|--frozen]\n")
+    io.eprint("usage: mettle-selfhost build INPUT -o OUTPUT [--standalone] [--target TRIPLE] [--library-dir PATH] [--emit executable|static|shared|object|llvm|ir|package] [--cc CXX] [--profile debug|release] [--overflow-checks on|off] [--entry NAME] [--features a,b] [--no-default-features] [--registry PATH] [--cache-dir PATH] [--locked|--offline|--frozen]\n")
     2
 }
 
@@ -49,7 +49,7 @@ fn execute_artifact(read program: path.Path, read args: env.ArgsOs, first: usize
     code
 }
 
-fn create_command_directory(): path.PathBuf? {
+pub parent fn create_command_directory(): path.PathBuf? {
     let root = env.temp_dir()
     match take capture create_work_directory(root.as_path(), os_str_from_text("")) {
         success(directory) => present(take directory),
@@ -61,12 +61,12 @@ fn create_command_directory(): path.PathBuf? {
     }
 }
 
-fn build_and_run(read loaded: PackageSources, checks: OverflowChecks, read clang: path.Path,
-    read args: env.ArgsOs, first: usize): i32 throws io.Error {
+fn build_and_run(read loaded: PackageSources, checks: OverflowChecks, opt: OptLevel,
+    read clang: path.Path, read args: env.ArgsOs, first: usize): i32 throws io.Error {
     let present(temporary) = take create_command_directory() else { return 1 }
     let program = temporary.join("mettle-program")
     let result = capture {
-        let code = try build_llvm(loaded, program.as_path(), checks, BuildArtifact.Executable, clang)
+        let code = try build_llvm(loaded, program.as_path(), checks, opt, BuildArtifact.Executable, clang)
         if code == 0 { try execute_artifact(program.as_path(), args, first) } else { code }
     }
     remove_work_directory(temporary.as_path())
@@ -80,7 +80,7 @@ fn prepare_benchmarks(mut loaded: PackageSources, debug_assertions: bool): List<
     let functions = match take capture prepare_test_functions(mut loaded.sources, 0usize) {
         success(entries) => take entries,
         failure(error) => {
-            let _ = try report_module_error(loaded, error.span.source as usize, error)
+            let _ = try report_module_error(loaded, error.span.source as usize, error, "")
             return none
         }
     }
@@ -114,7 +114,7 @@ fn prepare_benchmarks(mut loaded: PackageSources, debug_assertions: bool): List<
     let items = match take capture active_items(bytes.as_slice(), syntax, loaded.root_features, debug_assertions) {
         success(items) => take items,
         failure(error) => {
-            let _ = try report_module_error(loaded, 0usize, error)
+            let _ = try report_module_error(loaded, 0usize, error, "")
             return none
         }
     }
@@ -134,25 +134,25 @@ fn prepare_benchmarks(mut loaded: PackageSources, debug_assertions: bool): List<
     let end = loaded.paths[0usize].expansion.bytes.len() as u32
     loaded.paths[0usize].expansion.origins.push(Origin(cutoff, Span(0u32, end, end), none, false))
     if let failure(error) = capture refresh_inline_items(mut loaded.sources, 0usize, loaded.root_features, debug_assertions) {
-        let _ = try report_module_error(loaded, 0usize, error)
+        let _ = try report_module_error(loaded, 0usize, error, "")
         return none
     }
     if let failure(error) = take capture prepare_test_functions(mut loaded.sources, 0usize, present(cutoff as u32)) {
-        let _ = try report_module_error(loaded, error.span.source as usize, error)
+        let _ = try report_module_error(loaded, error.span.source as usize, error, "")
         return none
     }
     loaded.executable = true
     present(take entries)
 }
 
-fn build_and_bench(take sources: PackageSources, checks: OverflowChecks, read clang: path.Path,
-    debug_assertions: bool, read options: harness.BenchOptions): i32 throws io.Error {
+fn build_and_bench(take sources: PackageSources, checks: OverflowChecks, opt: OptLevel,
+    read clang: path.Path, debug_assertions: bool, read options: harness.BenchOptions): i32 throws io.Error {
     var loaded = take sources
     let present(entries) = take try prepare_benchmarks(mut loaded, debug_assertions) else { return 1 }
     let present(temporary) = take create_command_directory() else { return 1 }
     let program = temporary.join("mettle-program")
     let result = capture {
-        let code = try build_llvm(loaded, program.as_path(), checks, BuildArtifact.Executable, clang)
+        let code = try build_llvm(loaded, program.as_path(), checks, opt, BuildArtifact.Executable, clang)
         if code == 0 { try harness.run_benchmarks(entries, options, program.as_path(), temporary.as_path()) }
         else { code }
     }
@@ -176,7 +176,7 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
     var target_selected = false
     var override_checks: bool? = none
     var package = PackageFlags(none, ResolveOptions(), false)
-    var bench_options = harness.BenchOptions(List<List<u8>>(), false, false, false, false)
+    var bench_options = harness.BenchOptions(List<List<u8>>(), false, false, false, false, 1usize)
     var index = 2usize
     var first = args.len()
     while index < args.len() {
@@ -203,12 +203,13 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
             if index == args.len() { return build_usage(command) }
             let bytes = args[index].as_os_str().as_bytes()
             if bytes.is_empty() || bytes.len() > 4usize { return build_usage(command) }
-            var nonzero = false
+            var jobs = 0usize
             for digit in bytes {
                 if digit < b'0' || digit > b'9' { return build_usage(command) }
-                nonzero = nonzero || digit != b'0'
+                jobs = jobs * 10usize + (digit - b'0') as usize
             }
-            if !nonzero { return build_usage(command) }
+            if jobs == 0usize { return build_usage(command) }
+            bench_options.jobs = jobs
         } else if option.same(os_str_from_text("-o")) {
             index += 1usize
             if index == args.len() || output.is_present() || transient { return build_usage(command) }
@@ -221,9 +222,17 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
             if value.same(os_str_from_text("llvm")) { emit = present(BuildArtifact.Llvm) }
             else if value.same(os_str_from_text("object")) { emit = present(BuildArtifact.Object) }
             else if value.same(os_str_from_text("executable")) { emit = present(BuildArtifact.Executable) }
-            else {
-                io.eprint("mettle: error[feature]: native build currently supports only executable, object and LLVM IR output\n")
-                return 1
+            else if value.same(os_str_from_text("static")) || value.same(os_str_from_text("staticlib")) {
+                emit = present(BuildArtifact.StaticLibrary)
+            } else if value.same(os_str_from_text("shared")) || value.same(os_str_from_text("dylib")) ||
+                value.same(os_str_from_text("cdylib")) {
+                emit = present(BuildArtifact.SharedLibrary)
+            } else if value.same(os_str_from_text("ir")) || value.same(os_str_from_text("native-ir")) {
+                emit = present(BuildArtifact.NativeIr)
+            } else if value.same(os_str_from_text("package")) {
+                emit = present(BuildArtifact.Package)
+            } else {
+                return build_usage(command)
             }
         } else if option.same(os_str_from_text("--library-dir")) {
             index += 1usize
@@ -290,14 +299,25 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
     let debug_assertions = debug.or(!bench)
     let entry = if let present(selected) = package.entry { args[selected].as_os_str().to_str().or_panic() } else { "main" }
     package.options.include_dev = bench
-    let present(loaded) = take try load_build_input(source, entry, package.options, library_dir, debug_assertions, bench) else { return 1 }
+    let present(loaded_input) = take try load_build_input(source, entry, package.options, library_dir, debug_assertions, bench) else { return 1 }
+    let artifact = emit.or(BuildArtifact.Executable)
+    var loaded = take loaded_input
+    if !package_input(source) {
+        match artifact {
+            BuildArtifact.StaticLibrary | BuildArtifact.SharedLibrary | BuildArtifact.Package => {
+                loaded.executable = false
+            },
+            _ => {}
+        }
+    }
     let checked = if let present(value) = override_checks { value } else { debug_assertions }
     let checks = if checked { OverflowChecks.On } else { OverflowChecks.Off }
+    let opt = if debug_assertions { OptLevel.Debug } else { OptLevel.Release }
     let clang = if let present(tool) = cc { path.path_from_os_str(args[tool].as_os_str()) }
         else { path.path_from_text("clang++") }
-    if execute { return try build_and_run(loaded, checks, clang, args, first) }
-    if bench { return try build_and_bench(take loaded, checks, clang, debug_assertions, bench_options) }
+    if execute { return try build_and_run(loaded, checks, opt, clang, args, first) }
+    if bench { return try build_and_bench(take loaded, checks, opt, clang, debug_assertions, bench_options) }
     let output_index = output.or_panic()
-    try build_llvm(loaded, path.path_from_os_str(args[output_index].as_os_str()), checks,
-        emit.or(BuildArtifact.Executable), clang)
+    try build_llvm(loaded, path.path_from_os_str(args[output_index].as_os_str()), checks, opt,
+        artifact, clang)
 }

@@ -72,6 +72,7 @@ pub parent type BenchOptions {
     pub parent include_ignored: bool
     pub parent only_ignored: bool
     pub parent json: bool
+    pub parent jobs: usize
 }
 
 pub parent type BenchEntry {
@@ -124,16 +125,34 @@ type Measurement {
     samples: List<u64>
 }
 
+fn ascii_space(byte: u8): bool {
+    byte == b' ' || byte == b'\t' || byte == b'\n' || byte == 12u8 || byte == b'\r'
+}
+
 fn measurement(read bytes: [u8]): Measurement? {
     let success(text) = core.text.from_utf8(bytes) else { return none }
-    var words = text.split_ascii_whitespace()
-    let present(first) = words.next() else { return none }
-    let success(iterations) = capture core.num.parse<u64>(first) else { return none }
+    // Words are cut by index: the native compiler does not yet lower `split_ascii_whitespace`.
+    var numbers = List<u64>()
+    var cursor = 0usize
+    while cursor < bytes.len() {
+        if ascii_space(bytes[cursor]) { cursor += 1usize; continue }
+        var end = cursor
+        while end < bytes.len() && !ascii_space(bytes[end]) { end += 1usize }
+        let word = text.split_at(end).0.split_at(cursor).1
+        cursor = end
+        let success(value) = capture core.num.parse<u64>(word) else {
+            if numbers.is_empty() { return none }
+            break
+        }
+        numbers.push(value)
+    }
+    if numbers.is_empty() { return none }
+    let iterations = numbers[0usize]
     if iterations == 0u64 { return none }
     var samples = List<u64>()
-    while let present(word) = words.next() {
-        let success(sample) = capture core.num.parse<u64>(word) else { break }
+    for index in 1usize..numbers.len() {
         if samples.len() == BENCH_SAMPLES { return none }
+        let sample = numbers[index]
         samples.push(sample)
     }
     if samples.len() != BENCH_SAMPLES { return none }
@@ -181,34 +200,48 @@ fn ignore_benchmark(mut out: Writer, read entry: BenchEntry, json: bool): Unit t
     try out.write("\n")
 }
 
-fn measure_benchmark(mut out: Writer, read entry: BenchEntry, read program: path.Path,
-    read directory: path.Path, json: bool): bool throws io.Error {
-    let name = entry.name.as_text()
-    let index = entry.index
-    let filename = format(f"bench-{index}.txt")
-    let file = directory.join(filename.as_text())
+type BenchOutcome {
+    passed: bool
+    duration: u128
+    bytes: List<u8>
+    reason: String
+    iterations: u64
+    min_ns: u64
+    median_ns: u64
+    max_ns: u64
+}
+
+type PendingBench {
+    selection_pos: usize
+    file: path.PathBuf
+    started: time.Instant
+    child: process.Child
+}
+
+enum BenchExit { Running, Exited(process.ExitStatus), StartError(io.Error) }
+
+fn spawn_benchmark(read file: path.Path, read program: path.Path, index: usize): process.Child throws io.Error {
     let stream = try fs.create(file)
     let errors = try stream.try_clone()
-    let started = time.now()
-    let status = take capture {
-        var command = process.command(program.as_os_str())
-        let argument = format(f"{index}")
-        command.arg(os_str_from_text(BENCH_SELECTOR))
-        command.arg(os_str_from_text(argument.as_text()))
-        command.stdin(process.Stdio.Null)
-        command.stdout(process.Stdio.Descriptor(sys.OwnedFd.(From<fs.File>).from(take stream)))
-        command.stderr(process.Stdio.Descriptor(sys.OwnedFd.(From<fs.File>).from(take errors)))
-        try command.status()
-    }
-    let bytes = try fs.read_bytes(file)
-    let duration = started.elapsed().as_nanos()
+    var command = process.command(program.as_os_str())
+    let argument = format(f"{index}")
+    command.arg(os_str_from_text(BENCH_SELECTOR))
+    command.arg(os_str_from_text(argument.as_text()))
+    command.stdin(process.Stdio.Null)
+    command.stdout(process.Stdio.Descriptor(sys.OwnedFd.(From<fs.File>).from(take stream)))
+    command.stderr(process.Stdio.Descriptor(sys.OwnedFd.(From<fs.File>).from(take errors)))
+    try command.spawn()
+}
+
+fn summarize_benchmark(read exit_result: BenchExit, take bytes: List<u8>, duration: u128): BenchOutcome {
     let result = measurement(bytes.as_slice())
-    let reason = match read status {
-        failure(error) => {
+    let reason = match read exit_result {
+        BenchExit.Running => alloc.string.from_text("benchmark still running"),
+        BenchExit.StartError(error) => {
             let message = error.message()
             format(f"cannot start: {message}")
         },
-        success(exit) => {
+        BenchExit.Exited(exit) => {
             if let present(signal) = exit.signal() {
                 let description = signal_description(signal)
                 let text = description.as_text()
@@ -221,25 +254,54 @@ fn measure_benchmark(mut out: Writer, read entry: BenchEntry, read program: path
         }
     }
     let passed = reason.is_empty()
+    let (iterations, min_ns, median_ns, max_ns) = if passed, let present(stats) = take result {
+        (stats.iterations, stats.samples[0usize], stats.samples[BENCH_SAMPLES / 2usize], stats.samples[BENCH_SAMPLES - 1usize])
+    } else { (0u64, 0u64, 0u64, 0u64) }
+    BenchOutcome(passed, duration, take bytes, take reason, iterations, min_ns, median_ns, max_ns)
+}
+
+fn report_benchmark(mut out: Writer, read entry: BenchEntry, read outcome: BenchOutcome, json: bool): bool throws io.Error {
+    let name = entry.name.as_text()
     if json {
-        let verdict = if passed { "measured" } else { "failed" }
-        try json_benchmark(mut out, name, verdict, duration, bytes.as_slice(), reason.as_bytes())
-    } else if !passed {
-        let message = reason.as_text()
+        let verdict = if outcome.passed { "measured" } else { "failed" }
+        try json_benchmark(mut out, name, verdict, outcome.duration, outcome.bytes.as_slice(), outcome.reason.as_bytes())
+    } else if !outcome.passed {
+        let message = outcome.reason.as_text()
         try out.write(f"bench {name} ... FAILED ({message})\n")
-        try out.write_all(bytes.as_slice())
+        try out.write_all(outcome.bytes.as_slice())
     } else {
-        let stats = (take result).or_panic()
-        let iterations = stats.iterations
-        let median = rate(stats.samples[BENCH_SAMPLES / 2usize], iterations)
-        let minimum = rate(stats.samples[0usize], iterations)
-        let maximum = rate(stats.samples[BENCH_SAMPLES - 1usize], iterations)
+        let iterations = outcome.iterations
+        let median = rate(outcome.median_ns, iterations)
+        let minimum = rate(outcome.min_ns, iterations)
+        let maximum = rate(outcome.max_ns, iterations)
         let middle = median.as_text()
         let low = minimum.as_text()
         let high = maximum.as_text()
         try out.write_line(f"bench {name} ... {middle} ns/iter (median of {BENCH_SAMPLES} samples; min {low}, max {high}; {iterations} iterations per sample)")
     }
-    passed
+    outcome.passed
+}
+
+fn measure_benchmark(mut out: Writer, read entry: BenchEntry, read program: path.Path,
+    read directory: path.Path, json: bool): bool throws io.Error {
+    let index = entry.index
+    let filename = format(f"bench-{index}.txt")
+    let file = directory.join(filename.as_text())
+    let started = time.now()
+    let exit_result = match take capture {
+        var child = try spawn_benchmark(file.as_path(), program, index)
+        try child.wait()
+    } {
+        success(exit) => BenchExit.Exited(exit),
+        failure(error) => BenchExit.StartError(take error)
+    }
+    let bytes = match take capture fs.read_bytes(file) {
+        success(data) => take data,
+        failure(_) => List<u8>()
+    }
+    let duration = started.elapsed().as_nanos()
+    let outcome = summarize_benchmark(exit_result, take bytes, duration)
+    try report_benchmark(mut out, entry, outcome, json)
 }
 
 pub parent fn run_benchmarks(read entries: List<BenchEntry>, read options: BenchOptions,
@@ -271,14 +333,77 @@ pub parent fn run_benchmarks(read entries: List<BenchEntry>, read options: Bench
     try out.flush()
     var measured = 0usize
     var failed = 0usize
-    for index in selected.as_slice() {
-        let entry = read entries[index]
-        if entry.ignored && !options.include_ignored && !options.only_ignored {
-            if options.json { try ignore_benchmark(mut out, entry, true) }
-        } else if try measure_benchmark(mut out, entry, program, directory, options.json) {
-            measured += 1usize
-        } else { failed += 1usize }
-        try out.flush()
+    if options.jobs <= 1usize {
+        for index in selected.as_slice() {
+            let entry = read entries[index]
+            if entry.ignored && !options.include_ignored && !options.only_ignored {
+                if options.json { try ignore_benchmark(mut out, entry, true) }
+            } else if try measure_benchmark(mut out, entry, program, directory, options.json) {
+                measured += 1usize
+            } else { failed += 1usize }
+            try out.flush()
+        }
+    } else {
+        var results = List<BenchOutcome?>()
+        for _ in 0usize..selected.len() { results.push(none) }
+        var active = List<PendingBench>()
+        var next_pos = 0usize
+        while next_pos < selected.len() || !active.is_empty() {
+            while active.len() < options.jobs && next_pos < selected.len() {
+                let pos = next_pos
+                next_pos += 1usize
+                let entry = read entries[selected[pos]]
+                if entry.ignored && !options.include_ignored && !options.only_ignored { continue }
+                let index = entry.index
+                let filename = format(f"bench-{index}.txt")
+                let file = directory.join(filename.as_text())
+                let started = time.now()
+                match take capture spawn_benchmark(file.as_path(), program, index) {
+                    success(child) => active.push(PendingBench(pos, take file, started, take child)),
+                    failure(error) => {
+                        let outcome = summarize_benchmark(BenchExit.StartError(take error), List<u8>(), started.elapsed().as_nanos())
+                        let _ = core.mem.replace(mut results[pos], present(take outcome))
+                    }
+                }
+            }
+            var progressed = false
+            var i = 0usize
+            while i < active.len() {
+                let status = match take capture active[i].child.try_wait() {
+                    success(present(exit)) => BenchExit.Exited(exit),
+                    success(none) => BenchExit.Running,
+                    failure(error) => BenchExit.StartError(take error)
+                }
+                if let BenchExit.Running = status {
+                    i += 1usize
+                } else {
+                    let item = active.remove(i)
+                    let duration = item.started.elapsed().as_nanos()
+                    let bytes = match take capture fs.read_bytes(item.file.as_path()) {
+                        success(data) => take data,
+                        failure(_) => List<u8>()
+                    }
+                    let outcome = summarize_benchmark(status, take bytes, duration)
+                    let _ = core.mem.replace(mut results[item.selection_pos], present(take outcome))
+                    progressed = true
+                }
+            }
+            if !progressed && !active.is_empty() {
+                time.sleep(time.from_millis(5u64))
+            }
+        }
+        for pos in 0usize..selected.len() {
+            let entry = read entries[selected[pos]]
+            if entry.ignored && !options.include_ignored && !options.only_ignored {
+                if options.json { try ignore_benchmark(mut out, entry, true) }
+            } else {
+                let present(outcome) = core.mem.replace(mut results[pos], none) else { continue }
+                if try report_benchmark(mut out, entry, outcome, options.json) {
+                    measured += 1usize
+                } else { failed += 1usize }
+            }
+            try out.flush()
+        }
     }
     if options.json {
         try out.write(f"{{\"event\":\"summary\",\"measured\":{measured},\"failed\":{failed},\"ignored\":{ignored},\"filtered\":{filtered}}}\n")

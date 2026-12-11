@@ -205,6 +205,7 @@ pub enum Operation {
     StoreOptionalField(ProductId, usize, usize, usize?), BorrowOptionalField(ProductId, usize, usize),
     DropOptionalField(ProductId, usize, usize),
     ProjectStorage(ProductId, usize, usize), LoadField(ProductId, usize, usize), ProjectByteTail(ProductId, usize),
+    ProjectOptionalField(ProductId, ProductId, usize, usize),
     ByteFromRef(usize), ByteTransmute(ProductId, usize), ByteReborrow(ProductId, usize),
     Arithmetic(Arithmetic, Scalar, usize, usize),
     Float(Scalar, u64), Negate(Scalar, usize),
@@ -382,6 +383,13 @@ pub fn is_owned(read program: Program, value: DataType): bool {
 }
 
 pub fn verify(take program: Program): VerifiedProgram throws InvalidIr {
-    try verification.check_program(program)
+    var issues = List<InvalidIr>()
+    try verification.check_program(program, mut issues)
+    VerifiedProgram(take program)
+}
+
+// Like `verify`, but every invalid function is listed in `issues`.
+pub fn verify_collecting(take program: Program, mut issues: List<InvalidIr>): VerifiedProgram throws InvalidIr {
+    try verification.check_program(program, mut issues)
     VerifiedProgram(take program)
 }

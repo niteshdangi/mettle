@@ -556,8 +556,11 @@ internal fn require_cell_result_source(read parsed: Parsed, read body: Body, id:
 internal fn require_byte_result_source<region r>(read context: Context<region r>, read body: Body, id: NodeId,
     source: usize?): Unit throws CheckError {
     let parsed = read context.source.syntax
-    let from_self = source.is_none()
-    let expected = source.or(0usize)
+    let resolved_source = if source.is_present() { source } else {
+        context.declarations[context.owner.module_index].functions[context.owner.index].result.region_parameter()
+    }
+    let from_self = resolved_source.is_none()
+    let expected = resolved_source.or(0usize)
     var cursor = id
     loop {
         let item = node(parsed, cursor)

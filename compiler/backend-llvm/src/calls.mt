@@ -3,7 +3,7 @@ import alloc.vec.List
 import mettle_foundation.Span
 import mettle_ir.{ ArrayArgument, Block, Function, FunctionId, Program }
 import mettle_types.{ DataType, ProductId, Scalar }
-import super.{ CallerArguments, EmitError, append_data_type, append_format, append_function_result_type, append_native_parameters, append_product_to_fat_ptr, append_product_type, append_result_slot, append_result_type, append_value, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_to_fat_ptr_kind, slot_data_type, underlying_place_value, value_at }
+import super.{ CallerArguments, EmitError, append_data_type, append_format, append_function_result_type, append_native_parameters, append_product_to_fat_ptr, append_product_type, append_result_slot, append_result_type, append_value, check_product_to_fat_ptr, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_to_fat_ptr_kind, slot_data_type, underlying_place_value, value_at }
 
 fn c_extension(scalar: Scalar): read Text from static {
     let width = scalar.integer_width()
@@ -116,7 +116,7 @@ pub parent fn append_call<region r>(mut out: String, read program: Program, read
     base: usize, target: FunctionId, read arguments: List<usize>, result_index: usize?, span: Span,
     tracking: bool, mut callers: CallerArguments<region r>, read arrays: List<ArrayArgument> = List<ArrayArgument>(),
     read variadic: List<DataType> = List<DataType>()): Unit throws EmitError {
-    let present(callee) = lookup_function(program, target) else { return }
+    let present(callee) = lookup_function(program, target) else { throw EmitError.InvalidIr(span) }
     let call_index = if let present(index) = result_index { index } else { base + block.instructions.len() }
     for array in arrays.as_slice() {
         let position = array.position
@@ -162,7 +162,7 @@ pub parent fn append_call<region r>(mut out: String, read program: Program, read
                 append_format(mut out, f", ptr %call.spill.{block_id}.{call_index}.{position}\n")
                 deref_positions.push(3u8)
             }
-        } else if let present(conv) = product_to_fat_ptr_kind(program, caller, block, parameter, slot) {
+        } else if let present(conv) = try check_product_to_fat_ptr(program, caller, block, parameter, slot, span) {
             var tag = new()
             append_format(mut tag, f"call.fat.{block_id}.{call_index}.{position}")
             append_product_to_fat_ptr(mut out, program, conv, value_at(block, block_id, base, slot), tag.as_text())
@@ -238,7 +238,7 @@ pub parent fn append_call<region r>(mut out: String, read program: Program, read
             else if deref_positions[position] == 4u8 { append_format(mut out, f"%call.fat.{block_id}.{call_index}.{position}") }
             else { append_value(mut out, value_at(block, block_id, base, slot)) }
         }
-        else { out.push_str("zeroinitializer") }
+        else { throw EmitError.InvalidIr(span) }
     }
     for position in 0usize..variadic.len() {
         if !first_argument { out.push_str(", ") }
@@ -251,7 +251,7 @@ pub parent fn append_call<region r>(mut out: String, read program: Program, read
             out.push_str(" ")
             if argument_index + position < arguments.len() {
                 append_value(mut out, value_at(block, block_id, base, arguments[argument_index + position]))
-            } else { out.push_str("zeroinitializer") }
+            } else { throw EmitError.InvalidIr(span) }
         }
     }
     if callee.track_caller {
@@ -264,7 +264,7 @@ pub parent fn append_call<region r>(mut out: String, read program: Program, read
 
 pub parent fn append_indirect_call(mut out: String, read program: Program, read caller: Function, read block: Block, block_id: usize,
     base: usize, target: usize, id: usize, read arguments: List<usize>, result_index: usize?): Unit {
-    if id >= program.callables.len() { return }
+    if id >= program.callables.len() { core.panic.panic("missing callable contract in indirect call") }
     let contract = read program.callables[id]
     let result = if let present(o) = contract.outcome { DataType.Outcome(o) } else { DataType.Scalar(contract.result) }
     let error = if let present(payload) = contract.error { present(payload.value_type()) } else { none }
@@ -331,7 +331,7 @@ pub parent fn append_indirect_call(mut out: String, read program: Program, read 
             else if deref_positions[position] == 4u8 { append_format(mut out, f"%icall.fat.{block_id}.{call_index}.{position}") }
             else { append_value(mut out, value_at(block, block_id, base, slot)) }
         }
-        else { out.push_str("zeroinitializer") }
+        else { core.panic.panic("missing argument in indirect call") }
     }
     out.push_str(")\n")
 }

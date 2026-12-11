@@ -243,7 +243,7 @@ fn read_backing(read program: Program, read block: Block, read values: List<Data
                 if let DataType.ProductPlace(_) = values[cursor] { return SliceBacking.Parameter(index) }
                 break
             },
-            Operation.ProjectStorage(_, _, base) | Operation.ProjectByteTail(_, base) | Operation.TextBytes(base) => {
+            Operation.ProjectStorage(_, _, base) | Operation.ProjectOptionalField(_, _, _, base) | Operation.ProjectByteTail(_, base) | Operation.TextBytes(base) => {
                 if base >= cursor { break }
                 cursor = base
             },
@@ -472,50 +472,154 @@ pub parent fn cell_result_source(read function: Function): usize? {
     if result.is(payload) { present(source) } else { none }
 }
 
-fn verify_ext_op(read values: List<DataType>, ext: ExtOp, span: Span): DataType throws InvalidIr {
+fn is_pointer_like(read program: Program, ty: DataType): bool {
+    match ty {
+        DataType.Pointer(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => true,
+        DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) | DataType.ReadEnumPlace(_) => true,
+        DataType.RawOptionalCell(_) | DataType.ReadOptionalCell(_) | DataType.ReadAtomicPointer(_) | DataType.Callable(_) => true,
+        DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => !has_byte_tail(program, id),
+        _ => false
+    }
+}
+
+// Enum and optional fields reach read/replace ops as loaded field values; the backend
+// addresses them in place, as it did before the stricter pointer checks.
+fn is_enum_place_value(ty: DataType): bool {
+    match ty {
+        DataType.Enumeration(_) | DataType.Optional(_) => true,
+        _ => false
+    }
+}
+
+fn is_fat_ptr_like(read program: Program, ty: DataType): bool {
+    match ty {
+        DataType.StaticBytes | DataType.BorrowedBytes | DataType.MutableBytes(_) => true,
+        DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.BorrowedProducts(_) => true,
+        DataType.StaticText | DataType.BorrowedText | DataType.NamedText(_) => true,
+        DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) => true,
+        DataType.Product(id) | DataType.RegionProduct(id, _) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => has_byte_tail(program, id),
+        _ => false
+    }
+}
+
+fn is_borrow_owned_slot(read block: Block, slot: usize): bool {
+    let params = block.parameters.len()
+    var cursor = slot
+    while cursor >= params {
+        let instr = cursor - params
+        if instr >= block.instructions.len() { return false }
+        match read block.instructions[instr].operation {
+            Operation.BorrowOwned(_, _) => { return true },
+            Operation.Ext(ext) => {
+                if ext.kind == 3u8 && ext.a < cursor { cursor = ext.a }
+                else { return false }
+            },
+            _ => { return false }
+        }
+    }
+    false
+}
+
+fn verify_ext_decoded_type(read program: Program, ty: DataType, span: Span): Unit throws InvalidIr {
+    match ty {
+        DataType.Product(id) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) | DataType.BorrowedProducts(id) | DataType.RawOptionalCell(id) | DataType.ReadOptionalCell(id) | DataType.RegionProduct(id, _) | DataType.ExclusiveByteDescriptor(id, _) | DataType.ReadByteProduct(id) => {
+            if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, span) }
+        },
+        DataType.RawBytePointer(present(id)) => {
+            if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, span) }
+        },
+        DataType.Enumeration(id) | DataType.ReadEnumPlace(id) => {
+            if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, span) }
+        },
+        DataType.Pointer(pointer) => try verify_thin_pointer(program, pointer, span),
+        DataType.Optional(payload) => try verify_payload(program, payload, span, true),
+        DataType.TrackedSlice(SliceElement.Product(id), _) => {
+            if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, span) }
+        },
+        DataType.TrackedSlice(SliceElement.Enumeration(id), _) => {
+            if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, span) }
+        },
+        DataType.TrackedSlice(SliceElement.Optional(payload), _) => try verify_payload(program, payload, span, true),
+        DataType.Callable(id) => try verify_callable(program, id, span),
+        _ => {}
+    }
+}
+
+fn verify_ext_op(read program: Program, read block: Block, read values: List<DataType>, ext: ExtOp, span: Span): DataType throws InvalidIr {
     let k = ext.kind
     if k == 25u8 {
         if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
-        return ext.decode_type()
+        if !is_fat_ptr_like(program, values[ext.a]) && !is_pointer_like(program, values[ext.a]) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        let result = ext.decode_type()
+        try verify_ext_decoded_type(program, result, span)
+        return result
     }
     if k == 0u8 {
         if ext.a >= values.len() || !values[ext.a].is_scalar(Scalar.Usize) { throw InvalidIr(Violation.Operand, span) }
-        return ext.decode_type()
+        let result = ext.decode_type()
+        try verify_ext_decoded_type(program, result, span)
+        return result
     }
     if k == 1u8 {
-        if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        if ext.a >= values.len() || !is_pointer_like(program, values[ext.a]) { throw InvalidIr(Violation.Operand, span) }
         return DataType.Scalar(Scalar.Usize)
     }
     if k == 2u8 {
-        if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        if ext.a >= values.len() || !is_pointer_like(program, values[ext.a]) { throw InvalidIr(Violation.Operand, span) }
         return DataType.Scalar(Scalar.Bool)
     }
     if k == 3u8 {
         if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
-        return ext.decode_type()
+        let result = ext.decode_type()
+        try verify_ext_decoded_type(program, result, span)
+        return result
     }
     if k == 4u8 {
-        if ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        if ext.flags > 1u8 || ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        if !is_pointer_like(program, values[ext.a]) { throw InvalidIr(Violation.Operand, span) }
         let present(sc) = values[ext.b].scalar() else { throw InvalidIr(Violation.Operand, span) }
         if sc.integer_width() == 0u32 { throw InvalidIr(Violation.Operand, span) }
+        try verify_ext_decoded_type(program, ext.decode_type(), span)
         return values[ext.a]
     }
     if k == 5u8 {
-        if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
-        return ext.decode_type()
+        if ext.flags > 1u8 || ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        let result = ext.decode_type()
+        try verify_ext_decoded_type(program, result, span)
+        let actual = values[ext.a]
+        let ok = is_pointer_like(program, actual) || is_enum_place_value(actual) || is_borrow_owned_slot(block, ext.a) ||
+            (is_fat_ptr_like(program, actual) && is_fat_ptr_like(program, result))
+        if !ok { throw InvalidIr(Violation.Operand, span) }
+        return result
     }
     if k == 6u8 {
-        if ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        if ext.a >= values.len() || ext.b >= values.len() ||
+            !(is_pointer_like(program, values[ext.a]) || is_enum_place_value(values[ext.a])) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        try verify_ext_decoded_type(program, ext.decode_type(), span)
         return DataType.Scalar(Scalar.Unit)
     }
     if k == 7u8 {
-        if ext.a >= values.len() || ext.b >= values.len() || ext.c >= values.len() ||
-            !values[ext.c].is_scalar(Scalar.Usize) { throw InvalidIr(Violation.Operand, span) }
+        if ext.flags > 2u8 || ext.a >= values.len() || ext.b >= values.len() || ext.c >= values.len() ||
+            !values[ext.c].is_scalar(Scalar.Usize) || !is_pointer_like(program, values[ext.a]) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        if ext.flags == 2u8 {
+            if !values[ext.b].is_scalar(Scalar.U8) { throw InvalidIr(Violation.Operand, span) }
+        } else if !is_pointer_like(program, values[ext.b]) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        try verify_ext_decoded_type(program, ext.decode_type(), span)
         return DataType.Scalar(Scalar.Unit)
     }
     if k == 8u8 {
-        if ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        if ext.flags > 1u8 || ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        if !is_pointer_like(program, values[ext.a]) { throw InvalidIr(Violation.Operand, span) }
         let result = ext.decode_type()
+        try verify_ext_decoded_type(program, result, span)
         if ext.flags == 1u8 {
             if let DataType.ByteSlicePointer(_) = result,
                 let DataType.Pointer(pointer) = values[ext.a], pointer.is_scalar_pointee(Scalar.U8),
@@ -527,54 +631,82 @@ fn verify_ext_op(read values: List<DataType>, ext: ExtOp, span: Span): DataType 
         return result
     }
     if k >= 9u8 && k <= 11u8 {
-        if ext.a >= values.len() || ext.b >= values.len() ||
+        if ext.a >= values.len() || ext.b >= values.len() || ext.scalar.integer_width() == 0u32 ||
             !values[ext.a].is(DataType.Scalar(ext.scalar)) || !values[ext.b].is(DataType.Scalar(ext.scalar)) {
             throw InvalidIr(Violation.Operand, span)
         }
         return DataType.Optional(CopyPayload.Scalar(ext.scalar))
     }
     if k >= 12u8 && k <= 14u8 {
-        if ext.a >= values.len() || ext.b >= values.len() ||
+        if ext.a >= values.len() || ext.b >= values.len() || ext.scalar.integer_width() == 0u32 ||
             !values[ext.a].is(DataType.Scalar(ext.scalar)) || !values[ext.b].is(DataType.Scalar(ext.scalar)) {
             throw InvalidIr(Violation.Operand, span)
         }
         return DataType.Scalar(ext.scalar)
     }
     if k == 15u8 {
-        if ext.a >= values.len() || !values[ext.a].is(DataType.Scalar(ext.scalar)) {
+        if ext.a >= values.len() || ext.scalar.integer_width() == 0u32 || !values[ext.a].is(DataType.Scalar(ext.scalar)) {
             throw InvalidIr(Violation.Operand, span)
         }
         return DataType.Scalar(if ext.flags == 0u8 || ext.flags == 1u8 { Scalar.U32 } else { ext.scalar })
     }
     if k == 16u8 {
-        if ext.a >= values.len() || ext.b >= values.len() ||
+        if ext.a >= values.len() || ext.b >= values.len() || ext.scalar.integer_width() == 0u32 ||
             !values[ext.a].is(DataType.Scalar(ext.scalar)) || !values[ext.b].is(DataType.Scalar(Scalar.U32)) {
             throw InvalidIr(Violation.Operand, span)
         }
         return DataType.Scalar(ext.scalar)
     }
     if k == 17u8 {
-        if ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        let prod_id = ProductId(ext.mod_idx, ext.type_idx)
+        let present(item) = nominal_product(program, prod_id) else { throw InvalidIr(Violation.Product, span) }
+        if ext.a >= values.len() || ext.b >= values.len() || ext.c >= item.fields.len() ||
+            !is_pointer_like(program, values[ext.a]) {
+            throw InvalidIr(Violation.Operand, span)
+        }
         return DataType.Scalar(Scalar.Unit)
     }
     if k == 19u8 {
-        if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        if ext.a >= values.len() || !is_pointer_like(program, values[ext.a]) { throw InvalidIr(Violation.Operand, span) }
+        try verify_ext_decoded_type(program, ext.decode_type(), span)
         return DataType.Scalar(Scalar.Unit)
     }
     if k == 20u8 {
-        if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
-        return DataType.RawOptionalCell(ProductId(ext.mod_idx, ext.type_idx))
+        let payload = ProductId(ext.mod_idx, ext.type_idx)
+        let owner = ProductId(ext.b, ext.c)
+        let present(owner_item) = nominal_product(program, owner) else { throw InvalidIr(Violation.Product, span) }
+        if nominal_product(program, payload).is_none() { throw InvalidIr(Violation.Product, span) }
+        if ext.a >= values.len() || !is_pointer_like(program, values[ext.a]) ||
+            (ext.flags as usize) >= owner_item.fields.len() {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        return DataType.RawOptionalCell(payload)
     }
     if k == 21u8 {
-        if ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
-        return if ext.flags == 1u8 { DataType.RawOptionalCell(ProductId(ext.mod_idx, ext.type_idx)) }
-            else { DataType.ReadProductPlace(ProductId(ext.mod_idx, ext.type_idx)) }
+        let elem_prod = ProductId(ext.mod_idx, ext.type_idx)
+        if nominal_product(program, elem_prod).is_none() { throw InvalidIr(Violation.Product, span) }
+        if ext.flags > 1u8 || ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        if !is_fat_ptr_like(program, values[ext.a]) && !is_pointer_like(program, values[ext.a]) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        let present(sc) = values[ext.b].scalar() else { throw InvalidIr(Violation.Operand, span) }
+        if sc.integer_width() == 0u32 { throw InvalidIr(Violation.Operand, span) }
+        return if ext.flags == 1u8 { DataType.RawOptionalCell(elem_prod) }
+            else { DataType.ReadProductPlace(elem_prod) }
     }
     if k == 22u8 {
         if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        let present(src) = values[ext.a].scalar() else { throw InvalidIr(Violation.Operand, span) }
+        if !src.has_scalar_storage() || !ext.scalar.has_scalar_storage() ||
+            src.hosted_layout().size != ext.scalar.hosted_layout().size {
+            throw InvalidIr(Violation.Operand, span)
+        }
         return DataType.Scalar(ext.scalar)
     }
     if k == 23u8 {
+        if lookup(program, FunctionId(ext.mod_idx, ext.type_idx)).is_none() {
+            throw InvalidIr(Violation.CallTarget, span)
+        }
         return DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
     }
     if k == 24u8 {
@@ -582,11 +714,25 @@ fn verify_ext_op(read values: List<DataType>, ext: ExtOp, span: Span): DataType 
         return DataType.Scalar(Scalar.Unit)
     }
     if k == 26u8 {
-        if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        if ext.flags > 1u8 || ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
         if ext.flags == 1u8 {
-            return DataType.Optional(CopyPayload.ReadEnumeration(EnumId(ext.mod_idx, ext.type_idx)))
+            let dst = EnumId(ext.mod_idx, ext.type_idx)
+            let src = EnumId(ext.b, ext.c)
+            if enumeration(program, dst).is_none() || enumeration(program, src).is_none() {
+                throw InvalidIr(Violation.Enumeration, span)
+            }
+            if !is_pointer_like(program, values[ext.a]) && !is_borrow_owned_slot(block, ext.a) {
+                throw InvalidIr(Violation.Operand, span)
+            }
+            return DataType.Optional(CopyPayload.ReadEnumeration(dst))
         }
-        return DataType.Optional(CopyPayload.ReadProduct(ProductId(ext.mod_idx, ext.type_idx)))
+        let dst = ProductId(ext.mod_idx, ext.type_idx)
+        let src = ProductId(ext.b, ext.c)
+        if nominal_product(program, dst).is_none() || nominal_product(program, src).is_none() {
+            throw InvalidIr(Violation.Product, span)
+        }
+        if !is_pointer_like(program, values[ext.a]) { throw InvalidIr(Violation.Operand, span) }
+        return DataType.Optional(CopyPayload.ReadProduct(dst))
     }
     throw InvalidIr(Violation.Operand, span)
 }
@@ -1201,6 +1347,14 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 let present(place) = result else { throw InvalidIr(Violation.Operand, span) }
                 place
             },
+            Operation.ProjectOptionalField(payload_prod, owner_prod, member, base) => {
+                let present(owner_item) = nominal_product(program, owner_prod) else { throw InvalidIr(Violation.Product, span) }
+                if nominal_product(program, payload_prod).is_none() { throw InvalidIr(Violation.Product, span) }
+                if base >= values.len() || member >= owner_item.fields.len() || !is_pointer_like(program, values[base]) {
+                    throw InvalidIr(Violation.Operand, span)
+                }
+                DataType.RawOptionalCell(payload_prod)
+            },
             Operation.LoadField(id, member, operand) => {
                 let present(item) = nominal_product(program, id) else { throw InvalidIr(Violation.Product, span) }
                 if operand >= values.len() || member >= item.fields.len() { throw InvalidIr(Violation.Operand, span) }
@@ -1310,7 +1464,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 if !scalar.has_scalar_storage() || !pointer.is_scalar_pointee(scalar) { throw InvalidIr(Violation.Operand, span) }
                 DataType.Scalar(scalar)
             },
-            Operation.Ext(ext) => try verify_ext_op(values, ext, span),
+            Operation.Ext(ext) => try verify_ext_op(program, block, values, ext, span),
             Operation.Compare(_, scalar, left, right) => {
                 if left >= values.len() || right >= values.len() ||
                     !values[left].is(DataType.Scalar(scalar)) || !values[right].is(DataType.Scalar(scalar)) {
@@ -1915,7 +2069,7 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
     if ownership || enum_places || !function.owned.is_empty() { try verify_owned_flow(program, function) }
 }
 
-pub parent fn check_program(read program: Program): Unit throws InvalidIr {
+pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>): Unit throws InvalidIr {
     for item in program.statics.as_slice() {
         let valid = match item.initializer {
             mettle_types.StaticInitializer.Scalar(scalar, bits) =>
@@ -2066,7 +2220,12 @@ pub parent fn check_program(read program: Program): Unit throws InvalidIr {
                 let _ = symbols.insert(name.to_vec(), FunctionId(module_index, index))
                 if function.blocks.is_empty() { continue }
             } else if function.blocks.is_empty() && module_index > 0usize { continue }
-            try verify_function(program, layouts, FunctionId(module_index, index), function, ownership)
+            // Keep going after a bad function so one run reports every one.
+            match capture verify_function(program, layouts, FunctionId(module_index, index), function, ownership) {
+                success(_) => {},
+                failure(issue) => issues.push(issue)
+            }
         }
     }
+    if !issues.is_empty() { throw issues[0usize] }
 }

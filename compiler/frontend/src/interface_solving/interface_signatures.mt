@@ -51,6 +51,9 @@ internal fn resolve_superinterfaces(read sources: List<SourceModule>, mut declar
                     if applied {
                         let list = node(parsed, child(parsed, bound, 1u32))
                         for position in list.children.begin..list.children.end {
+                            let raw = node(parsed, parsed.children[position as usize])
+                            if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+                            if raw.kind.is(NodeKind.TypeArgument) && raw.children.end - raw.children.begin == 2u32 { continue }
                             let value = try generic_type_argument(parsed, parsed.children[position as usize])
                             if !value.kind.is(NodeKind.TypeName) || value.children.end - value.children.begin != 1u32 {
                                 concrete_parent = true
@@ -71,7 +74,10 @@ internal fn resolve_superinterfaces(read sources: List<SourceModule>, mut declar
                     for position in 0usize..arguments.len() {
                         if parent_table.accepts_unsized_argument(parent.index, position) { continue }
                         let slot = arguments[position]
-                        if slot == self_slot { throw unsupported(bound.span) }
+                        if slot == self_slot {
+                            if !sized { throw unsupported(bound.span) }
+                            continue
+                        }
                         if table.accepts_unsized_argument(index, slot) {
                             throw CheckError(CheckPhase.Type, bound.span, "interface type argument must be sized")
                         }

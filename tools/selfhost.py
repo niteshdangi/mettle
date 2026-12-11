@@ -1,6 +1,7 @@
 """Build and test individual stages of the Mettle compiler on Linux x86-64."""
 
 import argparse
+import filecmp
 import json
 import os
 import subprocess
@@ -59,6 +60,15 @@ def run(args):
         return build(seed, driver, stage1)
     if args.command == "stage2":
         return build(executable(stage1), driver, output / "stage2" / "mettle")
+    if args.command == "stage3":
+        stage2 = executable(output / "stage2" / "mettle")
+        stage3 = output / "stage3" / "mettle"
+        if status := build(stage2, driver, stage3):
+            return status
+        if not filecmp.cmp(stage2, stage3, shallow=False):
+            raise RuntimeError(f"stage2 and stage3 differ: {stage2} {stage3}")
+        print("selfhost: stage2 and stage3 are identical")
+        return 0
 
     probes = ROOT / "tests" / "selfhost"
     report = output / "parity"
@@ -87,6 +97,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("stage1", help="build the Mettle compiler with the C++ seed")
     commands.add_parser("stage2", help="build the Mettle compiler with an existing stage1")
+    commands.add_parser("stage3", help="rebuild with an existing stage2 and require identical bytes")
     parity = commands.add_parser("parity", help="run a native lexer, parser, or Unicode suite")
     parity.add_argument("suite", choices=("lexer", "parser", "unicode"))
     parity.add_argument("--filter", help="select lexer/parser cases by regex")

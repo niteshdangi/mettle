@@ -2,15 +2,17 @@ import std.{ env, fs, io, path, process, sys }
 import std.ffi.{ OsStr, os_str_from_text }
 import std.io.Writer
 import std.macros.format
+import alloc.string.new
 import alloc.vec.List
-import mettle_backend_llvm.{ CallerSite, LinkError, OverflowChecks, caller_spans, compile_object, emit_ir, link_executable }
+import mettle_backend_llvm.{ CallerSite, LinkError, OptLevel, OverflowChecks, caller_spans, compile_object, compile_shared_library, compile_static_library, emit_ir, link_executable }
 import mettle_foundation.Span
 import mettle_pipeline.{ compile_modules, source_file }
 import mettle_syntax.macros.Origin
+import super.native_ir.format_native_ir
 import super.report_compile_error
 import super.sources.{ PackageSources, regular_source }
 
-pub parent copy enum BuildArtifact { Llvm, Object, Executable }
+pub parent copy enum BuildArtifact { Llvm, Object, Executable, StaticLibrary, SharedLibrary, NativeIr, Package }
 
 fn find_clang(read clang: path.Path): path.PathBuf throws io.Error {
     let parent = clang.parent()
@@ -27,10 +29,12 @@ fn find_clang(read clang: path.Path): path.PathBuf throws io.Error {
 }
 
 fn report_tool_error(take error: LinkError, artifact: BuildArtifact): Unit {
-    let object = if let BuildArtifact.Object = artifact { true } else { false }
-    let phase = if object { "backend" } else { "link" }
-    let output = if object { "emit native object" } else { "link native executable" }
-    let tool = if object { "object compiler" } else { "linker" }
+    let (phase, output, tool) = match artifact {
+        BuildArtifact.Object | BuildArtifact.Package => ("backend", "emit native object", "object compiler"),
+        BuildArtifact.StaticLibrary => ("link", "emit static library", "archiver"),
+        BuildArtifact.SharedLibrary => ("link", "emit shared library", "linker"),
+        _ => ("link", "link native executable", "linker")
+    }
     match take error {
         LinkError.UnsupportedHost => io.eprint(f"mettle: error[feature]: cannot {output} outside a Linux x86-64 host\n"),
         LinkError.Io(error) => {
@@ -51,8 +55,53 @@ fn runtime_archive(): path.PathBuf throws io.Error {
     executable.parent().or_panic().join("libmettle_runtime.a")
 }
 
+fn push_u32_le(mut out: List<u8>, value: usize): Unit {
+    let v = value as u32
+    out.push((v & 255u32) as u8)
+    out.push(((v >> 8u32) & 255u32) as u8)
+    out.push(((v >> 16u32) & 255u32) as u8)
+    out.push(((v >> 24u32) & 255u32) as u8)
+}
+
+fn push_section(mut out: List<u8>, read bytes: [u8]): Unit {
+    push_u32_le(mut out, bytes.len())
+    out.extend_from_slice(bytes)
+}
+
+fn write_package_archive(read destination: path.Path, read loaded: PackageSources,
+    read native_ir: [u8], read object_bytes: [u8]): Unit throws io.Error {
+    var out = List<u8>()
+    push_section(mut out, "mettle-pkg-1".as_bytes())
+    var source_count = 0usize
+    for item in loaded.paths.as_slice() {
+        if !item.source.as_os_str().is_empty() { source_count += 1usize }
+    }
+    push_u32_le(mut out, source_count)
+    for item in loaded.paths.as_slice() {
+        if !item.source.as_os_str().is_empty() {
+            push_section(mut out, item.source.as_os_str().as_bytes())
+        }
+    }
+    push_section(mut out, native_ir)
+    push_section(mut out, object_bytes)
+    var handle = try fs.create_new(destination)
+    try handle.write_all(out.as_slice())
+    try handle.sync_all()
+}
+
 fn stage_artifact(read temporary: path.Path, read output: path.Path, read bytes: [u8],
+    read native_ir: [u8], read loaded: PackageSources, opt: OptLevel,
     artifact: BuildArtifact, read clang: path.Path): bool throws io.Error {
+    if let BuildArtifact.NativeIr = artifact {
+        let staged = temporary.join("module.ir")
+        {
+            var handle = try fs.create_new(staged)
+            try handle.write_all(bytes)
+            try handle.sync_all()
+        }
+        try fs.rename(staged, output)
+        return true
+    }
     let ir = temporary.join("module.ll")
     {
         var handle = try fs.create_new(ir)
@@ -78,11 +127,32 @@ fn stage_artifact(read temporary: path.Path, read output: path.Path, read bytes:
             return false
         }
     }
-    let built = if let BuildArtifact.Object = artifact {
-        capture compile_object(tool.as_path(), ir.as_path(), program.as_path())
-    } else {
-        let runtime = try runtime_archive()
-        capture link_executable(tool.as_path(), ir.as_path(), program.as_path(), runtime.as_path())
+    if let BuildArtifact.Package = artifact {
+        let obj = temporary.join("package.o")
+        let built = capture compile_object(tool.as_path(), ir.as_path(), obj.as_path(), opt)
+        match take built {
+            success(_) => {},
+            failure(error) => {
+                report_tool_error(take error, artifact)
+                return false
+            }
+        }
+        let object_bytes = try fs.read_bytes(obj)
+        try write_package_archive(program.as_path(), loaded, native_ir, object_bytes.as_slice())
+        try fs.rename(program, output)
+        return true
+    }
+    let built = match artifact {
+        BuildArtifact.Object => capture compile_object(tool.as_path(), ir.as_path(), program.as_path(), opt),
+        BuildArtifact.StaticLibrary => capture compile_static_library(tool.as_path(), ir.as_path(), program.as_path(), opt),
+        BuildArtifact.SharedLibrary => {
+            let runtime = try runtime_archive()
+            capture compile_shared_library(tool.as_path(), ir.as_path(), program.as_path(), runtime.as_path(), opt)
+        },
+        _ => {
+            let runtime = try runtime_archive()
+            capture link_executable(tool.as_path(), ir.as_path(), program.as_path(), runtime.as_path(), opt)
+        }
     }
     match take built {
         success(_) => {},
@@ -125,7 +195,8 @@ pub parent fn remove_work_directory(read directory: path.Path): Unit {
     }
 }
 
-fn publish_artifact(read output: path.Path, read bytes: [u8], artifact: BuildArtifact,
+fn publish_artifact(read output: path.Path, read bytes: [u8], read native_ir: [u8],
+    read loaded: PackageSources, opt: OptLevel, artifact: BuildArtifact,
     read clang: path.Path): i32 throws io.Error {
     let present(filename) = output.file_name() else {
         io.eprint("mettle: error[io]: build output must be a file path\n")
@@ -134,7 +205,7 @@ fn publish_artifact(read output: path.Path, read bytes: [u8], artifact: BuildArt
     let parent = output.parent().or_panic()
     let directory = if parent.as_os_str().is_empty() { path.path_from_text(".") } else { parent }
     let temporary = try create_work_directory(directory, filename)
-    let result = capture stage_artifact(temporary.as_path(), output, bytes, artifact, clang)
+    let result = capture stage_artifact(temporary.as_path(), output, bytes, native_ir, loaded, opt, artifact, clang)
     remove_work_directory(temporary.as_path())
     match take result {
         failure(error) => {
@@ -209,15 +280,21 @@ fn resolve_caller_sites(read loaded: PackageSources, read spans: List<Span>): (L
 }
 
 pub parent fn build_llvm(read loaded: PackageSources, read output: path.Path, checks: OverflowChecks,
-    artifact: BuildArtifact, read clang: path.Path): i32 throws io.Error {
+    opt: OptLevel, artifact: BuildArtifact, read clang: path.Path): i32 throws io.Error {
     if !loaded.executable, let BuildArtifact.Executable = artifact {
-        io.eprint("mettle: error[feature]: a native library build requires --emit object or --emit llvm\n")
+        io.eprint("mettle: error[package]: a library entry cannot emit an executable\n")
         return 1
     }
     let verified = match take capture compile_modules(loaded.sources, loaded.mounts, loaded.executable, loaded.libraries) {
         success(verified) => take verified,
         failure(error) => { return try report_compile_error(loaded, error) }
     }
+    if let BuildArtifact.NativeIr = artifact {
+        let native_ir = format_native_ir(verified)
+        return try publish_artifact(output, native_ir.as_bytes(), b"", loaded, opt, artifact, clang)
+    }
+    let native_ir = if let BuildArtifact.Package = artifact { format_native_ir(verified) }
+        else { new() }
     let spans = caller_spans(verified)
     let present((paths, sites)) = take resolve_caller_sites(loaded, spans) else {
         io.eprint("mettle: error[internal]: cannot resolve a caller location in the original source\n")
@@ -230,5 +307,5 @@ pub parent fn build_llvm(read loaded: PackageSources, read output: path.Path, ch
             return 1
         }
     }
-    try publish_artifact(output, ir.as_bytes(), artifact, clang)
+    try publish_artifact(output, ir.as_bytes(), native_ir.as_bytes(), loaded, opt, artifact, clang)
 }

@@ -2,9 +2,9 @@ import alloc.vec.{ List, with_capacity }
 import mettle_foundation.{ Diagnostics, Span }
 import mettle_frontend.{ Binding, BodyFacts, CheckedModule, MutArgument, SourceFile }
 import mettle_frontend as frontend
-import mettle_ir.{ Comparison, Edge, ExtOp, Instruction, Operation, Terminator }
-import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
-import mettle_types.{ DataType, EnumId, FieldType, Pointee, ProductId, Scalar, SliceBacking, SliceElement }
+import mettle_ir.{ Arithmetic, Bitwise, Comparison, Edge, ExtOp, Instruction, Operation, Terminator }
+import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode, character_value }
+import mettle_types.{ CopyPayload, DataType, EnumId, FieldType, Pointee, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
 import super.{ Builder, LocalValue, LoweringError, Value, Work, child, find_local_slot_in_subtree, owns_value, value_type }
 
 fn lower_let_else(mut builder: Builder, read parsed: Parsed, read expressions: BodyFacts,
@@ -403,10 +403,134 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
     let input = try builder.pop_value(span)
     if let present(cond_fact) = expressions.expression(condition_id),
         let present(Binding.OptionalPattern(binding_index)) = cond_fact.binding {
-        let DataType.Optional(payload) = input.value_type else { throw LoweringError.Inconsistent(span) }
         let joined = builder.continuation(present(DataType.Scalar(Scalar.Bool)), span)
-        let matched = builder.continuation(present(payload.value_type()), span)
         let missed = builder.continuation(none, span)
+        if let DataType.RawOptionalCell(prod) = input.value_type {
+            let matched = builder.continuation(none, span, false, alloc.vec.from_array([DataType.ReadProductPlace(prod)]))
+            let taken = builder.edge(matched)
+            let skipped = builder.edge(missed)
+            builder.close(Terminator.BranchOptionalCell(prod, input.slot, take taken, take skipped))
+            builder.enter(missed)
+            builder.emit(Operation.Boolean(false), Scalar.Bool, span)
+            let no = builder.edge(joined)
+            builder.close(Terminator.Jump(take no))
+            builder.enter(matched, 1usize)
+            let data = try builder.pop_value(span)
+            if let present(index) = binding_index {
+                try builder.bind(expressions, index, data, span)
+                builder.leave_scope(saved_mark, span, true)
+            } else if item.children.end - item.children.begin >= 2u32 {
+                let sub_id = child(parsed, item, 1usize)
+                if !parsed.nodes[sub_id.index as usize].kind.is(NodeKind.PatternWildcard) {
+                    try lower_nested_pattern(mut builder, source, parsed, expressions, checked, sub_id, data, present(missed), saved_mark, none)
+                    builder.leave_scope(saved_mark, span, true)
+                }
+            }
+            builder.emit(Operation.Boolean(true), Scalar.Bool, span)
+            let yes = builder.edge(joined)
+            builder.close(Terminator.Jump(take yes))
+            builder.enter(joined)
+            return
+        }
+        if let DataType.ByteSlicePointer(access) = input.value_type {
+            let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
+            builder.emit_value(Operation.Ext(ExtOp.make(25u8, DataType.Pointer(ptr_ty), input.slot)), DataType.Pointer(ptr_ty), span)
+            let raw_ptr = try builder.pop_value(span)
+            builder.emit_value(Operation.NullPointer(ptr_ty), DataType.Pointer(ptr_ty), span)
+            let null_ptr = try builder.pop_value(span)
+            builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, span)
+            let is_non_null = try builder.pop_value(span)
+            let matched = builder.continuation(none, span, false, alloc.vec.from_array([DataType.BorrowedBytes]))
+            builder.emit_value(Operation.RawToByteSlice(input.slot), DataType.BorrowedBytes, span)
+            let view_v = try builder.pop_value(span)
+            let base_e = builder.edge(matched)
+            var full = alloc.vec.from_array([view_v.slot])
+            for ex in base_e.arguments.as_slice() { full.push(ex) }
+            let skipped = builder.edge(missed)
+            builder.close(Terminator.Branch(is_non_null.slot, Edge(matched, take full), take skipped))
+            builder.enter(missed)
+            builder.emit(Operation.Boolean(false), Scalar.Bool, span)
+            let no = builder.edge(joined)
+            builder.close(Terminator.Jump(take no))
+            builder.enter(matched, 1usize)
+            let data = try builder.pop_value(span)
+            if let present(index) = binding_index {
+                try builder.bind(expressions, index, data, span)
+                builder.leave_scope(saved_mark, span, true)
+            } else if item.children.end - item.children.begin >= 2u32 {
+                let sub_id = child(parsed, item, 1usize)
+                if !parsed.nodes[sub_id.index as usize].kind.is(NodeKind.PatternWildcard) {
+                    try lower_nested_pattern(mut builder, source, parsed, expressions, checked, sub_id, data, present(missed), saved_mark, none)
+                    builder.leave_scope(saved_mark, span, true)
+                }
+            }
+            builder.emit(Operation.Boolean(true), Scalar.Bool, span)
+            let yes = builder.edge(joined)
+            builder.close(Terminator.Jump(take yes))
+            builder.enter(joined)
+            return
+        }
+        let DataType.Optional(payload) = input.value_type else { throw LoweringError.Inconsistent(span) }
+        if let present(src_root) = input.root {
+            let dest = builder.new_root(payload.value_type())
+            let present(dest_root) = dest.root else { throw LoweringError.Inconsistent(span) }
+            let matched = builder.continuation(none, span)
+            let taken = builder.edge(matched)
+            let skipped = builder.edge(missed)
+            builder.close(Terminator.SwitchOwnedOptional(payload, src_root, dest_root, take taken, take skipped))
+            builder.enter(missed)
+            builder.emit(Operation.Boolean(false), Scalar.Bool, span)
+            let no = builder.edge(joined)
+            builder.close(Terminator.Jump(take no))
+            builder.enter(matched)
+            if let present(index) = binding_index {
+                try builder.bind(expressions, index, dest, span)
+                builder.leave_scope(saved_mark, span, true)
+                builder.emit(Operation.Boolean(true), Scalar.Bool, span)
+                let yes = builder.edge(joined)
+                builder.close(Terminator.Jump(take yes))
+            } else if item.children.end - item.children.begin >= 2u32 {
+                let sub_id = child(parsed, item, 1usize)
+                let sub_node = parsed.nodes[sub_id.index as usize]
+                if sub_node.kind.is(NodeKind.PatternWildcard) {
+                    builder.drop_value(dest, span)
+                    builder.emit(Operation.Boolean(true), Scalar.Bool, span)
+                    let yes = builder.edge(joined)
+                    builder.close(Terminator.Jump(take yes))
+                } else {
+                    let sub_missed = builder.continuation(none, span)
+                    let borrowed = match dest.value_type {
+                        DataType.Enumeration(owner) => {
+                            builder.emit_value(Operation.BorrowOwned(dest_root, false), DataType.ReadEnumPlace(owner), span)
+                            try builder.pop_value(span)
+                        },
+                        DataType.Product(prod) => {
+                            builder.emit_value(Operation.BorrowOwned(dest_root, false), DataType.ReadProductPlace(prod), span)
+                            try builder.pop_value(span)
+                        },
+                        _ => dest
+                    }
+                    try lower_nested_pattern(mut builder, source, parsed, expressions, checked, sub_id, borrowed, present(sub_missed), saved_mark, none)
+                    builder.leave_scope(saved_mark, span, true)
+                    builder.drop_value(dest, span)
+                    builder.emit(Operation.Boolean(true), Scalar.Bool, span)
+                    let yes = builder.edge(joined)
+                    builder.close(Terminator.Jump(take yes))
+                    builder.enter(sub_missed)
+                    builder.drop_value(dest, span)
+                    let miss_e = builder.edge(missed)
+                    builder.close(Terminator.Jump(take miss_e))
+                }
+            } else {
+                builder.drop_value(dest, span)
+                builder.emit(Operation.Boolean(true), Scalar.Bool, span)
+                let yes = builder.edge(joined)
+                builder.close(Terminator.Jump(take yes))
+            }
+            builder.enter(joined)
+            return
+        }
+        let matched = builder.continuation(present(payload.value_type()), span)
         let taken = builder.edge(matched)
         let skipped = builder.edge(missed)
         builder.close(Terminator.SwitchOptional(payload, input.slot, take taken, take skipped))
@@ -418,117 +542,155 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
         let data = try builder.pop_value(span)
         if let present(index) = binding_index {
             try builder.bind(expressions, index, data, span)
-            while builder.locals.len() > saved_mark { let _ = builder.locals.pop() }
-            builder.emit(Operation.Boolean(true), Scalar.Bool, span)
-            let yes = builder.edge(joined)
-            builder.close(Terminator.Jump(take yes))
+            builder.leave_scope(saved_mark, span, true)
         } else if item.children.end - item.children.begin >= 2u32 {
             let sub_id = child(parsed, item, 1usize)
-            let sub_node = parsed.nodes[sub_id.index as usize]
-            if sub_node.kind.is(NodeKind.PatternTuple) {
-                try lower_tuple_pattern(mut builder, source, parsed, expressions, checked, sub_id, data)
-                while builder.locals.len() > saved_mark { let _ = builder.locals.pop() }
-                builder.emit(Operation.Boolean(true), Scalar.Bool, span)
-                let yes = builder.edge(joined)
-                builder.close(Terminator.Jump(take yes))
-            } else if let present(sf) = expressions.expression(sub_id),
-                let present(Binding.PayloadPattern(ordinal, first)) = sf.binding,
-                let present(owner) = sf.enumeration {
-                let sub_end = sub_node.children.end
-                let vtypes = read checked[owner.module_index].enumerations[owner.index].variants[ordinal].types
-                let inner_ok = builder.continuation(none, sub_node.span)
-                let yes_edge = builder.edge(inner_ok)
-                let inner_miss = builder.continuation(none, sub_node.span)
-                let no_edge = builder.edge(inner_miss)
-                if let DataType.ReadEnumPlace(_) = data.value_type {
-                    for field in vtypes.as_slice() {
-                        builder.blocks[inner_ok].parameters.push(if owns_value(checked, field) { field.borrowed_field() } else { field })
-                    }
-                    builder.close(Terminator.BranchReadVariant(owner, ordinal, data.slot, take yes_edge, take no_edge))
-                } else {
-                    for field in vtypes.as_slice() { builder.blocks[inner_ok].parameters.push(field) }
-                    builder.close(Terminator.BranchVariant(owner, ordinal, data.slot, take yes_edge, take no_edge))
-                }
-                builder.enter(inner_miss)
-                builder.emit(Operation.Boolean(false), Scalar.Bool, span)
-                let jno = builder.edge(joined)
-                builder.close(Terminator.Jump(take jno))
-                builder.enter(inner_ok)
-                var popped = with_capacity<Value>((sub_end - first) as usize)
-                for _ in first..sub_end { popped.push(try builder.pop_value(sub_node.span)) }
-                popped.reverse()
-                builder.emit(Operation.Boolean(true), Scalar.Bool, span)
-                let jyes = builder.edge(joined)
-                builder.close(Terminator.Jump(take jyes))
-            } else if let present(sf) = expressions.expression(sub_id),
-                let present(Binding.PatternVariant(bits)) = sf.binding,
-                let present(owner) = sf.enumeration {
-                builder.emit(Operation.EnumTest(owner, bits, data.slot), Scalar.Bool, sub_node.span)
-                let jres = builder.edge(joined)
-                builder.close(Terminator.Jump(take jres))
-            } else {
-                builder.emit(Operation.Boolean(true), Scalar.Bool, span)
-                let yes = builder.edge(joined)
-                builder.close(Terminator.Jump(take yes))
+            if !parsed.nodes[sub_id.index as usize].kind.is(NodeKind.PatternWildcard) {
+                try lower_nested_pattern(mut builder, source, parsed, expressions, checked, sub_id, data, present(missed), saved_mark, none)
+                builder.leave_scope(saved_mark, span, true)
             }
-        } else {
-            builder.emit(Operation.Boolean(true), Scalar.Bool, span)
-            let yes = builder.edge(joined)
-            builder.close(Terminator.Jump(take yes))
         }
+        builder.emit(Operation.Boolean(true), Scalar.Bool, span)
+        let yes = builder.edge(joined)
+        builder.close(Terminator.Jump(take yes))
         builder.enter(joined)
         return
     }
     let count = pattern_count(item)
     for index in 0u32..count {
         let id = pattern_alternative(parsed, pattern, item, index)
-        if parsed.nodes[id.index as usize].kind.is(NodeKind.PatternWildcard) {
+        let anode = parsed.nodes[id.index as usize]
+        let is_plain_binding = anode.kind.is(NodeKind.Name) && (if let present(af) = expressions.expression(id), let present(Binding.Local(_)) = af.binding { true } else { false })
+        if anode.kind.is(NodeKind.PatternWildcard) || is_plain_binding {
+            if input.root.is_present() { builder.drop_value(input, span) }
             builder.emit(Operation.Boolean(true), Scalar.Bool, span)
             return
         }
     }
-    if count == 1u32 {
-        if let present(pf) = expressions.expression(pattern),
-            let present(Binding.PayloadPattern(ordinal, first)) = pf.binding,
-            let present(owner) = pf.enumeration, input.root.is_none() {
-            let p_end = item.children.end
-            let vtypes = read checked[owner.module_index].enumerations[owner.index].variants[ordinal].types
-            let joined = builder.continuation(present(DataType.Scalar(Scalar.Bool)), span)
-            let matched = builder.continuation(none, span)
-            let yes_edge = builder.edge(matched)
-            for field in vtypes.as_slice() { builder.blocks[matched].parameters.push(field) }
-            let missed = builder.continuation(none, span)
-            let no_edge = builder.edge(missed)
-            builder.close(Terminator.BranchVariant(owner, ordinal, input.slot, take yes_edge, take no_edge))
-            builder.enter(missed)
-            builder.emit(Operation.Boolean(false), Scalar.Bool, span)
-            let jno = builder.edge(joined)
-            builder.close(Terminator.Jump(take jno))
-            builder.enter(matched)
-            for _ in first..p_end { let _ = try builder.pop_value(span) }
-            builder.emit(Operation.Boolean(true), Scalar.Bool, span)
-            let jyes = builder.edge(joined)
-            builder.close(Terminator.Jump(take jyes))
-            builder.enter(joined)
-            return
-        }
+    if count == 1u32 && input.root.is_none(),
+        let present(pf) = expressions.expression(pattern),
+        let present(Binding.PatternVariant(_)) = pf.binding {
         builder.emit(try enum_test(expressions, pattern, input.slot, span), Scalar.Bool, span)
         return
     }
     let joined = builder.continuation(present(DataType.Scalar(Scalar.Bool)), span)
-    let matched = builder.continuation(none, span)
-    builder.values.push(input)
     let missed = builder.continuation(none, span)
-    try dispatch_pattern(mut builder, parsed, expressions, checked, pattern, matched, missed)
+    if let present(src_root) = input.root {
+        match input.value_type {
+            DataType.Enumeration(owner) => {
+                builder.emit_value(Operation.BorrowOwned(src_root, false), DataType.ReadEnumPlace(owner), span)
+                let borrowed = try builder.pop_value(span)
+                let sub_missed = builder.continuation(none, span)
+                try lower_nested_pattern(mut builder, source, parsed, expressions, checked, pattern, borrowed, present(sub_missed), saved_mark, none)
+                builder.leave_scope(saved_mark, span, true)
+                builder.drop_value(input, span)
+                builder.emit(Operation.Boolean(true), Scalar.Bool, span)
+                let yes = builder.edge(joined)
+                builder.close(Terminator.Jump(take yes))
+                builder.enter(sub_missed)
+                builder.drop_value(input, span)
+                let miss_e = builder.edge(missed)
+                builder.close(Terminator.Jump(take miss_e))
+            },
+            DataType.Product(prod) => {
+                builder.emit_value(Operation.BorrowOwned(src_root, false), DataType.ReadProductPlace(prod), span)
+                let borrowed = try builder.pop_value(span)
+                let sub_missed = builder.continuation(none, span)
+                try lower_nested_pattern(mut builder, source, parsed, expressions, checked, pattern, borrowed, present(sub_missed), saved_mark, none)
+                builder.leave_scope(saved_mark, span, true)
+                builder.drop_value(input, span)
+                builder.emit(Operation.Boolean(true), Scalar.Bool, span)
+                let yes = builder.edge(joined)
+                builder.close(Terminator.Jump(take yes))
+                builder.enter(sub_missed)
+                builder.drop_value(input, span)
+                let miss_e = builder.edge(missed)
+                builder.close(Terminator.Jump(take miss_e))
+            },
+            DataType.Optional(payload) if item.kind.is(NodeKind.PatternOr) => {
+                let dest = builder.new_root(payload.value_type())
+                let present(dest_root) = dest.root else { throw LoweringError.Inconsistent(span) }
+                let opt_some = builder.continuation(none, span)
+                let opt_none = builder.continuation(none, span)
+                let some_e = builder.edge(opt_some)
+                let none_e = builder.edge(opt_none)
+                builder.close(Terminator.SwitchOwnedOptional(payload, src_root, dest_root, take some_e, take none_e))
+                builder.enter(opt_none)
+                var any_none = false
+                for index in 0u32..count {
+                    let aid = pattern_alternative(parsed, pattern, item, index)
+                    let anode = parsed.nodes[aid.index as usize]
+                    if anode.kind.is(NodeKind.None) || (anode.kind.is(NodeKind.PatternVariant) && anode.children.end - anode.children.begin == 1u32) {
+                        any_none = true
+                        break
+                    }
+                }
+                if any_none {
+                    builder.emit(Operation.Boolean(true), Scalar.Bool, span)
+                    let j_none = builder.edge(joined)
+                    builder.close(Terminator.Jump(take j_none))
+                } else {
+                    let m_none = builder.edge(missed)
+                    builder.close(Terminator.Jump(take m_none))
+                }
+                builder.enter(opt_some)
+                let test_dest = match dest.value_type {
+                    DataType.Enumeration(owner) => {
+                        builder.emit_value(Operation.BorrowOwned(dest_root, false), DataType.ReadEnumPlace(owner), span)
+                        try builder.pop_value(span)
+                    },
+                    DataType.Product(prod) => {
+                        builder.emit_value(Operation.BorrowOwned(dest_root, false), DataType.ReadProductPlace(prod), span)
+                        try builder.pop_value(span)
+                    },
+                    _ => dest
+                }
+                let some_yes = builder.continuation(none, span)
+                let some_no = builder.continuation(none, span)
+                for index in 0u32..count {
+                    let aid = pattern_alternative(parsed, pattern, item, index)
+                    let anode = parsed.nodes[aid.index as usize]
+                    if anode.kind.is(NodeKind.PatternVariant) && anode.children.end - anode.children.begin >= 2u32 {
+                        let sub_id = child(parsed, anode, 1usize)
+                        let next_alt = builder.continuation(none, span)
+                        try lower_nested_pattern(mut builder, source, parsed, expressions, checked, sub_id, test_dest, present(next_alt), saved_mark, none)
+                        builder.leave_scope(saved_mark, span, true)
+                        let sy = builder.edge(some_yes)
+                        builder.close(Terminator.Jump(take sy))
+                        builder.enter(next_alt)
+                    }
+                }
+                let sn = builder.edge(some_no)
+                builder.close(Terminator.Jump(take sn))
+                builder.enter(some_yes)
+                builder.drop_value(dest, span)
+                builder.emit(Operation.Boolean(true), Scalar.Bool, span)
+                let j_sy = builder.edge(joined)
+                builder.close(Terminator.Jump(take j_sy))
+                builder.enter(some_no)
+                builder.drop_value(dest, span)
+                let m_sn = builder.edge(missed)
+                builder.close(Terminator.Jump(take m_sn))
+            },
+            _ => {
+                try lower_nested_pattern(mut builder, source, parsed, expressions, checked, pattern, input, present(missed), saved_mark, none)
+                builder.leave_scope(saved_mark, span, true)
+                builder.emit(Operation.Boolean(true), Scalar.Bool, span)
+                let yes = builder.edge(joined)
+                builder.close(Terminator.Jump(take yes))
+            }
+        }
+    } else {
+        try lower_nested_pattern(mut builder, source, parsed, expressions, checked, pattern, input, present(missed), saved_mark, none)
+        builder.leave_scope(saved_mark, span, true)
+        builder.emit(Operation.Boolean(true), Scalar.Bool, span)
+        let yes = builder.edge(joined)
+        builder.close(Terminator.Jump(take yes))
+    }
     builder.enter(missed)
-    let _ = try builder.pop_value(span)
     builder.emit(Operation.Boolean(false), Scalar.Bool, span)
     let no = builder.edge(joined)
     builder.close(Terminator.Jump(take no))
-    builder.enter(matched)
-    builder.emit(Operation.Boolean(true), Scalar.Bool, span)
-    let yes = builder.edge(joined)
-    builder.close(Terminator.Jump(take yes))
     builder.enter(joined)
 }
 
@@ -854,6 +1016,42 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
         }
         return
     }
+    if pnode.kind.is(NodeKind.PatternRange) || pnode.kind.is(NodeKind.PatternRest) { return }
+    if pnode.kind.is(NodeKind.PatternAt) {
+        if pnode.children.end - pnode.children.begin >= 2u32 {
+            collect_pattern_bindings(source, parsed, expressions, checked, child(parsed, pnode, 0usize), mut slots, mut types, read_mode, scope_node, expected_ty)
+            collect_pattern_bindings(source, parsed, expressions, checked, child(parsed, pnode, 1usize), mut slots, mut types, read_mode, scope_node, expected_ty)
+        }
+        return
+    }
+    if pnode.kind.is(NodeKind.PatternArray) {
+        let elem_ty: DataType? = match expected_ty {
+            present(DataType.Array(a) | DataType.ArrayPlace(a) | DataType.ReadArrayPlace(a)) => present(DataType.Scalar(a.element)),
+            present(DataType.StaticBytes | DataType.BorrowedBytes | DataType.MutableBytes(_)) => present(DataType.Scalar(Scalar.U8)),
+            present(DataType.TrackedSlice(se, _)) => present(se.value_type()),
+            present(DataType.BorrowedProducts(p)) => present(if checked[p.module_index].products[p.index].copyable { DataType.Product(p) } else { DataType.ReadProductPlace(p) }),
+            _ => none
+        }
+        let total = (pnode.children.end - pnode.children.begin) as usize
+        for ci in 0usize..total {
+            let cid = child(parsed, pnode, ci)
+            let cn = parsed.nodes[cid.index as usize]
+            if cn.kind.is(NodeKind.PatternRest) { continue }
+            if cn.kind.is(NodeKind.PatternAt) && cn.children.end - cn.children.begin >= 2u32 &&
+                parsed.nodes[child(parsed, cn, 1usize).index as usize].kind.is(NodeKind.PatternRest) {
+                let name_id = child(parsed, cn, 0usize)
+                let rest_ty: DataType? = match expected_ty {
+                    present(DataType.Array(a) | DataType.ArrayPlace(a) | DataType.ReadArrayPlace(a)) =>
+                        present(DataType.Array(ScalarArray(a.element, a.count - (total - 1usize)))),
+                    _ => expected_ty
+                }
+                collect_pattern_bindings(source, parsed, expressions, checked, name_id, mut slots, mut types, read_mode, scope_node, rest_ty)
+                continue
+            }
+            collect_pattern_bindings(source, parsed, expressions, checked, cid, mut slots, mut types, read_mode, scope_node, elem_ty)
+        }
+        return
+    }
     if pnode.kind.is(NodeKind.PatternTuple) {
         let prod_opt = if let present(DataType.Product(p)) = expected_ty { present(p) } else { none }
         for pos in pnode.children.begin..pnode.children.end {
@@ -869,13 +1067,276 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
     }
 }
 
+pub parent fn parse_scalar_pattern_bits(read raw: [u8], sc: Scalar): u128? {
+    if read raw == b"true" { return if sc.is(Scalar.Bool) { present(1u128) } else { none } }
+    if read raw == b"false" { return if sc.is(Scalar.Bool) { present(0u128) } else { none } }
+    if sc.integer_width() == 0u32 { return none }
+    var idx = 0usize
+    var negative = false
+    if idx < raw.len() && raw[idx] == b'-' {
+        negative = true
+        idx += 1usize
+        while idx < raw.len() && (raw[idx] == b' ' || raw[idx] == b'\t') { idx += 1usize }
+    }
+    if negative && !sc.is_signed() { return none }
+    var base = 10u128
+    if idx + 1usize < raw.len() && raw[idx] == b'0' {
+        let prefix = raw[idx + 1usize]
+        if prefix == b'x' || prefix == b'X' { base = 16u128; idx += 2usize }
+        else if prefix == b'b' || prefix == b'B' { base = 2u128; idx += 2usize }
+        else if prefix == b'o' || prefix == b'O' { base = 8u128; idx += 2usize }
+    }
+    var acc = 0u128
+    var has_digit = false
+    while idx < raw.len() {
+        let c = raw[idx]
+        if c == b'_' { idx += 1usize; continue }
+        let digit: u128? = if c >= b'0' && c <= b'9' && ((c - b'0') as u128) < base {
+            present((c - b'0') as u128)
+        } else if base == 16u128 && c >= b'a' && c <= b'f' {
+            present((c - b'a' + 10u8) as u128)
+        } else if base == 16u128 && c >= b'A' && c <= b'F' {
+            present((c - b'A' + 10u8) as u128)
+        } else { none }
+        if let present(d) = digit {
+            acc = acc * base + d
+            has_digit = true
+            idx += 1usize
+        } else { break }
+    }
+    if !has_digit { return none }
+    if idx < raw.len() {
+        let suffix = read raw[idx..]
+        if suffix != b"i8" && suffix != b"i16" && suffix != b"i32" && suffix != b"i64" && suffix != b"i128" && suffix != b"isize" &&
+            suffix != b"u8" && suffix != b"u16" && suffix != b"u32" && suffix != b"u64" && suffix != b"u128" && suffix != b"usize" {
+            return none
+        }
+    }
+    let mask = sc.integer_mask()
+    present(if negative { 0u128.wrapping_sub(acc) & mask } else { acc & mask })
+}
+
+pub parent fn scalar_pattern_bits(read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts,
+    id: NodeId, sc: Scalar): u128? {
+    if let present(f) = expressions.expression(id), let present(b) = f.integer { return present(b) }
+    let node = parsed.nodes[id.index as usize]
+    let inner_id = if node.kind.is(NodeKind.PatternLiteral) && node.children.end > node.children.begin {
+        child(parsed, node, 0usize)
+    } else { id }
+    let inner_node = parsed.nodes[inner_id.index as usize]
+    if let present(inf) = expressions.expression(inner_id), let present(b) = inf.integer { return present(b) }
+    let sp = read source.bytes.as_slice()[inner_node.span.begin as usize..inner_node.span.end as usize]
+    if inner_node.kind.is(NodeKind.Boolean) {
+        return if sp == b"true" { present(1u128) } else if sp == b"false" { present(0u128) } else { none }
+    }
+    if inner_node.kind.is(NodeKind.Byte) || inner_node.kind.is(NodeKind.Character) {
+        var diags = Diagnostics()
+        let ch = character_value(sp, inner_node.kind.is(NodeKind.Byte), inner_node.span, mut diags)
+        return if let present(v) = ch { present(v as u128) } else { none }
+    }
+    if inner_node.kind.is(NodeKind.Integer) || inner_node.kind.is(NodeKind.PatternLiteral) || inner_node.kind.is(NodeKind.Unary) {
+        return parse_scalar_pattern_bits(sp, sc)
+    }
+    none
+}
+
+pub parent fn lower_array_pattern(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts,
+    read checked: List<CheckedModule>, pat_id: NodeId, value: Value, missed_blk: usize?, mark: usize,
+    scope_node: NodeId? = none): Unit throws LoweringError {
+    let pnode = parsed.nodes[pat_id.index as usize]
+    let at = pnode.span
+    let total = (pnode.children.end - pnode.children.begin) as usize
+    var rest_pos: usize? = none
+    var rest_slot: usize? = none
+    for ci in 0usize..total {
+        let cid = child(parsed, pnode, ci)
+        let cn = parsed.nodes[cid.index as usize]
+        if cn.kind.is(NodeKind.PatternRest) {
+            rest_pos = present(ci)
+            break
+        }
+        if cn.kind.is(NodeKind.PatternAt) && cn.children.end - cn.children.begin >= 2u32 &&
+            parsed.nodes[child(parsed, cn, 1usize).index as usize].kind.is(NodeKind.PatternRest) {
+            rest_pos = present(ci)
+            let name_id = child(parsed, cn, 0usize)
+            if let present(nf) = expressions.expression(name_id), let present(Binding.Local(s)) = nf.binding {
+                rest_slot = present(s)
+            } else if let present(sid) = scope_node {
+                let nsp = read source.bytes.as_slice()[parsed.nodes[name_id.index as usize].span.begin as usize..parsed.nodes[name_id.index as usize].span.end as usize]
+                rest_slot = find_local_slot_in_subtree(source, parsed, expressions, builder, sid, nsp, parsed.nodes[name_id.index as usize].span.end)
+            }
+            break
+        }
+    }
+    let has_rest = rest_pos.is_present()
+    let total_for_prefix = total
+    let prefix_len = rest_pos.or(total_for_prefix)
+    let suffix_len = if has_rest { total - 1usize - prefix_len } else { 0usize }
+    let min_len = prefix_len + suffix_len
+    let arr_opt: (ScalarArray, bool)? = match value.value_type {
+        DataType.Array(a) => present((a, false)),
+        DataType.ArrayPlace(a) | DataType.ReadArrayPlace(a) => present((a, true)),
+        _ => none
+    }
+    if let present((arr, is_place)) = arr_opt {
+        if (!has_rest && arr.count != total) || (has_rest && arr.count < min_len) {
+            let no_e = nested_miss_edge(mut builder, missed_blk, mark, at)
+            builder.close(Terminator.Jump(take no_e))
+            return
+        }
+        let base_place = if is_place { value } else {
+            try builder.address(value, at)
+            try builder.pop_value(at)
+        }
+        let elem_place_ty = if let DataType.ArrayPlace(_) = base_place.value_type {
+            DataType.ScalarPlace(arr.element)
+        } else { DataType.ReadScalarPlace(arr.element) }
+        let saved_base = builder.values.len()
+        builder.values.push(base_place)
+        for ci in 0usize..total {
+            let cid = child(parsed, pnode, ci)
+            let cn = parsed.nodes[cid.index as usize]
+            if has_rest && ci == prefix_len {
+                if let present(slot) = rest_slot {
+                    let rest_count = arr.count - min_len
+                    let cur_base = builder.values[saved_base]
+                    var elems = with_capacity<usize>(rest_count)
+                    for ri in 0usize..rest_count {
+                        builder.emit(Operation.Integer(Scalar.Usize, (prefix_len + ri) as u128), Scalar.Usize, at)
+                        let iv = try builder.pop_value(at)
+                        builder.emit_value(Operation.IndexArray(arr, cur_base.slot, iv.slot, Scalar.Usize), elem_place_ty, at)
+                        let pv = try builder.pop_value(at)
+                        let lv = try builder.load(pv, at)
+                        elems.push(lv.slot)
+                    }
+                    let sub_arr = ScalarArray(arr.element, rest_count)
+                    builder.emit_value(Operation.ConstructArray(sub_arr, take elems), DataType.Array(sub_arr), at)
+                    let sub_val = try builder.pop_value(at)
+                    let stored = if expressions.local_is_addressed(slot) {
+                        try builder.address(sub_val, at)
+                        try builder.pop_value(at)
+                    } else { sub_val }
+                    try builder.bind(expressions, slot, stored, at)
+                }
+                continue
+            }
+            if cn.kind.is(NodeKind.PatternWildcard) { continue }
+            let idx = if ci < prefix_len { ci } else { arr.count - (total - ci) }
+            let cur_base = builder.values[saved_base]
+            builder.emit(Operation.Integer(Scalar.Usize, idx as u128), Scalar.Usize, at)
+            let iv = try builder.pop_value(at)
+            builder.emit_value(Operation.IndexArray(arr, cur_base.slot, iv.slot, Scalar.Usize), elem_place_ty, at)
+            let pv = try builder.pop_value(at)
+            let elem_v = try builder.load(pv, at)
+            try lower_nested_pattern(mut builder, source, parsed, expressions, checked, cid, elem_v, missed_blk, mark, scope_node)
+        }
+        builder.values.truncate(saved_base)
+        return
+    }
+    let present(elem_dt) = value.value_type.slice_element() else {
+        throw LoweringError.Inconsistent(at)
+    }
+    builder.emit(Operation.SliceLength(value.slot), Scalar.Usize, at)
+    let len_v = try builder.pop_value(at)
+    let len_slot = len_v.slot
+    let saved_base = builder.values.len()
+    builder.values.push(value)
+    builder.values.push(len_v)
+    if !has_rest || min_len > 0usize {
+        builder.emit(Operation.Integer(Scalar.Usize, min_len as u128), Scalar.Usize, at)
+        let req_v = try builder.pop_value(at)
+        let cmp = if has_rest { Comparison.GreaterEqual } else { Comparison.Equal }
+        builder.emit(Operation.Compare(cmp, Scalar.Usize, len_slot, req_v.slot), Scalar.Bool, at)
+        let len_ok = try builder.pop_value(at)
+        let len_pass = builder.continuation(none, at)
+        let yes_e = builder.edge(len_pass)
+        let no_e = nested_miss_edge(mut builder, missed_blk, mark, at)
+        builder.close(Terminator.Branch(len_ok.slot, take yes_e, take no_e))
+        builder.enter(len_pass)
+    }
+    for ci in 0usize..total {
+        let cid = child(parsed, pnode, ci)
+        let cn = parsed.nodes[cid.index as usize]
+        if has_rest && ci == prefix_len {
+            if let present(slot) = rest_slot {
+                let cur_base = builder.values[saved_base]
+                let cur_len = builder.values[saved_base + 1usize]
+                builder.emit(Operation.Integer(Scalar.Usize, prefix_len as u128), Scalar.Usize, at)
+                let lo_v = try builder.pop_value(at)
+                let hi_opt: usize? = if suffix_len == 0usize { none } else {
+                    builder.emit(Operation.Integer(Scalar.Usize, suffix_len as u128), Scalar.Usize, at)
+                    let suf_v = try builder.pop_value(at)
+                    builder.emit(Operation.Arithmetic(Arithmetic.Subtract, Scalar.Usize, cur_len.slot, suf_v.slot), Scalar.Usize, at)
+                    present((try builder.pop_value(at)).slot)
+                }
+                builder.emit_value(Operation.SliceRange(cur_base.slot, lo_v.slot, hi_opt, false, elem_dt), cur_base.value_type, at)
+                let sub_slice = try builder.pop_value(at)
+                try builder.bind(expressions, slot, sub_slice, at)
+            }
+            continue
+        }
+        if cn.kind.is(NodeKind.PatternWildcard) { continue }
+        let cur_base = builder.values[saved_base]
+        let cur_len = builder.values[saved_base + 1usize]
+        let idx_slot = if ci < prefix_len {
+            builder.emit(Operation.Integer(Scalar.Usize, ci as u128), Scalar.Usize, at)
+            (try builder.pop_value(at)).slot
+        } else {
+            let from_end = total - ci
+            builder.emit(Operation.Integer(Scalar.Usize, from_end as u128), Scalar.Usize, at)
+            let off_v = try builder.pop_value(at)
+            builder.emit(Operation.Arithmetic(Arithmetic.Subtract, Scalar.Usize, cur_len.slot, off_v.slot), Scalar.Usize, at)
+            (try builder.pop_value(at)).slot
+        }
+        if let DataType.Product(prod) = elem_dt, owns_value(checked, DataType.Product(prod)) {
+            builder.emit_value(Operation.Ext(ExtOp(21u8, 0u8, 1u8, Scalar.Unit,
+                prod.module_index, prod.index, cur_base.slot, idx_slot, 0usize)), DataType.ReadProductPlace(prod), at)
+        } else if let DataType.Optional(CopyPayload.Product(prod)) = elem_dt, owns_value(checked, DataType.Product(prod)) {
+            builder.emit_value(Operation.Ext(ExtOp(21u8, 1u8, 1u8, Scalar.Unit,
+                prod.module_index, prod.index, cur_base.slot, idx_slot, 0usize)), DataType.RawOptionalCell(prod), at)
+        } else {
+            let res_dt = if owns_value(checked, elem_dt) { elem_dt.borrowed_field() } else { elem_dt }
+            builder.emit_value(Operation.SliceIndex(cur_base.slot, idx_slot, Scalar.Usize, res_dt, false), res_dt, at)
+        }
+        let elem_v = try builder.pop_value(at)
+        try lower_nested_pattern(mut builder, source, parsed, expressions, checked, cid, elem_v, missed_blk, mark, scope_node)
+    }
+    builder.values.truncate(saved_base)
+}
+
 pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts,
     read checked: List<CheckedModule>, pat_id: NodeId, value: Value, missed_blk: usize?, mark: usize,
     scope_node: NodeId? = none): Unit throws LoweringError {
     let pnode = parsed.nodes[pat_id.index as usize]
     let at = pnode.span
-    if pnode.kind.is(NodeKind.PatternWildcard) {
+    if pnode.kind.is(NodeKind.PatternWildcard) || pnode.kind.is(NodeKind.PatternRest) {
         if value.root.is_present() { builder.drop_value(value, at) }
+        return
+    }
+    if pnode.kind.is(NodeKind.PatternArray) {
+        try lower_array_pattern(mut builder, source, parsed, expressions, checked, pat_id, value, missed_blk, mark, scope_node)
+        return
+    }
+    if pnode.kind.is(NodeKind.PatternAt) {
+        let name_id = child(parsed, pnode, 0usize)
+        let sub_id = child(parsed, pnode, 1usize)
+        let n_span = parsed.nodes[name_id.index as usize].span
+        let n_slot: usize? = if let present(nf) = expressions.expression(name_id), let present(Binding.Local(s)) = nf.binding {
+            present(s)
+        } else if let present(sid) = scope_node {
+            let sp = read source.bytes.as_slice()[n_span.begin as usize..n_span.end as usize]
+            find_local_slot_in_subtree(source, parsed, expressions, builder, sid, sp, n_span.end)
+        } else { none }
+        if let present(slot) = n_slot {
+            let bound_val = if value.root.is_none() && expressions.local_is_addressed(slot) && value.value_type.stored_type().is_none() && value.value_type.as_place().is_present() {
+                try builder.address(value, n_span)
+                try builder.pop_value(n_span)
+            } else if value.root.is_none() && !expressions.local_is_addressed(slot) && value.value_type.stored_type().is_present() && !value.value_type.is_read_place() {
+                try builder.load(value, n_span)
+            } else { value }
+            try builder.bind(expressions, slot, bound_val, n_span)
+        }
+        try lower_nested_pattern(mut builder, source, parsed, expressions, checked, sub_id, value, missed_blk, mark, scope_node)
         return
     }
     if pnode.kind.is(NodeKind.PatternOr) {
@@ -1257,39 +1718,89 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
             _ => {}
         }
     }
-    if pnode.kind.is(NodeKind.Name), let present(sid) = scope_node {
-        let sp = read source.bytes.as_slice()[at.begin as usize..at.end as usize]
-        if let present(slot) = find_local_slot_in_subtree(source, parsed, expressions, builder, sid, sp, at.end) {
+    if pnode.kind.is(NodeKind.Name) {
+        let n_slot: usize? = if let present(nf) = expressions.expression(pat_id), let present(Binding.Local(s)) = nf.binding {
+            present(s)
+        } else if let present(sid) = scope_node {
+            let sp = read source.bytes.as_slice()[at.begin as usize..at.end as usize]
+            find_local_slot_in_subtree(source, parsed, expressions, builder, sid, sp, at.end)
+        } else { none }
+        if let present(slot) = n_slot {
             let stored = if value.root.is_none() && expressions.local_is_addressed(slot) && value.value_type.stored_type().is_none() && value.value_type.as_place().is_present() {
                 try builder.address(value, at)
                 try builder.pop_value(at)
+            } else if value.root.is_none() && !expressions.local_is_addressed(slot) && value.value_type.stored_type().is_present() && !value.value_type.is_read_place() {
+                try builder.load(value, at)
             } else { value }
             try builder.bind(expressions, slot, stored, at)
             return
         }
     }
-    if pnode.kind.is(NodeKind.Boolean), let DataType.Scalar(Scalar.Bool) = value.value_type {
-        let bval = source.bytes[at.begin as usize] == b't'
-        builder.emit(Operation.Boolean(bval), Scalar.Bool, at)
-        let lit = try builder.pop_value(at)
-        builder.emit(Operation.Compare(Comparison.Equal, Scalar.Bool, value.slot, lit.slot), Scalar.Bool, at)
-        let cond = try builder.pop_value(at)
-        let yes_blk = builder.continuation(none, at)
-        let yes_e = builder.edge(yes_blk)
-        let no_e = nested_miss_edge(mut builder, missed_blk, mark, at)
-        builder.close(Terminator.Branch(cond.slot, take yes_e, take no_e))
-        builder.enter(yes_blk)
-        return
+    if pnode.kind.is(NodeKind.PatternRange) {
+        let scalar_v = if let DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) = value.value_type {
+            try builder.load(value, at)
+        } else { value }
+        if let DataType.Scalar(sc) = scalar_v.value_type, pnode.children.end - pnode.children.begin == 2u32 {
+            let lo_id = child(parsed, pnode, 0usize)
+            let hi_id = child(parsed, pnode, 1usize)
+            let present(lo_bits) = scalar_pattern_bits(source, parsed, expressions, lo_id, sc) else {
+                throw LoweringError.Inconsistent(at)
+            }
+            let present(hi_bits) = scalar_pattern_bits(source, parsed, expressions, hi_id, sc) else {
+                throw LoweringError.Inconsistent(at)
+            }
+            let inclusive = if let present(op_idx) = pnode.operation {
+                let op_sp = parsed.tokens[op_idx as usize].span
+                read source.bytes.as_slice()[op_sp.begin as usize..op_sp.end as usize] == b"..="
+            } else { false }
+            builder.emit(Operation.Integer(sc, lo_bits), sc, at)
+            let lo_val = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.GreaterEqual, sc, scalar_v.slot, lo_val.slot), Scalar.Bool, at)
+            let ge = try builder.pop_value(at)
+            builder.emit(Operation.Integer(sc, hi_bits), sc, at)
+            let hi_val = try builder.pop_value(at)
+            let hi_cmp = if inclusive { Comparison.LessEqual } else { Comparison.Less }
+            builder.emit(Operation.Compare(hi_cmp, sc, scalar_v.slot, hi_val.slot), Scalar.Bool, at)
+            let le = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(Bitwise.And, Scalar.Bool, ge.slot, le.slot), Scalar.Bool, at)
+            let cond = try builder.pop_value(at)
+            let yes_blk = builder.continuation(none, at)
+            let yes_e = builder.edge(yes_blk)
+            let no_e = nested_miss_edge(mut builder, missed_blk, mark, at)
+            builder.close(Terminator.Branch(cond.slot, take yes_e, take no_e))
+            builder.enter(yes_blk)
+            return
+        }
     }
-    if (pnode.kind.is(NodeKind.Integer) || pnode.kind.is(NodeKind.Character) || pnode.kind.is(NodeKind.Byte) || pnode.kind.is(NodeKind.PatternLiteral)),
-        let DataType.Scalar(sc) = value.value_type {
-        let lit_id = if pnode.kind.is(NodeKind.PatternLiteral) && pnode.children.end > pnode.children.begin { child(parsed, pnode, 0usize) } else { pat_id }
-        if let present(lf) = expressions.expression(lit_id), let present(bits) = lf.integer {
+    if pnode.kind.is(NodeKind.Boolean) {
+        let scalar_v = if let DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) = value.value_type {
+            try builder.load(value, at)
+        } else { value }
+        if let DataType.Scalar(Scalar.Bool) = scalar_v.value_type {
+            let bval = source.bytes[at.begin as usize] == b't'
+            builder.emit(Operation.Boolean(bval), Scalar.Bool, at)
+            let lit = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.Equal, Scalar.Bool, scalar_v.slot, lit.slot), Scalar.Bool, at)
+            let cond = try builder.pop_value(at)
+            let yes_blk = builder.continuation(none, at)
+            let yes_e = builder.edge(yes_blk)
+            let no_e = nested_miss_edge(mut builder, missed_blk, mark, at)
+            builder.close(Terminator.Branch(cond.slot, take yes_e, take no_e))
+            builder.enter(yes_blk)
+            return
+        }
+    }
+    if pnode.kind.is(NodeKind.Integer) || pnode.kind.is(NodeKind.Character) || pnode.kind.is(NodeKind.Byte) || pnode.kind.is(NodeKind.PatternLiteral) || pnode.kind.is(NodeKind.Unary) {
+        let scalar_v = if let DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) = value.value_type {
+            try builder.load(value, at)
+        } else { value }
+        if let DataType.Scalar(sc) = scalar_v.value_type,
+            let present(bits) = scalar_pattern_bits(source, parsed, expressions, pat_id, sc) {
             let literal = if sc.is(Scalar.Bool) { Operation.Boolean(bits != 0u128) }
                 else { Operation.Integer(sc, bits) }
             builder.emit(literal, sc, at)
             let lit = try builder.pop_value(at)
-            builder.emit(Operation.Compare(Comparison.Equal, sc, value.slot, lit.slot), Scalar.Bool, at)
+            builder.emit(Operation.Compare(Comparison.Equal, sc, scalar_v.slot, lit.slot), Scalar.Bool, at)
             let cond = try builder.pop_value(at)
             let yes_blk = builder.continuation(none, at)
             let yes_e = builder.edge(yes_blk)

@@ -6,7 +6,7 @@ import super.{ LocalEvent, LoweringError, PendingBlock }
 
 copy enum Initialization { RequiresEntry, Initialized, Moved }
 
-fn successors(read terminator: Terminator): (usize?, usize?) {
+pub parent fn successors(read terminator: Terminator): (usize?, usize?) {
     match terminator {
         Terminator.Jump(edge) => (present(edge.block), none),
         Terminator.Branch(_, yes, no) | Terminator.SwitchOutcome(_, _, yes, no) | Terminator.SwitchOwnedOutcome(_, _, _, _, yes, no) | Terminator.SwitchOptional(_, _, yes, no) | Terminator.SwitchOwnedOptional(_, _, _, yes, no) | Terminator.BranchVariant(_, _, _, yes, no) | Terminator.BranchOwnedVariant(_, _, _, _, yes, no) | Terminator.BranchReadVariant(_, _, _, yes, no) | Terminator.BranchOptionalCell(_, _, yes, no) =>

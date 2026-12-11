@@ -6,7 +6,7 @@ import mettle_syntax.{ NodeKind, SyntaxNode };
 import mettle_types.{ EffectPayload, FieldType, ObjectLayout, Pointee, ProductLayout };
 import mettle_types.TypeIdentity;
 import super.super.{ Body, CheckError, CheckPhase, Context, Declarations, GenericArgument, GenericLayouts, LayoutValue, NominalType,
-    ProductState, child, has_byte_tail, name, node, source_file, unsupported };
+    ProductState, child, const_array_count, has_byte_tail, name, node, source_file, unsupported };
 import super.nominal_types.{ annotation_nominal, product_field_type, product_member, product_pointee, ref_cell_application };
 import super.type_resolution.copy_payload_from_pointee;
 import super.super.declaration.declaration_syntax.generic_parameter;
@@ -124,6 +124,105 @@ fn generic_layout_value<region r>(read context: Context<region r>, mut instances
     LayoutValue(key, try field_layout(context.layouts, context.declarations, field, annotation.span), copyable)
 }
 
+fn pointee_needs_drop(read declarations: List<Declarations>, pointee: Pointee): bool {
+    match pointee {
+        Pointee.Product(p) | Pointee.OptionalProduct(p) => !declarations[p.module_index].products[p.index].copyable,
+        Pointee.Enumeration(e) | Pointee.OptionalEnumeration(e) => !declarations[e.module_index].enumerations[e.index].copyable,
+        _ => false
+    }
+}
+
+fn effect_payload_needs_drop(read declarations: List<Declarations>, payload: EffectPayload): bool {
+    match payload {
+        EffectPayload.Product(p) | EffectPayload.OptionalProduct(p) => !declarations[p.module_index].products[p.index].copyable,
+        EffectPayload.Enumeration(e) | EffectPayload.OptionalEnumeration(e) => !declarations[e.module_index].enumerations[e.index].copyable,
+        _ => false
+    }
+}
+
+fn field_type_needs_drop(read declarations: List<Declarations>, field: FieldType): bool {
+    match field {
+        FieldType.Product(p) | FieldType.ErasedMutWrite(p, _) => !declarations[p.module_index].products[p.index].copyable,
+        FieldType.Enumeration(e) => !declarations[e.module_index].enumerations[e.index].copyable,
+        FieldType.Optional(payload) => !optional_payload_copyable(declarations, payload),
+        FieldType.Outcome(outcome) =>
+            effect_payload_needs_drop(declarations, outcome.ok) || effect_payload_needs_drop(declarations, outcome.err),
+        _ => false
+    }
+}
+
+fn annotation_needs_drop<region r>(read context: Context<region r>, annotation: SyntaxNode): bool throws CheckError {
+    let source = read context.source
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    var current = annotation
+    while current.kind.is(NodeKind.TypeGroup) {
+        current = node(parsed, child(parsed, current, 0u32))
+    }
+    if current.kind.is(NodeKind.TypePointer) || current.kind.is(NodeKind.TypeCallable) ||
+        current.kind.is(NodeKind.TypeBorrow) || current.kind.is(NodeKind.TypeSources) ||
+        current.kind.is(NodeKind.TypeSlice) {
+        return false
+    }
+    if current.kind.is(NodeKind.TypeArray) && current.children.end - current.children.begin == 2u32 {
+        let count = try const_array_count(context, context.owner.module_index, node(parsed, child(parsed, current, 1u32)))
+        return count != 0usize && try annotation_needs_drop(context, node(parsed, child(parsed, current, 0u32)))
+    }
+    if current.kind.is(NodeKind.TypeTuple) {
+        for pos in current.children.begin..current.children.end {
+            if try annotation_needs_drop(context, node(parsed, parsed.children[pos as usize])) { return true }
+        }
+        return false
+    }
+    if current.kind.is(NodeKind.TypeOptional) && current.children.end - current.children.begin == 1u32 {
+        return try annotation_needs_drop(context, node(parsed, child(parsed, current, 0u32)))
+    }
+    if current.kind.is(NodeKind.TypeOutcome) && current.children.end - current.children.begin == 2u32 {
+        let arguments = node(parsed, child(parsed, current, 1u32))
+        if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported(current.span) }
+        let ok_node = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
+        let err_node = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
+        return (try annotation_needs_drop(context, ok_node)) || (try annotation_needs_drop(context, err_node))
+    }
+    if current.kind.is(NodeKind.TypeName) && current.children.end - current.children.begin == 1u32 {
+        let sp = try name(bytes, parsed, node(parsed, child(parsed, current, 0u32)))
+        if !context.type_arguments.is_empty(),
+            let origin = context.declarations[context.owner.module_index].parameter_owners[context.owner.index],
+            origin < context.declarations[context.owner.module_index].function_headers.len(),
+            let present(signature) = context.declarations[context.owner.module_index].function_headers[origin].generics.as_view(),
+            let present(index) = try generic_parameter(bytes, parsed, current, signature.names) {
+            return match context.type_arguments[index] {
+                GenericArgument.Named(pt) | GenericArgument.Optional(pt) => pointee_needs_drop(context.declarations, pt),
+                _ => false
+            }
+        }
+        if let present(subs) = context.declarations[context.owner.module_index].member_substitutions.get(context.owner.index),
+            let present(ident) = subs.get(sp) {
+            return match *ident {
+                TypeIdentity.Named(pt) | TypeIdentity.Optional(pt) => pointee_needs_drop(context.declarations, pt),
+                _ => false
+            }
+        }
+    }
+    if current.kind.is(NodeKind.TypeApply) &&
+        context.declarations[context.owner.module_index].product_applications.get(current.span.begin).is_none() &&
+        context.declarations[context.owner.module_index].enum_applications.get(current.span.begin).is_none() {
+        if let present(_) = try ref_cell_application(context.sources, context.declarations, context.mounts,
+            context.libraries, context.owner.module_index, current) {
+            return true
+        }
+        let callee = node(parsed, child(parsed, current, 0u32))
+        if let present(NominalType.Product(id)) = try annotation_nominal(context.sources, context.declarations,
+            context.mounts, context.libraries, context.owner.module_index, callee),
+            !context.declarations[id.module_index].products[id.index].parameters.is_empty() {
+            return !context.declarations[id.module_index].products[id.index].copyable
+        }
+    }
+    let ft = try product_field_type(context.sources, context.declarations, context.mounts, context.libraries,
+        context.owner.module_index, none, current)
+    field_type_needs_drop(context.declarations, ft)
+}
+
 internal fn object_layout<region r>(read context: Context<region r>, read body: Body, callee: SyntaxNode,
     arguments: SyntaxNode): u64? throws CheckError {
     let source = read context.source
@@ -158,41 +257,10 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
     }
     let annotation = node(parsed, child(parsed, argument, 0u32))
     if needs_drop {
-        var owned = false
-        if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32 {
-            let sp = try name(bytes, parsed, node(parsed, child(parsed, annotation, 0u32)))
-            if !context.type_arguments.is_empty(),
-                let origin = context.declarations[context.owner.module_index].parameter_owners[context.owner.index],
-                origin < context.declarations[context.owner.module_index].function_headers.len(),
-                let present(signature) = context.declarations[context.owner.module_index].function_headers[origin].generics.as_view() {
-                if let present(index) = try generic_parameter(bytes, parsed, annotation, signature.names) {
-                    owned = match context.type_arguments[index] {
-                        GenericArgument.Named(Pointee.Product(p) | Pointee.OptionalProduct(p)) | GenericArgument.Optional(Pointee.Product(p)) => !context.declarations[p.module_index].products[p.index].copyable,
-                        GenericArgument.Named(Pointee.Enumeration(e) | Pointee.OptionalEnumeration(e)) | GenericArgument.Optional(Pointee.Enumeration(e)) => !context.declarations[e.module_index].enumerations[e.index].copyable,
-                        _ => false
-                    }
-                    return present(if owned { 0xfffffffffffffffe_u64 } else { 0xfffffffffffffffd_u64 })
-                }
-            }
-            if let present(subs) = context.declarations[context.owner.module_index].member_substitutions.get(context.owner.index),
-                let present(ident) = subs.get(sp) {
-                owned = match *ident {
-                    TypeIdentity.Named(Pointee.Product(p) | Pointee.OptionalProduct(p)) | TypeIdentity.Optional(Pointee.Product(p)) => !context.declarations[p.module_index].products[p.index].copyable,
-                    TypeIdentity.Named(Pointee.Enumeration(e) | Pointee.OptionalEnumeration(e)) | TypeIdentity.Optional(Pointee.Enumeration(e)) => !context.declarations[e.module_index].enumerations[e.index].copyable,
-                    _ => false
-                }
-                return present(if owned { 0xfffffffffffffffe_u64 } else { 0xfffffffffffffffd_u64 })
-            }
-        }
-        if let success(ft) = capture product_field_type(context.sources, context.declarations, context.mounts, context.libraries, context.owner.module_index, none, annotation) {
-            owned = match ft {
-                FieldType.Product(p) | FieldType.Optional(mettle_types.CopyPayload.Product(p)) => !context.declarations[p.module_index].products[p.index].copyable,
-                FieldType.Enumeration(e) | FieldType.Optional(mettle_types.CopyPayload.Enumeration(e)) => !context.declarations[e.module_index].enumerations[e.index].copyable,
-                _ => false
-            }
-        }
+        let owned = try annotation_needs_drop(context, annotation)
         return present(if owned { 0xfffffffffffffffe_u64 } else { 0xfffffffffffffffd_u64 })
     }
+    let dynamic_val = size_val || align_val
     if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32 {
         let sp = try name(bytes, parsed, node(parsed, child(parsed, annotation, 0u32)))
         if !context.type_arguments.is_empty() {
@@ -204,15 +272,16 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                 let layout = match context.type_arguments[ti] {
                     GenericArgument.Named(Pointee.Scalar(s)) => s.hosted_layout(),
                     GenericArgument.Named(Pointee.Product(p)) => {
-                        let pl = context.layouts[p.module_index][p.index].layout
-                        pl.or(ObjectLayout(8u64, 8u64))
+                        if let present(pl) = context.layouts[p.module_index][p.index].layout { pl }
+                        else if dynamic_val { ObjectLayout(0u64, 1u64) }
+                        else { throw CheckError(CheckPhase.Type, annotation.span, "unsized product has no static layout") }
                     },
                     GenericArgument.Named(Pointee.Enumeration(e)) => {
                         let en = read context.declarations[e.module_index].enumerations[e.index]
-                        if !en.has_payloads { en.representation.hosted_layout() } else {
-                            let el = en.payload_layout
-                            el.or(ObjectLayout(8u64, 8u64))
-                        }
+                        if !en.has_payloads { en.representation.hosted_layout() }
+                        else if let present(el) = en.payload_layout { el }
+                        else if dynamic_val { ObjectLayout(0u64, 1u64) }
+                        else { throw unsupported(annotation.span) }
                     },
                     GenericArgument.Named(other) =>
                         try field_layout(context.layouts, context.declarations, FieldType.Optional(other.optional_payload().or_panic()), annotation.span),
@@ -229,15 +298,16 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
             let layout = match *ident {
                 TypeIdentity.Named(Pointee.Scalar(s)) => s.hosted_layout(),
                 TypeIdentity.Named(Pointee.Product(p)) => {
-                    let pl = context.layouts[p.module_index][p.index].layout
-                    pl.or(ObjectLayout(8u64, 8u64))
+                    if let present(pl) = context.layouts[p.module_index][p.index].layout { pl }
+                    else if dynamic_val { ObjectLayout(0u64, 1u64) }
+                    else { throw CheckError(CheckPhase.Type, annotation.span, "unsized product has no static layout") }
                 },
                 TypeIdentity.Named(Pointee.Enumeration(e)) => {
                     let en = read context.declarations[e.module_index].enumerations[e.index]
-                    if !en.has_payloads { en.representation.hosted_layout() } else {
-                        let el = en.payload_layout
-                        el.or(ObjectLayout(8u64, 8u64))
-                    }
+                    if !en.has_payloads { en.representation.hosted_layout() }
+                    else if let present(el) = en.payload_layout { el }
+                    else if dynamic_val { ObjectLayout(0u64, 1u64) }
+                    else { throw unsupported(annotation.span) }
                 },
                 TypeIdentity.Pointer(_, _) => ObjectLayout(8u64, 8u64),
                 TypeIdentity.Optional(pointee) =>
@@ -247,6 +317,9 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
             }
             return present(if size { layout.size } else { layout.alignment })
         }
+    }
+    if dynamic_val && (annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypeErased)) {
+        return present(0u64)
     }
     let field_type = if annotation.kind.is(NodeKind.TypeApply) &&
         (try ref_cell_application(context.sources, context.declarations, context.mounts, context.libraries,
@@ -269,13 +342,18 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                     let (lay, cop) = match arg {
                         GenericArgument.Named(Pointee.Scalar(s)) => (s.hosted_layout(), true),
                         GenericArgument.Named(Pointee.Product(p)) => {
-                            let pl = context.layouts[p.module_index][p.index].layout
-                            (pl.or(ObjectLayout(8u64, 8u64)), context.declarations[p.module_index].products[p.index].copyable)
+                            let present(pl) = context.layouts[p.module_index][p.index].layout else {
+                                throw CheckError(CheckPhase.Type, annotation.span, "unsized product has no static layout")
+                            }
+                            (pl, context.declarations[p.module_index].products[p.index].copyable)
                         },
                         GenericArgument.Named(Pointee.Enumeration(e)) => {
                             let en = read context.declarations[e.module_index].enumerations[e.index]
-                            let el = en.payload_layout
-                            (if !en.has_payloads { en.representation.hosted_layout() } else { el.or(ObjectLayout(8u64, 8u64)) }, en.copyable)
+                            let lay = if !en.has_payloads { en.representation.hosted_layout() } else {
+                                let present(el) = en.payload_layout else { throw unsupported(annotation.span) }
+                                el
+                            }
+                            (lay, en.copyable)
                         },
                         GenericArgument.Named(other) => {
                             let payload = other.optional_payload().or_panic()
@@ -300,13 +378,18 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                     let (key, lay, cop) = match entry.value {
                         TypeIdentity.Named(Pointee.Scalar(s)) => ((0usize, 0usize, s as u32 as usize), s.hosted_layout(), true),
                         TypeIdentity.Named(Pointee.Product(p)) => {
-                            let pl = context.layouts[p.module_index][p.index].layout
-                            ((1usize, p.module_index, p.index), pl.or(ObjectLayout(8u64, 8u64)), context.declarations[p.module_index].products[p.index].copyable)
+                            let present(pl) = context.layouts[p.module_index][p.index].layout else {
+                                throw CheckError(CheckPhase.Type, annotation.span, "unsized product has no static layout")
+                            }
+                            ((1usize, p.module_index, p.index), pl, context.declarations[p.module_index].products[p.index].copyable)
                         },
                         TypeIdentity.Named(Pointee.Enumeration(e)) => {
                             let en = read context.declarations[e.module_index].enumerations[e.index]
-                            let el = en.payload_layout
-                            ((2usize, e.module_index, e.index), if !en.has_payloads { en.representation.hosted_layout() } else { el.or(ObjectLayout(8u64, 8u64)) }, en.copyable)
+                            let lay = if !en.has_payloads { en.representation.hosted_layout() } else {
+                                let present(el) = en.payload_layout else { throw unsupported(annotation.span) }
+                                el
+                            }
+                            ((2usize, e.module_index, e.index), lay, en.copyable)
                         },
                         TypeIdentity.Pointer(_, _) => ((3usize, 0usize, 0usize), ObjectLayout(8u64, 8u64), true),
                         TypeIdentity.Named(other) => {

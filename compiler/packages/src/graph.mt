@@ -12,6 +12,7 @@ import super.git
 import super.inputs.{ PackageError, PackagePhase, error_at, io_result, read_data, relative_to }
 import super.lock
 import super.manifest.{ Manifest, MinimumVersion, Dependency, FeatureAction, Program, MacroDecl, decode }
+import super.registry
 import super.sha256.Sha256
 import super.version
 
@@ -98,7 +99,10 @@ extend PackageGraph {
         let present(index) = best else { return none }
         let origin = read self.packages[index]
         let source = origin.source.as_text()
-        let (_, commit) = source.rsplit_once("#").or_panic()
+        // Stage 1 lowers `rsplit_once` as `split_once`, so find the last '#' by index.
+        var cut = source.len()
+        while source.as_bytes()[cut - 1] != b'#' { cut -= 1 }
+        let commit = source.split_at(cut).1
         present(GitOrigin(origin.directory.to_path_buf(), from_text(commit), from_text(source)))
     }
 }
@@ -109,9 +113,11 @@ type PackageFeatures {
     version: version.Version
     minimum_version: MinimumVersion?
     dependencies: List<Dependency>
+    normal_dependencies: usize
+    build_dependencies: usize
     selected: List<usize?>
     actions: Map<String, List<FeatureAction>>
-    implicit: Map<String, usize>
+    implicit: Map<String, List<usize>>
     enabled: Set<String>
     defaults: bool
     build_script: Program?
@@ -273,7 +279,11 @@ fn attempt(read directory: Path, read entry: Text, read options: ResolveOptions,
     let source = try select_entry(manifest, directory, entry, true)
     var registries = List<PathBuf>()
     for path in options.registries.as_slice() { registries.push(path.to_path_buf()) }
-    if let present(path) = manifest.registry { registries.push(directory.join(path.as_text())) }
+    if let present(path) = manifest.registry {
+        let text = path.as_text()
+        if registry.is_remote(text) { registries.push(std.path.path_buf_from_text(text)) }
+        else { registries.push(directory.join(text)) }
+    }
     let manifest_path = directory.join("package.mettle")
     let span = manifest.span
     var solver = Solver(PackageGraph(List<ResolvedPackage>(), List<PlannedScript>(), List<PlannedMacro>(), List<String>(), none, List<usize>()),
@@ -296,10 +306,38 @@ fn attempt(read directory: Path, read entry: Text, read options: ResolveOptions,
     take solver.graph
 }
 
-fn registry_releases(read root: Path, read registries: List<PathBuf>, read name: Text, read origin: Path, span: Range): List<RegistryRelease> throws PackageError {
+fn registry_releases(read root: Path, read registries: List<PathBuf>, read dependency: Dependency,
+        read preferred: Map<String, List<version.Version>>, read options: ResolveOptions,
+        read origin: Path, span: Range): List<RegistryRelease> throws PackageError {
+    let name = dependency.name.as_text()
     var releases = List<RegistryRelease>()
-    for registry in registries.as_slice() {
-        let package = registry.join(name)
+    for reg_location in registries.as_slice() {
+        if let present(location_text) = reg_location.to_str() {
+            if registry.is_remote(location_text) {
+                let remote = try registry.fetch_remote(location_text, name, dependency.requirements, preferred,
+                    options.cache_dir, options.offline, origin, span)
+                for entry in remote.as_slice() {
+                    let parsed = read entry.version
+                    var duplicate = false
+                    for release in releases.as_slice() {
+                        if version.compare(release.manifest.version, parsed) == 0 { duplicate = true; break }
+                    }
+                    if duplicate { continue }
+                    let directory = entry.directory.as_path()
+                    let manifest = try load(directory)
+                    let actual = manifest.name.as_text()
+                    if actual != name || version.compare(manifest.version, parsed) != 0 {
+                        let shown = directory.display()
+                        let release = manifest.version_text.as_text()
+                        let input = directory.join("package.mettle")
+                        throw error(input.as_path(), manifest.span, format(f"registry entry '{shown}' contains package '{actual}' {release}"))
+                    }
+                    releases.push(RegistryRelease(directory.to_path_buf(), from_text(entry.source.as_text()), take manifest, entry.yanked))
+                }
+                continue
+            }
+        }
+        let package = reg_location.join(name)
         var entries = match take capture fs.read_dir(package) {
             success(items) => take items,
             failure(issue) => match issue.kind() {
@@ -307,7 +345,7 @@ fn registry_releases(read root: Path, read registries: List<PathBuf>, read name:
                 _ => { throw error(origin, span, issue.message()) }
             }
         }
-        let canonical = try io_result(take capture fs.canonicalize(registry), origin, span, PackagePhase.Package)
+        let canonical = try io_result(take capture fs.canonicalize(reg_location), origin, span, PackagePhase.Package)
         let relative = relative_to(root, canonical.as_path())
         let present(location) = relative.to_str() else { throw error(origin, span, from_text("registry path is not valid UTF-8")) }
         var directories = List<PathBuf>()
@@ -387,9 +425,10 @@ extend Solver {
             i += 1
         }
         var build = take manifest.build_dependencies
+        let build_count = build.len()
         dependencies.append(mut build)
         while i < dependencies.len() {
-            self.work.push_back(Request(index, i, true, none))
+            if !dependencies[i].optional { self.work.push_back(Request(index, i, true, none)) }
             i += 1
         }
         if index == 0 && self.include_dev {
@@ -411,9 +450,9 @@ extend Solver {
         selected.resize(dependencies.len() * 2, none)
         self.graph.packages.push(ResolvedPackage(take manifest.name, take manifest.version_text, take id, take source,
             take directory, take entry.path, entry.is_library, host, List<DependencyEdge>(), List<String>(), List<String>()))
-        self.targets.push(PackageFeatures(take manifest.version, take manifest.minimum_version, take dependencies, take selected, take manifest.features,
-            take manifest.implicit_features, Set<String>(), false, take manifest.build_script, take manifest.macros,
-            Map<String, usize>(), Map<String, usize>()))
+        self.targets.push(PackageFeatures(take manifest.version, take manifest.minimum_version, take dependencies, normal, build_count,
+            take selected, take manifest.features, take manifest.implicit_features, Set<String>(), false,
+            take manifest.build_script, take manifest.macros, Map<String, usize>(), Map<String, usize>()))
         index
     }
 
@@ -421,6 +460,8 @@ extend Solver {
         var pending = take requested
         let host = self.graph.packages[index].is_host
         let mirror = !host && !self.targets[index].macros.is_empty()
+        let normal = self.targets[index].normal_dependencies
+        let build_end = normal + self.targets[index].build_dependencies
         if defaults && !self.targets[index].defaults {
             self.targets[index].defaults = true
             if self.targets[index].actions.contains_key("default") { pending.push_back(from_text("default")) }
@@ -436,12 +477,24 @@ extend Solver {
                 for action in actions.as_slice() {
                     match read action {
                         FeatureAction.Local(local_feature) => pending.push_back(from_text(local_feature.as_text())),
-                        FeatureAction.Activate(slot) => enqueue_feature_edge(mut self.work, index, slot, host, mirror, false, ""),
-                        FeatureAction.Forward(slot, feature) => enqueue_feature_edge(mut self.work, index, slot, host, mirror, true, feature.as_text())
+                        FeatureAction.Activate(slot) => {
+                            let is_build = slot >= normal && slot < build_end
+                            enqueue_feature_edge(mut self.work, index, slot, if is_build { true } else { host },
+                                if is_build { false } else { mirror }, false, "")
+                        },
+                        FeatureAction.Forward(slot, feature) => {
+                            let is_build = slot >= normal && slot < build_end
+                            enqueue_feature_edge(mut self.work, index, slot, if is_build { true } else { host },
+                                if is_build { false } else { mirror }, true, feature.as_text())
+                        }
                     }
                 }
-            } else if let present(slot) = self.targets[index].implicit.get(name) {
-                enqueue_feature_edge(mut self.work, index, *slot, host, mirror, false, "")
+            } else if let present(slots) = self.targets[index].implicit.get(name) {
+                for slot in slots.as_slice() {
+                    let is_build = slot >= normal && slot < build_end
+                    enqueue_feature_edge(mut self.work, index, slot, if is_build { true } else { host },
+                        if is_build { false } else { mirror }, false, "")
+                }
             } else {
                 let package_name = self.graph.packages[index].name.as_text()
                 throw error(origin, span, format(f"package '{package_name}' has no feature '{name}'"))
@@ -485,7 +538,7 @@ extend Solver {
                         failure(issue) => { search.fatal = true; throw take issue }
                     }
                 } else {
-                    try self.activate_registry(owner, slot, host, origin, span, registries, preferred, selected, options.offline, mut search)
+                    try self.activate_registry(owner, slot, host, origin, span, registries, preferred, selected, options, mut search)
                 }
                 if let present(existing) = selected {
                     if existing != target {
@@ -608,19 +661,35 @@ extend Solver {
     }
 
     mut fn activate_registry(owner: usize, slot: usize, host: bool, read origin: Path, span: Range, read registries: List<PathBuf>,
-            read preferred: Map<String, List<version.Version>>, selected: usize?, offline: bool, mut search: Search): usize throws PackageError {
+            read preferred: Map<String, List<version.Version>>, selected: usize?, read options: ResolveOptions, mut search: Search): usize throws PackageError {
         let dependency = read self.targets[owner].dependencies[slot]
         let name = dependency.name.as_text()
         let root = self.graph.packages[0].directory.as_path()
-        var releases = match take capture registry_releases(root, registries, name, origin, span) {
+        var releases = match take capture registry_releases(root, registries, dependency, preferred, options, origin, span) {
             success(items) => take items,
             failure(issue) => { search.fatal = true; throw take issue }
         }
         if releases.is_empty() {
+            var has_remote = false
+            for path in registries.as_slice() {
+                if let present(text) = path.to_str() {
+                    if registry.is_remote(text) { has_remote = true; break }
+                }
+            }
             var reason = if registries.is_empty() {
                 from_text("no registry is configured (use registry { path: ... } in package.mettle or --registry DIR)")
-            } else { from_text("not present in the local registries") }
+            } else if has_remote {
+                from_text("not present in the configured registries")
+            } else {
+                from_text("not present in the local registries")
+            }
             for path in registries.as_slice() {
+                if let present(text) = path.to_str() {
+                    if registry.is_remote(text) {
+                        reason.push_str(format(f" '{text}'").as_text())
+                        continue
+                    }
+                }
                 let canonical = match take capture fs.canonicalize(path) {
                     success(canonical) => take canonical,
                     failure(_) => path.to_path_buf()
@@ -629,8 +698,7 @@ extend Solver {
                 let shown = location.display()
                 reason.push_str(format(f" '{shown}'").as_text())
             }
-            if offline { reason.push_str("; offline mode never fetches packages") }
-            else { reason.push_str("; fetching from remote registries is not implemented") }
+            if options.offline { reason.push_str("; offline mode never fetches packages") }
             let detail = reason.as_text()
             throw error(origin, span, format(f"package '{name}' was not found: {detail}"))
         }

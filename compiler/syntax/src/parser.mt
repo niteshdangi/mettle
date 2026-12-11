@@ -2000,6 +2000,122 @@ extend<region r> Parser<region r> {
             let _ = self.consume(";")
         } else { try self.fail("expected a declaration", Phase.Parse) }
     }
+    mut fn fragment_statement(): Unit throws Failure {
+        if self.at("extend") {
+            let saved = self.checkpoint()
+            let position = self.position
+            let look = self.look
+            let last_end = self.last_end
+            let last_token = self.last_token
+            let issues = self.result.diagnostics.issues.len()
+            let errors = self.result.diagnostics.error_count
+            if (capture self.declaration(BodyContext.File)).is_success() { return }
+            if self.result.diagnostics.issues.len() > issues && (self.result.diagnostics.issues[issues].phase as u32) == (Phase.Limit as u32) { throw Failure() }
+            self.pending.truncate(saved.pending)
+            self.result.nodes.truncate(saved.nodes)
+            self.result.children.truncate(saved.children)
+            self.depth = saved.depth
+            self.suppressed = saved.suppressed
+            self.generic_level = saved.generic_level
+            self.header_level = saved.header_level
+            self.async_body = saved.async_body
+            self.position = position
+            self.look = look
+            self.last_end = last_end
+            self.last_token = last_token
+            self.result.diagnostics.issues.truncate(issues)
+            self.result.diagnostics.error_count = errors
+        }
+        if self.at("@") || self.at("pub") || self.at("internal") || self.at("type") || self.at("copy") || self.at("enum") || self.at("interface") || self.at("module") || self.at("import") || self.at("extern") || self.at("const") || self.at("static") || self.at("alias") || self.at("macro") || self.named_function_ahead() {
+            try self.declaration(BodyContext.File)
+            return
+        }
+        let start = self.anchor()
+        let mark = self.pending.len()
+        let operation = self.look.index as u32
+        if self.at("let") || self.at("var") {
+            let mutable_binding = self.at("var")
+            self.advance()
+            if self.at("mut") { try self.fail("`let mut` is not valid syntax", Phase.Parse) }
+            let discard = self.at("_")
+            if discard && mutable_binding { try self.fail("discard uses 'let _ = expression'", Phase.Parse) }
+            try self.pattern(0usize, false)
+            var typed = false
+            if self.consume(":") { typed = true; try self.type_name(true) }
+            if self.consume("=") { self.newlines(); try self.expression(1usize) }
+            else if !typed || discard { try self.fail("binding requires an initializer or a declared type", Phase.Parse) }
+            if self.at("else") {
+                let otherwise = self.anchor()
+                let otherwise_mark = self.pending.len()
+                self.advance()
+                self.newlines()
+                try self.block()
+                try self.finish(NodeKind.LetElse, otherwise, otherwise_mark, none)
+            }
+            try self.finish(NodeKind.Binding, start, mark, present(operation))
+        } else if self.at("return") || self.at("break") || self.at("continue") {
+            let kind = if self.at("return") { NodeKind.Return } else if self.at("break") { NodeKind.Break } else { NodeKind.Continue }
+            self.advance()
+            if !kind.is(NodeKind.Return) && self.at("label") {
+                let loop_label = self.anchor()
+                let label_mark = self.pending.len()
+                self.advance()
+                try self.name(false)
+                try self.finish(NodeKind.Label, loop_label, label_mark, none)
+            }
+            if !self.range_end() {
+                if kind.is(NodeKind.Continue) { try self.fail("continue cannot carry a value", Phase.Parse) }
+                try self.expression(1usize)
+            }
+            try self.finish(kind, start, mark, none)
+        } else {
+            try self.expression(1usize)
+            if self.at("=") || self.at("+=") || self.at("-=") || self.at("*=") || self.at("/=") || self.at("%=") || self.at("&=") || self.at("|=") || self.at("^=") || self.at("<<=") || self.at(">>=") {
+                let assignment = self.look.index as u32
+                self.advance()
+                self.newlines()
+                try self.expression(1usize)
+                try self.finish(NodeKind.Assign, start, mark, present(assignment))
+            }
+        }
+    }
+    mut fn fragment_path(): Unit throws Failure {
+        loop {
+            try self.name(false)
+            if self.at("<") {
+                let saved = self.checkpoint()
+                let position = self.position
+                let look = self.look
+                let last_end = self.last_end
+                let last_token = self.last_token
+                let issues = self.result.diagnostics.issues.len()
+                let errors = self.result.diagnostics.error_count
+                if (capture self.type_arguments(false)).is_failure() {
+                    if self.result.diagnostics.issues.len() > issues && (self.result.diagnostics.issues[issues].phase as u32) == (Phase.Limit as u32) { throw Failure() }
+                    self.pending.truncate(saved.pending)
+                    self.result.nodes.truncate(saved.nodes)
+                    self.result.children.truncate(saved.children)
+                    self.depth = saved.depth
+                    self.suppressed = saved.suppressed
+                    self.generic_level = saved.generic_level
+                    self.header_level = saved.header_level
+                    self.async_body = saved.async_body
+                    self.position = position
+                    self.look = look
+                    self.last_end = last_end
+                    self.last_token = last_token
+                    self.result.diagnostics.issues.truncate(issues)
+                    self.result.diagnostics.error_count = errors
+                }
+            }
+            if !(self.at(".") && self.followed_by_name()) { break }
+            self.advance()
+        }
+    }
+    mut fn fragment_block(): Unit throws Failure {
+        if !self.at("{") { try self.fail("expected a block", Phase.Parse) }
+        try self.block()
+    }
     mut fn program(): Unit throws Failure {
         let start = Anchor(0usize, 0u32)
         try self.items(false)
@@ -2075,4 +2191,30 @@ pub fn is_type_fragment(read bytes: [u8], source: u32): bool {
     let assemblies = new<u32>()
     let parsed = parse_source(bytes, source, none, false, assemblies.as_slice(), true)
     parsed.root.is_present() && parsed.diagnostics.error_count == 0usize
+}
+
+pub fn fragment_end(read tokens: [Token], read bytes: [u8], source: u32, kind: u32, begin: usize): usize? {
+    if tokens.is_empty() { return none }
+    var start_index = 0usize
+    while start_index + 1usize < tokens.len() && (tokens[start_index].span.begin as usize) < begin {
+        start_index += 1usize
+    }
+    let assemblies = new<u32>()
+    let first = tokens[start_index]
+    var tok_vec = new<Token>()
+    for t in tokens { tok_vec.push(t) }
+    var parser = Parser(assemblies.as_slice(), read bytes, source, Position(start_index, 0u32), Look(first, start_index, Position(start_index, 0u32)), 0u32, 0usize, 0usize, 0usize, 0usize, none, true, new<NodeId>(), new<u8>(), new<usize>(), new<u8>(), Parsed(take tok_vec, new<SyntaxNode>(), new<NodeId>(), none, Diagnostics()))
+    parser.refresh()
+    let outcome = match kind {
+        0u32 => capture parser.expression(1usize),
+        1u32 => capture parser.fragment_statement(),
+        2u32 => capture parser.pattern(0usize, false),
+        3u32 => capture parser.type_name(true),
+        4u32 => capture parser.fragment_path(),
+        5u32 => capture parser.fragment_block(),
+        6u32 => capture parser.declaration(BodyContext.File),
+        _ => { return none }
+    }
+    if outcome.is_failure() || parser.result.diagnostics.error_count != 0usize { return none }
+    present(parser.look.token.span.begin as usize)
 }

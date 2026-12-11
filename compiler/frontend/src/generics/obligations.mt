@@ -8,9 +8,9 @@ import mettle_types.TypeIdentity;
 import super.super.interface_solving.interface_conformance.require_interface_proof;
 import super.super.interface_solving.interface_signatures.typed_interface_signature;
 import super.super.interface_solving.interfaces;
-import super.super.{ CheckError, CheckPhase, Context, Declarations, GenericArgument, GenericBounds, GenericMoves, GenericObligations,
-    GenericPayload, GenericSignature, GenericType, InterfaceRequirement, LayoutValue, NominalType, RegionalEquality, SourceModule,
-    child, has_byte_tail, name, node, scalar_type, source_file, unsupported };
+import super.super.{ Body, CheckError, CheckPhase, Context, Declarations, GenericArgument, GenericBounds, GenericMoves, GenericObligations,
+    GenericPayload, GenericSignature, GenericType, InterfaceRequirement, LayoutValue, NominalType, ProductDemand, RegionalEquality, SourceModule,
+    child, has_byte_tail, merge_generic_slots, name, node, scalar_type, source_file, unsupported };
 import super.super.types.nominal_types.{ annotation_nominal, product_pointee, sourced_borrow };
 import super.super.declaration.declaration_syntax.{ generic_parameter, parameter_annotation };
 import super.super.checking.places.ungroup;
@@ -48,7 +48,7 @@ internal fn require_nominal_argument_bounds(read sources: List<SourceModule>, re
             _ => { throw unsupported(span) }
         }
         let contract = try nominal_bound(sources, declarations, module_mounts, libraries, scope, bound)
-        try declarations[contract.module_index].interfaces.require_instance(contract.index, target, Map<usize, Pointee>(), span)
+        try declarations[contract.module_index].interfaces.require_instance(contract.index, target, Map<usize, Pointee>(), span, List<Pointee>())
     }
 }
 
@@ -89,6 +89,7 @@ internal fn resolve_generic_obligations(read sources: List<SourceModule>, read d
             mounts, libraries, scope, head) else { throw CheckError(CheckPhase.Name, head.span, "unresolved interface") }
         let table = read declarations[contract.module_index].interfaces
         var positional = List<usize>()
+        var concrete_positional = Map<usize, Pointee>()
         var has_concrete_positional = false
         var equalities = Map<usize, Pointee>()
         var read_equalities = Map<usize, RegionalEquality>()
@@ -99,11 +100,19 @@ internal fn resolve_generic_obligations(read sources: List<SourceModule>, read d
                 if argument.kind.is(NodeKind.TypeRegionArgument) { continue }
                 if argument.kind.is(NodeKind.TypeArgument) && argument.operation.is_none() &&
                     argument.children.end - argument.children.begin == 1u32 {
+                    let pos_index = positional.len()
                     let value = try generic_type_argument(parsed, parsed.children[position as usize])
                     if let present(slot) = try generic_parameter(bytes, parsed, value, names) {
                         positional.push(slot)
                     } else {
                         has_concrete_positional = true
+                        let subj_copy = subject
+                        positional.push(subj_copy)
+                        if let success(sc) = capture scalar_type(bytes, value) {
+                            let _ = concrete_positional.insert(pos_index, Pointee.Scalar(sc))
+                        } else if let success(pt) = capture product_pointee(sources, declarations, mounts, libraries, scope, none, value) {
+                            let _ = concrete_positional.insert(pos_index, pt)
+                        }
                     }
                     continue
                 }
@@ -135,17 +144,17 @@ internal fn resolve_generic_obligations(read sources: List<SourceModule>, read d
                 }
             }
         }
-        if !has_concrete_positional {
-            try table.complete_bound_arguments(contract.index, subject, mut positional, bound.span)
-            for position in 0usize..positional.len() {
-                if bounds[positional[position]].unsized && !table.accepts_unsized_argument(contract.index, position) {
-                    throw CheckError(CheckPhase.Type, bound.span, "interface type argument must be sized")
-                }
+        let subj_complete = subject
+        try table.complete_bound_arguments(contract.index, subj_complete, mut positional, bound.span)
+        for position in 0usize..positional.len() {
+            if !concrete_positional.contains_key(position) && bounds[positional[position]].unsized &&
+                !table.accepts_unsized_argument(contract.index, position) {
+                throw CheckError(CheckPhase.Type, bound.span, "interface type argument must be sized")
             }
         }
-        if !positional.is_empty() && (!equalities.is_empty() || !read_equalities.is_empty()) { throw unsupported(bound.span) }
         let _ = stated.insert((contract.module_index, contract.index, positional.as_slice().to_vec()))
-        result.push(InterfaceRequirement(contract, take positional, take equalities, take read_equalities))
+        let subj_req = subject
+        result.push(InterfaceRequirement(subj_req, contract, take positional, take concrete_positional, take equalities, take read_equalities))
     }
     var pending = 0usize
     while pending < result.len() {
@@ -166,7 +175,8 @@ internal fn resolve_generic_obligations(read sources: List<SourceModule>, read d
             }
             if !valid { continue }
             if !stated.insert((contract.module_index, contract.index, arguments.as_slice().to_vec())) { continue }
-            result.push(InterfaceRequirement(contract, take arguments, Map<usize, Pointee>(), Map<usize, RegionalEquality>()))
+            let subj_parent = subject
+            result.push(InterfaceRequirement(subj_parent, contract, take arguments, Map<usize, Pointee>(), Map<usize, Pointee>(), Map<usize, RegionalEquality>()))
         }
         pending += 1usize
     }
@@ -219,7 +229,7 @@ internal fn dependent_product_type(read sources: List<SourceModule>, read declar
             let contract = try nominal_bound(sources, declarations, product_mounts, libraries, origin.module_index, bound)
             let regions = List<usize>()
             try require_abstract_interface(generic.bounds[slot],
-                InterfaceRequirement(contract, List<usize>(), Map<usize, Pointee>(), Map<usize, RegionalEquality>()),
+                InterfaceRequirement(slot, contract, List<usize>(), Map<usize, Pointee>(), Map<usize, Pointee>(), Map<usize, RegionalEquality>()),
                 regions.as_slice(), argument.span)
         }
     }
@@ -234,10 +244,11 @@ internal fn dependent_product_instance(read declarations: List<Declarations>, or
     present(*product)
 }
 
-internal fn dependent_copy_product<region r>(read context: Context<region r>, origin: ProductId,
+internal fn dependent_copy_product<region r>(read context: Context<region r>, mut body: Body, origin: ProductId,
     argument: GenericArgument, span: Span): ProductId throws CheckError {
     let present(product) = dependent_product_instance(context.declarations, origin, argument) else {
-        throw CheckError(CheckPhase.Feature, span, "dependent Copy product requires an existing concrete product application")
+        body.product_demand = present(ProductDemand.UnaryDefault(origin, argument, span))
+        throw unsupported(span)
     }
     if !context.layouts[product.module_index][product.index].value_eligible { throw unsupported(span) }
     product
@@ -281,22 +292,72 @@ internal fn check_generic_format_argument<region r>(read context: Context<region
     read parameters: Map<List<u8>, usize>, mut moved: GenericMoves, argument: NodeId,
     message: ProductId): Unit throws CheckError {
     let parsed = read context.source.syntax
-    let span = node(parsed, argument).span
-    let site = node(parsed, ungroup(parsed, argument))
+    var cursor = argument
+    loop {
+        let cur_node = node(parsed, cursor)
+        if cur_node.kind.is(NodeKind.NamedArgument) && cur_node.children.end - cur_node.children.begin == 2u32 {
+            cursor = child(parsed, cur_node, 1u32)
+            continue
+        }
+        if (cur_node.kind.is(NodeKind.Group) || cur_node.kind.is(NodeKind.Block)) &&
+            cur_node.children.end - cur_node.children.begin == 1u32 {
+            let inner = child(parsed, cur_node, 0u32)
+            if cur_node.kind.is(NodeKind.Block) && node(parsed, inner).semicolon { break }
+            cursor = inner
+            continue
+        }
+        break
+    }
+    let span = node(parsed, cursor).span
+    let site = node(parsed, cursor)
     if site.kind.is(NodeKind.Text) { return }
     if site.kind.is(NodeKind.Interpolation) {
         for index in site.children.begin..site.children.end {
             let part = node(parsed, parsed.children[index as usize])
             if part.kind.is(NodeKind.FormatHole) && part.children.end > part.children.begin {
                 let hole = child(parsed, part, 0u32)
-                let _ = try check_generic_value(context, signature, parameters, mut moved, hole, false, false)
+                let _ = try check_generic_value(context, signature, parameters, mut moved, hole, false, false, none, true)
             }
         }
         return
     }
-    if format_literal_choice(parsed, argument) {
-        let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, false)
+    if site.kind.is(NodeKind.Unsafe) && site.children.end - site.children.begin == 1u32 {
+        let outer = moved.unsafe_context
+        moved.unsafe_context = true
+        try check_generic_format_argument(context, signature, parameters, mut moved, child(parsed, site, 0u32), message)
+        moved.unsafe_context = outer
+        return
+    }
+    if site.kind.is(NodeKind.Block) && site.children.end > site.children.begin {
+        let mark = moved.locals.len()
+        let count = site.children.end - site.children.begin
+        for pos in 0u32..(count - 1u32) {
+            let _ = try check_generic_value(context, signature, parameters, mut moved, child(parsed, site, pos), false, false)
+        }
+        let tail = child(parsed, site, count - 1u32)
+        if node(parsed, tail).semicolon {
+            let _ = try check_generic_value(context, signature, parameters, mut moved, tail, false, false)
+            moved.restore(mark)
+            throw CheckError(CheckPhase.Type, site.span, "an f-string can only be passed to a 'format' parameter")
+        }
+        try check_generic_format_argument(context, signature, parameters, mut moved, tail, message)
+        moved.restore(mark)
+        return
+    }
+    if format_literal_choice(parsed, cursor) {
+        let actual = try check_generic_value(context, signature, parameters, mut moved, cursor, false, false)
         try require_generic_type(actual, GenericType.StaticText, span)
+        return
+    }
+    if site.kind.is(NodeKind.If) && site.children.end - site.children.begin == 3u32 {
+        let cond = child(parsed, site, 0u32)
+        let cond_ty = try check_generic_value(context, signature, parameters, mut moved, cond, false, false, present(Scalar.Bool))
+        try require_generic_type(cond_ty, GenericType.Scalar(Scalar.Bool), node(parsed, cond).span)
+        let before = moved.slots.as_slice().to_vec()
+        try check_generic_format_argument(context, signature, parameters, mut moved, child(parsed, site, 1u32), message)
+        var left_slots = core.mem.replace(mut moved.slots, before)
+        try check_generic_format_argument(context, signature, parameters, mut moved, child(parsed, site, 2u32), message)
+        let _ = merge_generic_slots(mut moved.slots, left_slots)
         return
     }
     if site.kind.is(NodeKind.Name) {
@@ -304,7 +365,23 @@ internal fn check_generic_format_argument<region r>(read context: Context<region
         if moved.find_local(name.as_slice()).is_none(), let present(slot) = parameters.get(name),
             let GenericType.FormatMessage(ty) = signature.parameters[*slot], ty.is(message) { return }
     }
-    throw CheckError(CheckPhase.Feature, span, "native format recipe construction is not supported yet")
+    let actual = try check_generic_value(context, signature, parameters, mut moved, cursor, false, false, none, true)
+    match actual {
+        GenericType.Scalar(Scalar.Never) => {},
+        GenericType.Product(p) | GenericType.ReadProduct(p) => {
+            if !p.is(message) {
+                throw CheckError(CheckPhase.Type, span, "argument does not match the expected format message type")
+            }
+        },
+        GenericType.FormatMessage(ty) => {
+            if !ty.is(message) {
+                throw CheckError(CheckPhase.Type, span, "argument does not match the expected format message type")
+            }
+        },
+        _ => {
+            throw CheckError(CheckPhase.Type, span, "argument does not match the expected format message type")
+        }
+    }
 }
 
 internal fn check_generic_mut_method<region r>(read context: Context<region r>, read signature: GenericSignature,
@@ -445,8 +522,38 @@ internal fn require_abstract_interface(read bounds: GenericBounds, read requirem
     throw CheckError(CheckPhase.Type, span, "generic type argument does not satisfy the required interface")
 }
 
+fn requirement_positional_arguments(read obligation: InterfaceRequirement, target: interfaces.Target,
+    read all_arguments: [GenericArgument]): List<Pointee>? throws CheckError {
+    var positional = with_capacity<Pointee>(obligation.positional.len())
+    for pos in 0usize..obligation.positional.len() {
+        if let present(concrete) = obligation.concrete_positional.get(pos) {
+            positional.push(*concrete)
+            continue
+        }
+        let slot = obligation.positional[pos]
+        if slot < all_arguments.len() {
+            let arg_pt = match all_arguments[slot] {
+                GenericArgument.Named(pt) => pt,
+                GenericArgument.Optional(pt) => match pt {
+                    Pointee.Scalar(s) => Pointee.OptionalScalar(s),
+                    Pointee.Product(p) => Pointee.OptionalProduct(p),
+                    Pointee.Enumeration(e) => Pointee.OptionalEnumeration(e),
+                    other => other
+                },
+                _ => { return none }
+            }
+            positional.push(arg_pt)
+        } else if slot == obligation.subject {
+            positional.push(target.pointee())
+        } else {
+            return none
+        }
+    }
+    present(take positional)
+}
+
 internal fn require_concrete_bounds<region r>(read context: Context<region r>, read bounds: GenericBounds, actual: GenericArgument,
-    span: Span): Unit throws CheckError {
+    span: Span, read all_arguments: List<GenericArgument> = List<GenericArgument>()): Unit throws CheckError {
     let unsized = match actual {
         GenericArgument.Text | GenericArgument.Slice(_) => true,
         GenericArgument.Named(Pointee.Product(id)) => has_byte_tail(context.layouts[id.module_index][id.index]),
@@ -467,12 +574,28 @@ internal fn require_concrete_bounds<region r>(read context: Context<region r>, r
         _ => { throw unsupported(span) }
     }
     for obligation in obligations {
-        if !obligation.positional.is_empty() {
-            throw CheckError(CheckPhase.Feature, span, "native positional interface specialization is not supported yet")
-        }
         if !obligation.read_equalities.is_empty() { throw unsupported(span) }
         let contract = obligation.contract
-        try require_interface_proof(context.sources, context.declarations, context.layouts, context.libraries,
-            contract, target, obligation.equalities, span)
+        if obligation.positional.is_empty() {
+            try require_interface_proof(context.sources, context.declarations, context.layouts, context.libraries,
+                contract, target, obligation.equalities, span)
+        } else {
+            match take try requirement_positional_arguments(obligation, target, all_arguments.as_slice()) {
+                present(positional) => {
+                    try require_interface_proof(context.sources, context.declarations, context.layouts, context.libraries,
+                        contract, target, obligation.equalities, span, take positional)
+                },
+                none => {}
+            }
+        }
+    }
+}
+
+internal fn require_all_concrete_bounds<region r>(read context: Context<region r>, read generic: GenericSignature,
+    read actual_types: List<GenericArgument>, span: Span): Unit throws CheckError {
+    for index in 0usize..generic.bounds.len() {
+        if index < actual_types.len() {
+            try require_concrete_bounds(context, generic.bounds[index], actual_types[index], span, actual_types)
+        }
     }
 }

@@ -62,10 +62,12 @@ python3 tools/selfhost.py stage1
 python3 tools/selfhost.py parity lexer
 python3 tools/selfhost.py parity parser --filter '^check-scalar-test-attribute$'
 python3 tools/selfhost.py stage2
+python3 tools/selfhost.py stage3
 ```
 
 Stage 1 builds `compiler/driver` with the C++ seed. Stage 2 rebuilds it with the
-existing Stage 1 binary. Both use frozen package locks and the pinned LLVM tools;
+existing Stage 1 binary. Stage 3 rebuilds it with Stage 2 and fails unless the two
+binaries are byte-identical. All three use frozen package locks and the pinned LLVM tools;
 neither runs as part of the default CMake build. Select a different seed with
 `--seed PATH` (the runtime archive must be beside it) and use `--output DIR` before
 the subcommand to override `build/linux-x86_64/selfhost`. Lexer and parser

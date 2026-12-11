@@ -11,6 +11,7 @@ import std.macros.format
 import std.path.{ Path, PathBuf, path_buf_from_bytes }
 import std.time.SystemTime
 import super.sha256.Sha256
+import super.inputs.read_file_bytes
 import self.mapping.{ Mapping, snapshot }
 
 pub enum BlobError {
@@ -119,7 +120,7 @@ fn marker(read root: Path): Marker throws io.Error {
         }
     }
     if !info.is_file() || info.len() != MARKER_TEXT.len() as u64 { return Marker.Foreign }
-    let bytes = try fs.read_bytes(path)
+    let bytes = try read_file_bytes(path.as_path())
     if bytes.as_slice() == MARKER_TEXT.as_bytes() { Marker.Native } else { Marker.Foreign }
 }
 

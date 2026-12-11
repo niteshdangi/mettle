@@ -1,10 +1,39 @@
 import alloc.hash_map.Set
+import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, EffectPayload, OutcomeType, PointerAccess, Scalar, SliceBacking, SliceElement }
-import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, IndirectEffect, Local, SpecializedEffect, ValueType, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, expression, finish_expression, name, node, operator_span, optional_cell_deref, receiver_loan_initializer, receiver_loan_uses, require_byte_result_source, require_cell_result_source, require_type, scalar_array_annotation, signature_type, tagged_expression, ungroup, unsupported }
+import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, IndirectEffect, Local, SpecializedEffect, ValueType, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, expression, finish_expression, function_target, module_target, name, node, operator_span, optional_cell_deref, receiver_loan_initializer, receiver_loan_uses, require_byte_result_source, require_cell_result_source, require_type, scalar_array_annotation, signature_type, tagged_expression, ungroup, unsupported }
 import super.patterns.{ bind_copy_tuple_pattern, bind_variant_payload, coerce_placeholder_value, is_mut_borrow_expr, optional_pattern, pattern_variant }
 import super.loans.PlaceRoot
 import super.super.assembly
+
+fn assembly_accepts_value(mut body: Body, class: assembly.RegisterClass, value: ValueType, span: Span): Unit throws CheckError {
+    match value {
+        ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => {
+            if let assembly.RegisterClass.GeneralByte = class {
+                throw CheckError(CheckPhase.Feature, span, "operand type is not supported by the native assembly register class")
+            }
+        },
+        ValueType.Concrete(scalar) => {
+            if !class.accepts_scalar(scalar) {
+                throw CheckError(CheckPhase.Feature, span, "operand type is not supported by the native assembly register class")
+            }
+        },
+        ValueType.Integer(_) => {
+            if let present(scalar) = body.integers.known(value) {
+                if !class.accepts_scalar(scalar) {
+                    throw CheckError(CheckPhase.Feature, span, "operand type is not supported by the native assembly register class")
+                }
+            } else {
+                let default_scalar = if let assembly.RegisterClass.GeneralByte = class { Scalar.U8 } else { Scalar.I32 }
+                try require_type(mut body, present(value), ValueType.Concrete(default_scalar), span)
+            }
+        },
+        _ => {
+            throw CheckError(CheckPhase.Feature, span, "operand type is not supported by the native assembly register class")
+        }
+    }
+}
 
 internal fn statement_expression<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
     id: NodeId, reachable: bool, byte_view: bool, expected_value: ValueType?): ValueType? throws CheckError {
@@ -26,40 +55,88 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
             if body.required_constant { throw unsupported(item.span) }
             let spec = try assembly.describe(context.source, item)
             var destinations = Set<usize>()
-            for (output_id, register) in spec.outputs.as_slice() {
+            for out_idx in 0usize..spec.outputs.len() {
+                let output_id = spec.outputs[out_idx].0
+                let class = spec.output_classes[out_idx]
                 let place = node(parsed, output_id)
-                if !place.kind.is(NodeKind.Name) { throw unsupported(place.span) }
-                let identifier = try name(bytes, parsed, place)
-                let present(destination) = context.resolve(body, identifier) else {
-                    throw CheckError(CheckPhase.Name, place.span, "unresolved assembly output")
+                let place_inner = node(parsed, ungroup(parsed, output_id))
+                if place_inner.kind.is(NodeKind.Name) {
+                    let identifier = try name(bytes, parsed, place_inner)
+                    let present(destination) = context.resolve(body, identifier) else {
+                        throw CheckError(CheckPhase.Name, place.span, "unresolved assembly output")
+                    }
+                    let (is_param, slot) = match destination.binding {
+                        Binding.Local(s) => (false, s),
+                        Binding.Parameter(s) => (true, s),
+                        _ => { throw unsupported(place.span) }
+                    }
+                    let empty = [0usize; 0]
+                    try body.check_unloaned(PlaceRoot(is_param, slot), read empty[..], place.span, reachable)
+                    if !destination.writable { throw CheckError(CheckPhase.Type, place.span, "assembly output requires a writable local") }
+                    if !is_param && !destinations.insert(slot) {
+                        throw CheckError(CheckPhase.Type, place.span, "assembly outputs require distinct local destinations")
+                    }
+                    let present(output) = destination.scalar else { throw unsupported(place.span) }
+                    try assembly_accepts_value(mut body, class, output, place.span)
+                    body.record(output_id, Fact(present(output), present(destination.binding), none))
+                } else if let present(checked) = try checked_place(context, mut body, output_id) {
+                    if checked.read_only || !checked.target.writable {
+                        throw CheckError(CheckPhase.Type, place.span, "assembly output requires a writable place")
+                    }
+                    try body.check_unloaned(checked.path.root, checked.path.fields.as_slice(), place.span, reachable)
+                    let present(output) = checked.target.scalar else { throw unsupported(place.span) }
+                    try assembly_accepts_value(mut body, class, output, place.span)
+                    body.record(output_id, Fact(present(output), present(checked.target.binding), none))
+                } else {
+                    let value = try expression(context, mut body, output_id, reachable)
+                    if let present(output) = value {
+                        try assembly_accepts_value(mut body, class, output, place.span)
+                    }
                 }
-                let Binding.Local(slot) = destination.binding else { throw unsupported(place.span) }
-                let empty = [0usize; 0]
-                try body.check_unloaned(PlaceRoot(false, slot), read empty[..], place.span, reachable)
-                if !destination.writable { throw CheckError(CheckPhase.Type, place.span, "assembly output requires a writable local") }
-                if !destinations.insert(slot) {
-                    throw CheckError(CheckPhase.Type, place.span, "assembly outputs require distinct local destinations")
-                }
-                let present(output) = destination.scalar else { throw unsupported(place.span) }
-                let present(output_type) = body.integers.known(output) else { throw unsupported(place.span) }
-                if !register.accepts(output_type) {
-                    throw CheckError(CheckPhase.Feature, place.span, "operand type is not supported by the native assembly register class")
-                }
-                body.record(output_id, Fact(present(output), present(destination.binding), none))
             }
             var completes = true
-            for (input, register, _) in spec.inputs.as_slice() {
+            for in_idx in 0usize..spec.inputs.len() {
+                let input = spec.inputs[in_idx].0
+                let class = spec.input_classes[in_idx]
                 let at = node(parsed, input).span
                 let value = try expression(context, mut body, input, reachable && completes)
                 if let present(value) = value {
-                    if let present(scalar) = body.integers.known(value) {
-                        if !register.accepts(scalar) {
-                            throw CheckError(CheckPhase.Feature, at, "operand type is not supported by the native assembly register class")
-                        }
-                    } else { try require_type(mut body, present(value), ValueType.Concrete(Scalar.I32), at) }
+                    try assembly_accepts_value(mut body, class, value, at)
                 } else { completes = false }
             }
-            if completes { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+            for const_id in spec.constants.as_slice() {
+                let outer_const = body.required_constant
+                body.required_constant = true
+                let value = try expression(context, mut body, const_id, reachable && completes)
+                body.required_constant = outer_const
+                if let present(value) = value {
+                    if let ValueType.Integer(_) = value {
+                        let resolved = body.integers.known(value).or(Scalar.I32)
+                        try require_type(mut body, present(value), ValueType.Concrete(resolved), node(parsed, const_id).span)
+                    } else if value.is_non_scalar() {
+                        throw CheckError(CheckPhase.Type, node(parsed, const_id).span, "assembly const operand requires a scalar constant")
+                    }
+                } else { completes = false }
+            }
+            for sym_id in spec.symbols.as_slice() {
+                let sym_node = node(parsed, ungroup(parsed, sym_id))
+                if sym_node.kind.is(NodeKind.Field) {
+                    let scope = try module_target(context, body, node(parsed, child(parsed, sym_node, 0u32)), sym_node.span)
+                    let member = node(parsed, child(parsed, sym_node, 1u32))
+                    let spelling = try name(bytes, parsed, member)
+                    if (try constant_target(context, scope, spelling, sym_node.span)).is_none() {
+                        let _ = try function_target(context, scope, spelling, sym_node.span)
+                    }
+                } else if sym_node.kind.is(NodeKind.Name) {
+                    let spelling = try name(bytes, parsed, sym_node)
+                    if (try constant_target(context, context.owner.module_index, spelling, sym_node.span)).is_none() {
+                        let _ = try function_target(context, context.owner.module_index, spelling, sym_node.span)
+                    }
+                } else {
+                    throw CheckError(CheckPhase.Name, sym_node.span, "assembly sym requires a resolved function or static symbol")
+                }
+            }
+            if completes && !spec.noreturn && !spec.naked { present(ValueType.Concrete(Scalar.Unit)) } else { none }
         },
         NodeKind.Assign => { return try check_assignment(context, mut body, item, id, reachable, byte_view) },
         NodeKind.Return => {
@@ -510,7 +587,33 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                 }
                 let ptr_id = child(parsed, target, 0u32)
                 let pv = try expression(context, mut body, ptr_id, reachable, false, false, none, false, false, true)
-                let rv = try expression(context, mut body, rhs, reachable && pv.is_present(), false, false, none, false, false, true)
+                let expected_rhs: ValueType? = if let present(p_actual) = pv {
+                    match p_actual {
+                        ValueType.Pointer(pt) => {
+                            if let PointerAccess.Read = pt.access {
+                                throw CheckError(CheckPhase.Type, node(parsed, ptr_id).span, "cannot write through a read pointer")
+                            }
+                            present(ValueType.from_data(pt.pointee.value_type()))
+                        },
+                        ValueType.DoublePointer(acc, inner) => {
+                            if let PointerAccess.Read = acc {
+                                throw CheckError(CheckPhase.Type, node(parsed, ptr_id).span, "cannot write through a read pointer")
+                            }
+                            present(ValueType.Pointer(inner))
+                        },
+                        ValueType.ByteSlicePointer(acc) => {
+                            if let PointerAccess.Read = acc {
+                                throw CheckError(CheckPhase.Type, node(parsed, ptr_id).span, "cannot write through a read pointer")
+                            }
+                            present(ValueType.Concrete(Scalar.U8))
+                        },
+                        _ => throw CheckError(CheckPhase.Type, node(parsed, ptr_id).span, "cannot dereference non-pointer")
+                    }
+                } else { none }
+                let rv = try expression(context, mut body, rhs, reachable && pv.is_present(), false, false, expected_rhs, false, false, true)
+                if let present(exp_r) = expected_rhs {
+                    try require_type(mut body, rv, exp_r, node(parsed, rhs).span)
+                }
                 let res = if rv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
                 body.record(id, Fact(res, present(Binding.Ext(6u8, 0u8, ptr_id, rhs, NodeId(0u32))), none))
                 return res

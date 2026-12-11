@@ -2,7 +2,7 @@ import alloc.hash_map.{ Map }
 import alloc.vec.{ List, with_capacity }
 import mettle_syntax.{ IndexRange, NodeId, NodeKind, Parsed }
 import mettle_types.{ DataType, EffectPayload, EnumId, EnumRepresentation, FieldType, InlineHint, ObjectLayout, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
-import super.super.{ ActiveItem, AliasState, AsyncKind, CheckError, CheckPhase, Declarations, EnumVariant, Enumeration, Function, FunctionDeclaration, FunctionId, GenericType, InherentOwner, ModuleVisibility, NominalType, ProductField, ProductHeader, ProductParameter, ProductState, SourceModule, annotation_nominal, atomic_annotation, atomic_scalar_field, bare_signature, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, constructor_header, dependent_product_type, enumeration, generic_parameter, has_byte_tail, imported_module, name, node, optional_cell_annotation, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, receiver_borrow_payload, receiver_borrow_product, ref_cell_application, region_product_type, require_nominal_argument_bounds, resolve_generic_obligations, scalar_array_annotation, signature_header, signature_type, single_read_payload, source_file, sourced_borrow, unsupported }
+import super.super.{ ActiveItem, AliasState, AsyncKind, CheckError, CheckPhase, Declarations, EnumVariant, Enumeration, Function, FunctionDeclaration, FunctionId, GenericObligations, GenericType, InherentOwner, ModuleVisibility, NominalType, ProductField, ProductHeader, ProductParameter, ProductState, SourceModule, annotation_nominal, atomic_annotation, atomic_scalar_field, bare_signature, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, constructor_header, dependent_product_type, enumeration, generic_parameter, has_byte_tail, imported_module, name, node, optional_cell_annotation, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, receiver_borrow_payload, receiver_borrow_product, ref_cell_application, region_product_type, require_nominal_argument_bounds, resolve_generic_obligations, scalar_array_annotation, signature_header, signature_type, single_read_payload, source_file, sourced_borrow, unsupported }
 import super.super.interface_solving.interfaces
 import super.super.interface_solving.interface_signatures.{ resolve_interface_contracts, resolve_superinterfaces }
 import super.super.interface_solving.interface_conformance.{ InterfaceDefault, check_associated_bounds, implement_abstract_scalar, implement_typed_interface, materialize_interface_default, register_generic_implementations, register_nominal_implementations }
@@ -256,6 +256,23 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 generic.bounds.len()
             } else { 0usize }
             for parameter in 0usize..parameter_count {
+                let static_id = declarations[module_index].function_headers[index].generics.as_view().or_panic().bounds[parameter].static_bound
+                if let present(id) = static_id {
+                    let bound = node(parsed, id)
+                    if (try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, bound)).is_present() {
+                        let generic = declarations[module_index].function_headers[index].generics.as_mut().or_panic()
+                        generic.bounds[parameter].static_bound = none
+                        let existing = core.mem.replace(mut generic.bounds[parameter].nominal, GenericObligations.Unresolved(List<NodeId>()))
+                        generic.bounds[parameter].nominal = match take existing {
+                            GenericObligations.Unresolved(list) => {
+                                var updated = take list
+                                updated.push(id)
+                                GenericObligations.Unresolved(take updated)
+                            },
+                            other => take other
+                        }
+                    }
+                }
                 let signature = read declarations[module_index].function_headers[index].generics.as_view().or_panic()
                 let resolved = match take capture resolve_generic_obligations(sources, declarations, module_mounts, libraries, module_index,
                     signature.bounds, parameter, signature.regions, signature.names) {
@@ -271,14 +288,6 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 var resolved_parameters = List<(usize, GenericType)>()
                 let header = read declarations[module_index].function_headers[index]
                 if let present(generic) = header.generics.as_view() {
-                    for bounds in generic.bounds.as_slice() {
-                        if let present(id) = bounds.static_bound {
-                            let bound = node(parsed, id)
-                            if (try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, bound)).is_present() {
-                                throw CheckError(CheckPhase.Feature, bound.span, "native nominal generic bounds are not supported yet")
-                            }
-                        }
-                    }
                     let error = if let present(GenericType.DeferredResult(id)) = generic.error {
                         let annotation = node(parsed, id)
                         if annotation.kind.is(NodeKind.TypeApply),
@@ -789,15 +798,19 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 }
             } else { none }
             var result_source: usize? = none
-            let named_borrow = if !foreign && header.region_binder.is_none() && header.method_receiver.is_none(),
+            let named_borrow = if !foreign && header.region_binder.is_none(),
                 let present(payload) = try single_read_payload(bytes, parsed, annotation) {
                 let lifetime = node(parsed, child(parsed, annotation, 1u32))
                 let spelling = read bytes[lifetime.span.begin as usize..lifetime.span.end as usize]
                 if spelling != b"static" && spelling != b"self" {
+                    let param_offset = if let present(method) = header.method_receiver,
+                        !(if let interfaces.Receiver.Static = method.access { true } else { false }) {
+                        1usize
+                    } else { 0usize }
                     for index in 0usize..header.parameters.len() {
                         let parameter = node(parsed, header.parameters[index])
                         let identifier = try name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32)))
-                        if identifier.as_slice() == spelling { result_source = present(index); break }
+                        if identifier.as_slice() == spelling { result_source = present(index + param_offset); break }
                     }
                     let present(index) = result_source else {
                         throw CheckError(CheckPhase.Region, lifetime.span, "unknown return borrow source")
@@ -874,8 +887,8 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
             let result = if let present(product) = header.constructor { DataType.ProductPlace(product) }
                 else if annotation.kind.is(NodeKind.Block) { DataType.Scalar(Scalar.Unit) }
                 else if let present(result) = region_result { result }
-                else if let present(result) = borrowed { result }
                 else if let present(result) = named_borrow { result }
+                else if let present(result) = borrowed { result }
                 else {
                     match capture signature_type(sources, declarations, layouts, module_mounts, libraries, module_index,
                         annotation, !foreign, true, false, !foreign) {
@@ -985,7 +998,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                     }
                 } else {
                     match capture declarations[parent.module_index].interfaces.require_instance(parent.index, implementation.target,
-                        Map<usize, Pointee>(), implementation.span) {
+                        Map<usize, Pointee>(), implementation.span, List<Pointee>()) {
                         success(_) => {},
                         failure(error) => { throw error }
                     }

@@ -9,7 +9,7 @@ import super.super.types.type_resolution.copy_payload_from_pointee;
 import super.calls.call_expression;
 import super.value_checks.{ check_index, check_name_or_field, value_expression };
 import super.statement_checks.{ check_binding, check_block, statement_expression };
-import super.patterns.{ bind_copy_tuple_pattern, bind_variant_payload, check_match, coerce_placeholder_value, join_tuple_or_demand,
+import super.patterns.{ bind_copy_tuple_pattern, bind_variant_payload, check_array_pattern, check_match, check_scalar_pattern, check_subpattern, coerce_placeholder_value, is_array_or_slice_value, join_tuple_or_demand,
     join_tuple_products, join_view_types, pattern_enum, pattern_variant, rewrite_branch_result, tuple_has_placeholder };
 import super.loans.{ LoanIndex, LoanMode };
 import super.super.declaration.constants;
@@ -496,17 +496,37 @@ fn control_expression<region r>(read context: Context<region r>, mut body: Body,
                     let reg = ai == 0u32
                     if sub.kind.is(NodeKind.PatternTuple) {
                         let n = (sub.children.end - sub.children.begin) as usize
+                        if n != elem_types.len() {
+                            throw CheckError(CheckPhase.Type, sub.span, "tuple pattern arity does not match subject")
+                        }
                         for ei in 0usize..n {
-                            if ei >= elem_types.len() { break }
                             let cid = child(parsed, sub, ei as u32)
                             let cnode = node(parsed, cid)
                             let ety = elem_types[ei]
                             if cnode.kind.is(NodeKind.PatternWildcard) { continue }
+                            if cnode.kind.is(NodeKind.PatternLiteral) || cnode.kind.is(NodeKind.PatternRange) ||
+                                cnode.kind.is(NodeKind.Boolean) || cnode.kind.is(NodeKind.Integer) ||
+                                cnode.kind.is(NodeKind.Character) || cnode.kind.is(NodeKind.Byte) {
+                                if ety.is_non_scalar() {
+                                    throw CheckError(CheckPhase.Type, cnode.span, "scalar literal pattern cannot match a non-scalar tuple element")
+                                }
+                                let scalar = body.integers.known(ety).or(Scalar.I32)
+                                try require_type(mut body, present(ety), ValueType.Concrete(scalar), cnode.span)
+                                if cnode.kind.is(NodeKind.PatternLiteral) || cnode.kind.is(NodeKind.PatternRange) {
+                                    try check_scalar_pattern(context, mut body, cid, scalar, reg)
+                                } else {
+                                    let lit_vt = try expression(context, mut body, cid, reachable, false, false, present(ValueType.Concrete(scalar)))
+                                    try require_type(mut body, lit_vt, ValueType.Concrete(scalar), cnode.span)
+                                }
+                                continue
+                            }
                             if cnode.kind.is(NodeKind.Name) && reg {
                                 let sp = try name(bytes, parsed, cnode)
                                 let slot = Binding.Local(body.local_count)
                                 body.local_count += 1usize
                                 body.bind_local(take sp, Local(present(ety), slot, false))
+                            } else if cnode.kind.is(NodeKind.PatternAt) || cnode.kind.is(NodeKind.PatternArray) {
+                                let _ = try check_subpattern(context, mut body, cid, ety, false, reg)
                             } else if cnode.kind.is(NodeKind.PatternVariant), let ValueType.Enumeration(owner) = ety {
                                 let _ = try pattern_variant(context, mut body, cid, owner, true, false, reg)
                             }
@@ -583,6 +603,40 @@ fn control_expression<region r>(read context: Context<region r>, mut body: Body,
                     }
                 }
                 return present(ValueType.Concrete(Scalar.Bool))
+            }
+            if alternatives.kind.is(NodeKind.PatternAt) {
+                let present(inp) = input else { return none }
+                let _ = try check_subpattern(context, mut body, pattern, inp, false, true)
+                return present(ValueType.Concrete(Scalar.Bool))
+            }
+            if alternatives.kind.is(NodeKind.PatternArray) {
+                let present(inp) = input else { return none }
+                let _ = try check_array_pattern(context, mut body, pattern, inp, false, true)
+                return present(ValueType.Concrete(Scalar.Bool))
+            }
+            if alternatives.kind.is(NodeKind.PatternRange) || alternatives.kind.is(NodeKind.PatternLiteral) ||
+                alternatives.kind.is(NodeKind.Integer) || alternatives.kind.is(NodeKind.Character) ||
+                alternatives.kind.is(NodeKind.Byte) || alternatives.kind.is(NodeKind.Boolean) || alternatives.kind.is(NodeKind.Unary) {
+                let present(inp) = input else { return none }
+                if inp.is_non_scalar() {
+                    throw CheckError(CheckPhase.Type, alternatives.span, "scalar pattern cannot match a non-scalar scrutinee")
+                }
+                let sc = body.integers.known(inp).or(Scalar.I32)
+                try require_type(mut body, input, ValueType.Concrete(sc), alternatives.span)
+                try check_scalar_pattern(context, mut body, pattern, sc, true)
+                return present(ValueType.Concrete(Scalar.Bool))
+            }
+            if alternatives.kind.is(NodeKind.PatternOr), let present(inp) = input {
+                if is_array_or_slice_value(inp) {
+                    let _ = try check_subpattern(context, mut body, pattern, inp, false, true)
+                    return present(ValueType.Concrete(Scalar.Bool))
+                }
+                if !inp.is_non_scalar(), (if let ValueType.Enumeration(_) | ValueType.Optional(_) | ValueType.Outcome(_) | ValueType.Product(_) = inp { false } else { true }) {
+                    let sc = body.integers.known(inp).or(Scalar.I32)
+                    try require_type(mut body, input, ValueType.Concrete(sc), alternatives.span)
+                    try check_scalar_pattern(context, mut body, pattern, sc, true)
+                    return present(ValueType.Concrete(Scalar.Bool))
+                }
             }
             let owner = try pattern_enum(input, item.span)
             let enum_read_payload = cond_projecting && !context.declarations[owner.module_index].enumerations[owner.index].copyable
@@ -795,7 +849,15 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, item: S
         let ok = if l_bytes && r_bytes { true }
             else if left.is_text() && right.is_text() { true }
             else if eq_only && left.slice().is_present() && right.slice().is_present() { true }
-            else if eq_only, let ValueType.Optional(_) = left, let ValueType.Optional(_) = right { true }
+            else if eq_only, let ValueType.Optional(lp) = left, let ValueType.Optional(rp) = right {
+                match (lp, rp) {
+                    (mettle_types.CopyPayload.Product(a) | mettle_types.CopyPayload.ReadProduct(a),
+                     mettle_types.CopyPayload.Product(b) | mettle_types.CopyPayload.ReadProduct(b)) => a.is(b),
+                    (mettle_types.CopyPayload.Enumeration(a) | mettle_types.CopyPayload.ReadEnumeration(a),
+                     mettle_types.CopyPayload.Enumeration(b) | mettle_types.CopyPayload.ReadEnumeration(b)) => a.is(b),
+                    _ => lp.value_type().is(rp.value_type())
+                }
+            }
             else if eq_only, let ValueType.Enumeration(a) = left, let ValueType.Enumeration(b) = right { a.is(b) }
             else {
                 let lp = match left { ValueType.Product(p) => present(p), ValueType.ReadProduct(p) => present(p), ValueType.ReadByteProduct(p) => present(p), _ => none }
@@ -908,7 +970,7 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
             (ValueType.Optional(mettle_types.CopyPayload.Enumeration(a)), ValueType.Optional(mettle_types.CopyPayload.ReadEnumeration(b))) => a.is(b),
             (ValueType.Optional(mettle_types.CopyPayload.ReadEnumeration(a)), ValueType.Optional(mettle_types.CopyPayload.Enumeration(b))) => a.is(b),
             (ValueType.Product(a), ValueType.ReadProduct(b) | ValueType.ReadByteProduct(b)) => a.module_index == b.module_index && a.index == b.index,
-            (ValueType.ReadProduct(a) | ValueType.ReadByteProduct(a), ValueType.Product(b)) => a.module_index == b.module_index && a.index == b.index,
+            (ValueType.ReadProduct(a) | ValueType.ReadByteProduct(a) | ValueType.RegionProduct(a, _), ValueType.Product(b)) => a.module_index == b.module_index && a.index == b.index,
             (ValueType.ReadProduct(a), ValueType.ReadByteProduct(b)) => a.is(b),
             (ValueType.ReadByteProduct(a), ValueType.ReadProduct(b)) => a.is(b),
             (_, ValueType.BorrowedBytes) => value.is_bytes(),
