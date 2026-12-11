@@ -34,7 +34,7 @@ internal fn effect_payload_value_eligible(payload: EffectPayload, read states: L
         EffectPayload.Product(target) => states[target.module_index][target.index].value_eligible,
         EffectPayload.Enumeration(target) => declarations[target.module_index].enumerations[target.index].copyable &&
             declarations[target.module_index].enumerations[target.index].value_eligible,
-        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.ByteSlicePointer(_) => true
+        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) => true
     }
 }
 
@@ -45,7 +45,7 @@ internal fn effect_payload_read_eligible(payload: EffectPayload, read states: Li
         EffectPayload.Product(target) => states[target.module_index][target.index].read_eligible,
         EffectPayload.Enumeration(target) => declarations[target.module_index].enumerations[target.index].copyable &&
             declarations[target.module_index].enumerations[target.index].value_eligible,
-        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.ByteSlicePointer(_) => true
+        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) => true
     }
 }
 

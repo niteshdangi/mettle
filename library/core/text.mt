@@ -1255,6 +1255,77 @@ extend<region r, P: DebugPattern> RMatchIndices<region r, P> implements Debug {
     }
 }
 
+// Concrete iterator storage for native lowering of the forward text iterators.
+type TextParts<region r> {
+    text: read Text from r
+    separator: read Text from r
+    separator_char: char
+    mode: u8
+    offset: usize
+    done: bool
+}
+
+extend<region r> TextParts<region r> implements Iterator {
+    type Item = read Text from r
+
+    mut fn next(): (read Text from r)? {
+        if self.done { return none }
+        let text = self.text
+        let bytes = text.as_bytes()
+        let start = self.offset
+        let size = bytes.len()
+        if self.mode == 1u8 {
+            var first = start
+            while first < size && is_ascii_whitespace(bytes[first]) { first += 1usize }
+            if first == size { self.done = true; return none }
+            var end = first + 1usize
+            while end < size && !is_ascii_whitespace(bytes[end]) { end += 1usize }
+            self.offset = end
+            return present(text.split_at(end).0.split_at(first).1)
+        }
+        if self.mode == 2u8 {
+            if start == size { return none }
+            var end = start
+            while end < size && bytes[end] != b'\n' { end += 1usize }
+            self.offset = if end < size { end + 1usize } else { size }
+            if end < size && end > start && bytes[end - 1usize] == b'\r' { end -= 1usize }
+            return present(text.split_at(end).0.split_at(start).1)
+        }
+        if self.mode == 0u8 && self.separator.is_empty() {
+            if start == 0usize {
+                self.offset = 1usize
+                return present(text.split_at(0usize).0)
+            }
+            let first = start - 1usize
+            if first == size {
+                self.done = true
+                return present(text.split_at(size).1)
+            }
+            let end = first + scalar_width(bytes, first)
+            self.offset = end + 1usize
+            return present(text.split_at(end).0.split_at(first).1)
+        }
+        let rest = text.split_at(start).1
+        if self.mode == 4u8 {
+            var index = start
+            let separator = self.separator_char
+            for scalar in rest.chars() {
+                let end = index + scalar_width(bytes, index)
+                if scalar == separator {
+                    self.offset = end
+                    return present(text.split_at(index).0.split_at(start).1)
+                }
+                index = end
+            }
+        } else if let present((part, tail)) = rest.split_once(self.separator) {
+            self.offset = size - tail.len()
+            return present(part)
+        }
+        self.done = true
+        present(rest)
+    }
+}
+
 // Lines ended by `\n` or `\r\n`; a final line without a terminator is kept and
 // a trailing terminator does not produce an empty line.
 pub type Lines<region r> { text: read Text from r; front: usize; back: usize; newline: read Text from r }

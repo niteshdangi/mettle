@@ -981,6 +981,7 @@ type Body {
     addressed_parameters: Set<usize>
     taken_places: Set<(bool, usize)>
     read_enum_bindings: Set<usize>
+    scoped_slice_capture: NodeId?
     propagating: bool
     effect: DataType?
     asynchronous: bool
@@ -1658,7 +1659,7 @@ fn owned_effect_payload(read declarations: List<Declarations>, read layouts: Lis
     payload: EffectPayload, structural: bool, mut seen: Set<(usize, usize)>, mut pending: List<ProductId>): bool {
     match payload {
         EffectPayload.Scalar(scalar) => !scalar.is(Scalar.Never),
-        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.ByteSlicePointer(_) => true,
+        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) => true,
         EffectPayload.Product(target) => {
             if layouts[target.module_index][target.index].value_eligible { true }
             else if structural {

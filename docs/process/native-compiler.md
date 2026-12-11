@@ -478,7 +478,10 @@ and an exhaustive two-arm match supplies only the selected typed payload to
 its arm. Compound capture, nested outcomes, general payload patterns, outcome
 places, and `Never` as a stored payload remain unsupported. Capturing a raw
 byte-slice pointer preserves its address, length, access mode, and unsafe
-dereference requirements. Hosted entry and C ABI cannot expose typed failure.
+dereference requirements. An immediate match can capture a throwing method
+with a readonly byte-slice result. The match borrows the stable receiver
+through the selected arm, and the success binding is a readonly slice.
+Hosted entry and C ABI cannot expose typed failure.
 `throws Never` remains unsupported.
 Native typed-generic functions check `throw` against the abstract error
 annotation before specialization. Direct instantiations with supported
@@ -533,8 +536,10 @@ loan when another branch supplies a loan; such a join cannot then be returned
 as static. Text supports byte length and emptiness but not indexing.
 `split_once` with a Text or `char`
 pattern lowers inline: each loop and join passes exactly the values live at
-that edge, and the results borrow the receiver. Iterating `split`, `lines` and
-`split_ascii_whitespace` results is not yet supported natively.
+that edge, and the results borrow the receiver. Native forward iteration over
+`split` with a Text or `char` separator, `lines`, and
+`split_ascii_whitespace` retains the receiver and cursor in the iterator.
+Each step returns a borrowed view of the current part.
 Ordinary safe direct functions may declare trailing scalar, borrowed Text or
 readonly Copy product defaults. A Text default must have static backing.
 A Copy product default returning a fresh value is materialized in caller

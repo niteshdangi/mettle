@@ -339,14 +339,8 @@ extend PackageFlags {
             if index == args.len() { return PackageOption.Invalid }
             let present(value) = args[index].as_os_str().to_str() else { return PackageOption.Invalid }
             if !value.is_empty() && value.as_bytes()[0usize] == b'-' { return PackageOption.Invalid }
-            // Fields are cut by index: the native compiler does not yet lower `Text.split`.
-            var start = 0usize
-            while start <= value.len() {
-                let rest = value.split_at(start).1
-                let length = rest.find_byte(b',').or(rest.len())
-                let feature = rest.split_at(length).0
+            for feature in value.split(',') {
                 if !feature.is_empty() { self.options.features.push(from_text(feature)) }
-                start += length + 1usize
             }
             return PackageOption.Accepted
         } else if option.same(os_str_from_text("--no-default-features")) {

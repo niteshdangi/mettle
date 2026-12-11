@@ -1018,10 +1018,6 @@ extend<R: Reader> Bytes<R> implements core.iter.Iterator {
     }
 }
 
-fn buffered_len<B: BufRead + unsized>(mut reader: B): usize throws Error {
-    (try reader.fill_buf()).len()
-}
-
 pub interface BufRead: Reader {
     mut fn fill_buf(): read [u8] from self throws Error;
     mut fn consume(n: usize): Unit;
@@ -1029,23 +1025,22 @@ pub interface BufRead: Reader {
     mut fn read_until(delimiter: u8, mut out: List<u8>): usize throws Error {
         var total = 0usize
         while true {
-            // Retry interruptions on a length probe, then borrow the filled buffer:
-            // the native compiler cannot yet capture a call returning a borrowed slice.
-            match take capture buffered_len(mut self) {
-                success(_) => {},
+            var count = 0usize
+            var used = 0usize
+            match take capture self.fill_buf() {
+                success(available) => {
+                    if available.len() == 0usize { break }
+                    while count < available.len() && available[count] != delimiter {
+                        count += 1usize
+                    }
+                    used = if count < available.len() { count + 1usize } else { count }
+                    out.extend_from_slice(available.split_at(used).0)
+                },
                 failure(error) => {
                     if error.kind().is(ErrorKind.Interrupted) { continue }
                     throw error
                 }
             }
-            let available = try self.fill_buf()
-            if available.len() == 0usize { break }
-            var count = 0usize
-            while count < available.len() && available[count] != delimiter {
-                count += 1usize
-            }
-            let used = if count < available.len() { count + 1usize } else { count }
-            out.extend_from_slice(available.split_at(used).0)
             self.consume(used)
             total += used
             if used > count { break }
@@ -1056,22 +1051,21 @@ pub interface BufRead: Reader {
     mut fn skip_until(delimiter: u8): usize throws Error {
         var total = 0usize
         while true {
-            // Retry interruptions on a length probe, then borrow the filled buffer:
-            // the native compiler cannot yet capture a call returning a borrowed slice.
-            match take capture buffered_len(mut self) {
-                success(_) => {},
+            var count = 0usize
+            var used = 0usize
+            match take capture self.fill_buf() {
+                success(available) => {
+                    if available.len() == 0usize { break }
+                    while count < available.len() && available[count] != delimiter {
+                        count += 1usize
+                    }
+                    used = if count < available.len() { count + 1usize } else { count }
+                },
                 failure(error) => {
                     if error.kind().is(ErrorKind.Interrupted) { continue }
                     throw error
                 }
             }
-            let available = try self.fill_buf()
-            if available.len() == 0usize { break }
-            var count = 0usize
-            while count < available.len() && available[count] != delimiter {
-                count += 1usize
-            }
-            let used = if count < available.len() { count + 1usize } else { count }
             self.consume(used)
             total += used
             if used > count { break }

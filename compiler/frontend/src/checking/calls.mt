@@ -2082,6 +2082,18 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
                 else { throw unsupported(span) }
             let err = if let present(p) = error.effect_payload() { p }
                 else { throw unsupported(span) }
+            if let EffectPayload.BorrowedBytes = ok {
+                let diagnostic = CheckError(CheckPhase.Region, span, "capture of a borrowed receiver slice requires an immediate match")
+                let present(scoped) = body.scoped_slice_capture else { throw diagnostic }
+                if first != 1usize || scoped.index != id.index { throw diagnostic }
+                let callee = node(parsed, child(parsed, node(parsed, id), 0u32))
+                let receiver_id = child(parsed, callee, 0u32)
+                let present(place) = try checked_place(context, mut body, receiver_id) else {
+                    throw CheckError(CheckPhase.Region, span, "captured receiver slice requires a stable receiver place")
+                }
+                try body.check_unloaned(place.path.root, place.path.fields.as_slice(), span, reachable, LoanMode.Shared)
+                if reachable && completes { body.exclusive_loans.acquire(place.path, LoanMode.Shared) }
+            }
             let outcome = OutcomeType(ok, err)
             let result = if completes { present(ValueType.Outcome(outcome)) } else { none }
             return (result, Binding.CaptureCall(target, outcome, value_receiver))

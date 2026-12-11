@@ -198,6 +198,7 @@ fn outcome_success_identity(payload: EffectPayload, span: Span): GenericArgument
         EffectPayload.OptionalProduct(id) => GenericArgument.Optional(Pointee.Product(id)),
         EffectPayload.OptionalEnumeration(id) => GenericArgument.Optional(Pointee.Enumeration(id)),
         EffectPayload.Text => GenericArgument.Text,
+        EffectPayload.BorrowedBytes => GenericArgument.Slice(Pointee.Scalar(Scalar.U8)),
         EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.ByteSlicePointer(_) => throw unsupported(span)
     }
 }
