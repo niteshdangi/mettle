@@ -14,7 +14,7 @@ import super.super.{ CallbackBound, CallbackOutput, CheckError, CheckPhase, Cons
 import super.super.types.nominal_types.{ byte_slice_annotation, inherited_read_contract, product_field_type, product_member, receiver_borrow_payload, single_read_payload,
     thin_pointee };
 import super.super.declaration.declaration_syntax.{ const_array_count, contains_generic_parameter, dependent_pointer, enumeration, generic_parameter, parameter_annotation,
-    thin_pointer_access };
+    required_parameter_count, thin_pointer_access };
 import super.super.resolution.name_lookup.{ constant_target, constructor_target, declared_module, function_target, generated_constructor, inherent_instance_target, inherent_method_declaration, inside_module, module_path_target, ref_cell_new_root,
     static_method_declaration, visible_nominal };
 import super.super.resolution.intrinsics.{ intrinsic_root, macro_reference_scope, operator_span, type_query, unshadowed_core_module };
@@ -328,6 +328,7 @@ fn same_generic_type(lhs: GenericType, rhs: GenericType): bool {
         (GenericType.ReadRefCell(a, r), GenericType.ReadRefCell(b, s)) => a == b && r == s,
         (GenericType.Scalar(left), GenericType.Scalar(right)) => left.is(right),
         (GenericType.Parameter(left), GenericType.Parameter(right)) => left == right,
+        (GenericType.ReadParameter(left), GenericType.ReadParameter(right)) => left == right,
         (GenericType.Pointer(left), GenericType.Pointer(right)) => left.is(right),
         (GenericType.ByteSlicePointer(left), GenericType.ByteSlicePointer(right)) => left as u32 == right as u32,
         (GenericType.PointerParameter(a, left), GenericType.PointerParameter(b, right)) =>
@@ -1122,11 +1123,14 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
         }
     }
     let args = node(parsed, child(parsed, item, 1u32))
-    if args.children.end - args.children.begin != called.parameters.len() as u32 {
+    let supplied = (args.children.end - args.children.begin) as usize
+    let decl_parsed = read source_file(context.sources, target.module_index).syntax
+    if supplied > called.parameters.len() ||
+        (supplied < called.parameters.len() && supplied < required_parameter_count(decl_parsed, header.parameters)) {
         throw CheckError(CheckPhase.Type, args.span, "function argument count does not match its parameters")
     }
     var completes = true
-    for index in 0usize..called.parameters.len() {
+    for index in 0usize..supplied {
         let operand = child(parsed, args, index as u32)
         let span = node(parsed, operand).span
         let param_ty = called.parameters[index]
@@ -1145,7 +1149,7 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
                 current_regions.as_slice(), unchanged, span)
             try require_generic_type(actual, required, span)
             if let GenericType.Scalar(Scalar.Never) = actual {
-                if index + 1usize != called.parameters.len() { throw unsupported(span) }
+                if index + 1usize != supplied { throw unsupported(span) }
                 completes = false
             }
             continue
@@ -1159,7 +1163,7 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
             called.takes[index], expected)
         try require_generic_type(actual, required, span)
         if let GenericType.Scalar(Scalar.Never) = actual {
-            if index + 1usize != called.parameters.len() { throw unsupported(span) }
+            if index + 1usize != supplied { throw unsupported(span) }
             completes = false
         }
     }

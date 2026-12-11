@@ -35,9 +35,7 @@ fn load_module(read source: path.Path, index: usize, package_index: usize, paren
     let items = match take capture active_items(bytes.as_slice(), parsed, features, debug_assertions) {
         success(items) => take items,
         failure(error) => {
-            // Native lowering cannot yet fill default arguments of generic callees
-            // (report_check_error is generic over PathInput), so pass the detail.
-            let _ = try report_check_error(source, bytes.as_slice(), error, no_origins.as_slice(), "")
+            let _ = try report_check_error(source, bytes.as_slice(), error, no_origins.as_slice())
             return none
         }
     }
@@ -338,7 +336,7 @@ fn expand_loaded(mut loaded: PackageSources, read packages: [ResolvedPackage],
             failure(error) => {
                 let original = source_file(loaded.sources, current).bytes.as_slice()
                 let source = loaded.paths[current].source.as_path()
-                let _ = try report_check_error(source, original, error, expansion.origins.as_slice(), "")
+                let _ = try report_check_error(source, original, error, expansion.origins.as_slice())
                 return false
             }
         }

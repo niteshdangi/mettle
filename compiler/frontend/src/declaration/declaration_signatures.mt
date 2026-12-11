@@ -405,6 +405,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                                     success(DataType.Product(product)) => GenericType.Product(product),
                                     success(DataType.Enumeration(id)) => GenericType.Enumeration(id),
                                     success(DataType.Scalar(scalar)) => GenericType.Scalar(scalar),
+                                    success(DataType.Optional(payload)) => GenericType.Optional(payload),
                                     success(DataType.Pointer(pointer)) => GenericType.Pointer(pointer),
                                     success(DataType.ByteSlicePointer(access)) => GenericType.ByteSlicePointer(access),
                                     _ => GenericType.Scalar(Scalar.Unit)

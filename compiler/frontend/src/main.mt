@@ -2000,7 +2000,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         for request in take requests {
             let call = request.call
             let effect = request.effect
-            let target = try intern_specialization(take request, product_states, mut declarations, mut instances, mut pending)
+            let target = try intern_specialization(take request, sources, product_states, mut declarations, mut instances, mut pending)
             let _ = enqueued.insert((target.module_index, target.index))
             let binding = match effect {
                 SpecializedEffect.Plain => if node(source_file(sources, owner).syntax, call).kind.is(NodeKind.GenericApply) {

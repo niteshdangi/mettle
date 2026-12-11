@@ -7,7 +7,7 @@ import super.super.{ byte_pointer_intrinsic, call_argument, caller_location, che
 import super.super.interface_solving.interface_conformance.interface_application
 import super.super.types.nominal_types.{ byte_slice_annotation, product_field_type, product_member, read_product_type }
 import super.super.types.type_resolution.copy_payload_from_pointee
-import super.super.declaration.declaration_syntax.generic_parameter
+import super.super.declaration.declaration_syntax.{ generic_parameter, required_parameter_count }
 import super.super.generics.obligations.{ dependent_copy_product, require_concrete_bounds }
 import super.patterns.coerce_placeholder_value
 import super.arguments.place_argument
@@ -1243,7 +1243,10 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
     }
     let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
     try require_call_safety(header.unsafe_call, body.unsafe_context, node(parsed, id).span)
-    if arguments.children.end - arguments.children.begin != signature.parameters.len() as u32 {
+    let supplied = (arguments.children.end - arguments.children.begin) as usize
+    let decl_parsed = read source_file(context.sources, declaration.module_index).syntax
+    if supplied > signature.parameters.len() ||
+        (supplied < signature.parameters.len() && supplied < required_parameter_count(decl_parsed, header.parameters)) {
         throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
     }
     var inferred = with_capacity<GenericArgument?>(signature.names.len())
@@ -1257,7 +1260,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
     }
     var deferred_ints = List<(NodeId, ValueType, usize)>()
     var completes = true
-    for index in 0usize..signature.parameters.len() {
+    for index in 0usize..supplied {
         let argument = child(parsed, arguments, index as u32)
         let parameter = signature.parameters[index]
         let span = node(parsed, argument).span

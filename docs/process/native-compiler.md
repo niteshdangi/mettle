@@ -555,16 +555,17 @@ readonly Copy product defaults. A Text default must have static backing.
 A Copy product default returning a fresh value is materialized in caller
 storage and passed by readonly reference. Earlier required parameters
 can also be eligible Copy products, enums, optionals, or supported read views.
-Each default is checked in its declaration module as a private
-function of the earlier parameters, even when never used. Calls evaluate
+Nongeneric defaults are checked in their declaration module as private
+functions of the earlier parameters, even when never used. Calls evaluate
 supplied positional arguments first, then call the missing defaults in
 declaration order with the values already computed. These calls use the
 ordinary verified IR call contract. A region-only binder may anchor a required
 readonly slice parameter; a default can read that slice without transferring
 its backing. Calls needing a default cannot share affine array temporaries
 between a helper and the target. Inherent methods use the same path, including
-an owned `take` default such as an empty `List`. Defaults on type-generic
-functions remain unsupported.
+an owned `take` default such as an empty `List`. Generic specializations use
+parameterless helpers for trailing Text, integer, boolean and `none` literals.
+Omitted arguments use the specialized parameter types.
 Unsafe default expressions, typed failure propagation from a default, and caller
 tracking remain unsupported. An otherwise supported direct throwing function
 evaluates its defaults before the call, whether the result is propagated or

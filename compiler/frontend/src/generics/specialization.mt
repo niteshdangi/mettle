@@ -10,13 +10,14 @@ import mettle_types.TypeIdentity;
 import super.super.types.type_resolution.tuple_key;
 import super.super.interface_solving.interfaces;
 import super.super.{ BinaryProductDemand, Binding, Body, CallbackBound, CallbackOutput, CheckError, CheckPhase, CheckedPlace, ClosureDemand, Context, Declarations,
-    DefinitionWork, Fact, Function, FunctionDeclaration, FunctionId, GenericArgument, GenericBounds, GenericSignature, GenericType,
-    InherentOwner, MutArgument, NominalType, ProductDemand, ProductState, Specialization, SpecializationArguments, SpecializedEffect,
+    DefaultArguments, DefinitionWork, Fact, Function, FunctionDeclaration, FunctionId, GenericArgument, GenericBounds, GenericSignature, GenericType,
+    InherentOwner, MutArgument, NominalType, ProductDemand, ProductState, SourceModule, Specialization, SpecializationArguments, SpecializedEffect,
     TupleComponent, ValueType, child, has_byte_tail, name, node, owned_product_value, primitive_scalar, ref_cell_instance,
     ref_cell_payload, require_type, source_file, take_owned_place, unsupported };
 import super.super.types.nominal_types.{ annotation_nominal, inherited_read_contract, product_pointee, read_product_type, signature_type,
     thin_pointee };
-import super.super.declaration.declaration_syntax.{ contains_generic_parameter, enumeration, generic_parameter, thin_pointer_access };
+import super.super.declaration.declaration_syntax.{ contains_generic_parameter, enumeration, generic_parameter, parameter_default,
+    required_parameter_count, thin_pointer_access };
 import super.generic_bodies.{ dependent_product_parts, generic_type_argument, require_call_safety };
 import super.super.resolution.name_lookup.{ function_target, module_target, same_type_identity, static_method_path };
 import super.super.resolution.intrinsics.macro_reference_scope;
@@ -689,12 +690,15 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             inferred.push(present(actual))
         } else { inferred.push(none) }
     }
-    if arguments.children.end - arguments.children.begin != generic.parameters.len() as u32 {
+    let supplied = (arguments.children.end - arguments.children.begin) as usize
+    let decl_parsed = read source_file(context.sources, declaration.module_index).syntax
+    if supplied > generic.parameters.len() ||
+        (supplied < generic.parameters.len() && supplied < required_parameter_count(decl_parsed, header.parameters)) {
         throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
     }
     var region_backings = Map<usize, SliceBacking>()
     var completes = true
-    for index in 0usize..generic.parameters.len() {
+    for index in 0usize..supplied {
         let argument = child(parsed, arguments, index as u32)
         let parameter = generic.parameters[index]
         let span = node(parsed, argument).span
@@ -1308,21 +1312,17 @@ internal fn specialize_read_call<region r>(read context: Context<region r>, mut 
     declaration: FunctionDeclaration, read signature: GenericSignature, arguments: SyntaxNode,
     reachable: bool, mark: usize, capturing: bool = false): ValueType? throws CheckError {
     let parsed = read context.source.syntax
-    let supplied = arguments.children.end - arguments.children.begin
+    let supplied = (arguments.children.end - arguments.children.begin) as usize
     let decl_header = read context.declarations[declaration.module_index].function_headers[declaration.index]
     let decl_parsed = read source_file(context.sources, declaration.module_index).syntax
     let decl_bytes = source_file(context.sources, declaration.module_index).bytes.as_slice()
-    var required_count = 0u32
-    for pi in 0usize..decl_header.parameters.len() {
-        let pnode = node(decl_parsed, decl_header.parameters[pi])
-        if pnode.children.end - pnode.children.begin < 3u32 { required_count = (pi + 1usize) as u32 }
-    }
-    if supplied < required_count || supplied > signature.parameters.len() as u32 {
+    if supplied > signature.parameters.len() ||
+        (supplied < signature.parameters.len() && supplied < required_parameter_count(decl_parsed, decl_header.parameters)) {
         throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
     }
     var read_types = List<DataType>()
     var completes = true
-    for index in 0usize..(supplied as usize) {
+    for index in 0usize..supplied {
         let argument = child(parsed, arguments, index as u32)
         let span = node(parsed, argument).span
         match signature.parameters[index] {
@@ -1369,6 +1369,9 @@ internal fn specialize_read_call<region r>(read context: Context<region r>, mut 
                 let actual = try expression(context, mut body, argument, reachable && completes, false, false, present(expected))
                 if !scalar.is(Scalar.Unit) { try require_type(mut body, actual, expected, span) }
                 completes = completes && actual.is_present()
+            },
+            GenericType.Optional(payload) => {
+                completes = (try call_argument(context, mut body, argument, reachable && completes, DataType.Optional(payload))) && completes
             },
             GenericType.Bytes => {
                 let actual = try expression(context, mut body, argument, reachable && completes, true)
@@ -1498,7 +1501,8 @@ internal fn scalar_witness_method<region r>(read context: Context<region r>, sca
         scalar, try name(context.source.bytes.as_slice(), context.source.syntax, member), member.span)
 }
 
-internal fn intern_specialization(take request: Specialization, read layouts: List<List<ProductState>>, mut declarations: List<Declarations>,
+internal fn intern_specialization(take request: Specialization, read sources: List<SourceModule>,
+    read layouts: List<List<ProductState>>, mut declarations: List<Declarations>,
     mut instances: Map<(usize, bool, usize, List<(usize, usize, usize)>), FunctionId>,
     mut pending: Deque<DefinitionWork>): FunctionId throws CheckError {
     let owner = request.declaration.module_index
@@ -1561,7 +1565,7 @@ internal fn intern_specialization(take request: Specialization, read layouts: Li
     }
     let key = (owner, false, declaration, take types)
     if let present(existing) = instances.get(key) { return *existing }
-    let function = {
+    let (function, helpers) = {
         let header = read declarations[owner].function_headers[declaration]
         let signature = header.generics.as_view().or_panic()
         let arguments = explicit.as_slice()
@@ -1642,13 +1646,37 @@ internal fn intern_specialization(take request: Specialization, read layouts: Li
                 parameters.push(sub_ty)
             }
         }
-        Function(header.declaration, header.body, result, take parameters, false, 0usize,
-            header.inline_hint, header.unsafe_call, false, none, error, none, result_source, take format_parameters)
+        let parsed = read source_file(sources, owner).syntax
+        let required = required_parameter_count(parsed, header.parameters)
+        let offset = parameters.len() - signature.parameters.len()
+        var helpers = List<Function>()
+        for position in required..header.parameters.len() {
+            let default_node = parameter_default(parsed, node(parsed, header.parameters[position])).or_panic()
+            let data_type = parameters[position + offset]
+            let result = match data_type {
+                DataType.BorrowedText => DataType.StaticText,
+                DataType.StaticText | DataType.Scalar(_) | DataType.Optional(_) => data_type,
+                _ => { throw unsupported(node(parsed, default_node).span) }
+            }
+            helpers.push(Function(default_node, default_node, result, List<DataType>(), false, 0usize,
+                InlineHint.Default, false, false, none, none, none, none, List<usize>()))
+        }
+        let defaults = if helpers.is_empty() { none }
+            else { present(DefaultArguments(required + offset, declarations[owner].functions.len() + 1usize)) }
+        (Function(header.declaration, header.body, result, take parameters, false, 0usize,
+            header.inline_hint, header.unsafe_call, false, none, error, defaults, result_source, take format_parameters), take helpers)
     }
     let index = declarations[owner].functions.len()
     declarations[owner].parameter_owners.push(declaration)
     declarations[owner].functions.push(take function)
     let _ = instances.insert(take key, FunctionId(owner, index))
     pending.push_back(DefinitionWork(FunctionId(owner, index), take explicit))
+    for helper in take helpers {
+        let helper_index = declarations[owner].functions.len()
+        let parameter_owner = declarations[owner].parameter_owners[index]
+        declarations[owner].parameter_owners.push(parameter_owner)
+        declarations[owner].functions.push(take helper)
+        pending.push_back(DefinitionWork(FunctionId(owner, helper_index), List<GenericArgument>()))
+    }
     FunctionId(owner, index)
 }

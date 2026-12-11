@@ -327,9 +327,7 @@ internal fn signature_header(read bytes: [u8], read parsed: Parsed,
                 let parameter = node(parsed, id)
                 let annotation = parameter_annotation(parsed, parameter)
                 if annotation == 2u32 && const_function { throw unsupported(parameter.span) }
-                if parameter.children.end - parameter.children.begin > annotation + 1u32 {
-                    throw unsupported(node(parsed, child(parsed, parameter, annotation + 1u32)).span)
-                }
+                try require_literal_default(bytes, parsed, parameter)
             }
             present(try generic_signature(bytes, parsed, generics, parameters, result, error, const_function, constraints))
         }
@@ -424,6 +422,7 @@ internal fn bare_signature(read sources: List<SourceModule>, read declarations: 
             let present(NominalType.Interface(bound)) = try annotation_nominal(sources, declarations,
                 mounts, libraries, owner, annotation) {
             try declarations[bound.module_index].interfaces.require_bare(bound.index, annotation.span)
+            if let present(default) = parameter_default(parsed, parameter) { throw unsupported(node(parsed, default).span) }
             let present(operation) = parameter.operation else { throw unsupported(parameter.span) }
             let span = parsed.tokens[operation as usize].span
             let mode = read bytes[span.begin as usize..span.end as usize]
@@ -440,6 +439,7 @@ internal fn bare_signature(read sources: List<SourceModule>, read declarations: 
     var takes = with_capacity<bool>(header.parameters.len())
     for index in 0usize..header.parameters.len() {
         let parameter = node(parsed, header.parameters[index])
+        try require_literal_default(bytes, parsed, parameter)
         if let GenericType.Scalar(_) = parameters[index] {
             let offset = parameter_annotation(parsed, parameter)
             let ann = node(parsed, child(parsed, parameter, offset))
@@ -618,6 +618,33 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
 internal fn parameter_annotation(read parsed: Parsed, parameter: SyntaxNode): u32 {
     if parameter.children.end - parameter.children.begin >= 3u32 &&
         node(parsed, child(parsed, parameter, 1u32)).kind.is(NodeKind.Modifier) { 2u32 } else { 1u32 }
+}
+
+internal fn parameter_default(read parsed: Parsed, parameter: SyntaxNode): NodeId? {
+    let offset = parameter_annotation(parsed, parameter) + 1u32
+    if parameter.children.end - parameter.children.begin == offset + 1u32 {
+        present(child(parsed, parameter, offset))
+    } else { none }
+}
+
+fn require_literal_default(read bytes: [u8], read parsed: Parsed, parameter: SyntaxNode): Unit throws CheckError {
+    let present(default) = parameter_default(parsed, parameter) else { return }
+    let value = node(parsed, child(parsed, node(parsed, default), 0u32))
+    if value.kind.is(NodeKind.Text) || value.kind.is(NodeKind.Integer) ||
+        value.kind.is(NodeKind.Boolean) || value.kind.is(NodeKind.None) { return }
+    if value.kind.is(NodeKind.Unary), node(parsed, child(parsed, value, 0u32)).kind.is(NodeKind.Integer) {
+        let op = try operator_span(parsed, value)
+        if read bytes[op.begin as usize..op.end as usize] == b"-" { return }
+    }
+    throw unsupported(value.span)
+}
+
+internal fn required_parameter_count(read parsed: Parsed, read parameters: List<NodeId>): usize {
+    var count = parameters.len()
+    while count > 0usize && parameter_default(parsed, node(parsed, parameters[count - 1usize])).is_present() {
+        count -= 1usize
+    }
+    count
 }
 
 pub fn explicit_receiver(read bytes: [u8], read parsed: Parsed, parameters: SyntaxNode,
