@@ -470,7 +470,15 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
             throw CheckError(CheckPhase.Ownership, span, "mutable byte slice requires an exclusive byte array or slice place")
         }
     }
-    let actual = if parameter.stored_type().is_present() || parameter.is_receiver_borrow() {
+    // `mut name` passed to a raw mutable byte pointer lends the named storage; evaluating it
+    // by value would hand the callee a copy to fill.
+    let raw_mut_place = parameter.is(DataType.ByteSlicePointer(PointerAccess.Mut)) && {
+        let outer = node(parsed, ungroup(parsed, argument))
+        outer.kind.is(NodeKind.Unary) &&
+            read context.source.bytes.as_slice()[(try operator_span(parsed, outer)).begin as usize..(try operator_span(parsed, outer)).end as usize] == b"mut" &&
+            node(parsed, ungroup(parsed, child(parsed, outer, 0u32))).kind.is(NodeKind.Name)
+    }
+    let actual = if parameter.stored_type().is_present() || parameter.is_receiver_borrow() || raw_mut_place {
         try place_argument(context, mut body, argument, reachable, parameter.is_read_place() || parameter.is_receiver_borrow(),
             false, present(ValueType.from_data(parameter)))
     } else {

@@ -28,18 +28,6 @@ pub fn io_result<T>(take result: Outcome<T, io.Error>, read path: Path, span: Ra
     }
 }
 
-// Stage 1 mislowers `Reader.read_to_end`, which `fs.read_bytes` uses, so read in chunks here.
-pub fn read_file_bytes(read path: Path): List<u8> throws io.Error {
-    var file = try fs.open(path)
-    var bytes = List<u8>()
-    var chunk = [0u8; 4096]
-    loop {
-        let count = try file.read_some(chunk.split_at_mut(4096usize).0)
-        if count == 0 { return bytes }
-        bytes.extend_from_slice(chunk.split_at(count).0)
-    }
-}
-
 fn read_data_bytes(mut file: fs.File): List<u8>? throws io.Error {
     let metadata = try file.metadata()
     if !metadata.is_file() || metadata.len() > SOURCE_BYTES as u64 { return none }
@@ -88,9 +76,7 @@ pub fn relative_to(read base: Path, read target: Path): PathBuf {
         let rest = right.as_path()
         let a = left.next()
         let b = right.next()
-        // Compare bytes: Stage 1 mislowers `==` on path components as always true.
-        if let present(x) = a, let present(y) = b,
-            x.as_os_str().as_bytes() == y.as_os_str().as_bytes() { continue }
+        if a.is_present() && a == b { continue }
         if a.is_present() {
             result.push("..")
             while left.next().is_present() { result.push("..") }

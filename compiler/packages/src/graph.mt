@@ -99,10 +99,7 @@ extend PackageGraph {
         let present(index) = best else { return none }
         let origin = read self.packages[index]
         let source = origin.source.as_text()
-        // Stage 1 lowers `rsplit_once` as `split_once`, so find the last '#' by index.
-        var cut = source.len()
-        while source.as_bytes()[cut - 1] != b'#' { cut -= 1 }
-        let commit = source.split_at(cut).1
+        let (_, commit) = source.rsplit_once("#").or_panic()
         present(GitOrigin(origin.directory.to_path_buf(), from_text(commit), from_text(source)))
     }
 }

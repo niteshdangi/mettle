@@ -1,4 +1,4 @@
-// expect: len=14 len=36 sum=ok
+// expect: len=14 sum=1428 len=36 sum=3438 sum=ok
 import std.io
 import std.fs
 import std.path.{ Path, PathBuf, path_from_text }
@@ -15,7 +15,9 @@ fn digest(read root: Path, read files: List<PathBuf>): Unit throws io.Error {
     for relative in files.as_slice() {
         let input = root.join(relative)
         let bytes = try wrap(take capture fs.read_bytes(input), input.as_path())
-        io.print(f"len={bytes.len()} ")
+        var sum = 0u64
+        for b in bytes.as_slice() { sum += b as u64 }
+        io.print(f"len={bytes.len()} sum={sum} ")
     }
 }
 

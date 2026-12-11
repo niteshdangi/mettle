@@ -7,7 +7,7 @@ import std.ffi.os_str_from_text
 import std.macros.format
 import std.path.{ Path, PathBuf }
 import super.sha256.Sha256
-import super.inputs.{ PackageError, PackagePhase, error_at, io_result, read_file_bytes }
+import super.inputs.{ PackageError, PackagePhase, error_at, io_result }
 import super.data.Range
 
 pub const LOCK_STAGING_DIRECTORY: read Text from static = ".mettle-lock-stage"
@@ -90,7 +90,7 @@ fn hash(read root: Path, legacy: bool): String throws PackageError {
     var hash = Sha256()
     for relative in files.as_slice() {
         let input = root.join(relative)
-        let bytes = try io_result(take capture read_file_bytes(input.as_path()), input.as_path(), start, PackagePhase.Package)
+        let bytes = try io_result(take capture fs.read_bytes(input), input.as_path(), start, PackagePhase.Package)
         let size = bytes.len()
         let length = format(f"{size}")
         hash.update(relative.as_bytes())
