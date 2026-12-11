@@ -15,7 +15,8 @@ import super.super.{ ActiveItem, BinaryProductDemand, CheckError, CheckPhase, De
     ProductState, SourceModule, TupleComponent, ValueType, child, has_byte_tail, name, node, primitive_scalar, source_file,
     unsupported };
 import super.super.types.nominal_types.{ annotation_nominal, canonical_format_message, signature_type };
-import super.applications.{ binary_product_key, collect_application_roots, collect_implementation_roots, intern_product_application, ref_cell_header, resolve_application_fields,
+import super.applications.{ binary_product_key, collect_application_roots, collect_implementation_roots, intern_enum_application,
+    intern_product_application, ref_cell_header, resolve_application_fields,
     resolve_enum_application_variants };
 import super.super.declaration.declaration_syntax.{ constructor_header, parameter_annotation, signature_header, thin_pointer_access };
 import super.super.declaration.declaration_signatures.register_product_destructor;
@@ -81,7 +82,8 @@ fn find_generic_extension_member(read sources: List<SourceModule>, read declarat
             var substitutions = Map<List<u8>, TypeIdentity>()
             if let present(application) = concrete.application.as_view() {
                 for slot in 0usize..header.parameters.len() {
-                    let _ = substitutions.insert(header.parameters[slot].name.as_slice().to_vec(), application.arguments[slot])
+                    let argument = application.arguments[slot]
+                    let _ = substitutions.insert(header.parameters[slot].name.as_slice().to_vec(), argument)
                 }
             }
             return present((origin.module_index, ActiveItem(header.declaration, 0u32, false),
@@ -857,7 +859,8 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
     let param_owner = declarations[ext_owner].parameters.len()
     let fn_decl = FunctionDeclaration(ext_owner, header_idx)
     if is_constructor {
-        let _ = declarations[product.module_index].constructors.insert(product.index, fn_decl)
+        let product_index = product.index
+        let _ = declarations[product.module_index].constructors.insert(product_index, fn_decl)
     } else {
         let _ = declarations[product.module_index].inherent_methods.insert((0u8, product.index, member_name.as_slice().to_vec()), fn_decl)
     }
@@ -915,6 +918,37 @@ internal fn materialize_unary_default(read sources: List<SourceModule>, mut decl
     try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut applications)
     register_generic_implementations_for(sources, mut declarations, layouts, mounts, libraries, id)
     let _ = declarations[origin.module_index].unary_product_instances.insert((origin.index, argument.key()), id)
+}
+
+internal fn materialize_unary_enum_default(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
+    origin: EnumId, argument: GenericArgument, span: Span): Unit throws CheckError {
+    let first = if let present(identity) = argument.identity() { identity }
+        else if let GenericArgument.Optional(pointee) = argument { TypeIdentity.Optional(pointee) }
+        else { throw unsupported(span) }
+    var names = List<List<u8>>()
+    var defaults = List<SyntaxNode?>()
+    for parameter in declarations[origin.module_index].enumerations[origin.index].parameters.as_slice() {
+        names.push(parameter.name.as_slice().to_vec())
+        defaults.push(parameter.default_type)
+    }
+    let first_copy = first
+    var args = alloc.vec.from_array([first])
+    var env = Map<List<u8>, TypeIdentity>()
+    let _ = env.insert(names[0usize].as_slice().to_vec(), first_copy)
+    for index in 1usize..names.len() {
+        let present(default_type) = defaults[index] else { throw unsupported(span) }
+        let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
+            env, TypeWork.Target(origin.module_index, default_type, TypeBindings.Outer, 0usize, false))
+        let identity = TypeIdentity.Named(pointee)
+        let name = names[index].as_slice().to_vec()
+        let stored = identity
+        let _ = env.insert(take name, stored)
+        args.push(identity)
+    }
+    let _ = intern_enum_application(declarations, mut applications, origin, take args, span, 0usize)
+    try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut applications)
 }
 
 internal fn materialize_tuple_expr(read sources: List<SourceModule>, mut declarations: List<Declarations>,

@@ -443,6 +443,10 @@ borrow non-Copy enum scrutinees and leave named scrutinees usable after the
 match. Copy payload bindings are values. Non-Copy product and enum payload
 bindings are lexical readonly loans and require concrete storage metadata.
 Explicit `match take` can transfer positional payloads.
+Ordinary matches borrow owned enum and eligible optional payloads, leaving
+the named scrutinee live after the match; `match take` consumes it. Pattern
+bindings therefore remain readonly unless the match explicitly takes the
+value.
 
 Inhabited Copy fieldless enum variants retain their own nominal identity in
 locals, CFG joins and ordinary function signatures. The verifier checks variant
@@ -509,6 +513,8 @@ present edge of a verified optional switch supplies its payload; the absent
 edge does not. A `while let present(name)` binding is visible only in later
 condition clauses and the current iteration body. Nested optionals, implicit
 injection, optional places and general optional patterns remain unsupported.
+Owned optional matches no longer require an artificial `take`: a read match
+borrows an eligible product payload, while an explicit `take` transfers it.
 Byte strings refer to immutable static storage and carry a separate byte count.
 Native checking retains the decoded extent of a byte string as a fixed byte
 array until it is coerced to a `read [u8] from static` view. A bare integer

@@ -819,9 +819,10 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             let owner = read context.declarations[context.owner.module_index]
             let header = read owner.function_headers[owner.parameter_owners[context.owner.index]]
             if let present(generic) = header.generics.as_view() {
-                for entry in generic.const_parameters {
-                    if generic.names[entry.key].as_slice() == spelling.as_slice(),
-                        let GenericArgument.Constant(scalar, bits) = context.type_arguments[entry.key] {
+                for key in 0usize..generic.names.len() {
+                    if !generic.const_parameters.contains_key(key) { continue }
+                    if generic.names[key].as_slice() == spelling.as_slice(),
+                        let GenericArgument.Constant(scalar, bits) = context.type_arguments[key] {
                         let value = present(ValueType.Concrete(scalar))
                         body.record(id, Fact(value, none, present(bits)))
                         return value

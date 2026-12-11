@@ -2,7 +2,7 @@ import alloc.hash_map.{ Map }
 import alloc.vec.{ List, with_capacity }
 import mettle_syntax.{ IndexRange, NodeId, NodeKind, Parsed }
 import mettle_types.{ DataType, EffectPayload, EnumId, EnumRepresentation, FieldType, InlineHint, ObjectLayout, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
-import super.super.{ ActiveItem, AliasState, AsyncKind, CheckError, CheckPhase, Declarations, EnumVariant, Enumeration, Function, FunctionDeclaration, FunctionId, GenericObligations, GenericType, InherentOwner, ModuleVisibility, NominalType, ProductField, ProductHeader, ProductParameter, ProductState, SourceModule, annotation_nominal, atomic_annotation, atomic_scalar_field, bare_signature, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, constructor_header, dependent_product_type, enumeration, generic_parameter, has_byte_tail, imported_module, name, node, optional_cell_annotation, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, receiver_borrow_payload, receiver_borrow_product, ref_cell_application, region_product_type, require_nominal_argument_bounds, resolve_generic_obligations, scalar_array_annotation, signature_header, signature_type, single_read_payload, source_file, sourced_borrow, unsupported }
+import super.super.{ ActiveItem, AliasState, AsyncKind, CheckError, CheckPhase, Declarations, EnumVariant, Enumeration, Function, FunctionDeclaration, FunctionId, GenericObligations, GenericType, InherentOwner, ModuleVisibility, NominalType, ProductField, ProductHeader, ProductParameter, ProductState, SourceModule, annotation_nominal, atomic_annotation, atomic_scalar_field, bare_signature, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, constructor_header, dependent_enum_type, dependent_product_type, enumeration, generic_parameter, generic_type_argument, has_byte_tail, imported_module, name, node, optional_cell_annotation, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, receiver_borrow_payload, receiver_borrow_product, ref_cell_application, region_product_type, require_nominal_argument_bounds, resolve_generic_obligations, scalar_array_annotation, signature_header, signature_type, single_read_payload, source_file, sourced_borrow, unsupported }
 import super.super.interface_solving.interfaces
 import super.super.interface_solving.interface_signatures.{ resolve_interface_contracts, resolve_superinterfaces }
 import super.super.interface_solving.interface_conformance.{ InterfaceDefault, check_associated_bounds, implement_abstract_scalar, implement_typed_interface, materialize_interface_default, register_generic_implementations, register_nominal_implementations }
@@ -348,6 +348,29 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                                     throw CheckError(CheckPhase.Type, payload.span, "cell payload requires a sized type")
                                 }
                                 GenericType.RefCellParameter(owner, slot)
+                            } else if annotation.kind.is(NodeKind.TypeOptional),
+                                let present(slot) = try generic_parameter(bytes, parsed,
+                                    node(parsed, child(parsed, annotation, 0u32)), generic.names) {
+                                GenericType.OptionalParameter(slot)
+                            } else if annotation.kind.is(NodeKind.TypeGroup),
+                                node(parsed, child(parsed, annotation, 0u32)).kind.is(NodeKind.TypeOutcome) {
+                                let outcome = node(parsed, child(parsed, annotation, 0u32))
+                                let arguments = node(parsed, child(parsed, outcome, 1u32))
+                                if arguments.children.end - arguments.children.begin != 2u32 {
+                                    throw unsupported(annotation.span)
+                                }
+                                let ok = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
+                                let present(slot) = try generic_parameter(bytes, parsed, ok, generic.names) else {
+                                    throw unsupported(ok.span)
+                                }
+                                let err_argument = child(parsed, arguments, 1u32)
+                                let error_annotation = try generic_type_argument(parsed, err_argument)
+                                let error = try signature_type(sources, declarations, layouts, module_mounts,
+                                    libraries, module_index, error_annotation, true, false, false, true)
+                                let present(payload) = error.effect_payload() else {
+                                    throw unsupported(error_annotation.span)
+                                }
+                                GenericType.Outcome(slot, payload)
                             } else if annotation.kind.is(NodeKind.TypeApply) {
                                 if by_read {
                                     if let present(product) = declarations[module_index].product_applications.get(annotation.span.begin) {
@@ -404,8 +427,8 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                                     module_index, annotation, true, false, false, true) {
                                     success(DataType.Product(product)) => GenericType.Product(product),
                                     success(DataType.Enumeration(id)) => GenericType.Enumeration(id),
-                                    success(DataType.Scalar(scalar)) => GenericType.Scalar(scalar),
                                     success(DataType.Optional(payload)) => GenericType.Optional(payload),
+                                    success(DataType.Scalar(scalar)) => GenericType.Scalar(scalar),
                                     success(DataType.Pointer(pointer)) => GenericType.Pointer(pointer),
                                     success(DataType.ByteSlicePointer(access)) => GenericType.ByteSlicePointer(access),
                                     _ => GenericType.Scalar(Scalar.Unit)
@@ -444,15 +467,23 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                             }
                             present(GenericType.ReadRefCell(slot, index))
                         } else if annotation.kind.is(NodeKind.TypeApply) {
-                            match capture dependent_product_type(sources, declarations, mounts, libraries, module_index, generic, annotation, true) {
-                                success(p) => present(p),
-                                failure(_) => present(GenericType.Scalar(Scalar.Unit))
-                            }
+                            if let success(product) = capture dependent_product_type(sources, declarations, mounts, libraries,
+                                module_index, generic, annotation, true) {
+                                present(product)
+                            } else if let success(enumeration) = capture dependent_enum_type(sources, declarations, mounts,
+                                libraries, module_index, generic, annotation) {
+                                present(enumeration)
+                            } else { present(GenericType.Scalar(Scalar.Unit)) }
+                        } else if annotation.kind.is(NodeKind.TypeOptional),
+                            let present(slot) = try generic_parameter(bytes, parsed,
+                                node(parsed, child(parsed, annotation, 0u32)), generic.names) {
+                            present(GenericType.OptionalParameter(slot))
                         } else {
                             match capture signature_type(sources, declarations, layouts, module_mounts, libraries, module_index,
                                 annotation, true, true, false, true) {
                                 success(DataType.Product(product)) => present(GenericType.Product(product)),
                                 success(DataType.Enumeration(id)) => present(GenericType.Enumeration(id)),
+                                success(DataType.Optional(payload)) => present(GenericType.Optional(payload)),
                                 success(DataType.Scalar(scalar)) => present(GenericType.Scalar(scalar)),
                                 success(DataType.Pointer(pointer)) => present(GenericType.Pointer(pointer)),
                                 success(DataType.ByteSlicePointer(access)) => present(GenericType.ByteSlicePointer(access)),

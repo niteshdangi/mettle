@@ -48,7 +48,8 @@ import resolution.name_lookup.{ constant_target, constructor_target, declared_mo
 pub import resolution.name_lookup.shadows_library;
 import resolution.intrinsics.{ atomic_null_initializer, atomic_path, byte_pointer_intrinsic, caller_location, check_pointer_method,
     empty_cell_initializer, intrinsic_path, macro_reference_scope, operator_span, pointer_method, type_query, unshadowed_core };
-import generics.obligations.{ dependent_product_instance, dependent_product_type, nominal_bound, require_nominal_argument_bounds,
+import generics.obligations.{ dependent_enum_instance, dependent_enum_type, dependent_product_instance, dependent_product_type,
+    nominal_bound, require_nominal_argument_bounds,
     resolve_generic_obligations };
 import types.layout_queries.{ field_layout, object_layout };
 import generics.specialization.{ bound_instance_method, checked_type_identity, default_witness_method, generic_call_argument,
@@ -65,7 +66,7 @@ pub import checking.body_checking.{ literal_condition, loop_label };
 import declaration.declarations.{ check_foreign_symbols, collect, resolve_defaults };
 import generics.materialization.{ append_usize_decimal, encode_hash_type, has_generic_extension_member, materialize_binary_product,
     materialize_generic_apply_product, materialize_generic_member, materialize_ref_cell, materialize_tuple, materialize_tuple_expr,
-    materialize_unary_default };
+    materialize_unary_default, materialize_unary_enum_default };
 
 pub copy enum CheckPhase { Feature, Lex, Name, Type, Signature, Attribute, Macro, Constant, Parse, Limit, Unsafe, Ownership, Effects, Region }
 
@@ -144,7 +145,9 @@ copy type CallbackBound { inputs: NodeId; output: CallbackOutput; taking: bool; 
 
 copy enum GenericType {
     Scalar(Scalar), Parameter(usize), ReadInterface(interfaces.InterfaceId), ReadProduct(ProductId), Product(ProductId),
-    DeferredResult(NodeId), TupleResult(NodeId), DependentProduct(ProductId, usize), CopyProductParameter(ProductId, usize), StaticText, Bytes, ReadSlice(SliceElement), ReadParameter(usize), Enumeration(EnumId), Optional(mettle_types.CopyPayload),
+    DeferredResult(NodeId), TupleResult(NodeId), DependentProduct(ProductId, usize), CopyProductParameter(ProductId, usize),
+    DependentEnumeration(EnumId, usize), StaticText, Bytes, ReadSlice(SliceElement), ReadParameter(usize), Enumeration(EnumId),
+    Optional(mettle_types.CopyPayload), OptionalParameter(usize),
     DeferredOutcome(usize, NodeId), Outcome(usize, EffectPayload), CapturedOutcome(GenericPayload, GenericPayload), ReadSliceParameter(usize, usize),
     DeferredParameter(NodeId, bool), DeferredMutParameter(NodeId), MutProduct(ProductId), MutDependentProduct(ProductId, usize),
     MutScalar(Scalar), MutParameter(usize), ReadByteProduct(ProductId),
@@ -389,7 +392,8 @@ enum ProductDemand {
     TupleExpr(usize, NodeId, List<TupleComponent>, Span),
     GenericMethod(ProductId, List<u8>, Span), GenericConstructor(ProductId, Span),
     RegionalWitness(interfaces.InterfaceId, ProductId, Span),
-    GenericApplyProduct(usize, NodeId, Span), UnaryDefault(ProductId, GenericArgument, Span)
+    GenericApplyProduct(usize, NodeId, Span), UnaryDefault(ProductId, GenericArgument, Span),
+    UnaryEnumDefault(EnumId, GenericArgument, Span)
 }
 copy type ClosureDemand { expression: NodeId; body: NodeId; result: DataType }
 alias BinaryProductKey = (usize, (usize, usize, usize), (usize, usize, usize))
@@ -1833,6 +1837,10 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                             mut applications, origin, argument, span)
                         if dependent_product_instance(declarations, origin, argument).is_none() { throw unsupported(span) }
                     },
+                    present(ProductDemand.UnaryEnumDefault(origin, argument, span)) => {
+                        try materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut applications, origin, argument, span)
+                    },
                     present(ProductDemand.GenericMethod(product, name, span)) => {
                         try materialize_generic_member(sources, mut declarations, mut product_states, mounts, libraries,
                             mut applications, mut pending, product, name, false, span)
@@ -2035,6 +2043,9 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                     },
                     ProductDemand.UnaryDefault(origin, argument, span) =>
                         capture materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut applications, origin, argument, span),
+                    ProductDemand.UnaryEnumDefault(origin, argument, span) =>
+                        capture materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
                             mut applications, origin, argument, span)
                 }
                 match mat {

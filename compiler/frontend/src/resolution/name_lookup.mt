@@ -218,7 +218,7 @@ internal fn constructor_target<region r>(read context: Context<region r>, scope:
     let owner = read context.declarations[scope]
     if scope == context.owner.module_index && spelling.as_slice() == b"Self",
         let present(substitutions) = owner.member_substitutions.get(context.owner.index),
-        let present(TypeIdentity.Named(Pointee.Product(product))) = substitutions.get(spelling) {
+        let present(found) = substitutions.get(spelling), let TypeIdentity.Named(Pointee.Product(product)) = *found {
         return present(product)
     }
     if owner.names.contains_key(spelling) || owner.constant_names.contains_key(spelling) { return none }
@@ -370,7 +370,7 @@ internal fn static_method_path<region r>(read context: Context<region r>, mut bo
     if scope == context.owner.module_index {
         let declarations = read context.declarations[scope]
         if let present(substitutions) = declarations.member_substitutions.get(context.owner.index),
-            let present(TypeIdentity.Named(Pointee.Product(actual))) = substitutions.get(spelling) {
+            let present(found) = substitutions.get(spelling), let TypeIdentity.Named(Pointee.Product(actual)) = *found {
             product = present(actual)
         } else if !context.type_arguments.is_empty() {
             let header = read declarations.function_headers[declarations.parameter_owners[context.owner.index]]

@@ -1298,9 +1298,9 @@ internal fn scalar_expression<region r>(read context: super.super.Context<region
     while let present(current) = pending.pop() {
         var dependencies = List<usize>()
         for expression in bodies[current].expressions.as_slice() {
-            if let present(fact) = expression, let present(Binding.Constant(target)) = fact.binding,
-                checked_constants.insert(target) {
-                dependencies.push(target)
+            if let present(fact) = expression, let present(Binding.Constant(target)) = fact.binding {
+                let key = target
+                if checked_constants.insert(key) { dependencies.push(target) }
             }
         }
         for target in dependencies.as_slice() {

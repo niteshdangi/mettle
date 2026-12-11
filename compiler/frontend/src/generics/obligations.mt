@@ -237,6 +237,53 @@ internal fn dependent_product_type(read sources: List<SourceModule>, read declar
     else { GenericType.DependentProduct(origin, slot) }
 }
 
+internal fn dependent_enum_type(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, owner: usize,
+    read generic: GenericSignature, annotation: SyntaxNode): GenericType throws CheckError {
+    let source = source_file(sources, owner)
+    let parsed = read source.syntax
+    let base = node(parsed, child(parsed, annotation, 0u32))
+    let arguments = node(parsed, child(parsed, annotation, 1u32))
+    if arguments.children.end - arguments.children.begin != 1u32 { throw unsupported(annotation.span) }
+    let argument = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
+    let present(slot) = try generic_parameter(source.bytes.as_slice(), parsed, argument, generic.names) else {
+        throw unsupported(argument.span)
+    }
+    let present(NominalType.Enumeration(origin)) = try annotation_nominal(sources, declarations,
+        mounts[sources[owner].package_index], libraries, owner, base) else { throw unsupported(base.span) }
+    let template = read declarations[origin.module_index].enumerations[origin.index]
+    if template.parameters.len() != 1usize || !template.regions.is_empty() { throw unsupported(annotation.span) }
+    if generic.bounds[slot].unsized && !template.parameters[0usize].unsized {
+        throw CheckError(CheckPhase.Type, argument.span, "generic type argument must be sized")
+    }
+    if let present(bounds) = template.parameters[0usize].bound {
+        let definition = source_file(sources, origin.module_index)
+        let enum_mounts = read mounts[sources[origin.module_index].package_index]
+        for index in bounds.children.begin..bounds.children.end {
+            let bound = node(definition.syntax, definition.syntax.children[index as usize])
+            if read definition.bytes[bound.span.begin as usize..bound.span.end as usize] == b"unsized" { continue }
+            let contract = try nominal_bound(sources, declarations, enum_mounts, libraries, origin.module_index, bound)
+            let regions = List<usize>()
+            try require_abstract_interface(generic.bounds[slot],
+                InterfaceRequirement(slot, contract, List<usize>(), Map<usize, Pointee>(), Map<usize, Pointee>(), Map<usize, RegionalEquality>()),
+                regions.as_slice(), argument.span)
+        }
+    }
+    GenericType.DependentEnumeration(origin, slot)
+}
+
+internal fn dependent_enum_instance(read declarations: List<Declarations>, origin: EnumId, argument: GenericArgument): EnumId? {
+    for index in 0usize..declarations[origin.module_index].enumerations.len() {
+        let candidate = read declarations[origin.module_index].enumerations[index]
+        if let present(application) = candidate.application.as_view(),
+            application.origin.is(origin) && !application.arguments.is_empty(),
+            application.arguments[0usize].key() == argument.key() {
+            return present(EnumId(origin.module_index, index))
+        }
+    }
+    none
+}
+
 internal fn dependent_product_instance(read declarations: List<Declarations>, origin: ProductId, argument: GenericArgument): ProductId? {
     let present(product) = declarations[origin.module_index].unary_product_instances.get((origin.index, argument.key())) else {
         return none
