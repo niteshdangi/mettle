@@ -600,12 +600,10 @@ fn match_literal_node(read sources: List<SourceModule>, read source: SourceFile,
 }
 
 fn eval_constant(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
-    mut values: List<Value?>, mut eval_cache: List<List<EvalValue>>, mut visiting: List<bool>,
+    mut values: List<Value?>, mut eval_cache: List<EvalValue?>, mut visiting: List<bool>,
     index: usize, at: Span, depth: usize, mut steps: usize): EvalValue throws CheckError {
-    // Each cache slot holds zero or one value: the native compiler cannot read an
-    // owned optional enum through a list view.
-    if !eval_cache[index].is_empty() {
-        return clone_eval(read eval_cache[index][0usize])
+    if let present(cached) = eval_cache[index].as_view() {
+        return clone_eval(cached)
     }
     if visiting[index] {
         let message = if let ConstantType.StaticScalar(_, _) = declarations[index].ty {
@@ -637,13 +635,12 @@ fn eval_constant(read sources: List<SourceModule>, read declarations: List<Const
     if let present(pub_val) = eval_to_public(read result) {
         values[index] = present(pub_val)
     }
-    eval_cache[index].clear()
-    eval_cache[index].push(clone_eval(read result))
+    eval_cache[index] = present(clone_eval(read result))
     result
 }
 
 fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
-    mut values: List<Value?>, mut eval_cache: List<List<EvalValue>>, mut visiting: List<bool>,
+    mut values: List<Value?>, mut eval_cache: List<EvalValue?>, mut visiting: List<bool>,
     const_index: usize?, module_index: usize, id: NodeId,
     mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>,
     depth: usize, mut steps: usize): EvalValue throws CheckError {
@@ -1258,16 +1255,16 @@ fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>
 pub fn evaluate(read sources: List<SourceModule>, read declarations: List<Constant>,
     read bodies: List<BodyFacts>): List<Value?> throws CheckError {
     var values = with_capacity<Value?>(declarations.len())
-    var eval_cache = with_capacity<List<EvalValue>>(declarations.len())
+    var eval_cache = with_capacity<EvalValue?>(declarations.len())
     var visiting = List<bool>()
     visiting.resize(declarations.len(), false)
     for _ in 0usize..declarations.len() {
         values.push(none)
-        eval_cache.push(List<EvalValue>())
+        eval_cache.push(none)
     }
     var steps = 65536usize
     for index in 0usize..declarations.len() {
-        if !eval_cache[index].is_empty() { continue }
+        if eval_cache[index].as_view().is_present() { continue }
         let declaration = declarations[index]
         if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct = declaration.ty { continue }
         let span = node(source_file(sources, declaration.module_index).syntax, declaration.initializer).span

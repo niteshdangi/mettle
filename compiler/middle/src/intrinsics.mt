@@ -6,7 +6,7 @@ import mettle_syntax.{ NodeId, NodeKind, Parsed }
 import mettle_types.{ CopyPayload, DataType, EffectPayload, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
 import mettle_frontend as frontend
 import super.{ Builder, LocalEvent, LoweringError, Value, Work, child, emit_zero_value, owns_value, parameter_value, unwrap_byte_list_chain, value_type }
-import super.places.{ lower_read_slice_element, storage_place }
+import super.places.{ list_element_pointer, lower_read_slice_element, storage_place }
 import super.coercions.{ coerce_call_arg, coerce_value_to }
 import super.patterns.{ field_data_type, split_owned_product }
 import super.values.lower_value_eq
@@ -4056,6 +4056,17 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
         } else {
             builder.emit_value(Operation.Ext(ExtOp.make(5u8, res_ty, ptr_val.slot)), res_ty, span)
         }
+        return
+    }
+    if k == 27u8 && flags == 1u8 {
+        // View an owned optional enum where it is stored: the cell's address becomes a read view.
+        let present(DataType.Optional(CopyPayload.ReadEnumeration(enumeration))) = value_type(fact) else {
+            throw LoweringError.Inconsistent(span)
+        }
+        let cell = try list_element_pointer(mut builder, source, parsed, checked, expressions, signature, a)
+        let view_ty = DataType.Optional(CopyPayload.ReadEnumeration(enumeration))
+        builder.emit_value(Operation.Ext(ExtOp(26u8, 1u8, 1u8, Scalar.Unit, enumeration.module_index, enumeration.index, cell.slot,
+            enumeration.module_index, enumeration.index)), view_ty, span)
         return
     }
     if k == 27u8 {

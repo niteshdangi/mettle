@@ -85,6 +85,23 @@ fn is_field_only_use(read source: SourceFile, read parsed: Parsed, read expressi
     projected
 }
 
+// The raw address of `list[index]`, for a list-index expression the checker bound to ListIndex.
+pub parent fn list_element_pointer(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read checked: List<CheckedModule>,
+    read expressions: BodyFacts, read signature: frontend.Function, id: NodeId): Value throws LoweringError {
+    let item = parsed.nodes[id.index as usize]
+    let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(item.span) }
+    let present(Binding.ListIndex(list_id)) = fact.binding else { throw LoweringError.Inconsistent(item.span) }
+    let list_place = try storage_place(mut builder, source, parsed, checked, expressions, signature, child(parsed, item, 0usize), false)
+    let idx_val = try eval_simple_index(mut builder, source, parsed, checked, expressions, signature, child(parsed, item, 1usize))
+    let ptr_dt = try field_data_type(checked[list_id.module_index].products[list_id.index].fields[0usize].field_type, item.span)
+    builder.emit_value(Operation.LoadField(list_id, 0usize, list_place.slot), ptr_dt, item.span)
+    let ptr_val = try builder.pop_value(item.span)
+    let present(raw_elem) = value_type(fact) else { throw LoweringError.Inconsistent(item.span) }
+    let elem_ty = raw_elem.stored_type().or(raw_elem)
+    builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_ty, ptr_val.slot, idx_val.slot)), ptr_dt, item.span)
+    try builder.pop_value(item.span)
+}
+
 pub parent fn storage_place(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read checked: List<CheckedModule>, read expressions: BodyFacts,
     read signature: frontend.Function, id: NodeId, writable: bool = false): Value throws LoweringError {
     let span = parsed.nodes[id.index as usize].span

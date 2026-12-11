@@ -479,8 +479,6 @@ fn is_local_live(read builder: Builder, read expressions: BodyFacts, local_id: u
     var preds = with_capacity<List<usize>>(builder.blocks.len())
     for _ in 0usize..builder.blocks.len() { preds.push(List<usize>()) }
     for bi in 0usize..builder.blocks.len() {
-        // Successors come from a helper: the native compiler cannot match an
-        // owned optional view inline.
         let present(terminator) = builder.blocks[bi].terminator.as_view() else { continue }
         let (first, second) = successors(terminator)
         if let present(target) = first, target < preds.len() { let idx = bi; preds[target].push(idx) }

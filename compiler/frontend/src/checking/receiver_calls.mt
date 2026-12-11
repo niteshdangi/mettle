@@ -423,11 +423,19 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                 let view = if spelling == b"as_view" && context.owns_value(input), let mettle_types.CopyPayload.Product(product) = payload {
                     present(product)
                 } else { none }
+                let rnode = node(parsed, ungroup(parsed, receiver_id))
+                // An owned optional enum in a list element is viewed in place.
+                let enum_view = if spelling == b"as_view" && context.owns_value(input),
+                    let mettle_types.CopyPayload.Enumeration(enumeration) = payload,
+                    rnode.kind.is(NodeKind.Index) { present(enumeration) } else { none }
                 let result = present(ValueType.Optional(if let present(product) = view {
                     mettle_types.CopyPayload.ReadProduct(product)
+                } else if let present(enumeration) = enum_view {
+                    mettle_types.CopyPayload.ReadEnumeration(enumeration)
                 } else { payload }))
-                let rnode = node(parsed, ungroup(parsed, receiver_id))
-                let bind = if rnode.kind.is(NodeKind.Field),
+                let bind = if enum_view.is_present() {
+                    present(Binding.Ext(27u8, 1u8, ungroup(parsed, receiver_id), NodeId(0u32), NodeId(0u32)))
+                } else if rnode.kind.is(NodeKind.Field),
                     let mettle_types.CopyPayload.Product(_) = payload,
                     let present(rf) = checked_fact(body, ungroup(parsed, receiver_id)),
                     let present(Binding.Project(_, member) | Binding.ProjectPlace(_, member) | Binding.LoadField(_, member)) = rf.binding {
