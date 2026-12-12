@@ -767,6 +767,12 @@ projections support declared bounds with scalar or `Self` signatures and no
 method-local binders or throwing effects. Static owner inference solely from
 value arguments and method-local generic binders on product-declared members
 remain unsupported.
+Generic bodies can also invoke module-qualified library helpers (including
+`core.intrinsics.fn_addr`, generic helpers like `core.hint.select_unpredictable`,
+and static methods on generic products like `NonZero<T>.new`) as well as
+interface-qualified UFCS and parameterized interface calls
+(`T.(Interface<R>).method(...)`). Scalar witness method lookup searches
+imported and library interface declarations in addition to the caller's module.
 Only concrete functions enter IR. Generic const functions cannot forward to
 runtime-only callees. Calls to unsafe generic free functions require an unsafe
 block or function in both the abstract body and its concrete instance; the

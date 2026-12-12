@@ -1110,6 +1110,116 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
         try check_generic_copy_fields(context, signature, parameters, mut moved, product, args, application.span)
         return GenericType.Product(product)
     }
+    if application.kind.is(NodeKind.Field) {
+        let base = node(parsed, child(parsed, application, 0u32))
+        let member = node(parsed, child(parsed, application, 1u32))
+        let member_name = try name(bytes, parsed, member)
+        let args = node(parsed, child(parsed, item, 1u32))
+        var components = List<SyntaxNode>()
+        var head = base
+        while head.kind.is(NodeKind.Field) {
+            components.push(node(parsed, child(parsed, head, 1u32)))
+            head = node(parsed, child(parsed, head, 0u32))
+        }
+        if head.kind.is(NodeKind.Name) {
+            let root_name = try name(bytes, parsed, head)
+            if moved.find_local(root_name.as_slice()).is_none() && !parameters.contains_key(root_name) {
+                components.push(head)
+                components.reverse()
+                if components.len() == 2usize &&
+                    read bytes[components[0usize].span.begin as usize..components[0usize].span.end as usize] == b"core" &&
+                    read bytes[components[1usize].span.begin as usize..components[1usize].span.end as usize] == b"intrinsics" &&
+                    member_name.as_slice() == b"fn_addr" &&
+                    args.children.end - args.children.begin == 1u32 {
+                    let _ = try check_generic_value(context, signature, parameters, mut moved,
+                        child(parsed, args, 0u32), false, false)
+                    return GenericType.Scalar(Scalar.Usize)
+                }
+                if let success(target_module) = capture module_path_target(context, components.as_slice(), base.span) {
+                    if let success(target) = capture function_target(context, target_module, member_name, member.span) {
+                        let target_header = read context.declarations[target.module_index].function_headers[target.index]
+                        if let present(called) = target_header.generics.as_view() {
+                            try require_call_safety(target_header.unsafe_call, moved.unsafe_context, item.span)
+                            if signature.constant && !called.constant {
+                                throw CheckError(CheckPhase.Type, member.span, "const function requires a const callee")
+                            }
+                            if capturing.is_none() && called.error.is_present() {
+                                throw CheckError(CheckPhase.Effects, item.span, "throwing call requires try or capture")
+                            }
+                            if (args.children.end - args.children.begin) as usize != called.parameters.len() {
+                                throw CheckError(CheckPhase.Type, args.span, "function argument count does not match its parameters")
+                            }
+                            var inferred = with_capacity<GenericType?>(called.names.len())
+                            for _ in 0usize..called.names.len() { inferred.push(none) }
+                            var completes = true
+                            for pos in 0usize..called.parameters.len() {
+                                let operand = child(parsed, args, pos as u32)
+                                let formal = called.parameters[pos]
+                                let expected_scalar = if let GenericType.Scalar(sc) = formal { present(sc) } else { none }
+                                let consuming = called.takes[pos]
+                                let actual = try check_generic_value(context, signature, parameters, mut moved,
+                                    operand, false, consuming, expected_scalar)
+                                if let GenericType.Scalar(Scalar.Never) = actual { completes = false }
+                                if let GenericType.Parameter(slot) = formal {
+                                    if let present(prev) = inferred[slot] {
+                                        try require_generic_type(actual, prev, node(parsed, operand).span)
+                                    } else {
+                                        inferred[slot] = present(actual)
+                                    }
+                                } else if !formal.has_parameter() {
+                                    try require_generic_type(actual, formal, node(parsed, operand).span)
+                                }
+                            }
+                            if !completes { return GenericType.Scalar(Scalar.Never) }
+                            var remapped_args = with_capacity<GenericType>(called.names.len())
+                            for slot in 0usize..called.names.len() {
+                                remapped_args.push(inferred[slot].or(GenericType.Parameter(slot)))
+                            }
+                            let region_args = with_capacity<usize>(called.regions.len())
+                            return try remap_generic_type(context, mut moved, called.result,
+                                remapped_args.as_slice(), region_args.as_slice(), false, item.span)
+                        }
+                        if signature.constant {
+                            throw CheckError(CheckPhase.Type, member.span, "const function requires a const callee")
+                        }
+                        if let present(result) = try check_plain_target(context, signature, parameters, mut moved, target, args, item.span) {
+                            return result
+                        }
+                    }
+                }
+            }
+        }
+        if base.kind.is(NodeKind.GenericApply) {
+            let owner_node = node(parsed, child(parsed, base, 0u32))
+            if owner_node.kind.is(NodeKind.Name) {
+                let owner_name = try name(bytes, parsed, owner_node)
+                if let present(NominalType.Product(origin)) = try visible_nominal(context, context.owner.module_index, owner_name, owner_node.span) {
+                    if let present(method_decl) = inherent_method_declaration(context.declarations, origin, member_name) {
+                        let method_header = read context.declarations[method_decl.module_index].function_headers[method_decl.index]
+                        if method_header.method_receiver.is_none() {
+                            try require_call_safety(method_header.unsafe_call, moved.unsafe_context, item.span)
+                            if (args.children.end - args.children.begin) as usize != method_header.parameters.len() {
+                                throw CheckError(CheckPhase.Type, args.span, "function argument count does not match its parameters")
+                            }
+                            for pos in args.children.begin..args.children.end {
+                                let _ = try check_generic_value(context, signature, parameters, mut moved,
+                                    parsed.children[pos as usize], false, false)
+                            }
+                            if let present(product_ref) = context.declarations[context.owner.module_index].product_applications.get(base.span.begin) {
+                                let def_source = source_file(context.sources, method_decl.module_index)
+                                let ret_node = node(def_source.syntax, method_header.result)
+                                if ret_node.kind.is(NodeKind.TypeOptional) {
+                                    return GenericType.Optional(mettle_types.CopyPayload.Product(*product_ref))
+                                }
+                                return GenericType.Product(*product_ref)
+                            }
+                            return GenericType.Product(origin)
+                        }
+                    }
+                }
+            }
+        }
+    }
     if !application.kind.is(NodeKind.GenericApply) { throw unsupported(application.span) }
     let callee = node(parsed, child(parsed, application, 0u32))
     if let present((root, identity)) = take try type_query(context, callee),
@@ -1331,11 +1441,15 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
             let annotation = node(parsed, child(parsed, application, 1u32))
             let (contract, supplied) = try interface_application(context.sources, context.declarations, context.mounts,
                 context.libraries, context.owner.module_index, annotation)
-            if !supplied.is_empty() { throw unsupported(annotation.span) }
             let regions = List<usize>()
+            var equalities = Map<usize, Pointee>()
+            var positional = List<usize>()
+            for s in 0usize..supplied.len() { positional.push(s) }
+            var concrete_positional = Map<usize, Pointee>()
+            for s in 0usize..supplied.len() { let _ = concrete_positional.insert(s, supplied[s]) }
             try require_abstract_interface(signature.bounds[slot],
-                super.super.InterfaceRequirement(slot, contract, List<usize>(), Map<usize, Pointee>(),
-                    Map<usize, Pointee>(), Map<usize, super.super.RegionalEquality>()), regions.as_slice(), annotation.span)
+                super.super.InterfaceRequirement(slot, contract, take positional, take concrete_positional,
+                    take equalities, Map<usize, super.super.RegionalEquality>()), regions.as_slice(), annotation.span)
             let member = node(parsed, child(parsed, application, 2u32))
             let method = try name(bytes, parsed, member)
             let table = read context.declarations[contract.module_index].interfaces
@@ -1345,25 +1459,43 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
             }
             let source = source_file(context.sources, contract.module_index)
             let shape = try interfaces.method_shape(source.bytes.as_slice(), source.syntax, node(source.syntax, *declaration))
-            if let interfaces.Receiver.Static = shape.receiver_mode {} else {
-                throw CheckError(CheckPhase.Type, member.span, "instance function requires a receiver")
+            let has_receiver = match shape.receiver_mode {
+                interfaces.Receiver.Static => false,
+                interfaces.Receiver.Read | interfaces.Receiver.Mut | interfaces.Receiver.Take => true
+            }
+            let take_receiver = match shape.receiver_mode {
+                interfaces.Receiver.Take => true,
+                _ => false
             }
             try require_call_safety(shape.unsafe_call, moved.unsafe_context, member.span)
             if shape.error.is_present() || shape.type_binder.is_present() { throw unsupported(member.span) }
             let arguments = node(parsed, child(parsed, item, 1u32))
-            if (arguments.children.end - arguments.children.begin) as usize != shape.parameters.len() {
+            let arg_offset = if has_receiver { 1usize } else { 0usize }
+            if (arguments.children.end - arguments.children.begin) as usize != shape.parameters.len() + arg_offset {
                 throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+            }
+            if has_receiver {
+                let recv_op = child(parsed, arguments, 0u32)
+                let recv_actual = try check_generic_value(context, signature, parameters, mut moved, recv_op, false, take_receiver)
+                try require_generic_type(recv_actual, GenericType.Parameter(slot), node(parsed, recv_op).span)
             }
             for position in 0usize..shape.parameters.len() {
                 let formal = node(source.syntax, shape.parameters[position])
-                let annotation = node(source.syntax, child(source.syntax, formal, parameter_annotation(source.syntax, formal)))
-                let required = if read source.bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Self" {
+                let formal_ann = node(source.syntax, child(source.syntax, formal, parameter_annotation(source.syntax, formal)))
+                let required = if read source.bytes[formal_ann.span.begin as usize..formal_ann.span.end as usize] == b"Self" {
                     GenericType.Parameter(slot)
+                } else if formal_ann.kind.is(NodeKind.TypeName),
+                    let present(sc) = primitive_scalar(read source.bytes[formal_ann.span.begin as usize..formal_ann.span.end as usize]) {
+                    GenericType.Scalar(sc)
                 } else {
-                    GenericType.Scalar(try scalar_type(source.bytes.as_slice(), annotation))
+                    GenericType.Scalar(try scalar_type(source.bytes.as_slice(), formal_ann))
                 }
-                let operand = child(parsed, arguments, position as u32)
-                let actual = try check_generic_value(context, signature, parameters, mut moved, operand, false, true,
+                let operand = child(parsed, arguments, (position + arg_offset) as u32)
+                let taking_param = if let present(op) = formal.operation {
+                    let op_span = source.syntax.tokens[op as usize].span
+                    read source.bytes[op_span.begin as usize..op_span.end as usize] == b"take"
+                } else { false }
+                let actual = try check_generic_value(context, signature, parameters, mut moved, operand, false, taking_param,
                     if let GenericType.Scalar(scalar) = required { present(scalar) } else { none })
                 try require_generic_type(actual, required, node(parsed, operand).span)
             }
