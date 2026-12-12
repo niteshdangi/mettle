@@ -1479,8 +1479,9 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
                 for s in 0usize..supplied.len() {
                     let k = s
                     let v = supplied[s]
+                    let v_match = supplied[s]
                     let _ = concrete_positional.insert(k, v)
-                    supplied_generics.push(match v {
+                    supplied_generics.push(match v_match {
                         Pointee.Scalar(sc) => GenericType.Scalar(sc),
                         Pointee.Product(p) => GenericType.Product(p),
                         Pointee.Enumeration(e) => GenericType.Enumeration(e),
