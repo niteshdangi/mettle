@@ -1,7 +1,7 @@
 import alloc.string.{ String, new }
 import mettle_ir.{ Block, Function, Program, Terminator, enumeration }
 import mettle_types.{ DataType, Scalar }
-import super.{ CallerArguments, EmitError, Value, append_data_type, append_enum_type, append_format, append_variant_type, append_product_to_fat_ptr, append_product_type, append_result_type, append_value, is_byte_tail_product, is_llvm_ptr_slot, is_llvm_ptr_type, lookup_function, needs_place_deref, needs_place_spill, product_to_fat_ptr_kind, slot_data_type, underlying_place_value, value_at }
+import super.{ CallerArguments, EmitError, Value, append_data_type, append_enum_type, append_format, append_variant_type, append_product_to_fat_ptr, append_product_type, append_result_type, append_value, is_byte_tail_product, is_llvm_ptr_slot, is_llvm_ptr_type, is_unit_type, lookup_function, needs_place_deref, needs_place_spill, product_to_fat_ptr_kind, slot_data_type, underlying_place_value, value_at }
 import super.calls.{ append_call, append_indirect_call }
 import super.edges.append_terminator_edge_derefs
 
@@ -13,7 +13,7 @@ fn append_effect_return(mut out: String, read program: Program, result: DataType
         append_result_type(mut out, program, result, present(error))
         out.push_str(" zeroinitializer, i1 true, 0\n")
     }
-    if !payload.is_scalar(Scalar.Unit) {
+    if !is_unit_type(payload) {
         append_format(mut out, f"  %outcome.{block} = insertvalue ")
         append_result_type(mut out, program, result, present(error))
         if raised { append_format(mut out, f" %raise.{block}") }
@@ -27,7 +27,7 @@ fn append_effect_return(mut out: String, read program: Program, result: DataType
     }
     out.push_str("  ret ")
     append_result_type(mut out, program, result, present(error))
-    if !payload.is_scalar(Scalar.Unit) { append_format(mut out, f" %outcome.{block}\n") }
+    if !is_unit_type(payload) { append_format(mut out, f" %outcome.{block}\n") }
     else if raised { append_format(mut out, f" %raise.{block}\n") }
     else { out.push_str(" zeroinitializer\n") }
 }
@@ -51,7 +51,7 @@ fn append_tagged_dispatch(mut out: String, read program: Program, result: DataTy
         let edge = if is_ok { succeeded } else { present(failed) }
         let present(next) = edge else { continue }
         if rooted { append_format(mut out, f"owned.{name}.{block}:\n") }
-        if !payload.is_scalar(Scalar.Unit) {
+        if !is_unit_type(payload) {
             append_format(mut out, f"  %invoke.{name}.{block} = extractvalue ")
             append_result_type(mut out, program, result, present(error))
             out.push_str(" ")
@@ -152,7 +152,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                 let target = if is_ok { success_root } else { failure_root }
                 let block = if is_ok { succeeded.block } else { failed.block }
                 append_format(mut out, f"owned.{arm_label}.{block_id}:\n")
-                if !payload.is_scalar(Scalar.Unit) {
+                if !is_unit_type(payload) {
                     let field = arm + 1usize
                     append_format(mut out, f"  %owned.payload.{arm_label}.{block_id} = getelementptr ")
                     append_data_type(mut out, program, DataType.Outcome(outcome))
@@ -202,7 +202,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             let no_block = no.block
             append_format(mut out, f"  %optional.present.{block_id} = icmp eq i32 %invoke.tag.{block_id}, 1\n")
             append_format(mut out, f"  br i1 %optional.present.{block_id}, label %optional.ready.{block_id}, label %b{no_block}\noptional.ready.{block_id}:\n")
-            if !payload.value_type().is_scalar(Scalar.Unit) {
+            if !is_unit_type(payload.value_type()) {
                 append_format(mut out, f"  %invoke.success.{block_id} = extractvalue ")
                 append_data_type(mut out, program, optional)
                 out.push_str(" ")
@@ -247,7 +247,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             append_format(mut out, f"  br i1 %variant.active.{block_id}, label %variant.ready.{block_id}, label %b{failed}\n")
             append_format(mut out, f"variant.ready.{block_id}:\n")
             for member in 0usize..variant.types.len() {
-                if variant.types[member].is_scalar(Scalar.Unit) { continue }
+                if is_unit_type(variant.types[member]) { continue }
                 let field = member + 2usize
                 append_format(mut out, f"  %variant.at.{block_id}.{member} = getelementptr ")
                 append_variant_type(mut out, id, ordinal)
@@ -291,7 +291,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                     append_data_type(mut out, program, ty)
                     append_format(mut out, f" %variant.val.{block_id}.{member}, ptr %root{destination}\n  store i1 true, ptr %live{destination}\n")
                 } else {
-                    if !ty.is_scalar(Scalar.Unit) {
+                    if !is_unit_type(ty) {
                         let param_idx = yes.arguments.len() + copy_index
                         let by_ref = succeeded < signature.blocks.len() && param_idx < signature.blocks[succeeded].parameters.len() &&
                             is_llvm_ptr_type(program, signature.blocks[succeeded].parameters[param_idx]) && !is_llvm_ptr_type(program, ty)
@@ -333,7 +333,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             append_format(mut out, f"variant.ready.{block_id}:\n")
             for member in 0usize..variant.types.len() {
                 let ty = variant.types[member]
-                if ty.is_scalar(Scalar.Unit) { continue }
+                if is_unit_type(ty) { continue }
                 let by_ref = if succeeded < signature.blocks.len() && member < signature.blocks[succeeded].parameters.len() {
                     is_llvm_ptr_type(program, signature.blocks[succeeded].parameters[member]) && !is_llvm_ptr_type(program, ty)
                 } else if let present(place_ty) = ty.as_read_place() {
@@ -505,7 +505,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             }
             out.push_str("  ret ")
             append_result_type(mut out, program, result)
-            if !result.is_scalar(Scalar.Unit) {
+            if !is_unit_type(result) {
                 out.push_str(" ")
                 append_value(mut out, value_at(block, block_id, base, returned))
             }

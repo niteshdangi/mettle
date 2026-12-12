@@ -174,6 +174,12 @@ pub parent fn verify_payload(read program: Program, payload: CopyPayload, span: 
         CopyPayload.Text => {},
         CopyPayload.Erased(shape) => {
             if shape >= program.erased.len() { throw InvalidIr(Violation.Operand, span) }
+        },
+        CopyPayload.Store(id) => {
+            if !program.types.contains(id) || mettle_types.store.layout.object_layout(program.types, id).is_none() {
+                throw InvalidIr(Violation.Operand, span)
+            }
+            if !allow_owned && program.types.needs_drop(id) { throw InvalidIr(Violation.Ownership, span) }
         }
     }
 }
@@ -536,6 +542,10 @@ fn verify_ext_decoded_type(read program: Program, ty: DataType, span: Span): Uni
         },
         DataType.Pointer(pointer) => try verify_thin_pointer(program, pointer, span),
         DataType.Optional(payload) => try verify_payload(program, payload, span, true),
+        DataType.Outcome(outcome) => try verify_outcome(program, outcome, span),
+        DataType.Store(id) => {
+            if !program.types.contains(id) { throw InvalidIr(Violation.Operand, span) }
+        },
         DataType.TrackedSlice(SliceElement.Product(id), _) => {
             if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, span) }
         },
@@ -543,6 +553,9 @@ fn verify_ext_decoded_type(read program: Program, ty: DataType, span: Span): Uni
             if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, span) }
         },
         DataType.TrackedSlice(SliceElement.Optional(payload), _) => try verify_payload(program, payload, span, true),
+        DataType.TrackedSlice(SliceElement.Store(id), _) => {
+            if !program.types.contains(id) { throw InvalidIr(Violation.Operand, span) }
+        },
         DataType.Callable(id) => try verify_callable(program, id, span),
         _ => {}
     }
@@ -1163,12 +1176,12 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 let place = if writable {
                     if let present(p) = ty.as_place() { present(p) }
                     else if let DataType.RegionProduct(id, _) = ty { present(DataType.ProductPlace(id)) }
-                    else if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) | DataType.Pointer(_) | DataType.Optional(_) | DataType.Outcome(_) = ty { present(ty) }
+                    else if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) | DataType.Pointer(_) | DataType.Optional(_) | DataType.Outcome(_) | DataType.Store(_) = ty { present(ty) }
                     else { none }
                 } else {
                     if let present(p) = ty.as_read_place() { present(p) }
                     else if let DataType.RegionProduct(id, _) = ty { present(DataType.ReadProductPlace(id)) }
-                    else if ty.is_text() || ty.is_byte_view() || ty.slice().is_present() || ty.is_receiver_borrow() || (if let DataType.Optional(_) | DataType.Outcome(_) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) = ty { true } else { false }) { present(ty) }
+                    else if ty.is_text() || ty.is_byte_view() || ty.slice().is_present() || ty.is_receiver_borrow() || (if let DataType.Optional(_) | DataType.Outcome(_) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.Store(_) = ty { true } else { false }) { present(ty) }
                     else { none }
                 }
                 let present(result) = place else { throw InvalidIr(Violation.Ownership, span) }
@@ -2049,6 +2062,11 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
                         if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, function.span) }
                     },
                     SliceElement.Optional(payload) => try verify_payload(program, payload, function.span, true),
+                    SliceElement.Store(id) => {
+                        if !program.types.contains(id) || mettle_types.store.layout.object_layout(program.types, id).is_none() {
+                            throw InvalidIr(Violation.Parameter, function.span)
+                        }
+                    },
                     _ => {}
                 }
             },
@@ -2130,6 +2148,11 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
                     if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, function.span) }
                 },
                 SliceElement.Optional(payload) => try verify_payload(program, payload, function.span, true),
+                SliceElement.Store(id) => {
+                    if !program.types.contains(id) || mettle_types.store.layout.object_layout(program.types, id).is_none() {
+                        throw InvalidIr(Violation.Return, function.span)
+                    }
+                },
                 _ => {}
             }
         }

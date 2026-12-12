@@ -5,8 +5,8 @@ import mettle_frontend as frontend
 import mettle_ir.{ Arithmetic, ArrayArgument, Bitwise, Comparison, Edge, ExtOp, FunctionId, Instruction, Operation, StaticId, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed, text_literal }
 import mettle_types.{ CopyPayload, DataType, FieldType, Pointee, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
-import super.{ Builder, LocalEvent, LoweringError, Value, Work, binary, callee_param_names, child, coerce_call_arg, emit_zero_value, lower_bytes_eq, operator, owns_value, unwrap_byte_list_chain, value_type }
-import super.places.storage_place
+import super.{ Builder, LocalEvent, LoweringError, Value, Work, binary, callee_param_names, child, coerce_call_arg, emit_zero_value, lower_bytes_eq, operator, owns_value, spill_store_value, store_builtin_scalar, unwrap_byte_list_chain, value_type }
+import super.places.{ lower_read_slice_element, storage_place }
 import super.match_arms.optional_cell_pointer;
 import super.patterns.{ field_data_type }
 
@@ -234,6 +234,7 @@ pub parent fn lower_aggregate_work(mut builder: Builder, task: Work, read source
                         CopyPayload.ReadProduct(product)
                     },
                 Pointee.Enumeration(enumeration) => CopyPayload.Enumeration(enumeration),
+                Pointee.Store(id) => CopyPayload.Store(id),
                 _ => { throw LoweringError.Inconsistent(at) }
             }
             let elem_ty = elem_pt.value_type()
@@ -1052,6 +1053,12 @@ pub parent fn lower_value_eq(mut builder: Builder, read checked: List<CheckedMod
             let lv = try builder.pop_value(at)
             builder.emit_value(Operation.Ext(ExtOp(21u8, 0u8, 1u8, Scalar.Unit, ep.module_index, ep.index, s_rhs.slot, s_i.slot, 0usize)), DataType.ReadProductPlace(ep), at)
             (lv, try builder.pop_value(at))
+        } else if owns_value(checked, elem_ty),
+            (if let DataType.Store(_) | DataType.Optional(CopyPayload.Store(_)) = elem_ty { true } else { false }) {
+            try lower_read_slice_element(mut builder, checked, s_lhs, s_i, elem_ty, at)
+            let lv = try builder.pop_value(at)
+            try lower_read_slice_element(mut builder, checked, s_rhs, s_i, elem_ty, at)
+            (lv, try builder.pop_value(at))
         } else {
             builder.emit_value(Operation.SliceIndex(s_lhs.slot, s_i.slot, Scalar.Usize, elem_ty, false), elem_ty, at)
             let lv = try builder.pop_value(at)
@@ -1275,6 +1282,125 @@ pub parent fn lower_value_eq(mut builder: Builder, read checked: List<CheckedMod
             }
             if !bound { builder.drop_value(operand, at) }
         }
+        return
+    }
+    if let DataType.Store(id) = left.value_type {
+        if checked.is_empty() || !checked[0usize].types.contains(id) { throw LoweringError.Inconsistent(at) }
+        let store = read checked[0usize].types
+        if let present(sc) = store_builtin_scalar(id) {
+            if sc.is(Scalar.Unit) || sc.is(Scalar.Never) {
+                builder.emit(Operation.Boolean(want_eq), Scalar.Bool, at)
+                return
+            }
+            let st = DataType.Scalar(sc)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, st, left.slot)), st, at)
+            let ls = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, st, right.slot)), st, at)
+            let rs = try builder.pop_value(at)
+            let cmp = if want_eq { Comparison.Equal } else { Comparison.NotEqual }
+            builder.emit(Operation.Compare(cmp, sc, ls.slot, rs.slot), Scalar.Bool, at)
+            return
+        }
+        if store.is_pointer(id) {
+            let pty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, left.slot)), pty, at)
+            let lp = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, right.slot)), pty, at)
+            let rp = try builder.pop_value(at)
+            builder.emit(Operation.PointerEqual(want_eq, lp.slot, rp.slot), Scalar.Bool, at)
+            return
+        }
+        if store.is_slice(id), let present(elem_id) = store.slice_element(id) {
+            let sty = DataType.TrackedSlice(SliceElement.Store(elem_id), SliceBacking.Anonymous)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, sty, left.slot)), sty, at)
+            let ls = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, sty, right.slot)), sty, at)
+            let rs = try builder.pop_value(at)
+            try lower_value_eq(mut builder, checked, ls, rs, want_eq, at)
+            return
+        }
+        if store.is_optional(id), let present(payload_id) = store.optional_payload(id) {
+            let oty = DataType.Optional(CopyPayload.Store(payload_id))
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, oty, left.slot)), oty, at)
+            let lo = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, oty, right.slot)), oty, at)
+            let ro = try builder.pop_value(at)
+            try lower_value_eq(mut builder, checked, lo, ro, want_eq, at)
+            return
+        }
+        let present(lay) = mettle_types.store.layout.object_layout(store, id) else { throw LoweringError.Unsupported(at) }
+        if lay.size == 0u64 {
+            builder.emit(Operation.Boolean(want_eq), Scalar.Bool, at)
+            return
+        }
+        let (l_place, sz) = try spill_store_value(mut builder, checked, left, at)
+        let (r_place, _) = try spill_store_value(mut builder, checked, right, at)
+        if store.is_array(id), let present((elem_id, count)) = store.array_parts(id) {
+            let eptr_ty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Store(elem_id)))
+            let sty = DataType.TrackedSlice(SliceElement.Store(elem_id), SliceBacking.Anonymous)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, eptr_ty, l_place.slot)), eptr_ty, at)
+            let lp = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, eptr_ty, r_place.slot)), eptr_ty, at)
+            let rp = try builder.pop_value(at)
+            builder.emit(Operation.Integer(Scalar.Usize, count as u128), Scalar.Usize, at)
+            let len_v = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(8u8, sty, lp.slot, len_v.slot)), sty, at)
+            let ls = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(8u8, sty, rp.slot, len_v.slot)), sty, at)
+            let rs = try builder.pop_value(at)
+            try lower_value_eq(mut builder, checked, ls, rs, want_eq, at)
+            return
+        }
+        let u8_ptr = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, u8_ptr, l_place.slot)), u8_ptr, at)
+        var l_bytes_ptr = try builder.pop_value(at)
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, u8_ptr, r_place.slot)), u8_ptr, at)
+        var r_bytes_ptr = try builder.pop_value(at)
+        if store.is_product(id) && !store.is_sum(id) {
+            let prod = store.product(id)
+            if !prod.fields.is_empty() && lay.fields.len() == prod.fields.len() {
+                builder.emit(Operation.Boolean(true), Scalar.Bool, at)
+                var eq_val = try builder.pop_value(at)
+                for fi in 0usize..prod.fields.len() {
+                    let fty = DataType.Store(prod.fields[fi].ty)
+                    builder.emit(Operation.Integer(Scalar.Usize, lay.fields[fi] as u128), Scalar.Usize, at)
+                    let off_v = try builder.pop_value(at)
+                    builder.emit_value(Operation.Ext(ExtOp.make(4u8, DataType.Scalar(Scalar.U8), l_bytes_ptr.slot, off_v.slot)), u8_ptr, at)
+                    let lfp = try builder.pop_value(at)
+                    builder.emit_value(Operation.Ext(ExtOp.make(5u8, fty, lfp.slot)), fty, at)
+                    let lfv = try builder.pop_value(at)
+                    builder.emit_value(Operation.Ext(ExtOp.make(4u8, DataType.Scalar(Scalar.U8), r_bytes_ptr.slot, off_v.slot)), u8_ptr, at)
+                    let rfp = try builder.pop_value(at)
+                    builder.emit_value(Operation.Ext(ExtOp.make(5u8, fty, rfp.slot)), fty, at)
+                    let rfv = try builder.pop_value(at)
+                    builder.values.push(l_bytes_ptr)
+                    builder.values.push(r_bytes_ptr)
+                    builder.values.push(eq_val)
+                    try lower_value_eq(mut builder, checked, lfv, rfv, true, at)
+                    let feq = try builder.pop_value(at)
+                    let prev_eq = try builder.pop_value(at)
+                    r_bytes_ptr = try builder.pop_value(at)
+                    l_bytes_ptr = try builder.pop_value(at)
+                    builder.emit(Operation.Bitwise(Bitwise.And, Scalar.Bool, prev_eq.slot, feq.slot), Scalar.Bool, at)
+                    eq_val = try builder.pop_value(at)
+                }
+                if want_eq {
+                    builder.values.push(eq_val)
+                } else {
+                    builder.emit(Operation.Boolean(false), Scalar.Bool, at)
+                    let f_v = try builder.pop_value(at)
+                    builder.emit(Operation.Compare(Comparison.Equal, Scalar.Bool, eq_val.slot, f_v.slot), Scalar.Bool, at)
+                }
+                return
+            }
+        }
+        builder.emit(Operation.Integer(Scalar.Usize, sz as u128), Scalar.Usize, at)
+        let sz_v = try builder.pop_value(at)
+        builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, l_bytes_ptr.slot, sz_v.slot)), DataType.BorrowedBytes, at)
+        let l_bs = try builder.pop_value(at)
+        builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, r_bytes_ptr.slot, sz_v.slot)), DataType.BorrowedBytes, at)
+        let r_bs = try builder.pop_value(at)
+        try lower_bytes_eq(mut builder, l_bs, r_bs, want_eq, at)
         return
     }
     throw LoweringError.Unsupported(at)
@@ -1617,7 +1743,7 @@ pub parent fn lower_binary(mut builder: Builder, read source: SourceFile, read p
         return
     }
     if (op == b"==" || op == b"!="),
-        (if let DataType.Optional(_) | DataType.RawOptionalCell(_) | DataType.Outcome(_) | DataType.Array(_) | DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) | DataType.ByteSlicePointer(_) = left.value_type { true } else { false }) {
+        (if let DataType.Optional(_) | DataType.RawOptionalCell(_) | DataType.Outcome(_) | DataType.Array(_) | DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) | DataType.ByteSlicePointer(_) | DataType.Store(_) = left.value_type { true } else { false }) {
         try lower_value_eq(mut builder, checked, left, right, op == b"==", at)
         return
     }

@@ -519,7 +519,7 @@ fn generic_slice_value(element: SliceElement, span: Span): GenericType throws Ch
         SliceElement.Product(product) => GenericType.ReadProduct(product),
         SliceElement.Enumeration(id) => GenericType.Enumeration(id),
         SliceElement.Optional(payload) => GenericType.Optional(payload),
-        SliceElement.Text => { throw unsupported(span) },
+        SliceElement.Text | SliceElement.Store(_) => { throw unsupported(span) },
     }
 }
 
@@ -2867,6 +2867,7 @@ internal fn generic_payload(payload: EffectPayload, span: Span): GenericType thr
         EffectPayload.OptionalEnumeration(id) => GenericType.Optional(mettle_types.CopyPayload.Enumeration(id)),
         EffectPayload.OptionalCallable(id) => GenericType.Optional(mettle_types.CopyPayload.Callable(id)),
         EffectPayload.OptionalErased(shape) => GenericType.Optional(mettle_types.CopyPayload.Erased(shape)),
+        EffectPayload.OptionalStore(id) => GenericType.Optional(mettle_types.CopyPayload.Store(id)),
         _ => { throw unsupported(span) }
     }
 }

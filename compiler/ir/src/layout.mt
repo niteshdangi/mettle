@@ -13,6 +13,9 @@ pub parent fn verify_thin_pointer(read program: Program, pointer: mettle_types.T
         mettle_types.Pointee.Enumeration(id) => {
             if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, span) }
         },
+        mettle_types.Pointee.Store(id) => {
+            if !program.types.contains(id) { throw InvalidIr(Violation.Operand, span) }
+        },
         other => try verify_payload(program, other.optional_payload().or_panic(), span, true)
     }
 }

@@ -16,7 +16,8 @@ import super.super.resolution.intrinsics.operator_span;
 import super.super.generics.obligations.nominal_bound;
 import super.places.{ checked_fact, checked_place, loan_place, optional_cell_source, product_field_index, ungroup };
 import super.body_checking.expression;
-import super.erasure.erased_argument;
+import super.erasure.{ erased_argument, store_erased_shape };
+import super.store_support.{ mode_is_mut, require_value_type, store_generic_arg, store_is_bytes, store_is_text, store_unify };
 
 internal fn format_literal_choice(read parsed: Parsed, id: NodeId): bool {
     let item = node(parsed, id)
@@ -152,9 +153,15 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
                                     present(GenericArgument.Optional(Pointee.Product(p))),
                                 mettle_types.CopyPayload.Enumeration(e) | mettle_types.CopyPayload.ReadEnumeration(e) =>
                                     present(GenericArgument.Optional(Pointee.Enumeration(e))),
+                                mettle_types.CopyPayload.Store(tid) =>
+                                    present(GenericArgument.Optional(Pointee.Store(tid))),
                                 _ => { throw unsupported(node(parsed, hole_expr).span) }
                             },
                             ValueType.StaticBytes | ValueType.BorrowedBytes => present(GenericArgument.Slice(Pointee.Scalar(Scalar.U8))),
+                            ValueType.Store(tid) => {
+                                if store_is_text(context, tid) { none }
+                                else { present(store_generic_arg(context, tid)) }
+                            },
                             _ => throw unsupported(node(parsed, hole_expr).span)
                         }
                         if let present(ga) = gen_arg {
@@ -228,7 +235,7 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
     if item.kind.is(NodeKind.If) && item.children.end - item.children.begin == 3u32 {
         let cond_id = child(parsed, item, 0u32)
         let cond_ty = try expression(context, mut body, cond_id, true, false, true)
-        if let present(value) = cond_ty, !body.integers.unify(value, ValueType.Concrete(Scalar.Bool)) {
+        if let present(value) = cond_ty, !store_unify(context, mut body, value, ValueType.Concrete(Scalar.Bool)) {
             throw CheckError(CheckPhase.Type, node(parsed, cond_id).span, "if condition must be bool")
         }
         let left = try format_argument(context, mut body, child(parsed, item, 1u32), expected)
@@ -334,6 +341,11 @@ internal fn place_argument<region r>(read context: Context<region r>, mut body: 
         record_read_wrappers(mut body, parsed, id, operand, actual)
         return actual
     }
+    if projecting, let present(ValueType.Store(tid)) = actual,
+        context.types.store.is_view(tid) || context.types.store.is_erased(tid) {
+        record_read_wrappers(mut body, parsed, id, operand, actual)
+        return actual
+    }
     if infer_read && generic_direct_read(actual) {
         if !projecting { throw unsupported(place.span) }
         record_read_wrappers(mut body, parsed, id, operand, actual)
@@ -368,6 +380,9 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
     } else { argument }
     let span = node(parsed, argument).span
     if let DataType.Erased(shape) = parameter {
+        return try erased_argument(context, mut body, argument, reachable, shape)
+    }
+    if let DataType.Store(tid) = parameter, let present(shape) = store_erased_shape(context, tid) {
         return try erased_argument(context, mut body, argument, reachable, shape)
     }
     if let DataType.ReadOptionalCell(expected) = parameter {
@@ -481,6 +496,7 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
                 present(ValueType.ByteSlicePointer(PointerAccess.Mut)) => true,
                 present(ValueType.Array(a)) => a.element.is(Scalar.U8),
                 present(ValueType.Product(p)) => context.declarations[p.module_index].products[p.index].name.as_slice() == b"List<u8>",
+                present(ValueType.Store(tid)) => store_is_bytes(context, tid),
                 _ => false
             }
             if ok { return true }
@@ -495,12 +511,20 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
             read context.source.bytes.as_slice()[(try operator_span(parsed, outer)).begin as usize..(try operator_span(parsed, outer)).end as usize] == b"mut" &&
             node(parsed, ungroup(parsed, child(parsed, outer, 0u32))).kind.is(NodeKind.Name)
     }
-    let actual = if parameter.stored_type().is_present() || parameter.is_receiver_borrow() || raw_mut_place {
+    let store_view_param = if let DataType.Store(tid) = parameter { context.types.store.is_view(tid) } else { false }
+    let store_view_read = if let DataType.Store(tid) = parameter, context.types.store.is_view(tid) {
+        !mode_is_mut(context.types.store.view(tid).mode)
+    } else { false }
+    let actual = if store_view_param {
+        try place_argument(context, mut body, argument, reachable, store_view_read,
+            false, present(ValueType.from_data(parameter)))
+    } else if parameter.stored_type().is_present() || parameter.is_receiver_borrow() || raw_mut_place {
         try place_argument(context, mut body, argument, reachable, parameter.is_read_place() || parameter.is_receiver_borrow(),
             false, present(ValueType.from_data(parameter)))
     } else {
         let erased_param = parameter.is_byte_view() || parameter.is_text() || match parameter {
             DataType.ByteSlicePointer(PointerAccess.Read) | DataType.Optional(mettle_types.CopyPayload.ReadProduct(_)) | DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(_)) | DataType.BorrowedProducts(_) | DataType.TrackedSlice(_, _) => true,
+            DataType.Store(tid) => context.types.store.is_view(tid) || context.types.store.is_slice(tid) || context.types.store.is_optional(tid),
             _ => false
         }
         try expression(context, mut body, argument, reachable, parameter.is_byte_view(),
@@ -552,10 +576,10 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         (present(_), DataType.ByteSlicePointer(PointerAccess.Read)) => true,
         _ => false
     }
-    if let present(value) = actual, !matching_read && !body.integers.unify(value, ValueType.from_data(parameter)),
+    if let present(value) = actual, !matching_read && !store_unify(context, mut body, value, ValueType.from_data(parameter)),
         !(parameter.is(DataType.BorrowedBytes) && value.is_byte_view()),
         !(parameter.is(DataType.BorrowedText) && value.is_text()) {
-        if let DataType.Optional(payload) = parameter, body.integers.unify(value, ValueType.from_data(payload.value_type())) {
+        if let DataType.Optional(payload) = parameter, store_unify(context, mut body, value, ValueType.from_data(payload.value_type())) {
             throw unsupported(span)
         }
         if parameter.is(DataType.StaticBytes), let ValueType.BorrowedBytes = value {
@@ -672,7 +696,7 @@ internal fn check_slice_range<region r>(read context: Context<region r>, mut bod
         let bound = parsed.children[position as usize]
         let bound_node = node(parsed, bound)
         let value = try expression(context, mut body, bound, reachable && completes)
-        try require_type(mut body, value, ValueType.Concrete(Scalar.Usize), bound_node.span)
+        try require_value_type(context, mut body, value, ValueType.Concrete(Scalar.Usize), bound_node.span)
         completes = completes && value.is_present()
         if bound_node.tokens.begin < operation { lower = present(bound) }
         else { upper = present(bound) }
@@ -680,6 +704,12 @@ internal fn check_slice_range<region r>(read context: Context<region r>, mut bod
     let view = if !completes { none }
         else if let present(ValueType.ByteArray(_)) = base { present(ValueType.StaticBytes) }
         else if let present(ValueType.Product(_) | ValueType.ReadProduct(_)) = base { present(ValueType.BorrowedBytes) }
+        else if let present(ValueType.Store(tid)) = base {
+            if let present((elem, _)) = context.types.store.array_parts(tid) {
+                if elem.same(mettle_types.TypeId.u8()) { present(ValueType.BorrowedBytes) }
+                else { present(ValueType.TrackedSlice(SliceElement.Store(elem), SliceBacking.Anonymous)) }
+            } else { base }
+        }
         else { base }
     (Binding.SliceRange(lower, upper, inclusive), view)
 }

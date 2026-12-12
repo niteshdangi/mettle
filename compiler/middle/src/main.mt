@@ -8,7 +8,7 @@ import mettle_ir.{ ArrayArgument, Assembly, Arithmetic, Bitwise, Block, Comparis
     Enumeration, InvalidIr, Module, Operation, OwnedRoot, Product, Program, Shift, StaticArray, StaticId, StaticStorage,
     Terminator, VariantFields, VerifiedProgram, verify }
 import mettle_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode, byte_string, text_literal }
-import mettle_types.{ AssemblyRegister, CopyPayload, DataType, EffectPayload, EnumId, EnumRepresentation, FieldType, InlineHint, OutcomeType, Pointee, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeIdentity }
+import mettle_types.{ AssemblyRegister, CopyPayload, DataType, EffectPayload, EnumId, EnumRepresentation, FieldType, InlineHint, OutcomeType, Pointee, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeId, TypeIdentity }
 
 
 module initialization;
@@ -53,8 +53,74 @@ fn owns_value(read checked: List<CheckedModule>, ty: DataType): bool {
         DataType.Enumeration(id) => !checked[id.module_index].enumerations[id.index].copyable,
         DataType.Optional(payload) => owns_value(checked, payload.value_type()),
         DataType.Outcome(outcome) => owns_value(checked, outcome.ok.value_type()) || owns_value(checked, outcome.err.value_type()),
+        DataType.Store(id) => !checked.is_empty() && checked[0usize].types.contains(id) && checked[0usize].types.needs_drop(id),
         _ => false
     }
+}
+
+internal fn store_builtin_scalar(id: TypeId): Scalar? {
+    if id.same(TypeId.i32()) { return present(Scalar.I32) }
+    if id.same(TypeId.bool()) { return present(Scalar.Bool) }
+    if id.same(TypeId.unit()) { return present(Scalar.Unit) }
+    if id.same(TypeId.never()) { return present(Scalar.Never) }
+    if id.same(TypeId.char()) { return present(Scalar.Char) }
+    if id.same(TypeId.u8()) { return present(Scalar.U8) }
+    if id.same(TypeId.i8()) { return present(Scalar.I8) }
+    if id.same(TypeId.i16()) { return present(Scalar.I16) }
+    if id.same(TypeId.i64()) { return present(Scalar.I64) }
+    if id.same(TypeId.i128()) { return present(Scalar.I128) }
+    if id.same(TypeId.isize()) { return present(Scalar.Isize) }
+    if id.same(TypeId.u16()) { return present(Scalar.U16) }
+    if id.same(TypeId.u32()) { return present(Scalar.U32) }
+    if id.same(TypeId.u64()) { return present(Scalar.U64) }
+    if id.same(TypeId.u128()) { return present(Scalar.U128) }
+    if id.same(TypeId.usize()) { return present(Scalar.Usize) }
+    if id.same(TypeId.f32()) { return present(Scalar.F32) }
+    if id.same(TypeId.f64()) { return present(Scalar.F64) }
+    none
+}
+
+internal fn store_backing_array(size: u64, align: u64): ScalarArray {
+    if size == 0u64 { return ScalarArray(Scalar.U8, 1usize) }
+    if align >= 16u64 && (size % 16u64) == 0u64 { return ScalarArray(Scalar.U128, (size / 16u64) as usize) }
+    if align >= 8u64 && (size % 8u64) == 0u64 { return ScalarArray(Scalar.U64, (size / 8u64) as usize) }
+    if align >= 4u64 && (size % 4u64) == 0u64 { return ScalarArray(Scalar.U32, (size / 4u64) as usize) }
+    if align >= 2u64 && (size % 2u64) == 0u64 { return ScalarArray(Scalar.U16, (size / 2u64) as usize) }
+    ScalarArray(Scalar.U8, size as usize)
+}
+
+internal fn emit_zero_array_place(mut builder: Builder, arr: ScalarArray, span: Span): Value throws LoweringError {
+    builder.emit(Operation.Integer(arr.element, 0u128), arr.element, span)
+    let zero = try builder.pop_value(span)
+    let arr_ty = DataType.Array(arr)
+    builder.emit_value(Operation.RepeatArray(arr, zero.slot), arr_ty, span)
+    let rep = try builder.pop_value(span)
+    builder.emit_value(Operation.LocalStorage(arr_ty, rep.slot), DataType.ArrayPlace(arr), span)
+    try builder.pop_value(span)
+}
+
+internal fn spill_store_value(mut builder: Builder, read checked: List<CheckedModule>, value: Value, span: Span): (Value, u64) throws LoweringError {
+    let DataType.Store(id) = value.value_type else { throw LoweringError.Inconsistent(span) }
+    if checked.is_empty() || !checked[0usize].types.contains(id) { throw LoweringError.Inconsistent(span) }
+    let present(lay) = mettle_types.store.layout.object_layout(checked[0usize].types, id) else { throw LoweringError.Unsupported(span) }
+    let arr = store_backing_array(lay.size, lay.alignment)
+    let place = try emit_zero_array_place(mut builder, arr, span)
+    if lay.size > 0u64 {
+        builder.emit(Operation.Ext(ExtOp.make(6u8, value.value_type, place.slot, value.slot)), Scalar.Unit, span)
+        let _ = try builder.pop_value(span)
+    }
+    (place, lay.size)
+}
+
+internal fn address_value(mut builder: Builder, read checked: List<CheckedModule>, value: Value, span: Span): Value throws LoweringError {
+    if let DataType.Store(id) = value.value_type {
+        let (place, _) = try spill_store_value(mut builder, checked, value, span)
+        let ptr_ty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Store(id)))
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, ptr_ty, place.slot)), ptr_ty, span)
+        return try builder.pop_value(span)
+    }
+    try builder.address(value, span)
+    try builder.pop_value(span)
 }
 
 extend Value {
@@ -402,7 +468,12 @@ extend Builder {
             let projected = if let DataType.RegionProduct(product, _) = value.value_type {
                 present(if writable { DataType.ProductPlace(product) } else { DataType.ReadProductPlace(product) })
             } else if writable { value.value_type.as_place() } else { value.value_type.as_read_place() }
-            let present(place) = projected else { throw LoweringError.Unsupported(span) }
+            let place = if let present(p) = projected { p } else {
+                match value.value_type {
+                    DataType.Store(_) | DataType.Optional(_) | DataType.Outcome(_) => value.value_type,
+                    _ => { throw LoweringError.Unsupported(span) }
+                }
+            }
             self.emit_value(Operation.BorrowOwned(root, writable), place, span)
             try self.pop_value(span)
         } else { value }
@@ -754,22 +825,40 @@ fn type_name_bytes(read checked: List<CheckedModule>, identity: TypeIdentity): L
     let pointee = match identity {
         TypeIdentity.Text => { return b"Text".to_vec() },
         TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { return b"any".to_vec() },
+        TypeIdentity.Store(id) => {
+            if !checked.is_empty() && checked[0usize].types.contains(id) {
+                return checked[0usize].types.name(id).as_slice().to_vec()
+            }
+            return b"store".to_vec()
+        },
         TypeIdentity.Named(value) | TypeIdentity.Slice(value) | TypeIdentity.Optional(value) | TypeIdentity.Pointer(_, value) => value
     }
-    let spelling = match pointee {
-        Pointee.Scalar(scalar) => scalar.spelling().as_bytes(),
-        Pointee.Product(id) => checked[id.module_index].products[id.index].name.as_slice(),
-        Pointee.Enumeration(id) => checked[id.module_index].enumerations[id.index].name.as_slice(),
+    let spelling: List<u8> = match pointee {
+        Pointee.Scalar(scalar) => scalar.spelling().as_bytes().to_vec(),
+        Pointee.Product(id) => checked[id.module_index].products[id.index].name.as_slice().to_vec(),
+        Pointee.Enumeration(id) => checked[id.module_index].enumerations[id.index].name.as_slice().to_vec(),
+        Pointee.Store(id) => {
+            if !checked.is_empty() && checked[0usize].types.contains(id) {
+                checked[0usize].types.name(id).as_slice().to_vec()
+            } else { b"store".to_vec() }
+        },
+        Pointee.OptionalStore(id) => {
+            if !checked.is_empty() && checked[0usize].types.contains(id) {
+                var name = checked[0usize].types.name(id).as_slice().to_vec()
+                name.push(b'?')
+                take name
+            } else { b"Optional".to_vec() }
+        },
         _ => { return b"Optional".to_vec() }
     }
     if let TypeIdentity.Slice(_) = identity {
         var bytes = with_capacity<u8>(spelling.len() + 2usize)
         bytes.push(b'[')
-        bytes.extend_from_slice(spelling)
+        bytes.extend_from_slice(spelling.as_slice())
         bytes.push(b']')
         return take bytes
     }
-    spelling.to_vec()
+    take spelling
 }
 
 fn schedule_array_index(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read checked: List<CheckedModule>, read expressions: BodyFacts,
@@ -996,6 +1085,42 @@ fn emit_zero_value(mut builder: Builder, read checked: List<CheckedModule>, ty: 
                 args.push(v.slot)
             }
             builder.emit_value(Operation.Construct(id, take args), ty, span)
+            try builder.pop_value(span)
+        },
+        DataType.Store(id) => {
+            if checked.is_empty() || !checked[0usize].types.contains(id) { throw LoweringError.Inconsistent(span) }
+            let store = read checked[0usize].types
+            if let present(sc) = store_builtin_scalar(id) {
+                let zv = try emit_zero_value(mut builder, checked, DataType.Scalar(sc), span)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, ty, zv.slot)), ty, span)
+                return try builder.pop_value(span)
+            }
+            if store.is_pointer(id) || store.is_callable_entry(id) {
+                let ptr_ty = mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8))
+                builder.emit_value(Operation.NullPointer(ptr_ty), DataType.Pointer(ptr_ty), span)
+                let np = try builder.pop_value(span)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, ty, np.slot)), ty, span)
+                return try builder.pop_value(span)
+            }
+            if store.is_slice(id) {
+                let null_pt = mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8))
+                builder.emit_value(Operation.NullPointer(null_pt), DataType.Pointer(null_pt), span)
+                let p = try builder.pop_value(span)
+                builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
+                let z = try builder.pop_value(span)
+                builder.emit_value(Operation.Ext(ExtOp.make(8u8, ty, p.slot, z.slot)), ty, span)
+                return try builder.pop_value(span)
+            }
+            let present(lay) = mettle_types.store.layout.object_layout(store, id) else { throw LoweringError.Unsupported(span) }
+            if lay.size == 0u64 {
+                builder.emit(Operation.Unit, Scalar.Unit, span)
+                let u = try builder.pop_value(span)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, ty, u.slot)), ty, span)
+                return try builder.pop_value(span)
+            }
+            let arr = store_backing_array(lay.size, lay.alignment)
+            let place = try emit_zero_array_place(mut builder, arr, span)
+            builder.emit_value(Operation.Ext(ExtOp.make(5u8, ty, place.slot)), ty, span)
             try builder.pop_value(span)
         },
         _ => { throw LoweringError.Unsupported(span) }
@@ -2106,6 +2231,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                                 DataType.ReadByteProduct(t) => checked[t.module_index].products[t.index].layout.is_none() || !checked[t.module_index].products[t.index].generic_template,
                                 DataType.ReadProductPlace(t) | DataType.Product(t) => !checked[t.module_index].products[t.index].generic_template && checked[t.module_index].products[t.index].layout.is_present(),
                                 DataType.Enumeration(t) => !checked[t.module_index].enumerations[t.index].variants.is_empty(),
+                                DataType.Store(id) => !checked.is_empty() && checked[0usize].types.contains(id) && mettle_types.store.layout.object_layout(checked[0usize].types, id).is_present(),
                                 _ => false
                             }
                             if !ok { all_valid = false; break }
@@ -2196,6 +2322,7 @@ fn unsize_owner(mut builder: Builder, read checked: List<CheckedModule>, value: 
             Pointee.Product(id) => DataType.ProductPlace(id),
             Pointee.Scalar(scalar) => DataType.ScalarPlace(scalar),
             Pointee.Enumeration(id) => DataType.ReadEnumPlace(id),
+            Pointee.Store(_) | Pointee.OptionalStore(_) => DataType.ScalarPlace(Scalar.U8),
             _ => { throw LoweringError.Unsupported(at) }
         }
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, payload_place, loaded.slot)), payload_place, at)

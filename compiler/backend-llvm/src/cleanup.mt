@@ -1,9 +1,10 @@
+import alloc.hash_map.Set
 import alloc.string.String
 import alloc.vec.List
 import mettle_foundation.Span
 import mettle_ir.{ Function, FunctionId, Program, enumeration, product }
 import mettle_types.{ DataType, EnumId, ProductId, Scalar }
-import super.{ EmitError, append_data_type, append_definition, append_variant_type, append_format, append_function_result_type, append_native_parameters, append_product_type, lookup_function }
+import super.{ EmitError, append_data_type, append_definition, append_variant_type, append_format, append_function_result_type, append_native_parameters, append_product_type, append_store_type, is_never_type, is_unit_type, lookup_function }
 
 fn append_frame_type(mut out: String, id: FunctionId): Unit {
     let owner = id.module_index
@@ -15,6 +16,7 @@ pub parent fn append_drop_address(mut out: String, ty: DataType, guarded: bool):
     let (owner, index, family) = match ty {
         DataType.Product(id) | DataType.ProductPlace(id) | DataType.RegionProduct(id, _) => (id.module_index, id.index, "product"),
         DataType.Enumeration(id) => (id.module_index, id.index, "enum"),
+        DataType.Store(id) => (0usize, id.index as usize, "store"),
         _ => core.panic.panic("missing verified owned aggregate"),
     }
     if guarded { append_format(mut out, f"@mettle.drop.live.{family}.{owner}.{index}") }
@@ -180,8 +182,8 @@ pub parent fn append_owned_wrapper(mut out: String, read program: Program, id: F
             append_format(mut out, f" %p{parameter}, ptr %root{root}\n  store i1 true, ptr %live{root}\n")
         } else { append_format(mut out, f"  store i1 false, ptr %live{root}\n") }
     }
-    let never = function.result.is_scalar(Scalar.Never) && function.error.is_none()
-    let returns_value = ((!function.result.is_scalar(Scalar.Unit) && !never) || function.error.is_present()) &&
+    let never = is_never_type(function.result) && function.error.is_none()
+    let returns_value = ((!is_unit_type(function.result) && !never) || function.error.is_present()) &&
         function.constructed_result().is_none()
     if returns_value { out.push_str("  %result = invoke ") } else { out.push_str("  invoke ") }
     append_function_result_type(mut out, program, function)
@@ -351,6 +353,290 @@ pub parent fn append_enum_drop(mut out: String, read program: Program, id: EnumI
             if next < fields.len() { append_format(mut out, f"  br label %drop{ordinal}.{next}\n") }
             else { out.push_str("  br label %done\n") }
         }
+    }
+    out.push_str("done:\n  ret void\n}\n\n")
+}
+
+fn collect_store_type_id(read program: Program, id: mettle_types.TypeId, mut seen: Set<u32>, mut list: List<mettle_types.TypeId>): Unit {
+    if !program.types.contains(id) || !program.types.needs_drop(id) { return }
+    { let idx = id.index; if !seen.insert(idx) { return } }
+    { let copied = id; list.push(copied) }
+    if !program.types.is_product(id) { return }
+    let record = program.types.product(id)
+    match record.kind {
+        mettle_types.store.records.AggregateKind.Opaque => {
+            if !record.fields.is_empty() {
+                collect_store_type_id(program, record.fields[0usize].ty, mut seen, mut list)
+            }
+        },
+        mettle_types.store.records.AggregateKind.Uninit | mettle_types.store.records.AggregateKind.ManualDrop | mettle_types.store.records.AggregateKind.Atomic | mettle_types.store.records.AggregateKind.VarArgs | mettle_types.store.records.AggregateKind.Coroutine => {},
+        mettle_types.store.records.AggregateKind.Array => {
+            if !record.components.is_empty() {
+                collect_store_type_id(program, record.components[0usize], mut seen, mut list)
+            }
+        },
+        mettle_types.store.records.AggregateKind.Optional => {
+            if let present(payload) = program.types.optional_payload(id) {
+                collect_store_type_id(program, payload, mut seen, mut list)
+            }
+        },
+        mettle_types.store.records.AggregateKind.Outcome => {
+            if let present((ok, err)) = program.types.outcome_parts(id) {
+                collect_store_type_id(program, ok, mut seen, mut list)
+                collect_store_type_id(program, err, mut seen, mut list)
+            }
+        },
+        mettle_types.store.records.AggregateKind.Enumeration => {
+            for variant in record.variants.as_slice() {
+                for fidx in variant.fields.as_slice() {
+                    let pos = fidx as usize
+                    if pos < record.fields.len() {
+                        collect_store_type_id(program, record.fields[pos].ty, mut seen, mut list)
+                    }
+                }
+            }
+        },
+        _ => {
+            if !record.layout.union_type {
+                for field in record.fields.as_slice() {
+                    collect_store_type_id(program, field.ty, mut seen, mut list)
+                }
+            }
+        }
+    }
+}
+
+pub parent fn collect_store_drops(read program: Program, ty: DataType, mut seen: Set<u32>, mut list: List<mettle_types.TypeId>): Unit {
+    match ty {
+        DataType.Store(id) => collect_store_type_id(program, id, mut seen, mut list),
+        DataType.Optional(mettle_types.CopyPayload.Store(id)) => collect_store_type_id(program, id, mut seen, mut list),
+        DataType.Outcome(outcome) => {
+            collect_store_drops(program, outcome.ok.value_type(), mut seen, mut list)
+            collect_store_drops(program, outcome.err.value_type(), mut seen, mut list)
+        },
+        _ => {}
+    }
+}
+
+fn append_numeric_discriminant(mut out: String, read lit: mettle_types.store.records.NumericLiteral): Unit {
+    if lit.negative { out.push('-') }
+    if lit.high == 0u64 {
+        let low = lit.low
+        append_format(mut out, f"{low}")
+    } else {
+        let full = ((lit.high as u128) << 64u128) | (lit.low as u128)
+        append_format(mut out, f"{full}")
+    }
+}
+
+pub parent fn append_store_drop(mut out: String, read program: Program, id: mettle_types.TypeId): Unit throws EmitError {
+    let idx = id.index
+    let ty = DataType.Store(id)
+    append_guarded_drop(mut out, ty)
+    out.push_str("define internal void ")
+    append_drop_address(mut out, ty, false)
+    out.push_str("(ptr %object, i32 %unwinding) uwtable {\nentry:\n")
+    if !program.types.contains(id) || !program.types.is_product(id) {
+        out.push_str("  ret void\n}\n\n")
+        return
+    }
+    let record = program.types.product(id)
+    if let mettle_types.store.records.AggregateKind.Opaque = record.kind {
+        if !record.fields.is_empty(), program.types.needs_drop(record.fields[0usize].ty) {
+            let inner = record.fields[0usize].ty
+            out.push_str("  call void ")
+            append_drop_address(mut out, DataType.Store(inner), false)
+            out.push_str("(ptr %object, i32 %unwinding)\n")
+        }
+        out.push_str("  ret void\n}\n\n")
+        return
+    }
+    match record.native_cleanup {
+        mettle_types.store.records.NativeCleanup.VaListEnd => {
+            out.push_str("  call void @llvm.va_end.p0(ptr %object)\n  ret void\n}\n\n")
+            return
+        },
+        mettle_types.store.records.NativeCleanup.RefRelease => {
+            out.push_str("  %cell = load ptr, ptr %object\n  %count = load i64, ptr %cell\n  %next = sub i64 %count, 1\n  store i64 %next, ptr %cell\n  ret void\n}\n\n")
+            return
+        },
+        mettle_types.store.records.NativeCleanup.RefMutRelease => {
+            out.push_str("  %cell = load ptr, ptr %object\n  store i64 0, ptr %cell\n  ret void\n}\n\n")
+            return
+        },
+        mettle_types.store.records.NativeCleanup.None => {}
+    }
+    match record.kind {
+        mettle_types.store.records.AggregateKind.VarArgs => {
+            out.push_str("  call void @llvm.va_end.p0(ptr %object)\n  ret void\n}\n\n")
+            return
+        },
+        mettle_types.store.records.AggregateKind.Uninit | mettle_types.store.records.AggregateKind.ManualDrop | mettle_types.store.records.AggregateKind.Atomic | mettle_types.store.records.AggregateKind.Coroutine => {
+            out.push_str("  ret void\n}\n\n")
+            return
+        },
+        _ => {}
+    }
+    let present(stored) = mettle_types.store.layout.object_layout(program.types, id) else {
+        throw EmitError.InvalidIr(Span(0, 0, 0))
+    }
+    if let mettle_types.store.records.AggregateKind.Array = record.kind {
+        if !record.components.is_empty(), let present(count) = program.types.array_length(id), count > 0u64,
+            program.types.needs_drop(record.components[0usize]) {
+            let elem = record.components[0usize]
+            let present(el) = mettle_types.store.layout.object_layout(program.types, elem) else {
+                throw EmitError.InvalidIr(Span(0, 0, 0))
+            }
+            let align = if el.alignment == 0u64 { 1u64 } else { el.alignment }
+            let stride = ((el.size + align - 1u64) / align) * align
+            out.push_str("  %context = alloca { ptr, i64 }\n  store ptr %object, ptr %context\n")
+            out.push_str("  %state = getelementptr { ptr, i64 }, ptr %context, i32 0, i32 1\n  store i64 0, ptr %state\n")
+            append_format(mut out, f"  call void @mettle_rt_cleanup(ptr %context, ptr @mettle.drop.store.steps.0.{idx}, i32 %unwinding)\n  ret void\n}}\n\n")
+            append_format(mut out, f"define internal void @mettle.drop.store.steps.0.{idx}(ptr %context, i32 %unwinding) uwtable {{\nentry:\n")
+            out.push_str("  %object = load ptr, ptr %context\n  %state = getelementptr { ptr, i64 }, ptr %context, i32 0, i32 1\n  br label %loop\nloop:\n")
+            append_format(mut out, f"  %cur = load i64, ptr %state\n  %more = icmp ult i64 %cur, {count}\n  br i1 %more, label %step, label %done\nstep:\n")
+            append_format(mut out, f"  %next = add i64 %cur, 1\n  store i64 %next, ptr %state\n  %off = mul i64 %cur, {stride}\n  %elem = getelementptr i8, ptr %object, i64 %off\n  call void ")
+            append_drop_address(mut out, DataType.Store(elem), false)
+            out.push_str("(ptr %elem, i32 %unwinding)\n  br label %loop\ndone:\n  ret void\n}\n\n")
+            return
+        }
+        out.push_str("  ret void\n}\n\n")
+        return
+    }
+    if let mettle_types.store.records.AggregateKind.Optional = record.kind {
+        if let present(payload) = program.types.optional_payload(id), program.types.needs_drop(payload), stored.fields.len() >= 2usize {
+            let offset = stored.fields[1usize]
+            out.push_str("  %tag = load i32, ptr %object\n  %present = icmp eq i32 %tag, 1\n  br i1 %present, label %drop, label %done\ndrop:\n")
+            append_format(mut out, f"  %payload = getelementptr i8, ptr %object, i64 {offset}\n  call void ")
+            append_drop_address(mut out, DataType.Store(payload), false)
+            out.push_str("(ptr %payload, i32 %unwinding)\n  br label %done\ndone:\n  ret void\n}\n\n")
+            return
+        }
+        out.push_str("  ret void\n}\n\n")
+        return
+    }
+    if let mettle_types.store.records.AggregateKind.Outcome = record.kind {
+        if let present((ok, err)) = program.types.outcome_parts(id), stored.fields.len() >= 3usize {
+            let drop_ok = program.types.needs_drop(ok)
+            let drop_err = program.types.needs_drop(err)
+            if drop_ok || drop_err {
+                out.push_str("  %tag = load i32, ptr %object\n  switch i32 %tag, label %done [\n")
+                if drop_ok { out.push_str("    i32 0, label %ok\n") }
+                if drop_err { out.push_str("    i32 1, label %err\n") }
+                out.push_str("  ]\n")
+                if drop_ok {
+                    let ok_off = stored.fields[1usize]
+                    append_format(mut out, f"ok:\n  %okp = getelementptr i8, ptr %object, i64 {ok_off}\n  call void ")
+                    append_drop_address(mut out, DataType.Store(ok), false)
+                    out.push_str("(ptr %okp, i32 %unwinding)\n  br label %done\n")
+                }
+                if drop_err {
+                    let err_off = stored.fields[2usize]
+                    append_format(mut out, f"err:\n  %errp = getelementptr i8, ptr %object, i64 {err_off}\n  call void ")
+                    append_drop_address(mut out, DataType.Store(err), false)
+                    out.push_str("(ptr %errp, i32 %unwinding)\n  br label %done\n")
+                }
+                out.push_str("done:\n  ret void\n}\n\n")
+                return
+            }
+        }
+        out.push_str("  ret void\n}\n\n")
+        return
+    }
+    if let mettle_types.store.records.AggregateKind.Enumeration = record.kind {
+        var active = List<usize>()
+        for ordinal in 0usize..record.variants.len() {
+            for fidx in record.variants[ordinal].fields.as_slice() {
+                let pos = fidx as usize
+                if pos < record.fields.len() && pos < stored.fields.len() && program.types.needs_drop(record.fields[pos].ty) {
+                    active.push(ordinal)
+                    break
+                }
+            }
+        }
+        if active.is_empty() {
+            out.push_str("  ret void\n}\n\n")
+            return
+        }
+        let tag_offset = if stored.fields.is_empty() { 0u64 } else { stored.fields[0usize] }
+        out.push_str("  %context = alloca { ptr, i32 }\n  store ptr %object, ptr %context\n")
+        out.push_str("  %state = getelementptr { ptr, i32 }, ptr %context, i32 0, i32 1\n  store i32 0, ptr %state\n")
+        append_format(mut out, f"  call void @mettle_rt_cleanup(ptr %context, ptr @mettle.drop.store.steps.0.{idx}, i32 %unwinding)\n  ret void\n}}\n\n")
+        append_format(mut out, f"define internal void @mettle.drop.store.steps.0.{idx}(ptr %context, i32 %unwinding) uwtable {{\nentry:\n")
+        out.push_str("  %object = load ptr, ptr %context\n  %state = getelementptr { ptr, i32 }, ptr %context, i32 0, i32 1\n")
+        append_format(mut out, f"  %next = load i32, ptr %state\n  %tagp = getelementptr i8, ptr %object, i64 {tag_offset}\n  %tag = load ")
+        append_store_type(mut out, program, record.layout.tag)
+        out.push_str(", ptr %tagp\n  switch ")
+        append_store_type(mut out, program, record.layout.tag)
+        out.push_str(" %tag, label %done [\n")
+        for ordinal in active.as_slice() {
+            out.push_str("    ")
+            append_store_type(mut out, program, record.layout.tag)
+            out.push_str(" ")
+            if ordinal < record.layout.discriminants.len() {
+                append_numeric_discriminant(mut out, record.layout.discriminants[ordinal])
+            } else {
+                append_format(mut out, f"{ordinal}")
+            }
+            append_format(mut out, f", label %variant{ordinal}\n")
+        }
+        out.push_str("  ]\n")
+        for ordinal in active.as_slice() {
+            var vfields = List<(u64, mettle_types.TypeId)>()
+            for fidx in record.variants[ordinal].fields.as_slice() {
+                let pos = fidx as usize
+                if pos < record.fields.len() && pos < stored.fields.len() && program.types.needs_drop(record.fields[pos].ty) {
+                    let off = stored.fields[pos]
+                    let child = record.fields[pos].ty
+                    vfields.push((off, child))
+                }
+            }
+            append_format(mut out, f"variant{ordinal}:\n  switch i32 %next, label %done [\n")
+            for step in 0usize..vfields.len() { append_format(mut out, f"    i32 {step}, label %drop{ordinal}.{step}\n") }
+            out.push_str("  ]\n")
+            for step in 0usize..vfields.len() {
+                let next = step + 1usize
+                let (off, child) = vfields[step]
+                append_format(mut out, f"drop{ordinal}.{step}:\n  store i32 {next}, ptr %state\n  %field{ordinal}.{step} = getelementptr i8, ptr %object, i64 {off}\n  call void ")
+                append_drop_address(mut out, DataType.Store(child), false)
+                append_format(mut out, f"(ptr %field{ordinal}.{step}, i32 %unwinding)\n")
+                if next < vfields.len() { append_format(mut out, f"  br label %drop{ordinal}.{next}\n") }
+                else { out.push_str("  br label %done\n") }
+            }
+        }
+        out.push_str("done:\n  ret void\n}\n\n")
+        return
+    }
+    var fields = List<(u64, mettle_types.TypeId)>()
+    if !record.layout.union_type {
+        for pos in 0usize..record.fields.len() {
+            if pos < stored.fields.len() && program.types.needs_drop(record.fields[pos].ty) {
+                let off = stored.fields[pos]
+                let child = record.fields[pos].ty
+                fields.push((off, child))
+            }
+        }
+    }
+    if fields.is_empty() {
+        out.push_str("  ret void\n}\n\n")
+        return
+    }
+    out.push_str("  %context = alloca { ptr, i32 }\n  store ptr %object, ptr %context\n")
+    out.push_str("  %state = getelementptr { ptr, i32 }, ptr %context, i32 0, i32 1\n  store i32 0, ptr %state\n")
+    append_format(mut out, f"  call void @mettle_rt_cleanup(ptr %context, ptr @mettle.drop.store.steps.0.{idx}, i32 %unwinding)\n  ret void\n}}\n\n")
+    append_format(mut out, f"define internal void @mettle.drop.store.steps.0.{idx}(ptr %context, i32 %unwinding) uwtable {{\nentry:\n")
+    out.push_str("  %object = load ptr, ptr %context\n  %state = getelementptr { ptr, i32 }, ptr %context, i32 0, i32 1\n")
+    out.push_str("  %next = load i32, ptr %state\n  switch i32 %next, label %done [\n")
+    for step in 0usize..fields.len() { append_format(mut out, f"    i32 {step}, label %drop{step}\n") }
+    out.push_str("  ]\n")
+    for step in 0usize..fields.len() {
+        let next = step + 1usize
+        let (off, child) = fields[step]
+        append_format(mut out, f"drop{step}:\n  store i32 {next}, ptr %state\n  %field{step} = getelementptr i8, ptr %object, i64 {off}\n  call void ")
+        append_drop_address(mut out, DataType.Store(child), false)
+        append_format(mut out, f"(ptr %field{step}, i32 %unwinding)\n")
+        if next < fields.len() { append_format(mut out, f"  br label %drop{next}\n") }
+        else { out.push_str("  br label %done\n") }
     }
     out.push_str("done:\n  ret void\n}\n\n")
 }

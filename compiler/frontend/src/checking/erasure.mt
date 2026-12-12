@@ -3,20 +3,44 @@
 import alloc.vec.List;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode };
-import mettle_types.{ ErasedTable, FieldType, FunctionRef, Pointee, PointerAccess, ProductId, Scalar, TypeIdentity };
+import mettle_types.{ ErasedTable, FieldType, FunctionRef, Pointee, PointerAccess, ProductId, Scalar, TypeId, TypeIdentity };
 import super.super.{ Binding, Body, CheckError, CheckPhase, Context, ErasedArgument, Fact, ValueType, child, declared_module, name, node };
 import super.super.interface_solving.interfaces;
 import super.super.resolution.intrinsics.operator_span;
 import super.places.ungroup;
 import super.arguments.{ call_argument, place_argument };
 import super.body_checking.expression;
+import super.store_support.{ store_enum_id, store_product_id, store_scalar, store_unwrap_view };
+
+internal fn store_erased_shape<region r>(read context: Context<region r>, tid: TypeId): usize? {
+    let store = read context.types.store
+    let inner = if store.is_view(tid) { store.view(tid).payload } else { tid }
+    if !store.is_erased(inner) { return none }
+    let decl = store.erased(inner).declaration
+    let shapes = read context.declarations[0usize].erased_interfaces
+    for shape in 0usize..shapes.len() {
+        let (module_index, iface_index) = shapes[shape]
+        if let present(number) = context.types.interface_numbers.get((module_index, iface_index)),
+            *number == decl {
+            return present(shape)
+        }
+    }
+    none
+}
 
 // The interface target a concrete value erases through.
-internal fn erasure_target(value: ValueType?, span: Span): interfaces.Target throws CheckError {
+internal fn erasure_target<region r>(read context: Context<region r>, value: ValueType?, span: Span): interfaces.Target throws CheckError {
     match value {
         present(ValueType.Product(id) | ValueType.ReadProduct(id) | ValueType.MutReceiverResult(id)) => interfaces.Target.Product(id),
         present(ValueType.Concrete(scalar)) => interfaces.Target.Scalar(scalar),
         present(ValueType.Enumeration(id)) => interfaces.Target.Enumeration(id),
+        present(ValueType.Store(tid)) => {
+            let (inner, _, _) = store_unwrap_view(context, tid)
+            if let present(id) = store_product_id(context, inner) { interfaces.Target.Product(id) }
+            else if let present(id) = store_enum_id(context, inner) { interfaces.Target.Enumeration(id) }
+            else if let present(scalar) = store_scalar(inner) { interfaces.Target.Scalar(scalar) }
+            else { throw CheckError(CheckPhase.Type, span, "value cannot be erased to this interface") }
+        },
         _ => { throw CheckError(CheckPhase.Type, span, "value cannot be erased to this interface") }
     }
 }
@@ -74,7 +98,11 @@ internal fn erased_local<region r>(read context: Context<region r>, read body: B
     if !item.kind.is(NodeKind.Name) { return none }
     let spelling = try name(context.source.bytes.as_slice(), parsed, item)
     let present(found) = context.resolve(body, spelling) else { return none }
-    if let present(ValueType.Erased(shape)) = found.scalar { present(shape) } else { none }
+    match found.scalar {
+        present(ValueType.Erased(shape)) => present(shape),
+        present(ValueType.Store(tid)) => store_erased_shape(context, tid),
+        _ => none
+    }
 }
 
 // Check `argument` where an erased view of `shape` is expected: either an erased view (passed on,
@@ -121,7 +149,14 @@ internal fn erased_argument<region r>(read context: Context<region r>, mut body:
         let key0 = argument.index; let _ = body.erasures.insert(key0, ErasedArgument(present(inner), take path, none, none))
         return true
     }
-    let target = try erasure_target(actual, span)
+    if let present(ValueType.Store(tid)) = actual, let present(found) = store_erased_shape(context, tid) {
+        let present(path) = upcast_path(context, found, shape) else {
+            throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
+        }
+        let key0 = argument.index; let _ = body.erasures.insert(key0, ErasedArgument(present(inner), take path, none, none))
+        return true
+    }
+    let target = try erasure_target(context, actual, span)
     let table = try erased_table(context, shape, target, span)
     let key0 = argument.index; let _ = body.erasures.insert(key0, ErasedArgument(none, List<usize>(), present(table), none))
     actual.is_present()
@@ -222,6 +257,12 @@ fn owner_unsize<region r>(read context: Context<region r>, source: ProductId, ta
         Pointee.Product(id) => interfaces.Target.Product(id),
         Pointee.Enumeration(id) => interfaces.Target.Enumeration(id),
         Pointee.Scalar(scalar) => interfaces.Target.Scalar(scalar),
+        Pointee.Store(tid) => {
+            if let present(id) = store_product_id(context, tid) { interfaces.Target.Product(id) }
+            else if let present(id) = store_enum_id(context, tid) { interfaces.Target.Enumeration(id) }
+            else if let present(scalar) = store_scalar(tid) { interfaces.Target.Scalar(scalar) }
+            else { return none }
+        },
         _ => { return none }
     }
     present((shape, erased_target))

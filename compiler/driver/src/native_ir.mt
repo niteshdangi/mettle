@@ -84,7 +84,8 @@ fn append_copy_payload(mut out: String, payload: CopyPayload): Unit {
         },
         CopyPayload.Callable(id) => append_format(mut out, f"callable#{id}"),
         CopyPayload.Text => out.push_str("Text"),
-        CopyPayload.Erased(shape) => append_format(mut out, f"erased#{shape}")
+        CopyPayload.Erased(shape) => append_format(mut out, f"erased#{shape}"),
+        CopyPayload.Store(id) => append_format(mut out, f"store#{id.index}")
     }
 }
 
@@ -116,7 +117,9 @@ fn append_effect_payload(mut out: String, payload: EffectPayload): Unit {
             out.push_str(" [u8]>")
         },
         EffectPayload.Erased(shape) => append_format(mut out, f"erased#{shape}"),
-        EffectPayload.OptionalErased(shape) => append_format(mut out, f"erased#{shape}?")
+        EffectPayload.OptionalErased(shape) => append_format(mut out, f"erased#{shape}?"),
+        EffectPayload.Store(id) => append_format(mut out, f"store#{id.index}"),
+        EffectPayload.OptionalStore(id) => append_format(mut out, f"store#{id.index}?")
     }
 }
 
@@ -150,7 +153,9 @@ fn append_pointee(mut out: String, pointee: Pointee): Unit {
         Pointee.OptionalCallable(id) => append_format(mut out, f"callable#{id}?"),
         Pointee.OptionalText => out.push_str("Text?"),
         Pointee.OptionalErased(shape) => append_format(mut out, f"erased#{shape}?"),
-        Pointee.Array(a) => append_format(mut out, f"[{a.element.spelling()}; {a.count}]")
+        Pointee.Array(a) => append_format(mut out, f"[{a.element.spelling()}; {a.count}]"),
+        Pointee.Store(id) => append_format(mut out, f"store#{id.index}"),
+        Pointee.OptionalStore(id) => append_format(mut out, f"store#{id.index}?")
     }
 }
 
@@ -172,7 +177,8 @@ fn append_slice_element(mut out: String, element: SliceElement): Unit {
             append_copy_payload(mut out, payload)
             out.push('?')
         },
-        SliceElement.Text => out.push_str("Text")
+        SliceElement.Text => out.push_str("Text"),
+        SliceElement.Store(id) => append_format(mut out, f"store#{id.index}")
     }
 }
 
@@ -317,7 +323,8 @@ fn append_type_identity(mut out: String, identity: TypeIdentity): Unit {
             append_pointee(mut out, pointee)
             out.push('>')
         },
-        TypeIdentity.Erased | TypeIdentity.ErasedView(_) => out.push_str("any")
+        TypeIdentity.Erased | TypeIdentity.ErasedView(_) => out.push_str("any"),
+        TypeIdentity.Store(id) => append_format(mut out, f"store#{id.index}")
     }
 }
 

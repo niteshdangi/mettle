@@ -471,6 +471,27 @@ fn restore_owned_from_coro(mut builder: Builder, coro_id: ProductId, field: usiz
         builder.values.clear()
         return if carry_ty.is_present() { 0usize } else { carry_slot }
     }
+    if let DataType.Optional(CopyPayload.Store(id)) = field_ty {
+        builder.emit_value(Operation.LoadField(coro_id, field, self_v.slot), field_ty, at)
+        let opt_val = try builder.pop_value(at)
+        let tmp_opt = builder.new_root(field_ty)
+        let present(tmp_root) = tmp_opt.root else { throw LoweringError.Inconsistent(at) }
+        builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(tmp_root, opt_val.slot), at))
+        builder.blocks[builder.current].instructions.push(Instruction(
+            Operation.StoreOptionalField(coro_id, field, self_v.slot, none), at))
+        let ok_params = if let present(ct) = carry_ty { alloc.vec.from_array([ct]) } else { List<DataType>() }
+        let ok_args = if carry_ty.is_present() { alloc.vec.from_array([carry_slot]) } else { List<usize>() }
+        let ok_blk = builder.add_block(take ok_params, at)
+        let bad_blk = builder.add_block(List<DataType>(), at)
+        builder.close(Terminator.SwitchOwnedOptional(CopyPayload.Store(id), tmp_root, root,
+            Edge(ok_blk, take ok_args), Edge(bad_blk, List<usize>())))
+        builder.current = bad_blk
+        builder.values.clear()
+        builder.close(Terminator.Abort)
+        builder.current = ok_blk
+        builder.values.clear()
+        return if carry_ty.is_present() { 0usize } else { carry_slot }
+    }
     throw LoweringError.Unsupported(at)
 }
 

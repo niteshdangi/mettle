@@ -4,7 +4,7 @@ import mettle_foundation.Span
 import mettle_ir.{ Arithmetic, Block, Function, Operation, Program, Terminator }
 import mettle_types.{ DataType, Scalar }
 import super.{ EmitError, OverflowChecks, append_data_type, append_format, append_product_to_fat_ptr, append_value,
-    check_product_to_fat_ptr, needs_place_deref, needs_place_spill, product_to_fat_ptr_kind, reachable_blocks, slot_data_type, underlying_place_value, value_at }
+    check_product_to_fat_ptr, is_unit_type, needs_place_deref, needs_place_spill, product_to_fat_ptr_kind, reachable_blocks, slot_data_type, underlying_place_value, value_at }
 
 copy type Incoming { block: usize; alternate: bool }
 pub parent type BlockInfo { pub parent base: usize; last_guard: usize?; incoming: List<Incoming>; pub parent reachable: bool }
@@ -142,7 +142,7 @@ fn append_edge_derefs(mut out: String, read program: Program, read function: Fun
         let param_idx = prefix_count + arg_idx
         if param_idx >= target_params.len() { break }
         let expected = target_params[param_idx]
-        if expected.is_scalar(Scalar.Unit) { continue }
+        if is_unit_type(expected) { continue }
         let slot = edge.arguments[arg_idx]
         if needs_place_deref(program, function, block, expected, slot) {
             append_format(mut out, f"  %edge.deref.{block_id}.{alt}.{param_idx} = load ")
@@ -202,7 +202,7 @@ pub parent fn append_phis(mut out: String, read program: Program, read function:
     let block = read function.blocks[block_id]
     for index in 0usize..block.parameters.len() {
         let value_type = block.parameters[index]
-        if let DataType.Scalar(Scalar.Unit) = value_type { continue }
+        if is_unit_type(value_type) { continue }
         append_format(mut out, f"  %arg{block_id}.{index} = phi ")
         append_data_type(mut out, program, value_type)
         out.push_str(" ")

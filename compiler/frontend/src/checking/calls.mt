@@ -11,8 +11,9 @@ import super.super.declaration.declaration_syntax.{ generic_parameter, required_
 import super.super.generics.obligations.{ dependent_copy_product, dependent_enum_instance, require_concrete_bounds }
 import super.patterns.coerce_placeholder_value
 import super.arguments.place_argument
-import super.erasure.erased_method
+import super.erasure.{ erased_method, store_erased_shape }
 import super.receiver_calls.{ ReceiverCall, check_receiver_call, check_sort_call }
+import super.store_support.{ mode_is_mut, mode_is_read, require_value_type, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_text, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_scalar }
 import super.super.interface_solving.interfaces
 import super.super.resolution.name_lookup.same_type_identity
 import super.loans.LoanMode
@@ -29,7 +30,12 @@ fn ref_cell_constructor<region r>(read context: Context<region r>, mut body: Bod
     }
     let argument = child(parsed, arguments, 0u32)
     let span = node(parsed, argument).span
-    let expected_payload = if let present(ValueType.Product(cell)) = expected, cell.module_index == core,
+    let expected_cell = match expected {
+        present(ValueType.Product(cell)) => present(cell),
+        present(ValueType.Store(tid)) => store_product_id(context, tid),
+        _ => none
+    }
+    let expected_payload = if let present(cell) = expected_cell, cell.module_index == core,
         ref_cell_payload(context.declarations, context.layouts, cell).is_present() {
         let fields = read context.layouts[core][cell.index].fields
         present(try value_field_type(fields[1usize].field_type, span))
@@ -39,7 +45,7 @@ fn ref_cell_constructor<region r>(read context: Context<region r>, mut body: Bod
         body.record(id, Fact(none, none, none))
         return true
     }
-    if let present(ty) = expected_payload { try require_type(mut body, actual, ty, span) }
+    if let present(ty) = expected_payload { try require_value_type(context, mut body, actual, ty, span) }
     let payload = match value {
         ValueType.Product(product) => Pointee.Product(product),
         ValueType.Enumeration(enumeration) => Pointee.Enumeration(enumeration),
@@ -49,6 +55,12 @@ fn ref_cell_constructor<region r>(read context: Context<region r>, mut body: Bod
             let scalar = body.integers.known(value).or(Scalar.I32)
             try require_type(mut body, actual, ValueType.Concrete(scalar), span)
             Pointee.Scalar(scalar)
+        },
+        ValueType.Store(tid) => {
+            if let present(sc) = store_scalar(tid) { Pointee.Scalar(sc) }
+            else if let present(p) = store_product_id(context, tid) { Pointee.Product(p) }
+            else if let present(e) = store_enum_id(context, tid) { Pointee.Enumeration(e) }
+            else { Pointee.Store(tid) }
         },
         _ => { throw unsupported(span) }
     }
@@ -124,17 +136,78 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
             let expected = checked_fact(body, input).or_panic().scalar.or_panic()
             let arg = child(parsed, arguments, position)
             let actual = try expression(context, mut body, arg, reachable, false, false, present(expected))
-            try require_type(mut body, actual, expected, node(parsed, arg).span)
+            try require_value_type(context, mut body, actual, expected, node(parsed, arg).span)
             if actual.is_none() { result = none }
         }
         return finish_expression(mut body, id, result, present(Binding.ClosureCall(closure)), byte_view)
     }
     let indirect = if body.required_constant { false }
         else if callee.kind.is(NodeKind.Name), let present(found) = context.resolve(body, try name(bytes, parsed, callee)) {
-            if let present(ValueType.Callable(_)) = found.scalar { true } else { false }
+            match found.scalar {
+                present(ValueType.Callable(_)) => true,
+                present(ValueType.Store(tid)) => context.types.store.is_callable(store_unwrap_view(context, tid).0),
+                _ => false
+            }
         } else { callee.kind.is(NodeKind.Group) }
     if indirect {
         let target = try expression(context, mut body, callee_id, reachable)
+        if let present(ValueType.Store(tid)) = target {
+            let (inner_tid, _, _) = store_unwrap_view(context, tid)
+            let store = read context.types.store
+            if !store.is_callable(inner_tid) {
+                throw CheckError(CheckPhase.Type, callee.span, "expression is not callable")
+            }
+            let sig = read store.callable(inner_tid)
+            try require_call_safety(sig.unsafe_call, body.unsafe_context, callee.span)
+            if (arguments.children.end - arguments.children.begin) as usize != sig.parameters.len() {
+                throw CheckError(CheckPhase.Type, item.span, "function argument count does not match its parameters")
+            }
+            let mark = body.exclusive_loans.mark()
+            var completes = true
+            for position in 0usize..sig.parameters.len() {
+                let argument = child(parsed, arguments, position as u32)
+                let param = read sig.parameters[position]
+                let param_span = node(parsed, argument).span
+                if mode_is_mut(param.mode) && !store.is_view(param.ty) {
+                    let av = try place_argument(context, mut body, argument, reachable && completes, false)
+                    try require_value_type(context, mut body, av, store_value_type(context, param.ty), param_span)
+                    completes = completes && av.is_present()
+                } else if mode_is_read(param.mode) && !store.is_view(param.ty) {
+                    let exp_vt = store_value_type(context, param.ty)
+                    let av = try place_argument(context, mut body, argument, reachable && completes, true, true, present(exp_vt))
+                    try require_value_type(context, mut body, av, exp_vt, param_span)
+                    completes = completes && av.is_present()
+                } else {
+                    completes = (try call_argument(context, mut body, argument, reachable && completes,
+                        store_to_data_type(context, param.ty))) && completes
+                }
+            }
+            if reachable && completes { try body.exclusive_loans.check_activation(mark, callee.span) }
+            body.exclusive_loans.release_to(mark)
+            var mode = IndirectEffect.Plain
+            let res_tid = sig.result
+            var value = store_value_type(context, res_tid)
+            if !sig.error.is_unknown() {
+                let err_dt = store_to_data_type(context, sig.error)
+                if capturing {
+                    let ok_dt = store_to_data_type(context, res_tid)
+                    let ok_eff = if let present(p) = ok_dt.effect_payload() { p } else { EffectPayload.Store(res_tid) }
+                    let err_eff = if let present(p) = err_dt.effect_payload() { p } else { EffectPayload.Store(sig.error) }
+                    value = ValueType.Outcome(OutcomeType(ok_eff, err_eff))
+                    mode = IndirectEffect.Capture
+                } else {
+                    if !body.propagating {
+                        throw CheckError(CheckPhase.Effects, item.span, "throwing call requires try or capture")
+                    }
+                    try body.add_effect(err_dt, item.span)
+                    mode = IndirectEffect.Propagate(err_dt)
+                }
+            }
+            let never = if let present(Scalar.Never) = store_scalar(res_tid) { true } else { false }
+            let result = if completes && (!never || capturing) { present(value) } else { none }
+            body.record(id, Fact(result, present(Binding.IndirectCall(mode)), none))
+            return result
+        }
         let present(ValueType.Callable(contract)) = target else {
             throw CheckError(CheckPhase.Type, callee.span, "expression is not callable")
         }
@@ -202,7 +275,7 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
         let value = try expression(context, mut body, argument, reachable, false, false,
             if explicit.is_present() { explicit } else { expected_value })
         if let present(required) = explicit {
-            try require_type(mut body, value, required, node(parsed, argument).span)
+            try require_value_type(context, mut body, value, required, node(parsed, argument).span)
         }
         body.record(id, Fact(value, present(Binding.BlackBox(argument)), none))
         return value
@@ -271,26 +344,33 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
                     body.record(id, Fact(none, none, none))
                     return none
                 }
-                if let present(ty) = expected { try require_type(mut body, source, ty, node(parsed, operand).span) }
+                if let present(ty) = expected { try require_value_type(context, mut body, source, ty, node(parsed, operand).span) }
                 let target = if callee.kind.is(NodeKind.GenericApply) {
                     let types = node(parsed, child(parsed, callee, 1u32))
                     if types.children.end - types.children.begin != 1u32 {
                         throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
                     }
                     let annotation = try generic_type_argument(parsed, child(parsed, types, 0u32))
-                    let TypeIdentity.Named(Pointee.Scalar(sc)) = try named_type_identity(context, annotation) else {
-                        throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
+                    match try named_type_identity(context, annotation) {
+                        TypeIdentity.Named(Pointee.Scalar(sc)) => sc,
+                        TypeIdentity.Store(tid) => {
+                            let present(sc) = store_scalar(tid) else {
+                                throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
+                            }
+                            sc
+                        },
+                        _ => throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
                     }
-                    sc
                 } else if let present(ValueType.Concrete(sc)) = expected_value { sc }
+                else if let present(ValueType.Store(tid)) = expected_value, let present(sc) = store_scalar(tid) { sc }
                 else { throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types") }
-                let scalar = body.integers.known(value).or(Scalar.I32)
-                if value.is_non_scalar() || target.integer_width() == 0u32 ||
+                let scalar = value_scalar(context, mut body, value).or(Scalar.I32)
+                if value_is_non_scalar(context, value) || target.integer_width() == 0u32 ||
                     (!scalar.is_float() && (method == b"to_int_unchecked" || scalar.integer_width() == 0u32)) {
                     throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
                 }
                 if method == b"checked_cast" {
-                    try require_type(mut body, source, ValueType.Concrete(scalar), node(parsed, operand).span)
+                    try require_value_type(context, mut body, source, ValueType.Concrete(scalar), node(parsed, operand).span)
                     let result = present(ValueType.Optional(mettle_types.CopyPayload.Scalar(target)))
                     body.record(id, Fact(result, present(Binding.Ext(42u8, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
                     return result
@@ -372,6 +452,17 @@ fn check_direct_call<region r>(read context: Context<region r>, mut body: Body, 
                 let present(layout) = context.layouts[p.module_index][p.index].layout else { throw unsupported(item.span) }
                 present((if align { layout.alignment } else { layout.size }) as u128)
             },
+            present(ValueType.Store(tid)) => {
+                let (inner, _, _) = store_unwrap_view(context, tid)
+                if context.types.store.is_erased(inner) { none }
+                else if let present(s) = store_scalar(inner) {
+                    let layout = s.hosted_layout()
+                    present((if align { layout.alignment } else { layout.size }) as u128)
+                } else if let present(p) = store_product_id(context, inner),
+                    let present(layout) = context.layouts[p.module_index][p.index].layout {
+                    present((if align { layout.alignment } else { layout.size }) as u128)
+                } else { none }
+            },
             _ => { throw unsupported(item.span) }
         }
         let result = if actual.is_present() { present(ValueType.Concrete(Scalar.Usize)) } else { none }
@@ -410,7 +501,7 @@ fn check_direct_call<region r>(read context: Context<region r>, mut body: Body, 
             if base_sp == b"String" {
                 let arg_id = child(parsed, arguments, 0u32)
                 let arg = try expression(context, mut body, arg_id, reachable, true)
-                try require_type(mut body, arg, ValueType.BorrowedBytes, node(parsed, arg_id).span)
+                try require_value_type(context, mut body, arg, ValueType.BorrowedBytes, node(parsed, arg_id).span)
                 if let present(alloc_root) = context.libraries.get(b"alloc".to_vec()),
                     let present(str_mod) = declared_module(context.sources, *alloc_root, b"string".to_vec()),
                     let present(fd) = context.declarations[str_mod.index].names.get(b"from_utf8_lossy".to_vec()),
@@ -431,7 +522,7 @@ fn check_direct_call<region r>(read context: Context<region r>, mut body: Body, 
                 let arg_id = child(parsed, arguments, 0u32)
                 let expected_arg = ValueType.Concrete(sc)
                 let arg = try expression(context, mut body, arg_id, reachable, false, false, present(expected_arg))
-                try require_type(mut body, arg, expected_arg, node(parsed, arg_id).span)
+                try require_value_type(context, mut body, arg, expected_arg, node(parsed, arg_id).span)
                 let res = if arg.is_present() { present(expected_arg) } else { none }
                 let op_flag = if member_sp == b"from_be" { 2u8 } else { 4u8 }
                 body.record(id, Fact(res, present(Binding.Ext(15u8, op_flag, arg_id, NodeId(0u32), NodeId(0u32))), none))
@@ -445,7 +536,7 @@ fn check_direct_call<region r>(read context: Context<region r>, mut body: Body, 
                 let arg_id = child(parsed, arguments, 0u32)
                 let expected_bits = ValueType.Concrete(if base_sp == b"f32" { Scalar.U32 } else { Scalar.U64 })
                 let arg = try expression(context, mut body, arg_id, reachable, false, false, present(expected_bits))
-                try require_type(mut body, arg, expected_bits, node(parsed, arg_id).span)
+                try require_value_type(context, mut body, arg, expected_bits, node(parsed, arg_id).span)
                 let res = if arg.is_present() {
                     present(ValueType.Concrete(if base_sp == b"f32" { Scalar.F32 } else { Scalar.F64 }))
                 } else { none }
@@ -462,7 +553,7 @@ fn check_direct_call<region r>(read context: Context<region r>, mut body: Body, 
                 let expected_arr = ValueType.Array(mettle_types.ScalarArray(Scalar.U8, byte_len))
                 let arg_id = child(parsed, arguments, 0u32)
                 let arg = try expression(context, mut body, arg_id, reachable, false, false, present(expected_arr))
-                try require_type(mut body, arg, expected_arr, node(parsed, arg_id).span)
+                try require_value_type(context, mut body, arg, expected_arr, node(parsed, arg_id).span)
                 let res = if arg.is_present() { present(ValueType.Concrete(sc)) } else { none }
                 let endian_flag: u8 = if member_sp == b"from_be_bytes" { 0u8 } else { 1u8 }
                 body.record(id, Fact(res, present(Binding.Ext(45u8, endian_flag, arg_id, NodeId(0u32), NodeId(0u32))), none))
@@ -483,13 +574,18 @@ fn check_direct_call<region r>(read context: Context<region r>, mut body: Body, 
                     present(ValueType.TrackedSlice(SliceElement.Enumeration(e), _)) => present(GenericArgument.Named(Pointee.Enumeration(e))),
                     present(ValueType.TrackedSlice(SliceElement.Scalar(s), _)) => present(GenericArgument.Named(Pointee.Scalar(s))),
                     present(ValueType.TrackedSlice(SliceElement.Product(p), _)) => present(GenericArgument.Named(Pointee.Product(p))),
+                    present(ValueType.TrackedSlice(SliceElement.Store(elem_tid), _)) => present(store_generic_arg(context, elem_tid)),
                     present(ValueType.TrackedSlice(SliceElement.Optional(cp), _)) => match cp {
                         mettle_types.CopyPayload.Scalar(s) => present(GenericArgument.Optional(Pointee.Scalar(s))),
                         mettle_types.CopyPayload.Product(p) | mettle_types.CopyPayload.ReadProduct(p) => present(GenericArgument.Optional(Pointee.Product(p))),
                         mettle_types.CopyPayload.Enumeration(e) | mettle_types.CopyPayload.ReadEnumeration(e) => present(GenericArgument.Optional(Pointee.Enumeration(e))),
+                        mettle_types.CopyPayload.Store(id) => present(GenericArgument.Optional(Pointee.Store(id))),
                         mettle_types.CopyPayload.Text | mettle_types.CopyPayload.Callable(_) | mettle_types.CopyPayload.Erased(_) => none
                     },
                     present(ValueType.StaticBytes) => present(GenericArgument.Named(Pointee.Scalar(Scalar.U8))),
+                    present(ValueType.Store(tid)) => if let present((elem_tid, _, _)) = store_index_info(context, tid) {
+                        present(store_generic_arg(context, elem_tid))
+                    } else { none },
                     _ => if arg_node.kind.is(NodeKind.Array) && arg_node.children.end > arg_node.children.begin {
                         let first_id = parsed.children[arg_node.children.begin as usize]
                         if let present(fact) = checked_fact(body, first_id) {
@@ -497,6 +593,7 @@ fn check_direct_call<region r>(read context: Context<region r>, mut body: Body, 
                                 present(ValueType.Concrete(s)) => present(GenericArgument.Named(Pointee.Scalar(s))),
                                 present(ValueType.Product(p)) => present(GenericArgument.Named(Pointee.Product(p))),
                                 present(ValueType.Enumeration(e)) => present(GenericArgument.Named(Pointee.Enumeration(e))),
+                                present(ValueType.Store(tid)) => present(store_generic_arg(context, tid)),
                                 _ => none
                             }
                         } else { none }
@@ -575,11 +672,28 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                     interfaces.Target.Scalar(s),
                 DataType.Enumeration(e) | DataType.ReadEnumPlace(e) =>
                     interfaces.Target.Enumeration(e),
+                DataType.Store(tid) => {
+                    let (inner, _, _) = store_unwrap_view(context, tid)
+                    if let present(p) = store_product_id(context, inner) { interfaces.Target.Product(p) }
+                    else if let present(s) = store_scalar(inner) { interfaces.Target.Scalar(s) }
+                    else if let present(e) = store_enum_id(context, inner) { interfaces.Target.Enumeration(e) }
+                    else { throw unsupported(base.span) }
+                },
                 _ => throw unsupported(base.span)
             }
         } else if let present(subs) = context.declarations[scope].member_substitutions.get(context.owner.index),
             let present(ident) = subs.get(base_bytes.to_vec()) {
-            match *ident {
+            let resolved_ident: TypeIdentity = match *ident {
+                TypeIdentity.Store(tid) => {
+                    let (inner, _, _) = store_unwrap_view(context, tid)
+                    if let present(p) = store_product_id(context, inner) { TypeIdentity.Named(Pointee.Product(p)) }
+                    else if let present(s) = store_scalar(inner) { TypeIdentity.Named(Pointee.Scalar(s)) }
+                    else if let present(e) = store_enum_id(context, inner) { TypeIdentity.Named(Pointee.Enumeration(e)) }
+                    else { TypeIdentity.Store(tid) }
+                },
+                other => other
+            }
+            match resolved_ident {
                 TypeIdentity.Named(Pointee.Product(p)) => interfaces.Target.Product(p),
                 TypeIdentity.Named(Pointee.Scalar(s)) => interfaces.Target.Scalar(s),
                 TypeIdentity.Named(Pointee.Enumeration(e)) => interfaces.Target.Enumeration(e),
@@ -591,14 +705,24 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                     let is_copy_clone = m_sp.as_slice() == b"clone" && argc == 1u32
                     let eq_ok = match other {
                         TypeIdentity.Text | TypeIdentity.Pointer(_, _) | TypeIdentity.Slice(_) | TypeIdentity.Optional(Pointee.Scalar(_)) => true,
+                        TypeIdentity.Store(tid) => {
+                            let store = read context.types.store
+                            store_is_text(context, tid) || store.is_pointer(tid) || store.is_slice(tid) ||
+                                if let present(pay) = store.optional_payload(tid) { store_scalar(pay).is_present() } else { false }
+                        },
                         _ => false
                     }
                     let kv_ok = match other {
                         TypeIdentity.Text | TypeIdentity.Pointer(_, _) | TypeIdentity.Slice(_) | TypeIdentity.Optional(_) => true,
+                        TypeIdentity.Store(tid) => {
+                            let store = read context.types.store
+                            store_is_text(context, tid) || store.is_pointer(tid) || store.is_slice(tid) || store.is_optional(tid)
+                        },
                         _ => false
                     }
                     let clone_ok = match other {
                         TypeIdentity.Text | TypeIdentity.Pointer(_, _) | TypeIdentity.Optional(Pointee.Scalar(_)) => true,
+                        TypeIdentity.Store(tid) => context.types.store.is_copy(tid) || store_is_text(context, tid),
                         _ => false
                     }
                     if is_eq && eq_ok {
@@ -607,7 +731,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         let v0 = try expression(context, mut body, a0, reachable, false, false, none, false, false, true)
                         let v1 = try expression(context, mut body, a1, reachable && v0.is_present(), false, false, v0, false, false, true)
                         if let present(v0_actual) = v0 {
-                            try require_type(mut body, v1, v0_actual, node(parsed, a1).span)
+                            try require_value_type(context, mut body, v1, v0_actual, node(parsed, a1).span)
                         }
                         let res = if v1.is_present() { present(ValueType.Concrete(Scalar.Bool)) } else { none }
                         let eq_flag = if m_sp.as_slice() == b"eq" { 1u8 } else { 0u8 }
@@ -646,7 +770,18 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 }
                 found
             } {
-            match context.type_arguments[ti] {
+            let resolved_arg: GenericArgument = match context.type_arguments[ti] {
+                GenericArgument.Store(tid) => {
+                    let (inner, _, _) = store_unwrap_view(context, tid)
+                    if let present(shape) = store_erased_shape(context, inner) { GenericArgument.Erased(shape) }
+                    else if let present(p) = store_product_id(context, inner) { GenericArgument.Named(Pointee.Product(p)) }
+                    else if let present(s) = store_scalar(inner) { GenericArgument.Named(Pointee.Scalar(s)) }
+                    else if let present(e) = store_enum_id(context, inner) { GenericArgument.Named(Pointee.Enumeration(e)) }
+                    else { GenericArgument.Store(tid) }
+                },
+                other => other
+            }
+            match resolved_arg {
                 GenericArgument.Named(Pointee.Product(p)) => interfaces.Target.Product(p),
                 GenericArgument.Named(Pointee.Scalar(s)) => interfaces.Target.Scalar(s),
                 GenericArgument.Named(Pointee.Enumeration(e)) => interfaces.Target.Enumeration(e),
@@ -688,14 +823,24 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                     let is_copy_clone = m_sp.as_slice() == b"clone" && argc == 1u32
                     let eq_ok = match other {
                         GenericArgument.Text | GenericArgument.Pointer(_, _) | GenericArgument.Slice(_) | GenericArgument.Optional(Pointee.Scalar(_)) => true,
+                        GenericArgument.Store(tid) => {
+                            let store = read context.types.store
+                            store_is_text(context, tid) || store.is_pointer(tid) || store.is_slice(tid) ||
+                                if let present(pay) = store.optional_payload(tid) { store_scalar(pay).is_present() } else { false }
+                        },
                         _ => false
                     }
                     let kv_ok = match other {
                         GenericArgument.Text | GenericArgument.Pointer(_, _) | GenericArgument.Slice(_) | GenericArgument.Optional(_) => true,
+                        GenericArgument.Store(tid) => {
+                            let store = read context.types.store
+                            store_is_text(context, tid) || store.is_pointer(tid) || store.is_slice(tid) || store.is_optional(tid)
+                        },
                         _ => false
                     }
                     let clone_ok = match other {
                         GenericArgument.Text | GenericArgument.Pointer(_, _) | GenericArgument.Optional(Pointee.Scalar(_)) | GenericArgument.DirectCallback(_) => true,
+                        GenericArgument.Store(tid) => context.types.store.is_copy(tid) || store_is_text(context, tid),
                         _ => false
                     }
                     if is_eq && eq_ok {
@@ -704,7 +849,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         let v0 = try expression(context, mut body, a0, reachable, false, false, none, false, false, true)
                         let v1 = try expression(context, mut body, a1, reachable && v0.is_present(), false, false, v0, false, false, true)
                         if let present(v0_actual) = v0 {
-                            try require_type(mut body, v1, v0_actual, node(parsed, a1).span)
+                            try require_value_type(context, mut body, v1, v0_actual, node(parsed, a1).span)
                         }
                         let res = if v1.is_present() { present(ValueType.Concrete(Scalar.Bool)) } else { none }
                         let eq_flag = if m_sp.as_slice() == b"eq" { 1u8 } else { 0u8 }
@@ -818,9 +963,9 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             let a1 = child(parsed, arguments, 1u32)
             let expected_sc = ValueType.Concrete(sc)
             let v0 = try expression(context, mut body, a0, reachable, false, false, present(expected_sc), false, false, true)
-            try require_type(mut body, v0, expected_sc, node(parsed, a0).span)
+            try require_value_type(context, mut body, v0, expected_sc, node(parsed, a0).span)
             let v1 = try expression(context, mut body, a1, reachable && v0.is_present(), false, false, present(expected_sc), false, false, true)
-            try require_type(mut body, v1, expected_sc, node(parsed, a1).span)
+            try require_value_type(context, mut body, v1, expected_sc, node(parsed, a1).span)
             let res = if v1.is_present() { present(ValueType.Concrete(Scalar.Bool)) } else { none }
             let eq_flag = if method.as_slice() == b"eq" { 1u8 } else { 0u8 }
             body.record(id, Fact(res, present(Binding.Ext(24u8, eq_flag, a0, a1, NodeId(0u32))), none))
@@ -931,7 +1076,12 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
         }
         if let present(origin) = nominal,
             super.super.all_default_parameters(context.declarations[origin.module_index].products[origin.index].parameters) {
-            if let present(ValueType.Product(exp) | ValueType.RegionProduct(exp, _)) = expected_value,
+            let expected_prod = match expected_value {
+                present(ValueType.Product(exp) | ValueType.RegionProduct(exp, _)) => present(exp),
+                present(ValueType.Store(tid)) => store_product_id(context, tid),
+                _ => none
+            }
+            if let present(exp) = expected_prod,
                 let present(app) = context.declarations[exp.module_index].products[exp.index].application.as_view(),
                 app.origin.is(origin) {
                 nominal = present(exp)
@@ -994,7 +1144,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                             let identity = if let ValueType.Integer(_) = value {
                                 GenericArgument.Named(Pointee.Scalar(body.integers.known(value).or(Scalar.I32)))
                             } else {
-                                let present(found) = generic_arg_from_value(mut body, value) else { throw unsupported(callee.span) }
+                                let present(found) = generic_arg_from_value(context, mut body, value) else { throw unsupported(callee.span) }
                                 found
                             }
                             inferred_product = dependent_product_instance(context.declarations, target, identity)
@@ -1021,19 +1171,33 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                                         body.product_demand = present(ProductDemand.UnaryDefault(target, identity, callee.span))
                                         throw unsupported(callee.span)
                                     }
+                                } else if let present(ValueType.Store(tid)) = actual,
+                                    let present((pt_tid, _)) = context.types.store.pointee_of(tid) {
+                                    let identity = store_generic_arg(context, pt_tid)
+                                    inferred_product = dependent_product_instance(context.declarations, target, identity)
+                                    if inferred_product.is_none() {
+                                        body.product_demand = present(ProductDemand.UnaryDefault(target, identity, callee.span))
+                                        throw unsupported(callee.span)
+                                    }
                                 }
                             }
                         }
                     }
                     if inferred_product.is_none() && a0n.kind.is(NodeKind.Name),
                         let success(a0sp) = take capture name(bytes, parsed, a0n),
-                        let present(a0res) = context.resolve(body, a0sp),
-                        let present(ValueType.Product(p) | ValueType.ReadProduct(p)) = a0res.scalar {
-                        let identity = GenericArgument.Named(Pointee.Product(p))
-                        inferred_product = dependent_product_instance(context.declarations, target, identity)
-                        if inferred_product.is_none() {
-                            body.product_demand = present(ProductDemand.UnaryDefault(target, identity, callee.span))
-                            throw unsupported(callee.span)
+                        let present(a0res) = context.resolve(body, a0sp) {
+                        let a0_prod = match a0res.scalar {
+                            present(ValueType.Product(p) | ValueType.ReadProduct(p)) => present(p),
+                            present(ValueType.Store(tid)) => store_product_id(context, tid),
+                            _ => none
+                        }
+                        if let present(p) = a0_prod {
+                            let identity = GenericArgument.Named(Pointee.Product(p))
+                            inferred_product = dependent_product_instance(context.declarations, target, identity)
+                            if inferred_product.is_none() {
+                                body.product_demand = present(ProductDemand.UnaryDefault(target, identity, callee.span))
+                                throw unsupported(callee.span)
+                            }
                         }
                     }
                 }
@@ -1090,9 +1254,27 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         let av = try expression(context, mut body, arg_id, reachable, false, false, none, false, false, true)
                         if let present(actual) = av {
                             let ti: TypeIdentity? = if match_kind == 2u8 {
-                                if let ValueType.Pointer(pt) = actual { present(TypeIdentity.Named(pt.pointee)) } else { none }
+                                match actual {
+                                    ValueType.Pointer(pt) => present(TypeIdentity.Named(pt.pointee)),
+                                    ValueType.Store(tid) => if let present((pt_tid, _)) = context.types.store.pointee_of(tid) {
+                                        if let present(s) = store_scalar(pt_tid) { present(TypeIdentity.Named(Pointee.Scalar(s))) }
+                                        else if let present(p) = store_product_id(context, pt_tid) { present(TypeIdentity.Named(Pointee.Product(p))) }
+                                        else if let present(e) = store_enum_id(context, pt_tid) { present(TypeIdentity.Named(Pointee.Enumeration(e))) }
+                                        else { present(TypeIdentity.Store(pt_tid)) }
+                                    } else { none },
+                                    _ => none
+                                }
                             } else if match_kind == 3u8 {
-                                if let ValueType.Optional(cp) = actual { present(TypeIdentity.Named(Pointee.from_optional(cp))) } else { none }
+                                match actual {
+                                    ValueType.Optional(cp) => present(TypeIdentity.Named(Pointee.from_optional(cp))),
+                                    ValueType.Store(tid) => if let present(pay_tid) = context.types.store.optional_payload(tid) {
+                                        if let present(s) = store_scalar(pay_tid) { present(TypeIdentity.Named(Pointee.Scalar(s))) }
+                                        else if let present(p) = store_product_id(context, pay_tid) { present(TypeIdentity.Named(Pointee.Product(p))) }
+                                        else if let present(e) = store_enum_id(context, pay_tid) { present(TypeIdentity.Named(Pointee.Enumeration(e))) }
+                                        else { present(TypeIdentity.Store(pay_tid)) }
+                                    } else { none },
+                                    _ => none
+                                }
                             } else {
                                 match actual {
                                     ValueType.Product(p) | ValueType.ReadProduct(p) => present(TypeIdentity.Named(Pointee.Product(p))),
@@ -1101,6 +1283,13 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                                         present(TypeIdentity.Named(Pointee.Scalar(body.integers.known(actual).or(Scalar.I32)))),
                                     ValueType.Pointer(pt) => present(TypeIdentity.Pointer(pt.access, pt.pointee)),
                                     ValueType.Optional(cp) => present(TypeIdentity.Optional(Pointee.from_optional(cp))),
+                                    ValueType.Store(tid) => {
+                                        if let present(s) = store_scalar(tid) { present(TypeIdentity.Named(Pointee.Scalar(s))) }
+                                        else if let present(p) = store_product_id(context, tid) { present(TypeIdentity.Named(Pointee.Product(p))) }
+                                        else if let present(e) = store_enum_id(context, tid) { present(TypeIdentity.Named(Pointee.Enumeration(e))) }
+                                        else if store_is_text(context, tid) { present(TypeIdentity.Text) }
+                                        else { present(TypeIdentity.Store(tid)) }
+                                    },
                                     _ => if actual.is_text() { present(TypeIdentity.Text) } else { none }
                                 }
                             }
@@ -1264,6 +1453,8 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                             ValueType.StaticText => SliceBacking.Static,
                             ValueType.NamedText(source) => SliceBacking.Parameter(source),
                             ValueType.BorrowedText => SliceBacking.Anonymous,
+                            ValueType.Store(tid) => if store_is_text(context, tid) { SliceBacking.Anonymous }
+                                else { throw CheckError(CheckPhase.Type, span, "expected a readonly text view") },
                             _ => throw CheckError(CheckPhase.Type, span, "expected a readonly text view")
                         }
                         let present(common) = backing.common(origin) else {
@@ -1272,7 +1463,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         backing = common
                     }
                 } else if !coerce_placeholder_value(context, mut body, argument, actual, expected) {
-                    try require_type(mut body, actual, expected, span)
+                    try require_value_type(context, mut body, actual, expected, span)
                 }
                 completes = completes && actual.is_present()
             }
@@ -1305,14 +1496,27 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             let av = try expression(context, mut body, a0, reachable, false, false, none, false, false, true)
             if av.is_none() { return DirectCallTarget.Checked(none) }
             let cl_node = node(parsed, ungroup(parsed, a1))
-            var known_elem: Pointee? = if let present(actual_s) = av, let present((se, _)) = actual_s.slice() {
-                match se {
-                    SliceElement.Byte => present(Pointee.Scalar(Scalar.U8)),
-                    SliceElement.Scalar(s) => present(Pointee.Scalar(s)),
-                    SliceElement.Product(p) => present(Pointee.Product(p)),
-                    SliceElement.Enumeration(e) => present(Pointee.Enumeration(e)),
-                    _ => none
-                }
+            var known_elem: Pointee? = if let present(actual_s) = av {
+                if let present((se, _)) = actual_s.slice() {
+                    match se {
+                        SliceElement.Byte => present(Pointee.Scalar(Scalar.U8)),
+                        SliceElement.Scalar(s) => present(Pointee.Scalar(s)),
+                        SliceElement.Product(p) => present(Pointee.Product(p)),
+                        SliceElement.Enumeration(e) => present(Pointee.Enumeration(e)),
+                        SliceElement.Store(elem_tid) => {
+                            if let present(s) = store_scalar(elem_tid) { present(Pointee.Scalar(s)) }
+                            else if let present(p) = store_product_id(context, elem_tid) { present(Pointee.Product(p)) }
+                            else if let present(e) = store_enum_id(context, elem_tid) { present(Pointee.Enumeration(e)) }
+                            else { present(Pointee.Store(elem_tid)) }
+                        },
+                        _ => none
+                    }
+                } else if let ValueType.Store(tid) = actual_s, let present((elem_tid, _, _)) = store_index_info(context, tid) {
+                    if let present(s) = store_scalar(elem_tid) { present(Pointee.Scalar(s)) }
+                    else if let present(p) = store_product_id(context, elem_tid) { present(Pointee.Product(p)) }
+                    else if let present(e) = store_enum_id(context, elem_tid) { present(Pointee.Enumeration(e)) }
+                    else { present(Pointee.Store(elem_tid)) }
+                } else { none }
             } else { none }
             if known_elem.is_none(), let present(subs) = context.declarations[context.owner.module_index].member_substitutions.get(context.owner.index),
                 cl_node.kind.is(NodeKind.Closure) && cl_node.children.end - cl_node.children.begin == 3u32 {
@@ -1368,11 +1572,12 @@ fn generic_arg_from_identity(identity: TypeIdentity): GenericArgument? {
         TypeIdentity.Pointer(acc, pt) => present(GenericArgument.Pointer(acc, pt)),
         TypeIdentity.Text => present(GenericArgument.Text),
         TypeIdentity.ErasedView(shape) => present(GenericArgument.Erased(shape)),
+        TypeIdentity.Store(id) => present(GenericArgument.Store(id)),
         TypeIdentity.Erased => none
     }
 }
 
-fn generic_arg_from_value(mut body: Body, value: ValueType): GenericArgument? {
+fn generic_arg_from_value<region r>(read context: Context<region r>, mut body: Body, value: ValueType): GenericArgument? {
     match value {
         ValueType.Concrete(s) => present(GenericArgument.Named(Pointee.Scalar(s))),
         ValueType.Integer(_) => {
@@ -1390,6 +1595,7 @@ fn generic_arg_from_value(mut body: Body, value: ValueType): GenericArgument? {
                 present(GenericArgument.Optional(Pointee.Product(p))),
             mettle_types.CopyPayload.Enumeration(e) | mettle_types.CopyPayload.ReadEnumeration(e) =>
                 present(GenericArgument.Optional(Pointee.Enumeration(e))),
+            mettle_types.CopyPayload.Store(id) => present(GenericArgument.Optional(Pointee.Store(id))),
             _ => none
         },
         ValueType.Erased(shape) => present(GenericArgument.Erased(shape)),
@@ -1399,48 +1605,58 @@ fn generic_arg_from_value(mut body: Body, value: ValueType): GenericArgument? {
             SliceElement.Scalar(s) => present(GenericArgument.Slice(Pointee.Scalar(s))),
             SliceElement.Product(p) => present(GenericArgument.Slice(Pointee.Product(p))),
             SliceElement.Enumeration(e) => present(GenericArgument.Slice(Pointee.Enumeration(e))),
+            SliceElement.Store(id) => present(GenericArgument.Slice(Pointee.Store(id))),
             _ => none
         },
         ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(_) =>
             present(GenericArgument.Slice(Pointee.Scalar(Scalar.U8))),
+        ValueType.Store(tid) => present(store_generic_arg(context, tid)),
         _ => none
     }
 }
 
-fn value_from_generic_arg(arg: GenericArgument): ValueType? {
+fn value_from_generic_arg<region r>(read context: Context<region r>, arg: GenericArgument): ValueType? {
     match arg {
         GenericArgument.Named(Pointee.Scalar(s)) => present(ValueType.Concrete(s)),
         GenericArgument.Named(Pointee.Product(p)) => present(ValueType.Product(p)),
         GenericArgument.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
+        GenericArgument.Named(Pointee.Store(id)) => present(store_value_type(context, id)),
+        GenericArgument.Named(Pointee.OptionalStore(id)) => present(ValueType.Optional(mettle_types.CopyPayload.Store(id))),
         GenericArgument.Pointer(acc, pt) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt))),
         GenericArgument.Optional(Pointee.Scalar(s)) => present(ValueType.Optional(mettle_types.CopyPayload.Scalar(s))),
         GenericArgument.Optional(Pointee.Product(p)) => present(ValueType.Optional(mettle_types.CopyPayload.Product(p))),
         GenericArgument.Optional(Pointee.Enumeration(e)) => present(ValueType.Optional(mettle_types.CopyPayload.Enumeration(e))),
+        GenericArgument.Optional(Pointee.Store(id)) => present(ValueType.Optional(mettle_types.CopyPayload.Store(id))),
         GenericArgument.Erased(shape) => present(ValueType.Erased(shape)),
         GenericArgument.Text => present(ValueType.BorrowedText),
         GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(ValueType.BorrowedBytes),
         GenericArgument.Slice(pt) => if let present(se) = SliceElement.from_pointee(pt) {
             present(ValueType.from_data(SliceBacking.Anonymous.view(se)))
         } else { none },
+        GenericArgument.Store(id) => present(store_value_type(context, id)),
         _ => none
     }
 }
 
-fn data_from_generic_arg(arg: GenericArgument): DataType? {
+fn data_from_generic_arg<region r>(read context: Context<region r>, arg: GenericArgument): DataType? {
     match arg {
         GenericArgument.Named(Pointee.Scalar(s)) => present(DataType.Scalar(s)),
         GenericArgument.Named(Pointee.Product(p)) => present(DataType.Product(p)),
         GenericArgument.Named(Pointee.Enumeration(e)) => present(DataType.Enumeration(e)),
+        GenericArgument.Named(Pointee.Store(id)) => present(store_to_data_type(context, id)),
+        GenericArgument.Named(Pointee.OptionalStore(id)) => present(DataType.Optional(mettle_types.CopyPayload.Store(id))),
         GenericArgument.Pointer(acc, pt) => present(DataType.Pointer(mettle_types.ThinPointer(acc, pt))),
         GenericArgument.Optional(Pointee.Scalar(s)) => present(DataType.Optional(mettle_types.CopyPayload.Scalar(s))),
         GenericArgument.Optional(Pointee.Product(p)) => present(DataType.Optional(mettle_types.CopyPayload.Product(p))),
         GenericArgument.Optional(Pointee.Enumeration(e)) => present(DataType.Optional(mettle_types.CopyPayload.Enumeration(e))),
+        GenericArgument.Optional(Pointee.Store(id)) => present(DataType.Optional(mettle_types.CopyPayload.Store(id))),
         GenericArgument.Erased(shape) => present(DataType.Erased(shape)),
         GenericArgument.Text => present(DataType.BorrowedText),
         GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(DataType.BorrowedBytes),
         GenericArgument.Slice(pt) => if let present(se) = SliceElement.from_pointee(pt) {
             present(SliceBacking.Anonymous.view(se))
         } else { none },
+        GenericArgument.Store(id) => present(store_to_data_type(context, id)),
         _ => none
     }
 }
@@ -1450,45 +1666,70 @@ internal fn infer_from_expected_result<region r>(read context: Context<region r>
     mut hints: List<GenericArgument?>): Unit throws CheckError {
     match signature.result {
         GenericType.ConstArray(element, slot, _) => {
-            if hints[slot].is_none(), let ValueType.Array(array) = expected, array.element.is(element) {
+            let arr_count: usize? = match expected {
+                ValueType.Array(array) => if array.element.is(element) { present(array.count) } else { none },
+                ValueType.Store(tid) => if let present((elem_tid, len)) = context.types.store.array_parts(tid),
+                    let present(el_sc) = store_scalar(elem_tid), el_sc.is(element) { present(len as usize) } else { none },
+                _ => none
+            }
+            if hints[slot].is_none(), let present(count) = arr_count {
                 let scalar = signature.const_parameters.get(slot).or_panic().scalar
                 let maximum = if scalar.is_signed() { scalar.integer_mask() >> 1u32 } else { scalar.integer_mask() }
-                if array.count as u128 > maximum {
+                if count as u128 > maximum {
                     let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
                     throw CheckError(CheckPhase.Type, node(source_file(context.sources, declaration.module_index).syntax, header.result).span,
                         "inferred array length is outside the const parameter type range")
                 }
-                hints[slot] = present(GenericArgument.Constant(scalar, array.count as u128))
+                hints[slot] = present(GenericArgument.Constant(scalar, count as u128))
             }
         },
         GenericType.Parameter(slot) | GenericType.ReadParameter(slot) | GenericType.MutParameter(slot) => {
-            if hints[slot].is_none(), let present(arg) = generic_arg_from_value(mut body, expected) {
+            if hints[slot].is_none(), let present(arg) = generic_arg_from_value(context, mut body, expected) {
                 hints[slot] = present(arg)
             }
         },
         GenericType.PointerParameter(access, slot) => {
-            if hints[slot].is_none(), let ValueType.Pointer(pt) = expected,
-                pt.access as u32 == access as u32 {
-                hints[slot] = present(GenericArgument.Named(pt.pointee))
+            if hints[slot].is_none() {
+                if let ValueType.Pointer(pt) = expected, pt.access as u32 == access as u32 {
+                    hints[slot] = present(GenericArgument.Named(pt.pointee))
+                } else if let ValueType.Store(tid) = expected,
+                    let present((pt_tid, true, mutable)) = store_deref_info(context, tid) {
+                    let pt_acc = if mutable { PointerAccess.Mut } else { PointerAccess.Read }
+                    if pt_acc as u32 == access as u32 {
+                        hints[slot] = present(store_generic_arg(context, pt_tid))
+                    }
+                }
             }
         },
         GenericType.Outcome(slot, _) => {
-            if hints[slot].is_none(), let ValueType.Outcome(out) = expected {
-                let ok_arg = match out.ok {
-                    EffectPayload.Scalar(s) => present(GenericArgument.Named(Pointee.Scalar(s))),
-                    EffectPayload.Product(p) => present(GenericArgument.Named(Pointee.Product(p))),
-                    EffectPayload.Enumeration(e) => present(GenericArgument.Named(Pointee.Enumeration(e))),
-                    EffectPayload.OptionalScalar(s) => present(GenericArgument.Optional(Pointee.Scalar(s))),
-                    EffectPayload.OptionalProduct(p) => present(GenericArgument.Optional(Pointee.Product(p))),
-                    EffectPayload.OptionalEnumeration(e) => present(GenericArgument.Optional(Pointee.Enumeration(e))),
-                    EffectPayload.Text => present(GenericArgument.Text),
-                    _ => none
+            if hints[slot].is_none() {
+                if let ValueType.Outcome(out) = expected {
+                    let ok_arg = match out.ok {
+                        EffectPayload.Scalar(s) => present(GenericArgument.Named(Pointee.Scalar(s))),
+                        EffectPayload.Product(p) => present(GenericArgument.Named(Pointee.Product(p))),
+                        EffectPayload.Enumeration(e) => present(GenericArgument.Named(Pointee.Enumeration(e))),
+                        EffectPayload.OptionalScalar(s) => present(GenericArgument.Optional(Pointee.Scalar(s))),
+                        EffectPayload.OptionalProduct(p) => present(GenericArgument.Optional(Pointee.Product(p))),
+                        EffectPayload.OptionalEnumeration(e) => present(GenericArgument.Optional(Pointee.Enumeration(e))),
+                        EffectPayload.Text => present(GenericArgument.Text),
+                        EffectPayload.Store(id) => present(store_generic_arg(context, id)),
+                        EffectPayload.OptionalStore(id) => present(GenericArgument.Optional(Pointee.Store(id))),
+                        _ => none
+                    }
+                    if let present(arg) = ok_arg { hints[slot] = present(arg) }
+                } else if let ValueType.Store(tid) = expected,
+                    let present((ok_tid, _)) = context.types.store.outcome_parts(tid) {
+                    hints[slot] = present(store_generic_arg(context, ok_tid))
                 }
-                if let present(arg) = ok_arg { hints[slot] = present(arg) }
             }
         },
         GenericType.DependentProduct(origin, slot) | GenericType.CopyProductParameter(origin, slot) => {
-            if hints[slot].is_none(), let ValueType.Product(exp) = expected,
+            let exp_prod = match expected {
+                ValueType.Product(exp) => present(exp),
+                ValueType.Store(tid) => store_product_id(context, tid),
+                _ => none
+            }
+            if hints[slot].is_none(), let present(exp) = exp_prod,
                 let present(app) = context.declarations[exp.module_index].products[exp.index].application.as_view(),
                 app.origin.is(origin), !app.arguments.is_empty(),
                 let present(arg) = generic_arg_from_identity(app.arguments[0usize]) {
@@ -1496,7 +1737,12 @@ internal fn infer_from_expected_result<region r>(read context: Context<region r>
             }
         },
         GenericType.DependentEnumeration(origin, slot) => {
-            if hints[slot].is_none(), let ValueType.Enumeration(exp) = expected,
+            let exp_enum = match expected {
+                ValueType.Enumeration(exp) => present(exp),
+                ValueType.Store(tid) => store_enum_id(context, tid),
+                _ => none
+            }
+            if hints[slot].is_none(), let present(exp) = exp_enum,
                 let present(app) = context.declarations[exp.module_index].enumerations[exp.index].application.as_view(),
                 app.origin.is(origin), !app.arguments.is_empty(),
                 let present(arg) = generic_arg_from_identity(app.arguments[0usize]) {
@@ -1504,11 +1750,11 @@ internal fn infer_from_expected_result<region r>(read context: Context<region r>
             }
         },
         GenericType.TupleResult(res_id) => {
+            let decl_src = source_file(context.sources, declaration.module_index)
+            let decl_parsed = read decl_src.syntax
+            let decl_bytes = decl_src.bytes.as_slice()
+            let res_tuple = node(decl_parsed, res_id)
             if let ValueType.Product(exp) = expected {
-                let decl_src = source_file(context.sources, declaration.module_index)
-                let decl_parsed = read decl_src.syntax
-                let decl_bytes = decl_src.bytes.as_slice()
-                let res_tuple = node(decl_parsed, res_id)
                 let fields = read context.layouts[exp.module_index][exp.index].fields
                 if (res_tuple.children.end - res_tuple.children.begin) as usize == fields.len() {
                     for fi in 0usize..fields.len() {
@@ -1516,8 +1762,19 @@ internal fn infer_from_expected_result<region r>(read context: Context<region r>
                         if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, comp, signature.names),
                             hints[slot].is_none(),
                             let success(fvt) = capture value_field_type(fields[fi].field_type, comp.span),
-                            let present(arg) = generic_arg_from_value(mut body, fvt) {
+                            let present(arg) = generic_arg_from_value(context, mut body, fvt) {
                             hints[slot] = present(arg)
+                        }
+                    }
+                }
+            } else if let ValueType.Store(tid) = expected,
+                let present(comps) = take store_tuple_components(context, tid) {
+                if (res_tuple.children.end - res_tuple.children.begin) as usize == comps.len() {
+                    for fi in 0usize..comps.len() {
+                        let comp = node(decl_parsed, child(decl_parsed, res_tuple, fi as u32))
+                        if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, comp, signature.names),
+                            hints[slot].is_none() {
+                            hints[slot] = present(store_generic_arg(context, comps[fi]))
                         }
                     }
                 }
@@ -1529,7 +1786,12 @@ internal fn infer_from_expected_result<region r>(read context: Context<region r>
             let decl_bytes = decl_src.bytes.as_slice()
             let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
             let res_node = node(decl_parsed, header.result)
-            if res_node.kind.is(NodeKind.TypeApply), let ValueType.Product(exp) = expected,
+            let exp_prod = match expected {
+                ValueType.Product(exp) => present(exp),
+                ValueType.Store(tid) => store_product_id(context, tid),
+                _ => none
+            }
+            if res_node.kind.is(NodeKind.TypeApply), let present(exp) = exp_prod,
                 let present(app) = context.declarations[exp.module_index].products[exp.index].application.as_view(),
                 let present(NominalType.Product(origin)) = try super.super.types.nominal_types.annotation_nominal(
                     context.sources, context.declarations,
@@ -1550,18 +1812,28 @@ internal fn infer_from_expected_result<region r>(read context: Context<region r>
                     }
                     ai += 1usize
                 }
-            } else if res_node.kind.is(NodeKind.TypeOptional), let ValueType.Optional(cp) = expected {
-                let inner = node(decl_parsed, child(decl_parsed, res_node, 0u32))
-                if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, inner, signature.names),
-                    hints[slot].is_none(),
-                    let present(ga) = generic_arg_from_value(mut body, ValueType.from_data(cp.value_type())) {
-                    hints[slot] = present(ga)
-                }
-            } else if res_node.kind.is(NodeKind.TypePointer), let ValueType.Pointer(pt) = expected {
+            } else if res_node.kind.is(NodeKind.TypeOptional) {
                 let inner = node(decl_parsed, child(decl_parsed, res_node, 0u32))
                 if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, inner, signature.names),
                     hints[slot].is_none() {
-                    hints[slot] = present(GenericArgument.Named(pt.pointee))
+                    if let ValueType.Optional(cp) = expected,
+                        let present(ga) = generic_arg_from_value(context, mut body, ValueType.from_data(cp.value_type())) {
+                        hints[slot] = present(ga)
+                    } else if let ValueType.Store(tid) = expected,
+                        let present(pay_tid) = context.types.store.optional_payload(tid) {
+                        hints[slot] = present(store_generic_arg(context, pay_tid))
+                    }
+                }
+            } else if res_node.kind.is(NodeKind.TypePointer) {
+                let inner = node(decl_parsed, child(decl_parsed, res_node, 0u32))
+                if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, inner, signature.names),
+                    hints[slot].is_none() {
+                    if let ValueType.Pointer(pt) = expected {
+                        hints[slot] = present(GenericArgument.Named(pt.pointee))
+                    } else if let ValueType.Store(tid) = expected,
+                        let present((pt_tid, _)) = context.types.store.pointee_of(tid) {
+                        hints[slot] = present(store_generic_arg(context, pt_tid))
+                    }
                 }
             }
         }
@@ -1626,8 +1898,8 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
         let span = node(parsed, argument).span
         match parameter {
             GenericType.Parameter(slot) => {
-                let hint_vt = if let present(ga) = inferred[slot] { value_from_generic_arg(ga) }
-                    else if let present(ga) = hints[slot] { value_from_generic_arg(ga) }
+                let hint_vt = if let present(ga) = inferred[slot] { value_from_generic_arg(context, ga) }
+                    else if let present(ga) = hints[slot] { value_from_generic_arg(context, ga) }
                     else { none }
                 let actual = try expression(context, mut body, argument, reachable && completes, false, false, hint_vt)
                 if let present(value) = actual {
@@ -1643,7 +1915,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                         } else {
                             deferred_ints.push((argument, value, slot))
                         }
-                    } else if let present(identity) = generic_arg_from_value(mut body, value) {
+                    } else if let present(identity) = generic_arg_from_value(context, mut body, value) {
                         if let present(previous) = inferred[slot] {
                             if previous.key() != identity.key() {
                                 throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
@@ -1659,8 +1931,8 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                 completes = completes && actual.is_present()
             },
             GenericType.ReadParameter(slot) => {
-                let hint_vt = if let present(ga) = inferred[slot] { value_from_generic_arg(ga) }
-                    else if let present(ga) = hints[slot] { value_from_generic_arg(ga) }
+                let hint_vt = if let present(ga) = inferred[slot] { value_from_generic_arg(context, ga) }
+                    else if let present(ga) = hints[slot] { value_from_generic_arg(context, ga) }
                     else { none }
                 let actual = try place_argument(context, mut body, argument, reachable && completes, true, true, hint_vt)
                 if let present(value) = actual {
@@ -1674,7 +1946,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                         } else {
                             deferred_ints.push((argument, value, slot))
                         }
-                    } else if let present(identity) = generic_arg_from_value(mut body, value) {
+                    } else if let present(identity) = generic_arg_from_value(context, mut body, value) {
                         if let present(previous) = inferred[slot] {
                             if previous.key() != identity.key() {
                                 throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
@@ -1690,11 +1962,12 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
             GenericType.MutParameter(slot) => {
                 let actual = try place_argument(context, mut body, argument, reachable && completes, false)
                 if let present(value) = actual {
-                    let product = match value {
-                        ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.RegionProduct(p, _) | ValueType.MutReceiverResult(p) => p,
+                    let identity = match value {
+                        ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.RegionProduct(p, _) | ValueType.MutReceiverResult(p) =>
+                            GenericArgument.Named(Pointee.Product(p)),
+                        ValueType.Store(tid) => store_generic_arg(context, store_unwrap_view(context, tid).0),
                         _ => { throw unsupported(span) }
                     }
-                    let identity = GenericArgument.Named(Pointee.Product(product))
                     if let present(previous) = inferred[slot] {
                         if previous.key() != identity.key() {
                             throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
@@ -1709,14 +1982,22 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
             GenericType.PointerParameter(access, slot) => {
                 let actual = try expression(context, mut body, argument, reachable && completes)
                 if let present(value) = actual {
-                    let ValueType.Pointer(pointer) = value else {
+                    let identity = if let ValueType.Pointer(pointer) = value {
+                        if pointer.access as u32 != access as u32 {
+                            throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
+                        }
+                        if !thin_pointee(pointer.pointee, context.layouts) { throw unsupported(span) }
+                        GenericArgument.Named(pointer.pointee)
+                    } else if let ValueType.Store(tid) = value,
+                        let present((pt_tid, true, mutable)) = store_deref_info(context, tid) {
+                        let pt_acc = if mutable { PointerAccess.Mut } else { PointerAccess.Read }
+                        if pt_acc as u32 != access as u32 {
+                            throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
+                        }
+                        store_generic_arg(context, pt_tid)
+                    } else {
                         throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
                     }
-                    if pointer.access as u32 != access as u32 {
-                        throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
-                    }
-                    if !thin_pointee(pointer.pointee, context.layouts) { throw unsupported(span) }
-                    let identity = GenericArgument.Named(pointer.pointee)
                     if let present(previous) = inferred[slot] {
                         if previous.key() != identity.key() {
                             throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
@@ -1742,7 +2023,12 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                     completes = (try call_argument(context, mut body, argument, reachable && completes, DataType.Product(prod))) && completes
                 } else {
                     let actual = try expression(context, mut body, argument, reachable && completes)
-                    if let present(ValueType.Product(prod)) = actual,
+                    let prod_opt = match actual {
+                        present(ValueType.Product(prod)) => present(prod),
+                        present(ValueType.Store(tid)) => store_product_id(context, tid),
+                        _ => none
+                    }
+                    if let present(prod) = prod_opt,
                         let present(app) = context.declarations[prod.module_index].products[prod.index].application.as_view(),
                         app.origin.is(origin), !app.arguments.is_empty(),
                         let present(identity) = generic_arg_from_identity(app.arguments[app.arguments.len() - 1usize]) {
@@ -1762,7 +2048,12 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                         DataType.Enumeration(enumeration))) && completes
                 } else {
                     let actual = try expression(context, mut body, argument, reachable && completes)
-                    if let present(ValueType.Enumeration(found)) = actual,
+                    let enum_opt = match actual {
+                        present(ValueType.Enumeration(found)) => present(found),
+                        present(ValueType.Store(tid)) => store_enum_id(context, tid),
+                        _ => none
+                    }
+                    if let present(found) = enum_opt,
                         let present(app) = context.declarations[found.module_index].enumerations[found.index].application.as_view(),
                         app.origin.is(origin), !app.arguments.is_empty(),
                         let present(identity) = generic_arg_from_identity(app.arguments[0usize]) {
@@ -1774,23 +2065,30 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
             },
             GenericType.ReadSliceParameter(slot, _) => {
                 let actual = try expression(context, mut body, argument, reachable && completes, false, false, none, false, false, true)
-                if let present(value) = actual, let present((se, _)) = value.slice() {
-                    let elem_pt = match se {
-                        SliceElement.Byte => Pointee.Scalar(Scalar.U8),
-                        SliceElement.Scalar(s) => Pointee.Scalar(s),
-                        SliceElement.Product(p) => Pointee.Product(p),
-                        SliceElement.Enumeration(e) => Pointee.Enumeration(e),
-                        SliceElement.Optional(cp) => Pointee.from_optional(cp),
-                        _ => { throw unsupported(span) }
-                    }
-                    let identity = GenericArgument.Named(elem_pt)
-                    if let present(previous) = inferred[slot] {
-                        if previous.key() != identity.key() {
-                            throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                if let present(value) = actual {
+                    let identity_opt: GenericArgument? = if let present((se, _)) = value.slice() {
+                        match se {
+                            SliceElement.Byte => present(GenericArgument.Named(Pointee.Scalar(Scalar.U8))),
+                            SliceElement.Scalar(s) => present(GenericArgument.Named(Pointee.Scalar(s))),
+                            SliceElement.Product(p) => present(GenericArgument.Named(Pointee.Product(p))),
+                            SliceElement.Enumeration(e) => present(GenericArgument.Named(Pointee.Enumeration(e))),
+                            SliceElement.Optional(cp) => present(GenericArgument.Named(Pointee.from_optional(cp))),
+                            SliceElement.Store(elem_tid) => present(store_generic_arg(context, elem_tid)),
+                            _ => { throw unsupported(span) }
                         }
-                    } else {
-                        try require_concrete_bounds(context, signature.bounds[slot], identity, span)
-                        inferred[slot] = present(identity)
+                    } else if let ValueType.Store(tid) = value,
+                        let present((elem_tid, _, _)) = store_index_info(context, tid) {
+                        present(store_generic_arg(context, elem_tid))
+                    } else { none }
+                    if let present(identity) = identity_opt {
+                        if let present(previous) = inferred[slot] {
+                            if previous.key() != identity.key() {
+                                throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                            }
+                        } else {
+                            try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                            inferred[slot] = present(identity)
+                        }
                     }
                 }
                 completes = completes && actual.is_present()
@@ -1801,6 +2099,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                         Pointee.Scalar(s) => present(ValueType.Optional(mettle_types.CopyPayload.Scalar(s))),
                         Pointee.Product(p) => present(ValueType.Optional(mettle_types.CopyPayload.Product(p))),
                         Pointee.Enumeration(e) => present(ValueType.Optional(mettle_types.CopyPayload.Enumeration(e))),
+                        Pointee.Store(id) => present(ValueType.Optional(mettle_types.CopyPayload.Store(id))),
                         _ => none
                     }
                 } else if let present(GenericArgument.Named(pt)) = hints[slot] {
@@ -1808,27 +2107,33 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                         Pointee.Scalar(s) => present(ValueType.Optional(mettle_types.CopyPayload.Scalar(s))),
                         Pointee.Product(p) => present(ValueType.Optional(mettle_types.CopyPayload.Product(p))),
                         Pointee.Enumeration(e) => present(ValueType.Optional(mettle_types.CopyPayload.Enumeration(e))),
+                        Pointee.Store(id) => present(ValueType.Optional(mettle_types.CopyPayload.Store(id))),
                         _ => none
                     }
                 } else { none }
                 let actual = try expression(context, mut body, argument, reachable && completes, false, false, hint_vt)
-                if let present(ValueType.Optional(cp)) = actual {
-                    let identity_opt: GenericArgument? = match cp {
+                let identity_opt: GenericArgument? = match actual {
+                    present(ValueType.Optional(cp)) => match cp {
                         mettle_types.CopyPayload.Scalar(s) => present(GenericArgument.Named(Pointee.Scalar(s))),
                         mettle_types.CopyPayload.Product(p) => present(GenericArgument.Named(Pointee.Product(p))),
                         mettle_types.CopyPayload.Enumeration(e) => present(GenericArgument.Named(Pointee.Enumeration(e))),
                         mettle_types.CopyPayload.Text => present(GenericArgument.Text),
+                        mettle_types.CopyPayload.Store(id) => present(store_generic_arg(context, id)),
                         _ => none
-                    }
-                    if let present(identity) = identity_opt {
-                        if let present(previous) = inferred[slot] {
-                            if previous.key() != identity.key() {
-                                throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
-                            }
-                        } else {
-                            try require_concrete_bounds(context, signature.bounds[slot], identity, span)
-                            inferred[slot] = present(identity)
+                    },
+                    present(ValueType.Store(tid)) => if let present(pay_tid) = context.types.store.optional_payload(tid) {
+                        present(store_generic_arg(context, pay_tid))
+                    } else { none },
+                    _ => none
+                }
+                if let present(identity) = identity_opt {
+                    if let present(previous) = inferred[slot] {
+                        if previous.key() != identity.key() {
+                            throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
                         }
+                    } else {
+                        try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                        inferred[slot] = present(identity)
                     }
                 }
                 completes = completes && actual.is_present()
@@ -1847,6 +2152,8 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                         EffectPayload.OptionalProduct(p) => present(GenericArgument.Optional(Pointee.Product(p))),
                         EffectPayload.OptionalEnumeration(e) => present(GenericArgument.Optional(Pointee.Enumeration(e))),
                         EffectPayload.Text => present(GenericArgument.Text),
+                        EffectPayload.Store(id) => present(store_generic_arg(context, id)),
+                        EffectPayload.OptionalStore(id) => present(GenericArgument.Optional(Pointee.Store(id))),
                         _ => none
                     }
                     if let present(identity) = ok_arg {
@@ -1858,6 +2165,20 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                             try require_concrete_bounds(context, signature.bounds[slot], identity, span)
                             inferred[slot] = present(identity)
                         }
+                    }
+                } else if let present(ValueType.Store(tid)) = actual,
+                    let present((ok_tid, err_tid)) = context.types.store.outcome_parts(tid) {
+                    if !store_unify(context, mut body, store_value_type(context, err_tid), ValueType.from_data(err.value_type())) {
+                        throw CheckError(CheckPhase.Type, span, "Outcome failure does not match the parameter type")
+                    }
+                    let identity = store_generic_arg(context, ok_tid)
+                    if let present(previous) = inferred[slot] {
+                        if previous.key() != identity.key() {
+                            throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                        }
+                    } else {
+                        try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                        inferred[slot] = present(identity)
                     }
                 }
                 completes = completes && actual.is_present()
@@ -1940,14 +2261,14 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
         if res_node.kind.is(NodeKind.TypeOptional) {
             let inner = node(decl_parsed, child(decl_parsed, res_node, 0u32))
             if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, inner, signature.names),
-                let present(DataType.Scalar(s)) = data_from_generic_arg(actual_types[slot]) {
-                DataType.Optional(mettle_types.CopyPayload.Scalar(s))
-            } else if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, inner, signature.names),
-                let present(DataType.Product(p)) = data_from_generic_arg(actual_types[slot]) {
-                DataType.Optional(mettle_types.CopyPayload.Product(p))
-            } else if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, inner, signature.names),
-                let present(DataType.Enumeration(e)) = data_from_generic_arg(actual_types[slot]) {
-                DataType.Optional(mettle_types.CopyPayload.Enumeration(e))
+                let present(dt) = data_from_generic_arg(context, actual_types[slot]) {
+                match dt {
+                    DataType.Scalar(s) => DataType.Optional(mettle_types.CopyPayload.Scalar(s)),
+                    DataType.Product(p) => DataType.Optional(mettle_types.CopyPayload.Product(p)),
+                    DataType.Enumeration(e) => DataType.Optional(mettle_types.CopyPayload.Enumeration(e)),
+                    DataType.Store(tid) => DataType.Optional(mettle_types.CopyPayload.Store(tid)),
+                    _ => throw CheckError(CheckPhase.Feature, arguments.span, "native generic parameter results require scalar types")
+                }
             } else {
                 throw CheckError(CheckPhase.Feature, arguments.span, "native generic parameter results require scalar types")
             }
@@ -2016,9 +2337,11 @@ fn layout_operand_type<region r>(read context: Context<region r>, annotation: Sy
                     GenericArgument.Named(Pointee.Scalar(s)) => present(ValueType.Concrete(s)),
                     GenericArgument.Named(Pointee.Product(p)) => present(ValueType.Product(p)),
                     GenericArgument.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
+                    GenericArgument.Named(Pointee.Store(id)) => present(store_value_type(context, id)),
                     GenericArgument.Optional(pt) => present(ValueType.Optional(try copy_payload_from_pointee(pt, ann.span))),
                     GenericArgument.Pointer(acc, pt) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt))),
                     GenericArgument.Erased(shape) => present(ValueType.Erased(shape)),
+                    GenericArgument.Store(id) => present(store_value_type(context, id)),
                     GenericArgument.Text => present(ValueType.BorrowedText),
                     GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(ValueType.BorrowedBytes),
                     GenericArgument.Slice(pt) => if let present(se) = SliceElement.from_pointee(pt) {
@@ -2037,6 +2360,7 @@ fn layout_operand_type<region r>(read context: Context<region r>, annotation: Sy
                 TypeIdentity.Optional(pt) => present(ValueType.Optional(try copy_payload_from_pointee(pt, ann.span))),
                 TypeIdentity.Pointer(acc, pt) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt))),
                 TypeIdentity.ErasedView(shape) => present(ValueType.Erased(shape)),
+                TypeIdentity.Store(id) => present(ValueType.Store(id)),
                 TypeIdentity.Text => present(ValueType.BorrowedText),
                 TypeIdentity.Slice(Pointee.Scalar(Scalar.U8)) => present(ValueType.BorrowedBytes),
                 TypeIdentity.Slice(pt) => if let present(se) = SliceElement.from_pointee(pt) {
@@ -2070,6 +2394,7 @@ fn layout_operand_type<region r>(read context: Context<region r>, annotation: Sy
                 present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
             } else { none },
             FieldType.ByteSlicePointer(acc) => present(ValueType.ByteSlicePointer(acc)),
+            FieldType.Store(id) => present(store_value_type(context, id)),
             _ => none
         }
     }
@@ -2170,10 +2495,15 @@ fn generic_application_call<region r>(read context: Context<region r>, mut body:
             let expected_op = try layout_operand_type(context, ann)
             let operand_val = try expression(context, mut body, operand_id, reachable, false, false, expected_op, false, false, true)
             if let present(exp_vt) = expected_op, operand_val.is_present() {
-                try require_type(mut body, operand_val, exp_vt, node(parsed, operand_id).span)
+                try require_value_type(context, mut body, operand_val, exp_vt, node(parsed, operand_id).span)
             }
             let value = if operand_val.is_present() { present(ValueType.Concrete(Scalar.Usize)) } else { none }
-            let constant = if let present(ValueType.Erased(_)) = operand_val { none } else { present(bits as u128) }
+            let is_erased = match operand_val {
+                present(ValueType.Erased(_)) => true,
+                present(ValueType.Store(tid)) => context.types.store.is_erased(store_unwrap_view(context, tid).0),
+                _ => false
+            }
+            let constant = if is_erased { none } else { present(bits as u128) }
             body.record(id, Fact(value, present(Binding.SizeOfVal(if is_align { 1u8 } else { 0u8 }, operand_id)), constant))
             return value
         }
@@ -2207,7 +2537,12 @@ fn generic_application_call<region r>(read context: Context<region r>, mut body:
     }
     if let present(origin) = generic_product_origin {
         let scope = ref_scope
-        let expected_matching = if let present(ValueType.Product(ep)) = expected_value,
+        let exp_prod = match expected_value {
+            present(ValueType.Product(ep)) => present(ep),
+            present(ValueType.Store(tid)) => store_product_id(context, tid),
+            _ => none
+        }
+        let expected_matching = if let present(ep) = exp_prod,
             let present(app) = context.declarations[ep.module_index].products[ep.index].application.as_view(),
             app.origin.is(origin) { present(ep) } else { none }
         let product = if let present(ep) = expected_matching { ep } else {
@@ -2252,7 +2587,7 @@ fn generic_application_call<region r>(read context: Context<region r>, mut body:
             let expected = try value_field_type(state.fields[pos].field_type, node(parsed, arg).span)
             let actual = try expression(context, mut body, arg, reachable && completes, expected.is_byte_view(), false, present(expected))
             if !coerce_placeholder_value(context, mut body, arg, actual, expected) {
-                try require_type(mut body, actual, expected, node(parsed, arg).span)
+                try require_value_type(context, mut body, actual, expected, node(parsed, arg).span)
             }
             completes = completes && actual.is_present()
         }
@@ -2544,7 +2879,7 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
                 let element = parsed.children[position as usize]
                 let actual = try expression(context, mut body, element, reachable && completes && evaluated,
                     false, false, present(expected))
-                try require_type(mut body, actual, expected, node(parsed, element).span)
+                try require_value_type(context, mut body, actual, expected, node(parsed, element).span)
                 evaluated = evaluated && actual.is_present()
             }
             let tracked = if scoped {
@@ -2722,7 +3057,12 @@ internal fn owner_expression<region r>(read context: Context<region r>, mut body
         } else {
             (false, try expression(context, mut body, operand, reachable))
         }
-        let present(ValueType.Product(product) | ValueType.ReadProduct(product)) = operand_scalar else {
+        let product_opt = match operand_scalar {
+            present(ValueType.Product(product) | ValueType.ReadProduct(product)) => present(product),
+            present(ValueType.Store(tid)) => store_product_id(context, tid),
+            _ => none
+        }
+        let present(product) = product_opt else {
             throw CheckError(CheckPhase.Type, keywords.span, "weak requires a shared owner")
         }
         let present(app) = context.declarations[product.module_index].products[product.index].application.as_view() else {

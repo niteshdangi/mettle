@@ -3,9 +3,9 @@ import mettle_foundation.{ Span }
 import mettle_frontend.{ CheckedModule, SourceModule, source_file }
 import mettle_ir.{ Edge, ExtOp, Instruction, Operation, Terminator }
 import mettle_syntax.{ NodeKind }
-import mettle_types.{ CopyPayload, DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
+import mettle_types.{ CopyPayload, DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeId }
 import mettle_frontend as frontend
-import super.{ Builder, LoweringError, Value, emit_zero_value, owns_value, unwrap_byte_list_chain }
+import super.{ Builder, LoweringError, Value, emit_zero_value, owns_value, store_builtin_scalar, unwrap_byte_list_chain }
 import super.patterns.{ field_data_type }
 
 fn is_known_empty_optional(read builder: Builder, slot: usize): bool {
@@ -750,6 +750,36 @@ pub parent fn callee_param_names(read sources: List<SourceModule>, read checked:
     names
 }
 
+fn store_matches_data_type(read checked: List<CheckedModule>, id: TypeId, other: DataType): bool {
+    if checked.is_empty() || !checked[0usize].types.contains(id) { return false }
+    let store = read checked[0usize].types
+    match other {
+        DataType.Store(oid) => id.same(oid),
+        DataType.Scalar(sc) => if let present(bsc) = store_builtin_scalar(id) { bsc.is(sc) } else { false },
+        DataType.Pointer(_) => store.is_pointer(id),
+        DataType.TrackedSlice(el, _) => {
+            if let present(eid) = store.slice_element(id) {
+                match el {
+                    SliceElement.Store(sel) => eid.same(sel),
+                    SliceElement.Scalar(sc) => if let present(bsc) = store_builtin_scalar(eid) { bsc.is(sc) } else { false },
+                    SliceElement.Byte => eid.same(TypeId.u8()),
+                    _ => false
+                }
+            } else { false }
+        },
+        DataType.Optional(cp) => {
+            if let present(pid) = store.optional_payload(id) {
+                match cp {
+                    CopyPayload.Store(sp) => pid.same(sp),
+                    CopyPayload.Scalar(sc) => if let present(bsc) = store_builtin_scalar(pid) { bsc.is(sc) } else { false },
+                    _ => false
+                }
+            } else { false }
+        },
+        _ => false
+    }
+}
+
 pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedModule>, value: Value, raw_expected: DataType,
     span: Span): Value throws LoweringError {
     if value.value_type.is(raw_expected) { return value }
@@ -757,6 +787,14 @@ pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedMo
         coro.body_result
     } else { raw_expected }
     if expected.accepts(value.value_type) { return value }
+    if let DataType.Store(eid) = expected, store_matches_data_type(checked, eid, value.value_type) {
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, value.slot)), expected, span)
+        return try builder.pop_value(span)
+    }
+    if let DataType.Store(aid) = value.value_type, store_matches_data_type(checked, aid, expected) {
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, value.slot)), expected, span)
+        return try builder.pop_value(span)
+    }
     if let DataType.Optional(ep) = expected,
         let DataType.Optional(CopyPayload.Scalar(Scalar.Usize)) = value.value_type,
         value.root.is_none(), !ep.value_type().is(DataType.Scalar(Scalar.Usize)) {

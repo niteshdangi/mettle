@@ -41,6 +41,16 @@ fn sort_elem_arg(mut builder: Builder, read checked: List<CheckedModule>, data_p
             builder.emit_value(Operation.Ext(ExtOp.make(5u8, sty, ep.slot)), sty, span)
             try builder.pop_value(span)
         },
+        Pointee.Store(id) => {
+            let sty = DataType.Store(id)
+            builder.emit_value(Operation.Ext(ExtOp.make(5u8, sty, ep.slot)), sty, span)
+            try builder.pop_value(span)
+        },
+        Pointee.OptionalStore(id) => {
+            let oty = DataType.Optional(CopyPayload.Store(id))
+            builder.emit_value(Operation.Ext(ExtOp.make(5u8, oty, ep.slot)), oty, span)
+            try builder.pop_value(span)
+        },
         _ => throw LoweringError.Inconsistent(span)
     }
 }
@@ -283,6 +293,16 @@ pub parent fn lower_partition(mut builder: Builder, read checked: List<CheckedMo
                     Pointee.Scalar(s) => {
                         let sp = DataType.ScalarPlace(s)
                         builder.emit_value(Operation.Ext(ExtOp.make(3u8, sp, ep.slot)), sp, span)
+                        try builder.pop_value(span)
+                    },
+                    Pointee.Store(id) => {
+                        let sty = DataType.Store(id)
+                        builder.emit_value(Operation.Ext(ExtOp.make(5u8, sty, ep.slot)), sty, span)
+                        try builder.pop_value(span)
+                    },
+                    Pointee.OptionalStore(id) => {
+                        let oty = DataType.Optional(CopyPayload.Store(id))
+                        builder.emit_value(Operation.Ext(ExtOp.make(5u8, oty, ep.slot)), oty, span)
                         try builder.pop_value(span)
                     },
                     _ => throw LoweringError.Inconsistent(span)

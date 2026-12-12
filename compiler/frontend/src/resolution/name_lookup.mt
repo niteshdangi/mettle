@@ -246,6 +246,7 @@ internal fn same_type_identity(a: TypeIdentity, b: TypeIdentity): bool {
         (TypeIdentity.Pointer(ax, x), TypeIdentity.Pointer(ay, y)) => (ax as u32) == (ay as u32) && same_pointee(x, y),
         (TypeIdentity.Text, TypeIdentity.Text) | (TypeIdentity.Erased, TypeIdentity.Erased) => true,
         (TypeIdentity.ErasedView(x), TypeIdentity.ErasedView(y)) => x == y,
+        (TypeIdentity.Store(x), TypeIdentity.Store(y)) => x.same(y),
         _ => false
     }
 }
@@ -285,6 +286,7 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
                                 GenericArgument.Slice(pt) => TypeIdentity.Slice(pt),
                                 GenericArgument.Pointer(acc, pt) => TypeIdentity.Pointer(acc, pt),
                                 GenericArgument.Erased(shape) => TypeIdentity.ErasedView(shape),
+                                GenericArgument.Store(id) => TypeIdentity.Store(id),
                                 GenericArgument.Text => TypeIdentity.Text,
                                 _ => TypeIdentity.Named(Pointee.Scalar(Scalar.U8))
                             })

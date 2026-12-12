@@ -1,0 +1,625 @@
+import alloc.vec.List
+import mettle_foundation.Span
+import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceElement }
+import mettle_types.store.records.{ ParameterMode, TypeId }
+import mettle_types.TypeStore
+import super.super.{ Body, CheckError, CheckPhase, Context, GenericArgument, ValueType, require_type }
+
+internal fn store_scalar(tid: TypeId): Scalar? {
+    match tid.index {
+        1u32 => present(Scalar.I32),
+        2u32 => present(Scalar.Bool),
+        3u32 => present(Scalar.Unit),
+        4u32 => present(Scalar.Never),
+        5u32 => present(Scalar.Char),
+        6u32 => present(Scalar.U8),
+        7u32 => present(Scalar.I8),
+        8u32 => present(Scalar.I16),
+        9u32 => present(Scalar.I64),
+        10u32 => present(Scalar.I128),
+        11u32 => present(Scalar.Isize),
+        12u32 => present(Scalar.U16),
+        13u32 => present(Scalar.U32),
+        14u32 => present(Scalar.U64),
+        15u32 => present(Scalar.U128),
+        16u32 => present(Scalar.Usize),
+        17u32 => present(Scalar.F32),
+        18u32 => present(Scalar.F64),
+        _ => none
+    }
+}
+
+internal fn scalar_to_store(scalar: Scalar): TypeId {
+    match scalar {
+        Scalar.I32 => TypeId.i32(),
+        Scalar.Bool => TypeId.bool(),
+        Scalar.Unit => TypeId.unit(),
+        Scalar.Never => TypeId.never(),
+        Scalar.Char => TypeId.char(),
+        Scalar.U8 => TypeId.u8(),
+        Scalar.I8 => TypeId.i8(),
+        Scalar.I16 => TypeId.i16(),
+        Scalar.I64 => TypeId.i64(),
+        Scalar.I128 => TypeId.i128(),
+        Scalar.Isize => TypeId.isize(),
+        Scalar.U16 => TypeId.u16(),
+        Scalar.U32 => TypeId.u32(),
+        Scalar.U64 => TypeId.u64(),
+        Scalar.U128 => TypeId.u128(),
+        Scalar.Usize => TypeId.usize(),
+        Scalar.F32 => TypeId.f32(),
+        Scalar.F64 => TypeId.f64()
+    }
+}
+
+internal fn mode_is_mut(mode: ParameterMode): bool {
+    if let ParameterMode.Mut = mode { true } else { false }
+}
+
+internal fn mode_is_read(mode: ParameterMode): bool {
+    if let ParameterMode.Read = mode { true } else { false }
+}
+
+internal fn pointer_access_from_mode(mode: ParameterMode): PointerAccess {
+    if mode_is_mut(mode) { PointerAccess.Mut } else { PointerAccess.Read }
+}
+
+internal fn value_scalar<region r>(read context: Context<region r>, mut body: Body, ty: ValueType): Scalar? {
+    if let ValueType.Store(tid) = ty { return store_scalar(tid) }
+    body.integers.known(ty)
+}
+
+internal fn value_is_non_scalar<region r>(read context: Context<region r>, ty: ValueType): bool {
+    if let ValueType.Store(tid) = ty { return store_scalar(tid).is_none() }
+    ty.is_non_scalar()
+}
+
+internal fn value_is_owned<region r>(read context: Context<region r>, value: ValueType?): bool {
+    match value {
+        present(ValueType.Store(tid)) => !context.types.store.is_copy(tid),
+        present(ValueType.Optional(mettle_types.CopyPayload.Store(tid))) => !context.types.store.is_copy(tid),
+        present(ValueType.Outcome(out)) => {
+            let ok_owned = match out.ok {
+                mettle_types.EffectPayload.Store(tid) | mettle_types.EffectPayload.OptionalStore(tid) =>
+                    !context.types.store.is_copy(tid),
+                _ => context.owns_value(present(ValueType.from_data(out.ok.value_type())))
+            }
+            let err_owned = match out.err {
+                mettle_types.EffectPayload.Store(tid) | mettle_types.EffectPayload.OptionalStore(tid) =>
+                    !context.types.store.is_copy(tid),
+                _ => context.owns_value(present(ValueType.from_data(out.err.value_type())))
+            }
+            ok_owned || err_owned
+        },
+        _ => context.owns_value(value)
+    }
+}
+
+internal fn store_product_id<region r>(read context: Context<region r>, tid: TypeId): ProductId? {
+    let store = read context.types.store
+    if !store.is_product(tid) { return none }
+    if store.is_optional(tid) || store.is_outcome(tid) || store.is_tuple(tid) || store.is_array(tid) || store.is_sum(tid) {
+        return none
+    }
+    for m in 0usize..context.declarations.len() {
+        let count = context.declarations[m].products.len()
+        for i in 0usize..count {
+            let candidate = ProductId(m, i)
+            if let present(found) = context.types.product_type(candidate), found.same(tid) {
+                return present(candidate)
+            }
+        }
+    }
+    none
+}
+
+internal fn store_enum_id<region r>(read context: Context<region r>, tid: TypeId): EnumId? {
+    let store = read context.types.store
+    if !store.is_sum(tid) || store.is_optional(tid) || store.is_outcome(tid) { return none }
+    for m in 0usize..context.declarations.len() {
+        let count = context.declarations[m].enumerations.len()
+        for i in 0usize..count {
+            let candidate = EnumId(m, i)
+            if let present(found) = context.types.enumeration_type(candidate), found.same(tid) {
+                return present(candidate)
+            }
+        }
+    }
+    none
+}
+
+internal fn store_value_type<region r>(read context: Context<region r>, tid: TypeId): ValueType {
+    if let present(sc) = store_scalar(tid) { return ValueType.Concrete(sc) }
+    if let present(p) = store_product_id(context, tid) { return ValueType.Product(p) }
+    if let present(e) = store_enum_id(context, tid) { return ValueType.Enumeration(e) }
+    let store = read context.types.store
+    if store.is_view(tid) {
+        let inner = store.view(tid).payload
+        if !mode_is_mut(store.view(tid).mode), let present(p) = store_product_id(context, inner) {
+            return ValueType.ReadProduct(p)
+        }
+    }
+    ValueType.Store(tid)
+}
+
+internal fn store_to_data_type<region r>(read context: Context<region r>, tid: TypeId): DataType {
+    if let present(sc) = store_scalar(tid) { return DataType.Scalar(sc) }
+    if let present(p) = store_product_id(context, tid) { return DataType.Product(p) }
+    if let present(e) = store_enum_id(context, tid) { return DataType.Enumeration(e) }
+    DataType.Store(tid)
+}
+
+internal fn store_is_text<region r>(read context: Context<region r>, tid: TypeId): bool {
+    let store = read context.types.store
+    let inner = if store.is_view(tid) { store.view(tid).payload } else { tid }
+    let nm = store.name(inner).as_slice()
+    nm == b"Text" || nm == b"core::text::Text"
+}
+
+internal fn store_is_bytes<region r>(read context: Context<region r>, tid: TypeId): bool {
+    let store = read context.types.store
+    let inner = if store.is_view(tid) { store.view(tid).payload } else { tid }
+    if let present(el) = store.slice_element(inner), el.same(TypeId.u8()) { return true }
+    if let present((el, _)) = store.array_parts(inner), el.same(TypeId.u8()) { return true }
+    false
+}
+
+internal fn store_deref_info<region r>(read context: Context<region r>, tid: TypeId): (TypeId, bool, bool)? {
+    let store = read context.types.store
+    if store.is_pointer(tid) {
+        let v = read store.pointer(tid)
+        return present((v.payload, true, mode_is_mut(v.mode)))
+    }
+    if store.is_view(tid) {
+        let v = read store.view(tid)
+        return present((v.payload, false, mode_is_mut(v.mode)))
+    }
+    none
+}
+
+internal fn store_unwrap_view<region r>(read context: Context<region r>, tid: TypeId): (TypeId, bool, bool) {
+    let store = read context.types.store
+    if store.is_view(tid) {
+        let v = read store.view(tid)
+        return (v.payload, true, mode_is_mut(v.mode))
+    }
+    (tid, false, true)
+}
+
+internal fn store_index_info<region r>(read context: Context<region r>, tid: TypeId): (TypeId, u64?, bool)? {
+    let store = read context.types.store
+    let (inner, _, writable) = store_unwrap_view(context, tid)
+    if let present((elem, len)) = store.array_parts(inner) {
+        return present((elem, present(len), writable))
+    }
+    if let present(elem) = store.slice_element(inner) {
+        return present((elem, none, writable))
+    }
+    none
+}
+
+fn parse_tuple_field_index(read member: [u8]): usize? {
+    if member.is_empty() { return none }
+    var value = 0usize
+    for b in member {
+        if b < b'0' || b > b'9' { return none }
+        value = value * 10usize + (b - b'0') as usize
+    }
+    present(value)
+}
+
+internal fn store_field_info<region r>(read context: Context<region r>, tid: TypeId, read member: [u8]): (usize, TypeId, bool)? {
+    let store = read context.types.store
+    let (inner, _, writable) = store_unwrap_view(context, tid)
+    if !store.is_product(inner) { return none }
+    let rec = read store.product(inner)
+    if store.is_tuple(inner) {
+        let present(idx) = parse_tuple_field_index(member) else { return none }
+        if idx < rec.components.len() { return present((idx, rec.components[idx], writable)) }
+        if idx < rec.fields.len() { return present((idx, rec.fields[idx].ty, writable)) }
+        return none
+    }
+    for i in 0usize..rec.fields.len() {
+        if rec.fields[i].name.as_slice() == member {
+            return present((i, rec.fields[i].ty, writable))
+        }
+    }
+    none
+}
+
+internal fn store_tuple_components<region r>(read context: Context<region r>, tid: TypeId): List<TypeId>? {
+    let store = read context.types.store
+    let (inner, _, _) = store_unwrap_view(context, tid)
+    if !store.is_tuple(inner) { return none }
+    let rec = read store.product(inner)
+    var out = List<TypeId>()
+    if !rec.components.is_empty() {
+        for c in rec.components.as_slice() {
+            let copied = c
+            out.push(copied)
+        }
+    } else {
+        for f in rec.fields.as_slice() {
+            let copied = f.ty
+            out.push(copied)
+        }
+    }
+    present(take out)
+}
+
+internal fn store_enum_variant<region r>(read context: Context<region r>, tid: TypeId, read variant_name: [u8]): (usize, List<TypeId>)? {
+    let store = read context.types.store
+    let (inner, _, _) = store_unwrap_view(context, tid)
+    if !store.is_sum(inner) { return none }
+    let rec = read store.product(inner)
+    for vi in 0usize..rec.variants.len() {
+        if rec.variants[vi].name.as_slice() == variant_name {
+            var payloads = List<TypeId>()
+            for fi in rec.variants[vi].fields.as_slice() {
+                if (fi as usize) < rec.fields.len() {
+                    let copied = rec.fields[fi as usize].ty
+                    payloads.push(copied)
+                }
+            }
+            return present((vi, take payloads))
+        }
+    }
+    none
+}
+
+internal fn store_types_compatible(read store: TypeStore, actual: TypeId, expected: TypeId): bool {
+    if actual.same(expected) { return true }
+    if actual.same(TypeId.never()) { return true }
+    if actual.is_unknown() || expected.is_unknown() { return false }
+    if store.is_view(expected) {
+        let ev = read store.view(expected)
+        if store.is_view(actual) {
+            let av = read store.view(actual)
+            if mode_is_mut(ev.mode) && !mode_is_mut(av.mode) { return false }
+            return store_types_compatible(store, av.payload, ev.payload)
+        }
+        if !mode_is_mut(ev.mode) {
+            return store_types_compatible(store, actual, ev.payload)
+        }
+        return false
+    }
+    if store.is_pointer(actual) && store.is_pointer(expected) {
+        let ap = read store.pointer(actual)
+        let ep = read store.pointer(expected)
+        if mode_is_mut(ep.mode) && !mode_is_mut(ap.mode) { return false }
+        return store_types_compatible(store, ap.payload, ep.payload)
+    }
+    if let present(e_pay) = store.optional_payload(expected) {
+        if let present(a_pay) = store.optional_payload(actual) {
+            return store_types_compatible(store, a_pay, e_pay)
+        }
+        return store_types_compatible(store, actual, e_pay)
+    }
+    if let present((a_ok, a_err)) = store.outcome_parts(actual),
+        let present((e_ok, e_err)) = store.outcome_parts(expected) {
+        return store_types_compatible(store, a_ok, e_ok) && store_types_compatible(store, a_err, e_err)
+    }
+    if store.is_tuple(actual) && store.is_tuple(expected) {
+        let ar = read store.product(actual)
+        let er = read store.product(expected)
+        if ar.components.len() != er.components.len() { return false }
+        for i in 0usize..ar.components.len() {
+            if !store_types_compatible(store, ar.components[i], er.components[i]) { return false }
+        }
+        return true
+    }
+    if let present((a_el, a_len)) = store.array_parts(actual) {
+        if let present((e_el, e_len)) = store.array_parts(expected) {
+            return a_len == e_len && store_types_compatible(store, a_el, e_el)
+        }
+        if let present(e_el) = store.slice_element(expected) {
+            return store_types_compatible(store, a_el, e_el)
+        }
+    }
+    if let present(a_el) = store.slice_element(actual),
+        let present(e_el) = store.slice_element(expected) {
+        return store_types_compatible(store, a_el, e_el)
+    }
+    if store.is_callable(actual) && store.is_callable(expected) {
+        let ac = read store.callable(actual)
+        let ec = read store.callable(expected)
+        if ac.parameters.len() != ec.parameters.len() || ac.variadic != ec.variadic { return false }
+        if ac.unsafe_call && !ec.unsafe_call { return false }
+        if !store_types_compatible(store, ac.result, ec.result) { return false }
+        if !ac.error.is_unknown() || !ec.error.is_unknown() {
+            if ac.error.is_unknown() || ec.error.is_unknown() { return false }
+            if !store_types_compatible(store, ac.error, ec.error) { return false }
+        }
+        for i in 0usize..ac.parameters.len() {
+            if ac.parameters[i].mode.ordinal() != ec.parameters[i].mode.ordinal() { return false }
+            if !store_types_compatible(store, ec.parameters[i].ty, ac.parameters[i].ty) { return false }
+        }
+        return true
+    }
+    if store.is_erased(actual) && store.is_erased(expected) {
+        return store.erased(actual).declaration == store.erased(expected).declaration
+    }
+    false
+}
+
+fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Body,
+    tid: TypeId, legacy: ValueType, store_is_expected: bool): bool {
+    let store = read context.types.store
+    if let present(sc) = store_scalar(tid) {
+        return if store_is_expected {
+            body.integers.unify(legacy, ValueType.Concrete(sc))
+        } else {
+            body.integers.unify(ValueType.Concrete(sc), legacy)
+        }
+    }
+    if let ValueType.Concrete(sc) = legacy {
+        let sc_tid = scalar_to_store(sc)
+        return if store_is_expected {
+            store_types_compatible(store, sc_tid, tid)
+        } else {
+            store_types_compatible(store, tid, sc_tid)
+        }
+    }
+    if let ValueType.Integer(_) = legacy {
+        if let present(sc) = body.integers.known(legacy) {
+            let sc_tid = scalar_to_store(sc)
+            return if store_is_expected {
+                store_types_compatible(store, sc_tid, tid)
+            } else {
+                store_types_compatible(store, tid, sc_tid)
+            }
+        }
+        if store_is_expected, let present(e_pay) = store.optional_payload(tid),
+            let present(sc) = store_scalar(e_pay), sc.integer_width() != 0u32 {
+            return body.integers.unify(legacy, ValueType.Concrete(sc))
+        }
+        if store_is_expected && store.is_view(tid) && !mode_is_mut(store.view(tid).mode),
+            let present(sc) = store_scalar(store.view(tid).payload), sc.integer_width() != 0u32 {
+            return body.integers.unify(legacy, ValueType.Concrete(sc))
+        }
+        return false
+    }
+    if store_is_expected, let present(e_pay) = store.optional_payload(tid) {
+        if let ValueType.Optional(cp) = legacy {
+            return store_unify(context, mut body, ValueType.from_data(cp.value_type()), ValueType.Store(e_pay))
+        }
+        if store_unify(context, mut body, legacy, ValueType.Store(e_pay)) { return true }
+    }
+    if !store_is_expected, let ValueType.Optional(cp) = legacy {
+        if let present(a_pay) = store.optional_payload(tid) {
+            return store_unify(context, mut body, ValueType.Store(a_pay), ValueType.from_data(cp.value_type()))
+        }
+        if store_unify(context, mut body, ValueType.Store(tid), ValueType.from_data(cp.value_type())) { return true }
+    }
+    match legacy {
+        ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.MutReceiverResult(p) | ValueType.RegionProduct(p, _) | ValueType.ReadByteProduct(p) => {
+            if let present(p_tid) = context.types.product_type(p) {
+                let is_read_legacy = if let ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_) = legacy { true } else { false }
+                let (inner, was_view, is_mut) = store_unwrap_view(context, tid)
+                if store_is_expected {
+                    if was_view && is_mut && is_read_legacy { return false }
+                    return store_types_compatible(store, p_tid, inner)
+                } else {
+                    return store_types_compatible(store, inner, p_tid)
+                }
+            }
+            false
+        },
+        ValueType.Enumeration(e) => {
+            if let present(e_tid) = context.types.enumeration_type(e) {
+                let (inner, _, _) = store_unwrap_view(context, tid)
+                return if store_is_expected {
+                    store_types_compatible(store, e_tid, inner)
+                } else {
+                    store_types_compatible(store, inner, e_tid)
+                }
+            }
+            false
+        },
+        ValueType.Outcome(out) => {
+            if let present((ok_tid, err_tid)) = store.outcome_parts(tid) {
+                let ok_v = ValueType.from_data(out.ok.value_type())
+                let err_v = ValueType.from_data(out.err.value_type())
+                return if store_is_expected {
+                    store_unify(context, mut body, ok_v, ValueType.Store(ok_tid)) &&
+                    store_unify(context, mut body, err_v, ValueType.Store(err_tid))
+                } else {
+                    store_unify(context, mut body, ValueType.Store(ok_tid), ok_v) &&
+                    store_unify(context, mut body, ValueType.Store(err_tid), err_v)
+                }
+            }
+            false
+        },
+        ValueType.Array(arr) => {
+            let (inner, _, _) = store_unwrap_view(context, tid)
+            if let present((el_tid, len)) = store.array_parts(inner) {
+                return len == arr.count as u64 &&
+                    store_matches_legacy(context, mut body, el_tid, ValueType.Concrete(arr.element), store_is_expected)
+            }
+            if store_is_expected, let present(el_tid) = store.slice_element(inner) {
+                return store_matches_legacy(context, mut body, el_tid, ValueType.Concrete(arr.element), true)
+            }
+            false
+        },
+        ValueType.Pointer(tp) => {
+            if !store.is_pointer(tid) { return false }
+            let vp = read store.pointer(tid)
+            let tp_mut = if let PointerAccess.Mut = tp.access { true } else { false }
+            if store_is_expected {
+                if mode_is_mut(vp.mode) && !tp_mut { return false }
+                return store_unify(context, mut body, ValueType.from_data(tp.pointee.value_type()), ValueType.Store(vp.payload))
+            } else {
+                if tp_mut && !mode_is_mut(vp.mode) { return false }
+                return store_unify(context, mut body, ValueType.Store(vp.payload), ValueType.from_data(tp.pointee.value_type()))
+            }
+        },
+        ValueType.ByteSlicePointer(acc) => {
+            if !store.is_pointer(tid) { return false }
+            let vp = read store.pointer(tid)
+            if !store_is_bytes(context, vp.payload) { return false }
+            let acc_mut = if let PointerAccess.Mut = acc { true } else { false }
+            if store_is_expected { !mode_is_mut(vp.mode) || acc_mut } else { !acc_mut || mode_is_mut(vp.mode) }
+        },
+        ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) => store_is_text(context, tid),
+        ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.ByteArray(_) => store_is_bytes(context, tid),
+        ValueType.MutableBytes(_) => {
+            if !store_is_bytes(context, tid) { return false }
+            if !store_is_expected && store.is_view(tid) && !mode_is_mut(store.view(tid).mode) { return false }
+            true
+        },
+        ValueType.TrackedSlice(se, _) => {
+            let (inner, _, _) = store_unwrap_view(context, tid)
+            if let present(el_tid) = store.slice_element(inner) {
+                let se_v = ValueType.from_data(se.value_type())
+                return if store_is_expected {
+                    store_unify(context, mut body, se_v, ValueType.Store(el_tid))
+                } else {
+                    store_unify(context, mut body, ValueType.Store(el_tid), se_v)
+                }
+            }
+            false
+        },
+        ValueType.BorrowedProducts(p) => {
+            let (inner, _, _) = store_unwrap_view(context, tid)
+            if let present(el_tid) = store.slice_element(inner) {
+                return if store_is_expected {
+                    store_unify(context, mut body, ValueType.Product(p), ValueType.Store(el_tid))
+                } else {
+                    store_unify(context, mut body, ValueType.Store(el_tid), ValueType.Product(p))
+                }
+            }
+            false
+        },
+        ValueType.Erased(_) => {
+            let (inner, _, _) = store_unwrap_view(context, tid)
+            store.is_erased(inner)
+        },
+        ValueType.Callable(cid) => {
+            if !store.is_callable(tid) { return false }
+            let sc = read store.callable(tid)
+            let sig = read context.declarations[0usize].callables[cid]
+            if sc.parameters.len() != sig.parameters.len() { return false }
+            let expected_res = if let present(out) = sig.outcome { ValueType.Outcome(out) } else { ValueType.Concrete(sig.result) }
+            if !store_unify(context, mut body, expected_res, ValueType.Store(sc.result)) { return false }
+            for i in 0usize..sig.parameters.len() {
+                if !store_unify(context, mut body, ValueType.from_data(sig.parameters[i]), ValueType.Store(sc.parameters[i].ty)) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false
+    }
+}
+
+fn pointee_is_store(p: Pointee): bool {
+    match p {
+        Pointee.Store(_) | Pointee.OptionalStore(_) => true,
+        _ => false
+    }
+}
+
+fn effect_is_store(e: mettle_types.EffectPayload): bool {
+    match e {
+        mettle_types.EffectPayload.Store(_) | mettle_types.EffectPayload.OptionalStore(_) => true,
+        _ => false
+    }
+}
+
+internal fn store_unify<region r>(read context: Context<region r>, mut body: Body,
+    actual: ValueType, expected: ValueType): bool {
+    if body.integers.unify(actual, expected) { return true }
+    if let ValueType.Store(a) = actual {
+        if let ValueType.Store(e) = expected { return store_types_compatible(context.types.store, a, e) }
+        return store_matches_legacy(context, mut body, a, expected, false)
+    }
+    if let ValueType.Store(e) = expected {
+        return store_matches_legacy(context, mut body, e, actual, true)
+    }
+    if let ValueType.Optional(a_cp) = actual, let ValueType.Optional(e_cp) = expected {
+        if let mettle_types.CopyPayload.Store(a) = a_cp {
+            return store_unify(context, mut body, ValueType.Store(a), ValueType.from_data(e_cp.value_type()))
+        }
+        if let mettle_types.CopyPayload.Store(e) = e_cp {
+            return store_unify(context, mut body, ValueType.from_data(a_cp.value_type()), ValueType.Store(e))
+        }
+    }
+    if let ValueType.Pointer(a_pt) = actual, let ValueType.Pointer(e_pt) = expected {
+        let a_mut = if let PointerAccess.Mut = a_pt.access { true } else { false }
+        let e_mut = if let PointerAccess.Mut = e_pt.access { true } else { false }
+        if e_mut && !a_mut { return false }
+        if !pointee_is_store(a_pt.pointee) && !pointee_is_store(e_pt.pointee) { return false }
+        return store_unify(context, mut body, ValueType.from_data(a_pt.pointee.value_type()), ValueType.from_data(e_pt.pointee.value_type()))
+    }
+    if let ValueType.TrackedSlice(a_se, _) = actual, let ValueType.TrackedSlice(e_se, _) = expected {
+        if let SliceElement.Store(a) = a_se {
+            return store_unify(context, mut body, ValueType.Store(a), ValueType.from_data(e_se.value_type()))
+        }
+        if let SliceElement.Store(e) = e_se {
+            return store_unify(context, mut body, ValueType.from_data(a_se.value_type()), ValueType.Store(e))
+        }
+    }
+    false
+}
+
+fn involves_store(ty: ValueType): bool {
+    match ty {
+        ValueType.Store(_) => true,
+        ValueType.Optional(mettle_types.CopyPayload.Store(_)) => true,
+        ValueType.Pointer(pt) => pointee_is_store(pt.pointee),
+        ValueType.TrackedSlice(SliceElement.Store(_), _) => true,
+        ValueType.Outcome(out) => effect_is_store(out.ok) || effect_is_store(out.err),
+        _ => false
+    }
+}
+
+internal fn require_value_type<region r>(read context: Context<region r>, mut body: Body,
+    value: ValueType?, expected: ValueType, span: Span): Unit throws CheckError {
+    let present(actual) = value else { return }
+    if store_unify(context, mut body, actual, expected) { return }
+    if involves_store(actual) || involves_store(expected) {
+        throw CheckError(CheckPhase.Type, span, "value does not match the expected type")
+    }
+    try require_type(mut body, value, expected, span)
+}
+
+internal fn store_cast_allowed<region r>(read context: Context<region r>, source: TypeId, target: TypeId): bool {
+    if source.same(target) { return true }
+    let store = read context.types.store
+    if let present(src_sc) = store_scalar(source), let present(dst_sc) = store_scalar(target) {
+        let src_num = src_sc.integer_width() != 0u32 || src_sc.is_float()
+        let dst_num = dst_sc.integer_width() != 0u32 || dst_sc.is_float()
+        if src_num && dst_num { return true }
+        if src_sc.is(Scalar.Bool) && dst_sc.integer_width() != 0u32 { return true }
+        if src_sc.is(Scalar.Char) && dst_sc.integer_width() != 0u32 { return true }
+        if src_sc.is(Scalar.U8) && dst_sc.is(Scalar.Char) { return true }
+        return false
+    }
+    if store.is_pointer(source) {
+        if store.is_pointer(target) { return true }
+        if let present(dst_sc) = store_scalar(target), dst_sc.is(Scalar.Usize) || dst_sc.is(Scalar.Isize) { return true }
+        return false
+    }
+    if store.is_pointer(target) {
+        if let present(src_sc) = store_scalar(source), src_sc.is(Scalar.Usize) || src_sc.is(Scalar.Isize) { return true }
+        return false
+    }
+    if store.is_sum(source) && !store.is_optional(source) && !store.is_outcome(source) {
+        if let present(dst_sc) = store_scalar(target), dst_sc.integer_width() != 0u32 {
+            let rec = read store.product(source)
+            var fieldless = true
+            for v in rec.variants.as_slice() {
+                if !v.fields.is_empty() { fieldless = false; break }
+            }
+            return fieldless
+        }
+    }
+    false
+}
+
+internal fn store_generic_arg<region r>(read context: Context<region r>, tid: TypeId): GenericArgument {
+    if let present(sc) = store_scalar(tid) { return GenericArgument.Named(Pointee.Scalar(sc)) }
+    if let present(p) = store_product_id(context, tid) { return GenericArgument.Named(Pointee.Product(p)) }
+    if let present(e) = store_enum_id(context, tid) { return GenericArgument.Named(Pointee.Enumeration(e)) }
+    GenericArgument.Store(tid)
+}

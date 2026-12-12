@@ -1075,12 +1075,18 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                             else { throw unsupported(node(parsed, operand).span) }
                         },
                         ValueType.Optional(cp) => {
-                            let lay = try field_layout(context.layouts, context.declarations, FieldType.Optional(cp), node(parsed, operand).span)
+                            let lay = try field_layout(context.layouts, context.declarations, context.types.store, FieldType.Optional(cp), node(parsed, operand).span)
                             lay.size
                         },
                         ValueType.Outcome(oc) => {
-                            let lay = try field_layout(context.layouts, context.declarations, FieldType.Outcome(oc), node(parsed, operand).span)
+                            let lay = try field_layout(context.layouts, context.declarations, context.types.store, FieldType.Outcome(oc), node(parsed, operand).span)
                             lay.size
+                        },
+                        ValueType.Store(tid) => {
+                            let present(sl) = mettle_types.store.layout.object_layout(context.types.store, tid) else {
+                                throw unsupported(node(parsed, operand).span)
+                            }
+                            sl.size
                         },
                         _ => throw CheckError(CheckPhase.Type, node(parsed, id).span, "invalid primitive operation or operand types")
                     }

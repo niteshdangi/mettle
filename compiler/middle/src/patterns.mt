@@ -723,6 +723,7 @@ pub parent fn field_data_type(field: FieldType, span: Span): DataType throws Low
         FieldType.ByteSlicePointer(access) => DataType.ByteSlicePointer(access),
         FieldType.ErasedPointer(_, shape) => DataType.Erased(shape),
         FieldType.ThinPointer(access, pointee) => DataType.Pointer(mettle_types.ThinPointer(access, pointee)),
+        FieldType.Store(id) => DataType.Store(id),
         _ => { throw LoweringError.Inconsistent(span) }
     }
 }
@@ -1301,6 +1302,20 @@ pub parent fn lower_array_pattern(mut builder: Builder, read source: SourceFile,
         } else if let DataType.Optional(CopyPayload.Product(prod)) = elem_dt, owns_value(checked, DataType.Product(prod)) {
             builder.emit_value(Operation.Ext(ExtOp(21u8, 1u8, 1u8, Scalar.Unit,
                 prod.module_index, prod.index, cur_base.slot, idx_slot, 0usize)), DataType.RawOptionalCell(prod), at)
+        } else if let DataType.Store(id) = elem_dt, owns_value(checked, elem_dt) {
+            let ptr_ty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Store(id)))
+            builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_ty, cur_base.slot)), ptr_ty, at)
+            let base_ptr = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_dt, base_ptr.slot, idx_slot)), ptr_ty, at)
+            let elem_ptr = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem_dt, elem_ptr.slot)), elem_dt, at)
+        } else if let DataType.Optional(CopyPayload.Store(id)) = elem_dt, owns_value(checked, elem_dt) {
+            let ptr_ty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.OptionalStore(id)))
+            builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_ty, cur_base.slot)), ptr_ty, at)
+            let base_ptr = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_dt, base_ptr.slot, idx_slot)), ptr_ty, at)
+            let elem_ptr = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem_dt, elem_ptr.slot)), elem_dt, at)
         } else {
             let res_dt = if owns_value(checked, elem_dt) { elem_dt.borrowed_field() } else { elem_dt }
             builder.emit_value(Operation.SliceIndex(cur_base.slot, idx_slot, Scalar.Usize, res_dt, false), res_dt, at)

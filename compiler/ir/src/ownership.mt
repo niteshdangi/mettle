@@ -35,7 +35,7 @@ pub parent fn product_holds_region_borrow(read program: Program, id: ProductId):
     for field in item.fields.as_slice() {
         let is_borrow = match field {
             DataType.ReadByteProduct(_) | DataType.ReadProductPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ReadArrayPlace(_) | DataType.BorrowedBytes | DataType.BorrowedText | DataType.BorrowedProducts(_) | DataType.NamedText(_) | DataType.TrackedSlice(_, _) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.RawBytePointer(_) | DataType.MutableBytes(_) | DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) => true,
-            DataType.Store(tid) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
+            DataType.Store(tid) | DataType.Optional(CopyPayload.Store(tid)) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
             _ => false
         }
         if is_borrow { return true }
@@ -47,6 +47,7 @@ fn is_borrowed_view(read program: Program, ty: DataType): bool {
     match ty {
         DataType.StaticBytes | DataType.StaticText => false,
         DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) | DataType.Optional(CopyPayload.Text) | DataType.Optional(CopyPayload.Erased(_)) => true,
+        DataType.Optional(CopyPayload.Store(tid)) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
         DataType.Optional(_) => false,
         DataType.Erased(_) | DataType.RawOptionalCell(_) | DataType.ReadOptionalCell(_) | DataType.ByteSlicePointer(_) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) => true,
         DataType.Store(tid) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),

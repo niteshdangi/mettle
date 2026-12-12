@@ -19,7 +19,7 @@ import terminators.append_terminator
 import edges.{ append_phis, plan_blocks }
 import calls.{ append_c_declaration, append_c_parameter, append_c_result, append_c_symbol, append_definition, append_product_array_type }
 
-import cleanup.{ append_cell_replace, append_drop_address, append_enum_drop, append_optional_drop, append_outcome_drop_helper, append_owned_wrapper, append_product_drop, append_root_addresses, append_root_drop }
+import cleanup.{ append_cell_replace, append_drop_address, append_enum_drop, append_optional_drop, append_outcome_drop_helper, append_owned_wrapper, append_product_drop, append_root_addresses, append_root_drop, append_store_drop, collect_store_drops }
 pub import link.{ LinkError, OptLevel, compile_object, compile_shared_library, compile_static_library, link_executable }
 
 pub copy enum OverflowChecks { On, Off }
@@ -288,7 +288,7 @@ fn data_layout(read program: Program, value_type: DataType, mut layouts: Map<(us
         DataType.Outcome(outcome) => {
             let ok = outcome.ok.value_type()
             var layout = add_field((0u64, 1u64), (1u64, 1u64))
-            if !ok.is_scalar(Scalar.Never) { layout = add_field(layout, data_layout(program, ok, mut layouts)) }
+            if !is_never_type(ok) { layout = add_field(layout, data_layout(program, ok, mut layouts)) }
             finish_struct(add_field(layout, data_layout(program, outcome.err.value_type(), mut layouts)))
         },
         DataType.Optional(payload) =>
@@ -375,21 +375,119 @@ fn append_data_type(mut out: String, read program: Program, value_type: DataType
     }
 }
 
-fn append_store_type(mut out: String, read program: Program, id: mettle_types.TypeId): Unit {
+internal fn store_scalar(id: mettle_types.TypeId): Scalar? {
+    match id.index {
+        1u32 => present(Scalar.I32),
+        2u32 => present(Scalar.Bool),
+        3u32 => present(Scalar.Unit),
+        4u32 => present(Scalar.Never),
+        5u32 => present(Scalar.Char),
+        6u32 => present(Scalar.U8),
+        7u32 => present(Scalar.I8),
+        8u32 => present(Scalar.I16),
+        9u32 => present(Scalar.I64),
+        10u32 => present(Scalar.I128),
+        11u32 => present(Scalar.Isize),
+        12u32 => present(Scalar.U16),
+        13u32 => present(Scalar.U32),
+        14u32 => present(Scalar.U64),
+        15u32 => present(Scalar.U128),
+        16u32 => present(Scalar.Usize),
+        17u32 => present(Scalar.F32),
+        18u32 => present(Scalar.F64),
+        _ => none
+    }
+}
+
+internal fn data_scalar(ty: DataType): Scalar? {
+    match ty {
+        DataType.Scalar(sc) => present(sc),
+        DataType.Store(id) => store_scalar(id),
+        _ => none
+    }
+}
+
+internal fn is_unit_type(ty: DataType): bool {
+    if let present(sc) = data_scalar(ty) { sc.is(Scalar.Unit) } else { false }
+}
+
+internal fn is_never_type(ty: DataType): bool {
+    if let present(sc) = data_scalar(ty) { sc.is(Scalar.Never) } else { false }
+}
+
+internal fn is_bool_type(ty: DataType): bool {
+    if let present(sc) = data_scalar(ty) { sc.is(Scalar.Bool) } else { false }
+}
+
+internal fn unwrap_store_wrapper(read program: Program, id: mettle_types.TypeId): mettle_types.TypeId {
     let types = read program.types
-    if id.same(mettle_types.TypeId.unit()) || id.same(mettle_types.TypeId.never()) { out.push_str("{}"); return }
-    if id.same(mettle_types.TypeId.bool()) { out.push_str("i1"); return }
-    if id.same(mettle_types.TypeId.char()) { out.push_str("i32"); return }
-    if mettle_types.store.numeric.is_integer(id) {
-        let bits = mettle_types.store.numeric.integer_width(id)
+    var cur = id
+    var depth = 0usize
+    while depth < 16usize {
+        if !types.contains(cur) || !types.is_product(cur) { return cur }
+        let record = types.product(cur)
+        if let mettle_types.store.records.AggregateKind.Opaque = record.kind {
+            if record.fields.is_empty() { return cur }
+            cur = record.fields[0usize].ty
+            depth += 1usize
+            continue
+        }
+        if let mettle_types.store.records.LayoutKind.Transparent = record.layout.kind {
+            let first = if let mettle_types.store.records.AggregateKind.Enumeration = record.kind { 1usize } else { 0usize }
+            var found: mettle_types.TypeId? = none
+            var relevant = 0usize
+            for pos in first..record.fields.len() {
+                let fty = record.fields[pos].ty
+                if let present(fl) = mettle_types.store.layout.object_layout(types, fty), fl.size != 0u64 || fl.alignment != 1u64 {
+                    found = present(fty)
+                    relevant += 1usize
+                }
+            }
+            if relevant == 1usize, let present(inner) = found {
+                cur = inner
+                depth += 1usize
+                continue
+            }
+        }
+        return cur
+    }
+    cur
+}
+
+internal fn store_array_count(read program: Program, ty: DataType): usize? {
+    let DataType.Store(id) = ty else { return none }
+    let cur = unwrap_store_wrapper(program, id)
+    if let present((_, count)) = program.types.array_parts(cur) { present(count as usize) } else { none }
+}
+
+fn store_pointee_type(read program: Program, ty: DataType): DataType? {
+    if let present(st) = ty.stored_type() { return present(st) }
+    if let DataType.Pointer(pt) = ty { return present(pt.pointee.value_type()) }
+    if let DataType.Store(id) = ty {
+        let cur = unwrap_store_wrapper(program, id)
+        if let present((pointee, _)) = program.types.pointee_of(cur) {
+            return present(DataType.Store(pointee))
+        }
+    }
+    none
+}
+
+internal fn append_store_type(mut out: String, read program: Program, id: mettle_types.TypeId): Unit {
+    let types = read program.types
+    let cur = unwrap_store_wrapper(program, id)
+    if cur.same(mettle_types.TypeId.unit()) || cur.same(mettle_types.TypeId.never()) { out.push_str("{}"); return }
+    if cur.same(mettle_types.TypeId.bool()) { out.push_str("i1"); return }
+    if cur.same(mettle_types.TypeId.char()) { out.push_str("i32"); return }
+    if mettle_types.store.numeric.is_integer(cur) {
+        let bits = mettle_types.store.numeric.integer_width(cur)
         append_format(mut out, f"i{bits}")
         return
     }
-    if id.same(mettle_types.TypeId.f32()) { out.push_str("float"); return }
-    if id.same(mettle_types.TypeId.f64()) { out.push_str("double"); return }
-    if types.is_function_pointer(id) { out.push_str("ptr"); return }
-    if types.is_view(id) || types.is_pointer(id) {
-        match types.pointer_metadata(types.view(id).payload) {
+    if cur.same(mettle_types.TypeId.f32()) { out.push_str("float"); return }
+    if cur.same(mettle_types.TypeId.f64()) { out.push_str("double"); return }
+    if types.is_function_pointer(cur) { out.push_str("ptr"); return }
+    if types.is_view(cur) || types.is_pointer(cur) {
+        match types.pointer_metadata(types.view(cur).payload) {
             mettle_types.store.records.PointerMetadata.None => out.push_str("ptr"),
             mettle_types.store.records.PointerMetadata.ElementCount => out.push_str("{ ptr, i64 }"),
             mettle_types.store.records.PointerMetadata.Witness => out.push_str("{ ptr, ptr, ptr }"),
@@ -397,37 +495,98 @@ fn append_store_type(mut out: String, read program: Program, id: mettle_types.Ty
         }
         return
     }
-    if types.is_product(id) {
-        let record = types.product(id)
-        if let mettle_types.store.records.AggregateKind.Opaque = record.kind {
-            append_store_type(mut out, program, record.fields[0usize].ty)
-            return
-        }
-        if let mettle_types.store.records.AggregateKind.Array = record.kind,
-            !record.components.is_empty(), let present(count) = types.array_length(id) {
-            append_format(mut out, f"[{count} x ")
-            append_store_type(mut out, program, record.components[0usize])
-            out.push_str("]")
-            return
-        }
-    }
-    let present(stored) = mettle_types.store.layout.object_layout(types, id) else {
+    let present(stored) = mettle_types.store.layout.object_layout(types, cur) else {
         core.panic.panic("missing TypeStore layout in LLVM store type emission")
     }
     if stored.size == 0u64 { out.push_str("{}"); return }
-    let bytes = stored.size
-    append_format(mut out, f"[{bytes} x i8]")
+    if types.is_product(cur) {
+        let record = types.product(cur)
+        if let present(vec) = record.vector, vec.lanes > 0u32,
+            let present(el_layout) = mettle_types.store.layout.object_layout(types, vec.element),
+            el_layout.size * (vec.lanes as u64) == stored.size && (vec.alignment as u64) == stored.size {
+            let lanes = vec.lanes
+            append_format(mut out, f"<{lanes} x ")
+            append_store_type(mut out, program, vec.element)
+            out.push_str(">")
+            return
+        }
+        match record.kind {
+            mettle_types.store.records.AggregateKind.Ordering => {
+                out.push_str("i32")
+                return
+            },
+            mettle_types.store.records.AggregateKind.Array => {
+                if !record.components.is_empty(), let present(count) = types.array_length(cur) {
+                    append_format(mut out, f"[{count} x ")
+                    append_store_type(mut out, program, record.components[0usize])
+                    out.push_str("]")
+                    return
+                }
+            },
+            mettle_types.store.records.AggregateKind.Optional => {
+                if let present(payload) = types.optional_payload(cur) {
+                    out.push_str("{ i32, ")
+                    append_store_type(mut out, program, payload)
+                    out.push_str(" }")
+                    return
+                }
+            },
+            mettle_types.store.records.AggregateKind.Outcome => {
+                if let present((ok, err)) = types.outcome_parts(cur) {
+                    out.push_str("{ i32, ")
+                    append_store_type(mut out, program, ok)
+                    out.push_str(", ")
+                    append_store_type(mut out, program, err)
+                    out.push_str(" }")
+                    return
+                }
+            },
+            mettle_types.store.records.AggregateKind.Enumeration => {
+                if !record.variants.is_empty() && mettle_types.store.layout.fieldless_enumeration(types, cur),
+                    let present(tag_layout) = mettle_types.store.layout.object_layout(types, record.layout.tag),
+                    tag_layout.size == stored.size && tag_layout.alignment == stored.alignment {
+                    append_store_type(mut out, program, record.layout.tag)
+                    return
+                }
+            },
+            mettle_types.store.records.AggregateKind.Coroutine => {},
+            _ => {
+                let standard_layout = match record.layout.kind {
+                    mettle_types.store.records.LayoutKind.Native | mettle_types.store.records.LayoutKind.C => true,
+                    _ => false
+                }
+                if standard_layout && !record.layout.union_type && record.layout.packing == 0u64 &&
+                    record.layout.alignment == 0u64 && !stored.unaligned && stored.alignment <= 16u64 {
+                    out.push_str("{ ")
+                    for member in 0usize..record.fields.len() {
+                        if member != 0usize { out.push_str(", ") }
+                        append_store_type(mut out, program, record.fields[member].ty)
+                    }
+                    out.push_str(" }")
+                    return
+                }
+            }
+        }
+    }
+    let unit = if stored.alignment >= 16u64 && stored.size % 16u64 == 0u64 { 16u64 }
+        else if stored.alignment >= 8u64 && stored.size % 8u64 == 0u64 { 8u64 }
+        else if stored.alignment >= 4u64 && stored.size % 4u64 == 0u64 { 4u64 }
+        else if stored.alignment >= 2u64 && stored.size % 2u64 == 0u64 { 2u64 }
+        else { 1u64 }
+    let count = stored.size / unit
+    let bits = unit * 8u64
+    append_format(mut out, f"[{count} x i{bits}]")
 }
 
 fn append_result_type(mut out: String, read program: Program, result: DataType, error: DataType? = none): Unit {
     if let present(error) = error {
         out.push_str("{ i1, ")
-        if result.is_scalar(Scalar.Never) { out.push_str("{}") }
+        if is_never_type(result) { out.push_str("{}") }
         else { append_data_type(mut out, program, result) }
         out.push_str(", ")
         append_data_type(mut out, program, error)
         out.push_str(" }")
-    } else if result.is_scalar(Scalar.Unit) || result.is_scalar(Scalar.Never) { out.push_str("void") }
+    } else if is_unit_type(result) || is_never_type(result) { out.push_str("void") }
     else { append_data_type(mut out, program, result) }
 }
 
@@ -632,7 +791,7 @@ fn value_at(read block: Block, block_id: usize, base: usize, index: usize): Valu
                     slot = ext.a
                 }
                 else if ext.kind == 23u8 { return Value.Address(FunctionId(ext.mod_idx, ext.type_idx)) }
-                else if ext.kind == 6u8 || ext.kind == 7u8 || ext.kind == 17u8 || ext.kind == 19u8 || ext.kind == 24u8 || (ext.kind == 5u8 && ext.decode_type().is_scalar(Scalar.Unit)) { return Value.Unit }
+                else if ext.kind == 6u8 || ext.kind == 7u8 || ext.kind == 17u8 || ext.kind == 19u8 || ext.kind == 24u8 || (ext.kind == 5u8 && is_unit_type(ext.decode_type())) { return Value.Unit }
                 else { return Value.Register(base + instruction) }
             },
             Operation.Integer(_, number) => { return Value.Integer(number) },
@@ -641,7 +800,7 @@ fn value_at(read block: Block, block_id: usize, base: usize, index: usize): Valu
             Operation.NullPointer(_) => { return Value.NullPointer },
             Operation.Unit | Operation.ErasedDrop(_) | Operation.InlineAssembly(_) | Operation.StoreStorage(_, _) | Operation.InitOwned(_, _) | Operation.DropOwned(_) | Operation.SplitOwned(_, _, _) | Operation.StoreOptionalField(_, _, _, _) | Operation.DropOptionalField(_, _, _) | Operation.ReplaceOptionalCell(_, _, _) => { return Value.Unit },
             Operation.BlackBox(ty, _) => {
-                if ty.is_scalar(Scalar.Unit) { return Value.Unit }
+                if is_unit_type(ty) { return Value.Unit }
                 if let DataType.Array(_) = ty { return Value.Register(base + instruction) }
                 return Value.Boxed(base + instruction)
             },
@@ -680,9 +839,12 @@ fn is_llvm_ptr_type(read program: Program, value_type: DataType): bool {
     match value_type {
         DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) | DataType.ReadAtomicPointer(_) | DataType.ReadOptionalCell(_) | DataType.RawOptionalCell(_) | DataType.Callable(_) | DataType.Pointer(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) => true,
         DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => !is_byte_tail_product(program, id),
-        DataType.Store(id) => program.types.is_function_pointer(id) ||
-            ((program.types.is_view(id) || program.types.is_pointer(id)) &&
-                (if let mettle_types.store.records.PointerMetadata.None = program.types.pointer_metadata(program.types.view(id).payload) { true } else { false })),
+        DataType.Store(id) => {
+            let cur = unwrap_store_wrapper(program, id)
+            program.types.is_function_pointer(cur) ||
+                ((program.types.is_view(cur) || program.types.is_pointer(cur)) &&
+                    (if let mettle_types.store.records.PointerMetadata.None = program.types.pointer_metadata(program.types.view(cur).payload) { true } else { false }))
+        },
         _ => false
     }
 }
@@ -691,8 +853,11 @@ fn is_llvm_fat_ptr_type(read program: Program, value_type: DataType): bool {
     match value_type {
         DataType.StaticBytes | DataType.BorrowedBytes | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.BorrowedProducts(_) | DataType.StaticText | DataType.BorrowedText | DataType.NamedText(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) => true,
         DataType.Product(id) | DataType.RegionProduct(id, _) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => is_byte_tail_product(program, id),
-        DataType.Store(id) => (program.types.is_view(id) || program.types.is_pointer(id)) &&
-            (if let mettle_types.store.records.PointerMetadata.ElementCount = program.types.pointer_metadata(program.types.view(id).payload) { true } else { false }),
+        DataType.Store(id) => {
+            let cur = unwrap_store_wrapper(program, id)
+            (program.types.is_view(cur) || program.types.is_pointer(cur)) &&
+                (if let mettle_types.store.records.PointerMetadata.ElementCount = program.types.pointer_metadata(program.types.view(cur).payload) { true } else { false })
+        },
         _ => false
     }
 }
@@ -714,7 +879,7 @@ fn is_llvm_ptr_slot(read program: Program, read function: Function, read block: 
                     slot = ext.a
                 } else if ext.kind == 0u8 || ext.kind == 4u8 || ext.kind == 20u8 || ext.kind == 21u8 || ext.kind == 23u8 || ext.kind == 25u8 {
                     return true
-                } else if ext.kind == 5u8 {
+                } else if ext.kind == 5u8 || ext.kind == 51u8 {
                     return is_llvm_ptr_type(program, ext.decode_type())
                 } else { return false }
             },
@@ -727,7 +892,7 @@ fn is_llvm_ptr_slot(read program: Program, read function: Function, read block: 
             Operation.SliceIndex(_, _, _, element, writable) => {
                 return writable || element.is_read_place() || (if let DataType.RawOptionalCell(_) = element { true } else { false })
             },
-            Operation.ReadResultField(id, member) => { return product_field_type(program, id, member).scalar().is_none() },
+            Operation.ReadResultField(id, member) => { return data_scalar(product_field_type(program, id, member)).is_none() },
             Operation.LoadField(id, member, _) => {
                 let field_ty = product_field_type(program, id, member)
                 if let DataType.Array(_) = field_ty { return true }
@@ -799,12 +964,13 @@ fn is_llvm_fat_ptr_slot(read program: Program, read function: Function, read blo
 fn slot_is_i32(read block: Block, read parameters: List<DataType>, slot: usize): bool {
     let count = block.parameters.len()
     if slot < count {
-        return block.parameters[slot].is_scalar(Scalar.I32) || block.parameters[slot].is_scalar(Scalar.U32)
+        return if let present(sc) = data_scalar(block.parameters[slot]) { sc.is(Scalar.I32) || sc.is(Scalar.U32) } else { false }
     }
     let instruction = slot - count
     if instruction >= block.instructions.len() { return false }
     match read block.instructions[instruction].operation {
-        Operation.Parameter(p) => p < parameters.len() && (parameters[p].is_scalar(Scalar.I32) || parameters[p].is_scalar(Scalar.U32)),
+        Operation.Parameter(p) => p < parameters.len() &&
+            (if let present(sc) = data_scalar(parameters[p]) { sc.is(Scalar.I32) || sc.is(Scalar.U32) } else { false }),
         Operation.Arithmetic(_, sc, _, _) | Operation.WrappingSub(sc, _, _) | Operation.WrappingAdd(sc, _, _) | Operation.WrappingMul(sc, _, _) | Operation.RotateRight(sc, _, _) | Operation.Bitwise(_, sc, _, _) | Operation.Shift(_, sc, _, _, _) | Operation.Cast(_, sc, _) => sc.is(Scalar.I32) || sc.is(Scalar.U32),
         Operation.TrailingZeros(_, _) => true,
         _ => false
@@ -854,13 +1020,13 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                 } else if ext.kind == 4u8 {
                     if ext.a >= slot { core.panic.panic("non-decreasing Ext(4) base in slot_data_type") }
                     slot = ext.a
-                } else if ext.kind == 5u8 || ext.kind == 8u8 || ext.kind == 0u8 || ext.kind == 25u8 || ext.kind == 42u8 || ext.kind == 43u8 || ext.kind == 44u8 || ext.kind == 45u8 {
+                } else if ext.kind == 5u8 || ext.kind == 8u8 || ext.kind == 0u8 || ext.kind == 25u8 || ext.kind == 42u8 || ext.kind == 43u8 || ext.kind == 44u8 || ext.kind == 45u8 || ext.kind == 51u8 {
                     return ext.decode_type()
                 } else if ext.kind == 1u8 {
                     return DataType.Scalar(Scalar.Usize)
                 } else if ext.kind == 2u8 {
                     return DataType.Scalar(Scalar.Bool)
-                } else if ext.kind == 6u8 || ext.kind == 7u8 || ext.kind == 17u8 || ext.kind == 19u8 || ext.kind == 24u8 || ext.kind == 54u8 {
+                } else if ext.kind == 6u8 || ext.kind == 7u8 || ext.kind == 17u8 || ext.kind == 19u8 || ext.kind == 24u8 || ext.kind == 50u8 || ext.kind == 52u8 || ext.kind == 53u8 || ext.kind == 54u8 {
                     return DataType.Scalar(Scalar.Unit)
                 } else if ext.kind == 55u8 {
                     return DataType.Scalar(if ext.flags == 1u8 { Scalar.Unit } else { ext.scalar })
@@ -920,8 +1086,11 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
             Operation.Construct(id, _) | Operation.CallerLocation(id) | Operation.ByteParts(id, _) => { return DataType.Product(id) },
             Operation.ConstructStorage(id, _) => { return DataType.ProductPlace(id) },
             Operation.LocalStorage(ty, _) => {
-                let present(place) = ty.as_place() else { core.panic.panic("invalid LocalStorage type in slot_data_type") }
-                return place
+                if let present(place) = ty.as_place() { return place }
+                if let DataType.Store(sid) = ty {
+                    return DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Store(sid)))
+                }
+                core.panic.panic("invalid LocalStorage type in slot_data_type")
             },
             Operation.StaticAddress(id) => {
                 if id.index >= program.statics.len() { core.panic.panic("invalid static id in slot_data_type") }
@@ -933,7 +1102,11 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
             },
             Operation.ProjectStorage(id, member, _) => {
                 let fty = product_field_type(program, id, member)
-                return fty.as_place().or(fty)
+                if let present(p) = fty.as_place() { return p }
+                if let DataType.Store(sid) = fty {
+                    return DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Store(sid)))
+                }
+                return fty
             },
             Operation.ProjectOptionalField(payload_prod, _, _, _) => { return DataType.RawOptionalCell(payload_prod) },
             Operation.BorrowOptionalField(id, member, _) => {
@@ -993,7 +1166,7 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                     core.panic.panic("missing error type in CaptureCall slot_data_type")
                 }
                 let ok = if let present(p) = callee.result.effect_payload() { p }
-                    else if callee.result.is_scalar(Scalar.Never) { mettle_types.EffectPayload.Scalar(Scalar.Unit) }
+                    else if is_never_type(callee.result) { mettle_types.EffectPayload.Scalar(Scalar.Unit) }
                     else if callee.result.stored_type().is_present() {
                         mettle_types.EffectPayload.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Scalar(Scalar.U8)))
                     } else { mettle_types.EffectPayload.Text }
@@ -1081,15 +1254,18 @@ fn underlying_place_value(read program: Program, read function: Function, read b
     none
 }
 
-copy enum FatPtrConversion { Product(ProductId, usize), ArrayPtr(usize), ArrayValue(ScalarArray) }
+copy enum FatPtrConversion { Product(ProductId, usize), ArrayPtr(usize), ArrayValue(DataType, usize) }
 
 fn needs_place_deref(read program: Program, read function: Function, read block: Block, expected: DataType, slot: usize): bool {
-    if expected.is_scalar(Scalar.Unit) || expected.is_scalar(Scalar.Never) { return false }
+    if is_unit_type(expected) || is_never_type(expected) { return false }
     if is_llvm_ptr_type(program, expected) { return false }
     if is_llvm_fat_ptr_type(program, expected) {
-        match slot_data_type(program, function, block, slot) {
+        let actual = slot_data_type(program, function, block, slot)
+        match actual {
             DataType.Array(_) | DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) => { return false },
-            _ => {}
+            _ => {
+                if store_array_count(program, actual).is_present() { return false }
+            }
         }
     }
     is_llvm_ptr_slot(program, function, block, slot)
@@ -1102,15 +1278,15 @@ fn needs_place_spill(read program: Program, read function: Function, read block:
 fn check_product_to_fat_ptr(read program: Program, read function: Function, read block: Block, expected: DataType, slot: usize, span: Span): FatPtrConversion? throws EmitError {
     if !is_llvm_fat_ptr_type(program, expected) { return none }
     let actual = slot_data_type(program, function, block, slot)
-    let arr_opt: ScalarArray? = match actual {
-        DataType.Array(arr) => present(arr),
-        DataType.ArrayPlace(arr) => present(arr),
-        DataType.ReadArrayPlace(arr) => present(arr),
-        _ => none
+    let arr_opt: (DataType, usize)? = match actual {
+        DataType.Array(arr) => present((DataType.Array(arr), arr.count)),
+        DataType.ArrayPlace(arr) => present((DataType.Array(arr), arr.count)),
+        DataType.ReadArrayPlace(arr) => present((DataType.Array(arr), arr.count)),
+        _ => if let present(count) = store_array_count(program, actual) { present((actual, count)) } else { none }
     }
-    if let present(arr) = arr_opt {
-        if is_llvm_ptr_slot(program, function, block, slot) { return present(FatPtrConversion.ArrayPtr(arr.count)) }
-        return present(FatPtrConversion.ArrayValue(arr))
+    if let present((arr_ty, count)) = arr_opt {
+        if is_llvm_ptr_slot(program, function, block, slot) { return present(FatPtrConversion.ArrayPtr(count)) }
+        return present(FatPtrConversion.ArrayValue(arr_ty, count))
     }
     if is_llvm_fat_ptr_slot(program, function, block, slot) || is_llvm_ptr_slot(program, function, block, slot) { return none }
     let root_pid = match actual {
@@ -1127,7 +1303,7 @@ fn check_product_to_fat_ptr(read program: Program, read function: Function, read
             if is_llvm_fat_ptr_type(program, item.fields[m]) { return present(FatPtrConversion.Product(root_pid, depth * 1024usize + m + 1usize)) }
         }
         if item.fields.len() >= 2usize && is_llvm_ptr_type(program, item.fields[0usize]) &&
-            item.fields[1usize].is_scalar(Scalar.Usize) {
+            (if let present(sc) = data_scalar(item.fields[1usize]) { sc.is(Scalar.Usize) } else { false }) {
             return present(FatPtrConversion.Product(root_pid, depth * 1024usize))
         }
         if item.fields.len() == 1usize {
@@ -1184,12 +1360,11 @@ fn append_product_to_fat_ptr(mut out: String, read program: Program, conv: FatPt
             append_value(mut out, value)
             append_format(mut out, f", 0\n  %{tag} = insertvalue {{ ptr, i64 }} %{tag}.0, i64 {count}, 1\n")
         },
-        FatPtrConversion.ArrayValue(arr) => {
-            let count = arr.count
+        FatPtrConversion.ArrayValue(arr_ty, count) => {
             append_format(mut out, f"  %{tag}.arr = alloca ")
-            append_data_type(mut out, program, DataType.Array(arr))
+            append_data_type(mut out, program, arr_ty)
             out.push_str("\n  store ")
-            append_data_type(mut out, program, DataType.Array(arr))
+            append_data_type(mut out, program, arr_ty)
             out.push_str(" ")
             append_value(mut out, value)
             append_format(mut out, f", ptr %{tag}.arr\n  %{tag}.0 = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{tag}.arr, 0\n  %{tag} = insertvalue {{ ptr, i64 }} %{tag}.0, i64 {count}, 1\n")
@@ -1200,7 +1375,7 @@ fn append_product_to_fat_ptr(mut out: String, read program: Program, conv: FatPt
 fn storage_type(read program: Program, read function: Function, read block: Block, index: usize): DataType {
     let count = block.parameters.len()
     if index < count {
-        let present(ty) = block.parameters[index].stored_type() else {
+        let present(ty) = store_pointee_type(program, block.parameters[index]) else {
             core.panic.panic("non-place block parameter in storage_type")
         }
         return ty
@@ -1223,20 +1398,20 @@ fn storage_type(read program: Program, read function: Function, read block: Bloc
         Operation.ReadResultField(id, member) => product_field_type(program, id, member),
         Operation.Parameter(parameter) => {
             if parameter >= function.parameters.len() { core.panic.panic("out-of-range parameter in storage_type") }
-            let present(st) = function.parameters[parameter].stored_type() else {
+            let present(st) = store_pointee_type(program, function.parameters[parameter]) else {
                 core.panic.panic("non-place parameter in storage_type")
             }
             st
         },
         Operation.BlackBox(ty, _) => {
-            let present(st) = ty.stored_type() else { core.panic.panic("non-place BlackBox in storage_type") }
+            let present(st) = store_pointee_type(program, ty) else { core.panic.panic("non-place BlackBox in storage_type") }
             st
         },
         Operation.Call(target, _) | Operation.CallWithArrays(target, _, _) => {
             let present(callee) = lookup_function(program, target) else {
                 core.panic.panic("missing callee in storage_type")
             }
-            let present(st) = callee.result.stored_type() else {
+            let present(st) = store_pointee_type(program, callee.result) else {
                 core.panic.panic("non-place call result in storage_type")
             }
             st
@@ -1255,10 +1430,7 @@ fn storage_type(read program: Program, read function: Function, read block: Bloc
         Operation.SliceIndex(_, _, _, element, true) => element,
         Operation.Ext(ext) => {
             let dt = ext.decode_type()
-            if let present(st) = dt.stored_type() { st }
-            else if let DataType.Pointer(pt) = dt {
-                pt.pointee.value_type()
-            } else { dt }
+            if let present(st) = store_pointee_type(program, dt) { st } else { dt }
         },
         _ => core.panic.panic("unsupported storage operation in storage_type")
     }
@@ -1284,7 +1456,7 @@ fn append_native_parameters(mut out: String, read program: Program, read functio
     }
     for index in 0usize..function.parameters.len() {
         let parameter = function.parameters[index]
-        if parameter.is_scalar(Scalar.Unit) { continue }
+        if is_unit_type(parameter) { continue }
         if !first { out.push_str(", ") }
         first = false
         if foreign { append_c_parameter(mut out, program, parameter) }
@@ -1312,7 +1484,8 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
     mut cttz_widths: Set<u32>, mut rotate_widths: Set<u32>, mut float_casts: Set<(u32, u32)>, mut identities: Set<(usize, usize, usize)>, mut repeat_types: Set<u32>,
     mut array_copy: bool, mut atomic_load: bool, mut atomic_compare_exchange: bool,
     mut cell_replacements: Set<(usize, usize)>, mut opt_drops: Set<(u8, usize, usize)>,
-    mut outcome_drop_keys: Set<(usize, usize, usize, usize, usize, usize)>, mut outcome_drops: List<mettle_types.OutcomeType>): (bool, bool, bool) throws EmitError {
+    mut outcome_drop_keys: Set<(usize, usize, usize, usize, usize, usize)>, mut outcome_drops: List<mettle_types.OutcomeType>,
+    mut store_drop_seen: Set<u32>, mut store_drops: List<mettle_types.TypeId>): (bool, bool, bool) throws EmitError {
     var storage = List<(usize, DataType)>()
     // Enums whose payloads pass through memory in this function; each gets one scratch slot.
     var enum_slots = List<EnumId>()
@@ -1320,6 +1493,9 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
     var array_storage = List<(usize, usize, usize, ProductId)>()
     var slice_storage = List<(usize, usize, mettle_types.SliceElement)>()
     var uses_overflow = false
+    for root in 0usize..function.owned.len() {
+        collect_store_drops(program, function.owned[root].value_type, mut store_drop_seen, mut store_drops)
+    }
     let (blocks, arithmetic_panic, bounds_panic) = plan_blocks(function, checks)
     for block_id in 0usize..function.blocks.len() {
         if !blocks[block_id].reachable { continue }
@@ -1346,8 +1522,14 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                         DataType.ReadProductPlace(p) | DataType.ProductPlace(p) => DataType.Product(p),
                         DataType.ReadScalarPlace(s) | DataType.ScalarPlace(s) => DataType.Scalar(s),
                         DataType.ReadEnumPlace(e) => DataType.Enumeration(e),
+                        DataType.Store(sid) => {
+                            let cur = unwrap_store_wrapper(program, sid)
+                            if let present((pointee, _)) = program.types.pointee_of(cur) { DataType.Store(pointee) }
+                            else { DataType.Store(sid) }
+                        },
                         _ => { throw EmitError.InvalidIr(instructions[offset].span) }
                     }
+                    collect_store_drops(program, payload, mut store_drop_seen, mut store_drops)
                     var cache = Map<(usize, usize, usize), (u64, u64)>()
                     let (size, alignment) = data_layout(program, payload, mut cache)
                     var tag = new()
@@ -1482,10 +1664,12 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                         }
                     } else if ext.kind == 19u8 {
                         let target_ty = ext.decode_type()
+                        collect_store_drops(program, target_ty, mut store_drop_seen, mut store_drops)
                         if let DataType.Optional(payload) = target_ty, mettle_ir.is_owned(program, payload.value_type()) {
                             match payload {
                                 mettle_types.CopyPayload.Product(pid) => { let _ = opt_drops.insert((0u8, pid.module_index, pid.index)) },
                                 mettle_types.CopyPayload.Enumeration(eid) => { let _ = opt_drops.insert((1u8, eid.module_index, eid.index)) },
+                                mettle_types.CopyPayload.Store(tid) => { let _ = opt_drops.insert((2u8, 0usize, tid.index as usize)) },
                                 _ => {}
                             }
                         } else if let DataType.Outcome(outcome) = target_ty, mettle_ir.is_owned(program, target_ty) {
@@ -1494,6 +1678,7 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                                     match payload {
                                         mettle_types.CopyPayload.Product(pid) => { let _ = opt_drops.insert((0u8, pid.module_index, pid.index)) },
                                         mettle_types.CopyPayload.Enumeration(eid) => { let _ = opt_drops.insert((1u8, eid.module_index, eid.index)) },
+                                        mettle_types.CopyPayload.Store(tid) => { let _ = opt_drops.insert((2u8, 0usize, tid.index as usize)) },
                                         _ => {}
                                     }
                                 }
@@ -1505,9 +1690,10 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                             }
                         }
                     } else if ext.kind == 42u8 {
-                        if let DataType.Scalar(src_sc) = slot_data_type(program, function, block, ext.a),
+                        if let present(src_sc) = data_scalar(slot_data_type(program, function, block, ext.a)),
                             src_sc.is_float(),
-                            let DataType.Optional(mettle_types.CopyPayload.Scalar(dst_sc)) = ext.decode_type() {
+                            let DataType.Optional(dst_payload) = ext.decode_type(),
+                            let present(dst_sc) = data_scalar(dst_payload.value_type()) {
                             let from = llvm_type(src_sc)
                             let src = llvm_float_name(src_sc)
                             let trunc_key = if src_sc.is(Scalar.F32) { 30001u32 } else { 30002u32 }
@@ -1529,7 +1715,7 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                             append_format(mut out, f"declare {ty} @llvm.fma.{name}({ty}, {ty}, {ty})\n")
                         }
                     } else if ext.kind == 44u8 {
-                        if let DataType.Scalar(sc) = slot_data_type(program, function, block, ext.a), sc.is_float() {
+                        if let present(sc) = data_scalar(slot_data_type(program, function, block, ext.a)), sc.is_float() {
                             let is_f32 = sc.is(Scalar.F32)
                             let ty = llvm_type(sc)
                             let fname = llvm_float_name(sc)
@@ -1606,7 +1792,7 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                             }
                         }
                     } else if ext.kind == 45u8 {
-                        if ext.flags == 0u8, let DataType.Scalar(sc) = ext.decode_type() {
+                        if ext.flags == 0u8, let present(sc) = data_scalar(ext.decode_type()) {
                             let width = if sc.is_float() { sc.float_width() } else { sc.integer_width() }
                             if width > 8u32 && rotate_widths.insert(4000u32 + width) {
                                 let ity = if width == 16u32 { "i16" } else if width == 32u32 { "i32" } else if width == 64u32 { "i64" } else { "i128" }
@@ -1640,7 +1826,7 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
         out.push_str("ptr %frame")
     }
     out.push_str(") uwtable")
-    if function.result.is_scalar(Scalar.Never) && function.error.is_none() { out.push_str(" noreturn") }
+    if is_never_type(function.result) && function.error.is_none() { out.push_str(" noreturn") }
     match function.inline_hint {
         InlineHint.Default => (),
         InlineHint.Hint => out.push_str(" inlinehint"),
@@ -2045,6 +2231,8 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
     var opt_drops = Set<(u8, usize, usize)>()
     var outcome_drop_keys = Set<(usize, usize, usize, usize, usize, usize)>()
     var outcome_drops = List<mettle_types.OutcomeType>()
+    var store_drop_seen = Set<u32>()
+    var store_drops = List<mettle_types.TypeId>()
     for index in 0usize..program.static_arrays.len() {
         append_array_global(mut out, index, program.static_arrays[index])
     }
@@ -2160,7 +2348,7 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
                 append_format(mut out, f" @mettle.{module_index}.{index}(")
                 let _ = append_native_parameters(mut out, program, function, true)
                 out.push_str(") uwtable {\nentry:\n")
-                let is_void = function.result.is_scalar(Scalar.Unit) || function.result.is_scalar(Scalar.Never)
+                let is_void = is_unit_type(function.result) || is_never_type(function.result)
                 if is_void { out.push_str("  call void ") }
                 else {
                     out.push_str("  %r = call ")
@@ -2195,7 +2383,8 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
             has_frame = has_frame || !function.owned.is_empty()
             let (panics, overflow_ops, aborts) = try append_function(mut out, program, FunctionId(module_index, index),
                 function, checks, mut callers, mut cttz_widths, mut rotate_widths, mut float_casts, mut identities, mut repeat_types, mut array_copy,
-                mut atomic_load, mut atomic_compare_exchange, mut cell_replacements, mut opt_drops, mut outcome_drop_keys, mut outcome_drops)
+                mut atomic_load, mut atomic_compare_exchange, mut cell_replacements, mut opt_drops, mut outcome_drop_keys, mut outcome_drops,
+                mut store_drop_seen, mut store_drops)
             can_panic = can_panic || panics
             has_overflow = has_overflow || overflow_ops
             can_abort = can_abort || aborts
@@ -2207,6 +2396,9 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
             let id = ProductId(owner, index)
             if let present(item) = nominal_product(program, id), !item.copyable && !item.byte_tail {
                 has_drop_glue = true
+                for field in item.fields.as_slice() {
+                    collect_store_drops(program, field, mut store_drop_seen, mut store_drops)
+                }
                 append_product_drop(mut out, program, id, item)
                 if cell_replacements.contains((owner, index)) { append_cell_replace(mut out, program, id) }
                 if opt_drops.contains((0u8, owner, index)) {
@@ -2222,6 +2414,11 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
         for index in 0usize..enumerations.len() {
             if let present(item) = enumerations[index].as_view(), !item.copyable {
                 has_drop_glue = true
+                for variant in item.variants.as_slice() {
+                    for field in variant.types.as_slice() {
+                        collect_store_drops(program, field, mut store_drop_seen, mut store_drops)
+                    }
+                }
                 let eid = EnumId(owner, index)
                 try append_enum_drop(mut out, program, eid)
                 if opt_drops.contains((1u8, owner, index)) {
@@ -2235,6 +2432,16 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
     for outcome in outcome_drops.as_slice() {
         has_drop_glue = true
         append_outcome_drop_helper(mut out, program, outcome)
+    }
+    for tid in store_drops.as_slice() {
+        has_drop_glue = true
+        try append_store_drop(mut out, program, tid)
+        if opt_drops.contains((2u8, 0usize, tid.index as usize)) {
+            let idx = tid.index
+            append_format(mut out, f"define internal void @mettle.drop.opt.store.0.{idx}(ptr %object, i32 %unwinding) uwtable {{\nentry:\n")
+            append_optional_drop(mut out, program, mettle_types.CopyPayload.Store(tid), 0usize)
+            out.push_str("done:\n  ret void\n}\n\n")
+        }
     }
     if has_drop_glue { out.push_str("declare void @mettle_rt_cleanup(ptr, ptr, i32)\n") }
     if !cell_replacements.is_empty() { out.push_str("declare void @mettle_rt_replace(ptr, ptr, ptr)\n") }

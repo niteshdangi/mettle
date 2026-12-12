@@ -631,6 +631,57 @@ extend TypeStore {
     pub fn is_callable_entry(ty: TypeId): bool { self.entry_is(ty, EntryKind.Callable) }
     pub fn is_parameter_entry(ty: TypeId): bool { self.entry_is(ty, EntryKind.Parameter) }
 
+    pub fn is_optional(ty: TypeId): bool {
+        if !self.is_product(ty) { return false }
+        if let AggregateKind.Optional = self.product(ty).kind { true } else { false }
+    }
+
+    pub fn optional_payload(ty: TypeId): TypeId? {
+        if !self.is_optional(ty) { return none }
+        let comps = read self.product(ty).components
+        if comps.is_empty() { none } else { present(comps[0usize]) }
+    }
+
+    pub fn is_outcome(ty: TypeId): bool {
+        if !self.is_product(ty) { return false }
+        if let AggregateKind.Outcome = self.product(ty).kind { true } else { false }
+    }
+
+    pub fn outcome_parts(ty: TypeId): (TypeId, TypeId)? {
+        if !self.is_outcome(ty) { return none }
+        let comps = read self.product(ty).components
+        if comps.len() < 2usize { none } else { present((comps[0usize], comps[1usize])) }
+    }
+
+    pub fn is_array(ty: TypeId): bool {
+        if !self.is_product(ty) { return false }
+        if let AggregateKind.Array = self.product(ty).kind { true } else { false }
+    }
+
+    pub fn array_parts(ty: TypeId): (TypeId, u64)? {
+        if !self.is_array(ty) { return none }
+        let rec = self.product(ty)
+        if rec.components.is_empty() { return none }
+        let present(count) = self.array_length(ty) else { return none }
+        present((rec.components[0usize], count))
+    }
+
+    pub fn is_tuple(ty: TypeId): bool {
+        if !self.is_product(ty) { return false }
+        if let AggregateKind.Tuple = self.product(ty).kind { true } else { false }
+    }
+
+    pub fn slice_element(ty: TypeId): TypeId? {
+        if !self.is_slice(ty) { return none }
+        present(self.slice(ty).element)
+    }
+
+    pub fn pointee_of(ty: TypeId): (TypeId, ParameterMode)? {
+        if !self.is_view(ty) && !self.is_pointer(ty) { return none }
+        let v = self.view(ty)
+        present((v.payload, v.mode))
+    }
+
     pub mut fn pointer_type(payload: TypeId, mode: ParameterMode): TypeId {
         self.sync_lookup()
         if let present(existing) = self.lookup.pointers.get((payload.index, mode.ordinal())) {

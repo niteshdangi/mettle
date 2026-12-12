@@ -305,11 +305,21 @@ fn annotate_node(read sources: List<SourceModule>, read declarations: List<Decla
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
     if is_type_node(item.kind) {
-        if registry.annotations[owner].contains_key(item.span.begin) { return }
-        match capture resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, item) {
-            success(ty) => { let _ = registry.annotations[owner].insert(item.span.begin, ty) },
-            // A type the store cannot name yet keeps its legacy resolution path.
-            failure(_) => {}
+        if !registry.annotations[owner].contains_key(item.span.begin) {
+            match capture resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, item) {
+                success(ty) => {
+                    if !ty.is_unknown() && registry.store.type_parameters(ty).is_empty() &&
+                        mettle_types.store.layout.object_layout(registry.store, ty).is_present() {
+                        let _ = registry.annotations[owner].insert(item.span.begin, ty)
+                    }
+                },
+                // A type the store cannot name yet keeps its legacy resolution path.
+                failure(_) => {}
+            }
+        }
+        for position in item.children.begin..item.children.end {
+            let part = node(parsed, parsed.children[position as usize])
+            try annotate_node(sources, declarations, mounts, libraries, mut registry, owner, mut scope, part)
         }
         return
     }
@@ -494,6 +504,13 @@ pub fn resolve_type(read sources: List<SourceModule>, read declarations: List<De
         NodeKind.TypeArray => {
             let element = try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, node(parsed, child(parsed, item, 0u32)))
             let length = node(parsed, child(parsed, item, 1u32))
+            if length.kind.is(NodeKind.Name) {
+                let text = read bytes[length.span.begin as usize..length.span.end as usize]
+                if let present(param) = scope.find(text) {
+                    return registry.store.array_type(element, param)
+                }
+                throw unsupported(length.span)
+            }
             if !length.kind.is(NodeKind.Integer) { throw unsupported(length.span) }
             let text = read bytes[length.span.begin as usize..length.span.end as usize]
             var value = 0i64
@@ -759,6 +776,8 @@ pub fn pointee_type(read sources: List<SourceModule>, read declarations: List<De
             let view = registry.store.view_type(erased, ParameterMode.Read)
             present(optional_of(mut registry, view))
         },
+        Pointee.Store(id) => present(id),
+        Pointee.OptionalStore(id) => present(optional_of(mut registry, id)),
         Pointee.OptionalCallable(_) => none
     }
 }
@@ -811,6 +830,7 @@ pub fn identity_type(read sources: List<SourceModule>, read declarations: List<D
             present(registry.store.pointer_type(payload, mode))
         },
         TypeIdentity.ErasedView(shape) => erased_shape_type(sources, declarations, mut registry, shape),
+        TypeIdentity.Store(id) => present(id),
         TypeIdentity.Erased => none
     }
 }
@@ -905,6 +925,7 @@ pub fn link_tuples(read sources: List<SourceModule>, read declarations: List<Dec
                         FieldType.Optional(payload) => {
                             pointee_type(sources, declarations, libraries, mut registry, Pointee.from_optional(payload))
                         },
+                        FieldType.Store(id) => present(id),
                         _ => present(TypeId.unknown())
                     }
                     if let present(ty) = element { elements.push(ty) } else { complete = false }
@@ -915,5 +936,18 @@ pub fn link_tuples(read sources: List<SourceModule>, read declarations: List<Dec
                 changed = true
             }
         }
+    }
+}
+
+// Links tuples and generic product/enum instances together to fixpoint so nested tuples-of-instances
+// and instances-of-tuples both receive store identities.
+pub fn link_all(read sources: List<SourceModule>, read declarations: List<Declarations>, read libraries: Map<List<u8>, usize>,
+    mut registry: TypeRegistry) {
+    loop {
+        let before = registry.products.len() + registry.enumerations.len()
+        link_tuples(sources, declarations, libraries, mut registry)
+        link_instances(sources, declarations, libraries, mut registry)
+        let after = registry.products.len() + registry.enumerations.len()
+        if after == before { break }
     }
 }

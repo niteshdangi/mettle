@@ -44,6 +44,7 @@ extend ExtOp {
                     mettle_types.Pointee.Product(p) => (4u8 + acc, Scalar.Unit, p.module_index, p.index),
                     mettle_types.Pointee.Enumeration(e) => (5u8 + acc, Scalar.Unit, e.module_index, e.index),
                     mettle_types.Pointee.Array(a) => (66u8 + acc, a.element, 0usize, a.count),
+                    mettle_types.Pointee.Store(id) => (if acc == 0u8 { 83u8 } else { 84u8 }, Scalar.Unit, 0usize, id.index as usize),
                     other => {
                         let payload = other.optional_payload().or_panic()
                         let base = if acc == 0u8 { 50u8 } else { 56u8 }
@@ -55,7 +56,8 @@ extend ExtOp {
                             CopyPayload.ReadEnumeration(e) => (64u8 + acc, Scalar.Unit, e.module_index, e.index),
                             CopyPayload.Text => (base + 4u8, Scalar.Unit, 0usize, 0usize),
                             CopyPayload.Callable(id) => (base + 5u8, Scalar.Unit, 0usize, id),
-                            CopyPayload.Erased(shape) => (if acc == 0u8 { 80u8 } else { 81u8 }, Scalar.Unit, 0usize, shape)
+                            CopyPayload.Erased(shape) => (if acc == 0u8 { 80u8 } else { 81u8 }, Scalar.Unit, 0usize, shape),
+                            CopyPayload.Store(id) => (if acc == 0u8 { 85u8 } else { 86u8 }, Scalar.Unit, 0usize, id.index as usize)
                         }
                     }
                 }
@@ -97,6 +99,9 @@ extend ExtOp {
             DataType.Store(id) => (82u8, Scalar.Unit, 0usize, id.index as usize),
             DataType.Optional(CopyPayload.Erased(shape)) => (78u8, Scalar.Unit, 0usize, shape),
             DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Erased(shape)), _) => (79u8, Scalar.Unit, 0usize, shape),
+            DataType.Optional(CopyPayload.Store(id)) => (87u8, Scalar.Unit, 0usize, id.index as usize),
+            DataType.TrackedSlice(SliceElement.Store(id), _) => (88u8, Scalar.Unit, 0usize, id.index as usize),
+            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Store(id)), _) => (89u8, Scalar.Unit, 0usize, id.index as usize),
             DataType.RegionProduct(p, _) => (30u8, Scalar.Unit, p.module_index, p.index),
             DataType.Callable(c) => (31u8, Scalar.Unit, 0usize, c),
             DataType.ReadOptionalCell(p) => (32u8, Scalar.Unit, p.module_index, p.index),
@@ -193,6 +198,13 @@ extend ExtOp {
             80u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.OptionalErased(self.type_idx))),
             81u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.OptionalErased(self.type_idx))),
             82u8 => DataType.Store(mettle_types.TypeId(self.type_idx as u32)),
+            83u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Store(mettle_types.TypeId(self.type_idx as u32)))),
+            84u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Store(mettle_types.TypeId(self.type_idx as u32)))),
+            85u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.OptionalStore(mettle_types.TypeId(self.type_idx as u32)))),
+            86u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.OptionalStore(mettle_types.TypeId(self.type_idx as u32)))),
+            87u8 => DataType.Optional(CopyPayload.Store(mettle_types.TypeId(self.type_idx as u32))),
+            88u8 => DataType.TrackedSlice(SliceElement.Store(mettle_types.TypeId(self.type_idx as u32)), SliceBacking.Anonymous),
+            89u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Store(mettle_types.TypeId(self.type_idx as u32))), SliceBacking.Anonymous),
             _ => DataType.Scalar(Scalar.Unit)
         }
     }

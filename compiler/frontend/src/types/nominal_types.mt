@@ -152,13 +152,30 @@ internal fn product_pointee(read sources: List<SourceModule>, read declarations:
             Pointee.Scalar(s) => Pointee.OptionalScalar(s),
             Pointee.Product(p) => Pointee.OptionalProduct(p),
             Pointee.Enumeration(e) => Pointee.OptionalEnumeration(e),
-            _ => throw unsupported(annotation.span)
+            Pointee.Store(tid) => Pointee.OptionalStore(tid),
+            _ => {
+                if let present(tid) = declarations[from].typed_annotations.get(annotation.span.begin) {
+                    return Pointee.Store(*tid)
+                }
+                throw unsupported(annotation.span)
+            }
         }
     }
     if annotation.kind.is(NodeKind.TypeArray) {
+        if let success(arr) = capture scalar_array_annotation(bytes, parsed, annotation) {
+            return Pointee.Array(arr)
+        }
+        if let present(tid) = declarations[from].typed_annotations.get(annotation.span.begin) {
+            return Pointee.Store(*tid)
+        }
         return Pointee.Array(try scalar_array_annotation(bytes, parsed, annotation))
     }
-    if !annotation.kind.is(NodeKind.TypeName) { throw unsupported(annotation.span) }
+    if !annotation.kind.is(NodeKind.TypeName) {
+        if let present(tid) = declarations[from].typed_annotations.get(annotation.span.begin) {
+            return Pointee.Store(*tid)
+        }
+        throw unsupported(annotation.span)
+    }
     let end = annotation.children.end - 1u32
     if end == annotation.children.begin {
         let spelling = read bytes[annotation.span.begin as usize..annotation.span.end as usize]
@@ -280,7 +297,13 @@ internal fn field_effect_payload(read sources: List<SourceModule>, read declarat
             Pointee.Scalar(scalar) => EffectPayload.OptionalScalar(scalar),
             Pointee.Product(target) => EffectPayload.OptionalProduct(target),
             Pointee.Enumeration(target) => EffectPayload.OptionalEnumeration(target),
-            _ => { throw unsupported(inner.span) }
+            Pointee.Store(tid) => EffectPayload.OptionalStore(tid),
+            _ => {
+                if let present(tid) = declarations[from].typed_annotations.get(inner.span.begin) {
+                    return EffectPayload.OptionalStore(*tid)
+                }
+                throw unsupported(inner.span)
+            }
         }
     }
     match try product_pointee(sources, declarations, mounts, libraries, from, self_type, annotation) {
@@ -288,6 +311,7 @@ internal fn field_effect_payload(read sources: List<SourceModule>, read declarat
         Pointee.Scalar(scalar) => EffectPayload.Scalar(scalar),
         Pointee.Product(target) => EffectPayload.Product(target),
         Pointee.Enumeration(target) => EffectPayload.Enumeration(target),
+        Pointee.Store(tid) => EffectPayload.Store(tid),
         other => other.optional_payload().or_panic().as_effect(true)
     }
 }
@@ -342,6 +366,12 @@ internal fn product_field_type(read sources: List<SourceModule>, read declaratio
         return FieldType.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8))
     }
     if annotation.kind.is(NodeKind.TypeArray) {
+        if let success(arr) = capture scalar_array_annotation(bytes, parsed, annotation) {
+            return FieldType.Array(arr)
+        }
+        if let present(tid) = declarations[from].typed_annotations.get(annotation.span.begin) {
+            return FieldType.Store(*tid)
+        }
         return FieldType.Array(try scalar_array_annotation(bytes, parsed, annotation))
     }
     if annotation.kind.is(NodeKind.TypeCallable) {
@@ -402,7 +432,13 @@ internal fn product_field_type(read sources: List<SourceModule>, read declaratio
                 if owner_copy && !header.copyable { throw CheckError(CheckPhase.Type, inner.span, "Optional field payload is not Copy") }
                 mettle_types.CopyPayload.Enumeration(target)
             },
-            _ => { throw unsupported(inner.span) }
+            Pointee.Store(tid) => mettle_types.CopyPayload.Store(tid),
+            _ => {
+                if let present(tid) = declarations[from].typed_annotations.get(annotation.span.begin) {
+                    return FieldType.Store(*tid)
+                }
+                throw unsupported(inner.span)
+            }
         }
         return FieldType.Optional(payload)
     }
@@ -499,6 +535,7 @@ internal fn product_field_type(read sources: List<SourceModule>, read declaratio
             Pointee.Scalar(scalar) => FieldType.Scalar(scalar),
             Pointee.Product(target) => FieldType.Product(target),
             Pointee.Enumeration(target) => FieldType.Enumeration(target),
+            Pointee.Store(tid) => FieldType.Store(tid),
             other => FieldType.Optional(other.optional_payload().or_panic())
         }
     }
@@ -515,6 +552,12 @@ internal fn product_field_type(read sources: List<SourceModule>, read declaratio
         return FieldType.ThinPointer(access, Pointee.Scalar(Scalar.Usize))
     }
     if pointee.kind.is(NodeKind.TypeArray) {
+        if let success(arr) = capture scalar_array_annotation(bytes, parsed, pointee) {
+            return FieldType.ThinPointer(access, Pointee.Array(arr))
+        }
+        if let present(tid) = declarations[from].typed_annotations.get(pointee.span.begin) {
+            return FieldType.ThinPointer(access, Pointee.Store(*tid))
+        }
         return FieldType.ThinPointer(access, Pointee.Array(try scalar_array_annotation(bytes, parsed, pointee)))
     }
     if pointee.kind.is(NodeKind.TypeName),
@@ -833,7 +876,12 @@ internal fn signature_type(read sources: List<SourceModule>, read declarations: 
             }
             return DataType.ByteSlicePointer(PointerAccess.Read)
         }
-        if syntax.kind.is(NodeKind.TypeOptional) || syntax.kind.is(NodeKind.TypeOutcome) { throw unsupported(annotation.span) }
+        if syntax.kind.is(NodeKind.TypeOptional) || syntax.kind.is(NodeKind.TypeOutcome) {
+            if let present(tid) = declarations[module_index].typed_annotations.get(annotation.span.begin) {
+                return DataType.Store(*tid)
+            }
+            throw unsupported(annotation.span)
+        }
         let inner = try signature_type(sources, declarations, layouts, mounts, libraries, module_index, syntax, true, false, false, allow_owned)
         if let present(payload) = inner.copy_payload() { return DataType.Optional(payload) }
         return DataType.ByteSlicePointer(PointerAccess.Read)
@@ -845,6 +893,9 @@ internal fn signature_type(read sources: List<SourceModule>, read declarations: 
         let ok_syntax = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
         let err_syntax = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
         if ok_syntax.kind.is(NodeKind.TypeOutcome) || err_syntax.kind.is(NodeKind.TypeOutcome) {
+            if let present(tid) = declarations[module_index].typed_annotations.get(annotation.span.begin) {
+                return DataType.Store(*tid)
+            }
             throw unsupported(annotation.span)
         }
         let ok = try signature_type(sources, declarations, layouts, mounts, libraries, module_index, ok_syntax, true, false, false, allow_owned)
@@ -965,6 +1016,12 @@ internal fn signature_type(read sources: List<SourceModule>, read declarations: 
             return DataType.Pointer(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8)))
         }
         if pointee.kind.is(NodeKind.TypeArray) {
+            if let success(arr) = capture scalar_array_annotation(bytes, source.syntax, pointee) {
+                return DataType.Pointer(mettle_types.ThinPointer(access, Pointee.Array(arr)))
+            }
+            if let present(tid) = declarations[module_index].typed_annotations.get(pointee.span.begin) {
+                return DataType.Pointer(mettle_types.ThinPointer(access, Pointee.Store(*tid)))
+            }
             return DataType.Pointer(mettle_types.ThinPointer(access, Pointee.Array(try scalar_array_annotation(bytes, source.syntax, pointee))))
         }
         if let present(scalar) = try atomic_scalar_field(sources, declarations, mounts, libraries, module_index, pointee) {
@@ -987,6 +1044,12 @@ internal fn signature_type(read sources: List<SourceModule>, read declarations: 
         return DataType.Pointer(mettle_types.ThinPointer(access, target))
     }
     if permits_aggregate && annotation.kind.is(NodeKind.TypeArray) {
+        if let success(arr) = capture scalar_array_annotation(bytes, source.syntax, annotation) {
+            return DataType.Array(arr)
+        }
+        if let present(tid) = declarations[module_index].typed_annotations.get(annotation.span.begin) {
+            return DataType.Store(*tid)
+        }
         return DataType.Array(try scalar_array_annotation(bytes, source.syntax, annotation))
     }
     if permits_aggregate && implicit_read && annotation.kind.is(NodeKind.TypeName),

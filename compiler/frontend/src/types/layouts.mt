@@ -3,6 +3,7 @@ import alloc.vec.{ List, with_capacity }
 import mettle_foundation.Span
 import mettle_syntax.{ NodeKind, Parsed, SyntaxNode }
 import mettle_types.{ DataType, EnumId, EffectPayload, FieldType, ObjectLayout, Pointee, PointerAccess, ProductId, ProductLayout, Scalar, SliceElement }
+import mettle_types.TypeStore
 import super.super.{ CheckError, CheckPhase, Declarations, Enumeration, NominalType, ProductApplication, ProductField, ProductHeader, ProductState, SourceModule, annotation_nominal, child, check_template_field, field_layout, has_byte_tail, name, node, nominal_bound, product_field_type, product_member, product_pointee, source_file, sourced_borrow, thin_pointee, unsupported }
 import super.super.interface_solving.interfaces
 import super.type_resolution.{ effect_payload_read_eligible, effect_payload_value_eligible }
@@ -135,7 +136,7 @@ fn check_enum_template(read sources: List<SourceModule>, read declarations: List
 
 fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, id: EnumId): (ObjectLayout, List<List<DataType>>) throws CheckError {
+    read libraries: Map<List<u8>, usize>, read store: TypeStore, id: EnumId): (ObjectLayout, List<List<DataType>>) throws CheckError {
     let source = source_file(sources, id.module_index)
     let item = read declarations[id.module_index].enumerations[id.index]
     let package_mounts = read mounts[sources[id.module_index].package_index]
@@ -177,9 +178,15 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                     DataType.StaticText => FieldType.StaticText,
                     DataType.StaticBytes => FieldType.StaticBytes,
                     DataType.Callable(id) => FieldType.Callable(id),
+                    DataType.Store(id) => {
+                        if item.copyable && !store.is_copy(id) {
+                            throw CheckError(CheckPhase.Type, span, "Copy enum payload is not Copy")
+                        }
+                        FieldType.Store(id)
+                    },
                     _ => { throw unsupported(span) }
                 }
-                let present(_) = layout.append(try field_layout(layouts, declarations, field_type, span)) else {
+                let present(_) = layout.append(try field_layout(layouts, declarations, store, field_type, span)) else {
                     throw CheckError(CheckPhase.Type, span, "enum size exceeds target address space")
                 }
                 types.push(field)
@@ -265,9 +272,15 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 FieldType.Array(array) => DataType.Array(array),
                 FieldType.Outcome(outcome) => DataType.Outcome(outcome),
                 FieldType.Callable(callable_id) => DataType.Callable(callable_id),
+                FieldType.Store(id) => {
+                    if item.copyable && !store.is_copy(id) {
+                        throw CheckError(CheckPhase.Type, annotation.span, "Copy enum payload is not Copy")
+                    }
+                    DataType.Store(id)
+                },
                 _ => { throw unsupported(annotation.span) }
             }
-            let present(_) = layout.append(try field_layout(layouts, declarations, ty, annotation.span)) else {
+            let present(_) = layout.append(try field_layout(layouts, declarations, store, ty, annotation.span)) else {
                 throw CheckError(CheckPhase.Type, annotation.span, "enum size exceeds target address space")
             }
             types.push(field_type)
@@ -450,7 +463,8 @@ fn prune_product_storage(mut states: List<List<ProductState>>, mut declarations:
 }
 
 internal fn layout_products(read sources: List<SourceModule>, mut declarations: List<Declarations>,
-    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>): List<List<ProductState>> throws CheckError {
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    read store: TypeStore): List<List<ProductState>> throws CheckError {
     var states = List<List<ProductState>>()
     var enum_entered = List<List<bool>>()
     var work = List<LayoutWork>()
@@ -480,7 +494,7 @@ internal fn layout_products(read sources: List<SourceModule>, mut declarations: 
                         FieldType.RegionMutProduct(_, 0usize) | FieldType.ErasedMutWrite(_, 0usize) => { exclusive = true },
                         FieldType.RegionReadProduct(_, 0usize) => {},
                         FieldType.RegionSlice(_, 0usize) | FieldType.RegionText(0usize) | FieldType.Product(_) | FieldType.Scalar(_) => {},
-                        FieldType.Enumeration(_) | FieldType.Array(_) | FieldType.StaticBytes | FieldType.StaticText | FieldType.BorrowedText | FieldType.Optional(_) => {},
+                        FieldType.Enumeration(_) | FieldType.Array(_) | FieldType.StaticBytes | FieldType.StaticText | FieldType.BorrowedText | FieldType.Optional(_) | FieldType.Store(_) => {},
                         _ => { regional = false; break }
                     }
                 }
@@ -506,7 +520,7 @@ internal fn layout_products(read sources: List<SourceModule>, mut declarations: 
         enum_entered.push(take entered)
     }
     work.reverse()
-    try finish_product_layouts(sources, mut declarations, mounts, libraries, mut states, mut enum_entered, mut work)
+    try finish_product_layouts(sources, mut declarations, mounts, libraries, store, mut states, mut enum_entered, mut work)
     prune_product_storage(mut states, mut declarations)
     for owner in 0usize..states.len() {
         for index in 0usize..states[owner].len() {
@@ -535,6 +549,7 @@ internal fn product_application_fields(mut header: ProductHeader): List<ProductF
 
 internal fn finish_product_layouts(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    read store: TypeStore,
     mut states: List<List<ProductState>>, mut enum_entered: List<List<bool>>, mut work: List<LayoutWork>): Unit throws CheckError {
     while let present(task) = work.pop() {
         match task {
@@ -604,7 +619,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                 }
             },
             LayoutWork.FinishEnum(id) => {
-                let (layout, variants) = try payload_enum_layout(sources, declarations, states, mounts, libraries, id)
+                let (layout, variants) = try payload_enum_layout(sources, declarations, states, mounts, libraries, store, id)
                 var eligible = declarations[id.module_index].enumerations[id.index].regions.is_empty()
                 for types in variants.as_slice() {
                     for field in types.as_slice() {
@@ -643,7 +658,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                             var relevant = false
                             for index in 0usize..next {
                                 let ty = states[id.module_index][id.index].fields[index].field_type
-                                let layout = try field_layout(states, declarations, ty, app.span)
+                                let layout = try field_layout(states, declarations, store, ty, app.span)
                                 if layout.size != 0u64 || layout.alignment != 1u64 {
                                     if relevant {
                                         throw CheckError(CheckPhase.Attribute, app.span,
@@ -766,7 +781,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                         FieldType.Scalar(scalar) => !scalar.is(Scalar.Never),
                         FieldType.Enumeration(target) => declarations[target.module_index].enumerations[target.index].value_eligible &&
                             !declarations[id.module_index].products[id.index].destructor.is_present(),
-                        FieldType.StaticBytes | FieldType.StaticText | FieldType.BorrowedText | FieldType.Optional(_) | FieldType.Callable(_) | FieldType.ByteSlicePointer(_) | FieldType.Array(_) => true,
+                        FieldType.StaticBytes | FieldType.StaticText | FieldType.BorrowedText | FieldType.Optional(_) | FieldType.Callable(_) | FieldType.ByteSlicePointer(_) | FieldType.Array(_) | FieldType.Store(_) => true,
                         FieldType.ThinPointer(_, _) | FieldType.ErasedPointer(_, _) => true,
                         FieldType.Outcome(outcome) =>
                             effect_payload_value_eligible(outcome.ok, states, declarations) &&
@@ -796,7 +811,13 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                         _ => false
                     }
                 }
-                let layout = try field_layout(states, declarations, field_type, span)
+                if let FieldType.Store(tid) = field_type,
+                    declarations[id.module_index].products[id.index].copyable && !store.is_copy(tid) {
+                    let decl_span = node(source_file(sources, id.module_index).syntax,
+                        declarations[id.module_index].products[id.index].declaration).span
+                    throw CheckError(CheckPhase.Type, decl_span, "Copy product field is not Copy")
+                }
+                let layout = try field_layout(states, declarations, store, field_type, span)
                 let present(offset) = frame.layout.append(layout) else {
                     throw CheckError(CheckPhase.Type, span, "product size exceeds target address space")
                 }

@@ -2,7 +2,7 @@ import alloc.string.{ String, new }
 import mettle_foundation.Span
 import mettle_ir.{ Arithmetic, Bitwise, Block, Comparison, ExtOp, Function, FunctionId, Operation, Program, Shift, enumeration, product }
 import mettle_types.{ DataType, EnumId, ProductId, Scalar, ScalarArray }
-import super.{ CallerArguments, EmitError, OverflowChecks, Value, append_arithmetic, append_array_copy, append_assembly, append_assembly_type, append_compare, append_data_type, append_enum_type, append_format, append_guard, append_hex_u64, append_variant_type, append_identity_symbol, append_operands, append_product_to_fat_ptr, append_product_type, append_result_type, append_shift, append_value, array_byte_size, atomic_scalar_bits, check_product_to_fat_ptr, is_llvm_fat_ptr_slot, is_llvm_fat_ptr_type, is_llvm_ptr_slot, is_llvm_ptr_type, llvm_float_name, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_field_type, product_to_fat_ptr_kind, require_product_field_type, returns_construction, slot_data_type, slot_is_i32, storage_type, underlying_place_value, value_at }
+import super.{ CallerArguments, EmitError, OverflowChecks, Value, append_arithmetic, append_array_copy, append_assembly, append_assembly_type, append_compare, append_data_type, append_enum_type, append_format, append_guard, append_hex_u64, append_variant_type, append_identity_symbol, append_operands, append_product_to_fat_ptr, append_product_type, append_result_type, append_shift, append_value, array_byte_size, atomic_scalar_bits, check_product_to_fat_ptr, data_scalar, is_bool_type, is_llvm_fat_ptr_slot, is_llvm_fat_ptr_type, is_llvm_ptr_slot, is_llvm_ptr_type, is_unit_type, llvm_float_name, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_field_type, product_to_fat_ptr_kind, require_product_field_type, returns_construction, slot_data_type, slot_is_i32, storage_type, store_array_count, store_scalar, underlying_place_value, value_at }
 import super.calls.{ append_array_stores, append_call, append_erased_call, append_indirect_call }
 import super.cleanup.{ append_drop_address, append_root_drop }
 
@@ -124,10 +124,9 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
     }
     if k == 4u8 {
         let elem_ty = op.decode_type()
-        let idx_sc = match slot_data_type(program, function, block, op.b) {
-            DataType.Scalar(sc) => if sc.integer_width() != 0u32 { sc } else { Scalar.Usize },
-            _ => Scalar.Usize
-        }
+        let idx_sc = if let present(sc) = data_scalar(slot_data_type(program, function, block, op.b)) {
+            if sc.integer_width() != 0u32 { sc } else { Scalar.Usize }
+        } else { Scalar.Usize }
         let idx_ty = llvm_type(idx_sc)
         if op.flags == 1u8 {
             append_format(mut out, f"  %suboff{index} = sub {idx_ty} 0, ")
@@ -135,7 +134,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
             out.push('\n')
         }
         append_format(mut out, f"  %v{index} = getelementptr inbounds ")
-        if elem_ty.is_scalar(Scalar.Bool) || elem_ty.is_scalar(Scalar.Unit) { out.push_str("i8") }
+        if is_bool_type(elem_ty) || is_unit_type(elem_ty) { out.push_str("i8") }
         else { append_data_type(mut out, program, elem_ty) }
         out.push_str(", ptr ")
         append_value(mut out, value_at(block, block_id, base, op.a))
@@ -147,7 +146,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
     }
     if k == 5u8 {
         let ty = op.decode_type()
-        if !ty.is_scalar(Scalar.Unit) {
+        if !is_unit_type(ty) {
             let vol = if op.flags == 1u8 { " volatile" } else { "" }
             if !is_llvm_ptr_slot(program, function, block, op.a) && is_llvm_fat_ptr_type(program, ty) &&
                 is_llvm_fat_ptr_slot(program, function, block, op.a) {
@@ -158,7 +157,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
                 out.push_str(", ")
                 append_data_type(mut out, program, ty)
                 out.push_str(" zeroinitializer\n")
-            } else if ty.is_scalar(Scalar.Bool) {
+            } else if is_bool_type(ty) {
                 append_format(mut out, f"  %pread{index} = load{vol} i8, ptr ")
                 append_value(mut out, value_at(block, block_id, base, op.a))
                 append_format(mut out, f"\n  %v{index} = trunc i8 %pread{index} to i1\n")
@@ -175,8 +174,8 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
     if k == 6u8 {
         let ty = op.decode_type()
         let vol = if op.flags != 0u8 { " volatile" } else { "" }
-        if !ty.is_scalar(Scalar.Unit) {
-            if ty.is_scalar(Scalar.Bool) {
+        if !is_unit_type(ty) {
+            if is_bool_type(ty) {
                 let deref = needs_place_deref(program, function, block, ty, op.b)
                 if deref {
                     append_format(mut out, f"  %pw.deref.{index} = load i1, ptr ")
@@ -211,9 +210,10 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
         return
     }
     if k == 42u8 {
-        let DataType.Scalar(src_sc) = slot_data_type(program, function, block, op.a) else { throw EmitError.InvalidIr(span) }
+        let present(src_sc) = data_scalar(slot_data_type(program, function, block, op.a)) else { throw EmitError.InvalidIr(span) }
         let res_ty = op.decode_type()
-        let DataType.Optional(mettle_types.CopyPayload.Scalar(dst_sc)) = res_ty else { throw EmitError.InvalidIr(span) }
+        let DataType.Optional(dst_payload) = res_ty else { throw EmitError.InvalidIr(span) }
+        let present(dst_sc) = data_scalar(dst_payload.value_type()) else { throw EmitError.InvalidIr(span) }
         let dst_w = dst_sc.integer_width()
         let src_ty = llvm_type(src_sc)
         let dst_ty = llvm_type(dst_sc)
@@ -294,7 +294,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
         return
     }
     if k == 43u8 {
-        let DataType.Scalar(sc) = op.decode_type() else { throw EmitError.InvalidIr(span) }
+        let present(sc) = data_scalar(op.decode_type()) else { throw EmitError.InvalidIr(span) }
         let ty = llvm_type(sc)
         let name = llvm_float_name(sc)
         append_format(mut out, f"  %v{index} = call {ty} @llvm.fma.{name}({ty} ")
@@ -307,7 +307,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
         return
     }
     if k == 44u8 {
-        let DataType.Scalar(sc) = slot_data_type(program, function, block, op.a) else { throw EmitError.InvalidIr(span) }
+        let present(sc) = data_scalar(slot_data_type(program, function, block, op.a)) else { throw EmitError.InvalidIr(span) }
         let is_f32 = sc.is(Scalar.F32)
         let ty = llvm_type(sc)
         let fn_suffix = llvm_float_name(sc)
@@ -589,7 +589,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
         return
     }
     if k == 45u8 {
-        let DataType.Scalar(sc) = op.decode_type() else { throw EmitError.InvalidIr(span) }
+        let present(sc) = data_scalar(op.decode_type()) else { throw EmitError.InvalidIr(span) }
         let is_float = sc.is_float()
         let width = if is_float { sc.float_width() } else { sc.integer_width() }
         let ity = if width == 8u32 { "i8" } else if width == 16u32 { "i16" } else if width == 32u32 { "i32" } else if width == 64u32 { "i64" } else { "i128" }
@@ -619,9 +619,9 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
     }
     if k == 7u8 {
         let elem_ty = op.decode_type()
-        if !elem_ty.is_scalar(Scalar.Unit) {
+        if !is_unit_type(elem_ty) {
             append_format(mut out, f"  %pcopy.end.{index} = getelementptr ")
-            if elem_ty.is_scalar(Scalar.Bool) { out.push_str("i8") }
+            if is_bool_type(elem_ty) { out.push_str("i8") }
             else { append_data_type(mut out, program, elem_ty) }
             out.push_str(", ptr null, i64 ")
             append_value(mut out, value_at(block, block_id, base, op.c))
@@ -656,9 +656,21 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
     if k >= 9u8 && k <= 11u8 {
         if op.flags == 1u8 {
             let res_ty = op.decode_type()
-            let DataType.Product(pid) = res_ty else { throw EmitError.InvalidIr(span) }
-            let present(prod) = mettle_ir.nominal_product(program, pid) else { throw EmitError.InvalidIr(span) }
-            let DataType.Scalar(ovf_sc) = prod.fields[0usize] else { throw EmitError.InvalidIr(span) }
+            let ovf_sc = match res_ty {
+                DataType.Product(pid) => {
+                    let present(prod) = mettle_ir.nominal_product(program, pid) else { throw EmitError.InvalidIr(span) }
+                    let present(sc) = data_scalar(prod.fields[0usize]) else { throw EmitError.InvalidIr(span) }
+                    sc
+                },
+                DataType.Store(tid) => {
+                    if !program.types.contains(tid) || !program.types.is_product(tid) || program.types.product(tid).fields.is_empty() {
+                        throw EmitError.InvalidIr(span)
+                    }
+                    let present(sc) = store_scalar(program.types.product(tid).fields[0usize].ty) else { throw EmitError.InvalidIr(span) }
+                    sc
+                },
+                _ => { throw EmitError.InvalidIr(span) }
+            }
             let oty = llvm_type(ovf_sc)
             let osign = if ovf_sc.is_signed() { "s" } else { "u" }
             let oname = if k == 9u8 { "add" } else if k == 10u8 { "sub" } else { "mul" }
@@ -737,7 +749,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
         let prod_id = ProductId(op.mod_idx, op.type_idx)
         let member = op.c
         let field_ty = try require_product_field_type(program, prod_id, member, span)
-        if !field_ty.is_scalar(Scalar.Unit) {
+        if !is_unit_type(field_ty) {
             let deref = needs_place_deref(program, function, block, field_ty, op.b)
             if deref {
                 append_format(mut out, f"  %sfield.deref.{index} = load ")
@@ -760,7 +772,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
         return
     }
     if k == 22u8 {
-        let DataType.Scalar(src_sc) = slot_data_type(program, function, block, op.a) else {
+        let present(src_sc) = data_scalar(slot_data_type(program, function, block, op.a)) else {
             throw EmitError.InvalidIr(span)
         }
         if !src_sc.has_scalar_storage() || !op.scalar.has_scalar_storage() ||
@@ -811,10 +823,9 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
         }
         out.push_str(", ptr %sptr")
         append_format(mut out, f"{index}")
-        let idx21_sc = match slot_data_type(program, function, block, op.b) {
-            DataType.Scalar(sc) => if sc.integer_width() != 0u32 { sc } else { Scalar.Usize },
-            _ => Scalar.Usize
-        }
+        let idx21_sc = if let present(sc) = data_scalar(slot_data_type(program, function, block, op.b)) {
+            if sc.integer_width() != 0u32 { sc } else { Scalar.Usize }
+        } else { Scalar.Usize }
         let idx21_ty = llvm_type(idx21_sc)
         append_format(mut out, f", {idx21_ty} ")
         append_value(mut out, value_at(block, block_id, base, op.b))
@@ -835,7 +846,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
         let target_ty = op.decode_type()
         if mettle_ir.is_owned(program, target_ty) {
             match target_ty {
-                DataType.Product(_) | DataType.ProductPlace(_) | DataType.RegionProduct(_, _) | DataType.Enumeration(_) => {
+                DataType.Product(_) | DataType.ProductPlace(_) | DataType.RegionProduct(_, _) | DataType.Enumeration(_) | DataType.Store(_) => {
                     out.push_str("  call void ")
                     append_drop_address(mut out, target_ty, false)
                     out.push_str("(ptr ")
@@ -853,6 +864,12 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
                     let owner = eid.module_index
                     let idx = eid.index
                     append_format(mut out, f"  call void @mettle.drop.opt.enum.{owner}.{idx}(ptr ")
+                    append_value(mut out, value_at(block, block_id, base, op.a))
+                    out.push_str(", i32 0)\n")
+                },
+                DataType.Optional(mettle_types.CopyPayload.Store(tid)) => {
+                    let idx = tid.index
+                    append_format(mut out, f"  call void @mettle.drop.opt.store.0.{idx}(ptr ")
                     append_value(mut out, value_at(block, block_id, base, op.a))
                     out.push_str(", i32 0)\n")
                 },
@@ -1149,7 +1166,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 append_format(mut out, f", i32 0, i32 {member}\n")
                 if let present(value) = operand {
                     let inner = payload.value_type()
-                    if !inner.is_scalar(Scalar.Unit) {
+                    if !is_unit_type(inner) {
                         let deref = needs_place_deref(program, signature, block, inner, value)
                         if deref {
                             append_format(mut out, f"  %opt.val.{index} = load ")
@@ -1261,7 +1278,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
             },
             Operation.BlackBox(ty, operand) => {
                 let value = value_at(block, block_id, base, operand)
-                let unit = ty.is_scalar(Scalar.Unit)
+                let unit = is_unit_type(ty)
                 if let DataType.Array(array) = ty {
                     append_array_copy(mut out, Value.Register(index), value, try array_byte_size(array, instruction.span))
                 } else if !unit {
@@ -1399,7 +1416,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 let op_ty = slot_data_type(program, signature, block, operand)
                 let arr_count: usize? = match op_ty {
                     DataType.Array(arr) | DataType.ArrayPlace(arr) | DataType.ReadArrayPlace(arr) => present(arr.count),
-                    _ => none
+                    _ => store_array_count(program, op_ty)
                 }
                 if let present(count) = arr_count {
                     append_format(mut out, f"  %v{index} = add i64 0, {count}\n")
@@ -1446,19 +1463,21 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 }
                 let raw_bytes = value_at(block, block_id, base, operand)
                 let op_ty = slot_data_type(program, signature, block, operand)
-                let arr_info: (ScalarArray, bool)? = match op_ty {
-                    DataType.Array(arr) => present((arr, is_llvm_ptr_slot(program, signature, block, operand))),
-                    DataType.ArrayPlace(arr) => present((arr, true)),
-                    DataType.ReadArrayPlace(arr) => present((arr, true)),
-                    _ => none
+                let arr_info: (DataType, usize, bool)? = match op_ty {
+                    DataType.Array(arr) => present((DataType.Array(arr), arr.count, is_llvm_ptr_slot(program, signature, block, operand))),
+                    DataType.ArrayPlace(arr) => present((DataType.Array(arr), arr.count, true)),
+                    DataType.ReadArrayPlace(arr) => present((DataType.Array(arr), arr.count, true)),
+                    _ => if let present(count) = store_array_count(program, op_ty) {
+                        present((op_ty, count, is_llvm_ptr_slot(program, signature, block, operand)))
+                    } else { none }
                 }
                 let deref = arr_info.is_none() && is_llvm_ptr_slot(program, signature, block, operand)
-                if let present((arr, is_place)) = arr_info {
+                if let present((arr_ty, _, is_place)) = arr_info {
                     if !is_place {
                         append_format(mut out, f"  %sidx.arr.{index} = alloca ")
-                        append_data_type(mut out, program, DataType.Array(arr))
+                        append_data_type(mut out, program, arr_ty)
                         out.push_str("\n  store ")
-                        append_data_type(mut out, program, DataType.Array(arr))
+                        append_data_type(mut out, program, arr_ty)
                         out.push_str(" ")
                         append_value(mut out, raw_bytes)
                         append_format(mut out, f", ptr %sidx.arr.{index}\n")
@@ -1475,8 +1494,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                     out.push_str(" to i64\n")
                     Value.Subscript(index)
                 } else { subscript }
-                if let present((arr, _)) = arr_info {
-                    let count = arr.count
+                if let present((_, count, _)) = arr_info {
                     append_format(mut out, f"  %length{index} = add i64 0, {count}")
                 } else {
                     append_format(mut out, f"  %length{index} = extractvalue {{ ptr, i64 }} ")
@@ -1492,7 +1510,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                     append_format(mut out, f"  %bad{index} = or i1 %negative{index}, %outside{index}\n")
                 }
                 append_guard(mut out, index, "bounds")
-                if let present((_, is_place)) = arr_info {
+                if let present((_, _, is_place)) = arr_info {
                     if by_address { append_format(mut out, f"  %v{index} = getelementptr inbounds ") }
                     else { append_format(mut out, f"  %element{index} = getelementptr inbounds ") }
                     append_data_type(mut out, program, stored)
@@ -1520,19 +1538,21 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
             Operation.SliceRange(operand, lower, upper, inclusive, element) => {
                 let raw_bytes = value_at(block, block_id, base, operand)
                 let op_ty = slot_data_type(program, signature, block, operand)
-                let arr_info: (ScalarArray, bool)? = match op_ty {
-                    DataType.Array(arr) => present((arr, is_llvm_ptr_slot(program, signature, block, operand))),
-                    DataType.ArrayPlace(arr) => present((arr, true)),
-                    DataType.ReadArrayPlace(arr) => present((arr, true)),
-                    _ => none
+                let arr_info: (DataType, usize, bool)? = match op_ty {
+                    DataType.Array(arr) => present((DataType.Array(arr), arr.count, is_llvm_ptr_slot(program, signature, block, operand))),
+                    DataType.ArrayPlace(arr) => present((DataType.Array(arr), arr.count, true)),
+                    DataType.ReadArrayPlace(arr) => present((DataType.Array(arr), arr.count, true)),
+                    _ => if let present(count) = store_array_count(program, op_ty) {
+                        present((op_ty, count, is_llvm_ptr_slot(program, signature, block, operand)))
+                    } else { none }
                 }
                 let deref = arr_info.is_none() && is_llvm_ptr_slot(program, signature, block, operand)
-                if let present((arr, is_place)) = arr_info {
+                if let present((arr_ty, _, is_place)) = arr_info {
                     if !is_place {
                         append_format(mut out, f"  %srng.arr.{index} = alloca ")
-                        append_data_type(mut out, program, DataType.Array(arr))
+                        append_data_type(mut out, program, arr_ty)
                         out.push_str("\n  store ")
-                        append_data_type(mut out, program, DataType.Array(arr))
+                        append_data_type(mut out, program, arr_ty)
                         out.push_str(" ")
                         append_value(mut out, raw_bytes)
                         append_format(mut out, f", ptr %srng.arr.{index}\n")
@@ -1545,8 +1565,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 let start = value_at(block, block_id, base, lower)
                 let end = if let present(bound) = upper {
                     let limit = value_at(block, block_id, base, bound)
-                    if let present((arr, _)) = arr_info {
-                        let count = arr.count
+                    if let present((_, count, _)) = arr_info {
                         append_format(mut out, f"  %length{index} = add i64 0, {count}\n  %outside{index} = icmp ")
                     } else {
                         append_format(mut out, f"  %length{index} = extractvalue {{ ptr, i64 }} ")
@@ -1564,8 +1583,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                         Value.SliceEnd(index)
                     } else { limit }
                 } else {
-                    if let present((arr, _)) = arr_info {
-                        let count = arr.count
+                    if let present((_, count, _)) = arr_info {
                         append_format(mut out, f"  %end{index} = add i64 0, {count}\n")
                     } else {
                         append_format(mut out, f"  %end{index} = extractvalue {{ ptr, i64 }} ")
@@ -1584,7 +1602,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 append_guard(mut out, index, "bounds")
                 append_format(mut out, f"  %size{index} = sub i64 ")
                 append_operands(mut out, end, start)
-                if let present((_, is_place)) = arr_info {
+                if let present((_, _, is_place)) = arr_info {
                     append_format(mut out, f"\n  %slice{index} = getelementptr ")
                     append_data_type(mut out, program, element)
                     out.push_str(", ptr ")
@@ -1879,7 +1897,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                     else if spill { append_format(mut out, f"%v.spill.{index}.{member}") }
                     else if fat.is_present() { append_format(mut out, f"%v.fat.{index}.{member}") }
                     else {
-                        let value = if ty.is_scalar(Scalar.Unit) { Value.ZeroInitializer }
+                        let value = if is_unit_type(ty) { Value.ZeroInitializer }
                             else { value_at(block, block_id, base, arg_slot) }
                         append_value(mut out, value)
                     }
@@ -1990,7 +2008,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                     append_data_type(mut out, program, elem_ty)
                     out.push_str(" ")
                     if deref { append_format(mut out, f"%sitem.deref.{index}.{pos}") }
-                    else if elem_ty.is_scalar(Scalar.Unit) { out.push_str("zeroinitializer") }
+                    else if is_unit_type(elem_ty) { out.push_str("zeroinitializer") }
                     else { append_value(mut out, value_at(block, block_id, base, operands[pos])) }
                     append_format(mut out, f", ptr %sitem.{index}.{pos}\n")
                 }
@@ -2001,7 +2019,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 let ok = outcome.ok.value_type()
                 let err = outcome.err.value_type()
                 let payload = if failed { err } else { ok }
-                if payload.is_scalar(Scalar.Unit) {
+                if is_unit_type(payload) {
                     let tag = if failed { "true" } else { "false" }
                     append_format(mut out, f"  %v{index} = insertvalue ")
                     append_result_type(mut out, program, ok, present(err))
@@ -2079,12 +2097,12 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                         append_format(mut tag, f"opt.fat.{index}")
                         append_product_to_fat_ptr(mut out, program, conv, value_at(block, block_id, base, slot), tag.as_text())
                     }
-                    if data.is_scalar(Scalar.Unit) {
+                    if is_unit_type(data) {
                         append_format(mut out, f"  %v{index} = insertvalue ")
                     } else { append_format(mut out, f"  %tagged{index} = insertvalue ") }
                     append_data_type(mut out, program, optional)
                     out.push_str(" zeroinitializer, i32 1, 0\n")
-                    if !data.is_scalar(Scalar.Unit) {
+                    if !is_unit_type(data) {
                         append_format(mut out, f"  %v{index} = insertvalue ")
                         append_data_type(mut out, program, optional)
                         append_format(mut out, f" %tagged{index}, ")
@@ -2177,7 +2195,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
             },
             Operation.ReadResultField(id, member) => {
                 let field = try require_product_field_type(program, id, member, instruction.span)
-                let scalar = if let DataType.Scalar(value) = field { present(value) } else { none }
+                let scalar = data_scalar(field)
                 if scalar.is_present() { append_format(mut out, f"  %field{index}.{member}") }
                 else { append_format(mut out, f"  %v{index}") }
                 out.push_str(" = getelementptr inbounds ")
@@ -2238,7 +2256,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                     else if spill { append_format(mut out, f"%ctor.spill.{index}.{member}") }
                     else if fat.is_present() { append_format(mut out, f"%ctor.fat.{index}.{member}") }
                     else {
-                        let value = if let DataType.Scalar(Scalar.Unit) = value_type { Value.ZeroInitializer }
+                        let value = if is_unit_type(value_type) { Value.ZeroInitializer }
                             else { value_at(block, block_id, base, arg_slot) }
                         append_value(mut out, value)
                     }

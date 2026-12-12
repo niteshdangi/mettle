@@ -1,4 +1,5 @@
 internal module loans;
+internal module store_support;
 internal module patterns;
 internal module receiver_calls;
 internal module calls;

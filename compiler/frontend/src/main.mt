@@ -10,7 +10,7 @@ import mettle_types.{ CallableSignature, CSymbol, DataType, EffectPayload, EnumI
     ObjectLayout, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement };
 import mettle_types.TypeIdentity;
 import mettle_types.store.records.TypeId;
-import types.type_registry.{ TypeRegistry, annotate_modules, declare_nominals, define_nominals, link_instances, link_tuples };
+import types.type_registry.{ TypeRegistry, annotate_modules, declare_nominals, define_nominals, link_all };
 
 module declaration;
 module checking;
@@ -134,7 +134,12 @@ fn format_pointee<region r>(read context: Context<region r>, pointee: Pointee, m
         Pointee.OptionalReadEnumeration(id) => { out.push_str("read "); format_enum_name(context, id, mut out); out.push_str("?") },
         Pointee.OptionalText => out.push_str("Text?"),
         Pointee.OptionalCallable(_) => out.push_str("fn(...)?"),
-        Pointee.OptionalErased(_) => out.push_str("any _?")
+        Pointee.OptionalErased(_) => out.push_str("any _?"),
+        Pointee.Store(id) => out.push_str(String.from_utf8_lossy(context.types.store.name(id).as_slice()).as_text()),
+        Pointee.OptionalStore(id) => {
+            out.push_str(String.from_utf8_lossy(context.types.store.name(id).as_slice()).as_text())
+            out.push_str("?")
+        }
     }
 }
 
@@ -149,7 +154,8 @@ fn format_type_identity<region r>(read context: Context<region r>, id: TypeIdent
             format_pointee(context, pointee, mut out)
         },
         TypeIdentity.Erased => out.push_str("_"),
-        TypeIdentity.ErasedView(_) => out.push_str("any _")
+        TypeIdentity.ErasedView(_) => out.push_str("any _"),
+        TypeIdentity.Store(tid) => out.push_str(String.from_utf8_lossy(context.types.store.name(tid).as_slice()).as_text())
     }
 }
 
@@ -162,7 +168,8 @@ fn format_copy_payload<region r>(read context: Context<region r>, payload: mettl
         mettle_types.CopyPayload.ReadEnumeration(id) => { out.push_str("read "); format_enum_name(context, id, mut out) },
         mettle_types.CopyPayload.Text => out.push_str("Text"),
         mettle_types.CopyPayload.Callable(_) => out.push_str("fn(...)"),
-        mettle_types.CopyPayload.Erased(_) => out.push_str("any _")
+        mettle_types.CopyPayload.Erased(_) => out.push_str("any _"),
+        mettle_types.CopyPayload.Store(tid) => out.push_str(String.from_utf8_lossy(context.types.store.name(tid).as_slice()).as_text())
     }
 }
 
@@ -186,7 +193,12 @@ fn format_effect_payload<region r>(read context: Context<region r>, payload: met
         },
         mettle_types.EffectPayload.BorrowedBytes => out.push_str("read [u8]"),
         mettle_types.EffectPayload.Erased(_) => out.push_str("any _"),
-        mettle_types.EffectPayload.OptionalErased(_) => out.push_str("any _?")
+        mettle_types.EffectPayload.OptionalErased(_) => out.push_str("any _?"),
+        mettle_types.EffectPayload.Store(tid) => out.push_str(String.from_utf8_lossy(context.types.store.name(tid).as_slice()).as_text()),
+        mettle_types.EffectPayload.OptionalStore(tid) => {
+            out.push_str(String.from_utf8_lossy(context.types.store.name(tid).as_slice()).as_text())
+            out.push_str("?")
+        }
     }
 }
 
@@ -332,7 +344,7 @@ copy enum GenericType {
     BorrowedText(usize), BorrowedBytes(usize),
     FixedArray(mettle_types.ScalarArray), ConstArray(Scalar, usize, u8), ByteHalves(usize, bool), ByteView(usize, bool)
 }
-copy enum GenericArgument { Named(Pointee), Erased(usize), Text, Slice(Pointee), Optional(Pointee), Pointer(PointerAccess, Pointee), DirectCallback(FunctionId), Constant(Scalar, u128) }
+copy enum GenericArgument { Named(Pointee), Erased(usize), Text, Slice(Pointee), Optional(Pointee), Pointer(PointerAccess, Pointee), DirectCallback(FunctionId), Constant(Scalar, u128), Store(TypeId) }
 
 extend GenericArgument {
     fn identity(): TypeIdentity? {
@@ -342,6 +354,7 @@ extend GenericArgument {
             GenericArgument.Text => present(TypeIdentity.Text),
             GenericArgument.Slice(ty) => present(TypeIdentity.Slice(ty)),
             GenericArgument.Pointer(acc, ty) => present(TypeIdentity.Pointer(acc, ty)),
+            GenericArgument.Store(id) => present(TypeIdentity.Store(id)),
             GenericArgument.Optional(_) | GenericArgument.DirectCallback(_) | GenericArgument.Constant(_, _) => none
         }
     }
@@ -533,7 +546,8 @@ extend TupleComponent {
                     mettle_types.CopyPayload.ReadEnumeration(id) => (22usize, id.module_index, id.index),
                     mettle_types.CopyPayload.Text => (17usize, 0usize, 0usize),
                     mettle_types.CopyPayload.Callable(id) => (18usize, id, 0usize),
-                    mettle_types.CopyPayload.Erased(shape) => (23usize, shape, 0usize)
+                    mettle_types.CopyPayload.Erased(shape) => (23usize, shape, 0usize),
+                    mettle_types.CopyPayload.Store(id) => (24usize, id.index as usize, 0usize)
                 })
             },
             TupleComponent.Pointer(access, pointee) => {
@@ -1421,6 +1435,7 @@ extend<region r> Context<region r> {
             present(ValueType.Product(id) | ValueType.RegionProduct(id, _)) =>
                 !self.declarations[id.module_index].products[id.index].copyable,
             present(ValueType.Enumeration(id)) => !self.declarations[id.module_index].enumerations[id.index].copyable,
+            present(ValueType.Store(tid)) => !self.types.store.is_copy(tid),
             present(ValueType.Optional(payload)) => self.owns_value(present(ValueType.from_data(payload.value_type()))),
             present(ValueType.Outcome(outcome)) =>
                 self.owns_value(present(ValueType.from_data(outcome.ok.value_type()))) ||
@@ -1831,7 +1846,8 @@ fn value_field_type(field: FieldType, span: Span): ValueType throws CheckError {
         FieldType.ByteSlicePointer(access) => ValueType.ByteSlicePointer(access),
         FieldType.ErasedPointer(access, shape) => ValueType.ErasedPointer(access, shape),
         FieldType.MutableRegionBytes => ValueType.MutableBytes(SliceBacking.Anonymous),
-        FieldType.ThinPointer(access, pointee) => ValueType.Pointer(mettle_types.ThinPointer(access, pointee))
+        FieldType.ThinPointer(access, pointee) => ValueType.Pointer(mettle_types.ThinPointer(access, pointee)),
+        FieldType.Store(id) => ValueType.Store(id)
     }
 }
 
@@ -1945,7 +1961,7 @@ fn owned_effect_payload(read declarations: List<Declarations>, read layouts: Lis
     payload: EffectPayload, structural: bool, mut seen: Set<(usize, usize)>, mut pending: List<ProductId>): bool {
     match payload {
         EffectPayload.Scalar(scalar) => !scalar.is(Scalar.Never),
-        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) | EffectPayload.Erased(_) | EffectPayload.OptionalErased(_) => true,
+        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) | EffectPayload.Erased(_) | EffectPayload.OptionalErased(_) | EffectPayload.Store(_) | EffectPayload.OptionalStore(_) => true,
         EffectPayload.Product(target) => {
             if layouts[target.module_index][target.index].value_eligible { true }
             else if structural {
@@ -1972,7 +1988,7 @@ fn owned_product_value(read declarations: List<Declarations>, read layouts: List
         for member in state.fields.as_slice() {
             let supported = match member.field_type {
                 FieldType.Scalar(scalar) => !scalar.is(Scalar.Never),
-                FieldType.StaticBytes | FieldType.StaticText | FieldType.BorrowedText | FieldType.RegionText(0usize) | FieldType.Callable(_) | FieldType.Optional(_) | FieldType.Array(_) | FieldType.ByteSlicePointer(_) => true,
+                FieldType.StaticBytes | FieldType.StaticText | FieldType.BorrowedText | FieldType.RegionText(0usize) | FieldType.Callable(_) | FieldType.Optional(_) | FieldType.Array(_) | FieldType.ByteSlicePointer(_) | FieldType.Store(_) => true,
                 FieldType.ThinPointer(_, _) | FieldType.ErasedPointer(_, _) | FieldType.RegionMutProduct(_, 0usize) | FieldType.ErasedMutWrite(_, 0usize) => true,
                 FieldType.Product(target) => {
                     if layouts[target.module_index][target.index].value_eligible { true }
@@ -2080,16 +2096,15 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     collect_erased_types(sources, mut declarations, mounts, libraries)
     var applications = try collect_product_applications(sources, mut declarations, mounts, libraries, constant_items)
     collect_callable_types(sources, mut declarations, mounts, libraries)
-    var product_states = try layout_products(sources, mut declarations, mounts, libraries)
     var registry = TypeRegistry.new(sources.len())
     declare_nominals(sources, declarations, mut registry)
-    link_tuples(sources, declarations, libraries, mut registry)
-    link_instances(sources, declarations, libraries, mut registry)
+    link_all(sources, declarations, libraries, mut registry)
     try define_nominals(sources, declarations, mounts, libraries, mut registry)
     try annotate_modules(sources, declarations, mounts, libraries, mut registry)
     for owner in 0usize..declarations.len() {
         declarations[owner].typed_annotations = core.mem.replace(mut registry.annotations[owner], Map<u32, TypeId>())
     }
+    var product_states = try layout_products(sources, mut declarations, mounts, libraries, registry.store)
     phase_time("types and layouts", mut clock)
     try resolve_signatures(sources, mut declarations, mut product_states, mounts, libraries)
     phase_time("signatures", mut clock)
@@ -2131,28 +2146,33 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                     none => { break },
                     present(ProductDemand.UnaryDefault(origin, argument, span)) => {
                         try materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, origin, present(argument), span, owner)
+                            registry.store, mut applications, origin, present(argument), span, owner)
+                        link_all(sources, declarations, libraries, mut registry)
                         if dependent_product_instance(declarations, origin, argument).is_none() { throw unsupported(span) }
                     },
                     present(ProductDemand.MultiGeneric(scope, origin, args, span)) => {
                         try materialize_multi_generic(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, scope, origin, take args, span)
+                            registry.store, mut applications, scope, origin, take args, span)
+                        link_all(sources, declarations, libraries, mut registry)
                         if !declarations[scope].product_applications.contains_key(span.begin) { throw unsupported(span) }
                     },
                     present(ProductDemand.UnaryEnumDefault(origin, argument, span)) => {
                         try materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, origin, argument, span)
+                            registry.store, mut applications, origin, argument, span)
+                        link_all(sources, declarations, libraries, mut registry)
                     },
                     present(ProductDemand.GenericMethod(product, name, span)) => {
                         try materialize_generic_member(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, mut pending, product, name, false, span)
+                            registry.store, mut applications, mut pending, product, name, false, span)
+                        link_all(sources, declarations, libraries, mut registry)
                         let key = (0u8, product.index, name.as_slice().to_vec())
                         if !declarations[product.module_index].inherent_methods.contains_key(key) { throw unsupported(span) }
                     },
                     present(ProductDemand.GenericApplyProduct(scope, callee_id, span)) => {
                         let empty_env = Map<List<u8>, TypeIdentity>()
                         try materialize_generic_apply_product(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, scope, callee_id, span, empty_env)
+                            registry.store, mut applications, scope, callee_id, span, empty_env)
+                        link_all(sources, declarations, libraries, mut registry)
                         if !declarations[scope].product_applications.contains_key(span.begin) { throw unsupported(span) }
                     },
                     present(_) => { panic("invalid generic body product demand") }
@@ -2278,15 +2298,15 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             CheckedDefinition.Product(request) => {
                 let mat = match take request {
                     ProductDemand.Binary(request) =>
-                        capture materialize_binary_product(sources, mut declarations, mut product_states, mounts, libraries, mut applications, request),
+                        capture materialize_binary_product(sources, mut declarations, mut product_states, mounts, libraries, registry.store, mut applications, request),
                     ProductDemand.RefCell(core, payload, span) =>
-                        capture materialize_ref_cell(sources, mut declarations, mut product_states, mounts, libraries, core, payload, span),
+                        capture materialize_ref_cell(sources, mut declarations, mut product_states, mounts, libraries, registry.store, core, payload, span),
                     ProductDemand.Tuple(owner, annotation, components) =>
                         capture materialize_tuple(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, owner, annotation, components.as_slice()),
+                            registry.store, mut applications, owner, annotation, components.as_slice()),
                     ProductDemand.TupleExpr(owner, tuple_id, components, span) =>
                         capture materialize_tuple_expr(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, owner, tuple_id, components.as_slice(), span),
+                            registry.store, mut applications, owner, tuple_id, components.as_slice(), span),
                     ProductDemand.GenericApplyProduct(scope, callee_id, span) => {
                         var outer_env = Map<List<u8>, TypeIdentity>()
                         if !arguments.is_empty() {
@@ -2309,17 +2329,17 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                             }
                         }
                         capture materialize_generic_apply_product(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, scope, callee_id, span, outer_env)
+                            registry.store, mut applications, scope, callee_id, span, outer_env)
                     },
                     ProductDemand.GenericMethod(product, method_name, span) =>
                         capture materialize_generic_member(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, mut pending, product, method_name, false, span),
+                            registry.store, mut applications, mut pending, product, method_name, false, span),
                     ProductDemand.GenericConstructor(product, span) =>
                         capture materialize_generic_member(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, mut pending, product, b"".to_vec(), true, span),
+                            registry.store, mut applications, mut pending, product, b"".to_vec(), true, span),
                     ProductDemand.RegionalWitness(contract, product, span) => capture {
                         let (implementation_owner, first) = try materialize_regional_witness(sources, mut declarations,
-                            mut product_states, mounts, libraries, mut applications, contract, product, span)
+                            mut product_states, mounts, libraries, registry.store, mut applications, contract, product, span)
                         if !library_packages.contains(sources[implementation_owner].package_index) {
                             for function in first..declarations[implementation_owner].functions.len() {
                                 if enqueued.insert((implementation_owner, function)) {
@@ -2330,19 +2350,20 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                     },
                     ProductDemand.DefaultProduct(scope, origin, span) =>
                         capture materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, origin, none, span, scope),
+                            registry.store, mut applications, origin, none, span, scope),
                     ProductDemand.UnaryDefault(origin, argument, span) =>
                         capture materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, origin, present(argument), span, owner),
+                            registry.store, mut applications, origin, present(argument), span, owner),
                     ProductDemand.MultiGeneric(scope, origin, args, span) =>
                         capture materialize_multi_generic(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, scope, origin, take args, span),
+                            registry.store, mut applications, scope, origin, take args, span),
                     ProductDemand.UnaryEnumDefault(origin, argument, span) =>
                         capture materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, origin, argument, span)
+                            registry.store, mut applications, origin, argument, span)
                 }
                 match mat {
                     success(_) => {
+                        link_all(sources, declarations, libraries, mut registry)
                         pending.push_front(DefinitionWork(id, take arguments))
                         continue
                     },
@@ -2611,8 +2632,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     }
     bodies.reverse()
     product_states.reverse()
-    link_tuples(sources, declarations, libraries, mut registry)
-    link_instances(sources, declarations, libraries, mut registry)
+    link_all(sources, declarations, libraries, mut registry)
     phase_time("finish", mut clock)
     var result = List<CheckedModule>()
     for scope in take declarations {

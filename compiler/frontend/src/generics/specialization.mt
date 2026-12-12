@@ -217,6 +217,8 @@ fn outcome_success_identity(payload: EffectPayload, span: Span): GenericArgument
         EffectPayload.OptionalEnumeration(id) => GenericArgument.Optional(Pointee.Enumeration(id)),
         EffectPayload.Text => GenericArgument.Text,
         EffectPayload.BorrowedBytes => GenericArgument.Slice(Pointee.Scalar(Scalar.U8)),
+        EffectPayload.Store(id) => GenericArgument.Store(id),
+        EffectPayload.OptionalStore(id) => GenericArgument.Optional(Pointee.Store(id)),
         EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.ByteSlicePointer(_) | EffectPayload.Erased(_) | EffectPayload.OptionalErased(_) => throw unsupported(span)
     }
 }
@@ -243,6 +245,7 @@ fn readonly_generic_type(argument: GenericArgument, read layouts: List<List<Prod
             _ => none
         },
         GenericArgument.Pointer(acc, pointee) => present(DataType.Pointer(mettle_types.ThinPointer(acc, pointee))),
+        GenericArgument.Store(id) => present(DataType.Store(id)),
         _ => none
     }
 }
@@ -264,6 +267,7 @@ fn readonly_generic_identity(mut body: Body, value: ValueType): GenericArgument?
             SliceElement.Scalar(s) => present(GenericArgument.Slice(Pointee.Scalar(s))),
             SliceElement.Product(id) => present(GenericArgument.Slice(Pointee.Product(id))),
             SliceElement.Enumeration(id) => present(GenericArgument.Slice(Pointee.Enumeration(id))),
+            SliceElement.Store(id) => present(GenericArgument.Slice(Pointee.Store(id))),
             SliceElement.Optional(_) | SliceElement.Text => none
         }
     }
@@ -275,10 +279,12 @@ fn readonly_generic_identity(mut body: Body, value: ValueType): GenericArgument?
             mettle_types.CopyPayload.Scalar(s) => present(GenericArgument.Optional(Pointee.Scalar(s))),
             mettle_types.CopyPayload.Product(p) | mettle_types.CopyPayload.ReadProduct(p) => present(GenericArgument.Optional(Pointee.Product(p))),
             mettle_types.CopyPayload.Enumeration(e) | mettle_types.CopyPayload.ReadEnumeration(e) => present(GenericArgument.Optional(Pointee.Enumeration(e))),
+            mettle_types.CopyPayload.Store(id) => present(GenericArgument.Optional(Pointee.Store(id))),
             mettle_types.CopyPayload.Text | mettle_types.CopyPayload.Callable(_) | mettle_types.CopyPayload.Erased(_) => none
         },
         ValueType.Pointer(pt) => present(GenericArgument.Pointer(pt.access, pt.pointee)),
         ValueType.ByteSlicePointer(_) => present(GenericArgument.Slice(Pointee.Scalar(Scalar.U8))),
+        ValueType.Store(id) => present(GenericArgument.Store(id)),
         ValueType.Concrete(_) | ValueType.Integer(_) =>
             present(GenericArgument.Named(Pointee.Scalar(body.integers.known(value).or(Scalar.I32)))),
         _ => none
@@ -317,6 +323,7 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
                 TypeIdentity.Slice(pt) => GenericArgument.Slice(pt),
                 TypeIdentity.Pointer(acc, pt) => GenericArgument.Pointer(acc, pt),
                 TypeIdentity.ErasedView(shape) => GenericArgument.Erased(shape),
+                TypeIdentity.Store(id) => GenericArgument.Store(id),
                 TypeIdentity.Text => GenericArgument.Text,
                 _ => GenericArgument.Named(Pointee.Scalar(Scalar.U8))
             }
@@ -355,6 +362,7 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
                                             GenericArgument.Slice(pt) => TypeIdentity.Slice(pt),
                                             GenericArgument.Pointer(acc, pt) => TypeIdentity.Pointer(acc, pt),
                                             GenericArgument.Erased(shape) => TypeIdentity.ErasedView(shape),
+                                            GenericArgument.Store(id) => TypeIdentity.Store(id),
                                             GenericArgument.Text => TypeIdentity.Text,
                                             _ => TypeIdentity.Named(Pointee.Scalar(Scalar.U8))
                                         })
@@ -479,6 +487,7 @@ internal fn static_argument<region r>(read context: Context<region r>, value: Ge
         GenericArgument.Optional(value) => pending.push(take value),
         GenericArgument.Slice(value) => pending.push(take value),
         GenericArgument.Erased(_) => { return false },
+        GenericArgument.Store(id) => { return !context.types.store.contains_views(id, true) },
         GenericArgument.Text | GenericArgument.DirectCallback(_) | GenericArgument.Pointer(_, _) | GenericArgument.Constant(_, _) => { return true }
     }
     var seen = Set<(usize, usize, usize)>()

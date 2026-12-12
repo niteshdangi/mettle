@@ -6,6 +6,7 @@ import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode };
 import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement };
 import mettle_types.TypeIdentity;
+import mettle_types.TypeStore;
 import super.super.interface_solving.interface_conformance.register_generic_implementations_for;
 import super.super.types.type_resolution.{ TypeBindings, TypeWork, copy_payload_from_pointee, intern_tuple, resolve_concrete_type };
 import super.super.types.layouts.{ LayoutWork, finish_product_layouts, product_application_fields };
@@ -26,7 +27,7 @@ import super.super.resolution.intrinsics.operator_span;
 
 internal fn materialize_binary_product(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, mut applications: ProductApplications, request: BinaryProductDemand): Unit throws CheckError {
+    read libraries: Map<List<u8>, usize>, read store: TypeStore, mut applications: ProductApplications, request: BinaryProductDemand): Unit throws CheckError {
     let origin = request.origin
     let owner = origin.module_index
     let first = Pointee.Product(request.first)
@@ -44,14 +45,14 @@ internal fn materialize_binary_product(read sources: List<SourceModule>, mut dec
     layouts[owner].push(ProductState(take fields, none, false, false, true, none))
     var work = alloc.vec.from_array([LayoutWork.StartProduct(id, request.span)])
     var enum_entered = List<List<bool>>()
-    try finish_product_layouts(sources, mut declarations, mounts, libraries, mut layouts, mut enum_entered, mut work)
+    try finish_product_layouts(sources, mut declarations, mounts, libraries, store, mut layouts, mut enum_entered, mut work)
     register_product_destructor(source_file(sources, owner).syntax, mut declarations, layouts, id)
     let _ = declarations[owner].binary_product_instances.insert(take key, id)
 }
 
 internal fn materialize_ref_cell(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, owner: usize, payload: Pointee, span: Span): Unit throws CheckError {
+    read libraries: Map<List<u8>, usize>, read store: TypeStore, owner: usize, payload: Pointee, span: Span): Unit throws CheckError {
     var header = ref_cell_header(sources, owner, payload)
     let fields = core.mem.replace(mut header.tuple_fields, none).or_panic()
     let id = ProductId(owner, declarations[owner].products.len())
@@ -59,7 +60,7 @@ internal fn materialize_ref_cell(read sources: List<SourceModule>, mut declarati
     layouts[owner].push(ProductState(take fields, none, false, false, true, none))
     var work = alloc.vec.from_array([LayoutWork.StartProduct(id, span)])
     var enum_entered = List<List<bool>>()
-    try finish_product_layouts(sources, mut declarations, mounts, libraries, mut layouts, mut enum_entered, mut work)
+    try finish_product_layouts(sources, mut declarations, mounts, libraries, store, mut layouts, mut enum_entered, mut work)
     let key = payload.identity_key()
     let _ = declarations[owner].ref_cells.insert(take key, id)
 }
@@ -431,19 +432,19 @@ internal fn has_generic_extension_member(read sources: List<SourceModule>, read 
 
 internal fn materialize_implementation_types(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
-    mut applications: ProductApplications, owner: usize, members: SyntaxNode): Unit throws CheckError {
+    read store: TypeStore, mut applications: ProductApplications, owner: usize, members: SyntaxNode): Unit throws CheckError {
     let source = source_file(sources, owner)
     var roots = List<SyntaxNode>()
     collect_implementation_roots(source.bytes.as_slice(), source.syntax, members, mut roots)
     let (uses, enum_uses) = try collect_application_roots(sources, mut declarations, mounts, libraries, mut applications, owner, take roots)
-    try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut applications)
+    try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, store, mut applications)
     for entry in uses { let _ = declarations[owner].product_applications.insert(entry.key, entry.value) }
     for entry in enum_uses { let _ = declarations[owner].enum_applications.insert(entry.key, entry.value) }
 }
 
 fn flush_new_applications(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, mut applications: ProductApplications): Unit throws CheckError {
+    read libraries: Map<List<u8>, usize>, read store: TypeStore, mut applications: ProductApplications): Unit throws CheckError {
     while !applications.fields.is_empty() || !applications.enum_variants.is_empty() {
         while let present((id, depth)) = applications.fields.pop() {
             try resolve_application_fields(sources, mut declarations, mounts, libraries, mut applications, id, depth)
@@ -507,7 +508,7 @@ fn flush_new_applications(read sources: List<SourceModule>, mut declarations: Li
             for _ in 0usize..declarations[owner].enumerations.len() { entered.push(false) }
             enum_entered.push(take entered)
         }
-        try finish_product_layouts(sources, mut declarations, mounts, libraries, mut layouts, mut enum_entered, mut work)
+        try finish_product_layouts(sources, mut declarations, mounts, libraries, store, mut layouts, mut enum_entered, mut work)
     }
     for product in destructors.as_slice() {
         register_product_destructor(source_file(sources, product.module_index).syntax, mut declarations, layouts, product)
@@ -516,7 +517,7 @@ fn flush_new_applications(read sources: List<SourceModule>, mut declarations: Li
 
 internal fn materialize_generic_apply_product(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
+    read libraries: Map<List<u8>, usize>, read store: TypeStore, mut applications: ProductApplications,
     scope: usize, callee_id: NodeId, span: Span,
     read outer_env: Map<List<u8>, TypeIdentity>): Unit throws CheckError {
     let source = source_file(sources, scope)
@@ -618,7 +619,7 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
         args.push(TypeIdentity.Named(resolved))
     }
     let id = intern_product_application(declarations, mut applications, origin, take args, span, 0usize)
-    try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut applications)
+    try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, store, mut applications)
     register_generic_implementations_for(sources, mut declarations, layouts, mounts, libraries, id)
     let _ = declarations[scope].product_applications.insert(callee.span.begin, id)
 }
@@ -645,13 +646,14 @@ fn identity_to_data(identity: TypeIdentity, read declarations: List<Declarations
         TypeIdentity.Pointer(acc, p) => DataType.Pointer(mettle_types.ThinPointer(acc, p)),
         TypeIdentity.Text => if read access == b"mut" { DataType.ByteSlicePointer(PointerAccess.Mut) } else { DataType.BorrowedText },
         TypeIdentity.ErasedView(shape) => DataType.Erased(shape),
+        TypeIdentity.Store(id) => DataType.Store(id),
         TypeIdentity.Slice(_) | TypeIdentity.Erased => DataType.ByteSlicePointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
     }
 }
 
 fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
+    read libraries: Map<List<u8>, usize>, read store: TypeStore, mut applications: ProductApplications,
     owner: usize, product: ProductId, read substitutions: Map<List<u8>, TypeIdentity>,
     annotation: SyntaxNode, read access: [u8], is_result: bool): DataType throws CheckError {
     let source = source_file(sources, owner)
@@ -672,7 +674,7 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
     }
     if ann.kind.is(NodeKind.TypeOptional) {
         let inner = node(parsed, child(parsed, ann, 0u32))
-        let res = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut applications,
+        let res = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, store, mut applications,
             owner, product, substitutions, inner, b"", false)
         if let present(payload) = res.copy_payload() {
             if let mettle_types.CopyPayload.ReadEnumeration(e) = payload,
@@ -697,7 +699,7 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
             let op = try operator_span(parsed, view)
             let mode = read bytes[op.begin as usize..op.end as usize]
             let inner = node(parsed, child(parsed, view, 0u32))
-            return try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut applications,
+            return try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, store, mut applications,
                 owner, product, substitutions, inner, mode, false)
         }
     }
@@ -705,12 +707,12 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
         let op = try operator_span(parsed, ann)
         let mode = read bytes[op.begin as usize..op.end as usize]
         let inner = node(parsed, child(parsed, ann, 0u32))
-        return try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut applications,
+        return try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, store, mut applications,
             owner, product, substitutions, inner, mode, false)
     }
     if ann.kind.is(NodeKind.TypeSlice) && ann.children.end - ann.children.begin == 1u32 {
         let elem = node(parsed, child(parsed, ann, 0u32))
-        let resolved_elem = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut applications,
+        let resolved_elem = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, store, mut applications,
             owner, product, substitutions, elem, b"", false)
         if read access == b"mut" { return DataType.ByteSlicePointer(PointerAccess.Mut) }
         if let present(se) = SliceElement.from_data(resolved_elem) {
@@ -722,7 +724,7 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
         let acc = try thin_pointer_access(bytes, parsed, ann)
         let pt = node(parsed, child(parsed, ann, 0u32))
         if pt.kind.is(NodeKind.TypeSlice) { return DataType.ByteSlicePointer(acc) }
-        let res = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut applications,
+        let res = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, store, mut applications,
             owner, product, substitutions, pt, b"", false)
         return match res {
             DataType.Scalar(s) => DataType.Pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(s))),
@@ -731,13 +733,14 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
             DataType.Optional(payload) => DataType.Pointer(mettle_types.ThinPointer(acc, Pointee.from_optional(payload))),
             DataType.Erased(shape) => DataType.Erased(shape),
             DataType.Pointer(_) => DataType.Pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.Usize))),
+            DataType.Store(tid) => DataType.Pointer(mettle_types.ThinPointer(acc, Pointee.Store(tid))),
             _ => DataType.Pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8)))
         }
     }
     if ann.kind.is(NodeKind.TypeApply) || ann.kind.is(NodeKind.TypeTuple) {
         if let success(pointee) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
             substitutions, TypeWork.Target(owner, ann, TypeBindings.Outer, 0usize, false)) {
-            try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut applications)
+            try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, store, mut applications)
             return try identity_to_data(TypeIdentity.Named(pointee), declarations, layouts, access, ann.span)
         }
     }
@@ -836,7 +839,7 @@ fn decode_hash_type(read name: [u8]): TypeIdentity? {
 
 internal fn materialize_generic_member(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
+    read libraries: Map<List<u8>, usize>, read store: TypeStore, mut applications: ProductApplications,
     mut pending: Deque<DefinitionWork>, product: ProductId, read member_name: List<u8>,
     is_constructor: bool, span: Span): Unit throws CheckError {
     let hash_type = decode_hash_type(member_name.as_slice())
@@ -984,17 +987,17 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
             let sp = parsed.tokens[mode as usize].span
             read bytes[sp.begin as usize..sp.end as usize]
         } else { b"" }
-        let pty = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut applications,
+        let pty = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, store, mut applications,
             ext_owner, product, substitutions, pann, acc, false)
         params.push(pty)
     }
     let res_ty = if is_constructor { DataType.ProductPlace(product) }
         else {
-            try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut applications,
+            try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, store, mut applications,
                 ext_owner, product, substitutions, node(parsed, header.result), b"", true)
         }
     let err_ty = if let present(eid) = header.error {
-        present(try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut applications,
+        present(try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, store, mut applications,
             ext_owner, product, substitutions, node(parsed, eid), b"", true))
     } else { none }
     let header_idx = declarations[ext_owner].function_headers.len()
@@ -1034,7 +1037,7 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
 
 internal fn materialize_unary_default(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
+    read libraries: Map<List<u8>, usize>, read store: TypeStore, mut applications: ProductApplications,
     origin: ProductId, supplied: GenericArgument?, span: Span, scope: usize): Unit throws CheckError {
     let param_count = declarations[origin.module_index].products[origin.index].parameters.len()
     var args = with_capacity<TypeIdentity>(param_count)
@@ -1061,7 +1064,7 @@ internal fn materialize_unary_default(read sources: List<SourceModule>, mut decl
         args.push(TypeIdentity.Named(resolved))
     }
     let id = intern_product_application(declarations, mut applications, origin, take args, span, 0usize)
-    try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut applications)
+    try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, store, mut applications)
     register_generic_implementations_for(sources, mut declarations, layouts, mounts, libraries, id)
     if let present(argument) = supplied {
         let _ = declarations[origin.module_index].unary_product_instances.insert((origin.index, argument.key()), id)
@@ -1072,17 +1075,17 @@ internal fn materialize_unary_default(read sources: List<SourceModule>, mut decl
 
 internal fn materialize_multi_generic(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
+    read libraries: Map<List<u8>, usize>, read store: TypeStore, mut applications: ProductApplications,
     scope: usize, origin: ProductId, take args: List<TypeIdentity>, span: Span): Unit throws CheckError {
     let id = intern_product_application(declarations, mut applications, origin, take args, span, 0usize)
-    try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut applications)
+    try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, store, mut applications)
     register_generic_implementations_for(sources, mut declarations, layouts, mounts, libraries, id)
     let _ = declarations[scope].product_applications.insert(span.begin, id)
 }
 
 internal fn materialize_unary_enum_default(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
+    read libraries: Map<List<u8>, usize>, read store: TypeStore, mut applications: ProductApplications,
     origin: EnumId, argument: GenericArgument, span: Span): Unit throws CheckError {
     let first = if let present(identity) = argument.identity() { identity }
         else if let GenericArgument.Optional(pointee) = argument { TypeIdentity.Optional(pointee) }
@@ -1108,12 +1111,12 @@ internal fn materialize_unary_enum_default(read sources: List<SourceModule>, mut
         args.push(identity)
     }
     let _ = intern_enum_application(declarations, mut applications, origin, take args, span, 0usize)
-    try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut applications)
+    try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, store, mut applications)
 }
 
 internal fn materialize_tuple_expr(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
+    read libraries: Map<List<u8>, usize>, read store: TypeStore, mut applications: ProductApplications,
     owner: usize, tuple_id: NodeId, read components: [TupleComponent], span: Span): Unit throws CheckError {
     let parsed = read source_file(sources, owner).syntax
     let tuple = node(parsed, tuple_id)
@@ -1126,14 +1129,14 @@ internal fn materialize_tuple_expr(read sources: List<SourceModule>, mut declara
         layouts[owner].push(ProductState(take fields, none, false, copyable, true, none))
         var work = alloc.vec.from_array([LayoutWork.StartProduct(id, span)])
         var enum_entered = List<List<bool>>()
-        try finish_product_layouts(sources, mut declarations, mounts, libraries, mut layouts, mut enum_entered, mut work)
+        try finish_product_layouts(sources, mut declarations, mounts, libraries, store, mut layouts, mut enum_entered, mut work)
     }
     let _ = declarations[owner].product_applications.insert(span.begin, id)
 }
 
 internal fn materialize_tuple(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
+    read libraries: Map<List<u8>, usize>, read store: TypeStore, mut applications: ProductApplications,
     owner: usize, annotation: NodeId, read components: [TupleComponent]): Unit throws CheckError {
     let parsed = read source_file(sources, owner).syntax
     let tuple = node(parsed, annotation)
@@ -1145,5 +1148,5 @@ internal fn materialize_tuple(read sources: List<SourceModule>, mut declarations
     layouts[owner].push(ProductState(take fields, none, false, copyable, true, none))
     var work = alloc.vec.from_array([LayoutWork.StartProduct(id, tuple.span)])
     var enum_entered = List<List<bool>>()
-    try finish_product_layouts(sources, mut declarations, mounts, libraries, mut layouts, mut enum_entered, mut work)
+    try finish_product_layouts(sources, mut declarations, mounts, libraries, store, mut layouts, mut enum_entered, mut work)
 }

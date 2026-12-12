@@ -6,7 +6,7 @@ import mettle_frontend as frontend
 import mettle_ir.{ Arithmetic, Assembly, Bitwise, Comparison, ExtOp, Instruction, Operation, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed }
 import mettle_types.{ AssemblyRegister, DataType, FieldType, Pointee, Scalar, SliceBacking, SliceElement }
-import super.{ Builder, LocalEvent, LoweringError, Value, Work, child, eval_simple_index, owns_value, parameter_value, value_type }
+import super.{ Builder, LocalEvent, LoweringError, Value, Work, address_value, child, eval_simple_index, owns_value, parameter_value, value_type }
 import super.lower_list_index
 import super.patterns.{ field_data_type, split_owned_product }
 
@@ -205,6 +205,9 @@ pub parent fn storage_place(mut builder: Builder, read source: SourceFile, read 
                 let elem_dt = if let present(st) = elem_raw.stored_type() { st } else { elem_raw }
                 builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_dt, ptr_val.slot, idx_val.slot)), ptr_dt, item.span)
                 let elem_ptr = try builder.pop_value(item.span)
+                if let DataType.Store(_) | DataType.Optional(mettle_types.CopyPayload.Store(_)) = elem_dt {
+                    break elem_ptr
+                }
                 let place_ty = if let DataType.Optional(mettle_types.CopyPayload.Product(p)) = elem_dt {
                     DataType.RawOptionalCell(p)
                 } else if writable {
@@ -237,6 +240,9 @@ pub parent fn storage_place(mut builder: Builder, read source: SourceFile, read 
                         } else { elem_ty.as_read_place().or(elem_copy) }
                         builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_ty, ptr_val.slot, idx_val.slot)), ptr_dt, item.span)
                         let elem_ptr = try builder.pop_value(item.span)
+                        if let DataType.Store(_) | DataType.Optional(mettle_types.CopyPayload.Store(_)) = elem_ty {
+                            break elem_ptr
+                        }
                         builder.emit_value(Operation.Ext(ExtOp.make(3u8, place_ty, elem_ptr.slot)), place_ty, item.span)
                         break try builder.pop_value(item.span)
                     }
@@ -317,6 +323,8 @@ pub parent fn storage_place(mut builder: Builder, read source: SourceFile, read 
         } else if address.value_type.as_place().is_present() {
             try builder.address(address, span)
             address = try builder.pop_value(span)
+        } else if let DataType.Store(_) = address.value_type {
+            address = try address_value(mut builder, checked, address, span)
         } else {
             throw LoweringError.Inconsistent(span)
         }
@@ -395,6 +403,24 @@ pub parent fn lower_read_slice_element(mut builder: Builder, read checked: List<
                 let address = try builder.pop_value(span)
                 let view = DataType.ReadEnumPlace(enumeration)
                 builder.emit_value(Operation.Ext(ExtOp.make(3u8, view, address.slot)), view, span)
+                return
+            },
+            DataType.Store(id) => {
+                let pointer = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Store(id)))
+                builder.emit_value(Operation.Ext(ExtOp.make(25u8, pointer, base.slot)), pointer, span)
+                let start = try builder.pop_value(span)
+                builder.emit_value(Operation.Ext(ExtOp.make(4u8, element, start.slot, index.slot)), pointer, span)
+                let address = try builder.pop_value(span)
+                builder.emit_value(Operation.Ext(ExtOp.make(5u8, element, address.slot)), element, span)
+                return
+            },
+            DataType.Optional(mettle_types.CopyPayload.Store(id)) => {
+                let pointer = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.OptionalStore(id)))
+                builder.emit_value(Operation.Ext(ExtOp.make(25u8, pointer, base.slot)), pointer, span)
+                let start = try builder.pop_value(span)
+                builder.emit_value(Operation.Ext(ExtOp.make(4u8, element, start.slot, index.slot)), pointer, span)
+                let address = try builder.pop_value(span)
+                builder.emit_value(Operation.Ext(ExtOp.make(5u8, element, address.slot)), element, span)
                 return
             },
             _ => {}
@@ -496,6 +522,11 @@ pub parent fn lower_place_work(mut builder: Builder, task: Work, read source: So
                 else if let DataType.ByteSlicePointer(_) = base.value_type { DataType.Scalar(Scalar.U8) }
                 else { throw LoweringError.Inconsistent(span) }
             if !writable {
+                if owns_value(checked, element),
+                    (if let DataType.Store(_) | DataType.Optional(mettle_types.CopyPayload.Store(_)) = element { true } else { false }) {
+                    try lower_read_slice_element(mut builder, checked, base, index, element, span)
+                    return
+                }
                 let result = if owns_value(checked, element) { element.borrowed_field() } else { element }
                 builder.emit_value(Operation.SliceIndex(base.slot, index.slot, try index.scalar(span), result, false), result, span)
                 return

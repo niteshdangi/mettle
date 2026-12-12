@@ -3,7 +3,7 @@ import alloc.vec.List
 import mettle_foundation.Span
 import mettle_ir.{ ArrayArgument, Block, Function, FunctionId, Program }
 import mettle_types.{ DataType, ProductId, Scalar }
-import super.{ CallerArguments, EmitError, append_data_type, append_format, append_function_result_type, append_native_parameters, append_product_to_fat_ptr, append_product_type, append_result_slot, append_result_type, append_value, check_product_to_fat_ptr, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_to_fat_ptr_kind, slot_data_type, underlying_place_value, value_at }
+import super.{ CallerArguments, EmitError, append_data_type, append_format, append_function_result_type, append_native_parameters, append_product_to_fat_ptr, append_product_type, append_result_slot, append_result_type, append_value, check_product_to_fat_ptr, data_scalar, is_never_type, is_unit_type, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_to_fat_ptr_kind, slot_data_type, underlying_place_value, value_at }
 
 fn c_extension(scalar: Scalar): read Text from static {
     let width = scalar.integer_width()
@@ -13,7 +13,7 @@ fn c_extension(scalar: Scalar): read Text from static {
 }
 
 pub parent fn append_c_result(mut out: String, read program: Program, value_type: DataType): Unit {
-    if let present(scalar) = value_type.scalar() {
+    if let present(scalar) = data_scalar(value_type) {
         let extension = c_extension(scalar)
         if !extension.is_empty() { out.push_str(extension); out.push_str(" ") }
     }
@@ -22,7 +22,7 @@ pub parent fn append_c_result(mut out: String, read program: Program, value_type
 
 pub parent fn append_c_parameter(mut out: String, read program: Program, value_type: DataType): Unit {
     append_data_type(mut out, program, value_type)
-    if let present(scalar) = value_type.scalar() {
+    if let present(scalar) = data_scalar(value_type) {
         let extension = c_extension(scalar)
         if !extension.is_empty() { out.push_str(" "); out.push_str(extension) }
     }
@@ -57,7 +57,7 @@ fn append_c_formals(mut out: String, read program: Program, read function: Funct
     out.push_str("(")
     var first = true
     for parameter in function.parameters.as_slice() {
-        if parameter.is_scalar(Scalar.Unit) { continue }
+        if is_unit_type(parameter) { continue }
         if !first { out.push_str(", ") }
         first = false
         if declaration { append_c_parameter(mut out, program, parameter) }
@@ -76,7 +76,7 @@ pub parent fn append_c_declaration(mut out: String, read program: Program, read 
     out.push_str(" ")
     append_c_symbol(mut out, symbol.name)
     append_c_formals(mut out, program, function, symbol.variadic, true)
-    if function.result.is_scalar(Scalar.Never) { out.push_str(" noreturn") }
+    if is_never_type(function.result) { out.push_str(" noreturn") }
     out.push_str("\n")
 }
 
@@ -175,7 +175,7 @@ pub parent fn append_call<region r>(mut out: String, read program: Program, read
     let target_function = target.index
     let construction = callee.constructed_result()
     for position in 0usize..variadic.len() {
-        if let DataType.Scalar(scalar) = variadic[position], scalar.integer_width() < 32u32, callee.parameters.len() + position < arguments.len() {
+        if let present(scalar) = data_scalar(variadic[position]), !scalar.is_float() && !scalar.is(Scalar.Char) && !scalar.is(Scalar.Unit) && !scalar.is(Scalar.Never) && scalar.integer_width() < 32u32, callee.parameters.len() + position < arguments.len() {
             let opcode = if scalar.is_signed() { "sext" } else { "zext" }
             let ty = llvm_type(scalar)
             append_format(mut out, f"  %vararg.{block_id}.{call_index}.{position} = {opcode} {ty} ")
@@ -184,7 +184,7 @@ pub parent fn append_call<region r>(mut out: String, read program: Program, read
         }
     }
     if result_index.is_present() && construction.is_none() &&
-        (callee.error.is_present() || !callee.result.is_scalar(Scalar.Unit)) {
+        (callee.error.is_present() || !is_unit_type(callee.result)) {
         append_format(mut out, f"  %v{call_index} = ")
     } else if callee.error.is_present() {
         append_format(mut out, f"  %invoke.{block_id} = ")
@@ -222,7 +222,7 @@ pub parent fn append_call<region r>(mut out: String, read program: Program, read
             argument_index += 1usize
             present(slot)
         } else { none }
-        if parameter.is_scalar(Scalar.Unit) { continue }
+        if is_unit_type(parameter) { continue }
         if !first_argument { out.push_str(", ") }
         first_argument = false
         if callee.c_symbol.is_present() { append_c_parameter(mut out, program, parameter) }
@@ -244,7 +244,7 @@ pub parent fn append_call<region r>(mut out: String, read program: Program, read
         if !first_argument { out.push_str(", ") }
         first_argument = false
         let value_type = variadic[position]
-        if let DataType.Scalar(scalar) = value_type, scalar.integer_width() < 32u32, callee.parameters.len() + position < arguments.len() {
+        if let present(scalar) = data_scalar(value_type), !scalar.is_float() && !scalar.is(Scalar.Char) && !scalar.is(Scalar.Unit) && !scalar.is(Scalar.Never) && scalar.integer_width() < 32u32, callee.parameters.len() + position < arguments.len() {
             append_format(mut out, f"i32 %vararg.{block_id}.{call_index}.{position}")
         } else {
             append_data_type(mut out, program, value_type)
@@ -303,7 +303,7 @@ pub parent fn append_indirect_call(mut out: String, read program: Program, read 
             } else { deref_positions.push(0u8) }
         } else { deref_positions.push(0u8) }
     }
-    if let present(index) = result_index, (error.is_present() || !result.is_scalar(Scalar.Unit)) {
+    if let present(index) = result_index, (error.is_present() || !is_unit_type(result)) {
         append_format(mut out, f"  %v{index} = ")
     } else if error.is_present() {
         append_format(mut out, f"  %invoke.{block_id} = ")
@@ -316,7 +316,7 @@ pub parent fn append_indirect_call(mut out: String, read program: Program, read 
     var first = true
     for position in 0usize..contract.parameters.len() {
         let parameter = contract.parameters[position]
-        if parameter.is_scalar(Scalar.Unit) { continue }
+        if is_unit_type(parameter) { continue }
         if !first { out.push_str(", ") }
         first = false
         append_data_type(mut out, program, parameter)
@@ -374,13 +374,13 @@ pub parent fn append_erased_call(mut out: String, read program: Program, read ca
             }
         } else { deref_positions.push(0u8) }
     }
-    if signature.result.is_scalar(Scalar.Unit) { out.push_str("  ") } else { append_format(mut out, f"  %v{index} = ") }
+    if is_unit_type(signature.result) { out.push_str("  ") } else { append_format(mut out, f"  %v{index} = ") }
     out.push_str("call ")
     append_result_type(mut out, program, signature.result, none)
     append_format(mut out, f" %ecall.fn.{index}(ptr %ecall.data.{index}")
     for position in 0usize..signature.parameters.len() {
         let parameter = signature.parameters[position]
-        if parameter.is_scalar(Scalar.Unit) { continue }
+        if is_unit_type(parameter) { continue }
         out.push_str(", ")
         append_data_type(mut out, program, parameter)
         out.push_str(" ")
