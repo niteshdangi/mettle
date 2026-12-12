@@ -161,8 +161,12 @@ to functions returning `Never` also terminate a CFG path without a value.
 Native generic functions can specialize a `fn(): T` bound to a safe named
 function or an explicitly result-typed, capture-free literal. The exact target
 is part of the specialization and lowers to a typed direct call, including for
-owned results. This does not introduce a closure environment or indirect
-calling convention.
+owned results. Local closure literals can capture borrowed places and take
+ownership of local values. Direct calls to these closures use the enclosing
+frame and bind the arguments for each invocation. Capture-free scalar closures
+can also use a matching thin function pointer signature. Capturing closures
+cannot coerce to thin pointers. General escaping environments, closure-valued
+generic fields and callbacks on generic collection methods remain unsupported.
 Native checking supports same-module static scalar interface methods and
 read receiver methods on scalars and eligible Copy products with scalar inputs
 and results. Concrete scalar read methods can also borrow scalar arguments,

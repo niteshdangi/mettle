@@ -68,6 +68,7 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
     let parsed = read context.source.syntax
     var binding: Binding? = none
     let scalar = match item.kind {
+        NodeKind.Closure => { return try closure_expression(context, mut body, item, id, reachable, expected_value) },
         NodeKind.Interpolation => {
             throw CheckError(CheckPhase.Type, item.span, "an f-string can only be passed to a 'format' parameter")
         },
@@ -985,7 +986,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
         } else { none }
         if let present(found) = local_found {
             if context.format_parameter(found.binding) {
-                throw CheckError(CheckPhase.Type, item.span, "a 'format' parameter can only be forwarded to another 'format' parameter or used as a method receiver")
+                throw CheckError(if body.checking_closure { CheckPhase.CapturedFormat } else { CheckPhase.Type }, item.span, "a 'format' parameter can only be forwarded to another 'format' parameter or used as a method receiver")
             }
             let empty = [0usize; 0]
             if let Binding.DirectCallbackParameter(_) | Binding.OptionalCellParameter(_, _) = found.binding {
@@ -1117,4 +1118,176 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
         }
     }
     finish_expression(mut body, id, scalar, binding, byte_view)
+}
+
+// A local closure has a distinct identity even when its signature is identical to
+// another closure's. Borrowed places remain in the enclosing frame. A take
+// capture gets its own slot, initialized when the closure is constructed.
+fn closure_expression<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
+    id: NodeId, reachable: bool, expected: ValueType?): ValueType? throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let owner = context.owner.module_index
+    let count = item.children.end - item.children.begin
+    if count < 2u32 { throw unsupported(item.span) }
+    let first = node(parsed, child(parsed, item, 0u32))
+    let taking = first.kind.is(NodeKind.Modifier)
+    if taking && read bytes[first.span.begin as usize..first.span.end as usize] != b"take" { throw unsupported(item.span) }
+    let offset = taking as u32
+    let params = node(parsed, child(parsed, item, offset))
+    let root = child(parsed, item, count - 1u32)
+    if !params.kind.is(NodeKind.Parameters) || !node(parsed, root).kind.is(NodeKind.Block) ||
+        count > offset + 3u32 { throw unsupported(item.span) }
+    let arity = params.children.end - params.children.begin
+    let contract = if let present(ValueType.Callable(index)) = expected { present(index) } else { none }
+    if let present(index) = contract, context.declarations[0usize].callables[index].parameters.len() != arity as usize {
+        throw CheckError(CheckPhase.Type, params.span, "closure or function is not compatible with the function pointer")
+    }
+    let mark = body.shadows.len()
+    let boundary = body.local_count
+    for pos in 0u32..arity {
+        let param_id = child(parsed, params, pos)
+        let param = node(parsed, param_id)
+        let pattern = node(parsed, child(parsed, param, 0u32))
+        if !pattern.kind.is(NodeKind.Name) { throw unsupported(pattern.span) }
+        let ty = if param.children.end - param.children.begin == 2u32 {
+            let syntax = node(parsed, child(parsed, param, 1u32))
+            let data = try signature_type(context.sources, context.declarations, context.layouts, context.mounts,
+                context.libraries, owner, syntax, true, false, false, true)
+            if let present(index) = contract, !context.declarations[0usize].callables[index].parameters[pos as usize].is(data) {
+                throw CheckError(CheckPhase.Type, param.span, "closure or function is not compatible with the function pointer")
+            }
+            ValueType.from_data(data)
+        } else if let present(index) = contract {
+            ValueType.from_data(context.declarations[0usize].callables[index].parameters[pos as usize])
+        } else { body.integers.fresh() }
+        let slot = body.local_count
+        body.local_count += 1usize
+        let mutable = if let present(op) = param.operation {
+            let span = parsed.tokens[op as usize].span
+            read bytes[span.begin as usize..span.end as usize] == b"mut"
+        } else { false }
+        body.bind_local(try name(bytes, parsed, pattern), super.super.Local(present(ty), Binding.Local(slot), mutable))
+        body.record(param_id, Fact(present(ty), present(Binding.Local(slot)), none))
+    }
+    let annotation = if count == offset + 3u32 {
+        var syntax = node(parsed, child(parsed, item, offset + 1u32))
+        if syntax.kind.is(NodeKind.TypeBorrow) && syntax.children.end - syntax.children.begin == 1u32 {
+            let inner = node(parsed, child(parsed, syntax, 0u32))
+            if let success(_) = capture scalar_type(bytes, inner) { syntax = inner }
+        }
+        let data = try signature_type(context.sources, context.declarations, context.layouts, context.mounts,
+            context.libraries, owner, syntax, true, true, false, true)
+        present(ValueType.from_result(data))
+    } else if let present(index) = contract {
+        present(ValueType.Concrete(context.declarations[0usize].callables[index].result))
+    } else { none }
+    let enclosing_closure = body.checking_closure
+    body.checking_closure = true
+    let result = try expression(context, mut body, root, reachable, false, false, annotation)
+    body.checking_closure = enclosing_closure
+    if let present(ty) = annotation { try require_type(mut body, result, ty, node(parsed, root).span) }
+    body.restore_scope(mark)
+
+    var pending = List<(NodeId, bool)>()
+    pending.push((root, false))
+    var writes = false
+    var captures = false
+    var last: usize? = none
+    var slots = Map<(bool, usize), usize>()
+    while let present((part_id, write)) = pending.pop() {
+        let part = node(parsed, part_id)
+        if part.kind.is(NodeKind.Closure) { continue }
+        if part.kind.is(NodeKind.Name) || part.kind.is(NodeKind.Field) {
+            var base = part_id
+            var fields = List<usize>()
+            while node(parsed, base).kind.is(NodeKind.Field) {
+                if let present(info) = super.super.checked_fact(body, base),
+                    let present(Binding.Project(_, field) | Binding.ProjectPlace(_, field) | Binding.LoadField(_, field)) = info.binding {
+                    fields.push(field)
+                }
+                base = child(parsed, node(parsed, base), 0u32)
+            }
+            if !node(parsed, base).kind.is(NodeKind.Name) {
+                pending.push((base, false))
+                continue
+            }
+            let present(fact) = super.super.checked_fact(body, base) else { continue }
+            let present(binding) = fact.binding else { continue }
+            let moved = if let Binding.TakeOwned(_, _) = binding { true } else { false }
+            let source = match binding {
+                Binding.TakeOwned(parameter, index) => super.loans.PlaceRoot(parameter, index),
+                Binding.Local(index) => super.loans.PlaceRoot(false, index),
+                Binding.Parameter(index) => super.loans.PlaceRoot(true, index),
+                _ => { continue }
+            }
+            if !source.parameter && source.index >= boundary { continue }
+            captures = true
+            writes = writes || write
+            if taking {
+                let key = (source.parameter, source.index)
+                let slot = if let present(slot) = slots.get(key) { *slot } else {
+                    let slot = body.local_count
+                    body.local_count += 1usize
+                    let owned = context.owns_value(fact.scalar)
+                    if owned { let _ = body.taken_places.insert((source.parameter, source.index)) }
+                    body.captures.push(super.super.ClosureCapture(id, source.parameter, source.index, slot, owned))
+                    let _ = slots.insert((source.parameter, source.index), slot + 0usize)
+                    slot
+                }
+                let captured_binding = if moved { Binding.TakeOwned(false, slot) } else { Binding.Local(slot) }
+                body.record(base, Fact(fact.scalar, present(captured_binding), none))
+            } else {
+                if moved {
+                    throw CheckError(CheckPhase.Ownership, part.span, "moving a captured place requires a take closure")
+                }
+                if !source.parameter {
+                    if let present(previous) = last, previous >= source.index {} else { last = present(source.index) }
+                }
+                fields.reverse()
+                let path = super.loans.PlacePath(source, take fields)
+                body.exclusive_loans.acquire(path, if write { LoanMode.Exclusive } else { LoanMode.Shared })
+            }
+            continue
+        }
+        let mutable = if part.kind.is(NodeKind.Unary) {
+            let op = try operator_span(parsed, part)
+            read bytes[op.begin as usize..op.end as usize] == b"mut"
+        } else { false }
+        var pos = part.children.end
+        while pos > part.children.begin {
+            pos -= 1u32
+            let child_id = parsed.children[pos as usize]
+            let through_view = if part.kind.is(NodeKind.Unary) && write,
+                let present(fact) = super.super.checked_fact(body, part_id),
+                let present(Binding.MutableAlias(_)) = fact.binding { true } else { false }
+            let mutating = (part.kind.is(NodeKind.Assign) && pos == part.children.begin) ||
+                mutable || through_view || (part.kind.is(NodeKind.Group) && write)
+            pending.push((child_id, mutating))
+        }
+    }
+    if !captures {
+        for index in 0usize..context.declarations[0usize].callables.len() {
+            if let present(wanted) = contract, wanted != index { continue }
+            let signature = read context.declarations[0usize].callables[index]
+            if signature.unsafe_call || signature.error.is_present() || signature.outcome.is_present() ||
+                signature.parameters.len() != arity as usize { continue }
+            let present(actual) = result else { continue }
+            let present(scalar) = body.integers.known(actual) else { continue }
+            if !scalar.is(signature.result) { continue }
+            var matches = true
+            for pos in 0u32..arity {
+                let input = super.super.checked_fact(body, child(parsed, params, pos)).or_panic().scalar.or_panic()
+                if let present(sc) = body.integers.known(input), signature.parameters[pos as usize].is_scalar(sc) {}
+                else { matches = false; break }
+            }
+            if !matches { continue }
+            let present(target) = context.declarations[owner].closure_bodies.get((context.owner.index, id.index)) else {
+                body.closure_demand = present(super.super.ClosureDemand(id, root, DataType.Scalar(scalar), present(index)))
+                throw unsupported(item.span)
+            }
+            return finish_expression(mut body, id, present(ValueType.Callable(index)), present(Binding.FunctionAddress(*target)), false)
+        }
+    }
+    finish_expression(mut body, id, present(ValueType.Closure(id)), present(Binding.Closure(writes, captures && !taking, last)), false)
 }

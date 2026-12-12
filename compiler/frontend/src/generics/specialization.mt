@@ -648,7 +648,7 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
             DataType.BorrowedText | DataType.BorrowedBytes => {},
             _ => { throw unsupported(annotation.span) }
         }
-        body.closure_demand = present(ClosureDemand(operand, NodeId(root), result))
+        body.closure_demand = present(ClosureDemand(operand, NodeId(root), result, none))
         throw unsupported(item.span)
     }
     if !item.kind.is(NodeKind.Name) { throw unsupported(item.span) }
@@ -735,6 +735,20 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
         let argument = child(parsed, arguments, index as u32)
         let parameter = generic.parameters[index]
         let span = node(parsed, argument).span
+        let static_slot = match parameter {
+            GenericType.Parameter(slot) | GenericType.DirectCallback(slot, _) => present(slot),
+            _ => none
+        }
+        if let present(slot) = static_slot, generic.bounds[slot].static_bound.is_present() {
+            let source = node(parsed, ungroup(parsed, argument))
+            if source.kind.is(NodeKind.Name),
+                let present(found) = context.resolve(body, try name(context.source.bytes.as_slice(), parsed, source)),
+                let present(ValueType.Closure(closure)) = found.scalar,
+                let present(info) = body.expressions[closure.index as usize - body.first],
+                let present(Binding.Closure(_, true, _)) = info.binding {
+                throw CheckError(CheckPhase.Region, node(parsed, id).span, "viewed source does not outlive the required region")
+            }
+        }
         if let GenericType.ConstArray(element, slot, mode) = parameter {
             let expected = if let present(GenericArgument.Constant(_, count)) = inferred[slot], count <= usize.MAX as u128 {
                 present(ValueType.Array(mettle_types.ScalarArray(element, count as usize)))

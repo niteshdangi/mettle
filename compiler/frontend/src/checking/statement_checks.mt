@@ -467,12 +467,27 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
             !context.owns_value(place.target.scalar) &&
                 !(if let present(ValueType.Outcome(_)) = place.target.scalar { true } else { false })
         } else { false }
+        let capture_mark = body.exclusive_loans.mark()
         let actual = if discard_place, let present(place) = take ignored {
             binding = present(Binding.DiscardPlace)
             place.target.scalar
         } else { try expression(context, mut body, initializer, reachable, view, false, annotation) }
+        if let present(ValueType.Closure(_)) = actual {
+            if let present(ValueType.Callable(_)) = annotation {
+                throw CheckError(CheckPhase.Type, item.span, "expected fn(), found capturing closure")
+            }
+            if let present(uses) = body.receiver_loan_uses.as_view(), !wildcard {
+                let identifier = try name(bytes, parsed, pattern)
+                let end = if let present(last) = uses.get(identifier) { *last } else { id.index }
+                for slot in capture_mark..body.exclusive_loans.mark() {
+                    body.expire_loan_at(end, slot)
+                }
+            }
+        }
+        let inject_callable = if let present(ValueType.Optional(mettle_types.CopyPayload.Callable(contract))) = annotation,
+            let present(ValueType.Callable(found)) = actual, found == contract { present(contract) } else { none }
         let scalar = if let present(expected) = annotation {
-            if !coerce_placeholder_value(context, mut body, initializer, actual, expected) {
+            if inject_callable.is_none() && !coerce_placeholder_value(context, mut body, initializer, actual, expected) {
                 try require_type(mut body, actual, expected, item.span)
             }
             if let ValueType.RegionProduct(_, _) = expected,
@@ -515,7 +530,8 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                 }
             } else if let ValueType.Optional(_) | ValueType.Enumeration(_) | ValueType.Outcome(_) = actual {
             } else if let ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) | ValueType.BorrowedText | ValueType.StaticText | ValueType.BorrowedBytes | ValueType.StaticBytes | ValueType.BorrowedProducts(_) | ValueType.TrackedSlice(_, _) | ValueType.MutableBytes(_) = actual {
-            } else if actual.is_non_scalar() || context.owns_value(scalar) { throw unsupported(item.span) }
+            } else if let ValueType.Closure(_) = actual {}
+            else if actual.is_non_scalar() || context.owns_value(scalar) { throw unsupported(item.span) }
         }
         if !wildcard {
             let identifier = try name(bytes, parsed, pattern)
@@ -537,8 +553,16 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                     read bytes[ic.span.begin as usize..ic.span.begin as usize + 3usize] == b"mut"
             }
             let is_mut_borrow = is_mut_borrow_expr(bytes, parsed, init_cursor)
-            body.bind_local(take identifier, Local(local_type, Binding.Local(index), writable || is_mut_deref || is_mut_ref || is_mut_borrow))
-            binding = present(Binding.Local(index))
+            var local_binding = Binding.Local(index)
+            if is_mut_ref, let present(ValueType.Integer(_) | ValueType.Concrete(_)) = local_type,
+                let present(place) = checked_fact(body, child(parsed, node(parsed, init_cursor), 0u32)),
+                let present(Binding.Local(source)) = place.binding {
+                local_binding = Binding.MutableAlias(source)
+            }
+            body.bind_local(take identifier, Local(local_type, local_binding, writable || is_mut_deref || is_mut_ref || is_mut_borrow))
+            binding = if let present(contract) = inject_callable {
+                present(Binding.OptionalCallableLocal(index, contract))
+            } else { present(Binding.Local(index)) }
         }
         if actual.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
     }
@@ -582,6 +606,17 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
         if target.kind.is(NodeKind.Unary) {
             let u_op = try operator_span(parsed, target)
             if read bytes[u_op.begin as usize..u_op.end as usize] == b"*" {
+                let view = child(parsed, target, 0u32)
+                if node(parsed, view).kind.is(NodeKind.Name),
+                    let present(borrowed) = context.resolve(body, try name(bytes, parsed, node(parsed, view))),
+                    let Binding.MutableAlias(source) = borrowed.binding, let present(ty) = borrowed.scalar {
+                    let actual = try expression(context, mut body, rhs, reachable, false, false, present(ty))
+                    try require_type(mut body, actual, ty, node(parsed, rhs).span)
+                    body.record(view, Fact(borrowed.scalar, present(Binding.Local(source)), none))
+                    body.record(lhs, Fact(borrowed.scalar, present(borrowed.binding), none))
+                    let result = if actual.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+                    return finish_expression(mut body, id, result, present(Binding.Local(source)), byte_view)
+                }
                 if !body.unsafe_context {
                     throw CheckError(CheckPhase.Unsafe, u_op, "operation requires an unsafe block or unsafe function")
                 }
@@ -724,6 +759,7 @@ internal fn check_block<region r>(read context: Context<region r>, mut body: Bod
     let scalar = {
         let mark = body.shadows.len()
         let loan_mark = body.exclusive_loans.mark()
+        let local_mark = body.local_count
         let outer_initializer = body.receiver_loan_initializer
         let outer_uses = core.mem.replace(mut body.receiver_loan_uses, none)
         var result = present(ValueType.Concrete(Scalar.Unit))
@@ -744,6 +780,14 @@ internal fn check_block<region r>(read context: Context<region r>, mut body: Bod
             if result.is_present() {
                 result = if scalar.is_present() && semicolon { present(ValueType.Concrete(Scalar.Unit)) } else { scalar }
             }
+        }
+        if let present(ValueType.Closure(closure)) = result,
+            let present(fact) = checked_fact(body, closure),
+            let present(Binding.Closure(writes, _, present(slot))) = fact.binding, slot >= local_mark {
+            let at = Span(item.span.source, item.span.end - 1u32, item.span.end)
+            throw CheckError(CheckPhase.Ownership, at, if writes {
+                "access or storage conflicts with a live exclusive loan"
+            } else { "access or storage conflicts with a live read loan" })
         }
         body.receiver_loan_initializer = outer_initializer
         body.receiver_loan_uses = take outer_uses

@@ -823,8 +823,31 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
         params.push(recv)
     }
     var format_params = List<usize>()
-    for pid in header.parameters.as_slice() {
+    for parameter_index in 0usize..header.parameters.len() {
+        let pid = header.parameters[parameter_index]
         let pnode = node(parsed, pid)
+        // The callback is a method parameter, not an application of the
+        // receiver's element type. Keep the callable ABI when it is concrete.
+        if let present(generic) = header.generics.as_view(),
+            let super.super.GenericType.DirectCallback(_, bound) = generic.parameters[parameter_index],
+            let super.super.CallbackOutput.Scalar(result) = bound.output {
+            let inputs = node(parsed, bound.inputs)
+            if inputs.children.begin == inputs.children.end {
+                var contract: usize? = none
+                for index in 0usize..declarations[0usize].callables.len() {
+                    let signature = read declarations[0usize].callables[index]
+                    if signature.parameters.is_empty() && signature.result.is(result) &&
+                        signature.error.is_none() && signature.outcome.is_none() && !signature.unsafe_call {
+                        contract = present(index)
+                        break
+                    }
+                }
+                if let present(index) = contract {
+                    params.push(DataType.Callable(index))
+                    continue
+                }
+            }
+        }
         let poff = parameter_annotation(parsed, pnode)
         let pann = node(parsed, child(parsed, pnode, poff))
         if poff == 2u32 {

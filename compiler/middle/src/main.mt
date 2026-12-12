@@ -119,6 +119,7 @@ type PendingBlock {
 
 copy enum LocalEvent { Read(usize, Span), Move(usize), Initialize(usize) }
 copy enum Work {
+    ClosureParameter(usize, Span),
     Evaluate(NodeId), Binary(NodeId), Negate(Span), Complement(Span), Cast(NodeId), Call(NodeId, usize), Chain(NodeId, u32),
     CallWithArrays(NodeId, bool), StackSlice(NodeId, NodeId), FormatRecipe(NodeId), ByteArrayView(u32, bool, ProductId?, Span),
     ByteSliceReborrow(u32, usize, bool, ProductId?, Span),
@@ -1346,6 +1347,10 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 let backing = SliceBacking.Temporary(site)
                 let ty = if let present(id) = descriptor { DataType.ExclusiveByteDescriptor(id, backing) } else { backing.byte_view(writable) }
                 builder.emit_value(Operation.ByteSliceReborrow(site, source.slot, writable, descriptor), ty, at)
+            },
+            Work.ClosureParameter(slot, at) => {
+                let input = try builder.pop_value(at)
+                try builder.bind(expressions, slot, input, at)
             },
             Work.Unit(at) => builder.emit(Operation.Unit, Scalar.Unit, at),
             Work.Boolean(value, at) => builder.emit(Operation.Boolean(value), Scalar.Bool, at),

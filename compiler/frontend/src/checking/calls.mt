@@ -81,6 +81,35 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
         let value = if result.is_scalar(Scalar.Never) { none } else { present(ValueType.from_result(result)) }
         return finish_expression(mut body, id, value, present(Binding.Function(target)), byte_view)
     }
+    if callee.kind.is(NodeKind.Name),
+        let present(found) = context.resolve(body, try name(bytes, parsed, callee)),
+        let present(ValueType.Closure(closure)) = found.scalar {
+        let syntax = node(parsed, closure)
+        let offset = node(parsed, child(parsed, syntax, 0u32)).kind.is(NodeKind.Modifier) as u32
+        let parameters = node(parsed, child(parsed, syntax, offset))
+        let root = parsed.children[(syntax.children.end - 1u32) as usize]
+        let metadata = checked_fact(body, closure).or_panic()
+        if let present(Binding.Closure(true, _, _)) = metadata.binding, !found.writable {
+            throw CheckError(CheckPhase.Ownership, callee.span, "mut view requires a mutable place")
+        }
+        let count = parameters.children.end - parameters.children.begin
+        if arguments.children.end - arguments.children.begin > count {
+            throw CheckError(CheckPhase.Type, node(parsed, child(parsed, arguments, count)).span, "unknown or excess argument")
+        }
+        if arguments.children.end - arguments.children.begin < count {
+            throw CheckError(CheckPhase.Type, item.span, "missing required argument")
+        }
+        var result = checked_fact(body, root).or_panic().scalar
+        for position in 0u32..count {
+            let input = child(parsed, parameters, position)
+            let expected = checked_fact(body, input).or_panic().scalar.or_panic()
+            let arg = child(parsed, arguments, position)
+            let actual = try expression(context, mut body, arg, reachable, false, false, present(expected))
+            try require_type(mut body, actual, expected, node(parsed, arg).span)
+            if actual.is_none() { result = none }
+        }
+        return finish_expression(mut body, id, result, present(Binding.ClosureCall(closure)), byte_view)
+    }
     let indirect = if body.required_constant { false }
         else if callee.kind.is(NodeKind.Name), let present(found) = context.resolve(body, try name(bytes, parsed, callee)) {
             if let present(ValueType.Callable(_)) = found.scalar { true } else { false }
@@ -124,6 +153,14 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
     }
     let path = if callee.kind.is(NodeKind.GenericApply) { node(parsed, child(parsed, callee, 0u32)) } else { callee }
     let intrinsic_scope = macro_reference_scope(context.source, path.span.begin)
+    if arguments.children.end - arguments.children.begin == 1u32,
+        try intrinsic_path(context, body, path, b"fn_addr", intrinsic_scope) {
+        let arg = node(parsed, child(parsed, arguments, 0u32))
+        if arg.kind.is(NodeKind.Name), let present(local_fn) = context.resolve(body, try name(bytes, parsed, arg)),
+            let present(ValueType.Closure(_)) = local_fn.scalar {
+            throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
+        }
+    }
     if try intrinsic_path(context, body, path, b"black_box", intrinsic_scope, b"hint") {
         if body.required_constant {
             throw CheckError(CheckPhase.Feature, item.span, "unsupported expression in native required constant")
@@ -1298,6 +1335,10 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                     else { none }
                 let actual = try expression(context, mut body, argument, reachable && completes, false, false, hint_vt)
                 if let present(value) = actual {
+                    if let ValueType.Closure(closure) = value, signature.bounds[slot].static_bound.is_present(),
+                        let present(info) = checked_fact(body, closure), let present(Binding.Closure(_, true, _)) = info.binding {
+                        throw CheckError(CheckPhase.Region, node(parsed, id).span, "viewed source does not outlive the required region")
+                    }
                     if let ValueType.Integer(_) = value, body.integers.known(value).is_none() {
                         if let present(ga) = inferred[slot] {
                             if let GenericArgument.Named(Pointee.Scalar(sc)) = ga {
@@ -1327,6 +1368,10 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                     else { none }
                 let actual = try place_argument(context, mut body, argument, reachable && completes, true, true, hint_vt)
                 if let present(value) = actual {
+                    if let ValueType.Closure(closure) = value, signature.bounds[slot].static_bound.is_present(),
+                        let present(info) = checked_fact(body, closure), let present(Binding.Closure(_, true, _)) = info.binding {
+                        throw CheckError(CheckPhase.Region, node(parsed, id).span, "viewed source does not outlive the required region")
+                    }
                     if let ValueType.Integer(_) = value, body.integers.known(value).is_none() {
                         if let present(GenericArgument.Named(Pointee.Scalar(sc))) = inferred[slot] {
                             try require_type(mut body, actual, ValueType.Concrete(sc), span)
@@ -1999,6 +2044,10 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
     try require_call_safety(signature.unsafe_call || variadic, body.unsafe_context, span)
     let supplied = (arguments.children.end - arguments.children.begin) as usize + first
     let required = if let present(defaults) = signature.defaults { defaults.first_parameter } else { signature.parameters.len() }
+    if !variadic && supplied > signature.parameters.len() && first <= signature.parameters.len() {
+        let excess = child(parsed, arguments, (signature.parameters.len() - first) as u32)
+        throw CheckError(CheckPhase.Type, node(parsed, excess).span, "unknown or excess argument")
+    }
     if supplied < required || (!variadic && supplied > signature.parameters.len()) {
         throw CheckError(CheckPhase.Type, span, "function argument count does not match its parameters")
     }

@@ -754,7 +754,50 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                 builder.work.push(Work.Evaluate(parsed.children[position as usize]))
             }
         },
+        NodeKind.Closure => {
+            for entry in expressions.captures.as_slice() {
+                if entry.closure.index != id.index { continue }
+                let source_slot = if entry.parameter { signature.local_count + entry.source } else { entry.source }
+                let value = if entry.owned {
+                    let consumed = try builder.consume_local(source_slot, span)
+                    let moved = try builder.take_value(consumed, span)
+                    if consumed.root.is_present() {
+                        let ty = moved.value_type
+                        builder.values.push(moved)
+                        try builder.protect(ty, span)
+                        try builder.pop_value(span)
+                    } else { moved }
+                } else if entry.parameter {
+                    let input = try parameter_value(mut builder, expressions, signature, entry.source, span)
+                    try builder.load(input, span)
+                } else {
+                    let pos = try builder.local_position(source_slot, span)
+                    try builder.load(builder.locals[pos].value, span)
+                }
+                try builder.bind(expressions, entry.slot, value, span)
+            }
+            builder.emit(Operation.Unit, Scalar.Unit, span)
+        },
         NodeKind.Call => {
+            if let present(Binding.ClosureCall(closure)) = fact.binding {
+                let syntax = parsed.nodes[closure.index as usize]
+                let offset = parsed.nodes[child(parsed, syntax, 0usize).index as usize].kind.is(NodeKind.Modifier) as usize
+                let parameters = parsed.nodes[child(parsed, syntax, offset).index as usize]
+                let args = parsed.nodes[child(parsed, item, 1usize).index as usize]
+                builder.work.push(Work.LeaveScope(builder.locals.len(), span))
+                builder.work.push(Work.Evaluate(parsed.children[(syntax.children.end - 1u32) as usize]))
+                var pos = (parameters.children.end - parameters.children.begin) as usize
+                while pos != 0usize {
+                    pos -= 1usize
+                    let param = child(parsed, parameters, pos)
+                    let present(Binding.Local(slot)) = expressions.expression(param).or_panic().binding else {
+                        throw LoweringError.Inconsistent(span)
+                    }
+                    builder.work.push(Work.ClosureParameter(slot, span))
+                    builder.work.push(Work.Evaluate(child(parsed, args, pos)))
+                }
+                return
+            }
             if let present(Binding.ByteWindows(base, width)) = fact.binding {
                 if let present(wf) = expressions.expression(width), let present(0u128) = wf.integer {
                     builder.emit_value(Operation.StaticView(b"window size must be nonzero".to_vec(), true), DataType.StaticText, span)
