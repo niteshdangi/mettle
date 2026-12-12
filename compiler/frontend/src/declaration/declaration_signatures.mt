@@ -237,11 +237,12 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 }
                 let key = (owner_kind, owner_index, take identifier)
                 let target = FunctionDeclaration(module_index, declarations[module_index].function_headers.len())
+                let method_index = target.index
                 if declarations[target_module].inherent_methods.insert(take key, target).is_present() {
                     throw CheckError(CheckPhase.Type, node(parsed, id).span, "overlapping inherent method declarations")
                 }
                 if let InherentOwner.Product(p) = owner {
-                    let _ = method_owners.insert((module_index, target.index), p)
+                    let _ = method_owners.insert((module_index, method_index), p)
                 }
                 var method_header = take header
                 if method_header.region_binder.is_none() { method_header.region_binder = region_binder }
@@ -537,6 +538,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 continue
             }
             definitions.push(present(functions.len()))
+            let method_index = index
             parameter_owners.push(index)
             let foreign = header.c_symbol.is_present()
             var region_source: usize? = none
@@ -924,7 +926,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 else if annotation.kind.is(NodeKind.Block) { DataType.Scalar(Scalar.Unit) }
                 else if annotation.kind.is(NodeKind.TypeName) &&
                     read bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Self",
-                    let present(p) = method_owners.get((module_index, index)) { DataType.Product(*p) }
+                    let present(p) = method_owners.get((module_index, method_index)) { DataType.Product(*p) }
                 else if let present(result) = region_result { result }
                 else if let present(result) = named_borrow { result }
                 else if let present(result) = borrowed { result }
