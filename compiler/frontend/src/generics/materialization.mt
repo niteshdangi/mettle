@@ -64,9 +64,39 @@ internal fn materialize_ref_cell(read sources: List<SourceModule>, mut declarati
     let _ = declarations[owner].ref_cells.insert(take key, id)
 }
 
+fn meets_copy_bounds(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    owner: usize, binder: SyntaxNode, read substitutions: Map<List<u8>, TypeIdentity>): bool {
+    let source = source_file(sources, owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    for pos in binder.children.begin..binder.children.end {
+        let parameter = node(parsed, parsed.children[pos as usize])
+        if parameter.children.end - parameter.children.begin < 2u32 { continue }
+        let identifier = node(parsed, child(parsed, parameter, 0u32))
+        let present(argument) = substitutions.get(bytes[identifier.span.begin as usize..identifier.span.end as usize].to_vec()) else { continue }
+        let copyable = match *argument {
+            TypeIdentity.Named(Pointee.Product(p)) | TypeIdentity.Optional(Pointee.Product(p)) =>
+                declarations[p.module_index].products[p.index].copyable,
+            TypeIdentity.Named(Pointee.Enumeration(e)) | TypeIdentity.Optional(Pointee.Enumeration(e)) =>
+                declarations[e.module_index].enumerations[e.index].copyable,
+            _ => true
+        }
+        if copyable { continue }
+        for at in (parameter.children.begin + 1u32)..parameter.children.end {
+            let bounds = node(parsed, parsed.children[at as usize])
+            if !bounds.kind.is(NodeKind.Bounds) { continue }
+            for slot in bounds.children.begin..bounds.children.end {
+                let bound = node(parsed, parsed.children[slot as usize]).span
+                if read bytes[bound.begin as usize..bound.end as usize] == b"Copy" { return false }
+            }
+        }
+    }
+    true
+}
+
 fn find_generic_extension_member(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
-    product: ProductId, read member_name: List<u8>, is_constructor: bool): (usize, ActiveItem, NodeId, Map<List<u8>, TypeIdentity>)? {
+    product: ProductId, read member_name: List<u8>, is_constructor: bool, check_bounds: bool = true): (usize, ActiveItem, NodeId, Map<List<u8>, TypeIdentity>)? {
     let concrete = read declarations[product.module_index].products[product.index]
     let origin = if let present(application) = concrete.application.as_view() { application.origin } else { product }
     let header = read declarations[origin.module_index].products[origin.index]
@@ -247,6 +277,29 @@ fn find_generic_extension_member(read sources: List<SourceModule>, read declarat
         let want_impl = pass == 1usize
         if is_constructor && want_impl { break }
         for owner in 0usize..sources.len() {
+            if want_impl {
+                let source = source_file(sources, owner)
+                let parsed = read source.syntax
+                for extension in declarations[owner].nominal_implementations.as_slice() {
+                    let item = node(parsed, extension.id)
+                    if !item.kind.is(NodeKind.Extension) { continue }
+                    let offset = extension.offset + (interfaces.unsafe_extension(source.bytes.as_slice(), parsed, extension) as u32)
+                    let target = node(parsed, child(parsed, item, offset))
+                    if !target.kind.is(NodeKind.TypeApply) { continue }
+                    let present(concrete_id) = declarations[owner].product_applications.get(target.span.begin) else { continue }
+                    if !concrete_id.is(product) { continue }
+                    let members = node(parsed, child(parsed, item, item.children.end - item.children.begin - 1u32))
+                    for pos in members.children.begin..members.children.end {
+                        let mid = parsed.children[pos as usize]
+                        let method = node(parsed, mid)
+                        if !method.kind.is(NodeKind.Function) { continue }
+                        let success(shape) = take capture interfaces.method_shape(source.bytes.as_slice(), parsed, method) else { continue }
+                        if shape.name == member_name {
+                            return present((owner, extension, mid, Map<List<u8>, TypeIdentity>()))
+                        }
+                    }
+                }
+            }
             if declarations[owner].generic_extensions.is_empty() { continue }
             let source = source_file(sources, owner)
             let parsed = read source.syntax
@@ -294,6 +347,9 @@ fn find_generic_extension_member(read sources: List<SourceModule>, read declarat
                     }
                 }
                 if !matched { continue }
+                if check_bounds && !meets_copy_bounds(sources, declarations, owner, node(parsed, child(parsed, item, gp_offset)), substitutions) {
+                    continue
+                }
                 let template_params = read declarations[origin.module_index].products[origin.index].parameters
                 for i in 0usize..template_params.len() {
                     if i < app.arguments.len() && !substitutions.contains_key(template_params[i].name) {
@@ -349,7 +405,7 @@ fn find_generic_extension_member(read sources: List<SourceModule>, read declarat
 internal fn has_generic_extension_member(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     product: ProductId, read member_name: List<u8>, is_constructor: bool): bool {
-    find_generic_extension_member(sources, declarations, mounts, libraries, product, member_name, is_constructor).is_present()
+    find_generic_extension_member(sources, declarations, mounts, libraries, product, member_name, is_constructor, false).is_present()
 }
 
 internal fn materialize_implementation_types(read sources: List<SourceModule>, mut declarations: List<Declarations>,
@@ -773,7 +829,7 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
         else { member_name.as_slice().to_vec() }
     let present((ext_owner, extension, member_id, raw_subs)) = take find_generic_extension_member(
         sources, declarations, mounts, libraries, product, lookup_name, is_constructor) else {
-        throw unsupported(span)
+        throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function")
     }
     var substitutions = take raw_subs
     let _ = substitutions.insert(b"Self".to_vec(), TypeIdentity.Named(Pointee.Product(product)))
@@ -915,18 +971,21 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
 internal fn materialize_unary_default(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
-    origin: ProductId, argument: GenericArgument, span: Span): Unit throws CheckError {
-    let first = if let present(f) = argument.identity() { f }
-        else if let GenericArgument.Optional(p) = argument { TypeIdentity.Optional(p) }
-        else { throw unsupported(span) }
+    origin: ProductId, supplied: GenericArgument?, span: Span, scope: usize): Unit throws CheckError {
     let param_count = declarations[origin.module_index].products[origin.index].parameters.len()
     var args = with_capacity<TypeIdentity>(param_count)
     var env = Map<List<u8>, TypeIdentity>()
-    let first_copy = first
-    args.push(first)
-    let first_name = declarations[origin.module_index].products[origin.index].parameters[0usize].name.as_slice().to_vec()
-    let _ = env.insert(take first_name, first_copy)
-    for i in 1usize..param_count {
+    if let present(argument) = supplied {
+        let first = if let present(f) = argument.identity() { f }
+            else if let GenericArgument.Optional(p) = argument { TypeIdentity.Optional(p) }
+            else { throw unsupported(span) }
+        let first_copy = first
+        args.push(first)
+        let first_name = declarations[origin.module_index].products[origin.index].parameters[0usize].name.as_slice().to_vec()
+        let _ = env.insert(take first_name, first_copy)
+    }
+    let start = args.len()
+    for i in start..param_count {
         let present(def_ty) = declarations[origin.module_index].products[origin.index].parameters[i].default_type else {
             throw unsupported(span)
         }
@@ -940,7 +999,21 @@ internal fn materialize_unary_default(read sources: List<SourceModule>, mut decl
     let id = intern_product_application(declarations, mut applications, origin, take args, span, 0usize)
     try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut applications)
     register_generic_implementations_for(sources, mut declarations, layouts, mounts, libraries, id)
-    let _ = declarations[origin.module_index].unary_product_instances.insert((origin.index, argument.key()), id)
+    if let present(argument) = supplied {
+        let _ = declarations[origin.module_index].unary_product_instances.insert((origin.index, argument.key()), id)
+    } else {
+        let _ = declarations[scope].product_applications.insert(span.begin, id)
+    }
+}
+
+internal fn materialize_multi_generic(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
+    scope: usize, origin: ProductId, take args: List<TypeIdentity>, span: Span): Unit throws CheckError {
+    let id = intern_product_application(declarations, mut applications, origin, take args, span, 0usize)
+    try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut applications)
+    register_generic_implementations_for(sources, mut declarations, layouts, mounts, libraries, id)
+    let _ = declarations[scope].product_applications.insert(span.begin, id)
 }
 
 internal fn materialize_unary_enum_default(read sources: List<SourceModule>, mut declarations: List<Declarations>,

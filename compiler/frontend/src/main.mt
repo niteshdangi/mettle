@@ -66,7 +66,7 @@ pub import checking.body_checking.{ literal_condition, loop_label };
 import declaration.declarations.{ check_foreign_symbols, collect, resolve_defaults };
 import generics.materialization.{ append_usize_decimal, encode_hash_type, has_generic_extension_member, materialize_binary_product,
     materialize_generic_apply_product, materialize_generic_member, materialize_ref_cell, materialize_tuple, materialize_tuple_expr,
-    materialize_unary_default, materialize_unary_enum_default };
+    materialize_multi_generic, materialize_unary_default, materialize_unary_enum_default };
 
 pub copy enum CheckPhase { CapturedFormat, Feature, Lex, Name, Type, Signature, Attribute, Macro, Constant, Parse, Limit, Unsafe, Ownership, Effects, Region }
 
@@ -392,7 +392,8 @@ enum ProductDemand {
     TupleExpr(usize, NodeId, List<TupleComponent>, Span),
     GenericMethod(ProductId, List<u8>, Span), GenericConstructor(ProductId, Span),
     RegionalWitness(interfaces.InterfaceId, ProductId, Span),
-    GenericApplyProduct(usize, NodeId, Span), UnaryDefault(ProductId, GenericArgument, Span),
+    DefaultProduct(usize, ProductId, Span), GenericApplyProduct(usize, NodeId, Span), UnaryDefault(ProductId, GenericArgument, Span),
+    MultiGeneric(usize, ProductId, List<TypeIdentity>, Span),
     UnaryEnumDefault(EnumId, GenericArgument, Span)
 }
 copy type ClosureDemand { expression: NodeId; body: NodeId; result: DataType; contract: usize? }
@@ -411,7 +412,7 @@ pub copy enum Binding {
     Closure(bool, bool, usize?), ClosureCall(NodeId), OptionalCallableLocal(usize, usize), MutableAlias(usize),
     Function(FunctionId), ValueReceiverCall(FunctionId), ThrowingCall(FunctionId, DataType, bool),
     EnumComparison(FunctionId),
-    Parameter(usize), Local(usize), Loop(NodeId), Abort, BlackBox(NodeId), Constant(usize), DiscardPlace,
+    Parameter(usize), Local(usize), Loop(NodeId), Abort, BlackBox(NodeId), NumericCast(NodeId), Constant(usize), DiscardPlace,
     ConstantText(usize, Span), StaticScalar(usize), StaticAtomic(usize), AtomicOrder(mettle_types.AtomicOrdering),
     AtomicLoad(NodeId), AtomicCompareExchange(NodeId),
     ReadOptionalCell(CellSource, ProductId), OptionalCellArgument(CellSource, ProductId), OptionalCellParameter(usize, ProductId),
@@ -1767,7 +1768,7 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
             if header_index >= declarations[owner].function_headers.len() { continue }
             let header = read declarations[owner].function_headers[header_index]
             if header.body.index != function.body.index || header.result.index != header.body.index { continue }
-            if header.method_receiver.is_present() || !function.result.is_scalar(Scalar.Unit) { continue }
+            if !function.result.is_scalar(Scalar.Unit) { continue }
             let syntax = read source_file(sources, owner).syntax
             if !node(syntax, function.declaration).kind.is(NodeKind.Function) { continue }
             candidates.push(FunctionId(owner, index))
@@ -1854,8 +1855,13 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                     none => { break },
                     present(ProductDemand.UnaryDefault(origin, argument, span)) => {
                         try materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, origin, argument, span)
+                            mut applications, origin, present(argument), span, owner)
                         if dependent_product_instance(declarations, origin, argument).is_none() { throw unsupported(span) }
+                    },
+                    present(ProductDemand.MultiGeneric(scope, origin, args, span)) => {
+                        try materialize_multi_generic(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut applications, scope, origin, take args, span)
+                        if !declarations[scope].product_applications.contains_key(span.begin) { throw unsupported(span) }
                     },
                     present(ProductDemand.UnaryEnumDefault(origin, argument, span)) => {
                         try materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
@@ -2061,9 +2067,15 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                             }
                         }
                     },
+                    ProductDemand.DefaultProduct(scope, origin, span) =>
+                        capture materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut applications, origin, none, span, scope),
                     ProductDemand.UnaryDefault(origin, argument, span) =>
                         capture materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, origin, argument, span),
+                            mut applications, origin, present(argument), span, owner),
+                    ProductDemand.MultiGeneric(scope, origin, args, span) =>
+                        capture materialize_multi_generic(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut applications, scope, origin, take args, span),
                     ProductDemand.UnaryEnumDefault(origin, argument, span) =>
                         capture materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
                             mut applications, origin, argument, span)

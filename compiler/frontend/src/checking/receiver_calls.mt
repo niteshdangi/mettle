@@ -673,6 +673,9 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
     let spelling = read bytes[member.span.begin as usize..member.span.end as usize]
+    if spelling == b"drop" && arguments.children.begin == arguments.children.end {
+        throw CheckError(CheckPhase.Ownership, callee.span, "cannot invoke a destructor directly")
+    }
     if spelling == b"partition_point",
         let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
         !application.arguments.is_empty(), let TypeIdentity.Named(pointee) = application.arguments[0usize],
@@ -952,6 +955,17 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 arguments, reachable, mark, capturing)
             body.record(id, Fact(value, none, none))
             return ReceiverCall.Checked(value)
+        }
+        if spelling == b"drop" && context.declarations[product.module_index].products[product.index].destructor.is_present() {
+            throw CheckError(CheckPhase.Ownership, callee.span, "cannot invoke a destructor directly")
+        }
+        if arguments.children.begin == arguments.children.end &&
+            ref_cell_payload(context.declarations, context.layouts, product).is_present() {
+            if spelling == b"try_borrow_unguarded" {
+                try super.super.require_call_safety(true, body.unsafe_context, callee.span)
+            } else if spelling == b"get_mut", let present(place) = placed.as_view(), !place.target.writable {
+                throw CheckError(CheckPhase.Ownership, callee.span, "mut view requires a mutable place")
+            }
         }
         if (spelling == b"borrow_mut" || spelling == b"borrow" || spelling == b"try_borrow_mut" || spelling == b"try_borrow") &&
             arguments.children.begin == arguments.children.end,

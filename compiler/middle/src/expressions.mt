@@ -103,6 +103,11 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
         builder.emit(Operation.Unit, Scalar.Unit, span)
         return
     }
+    if let present(Binding.NumericCast(operand)) = fact.binding {
+        builder.work.push(Work.Cast(id))
+        builder.work.push(Work.Evaluate(operand))
+        return
+    }
     if let present(Binding.BlackBox(operand)) = fact.binding {
         builder.work.push(Work.BlackBox(id))
         builder.work.push(Work.Evaluate(operand))
