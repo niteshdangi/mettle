@@ -254,7 +254,10 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
             let static_storage = item.kind.is(NodeKind.Static)
             let first = node(parsed, child(parsed, item, declaration.offset))
             let visibility = try item_visibility(bytes, parsed, first, has_parent, item.span)
-            let offset = declaration.offset + (first.kind.is(NodeKind.Visibility) as u32)
+            let vis_offset = declaration.offset + (first.kind.is(NodeKind.Visibility) as u32)
+            let first_after_vis = node(parsed, child(parsed, item, vis_offset))
+            let mutable_static = static_storage && first_after_vis.kind.is(NodeKind.Modifier)
+            let offset = vis_offset + (mutable_static as u32)
             let binding = node(parsed, child(parsed, item, offset))
             if static_storage && (binding.kind.is(NodeKind.Modifier) || item.children.end - item.children.begin != offset + 3u32 ||
                 declaration.offset != 0u32) { throw unsupported(item.span) }
@@ -266,24 +269,24 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
             let initializer = child(parsed, item, offset + 2u32)
             if static_storage && !annotation.kind.is(NodeKind.TypeArray) {
                 if let present(payload) = try optional_cell_annotation(sources, mounts, libraries, index, annotation) {
-                    constants.push(Constant(index, initializer, ConstantType.StaticOptionalCell(payload, static_count), visibility, none))
+                    constants.push(Constant(index, initializer, ConstantType.StaticOptionalCell(payload, static_count), visibility, none, mutable_static))
                     static_count += 1usize
                     continue
                 }
                 if let present(scalar) = try atomic_annotation(sources, mounts, libraries, index, annotation) {
-                    constants.push(Constant(index, initializer, ConstantType.StaticAtomic(scalar, static_count), visibility, none))
+                    constants.push(Constant(index, initializer, ConstantType.StaticAtomic(scalar, static_count), visibility, none, mutable_static))
                     static_count += 1usize
                     continue
                 }
                 if let present(scalar) = primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]),
                     annotation.kind.is(NodeKind.TypeName) {
                     if !scalar.has_scalar_storage() { throw unsupported(annotation.span) }
-                    constants.push(Constant(index, initializer, ConstantType.StaticScalar(scalar, static_count), visibility, none))
+                    constants.push(Constant(index, initializer, ConstantType.StaticScalar(scalar, static_count), visibility, none, mutable_static))
                     static_count += 1usize
                     continue
                 }
                 if annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypeApply) {
-                    constants.push(Constant(index, initializer, ConstantType.StaticProduct, visibility, none))
+                    constants.push(Constant(index, initializer, ConstantType.StaticProduct, visibility, none, mutable_static))
                     continue
                 }
                 throw unsupported(annotation.span)
@@ -306,13 +309,13 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
                             throw CheckError(CheckPhase.Constant, array.span, "constant aggregate length does not match")
                         }
                         constants.push(Constant(index, initializer, ConstantType.Scalar(scalar), visibility,
-                            present(ConstantArrayElements(constants.len() + 1usize, count, item.span, static_storage))))
+                            present(ConstantArrayElements(constants.len() + 1usize, count, item.span, static_storage)), false))
                         for position in array.children.begin..array.children.end {
-                            constants.push(Constant(index, parsed.children[position as usize], ConstantType.Scalar(scalar), ModuleVisibility.Private, none))
+                            constants.push(Constant(index, parsed.children[position as usize], ConstantType.Scalar(scalar), ModuleVisibility.Private, none, false))
                         }
                         continue
                     }
-                    constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none))
+                    constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none, false))
                     continue
                 }
                 if !extent.kind.is(NodeKind.Integer) || !array.kind.is(NodeKind.Array) { throw unsupported(annotation.span) }
@@ -328,18 +331,18 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
                     throw CheckError(CheckPhase.Constant, array.span, "constant aggregate length does not match")
                 }
                 constants.push(Constant(index, initializer, ConstantType.Scalar(scalar), visibility,
-                    present(ConstantArrayElements(constants.len() + 1usize, count, item.span, static_storage))))
+                    present(ConstantArrayElements(constants.len() + 1usize, count, item.span, static_storage)), mutable_static))
                 for position in array.children.begin..array.children.end {
-                    constants.push(Constant(index, parsed.children[position as usize], ConstantType.Scalar(scalar), ModuleVisibility.Private, none))
+                    constants.push(Constant(index, parsed.children[position as usize], ConstantType.Scalar(scalar), ModuleVisibility.Private, none, false))
                 }
                 continue
             }
             if let present(pointee) = try static_read_pointee(bytes, parsed, annotation) {
                 if pointee.kind.is(NodeKind.TypeName) &&
                     read bytes[pointee.span.begin as usize..pointee.span.end as usize] == b"Text" {
-                    constants.push(Constant(index, initializer, ConstantType.StaticText(child(parsed, item, offset + 1u32)), visibility, none))
+                    constants.push(Constant(index, initializer, ConstantType.StaticText(child(parsed, item, offset + 1u32)), visibility, none, mutable_static))
                 } else {
-                    constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none))
+                    constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none, mutable_static))
                 }
                 continue
             }
@@ -348,11 +351,11 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
                 annotation.kind.is(NodeKind.TypeBorrow) ||
                 (annotation.kind.is(NodeKind.TypeName) && primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]).is_none()) ||
                 annotation.kind.is(NodeKind.TypeApply) {
-                constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none))
+                constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none, mutable_static))
                 continue
             }
             let scalar = try scalar_type(bytes, annotation)
-            constants.push(Constant(index, initializer, ConstantType.Scalar(scalar), visibility, none))
+            constants.push(Constant(index, initializer, ConstantType.Scalar(scalar), visibility, none, mutable_static))
             continue
         }
         if item.kind.is(NodeKind.MacroInvocation),

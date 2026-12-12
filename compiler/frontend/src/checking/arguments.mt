@@ -7,11 +7,11 @@ import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, ProductId, Sc
 import mettle_types.TypeIdentity;
 import super.patterns.coerce_placeholder_value;
 import super.loans.LoanMode;
-import super.super.{ ArrayOperand, Binding, Body, CellSource, CheckError, CheckPhase, Context, Fact, FunctionId, GenericArgument, GenericType, MutArgument,
+import super.super.{ ArrayOperand, Binding, Body, CellSource, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, GenericArgument, GenericType, MutArgument,
     NominalType, SourceFile, Specialization, SpecializationArguments, SpecializedEffect, ValueType, child, name, node, require_type, source_file, unsupported };
 import super.super.types.nominal_types.product_member;
 import super.super.generics.generic_bodies.{ dependent_constructor_field, require_call_safety };
-import super.super.resolution.name_lookup.{ constructor_target, declared_module, function_target, inside_module };
+import super.super.resolution.name_lookup.{ constant_target, constructor_target, declared_module, function_target, inside_module };
 import super.super.resolution.intrinsics.operator_span;
 import super.super.generics.obligations.nominal_bound;
 import super.places.{ checked_fact, checked_place, loan_place, optional_cell_source, product_field_index, ungroup };
@@ -305,6 +305,19 @@ internal fn place_argument<region r>(read context: Context<region r>, mut body: 
         return found.target.scalar
     }
     if !read_only && place.kind.is(NodeKind.Name) {
+        if let present(const_idx) = try constant_target(context, context.owner.module_index,
+            try name(context.source.bytes.as_slice(), parsed, place), place.span),
+            let ConstantType.StaticScalar(_, _) = context.constants[const_idx].ty {
+            if !context.constants[const_idx].mutable {
+                throw CheckError(CheckPhase.Ownership, place.span, "cannot borrow immutable static storage as mutable")
+            }
+            let actual = try expression(context, mut body, operand, reachable, false, false, expected, false, false, false)
+            if let present(fact) = checked_fact(body, operand), let present(Binding.StaticScalar(index)) = fact.binding,
+                let present(ValueType.Concrete(scalar)) = actual {
+                let _ = body.mutable_arguments.insert(id.index, MutArgument.StaticScalar(index, scalar))
+                return actual
+            }
+        }
         let _ = try expression(context, mut body, operand, reachable)
         throw CheckError(CheckPhase.Ownership, place.span, "mut view requires a mutable place")
     }

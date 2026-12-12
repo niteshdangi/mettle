@@ -954,6 +954,50 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                         body.record(id, Fact(result, none, present(value)))
                         return result
                     }
+                    if owner.as_slice() == b"char" && (minimum || maximum) {
+                        let value = if maximum { 0x10ffffu128 } else { 0u128 }
+                        let result = present(ValueType.Concrete(Scalar.Char))
+                        body.record(id, Fact(result, none, present(value)))
+                        return result
+                    }
+                }
+                let owner = try name(bytes, parsed, base_node)
+                if let present(scalar) = primitive_scalar(owner.as_slice()), scalar.is_float() {
+                    let f64_ty = scalar.is(Scalar.F64)
+                    let float_const: (Scalar, u128)? = if spelling == b"MIN" {
+                        present((scalar, if f64_ty { 0xffefffffffffffffu64 as u128 } else { 0xff7fffffu64 as u128 }))
+                    } else if spelling == b"MAX" {
+                        present((scalar, if f64_ty { 0x7fefffffffffffffu64 as u128 } else { 0x7f7fffffu64 as u128 }))
+                    } else if spelling == b"EPSILON" {
+                        present((scalar, if f64_ty { 0x3cb0000000000000u64 as u128 } else { 0x34000000u64 as u128 }))
+                    } else if spelling == b"MIN_POSITIVE" {
+                        present((scalar, if f64_ty { 0x0010000000000000u64 as u128 } else { 0x00800000u64 as u128 }))
+                    } else if spelling == b"NAN" {
+                        present((scalar, if f64_ty { 0x7ff8000000000000u64 as u128 } else { 0x7fc00000u64 as u128 }))
+                    } else if spelling == b"INFINITY" {
+                        present((scalar, if f64_ty { 0x7ff0000000000000u64 as u128 } else { 0x7f800000u64 as u128 }))
+                    } else if spelling == b"NEG_INFINITY" {
+                        present((scalar, if f64_ty { 0xfff0000000000000u64 as u128 } else { 0xff800000u64 as u128 }))
+                    } else if spelling == b"DIGITS" {
+                        present((Scalar.U32, if f64_ty { 15u128 } else { 6u128 }))
+                    } else if spelling == b"MANTISSA_DIGITS" {
+                        present((Scalar.U32, if f64_ty { 53u128 } else { 24u128 }))
+                    } else if spelling == b"RADIX" {
+                        present((Scalar.U32, 2u128))
+                    } else if spelling == b"MIN_EXP" {
+                        present((Scalar.I32, (if f64_ty { (-1021i32) as u32 } else { (-125i32) as u32 }) as u128))
+                    } else if spelling == b"MAX_EXP" {
+                        present((Scalar.I32, if f64_ty { 1024u128 } else { 128u128 }))
+                    } else if spelling == b"MIN_10_EXP" {
+                        present((Scalar.I32, (if f64_ty { (-307i32) as u32 } else { (-37i32) as u32 }) as u128))
+                    } else if spelling == b"MAX_10_EXP" {
+                        present((Scalar.I32, if f64_ty { 308u128 } else { 38u128 }))
+                    } else { none }
+                    if let present((res_scalar, val)) = float_const {
+                        let result = present(ValueType.Concrete(res_scalar))
+                        body.record(id, Fact(result, none, present(val)))
+                        return result
+                    }
                 }
             }
             let expected_enum = if let present(ValueType.Enumeration(id)) = expected_value { present(id) } else { none }
@@ -1008,6 +1052,14 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             found.scalar
         } else if let present(index) = try constant_target(context, scope, identifier, item.span) {
             let constant = context.constants[index]
+            if constant.mutable {
+                if body.required_constant {
+                    throw CheckError(CheckPhase.Constant, item.span, "cannot read mutable static storage in a constant")
+                }
+                if !body.unsafe_context {
+                    throw CheckError(CheckPhase.Unsafe, item.span, "operation requires an unsafe block or unsafe function")
+                }
+            }
             if let ConstantType.StaticAtomic(scalar, slot) = constant.ty {
                 if body.required_constant { throw unsupported(item.span) }
                 if !projecting { throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of static storage") }

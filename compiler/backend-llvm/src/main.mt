@@ -837,6 +837,7 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                 if id.index >= program.statics.len() { core.panic.panic("invalid static id in slot_data_type") }
                 return match program.statics[id.index].initializer {
                     mettle_types.StaticInitializer.Scalar(scalar, _) => DataType.ReadScalarPlace(scalar),
+                    mettle_types.StaticInitializer.MutableScalar(scalar, _) => DataType.ScalarPlace(scalar),
                     mettle_types.StaticInitializer.AtomicNull(scalar) => DataType.ReadAtomicPointer(scalar),
                     mettle_types.StaticInitializer.EmptyOptionalCell(payload) => DataType.ReadOptionalCell(payload)
                 }
@@ -1154,7 +1155,7 @@ fn storage_type(read program: Program, read function: Function, read block: Bloc
         Operation.StaticAddress(id) => {
             if id.index >= program.statics.len() { core.panic.panic("out-of-range static in storage_type") }
             match program.statics[id.index].initializer {
-                mettle_types.StaticInitializer.Scalar(scalar, _) => DataType.Scalar(scalar),
+                mettle_types.StaticInitializer.Scalar(scalar, _) | mettle_types.StaticInitializer.MutableScalar(scalar, _) => DataType.Scalar(scalar),
                 mettle_types.StaticInitializer.EmptyOptionalCell(id) => DataType.Optional(mettle_types.CopyPayload.Product(id)),
                 mettle_types.StaticInitializer.AtomicNull(_) => core.panic.panic("atomic static in storage_type")
             }
@@ -1742,6 +1743,16 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
                     out.push('\n')
                 } else {
                     append_format(mut out, f"@mettle.static.{index} = private constant {ty} {bits}\n")
+                }
+            },
+            mettle_types.StaticInitializer.MutableScalar(scalar, bits) => {
+                let ty = llvm_type(scalar)
+                if scalar.is_float() {
+                    append_format(mut out, f"@mettle.static.{index} = private global {ty} ")
+                    append_float_constant(mut out, scalar, bits)
+                    out.push('\n')
+                } else {
+                    append_format(mut out, f"@mettle.static.{index} = private global {ty} {bits}\n")
                 }
             },
             mettle_types.StaticInitializer.AtomicNull(_) =>

@@ -727,7 +727,7 @@ copy type MacroLink { target: MacroId; exported: bool }
 copy type ImportItem { id: NodeId; offset: u32; exported: bool }
 copy type ConstantArrayElements { start: usize; count: usize; declaration: Span; static_storage: bool }
 copy enum ConstantType { Scalar(Scalar), StaticText(NodeId), StaticScalar(Scalar, usize), StaticAtomic(Scalar, usize), StaticOptionalCell(NodeId, usize), StaticProduct, Deferred(NodeId) }
-copy type Constant { module_index: usize; initializer: NodeId; ty: ConstantType; visibility: ModuleVisibility; elements: ConstantArrayElements? }
+copy type Constant { module_index: usize; initializer: NodeId; ty: ConstantType; visibility: ModuleVisibility; elements: ConstantArrayElements?; mutable: bool }
 
 extend ConstantType {
     fn value_type(): ValueType {
@@ -2192,7 +2192,12 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         if let ConstantType.StaticScalar(scalar, _) = constant.ty {
             let span = node(source_file(sources, constant.module_index).syntax, constant.initializer).span
             let present(constants.Value.Bits(bits)) = values[index] else { throw unsupported(span) }
-            statics.push((mettle_types.StaticInitializer.Scalar(scalar, bits), span))
+            let init_kind = if constant.mutable {
+                mettle_types.StaticInitializer.MutableScalar(scalar, bits)
+            } else {
+                mettle_types.StaticInitializer.Scalar(scalar, bits)
+            }
+            statics.push((init_kind, span))
         }
         if let ConstantType.StaticAtomic(scalar, _) = constant.ty {
             let owner = constant.module_index
