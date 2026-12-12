@@ -581,7 +581,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
         while target.kind.is(NodeKind.Group) { target = node(parsed, child(parsed, target, 0u32)) }
         if target.kind.is(NodeKind.Unary) {
             let u_op = try operator_span(parsed, target)
-            if read bytes[u_op.begin as usize..u_op.end as usize] == b"*" && simple {
+            if read bytes[u_op.begin as usize..u_op.end as usize] == b"*" {
                 if !body.unsafe_context {
                     throw CheckError(CheckPhase.Unsafe, u_op, "operation requires an unsafe block or unsafe function")
                 }
@@ -613,6 +613,12 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                 let rv = try expression(context, mut body, rhs, reachable && pv.is_present(), false, false, expected_rhs, false, false, true)
                 if let present(exp_r) = expected_rhs {
                     try require_type(mut body, rv, exp_r, node(parsed, rhs).span)
+                    if !simple {
+                        let ValueType.Concrete(scalar) = exp_r else { throw unsupported(operator) }
+                        if scalar.is(Scalar.Unit) || scalar.is(Scalar.Bool) {
+                            throw CheckError(CheckPhase.Type, item.span, "operator is not available for this scalar type")
+                        }
+                    }
                 }
                 let res = if rv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
                 body.record(id, Fact(res, present(Binding.Ext(6u8, 0u8, ptr_id, rhs, NodeId(0u32))), none))

@@ -5,7 +5,7 @@ import mettle_ir.{ Arithmetic, Bitwise, Comparison, ExtOp, FunctionId, Instructi
 import mettle_syntax.{ NodeId, NodeKind, Parsed }
 import mettle_types.{ CopyPayload, DataType, EffectPayload, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
 import mettle_frontend as frontend
-import super.{ Builder, LocalEvent, LoweringError, Value, Work, child, emit_zero_value, owns_value, parameter_value, unwrap_byte_list_chain, value_type }
+import super.{ Builder, LocalEvent, LoweringError, Value, Work, child, emit_zero_value, owns_value, parameter_value, unwrap_byte_list_chain, value_type, binary, operator }
 import super.places.{ list_element_pointer, lower_read_slice_element, storage_place }
 import super.coercions.{ coerce_call_arg, coerce_value_to }
 import super.patterns.{ field_data_type, split_owned_product }
@@ -3693,7 +3693,18 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
     if k == 6u8 {
         let val_op = try builder.pop_value(span)
         let ptr_op = try builder.pop_value(span)
-        let raw_val = try builder.take_value(val_op, span)
+        var raw_val = try builder.take_value(val_op, span)
+        let item = parsed.nodes[id.index as usize]
+        if item.kind.is(NodeKind.Assign) {
+            let spelling = try operator(source, item)
+            if spelling != b"=" {
+                builder.emit_value(Operation.Ext(ExtOp.make(5u8, raw_val.value_type, ptr_op.slot)), raw_val.value_type, span)
+                let current = try builder.pop_value(span)
+                let operation = try binary(read spelling[0usize..spelling.len() - 1usize], current, raw_val, span)
+                builder.emit(take operation, try current.scalar(span), span)
+                raw_val = try builder.pop_value(span)
+            }
+        }
         builder.emit(Operation.Ext(ExtOp.make(6u8, raw_val.value_type, ptr_op.slot, raw_val.slot)), Scalar.Unit, span)
         return
     }
