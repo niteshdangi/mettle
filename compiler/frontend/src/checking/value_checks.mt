@@ -904,6 +904,9 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                         let Pointee.Product(product) = thin.pointee else { throw unsupported(item.span) }
                         (product, true)
                     },
+                    ValueType.VaList => {
+                        throw CheckError(CheckPhase.Name, node(parsed, child(parsed, item, 1u32)).span, "unknown field")
+                    },
                     _ => throw unsupported(item.span)
                 }
                 let (field_index, value) = try product_field(context, product, item)

@@ -524,6 +524,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
         var new_products = List<ProductHeader>()
         var new_coroutines = List<(usize, (FunctionId, EnumId, DataType))>()
         var new_async = List<(usize, AsyncKind)>()
+        var new_variadic = List<(usize, List<u8>)>()
         let base_enum_count = declarations[module_index].enumerations.len()
         let base_product_count = declarations[module_index].products.len()
         for index in 0usize..headers.len() {
@@ -1003,6 +1004,9 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 new_async.push((poll_index, AsyncKind.Poll(poll_coro, poll_enum, error, take body_params, result)))
                 continue
             }
+            if let present(cursor_name) = header.variadic_cursor.as_view() {
+                let _ = new_variadic.push((functions.len(), cursor_name.as_slice().to_vec()))
+            }
             functions.push(Function(header.declaration, header.body, result, take parameters, header.visibility.exported(), 0usize,
                 header.inline_hint, header.unsafe_call, header.track_caller, take symbol, error, none, result_source, take format_parameters))
         }
@@ -1010,6 +1014,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
         for item in take new_products { declarations[module_index].products.push(take item) }
         for (key, value) in take new_coroutines { let _ = declarations[module_index].coroutines.insert(key, value) }
         for (key, value) in take new_async { let _ = declarations[module_index].async_functions.insert(key, take value) }
+        for (key, value) in take new_variadic { let _ = declarations[module_index].variadic_cursors.insert(key, take value) }
         let implementations = core.mem.replace(mut declarations[module_index].implementations, List<interfaces.Implementation>())
         var parameters = core.mem.replace(mut declarations[module_index].parameters, List<Map<List<u8>, usize>>())
         let first_implementation = parameters.len()

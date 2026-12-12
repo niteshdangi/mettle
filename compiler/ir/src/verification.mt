@@ -2196,7 +2196,7 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
             if let present(symbol) = function.c_symbol.as_view() {
                 let name = symbol.name.as_slice()
                 if (function.blocks.is_empty() && !function.owned.is_empty()) || !mettle_types.hosted_c_symbol(name) ||
-                    (symbol.variadic && (!function.blocks.is_empty() || function.parameters.is_empty())) ||
+                    (symbol.variadic && function.parameters.is_empty()) ||
                     name == b"mettle_rt_cleanup" || name == b"mettle_rt_unwind_begin" || name == b"mettle_rt_unwind_end" ||
                     name == b"__gxx_personality_v0" ||
 

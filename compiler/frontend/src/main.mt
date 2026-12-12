@@ -118,6 +118,7 @@ type FunctionHeader {
     region_binder: NodeId?
     constructor: ProductId?
     asynchronous: bool
+    variadic_cursor: List<u8>?
 }
 
 pub enum AsyncKind {
@@ -811,6 +812,7 @@ type Declarations {
     coroutines: Map<usize, (FunctionId, EnumId, DataType)>
     async_functions: Map<usize, AsyncKind>
     member_substitutions: Map<usize, Map<List<u8>, TypeIdentity>>
+    variadic_cursors: Map<usize, List<u8>>
 }
 
 copy enum ValueType {
@@ -820,7 +822,7 @@ copy enum ValueType {
     Outcome(OutcomeType), Optional(mettle_types.CopyPayload), StaticText, BorrowedText, NamedText(usize), ReadByteProduct(ProductId),
     RawBytePointer(ProductId?, usize?), Callable(usize), RegionProduct(ProductId, SliceBacking),
     ExclusiveByteDescriptor(ProductId, SliceBacking), TrackedSlice(SliceElement, SliceBacking),
-    AtomicPlace(Scalar), AtomicOrdering
+    AtomicPlace(Scalar), AtomicOrdering, VaList
 }
 
 extend ValueType {
@@ -874,7 +876,7 @@ extend ValueType {
             ValueType.Enumeration(_) | ValueType.Outcome(_) | ValueType.Optional(_) => true,
             ValueType.ConstantArray(_) | ValueType.Array(_) => true,
             ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.BorrowedProducts(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => true,
-            ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) | ValueType.AtomicPlace(_) | ValueType.AtomicOrdering => true,
+            ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) | ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList => true,
             _ => false
         }
     }
@@ -1520,6 +1522,7 @@ fn require_type(mut body: Body, value: ValueType?, expected: ValueType, span: Sp
     if let ValueType.Callable(_) = expected { throw CheckError(CheckPhase.Type, span, "value does not match the expected callable type") }
     if let ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) = expected { throw CheckError(CheckPhase.Type, span, "value does not match the expected raw pointer type") }
     if let ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) = actual { throw CheckError(CheckPhase.Type, span, "expected a scalar, found a raw pointer") }
+    if let ValueType.VaList = actual { throw CheckError(CheckPhase.Ownership, span, "a variadic cursor cannot escape its invocation") }
     let expected = if let present(scalar) = body.integers.known(expected) { scalar } else { Scalar.I32 }
     let found = if let present(scalar) = body.integers.known(actual) { scalar } else { Scalar.I32 }
     let message = match (expected, found) {

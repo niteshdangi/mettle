@@ -390,7 +390,7 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
         take nominal_implementations, take inherent_extensions, take generic_extensions, Map<(u8, usize, List<u8>), FunctionDeclaration>(),
         Map<usize, FunctionDeclaration>(), Map<usize, (interfaces.InterfaceId, usize)>(),
         Map<usize, (FunctionId, EnumId, DataType)>(), Map<usize, AsyncKind>(),
-        Map<usize, Map<List<u8>, TypeIdentity>>())
+        Map<usize, Map<List<u8>, TypeIdentity>>(), Map<usize, List<u8>>())
 }
 
 internal fn resolve_defaults(read sources: List<SourceModule>, mut declarations: List<Declarations>,
