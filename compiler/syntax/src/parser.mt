@@ -164,7 +164,7 @@ extend<region r> Parser<region r> {
     }
     mut fn name(discard: bool): Unit throws Failure {
         if !(self.name_token() || (discard && self.at("_"))) {
-            try self.fail("expected a name", Phase.Parse)
+            try self.fail("expected an identifier", Phase.Parse)
         }
         let start = self.anchor()
         let mark = self.pending.len()

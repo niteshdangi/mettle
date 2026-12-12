@@ -87,9 +87,16 @@ fn macro_error(error: ExpansionError): CheckError {
     CheckError(if error.fault.unsupported() { CheckPhase.Feature } else { CheckPhase.Macro }, error.span, error.fault.message())
 }
 
+fn validate_macro(read source: SourceFile, item: SyntaxNode, mut detail: String): Unit throws CheckError {
+    match capture mettle_syntax.macros.validate_definition(source.bytes.as_slice(), source.syntax, item, mut detail) {
+        success(_) => {},
+        failure(error) => { throw macro_error(error) }
+    }
+}
+
 fn walk_node_macros(read source: SourceFile, root_id: NodeId, enclosing_block: Span,
     mut calls: List<SyntaxNode>, mut local_macros: Map<List<u8>, List<LocalMacro>>,
-    mut removed_defs: List<Span>): Unit throws CheckError {
+    mut removed_defs: List<Span>, mut detail: String): Unit throws CheckError {
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
     var stack = List<(NodeId, Span)>()
@@ -97,6 +104,7 @@ fn walk_node_macros(read source: SourceFile, root_id: NodeId, enclosing_block: S
     while let present((next, scope_span)) = stack.pop() {
         let part = node(parsed, next)
         if part.kind.is(NodeKind.MacroDefinition) {
+            try validate_macro(source, part, mut detail)
             let count = part.children.end - part.children.begin
             if count >= 2u32 {
                 let identifier = node(parsed, child(parsed, part, count - 2u32))
@@ -134,7 +142,7 @@ fn walk_node_macros(read source: SourceFile, root_id: NodeId, enclosing_block: S
 
 fn append_member_assembly(read source: SourceFile, item: SyntaxNode, read features: List<String>,
     debug_assertions: bool, mut calls: List<SyntaxNode>, mut local_macros: Map<List<u8>, List<LocalMacro>>,
-    mut removed_defs: List<Span>): Unit throws CheckError {
+    mut removed_defs: List<Span>, mut detail: String): Unit throws CheckError {
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
     let members = node(parsed, child(parsed, item, item.children.end - item.children.begin - 1u32))
@@ -154,7 +162,7 @@ fn append_member_assembly(read source: SourceFile, item: SyntaxNode, read featur
             }
         }
         if !active { continue }
-        try walk_node_macros(source, id, member.span, mut calls, mut local_macros, mut removed_defs)
+        try walk_node_macros(source, id, member.span, mut calls, mut local_macros, mut removed_defs, mut detail)
     }
 }
 
@@ -312,13 +320,15 @@ pub fn expand_modules(read sources: List<SourceModule>, read mounts: List<Map<Li
                 try append_derives(source, scope.items, item, mut file_edits[scope.file], mut detail)
             }
             append_member_extension(source, item, mut file_edits[scope.file])
-            if item.kind.is(NodeKind.MacroInvocation) {
+            if item.kind.is(NodeKind.MacroDefinition) {
+                try validate_macro(source, item, mut detail)
+            } else if item.kind.is(NodeKind.MacroInvocation) {
                 found.push(item)
             } else if item.kind.is(NodeKind.Extension) {
-                try append_member_assembly(source, item, features, debug_assertions, mut found, mut local_macros, mut removed_defs)
+                try append_member_assembly(source, item, features, debug_assertions, mut found, mut local_macros, mut removed_defs, mut detail)
             } else if item.kind.is(NodeKind.Function) || item.kind.is(NodeKind.Constructor) ||
                 item.kind.is(NodeKind.Constant) || item.kind.is(NodeKind.Static) {
-                try walk_node_macros(source, declaration.id, item.span, mut found, mut local_macros, mut removed_defs)
+                try walk_node_macros(source, declaration.id, item.span, mut found, mut local_macros, mut removed_defs, mut detail)
             }
         }
         found.sort_by_key(fn(read invocation: SyntaxNode): u32 { invocation.span.begin })
