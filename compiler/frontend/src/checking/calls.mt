@@ -666,16 +666,14 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
         if base_bytes == b"Self" {
             let fn_params = read context.declarations[scope].functions[context.owner.index].parameters
             if fn_params.is_empty() { throw unsupported(base.span) }
-            if let present((p, _)) = context.types.store.product_place(fn_params[0usize]) { interfaces.Target.Product(p) } else if let present((s, _)) = context.types.store.scalar_place(fn_params[0usize]) { interfaces.Target.Scalar(s) } else if let present((e, place_access)) = context.types.store.enumeration_place(fn_params[0usize]), let PointerAccess.Read = place_access { interfaces.Target.Enumeration(e) } else if let present(s) = fn_params[0usize].scalar() { interfaces.Target.Scalar(s) } else if let present(p) = context.types.store.product_of(fn_params[0usize]) { interfaces.Target.Product(p) } else if let present(e) = context.types.store.enumeration_of(fn_params[0usize]) { interfaces.Target.Enumeration(e) } else if let present(p) = context.types.store.read_byte_product_of(fn_params[0usize]) { interfaces.Target.Product(p) } else { match fn_params[0usize] {
-                DataType.Store(tid) => {
-                    let (inner, _, _) = store_unwrap_view(context, tid)
-                    if let present(p) = store_product_id(context, inner) { interfaces.Target.Product(p) }
-                    else if let present(s) = store_scalar(inner) { interfaces.Target.Scalar(s) }
-                    else if let present(e) = store_enum_id(context, inner) { interfaces.Target.Enumeration(e) }
-                    else { throw unsupported(base.span) }
-                },
-                _ => throw unsupported(base.span),
-            } }
+            if let present((p, _)) = context.types.store.product_place(fn_params[0usize]) { interfaces.Target.Product(p) } else if let present((s, _)) = context.types.store.scalar_place(fn_params[0usize]) { interfaces.Target.Scalar(s) } else if let present((e, place_access)) = context.types.store.enumeration_place(fn_params[0usize]), let PointerAccess.Read = place_access { interfaces.Target.Enumeration(e) } else if let present(s) = fn_params[0usize].scalar() { interfaces.Target.Scalar(s) } else if let present(p) = context.types.store.product_of(fn_params[0usize]) { interfaces.Target.Product(p) } else if let present(e) = context.types.store.enumeration_of(fn_params[0usize]) { interfaces.Target.Enumeration(e)             } else if let present(p) = context.types.store.read_byte_product_of(fn_params[0usize]) { interfaces.Target.Product(p) } else {
+                let DataType.Store(tid) = fn_params[0usize]
+                let (inner, _, _) = store_unwrap_view(context, tid)
+                if let present(p) = store_product_id(context, inner) { interfaces.Target.Product(p) }
+                else if let present(s) = store_scalar(inner) { interfaces.Target.Scalar(s) }
+                else if let present(e) = store_enum_id(context, inner) { interfaces.Target.Enumeration(e) }
+                else { throw unsupported(base.span) }
+            }
         } else if let present(subs) = context.declarations[scope].member_substitutions.get(context.owner.index),
             let present(ident) = subs.get(base_bytes.to_vec()) {
             let resolved_ident: TypeIdentity = match *ident {
@@ -1614,7 +1612,7 @@ fn value_from_generic_arg<region r>(read context: Context<region r>, arg: Generi
         GenericArgument.Text => present(ValueType.Text(SliceBacking.Anonymous)),
         GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
         GenericArgument.Slice(pt) => if let present(se) = SliceElement.from_pointee(pt) {
-            present(ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(se)))
+            present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
         } else { none },
         GenericArgument.Store(id) => present(store_value_type(context, id)),
         _ => none
@@ -2158,9 +2156,9 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                         GenericType.Enumeration(e) => present(context.types.store.enumeration_data(e)),
                         GenericType.Store(tid) => present(DataType.Store(tid)),
                         GenericType.ByteSlicePointer(acc) => present(context.types.store.byte_slice_pointer(acc)),
-                        GenericType.StaticText => present(DataType.Text(SliceBacking.Anonymous)),
-                        GenericType.Bytes => present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
-                        GenericType.ReadSlice(se) => present(SliceBacking.Anonymous.view(se)),
+                        GenericType.StaticText => context.types.store.find_text_data(SliceBacking.Anonymous),
+                        GenericType.Bytes => context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous),
+                        GenericType.ReadSlice(se) => context.types.store.find_backing_view(SliceBacking.Anonymous, se),
                         _ => none
                     }
                     let present(concrete) = concrete_opt else {
@@ -2649,6 +2647,50 @@ fn read_argument_backing<region r>(read context: Context<region r>, read body: B
     SliceBacking.Anonymous
 }
 
+fn value_region_parameter(value: ValueType): usize? {
+    let backing: SliceBacking? = match value {
+        ValueType.RegionProduct(_, b) | ValueType.ExclusiveByteDescriptor(_, b) | ValueType.MutableBytes(b) => present(b),
+        ValueType.Text(SliceBacking.Parameter(idx)) => present(SliceBacking.Parameter(idx)),
+        _ => if let present((_, b)) = value.slice() { present(b) } else { none }
+    }
+    if let present(SliceBacking.Parameter(idx)) = backing { present(idx) } else { none }
+}
+
+fn value_with_backing(value: ValueType, backing: SliceBacking): ValueType? {
+    if let ValueType.RegionProduct(id, _) = value { return present(ValueType.RegionProduct(id, backing)) }
+    if let present((element, _)) = value.slice() { return present(ValueType.TrackedSlice(element, backing)) }
+    if let ValueType.Text(SliceBacking.Parameter(_)) = value {
+        return if let SliceBacking.Temporary(_) = backing { none } else { present(ValueType.Text(backing)) }
+    }
+    none
+}
+
+fn call_backing_for_value(read store: mettle_types.TypeStore, formal: DataType, actual: ValueType): SliceBacking? {
+    if let present(SliceBacking.Parameter(_)) = store.text_backing_of(formal) {
+        if let ValueType.Store(tid) = actual { return store.text_backing_of(DataType.Store(tid)) }
+        return actual.text_backing()
+    }
+    if let present((id, _)) = store.region_product_of(formal) {
+        if let ValueType.RegionProduct(found, backing) = actual {
+            return if id.is(found) { present(backing) } else { none }
+        }
+        if let ValueType.Store(tid) = actual, let present((found, backing)) = store.region_product_of(DataType.Store(tid)) {
+            return if id.is(found) { present(backing) } else { none }
+        }
+        return none
+    }
+    if let present((element, _)) = store.tracked_slice_of(formal) {
+        if let present((found, backing)) = actual.slice(), element.is(found) {
+            return present(backing)
+        }
+        if let ValueType.Store(tid) = actual, let present((found, backing)) = store.tracked_slice_of(DataType.Store(tid)), element.is(found) {
+            return present(backing)
+        }
+        return none
+    }
+    none
+}
+
 fn check_direct_arguments<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
     target: FunctionId, arguments: SyntaxNode, first: usize, value_receiver: bool, reachable: bool,
     mark: usize, capturing: bool, scoped_argument: bool, span: Span, callee_span: Span): (ValueType?, Binding) throws CheckError {
@@ -2662,8 +2704,8 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
             throw unsupported(span)
         }
     } else { false }
-    var result_type = signature.result
-    if first == 1usize, result_type.region_parameter() == present(0usize) {
+    var result_value = ValueType.from_result(context.types.store, signature.result)
+    if first == 1usize, value_region_parameter(result_value) == present(0usize) {
         let callee = node(parsed, child(parsed, node(parsed, id), 0u32))
         let base = child(parsed, callee, 0u32)
         let parameter = signature.parameters[0usize]
@@ -2672,14 +2714,13 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
         } else {
             let present(fact) = checked_fact(body, base) else { throw unsupported(span) }
             let present(actual) = fact.scalar else { throw unsupported(span) }
-            let present(operand) = actual.region_operand() else { throw unsupported(span) }
-            let present(backing) = parameter.call_backing(operand) else {
+            let present(backing) = call_backing_for_value(context.types.store, parameter, actual) else {
                 throw CheckError(CheckPhase.Type, span, "receiver does not match the region parameter type")
             }
             backing
         }
-        let present(resolved) = result_type.with_backing(backing) else { throw unsupported(span) }
-        result_type = resolved
+        let present(resolved) = value_with_backing(result_value, backing) else { throw unsupported(span) }
+        result_value = resolved
     }
     if body.default_argument && (signature.error.is_present() || signature.track_caller) {
         throw unsupported(callee_span)
@@ -2825,14 +2866,14 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
             continue
         }
         let parameter = signature.parameters[param_index]
-        if let present((SliceElement.Product(product), origin)) = parameter.slice(),
+        if let present((SliceElement.Product(product), origin)) = context.types.store.slice_of(parameter),
             let present(literal) = try readonly_array(context.source, argument) {
             if signature.error.is_present() || signature.result.is_scalar(Scalar.Never) ||
                 signature.c_symbol.is_present() || supplied != signature.parameters.len() {
                 throw unsupported(span)
             }
             let scoped = if let SliceBacking.Parameter(source) = origin {
-                if !scoped_argument || signature.result.region_parameter() != present(source) {
+                if !scoped_argument || context.types.store.region_parameter_of(signature.result) != present(source) {
                     throw CheckError(CheckPhase.Region, span, "array backing must stay within its enclosing consuming call")
                 }
                 true
@@ -2855,8 +2896,8 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
             }
             let tracked = if scoped {
                 let backing = SliceBacking.Temporary(literal.index)
-                let DataType.RegionProduct(descriptor, _) = result_type else { throw unsupported(span) }
-                result_type = DataType.RegionProduct(descriptor, backing)
+                let ValueType.RegionProduct(descriptor, _) = result_value else { throw unsupported(span) }
+                result_value = ValueType.RegionProduct(descriptor, backing)
                 ValueType.TrackedSlice(SliceElement.Product(product), backing)
             } else { ValueType.TrackedSlice(SliceElement.Product(product), SliceBacking.Anonymous) }
             let result = if evaluated { present(tracked) } else { none }
@@ -2865,11 +2906,8 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
             completes = completes && evaluated
             continue
         }
-        if let present(source) = parameter.region_parameter() {
-            let consumes_descriptor = match parameter {
-                DataType.RegionProduct(_, SliceBacking.Parameter(_)) => true,
-                _ => false
-            }
+        if let present(source) = context.types.store.region_parameter_of(parameter) {
+            let consumes_descriptor = if let present((_, SliceBacking.Parameter(_))) = context.types.store.region_product_of(parameter) { true } else { false }
             let actual = if format_slot < signature.format_parameters.len() && signature.format_parameters[format_slot] == index {
                 format_slot += 1usize
                 try format_argument(context, mut body, argument, parameter)
@@ -2884,40 +2922,38 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
                         }
                     }
                 }
-                let value = try expression(context, mut body, operand, reachable && completes, parameter.is_byte_view(),
+                let param_byte_view = context.types.store.is_byte_view_data(parameter)
+                let value = try expression(context, mut body, operand, reachable && completes, param_byte_view,
                     false, present(ValueType.from_data(context.types.store, parameter)), false, false, false, consumes_descriptor,
-                    if parameter.is_byte_view() { ArrayOperand.ReadArgument } else { ArrayOperand.None })
+                    if param_byte_view { ArrayOperand.ReadArgument } else { ArrayOperand.None })
                 record_read_wrappers(mut body, parsed, argument, operand, value)
                 value
             }
             if let present(value) = actual {
-                let present(found) = value.region_operand() else {
-                    throw CheckError(CheckPhase.Type, span, "argument does not match the region parameter type")
-                }
-                let present(backing) = parameter.call_backing(found) else {
+                let present(backing) = call_backing_for_value(context.types.store, parameter, value) else {
                     throw CheckError(CheckPhase.Type, span, "argument does not match the region parameter type")
                 }
                 if let SliceBacking.Temporary(_) = backing, supplied != signature.parameters.len() {
                     throw unsupported(span)
                 }
-                if result_type.region_parameter() == present(source) {
+                if value_region_parameter(result_value) == present(source) {
                     if let SliceBacking.Temporary(_) = backing, !scoped_argument {
                         throw CheckError(CheckPhase.Region, span, "array-backed result escapes the consuming call")
                     }
-                    let present(resolved) = result_type.with_backing(backing) else { throw unsupported(span) }
-                    result_type = resolved
+                    let present(resolved) = value_with_backing(result_value, backing) else { throw unsupported(span) }
+                    result_value = resolved
                 }
             }
             completes = completes && actual.is_present()
             continue
         }
         let scoped_bytes = supplied == signature.parameters.len() &&
-            !context.types.store.is_receiver_borrow(signature.result) && signature.result.region_backing().is_none()
+            !context.types.store.is_receiver_borrow(signature.result) && context.types.store.region_backing_of(signature.result).is_none()
         completes = (try call_argument(context, mut body, argument, reachable && completes, parameter, scoped_bytes)) && completes
-        if context.types.store.is_receiver_borrow(parameter) && result_type.region_parameter() == present(param_index) {
+        if context.types.store.is_receiver_borrow(parameter) && value_region_parameter(result_value) == present(param_index) {
             let backing = try read_argument_backing(context, body, argument, span)
-            let present(resolved) = result_type.with_backing(backing) else { throw unsupported(span) }
-            result_type = resolved
+            let present(resolved) = value_with_backing(result_value, backing) else { throw unsupported(span) }
+            result_value = resolved
         }
     }
     if reachable && completes { try body.exclusive_loans.check_activation(mark, callee_span) }
@@ -2969,9 +3005,9 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
             let hdr_idx = target_scope.parameter_owners[target.index]
             hdr_idx < target_scope.function_headers.len() && target_scope.function_headers[hdr_idx].constructor.is_present()
         }
-        var res_val = if is_ctor, let present(_) = context.types.store.mut_product_place(result_type) {
-            ValueType.from_data(context.types.store, result_type)
-        } else { ValueType.from_result(context.types.store, result_type) }
+        var res_val = if is_ctor, let present(p) = context.types.store.mut_product_place(signature.result) {
+            ValueType.Product(p)
+        } else { result_value }
         if let ValueType.Store(rtid) = res_val,
             let present(pt) = context.types.store.thin_pointer_parts(rtid),
             let Pointee.Scalar(Scalar.U8 | Scalar.Usize) = pt.pointee {

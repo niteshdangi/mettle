@@ -594,11 +594,16 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
                     },
                     success(view) if store.read_product_place(view).is_present() => { let p = store.read_product_place(view).or_panic(); parameters[index] = GenericType.ReadProduct(p) },
                     success(dt) if store.read_byte_product_of(dt).is_present() => { parameters[index] = GenericType.ReadByteProduct(store.read_byte_product_of(dt).or_panic()) },
-                    success(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) => { parameters[index] = GenericType.Bytes },
-                    success(DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Static)) => { parameters[index] = GenericType.StaticText },
+                    success(dt) if store.tracked_slice_of(dt).is_present() => {
+                        if let present((SliceElement.Byte, SliceBacking.Anonymous | SliceBacking.Static)) = store.tracked_slice_of(dt) { parameters[index] = GenericType.Bytes }
+                    },
+                    success(dt) if store.text_backing_of(dt).is_present() => {
+                        if let present(SliceBacking.Anonymous | SliceBacking.Static) = store.text_backing_of(dt) { parameters[index] = GenericType.StaticText }
+                    },
                     success(dt) if store.enumeration_of(dt).is_present() => { parameters[index] = GenericType.Enumeration(store.enumeration_of(dt).or_panic()) },
                     success(dt) if store.optional_payload_of(dt).is_present() => { parameters[index] = GenericType.Optional(store.optional_payload_of(dt).or_panic()) },
                     success(dt) if store.byte_slice_pointer_of(dt).is_present() || store.is_ordering(dt) || store.read_atomic_of(dt).is_present() => {},
+                    success(dt) if store.mutable_bytes_of(dt).is_present() || store.region_product_of(dt).is_present() || store.exclusive_byte_descriptor_of(dt).is_present() => {},
                     success(DataType.Store(tid)) => {
                         if store.is_pointer(tid) { parameters[index] = GenericType.Store(tid) }
                     },
@@ -619,6 +624,7 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
                 success(dt) if store.optional_payload_of(dt).is_present() => GenericType.Optional(store.optional_payload_of(dt).or_panic()),
                 success(dt) if dt.scalar().is_present() => { let s = dt.scalar().or_panic(); GenericType.Scalar(s) },
                 success(dt) if store.byte_slice_pointer_of(dt).is_present() => GenericType.ByteSlicePointer(store.byte_slice_pointer_of(dt).or_panic()),
+                success(dt) if store.tracked_slice_of(dt).is_present() || store.text_backing_of(dt).is_present() || store.mutable_bytes_of(dt).is_present() || store.region_product_of(dt).is_present() || store.exclusive_byte_descriptor_of(dt).is_present() => GenericType.Scalar(Scalar.Unit),
                 success(DataType.Store(tid)) => if store.is_pointer(tid) { GenericType.Store(tid) } else { GenericType.Scalar(Scalar.Unit) },
                 _ => GenericType.Scalar(Scalar.Unit)
             }

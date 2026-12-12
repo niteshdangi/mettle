@@ -34,60 +34,14 @@ pub copy type ExtOp {
 extend ExtOp {
     pub static fn encode_type(ty: DataType): (u8, Scalar, usize, usize) {
         if let present(s) = ty.scalar() { return (0u8, s, 0usize, 0usize) }
-        match ty {
-            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => (6u8, Scalar.U8, 0usize, 0usize),
-            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => (46u8, Scalar.U8, 0usize, 0usize),
-            DataType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous) => (7u8, Scalar.Unit, p.module_index, p.index),
-            DataType.TrackedSlice(SliceElement.Byte, _) => (6u8, Scalar.U8, 0usize, 0usize),
-            DataType.TrackedSlice(SliceElement.Scalar(s), _) => (8u8, s, 0usize, 0usize),
-            DataType.TrackedSlice(SliceElement.Product(p), _) => (7u8, Scalar.Unit, p.module_index, p.index),
-            DataType.TrackedSlice(SliceElement.Enumeration(e), _) => (9u8, Scalar.Unit, e.module_index, e.index),
-            DataType.TrackedSlice(SliceElement.Text, _) => (24u8, Scalar.Unit, 0usize, 0usize),
-            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Scalar(s)), _) => (33u8, s, 0usize, 0usize),
-            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Product(p)), _) => (34u8, Scalar.Unit, p.module_index, p.index),
-            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.ReadProduct(p)), _) => (35u8, Scalar.Unit, p.module_index, p.index),
-            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Enumeration(e)), _) => (36u8, Scalar.Unit, e.module_index, e.index),
-            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.ReadEnumeration(e)), _) => (63u8, Scalar.Unit, e.module_index, e.index),
-            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Text), _) => (37u8, Scalar.Unit, 0usize, 0usize),
-            DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) => (21u8, Scalar.U8, 0usize, 0usize),
-            DataType.Text(SliceBacking.Static) => (47u8, Scalar.U8, 0usize, 0usize),
-            DataType.MutableBytes(_) => (23u8, Scalar.U8, 0usize, 0usize),
-            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Callable(id)), _) => (49u8, Scalar.Unit, 0usize, id),
-            DataType.Store(id) => (82u8, Scalar.Unit, 0usize, id.index as usize),
-            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Erased(shape)), _) => (79u8, Scalar.Unit, 0usize, shape),
-            DataType.TrackedSlice(SliceElement.Store(id), _) => (88u8, Scalar.Unit, 0usize, id.index as usize),
-            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Store(id)), _) => (89u8, Scalar.Unit, 0usize, id.index as usize),
-            DataType.RegionProduct(p, _) => (30u8, Scalar.Unit, p.module_index, p.index),
-            DataType.ExclusiveByteDescriptor(p, _) => (45u8, Scalar.U8, p.module_index, p.index),
-            _ => (0u8, Scalar.U8, 0usize, 0usize)
-        }
+        let DataType.Store(id) = ty
+        (82u8, Scalar.Unit, 0usize, id.index as usize)
     }
 
     pub fn decode_type(): DataType {
         match self.type_kind {
             0u8 => DataType.from_scalar(self.scalar),
-            6u8 => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
-            7u8 => DataType.TrackedSlice(SliceElement.Product(ProductId(self.mod_idx, self.type_idx)), SliceBacking.Anonymous),
-            8u8 => DataType.TrackedSlice(SliceElement.Scalar(self.scalar), SliceBacking.Anonymous),
-            9u8 => DataType.TrackedSlice(SliceElement.Enumeration(EnumId(self.mod_idx, self.type_idx)), SliceBacking.Anonymous),
-            21u8 => DataType.Text(SliceBacking.Anonymous),
-            23u8 => DataType.MutableBytes(SliceBacking.Anonymous),
-            24u8 => DataType.TrackedSlice(SliceElement.Text, SliceBacking.Anonymous),
-            30u8 => DataType.RegionProduct(ProductId(self.mod_idx, self.type_idx), SliceBacking.Anonymous),
-            33u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Scalar(self.scalar)), SliceBacking.Anonymous),
-            34u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Product(ProductId(self.mod_idx, self.type_idx))), SliceBacking.Anonymous),
-            35u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.ReadProduct(ProductId(self.mod_idx, self.type_idx))), SliceBacking.Anonymous),
-            36u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Enumeration(EnumId(self.mod_idx, self.type_idx))), SliceBacking.Anonymous),
-            63u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.ReadEnumeration(EnumId(self.mod_idx, self.type_idx))), SliceBacking.Anonymous),
-            37u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Text), SliceBacking.Anonymous),
-            45u8 => DataType.ExclusiveByteDescriptor(ProductId(self.mod_idx, self.type_idx), SliceBacking.Anonymous),
-            46u8 => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
-            47u8 => DataType.Text(SliceBacking.Static),
-            49u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Callable(self.type_idx)), SliceBacking.Anonymous),
-            79u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Erased(self.type_idx)), SliceBacking.Anonymous),
             82u8 => DataType.Store(mettle_types.TypeId(self.type_idx as u32)),
-            88u8 => DataType.TrackedSlice(SliceElement.Store(mettle_types.TypeId(self.type_idx as u32)), SliceBacking.Anonymous),
-            89u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Store(mettle_types.TypeId(self.type_idx as u32))), SliceBacking.Anonymous),
             _ => DataType.from_scalar(Scalar.Unit)
         }
     }
@@ -216,13 +170,16 @@ extend Function {
 pub type Product { pub fields: List<DataType>; pub span: Span; pub byte_tail: bool; pub region_field: usize?; pub copyable: bool; pub destructor: FunctionId? }
 
 extend Product {
-    internal fn regional_text(index: usize): bool {
-        self.region_field.is_present() && self.fields[index].is(DataType.Text(SliceBacking.Anonymous))
+    internal fn regional_text(read types: mettle_types.TypeStore, index: usize): bool {
+        if self.region_field.is_none() { return false }
+        if let present(SliceBacking.Anonymous) = types.text_backing_of(self.fields[index]) { true } else { false }
     }
 
-    internal fn regional_slice(index: usize): SliceElement? {
+    internal fn regional_slice(read types: mettle_types.TypeStore, index: usize): SliceElement? {
         if self.region_field.is_none() { return none }
-        if let present((element, SliceBacking.Anonymous)) = self.fields[index].slice() { return present(element) }
+        if let present((element, backing)) = types.slice_of(self.fields[index]), let SliceBacking.Anonymous = backing {
+            return present(element)
+        }
         none
     }
 }
@@ -291,7 +248,7 @@ pub fn is_owned(read program: Program, value: DataType): bool {
     if let present(id) = program.types.product_of(value) {
         return if let present(item) = nominal_product(program, id) { !item.copyable && !item.byte_tail } else { false }
     }
-    if let DataType.RegionProduct(id, _) = value {
+    if let present((id, _)) = program.types.region_product_of(value) {
         return if let present(item) = nominal_product(program, id) { !item.copyable && !item.byte_tail } else { false }
     }
     if let present(id) = program.types.enumeration_of(value) {

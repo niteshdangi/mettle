@@ -208,7 +208,10 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
                 let elem_ptr = try builder.pop_value(item.span)
                 if builder.types.product_of(elem_dt).is_none() && builder.types.enumeration_of(elem_dt).is_none(),
                     (if let present(mettle_types.CopyPayload.Store(_)) = builder.types.optional_payload_of(elem_dt) { true }
-                     else if builder.types.array_of(elem_dt).is_none() && builder.types.optional_payload_of(elem_dt).is_none() && builder.types.outcome_of(elem_dt).is_none(), let DataType.Store(_) = elem_dt { true }
+                     else if builder.types.array_of(elem_dt).is_none() && builder.types.optional_payload_of(elem_dt).is_none() && builder.types.outcome_of(elem_dt).is_none() &&
+                         builder.types.text_backing_of(elem_dt).is_none() && builder.types.mutable_bytes_of(elem_dt).is_none() &&
+                         builder.types.tracked_slice_of(elem_dt).is_none() && builder.types.region_product_of(elem_dt).is_none() &&
+                         builder.types.exclusive_byte_descriptor_of(elem_dt).is_none(), let DataType.Store(_) = elem_dt { true }
                      else { false }) {
                     break elem_ptr
                 }
@@ -246,7 +249,10 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
                         let elem_ptr = try builder.pop_value(item.span)
                         if builder.types.product_of(elem_ty).is_none() && builder.types.enumeration_of(elem_ty).is_none(),
                             (if let present(mettle_types.CopyPayload.Store(_)) = builder.types.optional_payload_of(elem_ty) { true }
-                             else if builder.types.array_of(elem_ty).is_none() && builder.types.optional_payload_of(elem_ty).is_none() && builder.types.outcome_of(elem_ty).is_none(), let DataType.Store(_) = elem_ty { true }
+                             else if builder.types.array_of(elem_ty).is_none() && builder.types.optional_payload_of(elem_ty).is_none() && builder.types.outcome_of(elem_ty).is_none() &&
+                                 builder.types.text_backing_of(elem_ty).is_none() && builder.types.mutable_bytes_of(elem_ty).is_none() &&
+                                 builder.types.tracked_slice_of(elem_ty).is_none() && builder.types.region_product_of(elem_ty).is_none() &&
+                                 builder.types.exclusive_byte_descriptor_of(elem_ty).is_none(), let DataType.Store(_) = elem_ty { true }
                              else { false }) {
                             break elem_ptr
                         }
@@ -312,7 +318,7 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
     if steps.is_empty() {
         if builder.types.pointer_of(address.value_type).is_present() || builder.types.byte_slice_pointer_of(address.value_type).is_present() {
             return address
-        } else if let DataType.MutableBytes(_) = address.value_type {
+        } else if builder.types.mutable_bytes_of(address.value_type).is_present() {
             return address
         }
     }
@@ -322,7 +328,7 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
         address = try builder.pop_value(span)
     }
     if builder.types.stored_type(address.value_type).is_none() && !builder.types.is_receiver_borrow(address.value_type) {
-        if let DataType.RegionProduct(id, _) = address.value_type {
+        if let present((id, _)) = builder.types.region_product_of(address.value_type) {
             if steps.is_empty() { return address }
             builder.emit_value(Operation.LocalStorage(builder.types.product_data(id), address.slot), builder.types.place(Pointee.Product(id), PointerAccess.Mut), span)
             address = try builder.pop_value(span)
@@ -335,7 +341,10 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
             builder.types.read_byte_product_of(address.value_type).is_none() && builder.types.optional_cell_of(address.value_type).is_none() &&
             !builder.types.is_raw_byte_pointer(address.value_type) &&
             builder.types.array_of(address.value_type).is_none() && builder.types.optional_payload_of(address.value_type).is_none() &&
-            builder.types.outcome_of(address.value_type).is_none(),
+            builder.types.outcome_of(address.value_type).is_none() &&
+            builder.types.text_backing_of(address.value_type).is_none() && builder.types.mutable_bytes_of(address.value_type).is_none() &&
+            builder.types.tracked_slice_of(address.value_type).is_none() && builder.types.region_product_of(address.value_type).is_none() &&
+            builder.types.exclusive_byte_descriptor_of(address.value_type).is_none(),
             let DataType.Store(_) = address.value_type {
             address = try address_value(mut builder, checked, address, span)
         } else {
@@ -431,7 +440,10 @@ pub parent fn lower_read_slice_element<region r>(mut builder: Builder<region r>,
                 },
                 _ => {}
             }
-        } else if builder.types.array_of(element).is_none() && builder.types.outcome_of(element).is_none(),
+        } else if builder.types.array_of(element).is_none() && builder.types.outcome_of(element).is_none() &&
+            builder.types.text_backing_of(element).is_none() && builder.types.mutable_bytes_of(element).is_none() &&
+            builder.types.tracked_slice_of(element).is_none() && builder.types.region_product_of(element).is_none() &&
+            builder.types.exclusive_byte_descriptor_of(element).is_none(),
             let DataType.Store(id) = element {
             let pointer = builder.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Store(id)))
             builder.emit_value(Operation.Ext(ExtOp.make(25u8, pointer, base.slot)), pointer, span)
@@ -465,7 +477,7 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
             let named = if let present(owner) = expressions.expression(owner_node),
                 let present(Binding.Local(_) | Binding.Parameter(_)) = owner.binding { true } else { false }
             if let present(root) = input.root, !named {
-                if let DataType.RegionProduct(_, _) = input.value_type {} else {
+                if builder.types.region_product_of(input.value_type).is_present() {} else {
                     let parts = try split_owned_product(mut builder, checked, product, root, span)
                     for index in 0usize..parts.len() {
                         if index != member { builder.drop_value(parts[index], span) }
@@ -477,7 +489,8 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
             }
             let base = try builder.read_value(input, span)
             if base.value_type.is(builder.types.read_byte_product(product)) {
-                if member != 0usize || !result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) { throw LoweringError.Inconsistent(span) }
+                let anon_bytes = builder.types.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous)
+                if member != 0usize || !result.is(anon_bytes) { throw LoweringError.Inconsistent(span) }
                 builder.emit_value(Operation.ProjectByteTail(product, base.slot), result, span)
             } else if let present(pt) = builder.types.pointer_of(base.value_type), let Pointee.Product(p) = pt.pointee {
                 let is_mut_ptr = if let mettle_types.PointerAccess.Mut = pt.access { true } else { false }
@@ -541,7 +554,10 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                 if owns_value(checked, builder.types, element),
                     builder.types.product_of(element).is_none() && builder.types.enumeration_of(element).is_none(),
                     (if let present(mettle_types.CopyPayload.Store(_)) = builder.types.optional_payload_of(element) { true }
-                     else if builder.types.array_of(element).is_none() && builder.types.optional_payload_of(element).is_none() && builder.types.outcome_of(element).is_none(), let DataType.Store(_) = element { true }
+                     else if builder.types.array_of(element).is_none() && builder.types.optional_payload_of(element).is_none() && builder.types.outcome_of(element).is_none() &&
+                         builder.types.text_backing_of(element).is_none() && builder.types.mutable_bytes_of(element).is_none() &&
+                         builder.types.tracked_slice_of(element).is_none() && builder.types.region_product_of(element).is_none() &&
+                         builder.types.exclusive_byte_descriptor_of(element).is_none(), let DataType.Store(_) = element { true }
                      else { false }) {
                     try lower_read_slice_element(mut builder, checked, base, index, element, span)
                     return
@@ -570,8 +586,8 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
         Work.StaticArrayView(target, span) => {
             let present(array) = arrays.get(target) else { throw LoweringError.Inconsistent(span) }
             let el = checked[0usize].constant_arrays[*array].element
-            let view_ty = if el.is(Scalar.U8) { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) }
-                else { DataType.TrackedSlice(SliceElement.Scalar(el), SliceBacking.Static) }
+            let view_ty = if el.is(Scalar.U8) { builder.types.tracked_slice(SliceElement.Byte, SliceBacking.Static) }
+                else { builder.types.tracked_slice(SliceElement.Scalar(el), SliceBacking.Static) }
             builder.emit_value(Operation.StaticArrayView(*array), view_ty, span)
         },
         Work.ArrayIndex(id, load) => {
@@ -796,12 +812,12 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
             if !has_lower { builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span) }
             let lower = try builder.pop_value(span)
             var base = if let present(value) = trailing_base { value } else { try builder.pop_value(span) }
-            let is_text_base = match base.value_type {
-                DataType.Text(_) => true,
-                _ => false
-            }
+            let is_text_base = builder.types.is_text_data(base.value_type)
             if is_text_base {
-                builder.emit_value(Operation.TextBytes(base.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
+                let anon_bytes = builder.types.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous)
+                let static_text = builder.types.text_data(SliceBacking.Static)
+                let anon_text = builder.types.text_data(SliceBacking.Anonymous)
+                builder.emit_value(Operation.TextBytes(base.slot), anon_bytes, span)
                 var bytes_v = try builder.pop_value(span)
                 builder.emit(Operation.SliceLength(bytes_v.slot), Scalar.Usize, span)
                 var len_v = try builder.pop_value(span)
@@ -821,11 +837,11 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                         let j_bad = builder.edge(bad_b)
                         builder.close(Terminator.Branch(in_b.slot, take j_ok, take j_bad))
                         builder.enter(bad_b)
-                        builder.emit_value(Operation.StaticView(b"range index out of bounds".to_vec(), true), DataType.Text(SliceBacking.Static), span)
+                        builder.emit_value(Operation.StaticView(b"range index out of bounds".to_vec(), true), static_text, span)
                         let msg = try builder.pop_value(span)
                         builder.close(Terminator.Panic(msg.slot))
                         builder.enter(ok_b)
-                        bytes_v = Value(builder.values[base_vals].slot, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), none)
+                        bytes_v = Value(builder.values[base_vals].slot, anon_bytes, none)
                         len_v = Value(builder.values[base_vals + 1usize].slot, DataType.from_scalar(Scalar.Usize), none)
                         lo_v = Value(builder.values[base_vals + 2usize].slot, DataType.from_scalar(Scalar.Usize), none)
                         let s_up_slot = builder.values[base_vals + 3usize].slot
@@ -857,11 +873,11 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                 let j_o1 = builder.edge(b_ok1)
                 builder.close(Terminator.Branch(oob.slot, take j_b1, take j_o1))
                 builder.enter(b_bad1)
-                builder.emit_value(Operation.StaticView(b"range index out of bounds".to_vec(), true), DataType.Text(SliceBacking.Static), span)
+                builder.emit_value(Operation.StaticView(b"range index out of bounds".to_vec(), true), static_text, span)
                 let msg1 = try builder.pop_value(span)
                 builder.close(Terminator.Panic(msg1.slot))
                 builder.enter(b_ok1)
-                let sb1 = Value(builder.values[base_v1].slot, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), none)
+                let sb1 = Value(builder.values[base_v1].slot, anon_bytes, none)
                 let sl1 = Value(builder.values[base_v1 + 1usize].slot, DataType.from_scalar(Scalar.Usize), none)
                 let slo1 = Value(builder.values[base_v1 + 2usize].slot, DataType.from_scalar(Scalar.Usize), none)
                 let send1 = Value(builder.values[base_v1 + 3usize].slot, DataType.from_scalar(Scalar.Usize), none)
@@ -896,11 +912,11 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                 let j_ok_lo = builder.edge(after_lo)
                 builder.close(Terminator.Branch(is_cont_lo.slot, take j_bad_lo, take j_ok_lo))
                 builder.enter(bad_lo)
-                builder.emit_value(Operation.StaticView(b"byte index is not a char boundary".to_vec(), true), DataType.Text(SliceBacking.Static), span)
+                builder.emit_value(Operation.StaticView(b"byte index is not a char boundary".to_vec(), true), static_text, span)
                 let msg2 = try builder.pop_value(span)
                 builder.close(Terminator.Panic(msg2.slot))
                 builder.enter(after_lo)
-                let sb2 = Value(builder.values[base_v2].slot, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), none)
+                let sb2 = Value(builder.values[base_v2].slot, anon_bytes, none)
                 let sl2 = Value(builder.values[base_v2 + 1usize].slot, DataType.from_scalar(Scalar.Usize), none)
                 let slo2 = Value(builder.values[base_v2 + 2usize].slot, DataType.from_scalar(Scalar.Usize), none)
                 let send2 = Value(builder.values[base_v2 + 3usize].slot, DataType.from_scalar(Scalar.Usize), none)
@@ -935,7 +951,7 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                 let j_ok_hi = builder.edge(after_hi)
                 builder.close(Terminator.Branch(is_cont_hi.slot, take j_bad_hi, take j_ok_hi))
                 builder.enter(bad_hi)
-                builder.emit_value(Operation.StaticView(b"byte index is not a char boundary".to_vec(), true), DataType.Text(SliceBacking.Static), span)
+                builder.emit_value(Operation.StaticView(b"byte index is not a char boundary".to_vec(), true), static_text, span)
                 let msg3 = try builder.pop_value(span)
                 builder.close(Terminator.Panic(msg3.slot))
                 builder.enter(after_hi)
@@ -943,9 +959,9 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                 let slo3_s = builder.values[base_v3 + 2usize].slot
                 let send3_s = builder.values[base_v3 + 3usize].slot
                 builder.values.truncate(base_v3)
-                builder.emit_value(Operation.SliceRange(sb3_s, slo3_s, present(send3_s), false, DataType.from_scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
+                builder.emit_value(Operation.SliceRange(sb3_s, slo3_s, present(send3_s), false, DataType.from_scalar(Scalar.U8)), anon_bytes, span)
                 let sub_bytes = try builder.pop_value(span)
-                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.Text(SliceBacking.Anonymous), sub_bytes.slot)), DataType.Text(SliceBacking.Anonymous), span)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, anon_text, sub_bytes.slot)), anon_text, span)
                 return
             }
             if builder.types.slice_element_of(base.value_type).is_none() {
@@ -960,7 +976,7 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                     }
                     if arr.element.is(Scalar.U8) {
                         let ptr_ty = builder.types.thin_pointer(mettle_types.ThinPointer(if writable { mettle_types.PointerAccess.Mut } else { mettle_types.PointerAccess.Read }, Pointee.Scalar(Scalar.U8)))
-                        let view_ty = if writable { DataType.MutableBytes(SliceBacking.Anonymous) } else { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) }
+                        let view_ty = builder.types.backing_byte_view(SliceBacking.Anonymous, writable)
                         builder.emit_value(Operation.Ext(ExtOp.make(3u8, ptr_ty, addr.slot)), ptr_ty, span)
                         let p_v = try builder.pop_value(span)
                         builder.emit(Operation.Integer(Scalar.Usize, arr.count as u128), Scalar.Usize, span)
@@ -969,7 +985,7 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                         base = try builder.pop_value(span)
                     } else {
                         let ptr_ty = builder.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(arr.element)))
-                        let slice_ty = SliceBacking.Anonymous.view(SliceElement.Scalar(arr.element))
+                        let slice_ty = builder.types.backing_view(SliceBacking.Anonymous, SliceElement.Scalar(arr.element))
                         builder.emit_value(Operation.Ext(ExtOp.make(3u8, ptr_ty, addr.slot)), ptr_ty, span)
                         let p_v = try builder.pop_value(span)
                         builder.emit(Operation.Integer(Scalar.Usize, arr.count as u128), Scalar.Usize, span)
@@ -978,7 +994,8 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                         base = try builder.pop_value(span)
                     }
                 } else if let present(acc) = builder.types.byte_slice_pointer_of(base.value_type) {
-                    let view_ty = if let mettle_types.PointerAccess.Mut = acc { DataType.MutableBytes(SliceBacking.Anonymous) } else { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) }
+                    let writable_acc = if let mettle_types.PointerAccess.Mut = acc { true } else { false }
+                    let view_ty = builder.types.backing_byte_view(SliceBacking.Anonymous, writable_acc)
                     builder.emit_value(Operation.Ext(ExtOp.make(3u8, view_ty, base.slot)), view_ty, span)
                     base = try builder.pop_value(span)
                 } else if let present(list_id) = builder.types.product_or_place(base.value_type) {
@@ -986,7 +1003,7 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                     if fields.len() == 4usize, let present(fpt) = builder.types.field_pointer_of(fields[0usize].field_type),
                         let present(se) = SliceElement.from_pointee(fpt.pointee) {
                         let ptr_dt = try field_data_type(mut builder.types, fields[0usize].field_type, span)
-                        let slice_ty = SliceBacking.Anonymous.view(se)
+                        let slice_ty = builder.types.backing_view(SliceBacking.Anonymous, se)
                         if builder.types.stored_type(base.value_type).is_present() {
                             builder.emit_value(Operation.LoadField(list_id, 0usize, base.slot), ptr_dt, span)
                             let p_v = try builder.pop_value(span)

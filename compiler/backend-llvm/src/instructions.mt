@@ -660,16 +660,14 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
                 let present(prod) = mettle_ir.nominal_product(program, pid) else { throw EmitError.InvalidIr(span) }
                 let present(sc) = data_scalar(prod.fields[0usize]) else { throw EmitError.InvalidIr(span) }
                 sc
-            } else { match res_ty {
-                DataType.Store(tid) => {
-                    if !program.types.contains(tid) || !program.types.is_product(tid) || program.types.product(tid).fields.is_empty() {
-                        throw EmitError.InvalidIr(span)
-                    }
-                    let present(sc) = store_scalar(program.types.product(tid).fields[0usize].ty) else { throw EmitError.InvalidIr(span) }
-                    sc
-                },
-                _ => { throw EmitError.InvalidIr(span) }
-            } }
+            } else {
+                let DataType.Store(tid) = res_ty
+                if !program.types.contains(tid) || !program.types.is_product(tid) || program.types.product(tid).fields.is_empty() {
+                    throw EmitError.InvalidIr(span)
+                }
+                let present(sc) = store_scalar(program.types.product(tid).fields[0usize].ty) else { throw EmitError.InvalidIr(span) }
+                sc
+            }
             let oty = llvm_type(ovf_sc)
             let osign = if ovf_sc.is_signed() { "s" } else { "u" }
             let oname = if k == 9u8 { "add" } else if k == 10u8 { "sub" } else { "mul" }
@@ -880,16 +878,13 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
                     append_format(mut out, f"  call void @mettle.drop.outcome.{ok_t}.{ok_a}.{ok_b}.{err_t}.{err_a}.{err_b}(ptr ")
                     append_value(mut out, value_at(program, block, block_id, base, op.a))
                     out.push_str(", i32 0)\n")
-                } else { match target_ty {
-                DataType.RegionProduct(_, _) | DataType.Store(_) => {
+                } else if let DataType.Store(_) = target_ty {
                     out.push_str("  call void ")
                     append_drop_address(mut out, program, target_ty, false)
                     out.push_str("(ptr ")
                     append_value(mut out, value_at(program, block, block_id, base, op.a))
                     out.push_str(", i32 0)\n")
-                },
-                _ => { throw EmitError.InvalidIr(span) },
-            } }
+                } else { throw EmitError.InvalidIr(span) }
         }
         return
     }

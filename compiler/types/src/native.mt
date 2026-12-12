@@ -3,9 +3,10 @@
 // thin pointers are `ptr<read T>`/`ptr<mut T>` store pointers, as in the seed's TypeStore.
 import alloc.hash_map.Map
 import alloc.vec.List
-import super.{ CopyPayload, DataType, EffectPayload, EnumId, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceElement, ThinPointer }
+import super.{ CopyPayload, DataType, EffectPayload, EnumId, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, ThinPointer }
 pub import super.{ id_scalar, scalar_id }
 import super.store.records.{ AggregateKind, BUILTIN_TYPE_COUNT, CallableType, ParameterMode, TypeField, TypeId }
+import super.store.regions.{ RegionId, RegionScope }
 import super.store.store.{ Entry, EntryKind, TypeStore, entry_ordinal }
 
 pub fn access_mode(access: PointerAccess): ParameterMode {
@@ -45,6 +46,20 @@ pub type NativeNominals {
     pub text_anon: TypeId
     pub outcomes: Map<((usize, usize, usize), (usize, usize, usize)), TypeId>
     pub outcome_of: Map<u32, OutcomeType>
+    pub param_regions: Map<usize, RegionId>
+    pub region_params: Map<u32, usize>
+    pub temp_regions: Map<u32, RegionId>
+    pub region_temps: Map<u32, u32>
+    pub text_types: Map<u32, TypeId>
+    pub text_backing_of: Map<u32, SliceBacking>
+    pub mut_bytes_types: Map<u32, TypeId>
+    pub mut_bytes_of: Map<u32, SliceBacking>
+    pub tracked_slices: Map<((usize, usize, usize), u32), TypeId>
+    pub tracked_slice_of: Map<u32, (SliceElement, SliceBacking)>
+    pub region_products: Map<(usize, usize, u32), TypeId>
+    pub region_product_of: Map<u32, (ProductId, SliceBacking)>
+    pub exclusive_byte_descriptors: Map<(usize, usize, u32), TypeId>
+    pub exclusive_byte_descriptor_of: Map<u32, (ProductId, SliceBacking)>
 }
 
 extend NativeNominals {
@@ -55,7 +70,13 @@ extend NativeNominals {
             Map<(usize, usize), TypeId>(), Map<u32, ProductId>(),
             Map<(usize, usize, u8), TypeId>(), Map<u32, (ProductId, PointerAccess)>(),
             TypeId.unknown(), Map<(usize, usize), TypeId>(), Map<u32, ProductId>(),
-            TypeId.unknown(), Map<((usize, usize, usize), (usize, usize, usize)), TypeId>(), Map<u32, OutcomeType>())
+            TypeId.unknown(), Map<((usize, usize, usize), (usize, usize, usize)), TypeId>(), Map<u32, OutcomeType>(),
+            Map<usize, RegionId>(), Map<u32, usize>(), Map<u32, RegionId>(), Map<u32, u32>(),
+            Map<u32, TypeId>(), Map<u32, SliceBacking>(),
+            Map<u32, TypeId>(), Map<u32, SliceBacking>(),
+            Map<((usize, usize, usize), u32), TypeId>(), Map<u32, (SliceElement, SliceBacking)>(),
+            Map<(usize, usize, u32), TypeId>(), Map<u32, (ProductId, SliceBacking)>(),
+            Map<(usize, usize, u32), TypeId>(), Map<u32, (ProductId, SliceBacking)>())
     }
 }
 
@@ -265,7 +286,8 @@ extend TypeStore {
     }
 
     pub fn place_parts(ty: TypeId): (Pointee, PointerAccess)? {
-        if self.native.read_atomic_of.contains_key(ty.index) || self.native.optional_cell_of.contains_key(ty.index) { return none }
+        if self.native.read_atomic_of.contains_key(ty.index) || self.native.optional_cell_of.contains_key(ty.index) ||
+            self.native.mut_bytes_of.contains_key(ty.index) || self.native.tracked_slice_of.contains_key(ty.index) { return none }
         let present((payload, mode)) = self.view_parts(ty) else { return none }
         let present(access) = mode_access(mode) else { return none }
         present((self.pointee_form(payload), access))
@@ -336,6 +358,24 @@ extend TypeStore {
             var tcomps = List<TypeId>()
             { let copied0 = txt; tcomps.push(copied0) }
             let _ = self.structural(AggregateKind.Optional, take tcomps)
+            let r_anon = RegionId.unspecified()
+            let rkey = r_anon.index
+            { let k = rkey; let v = txt; let _ = self.native.text_types.insert(k, v) }
+            { let k = txt.index; let v = SliceBacking.Anonymous; let _ = self.native.text_backing_of.insert(k, v) }
+        }
+        let _ = self.text_data(SliceBacking.Static)
+        let _ = self.mutable_bytes(SliceBacking.Static)
+        let _ = self.mutable_bytes(SliceBacking.Anonymous)
+        let _ = self.tracked_slice(SliceElement.Byte, SliceBacking.Static)
+        let _ = self.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous)
+        let _ = self.tracked_slice(SliceElement.Text, SliceBacking.Static)
+        let _ = self.tracked_slice(SliceElement.Text, SliceBacking.Anonymous)
+        for p_idx in 0usize..16usize {
+            let pb = SliceBacking.Parameter(p_idx)
+            let _ = self.text_data(pb)
+            let _ = self.mutable_bytes(pb)
+            let _ = self.tracked_slice(SliceElement.Byte, pb)
+            let _ = self.tracked_slice(SliceElement.Text, pb)
         }
         for n in [1usize, 2usize, 4usize, 8usize, 16usize] {
             let _ = self.array_data(ScalarArray(Scalar.U8, n))
@@ -347,6 +387,11 @@ extend TypeStore {
                 var ocomps = List<TypeId>()
                 ocomps.push(TypeId(index))
                 let _ = self.structural(AggregateKind.Optional, take ocomps)
+                let _ = self.tracked_slice(SliceElement.Scalar(sc), SliceBacking.Static)
+                let _ = self.tracked_slice(SliceElement.Scalar(sc), SliceBacking.Anonymous)
+                for p_idx in 0usize..16usize {
+                    let _ = self.tracked_slice(SliceElement.Scalar(sc), SliceBacking.Parameter(p_idx))
+                }
             }
         }
         let stored = self.entries.len()
@@ -356,7 +401,13 @@ extend TypeStore {
                 self.is_optional(ty) || self.is_product(ty) || self.is_pointer(ty) || self.is_slice(ty) || self.is_erased(ty) {
                 { let copied0 = ty; payloads.push(copied0) }
             }
-            if self.native_enumeration(ty).is_present() {
+            if self.is_product(ty) && !self.native_product(ty).is_present() && !self.native_enumeration(ty).is_present() {
+                let _ = self.tracked_slice(SliceElement.Store(ty), SliceBacking.Anonymous)
+            }
+            if self.is_pointer(ty) || self.is_optional(ty) {
+                let _ = self.tracked_slice(SliceElement.Store(ty), SliceBacking.Anonymous)
+            }
+            if let present(id) = self.native_enumeration(ty) {
                 var ecomps = List<TypeId>()
                 { let copied0 = ty; ecomps.push(copied0) }
                 let _ = self.structural(AggregateKind.Optional, take ecomps)
@@ -364,8 +415,25 @@ extend TypeStore {
                 var ercomps = List<TypeId>()
                 { let copied0 = erview; ercomps.push(copied0) }
                 let _ = self.structural(AggregateKind.Optional, take ercomps)
+                let _ = self.tracked_slice(SliceElement.Enumeration(id), SliceBacking.Static)
+                let _ = self.tracked_slice(SliceElement.Enumeration(id), SliceBacking.Anonymous)
+                for p_idx in 0usize..16usize {
+                    let _ = self.tracked_slice(SliceElement.Enumeration(id), SliceBacking.Parameter(p_idx))
+                }
             }
             if let present(id) = self.native_product(ty) {
+                let _ = self.tracked_slice(SliceElement.Product(id), SliceBacking.Static)
+                let _ = self.tracked_slice(SliceElement.Product(id), SliceBacking.Anonymous)
+                let _ = self.region_product(id, SliceBacking.Static)
+                let _ = self.region_product(id, SliceBacking.Anonymous)
+                let _ = self.exclusive_byte_descriptor(id, SliceBacking.Static)
+                let _ = self.exclusive_byte_descriptor(id, SliceBacking.Anonymous)
+                for p_idx in 0usize..16usize {
+                    let pb = SliceBacking.Parameter(p_idx)
+                    let _ = self.tracked_slice(SliceElement.Product(id), pb)
+                    let _ = self.region_product(id, pb)
+                    let _ = self.exclusive_byte_descriptor(id, pb)
+                }
                 let pkey = (id.module_index, id.index)
                 if !self.native.read_byte_products.contains_key(pkey) {
                     let rb = self.declare_product(b"<read_bytes>".to_vec(), true)
@@ -522,6 +590,7 @@ extend TypeStore {
         if let present(id) = self.product_of(ty) { return present(SliceElement.Product(id)) }
         if let present(id) = self.enumeration_of(ty) { return present(SliceElement.Enumeration(id)) }
         if let present(payload) = self.optional_payload_of(ty) { return present(SliceElement.Optional(payload)) }
+        if self.text_backing_of(ty).is_present() { return present(SliceElement.Text) }
         SliceElement.from_data(ty)
     }
 
@@ -540,13 +609,14 @@ extend TypeStore {
             SliceElement.Product(id) => self.product_data(id),
             SliceElement.Enumeration(id) => self.enumeration_data(id),
             SliceElement.Optional(payload) => self.find_optional_data(payload).or_panic(),
+            SliceElement.Text => self.find_text_data(SliceBacking.Anonymous).or_panic(),
             _ => element.value_type()
         }
     }
 
     pub fn slice_element_of(ty: DataType): DataType? {
-        if let DataType.MutableBytes(_) = ty { return present(DataType.from_scalar(Scalar.U8)) }
-        if let present((element, _)) = ty.slice() { present(self.slice_element_value_type(element)) } else { none }
+        if self.mutable_bytes_of(ty).is_present() { return present(DataType.from_scalar(Scalar.U8)) }
+        if let present((element, _)) = self.tracked_slice_of(ty) { present(self.slice_element_value_type(element)) } else { none }
     }
 
     pub fn ordering_data(): DataType {
@@ -728,6 +798,290 @@ extend TypeStore {
         if let DataType.Store(ty) = value, let present(found) = self.native.outcome_of.get(ty.index) { present(*found) } else { none }
     }
 
+    pub mut fn backing_region(backing: SliceBacking): RegionId {
+        match backing {
+            SliceBacking.Static => RegionId.static_region(),
+            SliceBacking.Anonymous => RegionId.unspecified(),
+            SliceBacking.Parameter(index) => {
+                if let present(found) = self.native.param_regions.get(index) { return *found }
+                let reg = self.regions.bound(RegionScope(0u32, 0u32), b"param".to_vec())
+                let rkey = reg.index
+                { let k = index; let v = reg; let _ = self.native.param_regions.insert(k, v) }
+                { let k = rkey; let v = index; let _ = self.native.region_params.insert(k, v) }
+                reg
+            },
+            SliceBacking.Temporary(site) => {
+                if let present(found) = self.native.temp_regions.get(site) { return *found }
+                let reg = self.regions.local_region(RegionScope(0u32, 0u32))
+                let rkey = reg.index
+                { let k = site; let v = reg; let _ = self.native.temp_regions.insert(k, v) }
+                { let k = rkey; let v = site; let _ = self.native.region_temps.insert(k, v) }
+                reg
+            }
+        }
+    }
+
+    pub fn find_backing_region(backing: SliceBacking): RegionId? {
+        match backing {
+            SliceBacking.Static => present(RegionId.static_region()),
+            SliceBacking.Anonymous => present(RegionId.unspecified()),
+            SliceBacking.Parameter(index) => if let present(found) = self.native.param_regions.get(index) { present(*found) } else { none },
+            SliceBacking.Temporary(site) => if let present(found) = self.native.temp_regions.get(site) { present(*found) } else { none }
+        }
+    }
+
+    mut fn fat_pair_product(read tag_name: [u8]): TypeId {
+        let ptr_u8 = self.pointer_type(TypeId.u8(), ParameterMode.Read)
+        let tid = self.declare_product(tag_name.to_vec(), true)
+        var fields = List<TypeField>()
+        { let p = ptr_u8; fields.push(TypeField.named(b"data", p)) }
+        fields.push(TypeField.named(b"len", TypeId.usize()))
+        self.define_product(tid, take fields)
+        tid
+    }
+
+    pub mut fn text_data(backing: SliceBacking): DataType {
+        let reg = self.backing_region(backing)
+        let rkey = reg.index
+        if let present(found) = self.native.text_types.get(rkey) { return DataType.Store(*found) }
+        let tid = if let SliceBacking.Anonymous = backing, !self.native.text_anon.is_unknown() {
+            self.native.text_anon
+        } else {
+            self.fat_pair_product(b"<text>")
+        }
+        let tkey = tid.index
+        { let k = rkey; let v = tid; let _ = self.native.text_types.insert(k, v) }
+        { let k = tkey; let v = backing; let _ = self.native.text_backing_of.insert(k, v) }
+        DataType.Store(tid)
+    }
+
+    pub fn find_text_data(backing: SliceBacking): DataType? {
+        let present(reg) = self.find_backing_region(backing) else { return none }
+        if let present(found) = self.native.text_types.get(reg.index) { present(DataType.Store(*found)) } else { none }
+    }
+
+    pub fn text_backing_of(value: DataType): SliceBacking? {
+        if let DataType.Store(ty) = value, let present(found) = self.native.text_backing_of.get(ty.index) { present(*found) } else { none }
+    }
+
+    pub fn is_text_data(value: DataType): bool { self.text_backing_of(value).is_present() }
+
+    pub mut fn mutable_bytes(backing: SliceBacking): DataType {
+        let reg = self.backing_region(backing)
+        let rkey = reg.index
+        if let present(found) = self.native.mut_bytes_types.get(rkey) { return DataType.Store(*found) }
+        let slice = self.slice_type(TypeId.u8())
+        let tid = self.view_type(slice, ParameterMode.Mut, reg)
+        let tkey = tid.index
+        { let k = rkey; let v = tid; let _ = self.native.mut_bytes_types.insert(k, v) }
+        { let k = tkey; let v = backing; let _ = self.native.mut_bytes_of.insert(k, v) }
+        DataType.Store(tid)
+    }
+
+    pub fn find_mutable_bytes(backing: SliceBacking): DataType? {
+        let present(reg) = self.find_backing_region(backing) else { return none }
+        if let present(found) = self.native.mut_bytes_types.get(reg.index) { present(DataType.Store(*found)) } else { none }
+    }
+
+    pub fn mutable_bytes_of(value: DataType): SliceBacking? {
+        if let DataType.Store(ty) = value, let present(found) = self.native.mut_bytes_of.get(ty.index) { present(*found) } else { none }
+    }
+
+    mut fn slice_element_type(element: SliceElement): TypeId {
+        match element {
+            SliceElement.Byte => TypeId.u8(),
+            SliceElement.Scalar(sc) => scalar_id(sc),
+            SliceElement.Product(id) => if let present(ty) = self.product_id_type(id) { ty } else { TypeId.unknown() },
+            SliceElement.Enumeration(id) => if let present(ty) = self.enumeration_id_type(id) { ty } else { TypeId.unknown() },
+            SliceElement.Text => self.native.text_anon,
+            SliceElement.Optional(cp) => {
+                let inner = self.copy_payload_type(cp)
+                if inner.is_unknown() { return TypeId.unknown() }
+                var comps = List<TypeId>()
+                comps.push(inner)
+                self.structural(AggregateKind.Optional, take comps)
+            },
+            SliceElement.Store(tid) => tid
+        }
+    }
+
+    pub mut fn tracked_slice(element: SliceElement, backing: SliceBacking): DataType {
+        let reg = self.backing_region(backing)
+        let key = (element.identity_key(), reg.index)
+        if let present(found) = self.native.tracked_slices.get(key) { return DataType.Store(*found) }
+        let is_u8_scalar = if let SliceElement.Scalar(Scalar.U8) = element { true } else { false }
+        let tid = if is_u8_scalar {
+            self.fat_pair_product(b"<slice_u8>")
+        } else {
+            let elem_tid = self.slice_element_type(element)
+            if !elem_tid.is_unknown() {
+                let slice = self.slice_type(elem_tid)
+                let view = self.view_type(slice, ParameterMode.Read, reg)
+                if !self.native.tracked_slice_of.contains_key(view.index) { view }
+                else { self.fat_pair_product(b"<slice>") }
+            } else {
+                self.fat_pair_product(b"<slice>")
+            }
+        }
+        let tkey = tid.index
+        { let k = key; let v = tid; let _ = self.native.tracked_slices.insert(k, v) }
+        { let k = tkey; let v = (element, backing); let _ = self.native.tracked_slice_of.insert(k, v) }
+        DataType.Store(tid)
+    }
+
+    pub fn find_tracked_slice(element: SliceElement, backing: SliceBacking): DataType? {
+        let present(reg) = self.find_backing_region(backing) else { return none }
+        let key = (element.identity_key(), reg.index)
+        if let present(found) = self.native.tracked_slices.get(key) { present(DataType.Store(*found)) } else { none }
+    }
+
+    pub fn tracked_slice_of(value: DataType): (SliceElement, SliceBacking)? {
+        if let DataType.Store(ty) = value, let present(found) = self.native.tracked_slice_of.get(ty.index) { present(*found) } else { none }
+    }
+
+    pub fn slice_of(value: DataType): (SliceElement, SliceBacking)? { self.tracked_slice_of(value) }
+
+    pub mut fn region_product(id: ProductId, backing: SliceBacking): DataType {
+        let reg = self.backing_region(backing)
+        let key = (id.module_index, id.index, reg.index)
+        if let present(found) = self.native.region_products.get(key) { return DataType.Store(*found) }
+        let tid = self.declare_product(b"<region_product>".to_vec(), true)
+        let tkey = tid.index
+        { let k = key; let v = tid; let _ = self.native.region_products.insert(k, v) }
+        { let k = tkey; let v = (id, backing); let _ = self.native.region_product_of.insert(k, v) }
+        DataType.Store(tid)
+    }
+
+    pub fn find_region_product(id: ProductId, backing: SliceBacking): DataType? {
+        let present(reg) = self.find_backing_region(backing) else { return none }
+        let key = (id.module_index, id.index, reg.index)
+        if let present(found) = self.native.region_products.get(key) { present(DataType.Store(*found)) } else { none }
+    }
+
+    pub fn region_product_of(value: DataType): (ProductId, SliceBacking)? {
+        if let DataType.Store(ty) = value, let present(found) = self.native.region_product_of.get(ty.index) { present(*found) } else { none }
+    }
+
+    pub mut fn exclusive_byte_descriptor(id: ProductId, backing: SliceBacking): DataType {
+        let reg = self.backing_region(backing)
+        let key = (id.module_index, id.index, reg.index)
+        if let present(found) = self.native.exclusive_byte_descriptors.get(key) { return DataType.Store(*found) }
+        let tid = self.fat_pair_product(b"<exclusive_bytes>")
+        let tkey = tid.index
+        { let k = key; let v = tid; let _ = self.native.exclusive_byte_descriptors.insert(k, v) }
+        { let k = tkey; let v = (id, backing); let _ = self.native.exclusive_byte_descriptor_of.insert(k, v) }
+        DataType.Store(tid)
+    }
+
+    pub fn find_exclusive_byte_descriptor(id: ProductId, backing: SliceBacking): DataType? {
+        let present(reg) = self.find_backing_region(backing) else { return none }
+        let key = (id.module_index, id.index, reg.index)
+        if let present(found) = self.native.exclusive_byte_descriptors.get(key) { present(DataType.Store(*found)) } else { none }
+    }
+
+    pub fn exclusive_byte_descriptor_of(value: DataType): (ProductId, SliceBacking)? {
+        if let DataType.Store(ty) = value, let present(found) = self.native.exclusive_byte_descriptor_of.get(ty.index) { present(*found) } else { none }
+    }
+
+    pub fn region_backing_of(value: DataType): SliceBacking? {
+        if let present((_, backing)) = self.region_product_of(value) { return present(backing) }
+        if let present((_, backing)) = self.exclusive_byte_descriptor_of(value) { return present(backing) }
+        if let present(backing) = self.mutable_bytes_of(value) { return present(backing) }
+        if let present(SliceBacking.Parameter(index)) = self.text_backing_of(value) { return present(SliceBacking.Parameter(index)) }
+        if let present((_, backing)) = self.tracked_slice_of(value) { present(backing) } else { none }
+    }
+
+    pub fn temporary_site_of(value: DataType): u32? {
+        if let present(SliceBacking.Temporary(site)) = self.region_backing_of(value) { present(site) } else { none }
+    }
+
+    pub fn region_parameter_of(value: DataType): usize? {
+        if let present(SliceBacking.Parameter(index)) = self.region_backing_of(value) { present(index) } else { none }
+    }
+
+    pub fn call_backing_of(formal: DataType, actual: DataType): SliceBacking? {
+        if let present(SliceBacking.Parameter(_)) = self.text_backing_of(formal) { return self.text_backing_of(actual) }
+        if let present((id, _)) = self.region_product_of(formal), let present((found, backing)) = self.region_product_of(actual) {
+            return if id.is(found) { present(backing) } else { none }
+        }
+        if let present((element, _)) = self.tracked_slice_of(formal), let present((found, backing)) = self.tracked_slice_of(actual), element.is(found) {
+            return present(backing)
+        }
+        none
+    }
+
+    pub mut fn with_backing(formal: DataType, backing: SliceBacking): DataType? {
+        if let present((id, _)) = self.region_product_of(formal) { return present(self.region_product(id, backing)) }
+        if let present((element, _)) = self.tracked_slice_of(formal) { return present(self.tracked_slice(element, backing)) }
+        if let present(SliceBacking.Parameter(_)) = self.text_backing_of(formal) {
+            return if let SliceBacking.Temporary(_) = backing { none } else { present(self.text_data(backing)) }
+        }
+        none
+    }
+
+    pub fn find_with_backing(formal: DataType, backing: SliceBacking): DataType? {
+        if let present((id, _)) = self.region_product_of(formal) { return self.find_region_product(id, backing) }
+        if let present((element, _)) = self.tracked_slice_of(formal) { return self.find_tracked_slice(element, backing) }
+        if let present(SliceBacking.Parameter(_)) = self.text_backing_of(formal) {
+            return if let SliceBacking.Temporary(_) = backing { none } else { self.find_text_data(backing) }
+        }
+        none
+    }
+
+    pub fn is_static_bytes_data(value: DataType): bool {
+        if let present((SliceElement.Byte, SliceBacking.Static)) = self.tracked_slice_of(value) { true } else { false }
+    }
+
+    pub fn is_borrowed_products_data(value: DataType): bool {
+        if let present((SliceElement.Product(_), SliceBacking.Anonymous)) = self.tracked_slice_of(value) { true } else { false }
+    }
+
+    pub fn is_plain_view_data(value: DataType): bool {
+        if let present((SliceElement.Byte, SliceBacking.Anonymous)) = self.tracked_slice_of(value) { return true }
+        self.is_static_bytes_data(value) || self.is_borrowed_products_data(value)
+    }
+
+    pub fn is_byte_view_data(value: DataType): bool {
+        if let present((SliceElement.Byte, _)) = self.tracked_slice_of(value) { true } else { false }
+    }
+
+    pub fn data_accepts(formal: DataType, actual: DataType): bool {
+        if let present((element, backing)) = self.tracked_slice_of(formal), let present((found, origin)) = self.tracked_slice_of(actual) {
+            return element.is(found) && backing.accepts(origin)
+        }
+        if let present((id, backing)) = self.region_product_of(formal), let present((found, origin)) = self.region_product_of(actual) {
+            return id.is(found) && backing.accepts(origin)
+        }
+        if let present(backing) = self.text_backing_of(formal), let present(origin) = self.text_backing_of(actual) {
+            return backing.accepts(origin)
+        }
+        formal.is(actual)
+    }
+
+    pub mut fn backing_view(backing: SliceBacking, element: SliceElement): DataType {
+        self.tracked_slice(element, backing)
+    }
+
+    pub fn find_backing_view(backing: SliceBacking, element: SliceElement): DataType? {
+        self.find_tracked_slice(element, backing)
+    }
+
+    pub mut fn backing_text_view(backing: SliceBacking): DataType? {
+        if let SliceBacking.Temporary(_) = backing { none } else { present(self.text_data(backing)) }
+    }
+
+    pub fn find_backing_text_view(backing: SliceBacking): DataType? {
+        if let SliceBacking.Temporary(_) = backing { none } else { self.find_text_data(backing) }
+    }
+
+    pub mut fn backing_byte_view(backing: SliceBacking, writable: bool): DataType {
+        if writable { self.mutable_bytes(backing) } else { self.tracked_slice(SliceElement.Byte, backing) }
+    }
+
+    pub fn find_backing_byte_view(backing: SliceBacking, writable: bool): DataType? {
+        if writable { self.find_mutable_bytes(backing) } else { self.find_tracked_slice(SliceElement.Byte, backing) }
+    }
+
     // A product by value or through any place.
     pub fn product_or_place(value: DataType): ProductId? {
         if let present(id) = self.product_of(value) { return present(id) }
@@ -766,6 +1120,7 @@ extend TypeStore {
             CopyPayload.ReadEnumeration(id) => self.place(Pointee.Enumeration(id), PointerAccess.Read),
             CopyPayload.Callable(id) => self.callable_data(id),
             CopyPayload.Erased(shape) => self.erased_data(shape),
+            CopyPayload.Text => self.find_text_data(SliceBacking.Anonymous).or_panic(),
             _ => payload.value_type()
         }
     }
@@ -775,7 +1130,7 @@ extend TypeStore {
             EffectPayload.Value(inner) => self.copy_value_type(inner),
             EffectPayload.Optional(inner) => self.find_optional_data(inner).or_panic(),
             EffectPayload.ByteSlicePointer(access) => self.byte_slice_pointer(access),
-            _ => payload.value_type()
+            EffectPayload.BorrowedBytes => self.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic()
         }
     }
 
@@ -787,15 +1142,21 @@ extend TypeStore {
         if let present(id) = self.read_byte_product_of(value) { return present(CopyPayload.Product(id)) }
         if let present(id) = self.callable_of(value) { return present(CopyPayload.Callable(id)) }
         if let present(shape) = self.erased_of(value) { return present(CopyPayload.Erased(shape)) }
+        if self.text_backing_of(value).is_present() { return present(CopyPayload.Text) }
         if self.is_place(value) || self.is_thin_pointer(value) || self.is_ordering(value) ||
             self.read_atomic_of(value).is_present() || self.byte_slice_pointer_of(value).is_present() ||
             self.optional_cell_of(value).is_present() || self.is_raw_byte_pointer(value) ||
             self.array_of(value).is_present() || self.optional_payload_of(value).is_present() ||
-            self.outcome_of(value).is_present() { return none }
+            self.outcome_of(value).is_present() || self.mutable_bytes_of(value).is_present() ||
+            self.tracked_slice_of(value).is_present() || self.region_product_of(value).is_present() ||
+            self.exclusive_byte_descriptor_of(value).is_present() { return none }
         value.copy_payload()
     }
 
     pub fn effect_payload(value: DataType): EffectPayload? {
+        if let present((SliceElement.Byte, SliceBacking.Anonymous)) = self.tracked_slice_of(value) {
+            return present(EffectPayload.BorrowedBytes)
+        }
         if let present(access) = self.byte_slice_pointer_of(value) { return present(EffectPayload.ByteSlicePointer(access)) }
         if let present(payload) = self.optional_payload_of(value) { return present(payload.as_effect(true)) }
         if self.is_place(value) {

@@ -13,11 +13,10 @@ fn append_frame_type(mut out: String, id: FunctionId): Unit {
 }
 
 pub parent fn append_drop_address(mut out: String, read program: Program, ty: DataType, guarded: bool): Unit {
-    let (owner, index, family) = if let present((id, place_access)) = program.types.product_place(ty), let PointerAccess.Mut = place_access { (id.module_index, id.index, "product") } else if let present(id) = program.types.product_of(ty) { (id.module_index, id.index, "product") } else if let present(id) = program.types.enumeration_of(ty) { (id.module_index, id.index, "enum") } else { match ty {
-        DataType.RegionProduct(id, _) => (id.module_index, id.index, "product"),
-        DataType.Store(id) => (0usize, id.index as usize, "store"),
-        _ => core.panic.panic("missing verified owned aggregate"),
-    } }
+    let (owner, index, family) = if let present((id, place_access)) = program.types.product_place(ty), let PointerAccess.Mut = place_access { (id.module_index, id.index, "product") } else if let present(id) = program.types.product_of(ty) { (id.module_index, id.index, "product") } else if let present((id, _)) = program.types.region_product_of(ty) { (id.module_index, id.index, "product") } else if let present(id) = program.types.enumeration_of(ty) { (id.module_index, id.index, "enum") } else {
+        let DataType.Store(id) = ty
+        (0usize, id.index as usize, "store")
+    }
     if guarded { append_format(mut out, f"@mettle.drop.live.{family}.{owner}.{index}") }
     else { append_format(mut out, f"@mettle.drop.{family}.{owner}.{index}") }
 }
@@ -415,10 +414,8 @@ pub parent fn collect_store_drops(read program: Program, ty: DataType, mut seen:
         collect_store_drops(program, program.types.effect_value_type(outcome.err), mut seen, mut list)
         return
     }
-    match ty {
-        DataType.Store(id) => collect_store_type_id(program, id, mut seen, mut list),
-        _ => {}
-    }
+    let DataType.Store(id) = ty
+    collect_store_type_id(program, id, mut seen, mut list)
 }
 
 fn append_numeric_discriminant(mut out: String, read lit: mettle_types.store.records.NumericLiteral): Unit {

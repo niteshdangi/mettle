@@ -35,7 +35,7 @@ fn coro_optional_type(read checked: List<CheckedModule>, mut types: mettle_types
     if !owns_value(checked, types, ty) { return present(ty) }
     if types.optional_payload_of(ty).is_present() { return present(ty) }
     if let present(cp) = types.copy_payload(ty) { return present(types.optional_data(cp)) }
-    if let DataType.RegionProduct(p, _) = ty { return present(types.optional_data(CopyPayload.Product(p))) }
+    if let present((p, _)) = types.region_product_of(ty) { return present(types.optional_data(CopyPayload.Product(p))) }
     none
 }
 
@@ -250,7 +250,7 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
                     let expr_id = parsed.children[(item.children.begin + 1u32) as usize]
                     let ty_opt: DataType? = if let present(ef) = expressions.expression(expr_id), let present(et) = value_type(mut types, ef) {
                         if types.byte_slice_pointer_of(et).is_present() {
-                            present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))
+                            present(types.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous))
                         } else if let present(payload) = types.optional_payload_of(et) {
                             if parsed.nodes[expr_id.index as usize].kind.is(NodeKind.Field),
                                 let CopyPayload.Product(p) = payload,
@@ -297,7 +297,7 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
                         let bound: (usize, DataType)? = match pf.binding {
                             present(Binding.OptionalPattern(present(slot))) | present(Binding.TaggedPattern(false, present(slot))) => {
                                 if types.byte_slice_pointer_of(it).is_present() {
-                                    present((slot, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)))
+                                    present((slot, types.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous)))
                                 } else if let present(payload) = types.optional_payload_of(it) {
                                     present((slot, types.copy_value_type(payload)))
                                 } else if let present(outcome) = types.outcome_of(it) {

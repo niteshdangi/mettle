@@ -224,11 +224,8 @@ extend SliceElement {
         if let present(scalar) = ty.scalar() {
             return if scalar.is(Scalar.U8) { present(SliceElement.Byte) } else { present(SliceElement.Scalar(scalar)) }
         }
-        match ty {
-            DataType.Text(_) => present(SliceElement.Text),
-            DataType.Store(id) => present(SliceElement.Store(id)),
-            _ => none
-        }
+        let DataType.Store(id) = ty
+        present(SliceElement.Store(id))
     }
 
     pub fn value_type(): DataType {
@@ -238,8 +235,23 @@ extend SliceElement {
             SliceElement.Scalar(scalar) => DataType.from_scalar(scalar),
             SliceElement.Enumeration(_) => panic("enumerations are store types: use TypeStore.slice_element_value_type"),
             SliceElement.Optional(_) => panic("optionals are store types: use TypeStore.slice_element_value_type"),
-            SliceElement.Text => DataType.Text(SliceBacking.Anonymous),
+            SliceElement.Text => panic("text is a store type: use TypeStore.slice_element_value_type"),
             SliceElement.Store(id) => DataType.Store(id)
+        }
+    }
+
+    pub fn identity_key(): (usize, usize, usize) {
+        match self {
+            SliceElement.Byte => (0usize, 0usize, 0usize),
+            SliceElement.Scalar(s) => (1usize, s as usize, 0usize),
+            SliceElement.Product(p) => (2usize, p.module_index, p.index),
+            SliceElement.Enumeration(e) => (3usize, e.module_index, e.index),
+            SliceElement.Text => (4usize, 0usize, 0usize),
+            SliceElement.Store(id) => (5usize, id.index as usize, 0usize),
+            SliceElement.Optional(cp) => {
+                let (a, b, c) = EffectPayload.Optional(cp).identity_key()
+                (6usize + a, b, c)
+            }
         }
     }
 
@@ -285,16 +297,6 @@ extend SliceBacking {
         if let SliceBacking.Temporary(_) = other { return none }
         present(SliceBacking.Anonymous)
     }
-
-    pub fn view(element: SliceElement): DataType { DataType.TrackedSlice(element, self) }
-
-    pub fn text_view(): DataType? {
-        if let SliceBacking.Temporary(_) = self { none } else { present(DataType.Text(self)) }
-    }
-
-    pub fn byte_view(writable: bool): DataType {
-        if writable { DataType.MutableBytes(self) } else { self.view(SliceElement.Byte) }
-    }
 }
 
 pub copy type ScalarArray { pub element: Scalar; pub count: usize }
@@ -311,10 +313,7 @@ extend ScalarArray {
 }
 
 pub copy enum DataType {
-    RegionProduct(ProductId, SliceBacking), ExclusiveByteDescriptor(ProductId, SliceBacking),
-    MutableBytes(SliceBacking), TrackedSlice(SliceElement, SliceBacking),
-    Text(SliceBacking),
-    // A type represented directly in the compilation's TypeStore (strangler migration to TypeId).
+    // A type represented directly in the compilation's TypeStore.
     Store(TypeId)
 }
 
@@ -336,7 +335,7 @@ extend CopyPayload {
             CopyPayload.Enumeration(_) => panic("enumerations are store types: use TypeStore.copy_value_type"),
             CopyPayload.ReadEnumeration(_) => panic("read payloads are places: use TypeStore.copy_value_type"),
             CopyPayload.Callable(_) => panic("callables are store types: use TypeStore.copy_value_type"),
-            CopyPayload.Text => DataType.Text(SliceBacking.Anonymous),
+            CopyPayload.Text => panic("text is a store type: use TypeStore.copy_value_type"),
             CopyPayload.Erased(_) => panic("erased views are store types: use TypeStore.copy_value_type"),
             CopyPayload.Store(id) => DataType.Store(id)
         }
@@ -349,7 +348,8 @@ extend CopyPayload {
         if let CopyPayload.Enumeration(a) = self { return if let CopyPayload.Enumeration(b) = other { a.is(b) } else { false } }
         if let CopyPayload.Callable(a) = self { return if let CopyPayload.Callable(b) = other { a == b } else { false } }
         if let CopyPayload.Erased(a) = self { return if let CopyPayload.Erased(b) = other { a == b } else { false } }
-        if let CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_) | CopyPayload.Product(_) | CopyPayload.Enumeration(_) | CopyPayload.Callable(_) | CopyPayload.Erased(_) = other { return false }
+        if let CopyPayload.Text = self { return if let CopyPayload.Text = other { true } else { false } }
+        if let CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_) | CopyPayload.Product(_) | CopyPayload.Enumeration(_) | CopyPayload.Callable(_) | CopyPayload.Erased(_) | CopyPayload.Text = other { return false }
         self.value_type().is(other.value_type())
     }
     pub fn as_effect(optional: bool = false): EffectPayload {
@@ -370,15 +370,17 @@ extend EffectPayload {
         if let EffectPayload.Optional(_) = other { return false }
         if let EffectPayload.ByteSlicePointer(a) = self { return if let EffectPayload.ByteSlicePointer(b) = other { a as u32 == b as u32 } else { false } }
         if let EffectPayload.ByteSlicePointer(_) = other { return false }
-        if let EffectPayload.Value(CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_) | CopyPayload.Callable(_) | CopyPayload.Erased(_)) = self { return false }
-        if let EffectPayload.Value(CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_) | CopyPayload.Callable(_) | CopyPayload.Erased(_)) = other { return false }
+        if let EffectPayload.BorrowedBytes = self { return if let EffectPayload.BorrowedBytes = other { true } else { false } }
+        if let EffectPayload.BorrowedBytes = other { return false }
+        if let EffectPayload.Value(CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_) | CopyPayload.Callable(_) | CopyPayload.Erased(_) | CopyPayload.Text) = self { return false }
+        if let EffectPayload.Value(CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_) | CopyPayload.Callable(_) | CopyPayload.Erased(_) | CopyPayload.Text) = other { return false }
         self.value_type().is(other.value_type())
     }
     pub fn value_type(): DataType {
         match self {
             EffectPayload.Value(payload) => payload.value_type(),
             EffectPayload.Optional(_) => panic("optionals are store types: use TypeStore.effect_value_type"),
-            EffectPayload.BorrowedBytes => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
+            EffectPayload.BorrowedBytes => panic("borrowed bytes are store types: use TypeStore.effect_value_type"),
             EffectPayload.ByteSlicePointer(_) => panic("byte slice pointers are store types: use TypeStore.effect_value_type")
         }
     }
@@ -417,106 +419,23 @@ extend OutcomeType {
 
 extend DataType {
     pub fn is(other: DataType): bool {
-        match (self, other) {
-            (DataType.RegionProduct(left, a), DataType.RegionProduct(right, b)) => left.is(right) && a.is(b),
-            (DataType.ExclusiveByteDescriptor(left, a), DataType.ExclusiveByteDescriptor(right, b)) => left.is(right) && a.is(b),
-            (DataType.TrackedSlice(left, a), DataType.TrackedSlice(right, b)) => left.is(right) && a.is(b),
-            (DataType.MutableBytes(left), DataType.MutableBytes(right)) => left.is(right),
-            (DataType.Text(left), DataType.Text(right)) => left.is(right),
-            (DataType.Store(left), DataType.Store(right)) => left.same(right),
-            _ => false
-        }
+        let DataType.Store(left) = self
+        let DataType.Store(right) = other
+        left.same(right)
     }
 
     pub static fn from_scalar(scalar: Scalar): DataType { DataType.Store(scalar_id(scalar)) }
 
     pub fn scalar(): Scalar? {
-        if let DataType.Store(ty) = self { id_scalar(ty) } else { none }
+        let DataType.Store(ty) = self
+        id_scalar(ty)
     }
-
-    pub fn slice(): (SliceElement, SliceBacking)? {
-        if let DataType.TrackedSlice(element, backing) = self { present((element, backing)) } else { none }
-    }
-
-    pub fn region_backing(): SliceBacking? {
-        match self {
-            DataType.RegionProduct(_, backing) | DataType.ExclusiveByteDescriptor(_, backing) | DataType.MutableBytes(backing) => present(backing),
-            DataType.Text(SliceBacking.Parameter(index)) => present(SliceBacking.Parameter(index)),
-            _ => if let present((_, backing)) = self.slice() { present(backing) } else { none }
-        }
-    }
-
-    pub fn temporary_site(): u32? {
-        if let present(SliceBacking.Temporary(site)) = self.region_backing() { present(site) } else { none }
-    }
-
-    pub fn region_parameter(): usize? {
-        if let present(SliceBacking.Parameter(index)) = self.region_backing() { present(index) } else { none }
-    }
-
-    pub fn call_backing(actual: DataType): SliceBacking? {
-        if let DataType.Text(SliceBacking.Parameter(_)) = self { return actual.text_backing() }
-        if let DataType.RegionProduct(id, _) = self, let DataType.RegionProduct(found, backing) = actual {
-            return if id.is(found) { present(backing) } else { none }
-        }
-        if let present((element, _)) = self.slice(), let present((found, backing)) = actual.slice(), element.is(found) {
-            return present(backing)
-        }
-        none
-    }
-
-    pub fn with_backing(backing: SliceBacking): DataType? {
-        if let DataType.RegionProduct(id, _) = self { return present(DataType.RegionProduct(id, backing)) }
-        if let present((element, _)) = self.slice() { return present(backing.view(element)) }
-        if let DataType.Text(SliceBacking.Parameter(_)) = self { return backing.text_view() }
-        none
-    }
-
-    // `[u8] from static` and `read [P]`: the views that had dedicated DataType variants before slices moved onto TrackedSlice.
-    pub fn is_static_bytes(): bool { if let DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) = self { true } else { false } }
-
-    pub fn is_borrowed_products(): bool { if let DataType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous) = self { true } else { false } }
-
-    pub fn is_plain_view(): bool {
-        if let DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = self { return true }
-        self.is_static_bytes() || self.is_borrowed_products()
-    }
-
-    pub fn is_byte_view(): bool {
-        if let present((SliceElement.Byte, _)) = self.slice() { true } else { false }
-    }
-
-    pub fn slice_element(): DataType? {
-        if let DataType.MutableBytes(_) = self { return present(DataType.from_scalar(Scalar.U8)) }
-        if let present((element, _)) = self.slice() { present(element.value_type()) } else { none }
-    }
-
-    pub fn accepts(actual: DataType): bool {
-        if let present((element, backing)) = self.slice(), let present((found, origin)) = actual.slice() {
-            return element.is(found) && backing.accepts(origin)
-        }
-        if let DataType.RegionProduct(id, backing) = self, let DataType.RegionProduct(found, origin) = actual {
-            return id.is(found) && backing.accepts(origin)
-        }
-        if let present(backing) = self.text_backing(), let present(origin) = actual.text_backing() {
-            return backing.accepts(origin)
-        }
-        self.is(actual)
-    }
-
-
-    pub fn text_backing(): SliceBacking? {
-        if let DataType.Text(backing) = self { present(backing) } else { none }
-    }
-
-    pub fn is_text(): bool { self.text_backing().is_present() }
 
     pub fn is_effect_payload(): bool {
         self.effect_payload().is_present()
     }
 
     pub fn effect_payload(): EffectPayload? {
-        if let DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = self { return present(EffectPayload.BorrowedBytes) }
         if let present(payload) = self.copy_payload() { present(payload.as_effect()) } else { none }
     }
 
@@ -528,11 +447,8 @@ extend DataType {
         if let present(scalar) = self.scalar() {
             return if scalar.is(Scalar.Never) { none } else { present(CopyPayload.Scalar(scalar)) }
         }
-        match self {
-            DataType.Text(_) => present(CopyPayload.Text),
-            DataType.Store(id) => present(CopyPayload.Store(id)),
-            _ => none
-        }
+        let DataType.Store(id) = self
+        present(CopyPayload.Store(id))
     }
 
     pub fn is_scalar(expected: Scalar): bool {

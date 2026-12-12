@@ -461,7 +461,7 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
         let span = node(parsed, argument).span
         let parameter = node(source.syntax, shape.parameters[position])
         let offset = parameter_annotation(source.syntax, parameter)
-        if let DataType.RegionProduct(message, _) = inputs[position], offset == 2u32 {
+        if let present((message, _)) = context.types.store.region_product_of(inputs[position]), offset == 2u32 {
             try check_generic_format_argument(context, signature, parameters, mut moved, argument, message)
             continue
         }
@@ -484,7 +484,7 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
             }
         }
         let is_mut_bytes = (if let present(PointerAccess.Mut) = context.types.store.byte_slice_pointer_of(inputs[position]) { true } else { false }) ||
-            (if let DataType.MutableBytes(_) = inputs[position] { true } else { false })
+            context.types.store.mutable_bytes_of(inputs[position]).is_present()
         if is_mut_bytes {
             let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, false)
             let GenericType.ByteView(root, true) = actual else { throw unsupported(span) }
@@ -493,11 +493,7 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
             }
             continue
         }
-        let (required, scalar) = if let present((id, place_access)) = context.types.store.product_place(inputs[position]), let PointerAccess.Read = place_access { (GenericType.ReadProduct(id), none) } else if let present(scalar) = inputs[position].scalar() { (GenericType.Scalar(scalar), present(scalar)) } else if let present(id) = context.types.store.read_byte_product_of(inputs[position]) { (GenericType.ReadByteProduct(id), none) } else { match inputs[position] {
-            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => (GenericType.Bytes, none),
-            DataType.Text(SliceBacking.Anonymous) => (GenericType.StaticText, none),
-            _ => { throw unsupported(span) },
-        } }
+        let (required, scalar) = if let present((id, place_access)) = context.types.store.product_place(inputs[position]), let PointerAccess.Read = place_access { (GenericType.ReadProduct(id), none) } else if let present(scalar) = inputs[position].scalar() { (GenericType.Scalar(scalar), present(scalar)) } else if let present(id) = context.types.store.read_byte_product_of(inputs[position]) { (GenericType.ReadByteProduct(id), none) } else if let present((SliceElement.Byte, SliceBacking.Anonymous)) = context.types.store.tracked_slice_of(inputs[position]) { (GenericType.Bytes, none) } else if let present(SliceBacking.Anonymous) = context.types.store.text_backing_of(inputs[position]) { (GenericType.StaticText, none) } else { throw unsupported(span) }
         let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, false, scalar)
         let borrowed = match (required, actual) {
             (GenericType.Bytes, GenericType.BorrowedBytes(origin)) => present(origin),

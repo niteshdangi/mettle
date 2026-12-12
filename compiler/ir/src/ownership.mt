@@ -51,12 +51,22 @@ pub parent fn product_holds_region_borrow(read program: Program, id: ProductId):
             }
         } else if program.types.outcome_of(field).is_present() || program.types.array_of(field).is_present() {
             false
-        } else { match field {
-            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => false,
-            DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.RegionProduct(_, _) | DataType.MutableBytes(_) => true,
-            DataType.Store(tid) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
-            _ => false
-        } }
+        } else if program.types.is_static_bytes_data(field) {
+            false
+        } else if let present(backing) = program.types.text_backing_of(field) {
+            match backing {
+                SliceBacking.Anonymous | SliceBacking.Parameter(_) => true,
+                _ => false
+            }
+        } else if program.types.tracked_slice_of(field).is_present() || program.types.region_product_of(field).is_present() || program.types.mutable_bytes_of(field).is_present() {
+            true
+        } else if program.types.exclusive_byte_descriptor_of(field).is_present() {
+            false
+        } else if let DataType.Store(tid) = field {
+            program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true))
+        } else {
+            false
+        }
         if is_borrow { return true }
     }
     false
@@ -76,12 +86,16 @@ fn is_borrowed_view(read program: Program, ty: DataType): bool {
         }
     }
     if program.types.outcome_of(ty).is_present() || program.types.array_of(ty).is_present() { return false }
-    match ty {
-        DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.Text(SliceBacking.Static) => false,
-        DataType.RegionProduct(_, _) | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) => true,
-        DataType.Store(tid) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
-        _ => program.types.is_receiver_borrow(ty) || ty.is_byte_view() || ty.is_text() || ty.slice().is_present()
+    if program.types.is_static_bytes_data(ty) { return false }
+    if let present(SliceBacking.Static) = program.types.text_backing_of(ty) { return false }
+    if program.types.region_product_of(ty).is_present() || program.types.mutable_bytes_of(ty).is_present() || program.types.exclusive_byte_descriptor_of(ty).is_present() {
+        return true
     }
+    if program.types.is_text_data(ty) || program.types.tracked_slice_of(ty).is_present() { return true }
+    if let DataType.Store(tid) = ty {
+        return program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true))
+    }
+    program.types.is_receiver_borrow(ty)
 }
 
 fn owned_edge(read program: Program, read function: Function, read edge: Edge, read aliases: List<OwnedAlias?>, read state: List<u8>,
@@ -257,7 +271,8 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                     let callee = lookup(program, id).or_panic()
                     owned = is_owned(program, callee.result)
                     if let present(error) = callee.error { owned = owned || is_owned(program, error) }
-                    if is_borrowed_view(program, callee.result) && (callee.result_source.is_present() || program.types.is_receiver_borrow(callee.result) || callee.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))) {
+                    let anon_bytes = if let present((SliceElement.Byte, SliceBacking.Anonymous)) = program.types.tracked_slice_of(callee.result) { true } else { false }
+                    if is_borrowed_view(program, callee.result) && (callee.result_source.is_present() || program.types.is_receiver_borrow(callee.result) || anon_bytes) {
                         let result_source = callee.result_source
                         let source = result_source.or(0usize)
                         if source < arguments.len() { origin = aliases[arguments[source]] }
@@ -386,10 +401,11 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                         let root_ty = function.owned[loan.root].value_type
                         let holds_region = if let present(id) = program.types.product_of(root_ty) {
                             product_holds_region_borrow(program, id)
-                        } else { match root_ty {
-                            DataType.RegionProduct(_, _) => true,
-                            _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || program.types.is_receiver_borrow(root_ty)
-                        } }
+                        } else {
+                            program.types.region_product_of(root_ty).is_present() || program.types.is_byte_view_data(root_ty) ||
+                                program.types.is_text_data(root_ty) || program.types.slice_of(root_ty).is_present() ||
+                                program.types.is_receiver_borrow(root_ty)
+                        }
                         !holds_region
                     } else { false }
                 } else { false }
@@ -406,10 +422,11 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                         let root_ty = function.owned[loan.root].value_type
                         let holds_region = if let present(id) = program.types.product_of(root_ty) {
                             product_holds_region_borrow(program, id)
-                        } else { match root_ty {
-                            DataType.RegionProduct(_, _) => true,
-                            _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || program.types.is_receiver_borrow(root_ty)
-                        } }
+                        } else {
+                            program.types.region_product_of(root_ty).is_present() || program.types.is_byte_view_data(root_ty) ||
+                                program.types.is_text_data(root_ty) || program.types.slice_of(root_ty).is_present() ||
+                                program.types.is_receiver_borrow(root_ty)
+                        }
                         !holds_region
                     } else { false }
                 } else { false }

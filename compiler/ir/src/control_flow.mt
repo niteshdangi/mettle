@@ -39,11 +39,22 @@ fn verify_edge_fields(read program: Program, read function: Function, read value
         if argument >= values.len() || !compatible_operand(program, parameters[parameter], values[argument]) {
             throw InvalidIr(Violation.EdgeArguments, span)
         }
-        if let present(site) = values[argument].temporary_site() {
+        if let present(site) = program.types.temporary_site_of(values[argument]) {
             let present(slot) = live.get(site) else { throw InvalidIr(Violation.EdgeArguments, span) }
             if *slot != argument { throw InvalidIr(Violation.EdgeArguments, span) }
         }
     }
+}
+
+fn return_slice_matches(read types: mettle_types.TypeStore, expected: DataType, actual: DataType): bool {
+    let present((el, eb)) = types.tracked_slice_of(expected) else { return false }
+    let SliceBacking.Parameter(_) = eb else { return false }
+    let present((al, ab)) = types.tracked_slice_of(actual) else { return false }
+    if let SliceBacking.Anonymous = ab, el.is(al) { return true }
+    if let SliceElement.Byte = el, let SliceElement.Byte = al {
+        return match ab { SliceBacking.Anonymous | SliceBacking.Static => true, _ => false }
+    }
+    false
 }
 
 pub parent fn verify_terminator(read program: Program, read function: Function, read block: Block,
@@ -54,16 +65,12 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                 throw InvalidIr(Violation.Return, block.span)
             }
             let actual = values[value]
-            if let DataType.TrackedSlice(el, SliceBacking.Parameter(_)) = function.result,
-                let DataType.TrackedSlice(al, SliceBacking.Anonymous) = actual, el.is(al) {
-            } else if let DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Parameter(_)) = function.result,
-                actual.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || actual.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) {
-            } else if let DataType.TrackedSlice(SliceElement.Product(ep), SliceBacking.Parameter(_)) = function.result,
-                let DataType.TrackedSlice(SliceElement.Product(ap), SliceBacking.Anonymous) = actual, ep.is(ap) {
+            let is_anon_bytes = if let present((SliceElement.Byte, SliceBacking.Anonymous)) = program.types.tracked_slice_of(actual) { true } else { false }
+            if return_slice_matches(program.types, function.result, actual) {
             } else if let present(ep) = program.types.mut_product_place(function.result), let present(ap) = program.types.product_of(actual), ep.is(ap) {
-            } else if function.unsafe_call && function.result.is_text() && actual.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) {
+            } else if function.unsafe_call && program.types.is_text_data(function.result) && is_anon_bytes {
             } else if !compatible_operand(program, function.result, actual) { throw InvalidIr(Violation.Return, block.span) }
-            let slice_result = function.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || function.result.slice().is_present()
+            let slice_result = program.types.slice_of(function.result).is_present()
             if program.types.mut_product_place(function.result).is_present() {
                 if value < block.parameters.len() { throw InvalidIr(Violation.Return, block.span) }
                 var place = value
@@ -88,7 +95,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                 }
             } else if (program.types.is_receiver_borrow(function.result) || slice_result) && cell_result_source(program, function).is_none() {
                 let source = function.result_source
-                let byte_receiver = if program.types.read_byte_product_of(function.result).is_present() { source.is_none() } else { slice_result || function.result.is_text() }
+                let byte_receiver = if program.types.read_byte_product_of(function.result).is_present() { source.is_none() } else { slice_result || program.types.is_text_data(function.result) }
                 var place = value
                 loop {
                     if place < block.parameters.len() { break }
@@ -102,10 +109,11 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                             let root_ty = function.owned[root].value_type
                             let has_region = if let present(id) = program.types.product_of(root_ty) {
                                 product_holds_region_borrow(program, id)
-                            } else { match root_ty {
-                                DataType.RegionProduct(_, _) => true,
-                                _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || program.types.is_receiver_borrow(root_ty)
-                            } }
+                            } else {
+                                program.types.region_product_of(root_ty).is_present() || program.types.is_byte_view_data(root_ty) ||
+                                    program.types.is_text_data(root_ty) || program.types.slice_of(root_ty).is_present() ||
+                                    program.types.is_receiver_borrow(root_ty)
+                            }
                             if function.owned[root].parameter != present(source.or(0usize)) && !has_region {
                                 throw InvalidIr(Violation.Return, block.span)
                             }
@@ -140,7 +148,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                         Operation.Call(target, arguments) => {
                             let present(callee) = lookup(program, target) else { throw InvalidIr(Violation.Return, block.span) }
                             let index = if let present(index) = callee.result_source { index }
-                                else if callee.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || program.types.is_receiver_borrow(callee.result) || callee.result.slice().is_present() || callee.result.is_text() || program.types.stored_type(callee.result).is_present() || program.types.byte_slice_pointer_of(callee.result).is_present() || (if let DataType.MutableBytes(_) = callee.result { true } else { false }) { 0usize }
+                                else if program.types.is_receiver_borrow(callee.result) || program.types.slice_of(callee.result).is_present() || program.types.is_text_data(callee.result) || program.types.stored_type(callee.result).is_present() || program.types.byte_slice_pointer_of(callee.result).is_present() || program.types.mutable_bytes_of(callee.result).is_present() { 0usize }
                                 else { throw InvalidIr(Violation.Return, block.span) }
                             if arguments.is_empty() { break }
                             if index >= arguments.len() { throw InvalidIr(Violation.Return, block.span) }
@@ -187,7 +195,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
         },
         Terminator.Abort => {},
         Terminator.Panic(message) => {
-            if message >= values.len() || !values[message].is_text() { throw InvalidIr(Violation.Operand, block.span) }
+            if message >= values.len() || !program.types.is_text_data(values[message]) { throw InvalidIr(Violation.Operand, block.span) }
         },
         Terminator.CallNever(target, arguments, variadic, span) => {
             let (result, error) = try verify_call(program, block, values, mut live, target, arguments, span, variadic: variadic)

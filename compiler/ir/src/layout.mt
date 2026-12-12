@@ -25,7 +25,7 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
         for index in 0usize..program.modules[module_index].products.len() {
             let root = ProductId(module_index, index)
             let present(root_item) = nominal_product(program, root) else { continue }
-            if exclusive_byte_descriptor(root_item) { continue }
+            if exclusive_byte_descriptor(program.types, root_item) { continue }
             if root_item.byte_tail && (!root_item.copyable || root_item.destructor.is_present()) {
                 throw InvalidIr(Violation.Ownership, root_item.span)
             }
@@ -33,7 +33,7 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                 if root_item.byte_tail || index >= root_item.fields.len() {
                     throw InvalidIr(Violation.Product, root_item.span)
                 }
-                if root_item.regional_slice(index).is_none() && !root_item.regional_text(index) {
+                if root_item.regional_slice(program.types, index).is_none() && !root_item.regional_text(program.types, index) {
                     if let present((_, access)) = program.types.product_place(root_item.fields[index]) {
                         if let PointerAccess.Mut = access, root_item.copyable { throw InvalidIr(Violation.Ownership, root_item.span) }
                     } else if let present(nested) = program.types.product_of(root_item.fields[index]) {
@@ -70,7 +70,7 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                     if root_item.copyable || has_byte_tail(program, id) { throw InvalidIr(Violation.Ownership, root_item.span) }
                     mutable_regional = true
                 }
-                if let present(element) = root_item.regional_slice(index) {
+                if let present(element) = root_item.regional_slice(program.types, index) {
                     if let mettle_types.SliceElement.Product(id) = element, product(program, id).is_none() {
                         throw InvalidIr(Violation.Product, root_item.span)
                     }
@@ -124,22 +124,24 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                     try verify_payload(program, payload, root_item.span, !root_item.copyable)
                 } else if let present(outcome) = program.types.outcome_of(field) {
                     try verify_outcome(program, outcome, root_item.span)
-                } else { match field {
-                    DataType.Store(id) => {
-                        if !program.types.contains(id) { throw InvalidIr(Violation.Product, root_item.span) }
-                        if mettle_types.store.layout.object_layout(program.types, id).is_none() {
-                            throw InvalidIr(Violation.Product, root_item.span)
-                        }
-                        if root_item.copyable && !program.types.is_copy(id) {
-                            throw InvalidIr(Violation.Ownership, root_item.span)
-                        }
-                    },
-                    DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) => {},
-                    DataType.RegionProduct(target, _) => {
-                        if nominal_product(program, target).is_none() { throw InvalidIr(Violation.Product, root_item.span) }
-                    },
-                    _ => { throw InvalidIr(Violation.Product, root_item.span) }
-                } }
+                } else if let present(backing) = program.types.text_backing_of(field) {
+                    if let SliceBacking.Temporary(_) = backing { throw InvalidIr(Violation.Product, root_item.span) }
+                } else if program.types.tracked_slice_of(field).is_present() || program.types.mutable_bytes_of(field).is_present() {
+                } else if let present((target, _)) = program.types.region_product_of(field) {
+                    if nominal_product(program, target).is_none() { throw InvalidIr(Violation.Product, root_item.span) }
+                } else if program.types.exclusive_byte_descriptor_of(field).is_present() {
+                    throw InvalidIr(Violation.Product, root_item.span)
+                } else if let DataType.Store(id) = field {
+                    if !program.types.contains(id) { throw InvalidIr(Violation.Product, root_item.span) }
+                    if mettle_types.store.layout.object_layout(program.types, id).is_none() {
+                        throw InvalidIr(Violation.Product, root_item.span)
+                    }
+                    if root_item.copyable && !program.types.is_copy(id) {
+                        throw InvalidIr(Violation.Ownership, root_item.span)
+                    }
+                } else {
+                    throw InvalidIr(Violation.Product, root_item.span)
+                }
             }
             if root_item.region_field.is_present() && root_item.destructor.is_present() && !mutable_regional {
                 throw InvalidIr(Violation.Ownership, root_item.span)
@@ -160,13 +162,17 @@ fn layout_node(read program: Program, field: DataType): (usize, usize)? {
             none
         } else { present((id.module_index, program.modules[id.module_index].products.len() + id.index)) }
     }
-    match payload {
-        DataType.RegionProduct(id, _) | DataType.ExclusiveByteDescriptor(id, _) =>
-            if id.module_index < program.modules.len() && id.index < program.modules[id.module_index].products.len() {
-                present((id.module_index, id.index))
-            } else { none },
-        _ => none,
+    if let present((id, _)) = program.types.region_product_of(payload) {
+        return if id.module_index < program.modules.len() && id.index < program.modules[id.module_index].products.len() {
+            present((id.module_index, id.index))
+        } else { none }
     }
+    if let present((id, _)) = program.types.exclusive_byte_descriptor_of(payload) {
+        return if id.module_index < program.modules.len() && id.index < program.modules[id.module_index].products.len() {
+            present((id.module_index, id.index))
+        } else { none }
+    }
+    none
 }
 
 pub parent copy type LayoutFacts {
@@ -231,31 +237,35 @@ fn field_object_layout(read program: Program, read layouts: List<List<LayoutFact
         let present(layout) = array.hosted_layout() else { throw InvalidIr(Violation.Product, span) }
         address_only = true
         layout
-    } else { match payload {
-        DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) =>
-            ObjectLayout(16u64, 8u64),
-        DataType.Store(id) => {
-            let present(stored) = mettle_types.store.layout.object_layout(program.types, id) else {
-                throw InvalidIr(Violation.Product, span)
-            }
-            ObjectLayout(stored.size, stored.alignment)
-        },
-        DataType.RegionProduct(id, _) | DataType.ExclusiveByteDescriptor(id, _) => {
-            if has_byte_tail(program, id) { ObjectLayout(16u64, 8u64) }
-            else {
-                let present((owner, slot)) = layout_node(program, payload) else { throw InvalidIr(Violation.Product, span) }
-                let present(layout) = layouts[owner][slot] else { throw InvalidIr(Violation.Product, span) }
-                address_only = layout.address_only
-                layout.object
-            }
-        },
-        _ => {
+    } else if program.types.text_backing_of(payload).is_present() || program.types.tracked_slice_of(payload).is_present() || program.types.mutable_bytes_of(payload).is_present() {
+        ObjectLayout(16u64, 8u64)
+    } else if let present((id, _)) = program.types.region_product_of(payload) {
+        if has_byte_tail(program, id) { ObjectLayout(16u64, 8u64) }
+        else {
             let present((owner, slot)) = layout_node(program, payload) else { throw InvalidIr(Violation.Product, span) }
             let present(layout) = layouts[owner][slot] else { throw InvalidIr(Violation.Product, span) }
             address_only = layout.address_only
             layout.object
-        },
-    } }
+        }
+    } else if let present((id, _)) = program.types.exclusive_byte_descriptor_of(payload) {
+        if has_byte_tail(program, id) { ObjectLayout(16u64, 8u64) }
+        else {
+            let present((owner, slot)) = layout_node(program, payload) else { throw InvalidIr(Violation.Product, span) }
+            let present(layout) = layouts[owner][slot] else { throw InvalidIr(Violation.Product, span) }
+            address_only = layout.address_only
+            layout.object
+        }
+    } else if let DataType.Store(id) = payload {
+        let present(stored) = mettle_types.store.layout.object_layout(program.types, id) else {
+            throw InvalidIr(Violation.Product, span)
+        }
+        ObjectLayout(stored.size, stored.alignment)
+    } else {
+        let present((owner, slot)) = layout_node(program, payload) else { throw InvalidIr(Violation.Product, span) }
+        let present(layout) = layouts[owner][slot] else { throw InvalidIr(Violation.Product, span) }
+        address_only = layout.address_only
+        layout.object
+    }
     let present(storage) = (if opt_payload.is_present() { layout.tagged_optional() } else { present(layout) }) else {
         throw InvalidIr(Violation.Product, span)
     }

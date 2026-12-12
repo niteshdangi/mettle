@@ -307,19 +307,17 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                 let success(dt) = dt_res else {
                     throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
                 }
-                let valid = if let present(_) = context.types.store.pointer_of(dt) { true } else if context.types.store.byte_slice_pointer_of(dt).is_present() { false } else { match dt {
-                    DataType.Store(tid) => {
-                        if let present(sc) = store_scalar(tid) {
-                            !sc.is(Scalar.F32) && !sc.is(Scalar.Bool) && !sc.is(Scalar.Char) &&
-                                !sc.is(Scalar.Unit) && !sc.is(Scalar.Never) &&
-                                (sc.integer_width() == 0u32 || sc.integer_width() >= 32u32)
-                        } else if context.types.store.is_pointer(tid) { true }
-                        else if let present(p) = store_product_id(context, tid) {
-                            context.declarations[p.module_index].products[p.index].c_layout
-                        } else { false }
-                    },
-                    _ => false,
-                } }
+                let valid = if let present(_) = context.types.store.pointer_of(dt) { true } else if context.types.store.byte_slice_pointer_of(dt).is_present() { false } else {
+                    let DataType.Store(tid) = dt
+                    if let present(sc) = store_scalar(tid) {
+                        !sc.is(Scalar.F32) && !sc.is(Scalar.Bool) && !sc.is(Scalar.Char) &&
+                            !sc.is(Scalar.Unit) && !sc.is(Scalar.Never) &&
+                            (sc.integer_width() == 0u32 || sc.integer_width() >= 32u32)
+                    } else if context.types.store.is_pointer(tid) { true }
+                    else if let present(p) = store_product_id(context, tid) {
+                        context.declarations[p.module_index].products[p.index].c_layout
+                    } else { false }
+                }
                 if !valid {
                     throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
                 }
@@ -1016,7 +1014,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         } else {
             let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
         }
-        let res = present(ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(element)))
+        let res = present(ValueType.TrackedSlice(element, SliceBacking.Anonymous))
         body.record(id, Fact(res, present(Binding.Ext(39u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
         return ReceiverCall.Checked(res)
     }
@@ -1436,7 +1434,8 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
     }
     let function = read context.declarations[target.module_index].functions[target.index]
     if returned_view && (function.result_source.is_present() || context.types.store.is_receiver_borrow(function.result) ||
-        function.result.region_parameter().is_present() || function.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))) {
+        context.types.store.region_parameter_of(function.result).is_present() ||
+        (if let present((SliceElement.Byte, SliceBacking.Anonymous)) = context.types.store.tracked_slice_of(function.result) { true } else { false })) {
         throw unsupported(callee.span)
     }
     let input_type = function.parameters[0usize]
@@ -1599,8 +1598,8 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         let result = if let ValueType.Store(_) = actual {
             present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))
         } else {
-            let backing = actual.region_operand().or_panic().text_backing().or_panic()
-            present(ValueType.from_data(context.types.store, backing.view(SliceElement.Byte)))
+            let backing = actual.text_backing().or_panic()
+            present(ValueType.TrackedSlice(SliceElement.Byte, backing))
         }
         body.record(id, Fact(result, present(Binding.TextBytes(receiver_id)), none))
         return ReceiverCall.Checked(result)

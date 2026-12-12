@@ -1343,7 +1343,7 @@ internal fn scalar_expression<region r>(read context: super.super.Context<region
     visiting.resize(context.constants.len(), false)
     for _ in 0usize..context.constants.len() {
         bodies.push(BodyFacts(List<super.super.ClosureCapture>(), 0usize, List<super.super.Expression?>(), alloc.hash_map.Map<u32, super.super.MutArgument>(), alloc.hash_map.Map<u32, super.super.ErasedArgument>(),
-            Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>()))
+            Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>(), List<(usize, ValueType)>()))
         values.push(none)
         cache.push(none)
     }

@@ -207,43 +207,43 @@ fn append_data_type(mut out: String, read types: mettle_types.TypeStore, ty: Dat
             } else if let present(payload) = types.optional_payload_of(ty) {
                 append_copy_payload(mut out, payload)
                 out.push('?')
-            } else if let present(id) = types.product_of(ty) { append_product_id(mut out, id) } else if let present(id) = types.enumeration_of(ty) { append_enum_id(mut out, id) } else { match ty {
-        DataType.RegionProduct(id, backing) => {
+            } else if let present((id, backing)) = types.region_product_of(ty) {
             append_product_id(mut out, id)
             out.push_str(" from ")
             append_backing(mut out, backing)
-        },
-        DataType.ExclusiveByteDescriptor(id, backing) => {
+            } else if let present((id, backing)) = types.exclusive_byte_descriptor_of(ty) {
             out.push_str("byte-desc ")
             append_product_id(mut out, id)
             out.push_str(" from ")
             append_backing(mut out, backing)
-        },
-        DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => out.push_str("static [u8]"),
-        DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => out.push_str("read [u8]"),
-        DataType.MutableBytes(backing) => {
+            } else if let present(backing) = types.mutable_bytes_of(ty) {
             out.push_str("mut [u8] from ")
             append_backing(mut out, backing)
-        },
-        DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous) => {
-            out.push_str("read [")
-            append_product_id(mut out, id)
-            out.push(']')
-        },
-        DataType.TrackedSlice(element, backing) => {
-            out.push('[')
-            append_slice_element(mut out, element)
-            out.push_str("] from ")
-            append_backing(mut out, backing)
-        },
+            } else if let present((element, backing)) = types.tracked_slice_of(ty) {
+                if let SliceElement.Byte = element, let SliceBacking.Static = backing { out.push_str("static [u8]") }
+                else if let SliceElement.Byte = element, let SliceBacking.Anonymous = backing { out.push_str("read [u8]") }
+                else if let SliceElement.Product(id) = element, let SliceBacking.Anonymous = backing {
+                    out.push_str("read [")
+                    append_product_id(mut out, id)
+                    out.push(']')
+                } else {
+                    out.push('[')
+                    append_slice_element(mut out, element)
+                    out.push_str("] from ")
+                    append_backing(mut out, backing)
+                }
+            } else if let present(backing) = types.text_backing_of(ty) {
+                match backing {
+                    SliceBacking.Static => out.push_str("static Text"),
+                    SliceBacking.Anonymous => out.push_str("read Text"),
+                    SliceBacking.Parameter(index) => append_format(mut out, f"Text from param#{index}"),
+                    SliceBacking.Temporary(site) => append_format(mut out, f"Text from temp#{site}")
+                }
+            } else if let present(id) = types.product_of(ty) { append_product_id(mut out, id) } else if let present(id) = types.enumeration_of(ty) { append_enum_id(mut out, id) } else { match ty {
         DataType.Store(id) => {
             let index = id.index
             append_format(mut out, f"store#{index}")
-        },
-        DataType.Text(SliceBacking.Static) => out.push_str("static Text"),
-        DataType.Text(SliceBacking.Anonymous) => out.push_str("read Text"),
-        DataType.Text(SliceBacking.Parameter(index)) => append_format(mut out, f"Text from param#{index}"),
-        DataType.Text(SliceBacking.Temporary(site)) => append_format(mut out, f"Text from temp#{site}"),
+            }
     } }
 }
 

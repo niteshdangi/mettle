@@ -660,12 +660,12 @@ fn identity_to_data(mut store: mettle_types.TypeStore, identity: TypeIdentity, r
             else { store.enumeration_data(e) },
         TypeIdentity.Named(other) => store.pointee_value_type(other),
         TypeIdentity.Optional(p) => store.optional_data(try copy_payload_from_pointee(p, span)),
-        TypeIdentity.Text => if read access == b"mut" { store.byte_slice_pointer(PointerAccess.Mut) } else { DataType.Text(SliceBacking.Anonymous) },
+        TypeIdentity.Text => if read access == b"mut" { store.byte_slice_pointer(PointerAccess.Mut) } else { store.text_data(SliceBacking.Anonymous) },
         TypeIdentity.ErasedView(shape) => store.erased_data(shape),
         TypeIdentity.Store(id) => DataType.Store(id),
         TypeIdentity.Slice(pt) => {
             if read access != b"mut", let present(se) = SliceElement.from_pointee(pt) {
-                SliceBacking.Anonymous.view(se)
+                store.backing_view(SliceBacking.Anonymous, se)
             } else {
                 store.byte_slice_pointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
             }
@@ -707,15 +707,12 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
             return registry.store.optional_data(payload)
         }
         return if let present((s, _)) = registry.store.scalar_place(res) { registry.store.optional_data(mettle_types.CopyPayload.Scalar(s)) } else if let present((p, _)) = registry.store.product_place(res) { registry.store.optional_data(mettle_types.CopyPayload.ReadProduct(p)) } else if let present((e, place_access)) = registry.store.enumeration_place(res), let PointerAccess.Read = place_access { if declarations[e.module_index].enumerations[e.index].copyable { registry.store.optional_data(mettle_types.CopyPayload.Enumeration(e)) }
-                else { registry.store.optional_data(mettle_types.CopyPayload.ReadEnumeration(e)) } } else { match res {
-            DataType.Text(_) => registry.store.optional_data(mettle_types.CopyPayload.Text),
-            _ => {
-                if let present(tid) = declarations[owner].typed_annotations.get(ann.span.begin) {
-                    return DataType.Store(*tid)
-                }
-                registry.store.byte_slice_pointer(PointerAccess.Read)
-            },
-        } }
+                else { registry.store.optional_data(mettle_types.CopyPayload.ReadEnumeration(e)) } } else if registry.store.is_text_data(res) { registry.store.optional_data(mettle_types.CopyPayload.Text) } else {
+            if let present(tid) = declarations[owner].typed_annotations.get(ann.span.begin) {
+                return DataType.Store(*tid)
+            }
+            registry.store.byte_slice_pointer(PointerAccess.Read)
+        }
     }
     if ann.kind.is(NodeKind.TypeSources) && ann.children.end - ann.children.begin == 2u32 {
         let view = node(parsed, child(parsed, ann, 0u32))
@@ -740,7 +737,7 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
             mut applications, owner, product, substitutions, elem, b"", false)
         if read access == b"mut" { return registry.store.byte_slice_pointer(PointerAccess.Mut) }
         if let present(se) = registry.store.slice_element_from_data(resolved_elem) {
-            return SliceBacking.Anonymous.view(se)
+            return registry.store.backing_view(SliceBacking.Anonymous, se)
         }
         return registry.store.byte_slice_pointer(PointerAccess.Read)
     }
@@ -750,15 +747,15 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
         if pt.kind.is(NodeKind.TypeSlice) { return registry.store.byte_slice_pointer(acc) }
         let res = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
             mut applications, owner, product, substitutions, pt, b"", false)
-        return if let present(_) = registry.store.pointer_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.Usize))) } else if let present(s) = res.scalar() { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(s))) } else if let present(p) = registry.store.product_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Product(p))) } else if let present(e) = registry.store.enumeration_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Enumeration(e))) } else if let present(shape) = registry.store.erased_of(res) { registry.store.erased_data(shape) } else if let present(payload) = registry.store.optional_payload_of(res) { DataType.Store(registry.store.thin_pointer_type(mettle_types.ThinPointer(acc, Pointee.from_optional(payload)))) } else { match res {
-            DataType.Store(tid) => DataType.Store(registry.store.thin_pointer_type(mettle_types.ThinPointer(acc, Pointee.Store(tid)))),
-            _ => {
-                if let present(tid) = declarations[owner].typed_annotations.get(pt.span.begin) {
-                    return registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Store(*tid)))
-                }
-                registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8)))
-            },
-        } }
+        return if let present(_) = registry.store.pointer_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.Usize))) } else if let present(s) = res.scalar() { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(s))) } else if let present(p) = registry.store.product_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Product(p))) } else if let present(e) = registry.store.enumeration_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Enumeration(e))) } else if let present(shape) = registry.store.erased_of(res) { registry.store.erased_data(shape) } else if let present(payload) = registry.store.optional_payload_of(res) { DataType.Store(registry.store.thin_pointer_type(mettle_types.ThinPointer(acc, Pointee.from_optional(payload)))) } else if registry.store.is_text_data(res) || registry.store.tracked_slice_of(res).is_present() || registry.store.mutable_bytes_of(res).is_present() || registry.store.region_product_of(res).is_present() || registry.store.exclusive_byte_descriptor_of(res).is_present() {
+            if let present(tid) = declarations[owner].typed_annotations.get(pt.span.begin) {
+                return registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Store(*tid)))
+            }
+            registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8)))
+        } else {
+            let DataType.Store(tid) = res
+            DataType.Store(registry.store.thin_pointer_type(mettle_types.ThinPointer(acc, Pointee.Store(tid))))
+        }
     }
     if ann.kind.is(NodeKind.TypeApply) || ann.kind.is(NodeKind.TypeTuple) {
         if let success(pointee) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
@@ -769,7 +766,7 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
     }
     if ann.kind.is(NodeKind.TypeName) && read access == b"read",
         let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, owner, ann) {
-        return DataType.Text(SliceBacking.Anonymous)
+        return registry.store.text_data(SliceBacking.Anonymous)
     }
     let resolved = try signature_type(registry.store, sources, declarations, layouts, module_mounts, libraries, owner, ann, true, is_result, read access == b"read", true)
     if read access == b"read" { if let present(p) = registry.store.as_read_place(resolved) { return p } }
@@ -1022,7 +1019,7 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
                 ext_owner, base, node(parsed, child(parsed, pnode, 0u32)).span)
             let slot = params.len()
             format_params.push(params.len())
-            params.push(DataType.RegionProduct(fmt_prod, SliceBacking.Parameter(slot)))
+            params.push(registry.store.region_product(fmt_prod, SliceBacking.Parameter(slot)))
             continue
         }
         let acc = if let present(mode) = pnode.operation {

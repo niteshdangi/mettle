@@ -260,16 +260,17 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
                 try check_scalar_pattern(context, mut body, child_id, scalar, register_bindings)
                 continue
             }
-            let value = present(if context.types.store.array_of(ty).is_present() || context.types.store.optional_payload_of(ty).is_present() || context.types.store.outcome_of(ty).is_present() {
+            let value = present(if context.types.store.array_of(ty).is_present() || context.types.store.optional_payload_of(ty).is_present() || context.types.store.outcome_of(ty).is_present() ||
+                context.types.store.text_backing_of(ty).is_present() || context.types.store.tracked_slice_of(ty).is_present() ||
+                context.types.store.mutable_bytes_of(ty).is_present() || context.types.store.region_product_of(ty).is_present() ||
+                context.types.store.exclusive_byte_descriptor_of(ty).is_present() {
                 ValueType.from_data(context.types.store, ty)
-            } else { match ty {
-                DataType.Store(tid) => {
-                    if read_payload && !context.types.store.is_copy(tid), let present(product) = store_product_id(context, tid) {
-                        ValueType.ReadProduct(product)
-                    } else { store_value_type(context, tid) }
-                },
-                _ => ValueType.from_data(context.types.store, ty),
-            } })
+            } else {
+                let DataType.Store(tid) = ty
+                if read_payload && !context.types.store.is_copy(tid), let present(product) = store_product_id(context, tid) {
+                    ValueType.ReadProduct(product)
+                } else { store_value_type(context, tid) }
+            })
             let slot = if subpattern.kind.is(NodeKind.PatternWildcard) { none }
             else if subpattern.kind.is(NodeKind.PatternArray) {
                 let present(vt) = value else { throw unsupported(subpattern.span) }
@@ -631,20 +632,25 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
     }
     let index = body.local_count
     body.local_count += 1usize
-    let is_bridge_store = context.types.store.array_of(payload).is_present() || context.types.store.optional_payload_of(payload).is_present() || context.types.store.outcome_of(payload).is_present()
+    let is_bridge_store = context.types.store.array_of(payload).is_present() || context.types.store.optional_payload_of(payload).is_present() || context.types.store.outcome_of(payload).is_present() ||
+        context.types.store.text_backing_of(payload).is_present() || context.types.store.tracked_slice_of(payload).is_present() ||
+        context.types.store.mutable_bytes_of(payload).is_present() || context.types.store.region_product_of(payload).is_present() ||
+        context.types.store.exclusive_byte_descriptor_of(payload).is_present()
     let local_val = if is_bridge_store {
         ValueType.from_result(context.types.store, payload)
     } else if read_payload, let DataType.Store(tid) = payload, !context.types.store.is_copy(tid),
         let present(product) = store_product_id(context, tid) {
         ValueType.ReadProduct(product)
     } else if writable {
-        if let present((p, _)) = context.types.store.product_place(payload) { ValueType.Product(p) } else { match payload {
-            DataType.Store(tid) => store_value_type(context, tid),
-            _ => ValueType.from_result(context.types.store, payload),
-        } }
-    } else if let DataType.Store(tid) = payload {
+        if let present((p, _)) = context.types.store.product_place(payload) { ValueType.Product(p) }
+        else {
+            let DataType.Store(tid) = payload
+            store_value_type(context, tid)
+        }
+    } else {
+        let DataType.Store(tid) = payload
         store_value_type(context, tid)
-    } else { ValueType.from_result(context.types.store, payload) }
+    }
     body.bind_local(try name(bytes, parsed, subpattern),
         Local(present(local_val), Binding.Local(index), writable))
     if read_payload, let present(enumeration) = context.types.store.enumeration_of(payload),
@@ -1210,8 +1216,8 @@ internal fn join_view_types(left: ValueType, right: ValueType): ValueType? {
         return present(ValueType.RegionProduct(id, SliceBacking.Anonymous))
     }
     if left.is_text() && right.is_text() {
-        let a = left.region_operand().or_panic()
-        let b = right.region_operand().or_panic()
+        let a = left.text_backing().or_panic()
+        let b = right.text_backing().or_panic()
         if a.accepts(b) { return present(left) }
         if b.accepts(a) { return present(right) }
         return present(ValueType.Text(SliceBacking.Anonymous))
@@ -1971,7 +1977,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         }
     }
     if let present(ValueType.ByteSlicePointer(_)) = input {
-        let res = try check_tagged_match(context, mut body, item, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), none, reachable, byte_view, expected, none, false, input)
+        let res = try check_tagged_match(context, mut body, item, context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic(), none, reachable, byte_view, expected, none, false, input)
         body.exclusive_loans.release_to(loan_mark)
         return res
     }

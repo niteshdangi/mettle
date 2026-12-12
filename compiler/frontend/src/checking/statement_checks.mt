@@ -172,7 +172,7 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
             } else {
                 let operand = child(parsed, item, 0u32)
                 if cell_source.is_present() { body.cell_return_match = cell_result_match(parsed, operand) }
-                try expression(context, mut body, operand, reachable, expected.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)),
+                try expression(context, mut body, operand, reachable, context.types.store.is_static_bytes_data(expected),
                     false, present(ValueType.from_result(context.types.store, expected)))
             }
             if reachable && body.loop_isolation.is_none() {
@@ -188,10 +188,9 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                             }
                         } else if context.types.store.read_byte_product_of(expected).is_present() {
                             try require_byte_result_source(context, body, child(parsed, item, 0u32), signature.result_source)
-                        } else { match expected {
-                        DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => try require_byte_result_source(context, body, child(parsed, item, 0u32), signature.result_source),
-                        _ => {},
-                    } }
+                        } else if let present((SliceElement.Byte, SliceBacking.Anonymous)) = context.types.store.tracked_slice_of(expected) {
+                            try require_byte_result_source(context, body, child(parsed, item, 0u32), signature.result_source)
+                        }
                 }
             }
             body.cell_return_match = outer_match
@@ -441,7 +440,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                         let tag = node(parsed, child(parsed, pattern, 0u32)).span
                         let alternate = try optional_pattern(read bytes[tag.begin as usize..tag.end as usize], arity, pattern.span)
                         let index = if !alternate {
-                            try bind_variant_payload(context, mut body, pattern, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), true, writable)
+                            try bind_variant_payload(context, mut body, pattern, context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic(), true, writable)
                         } else { none }
                         body.record(pattern_id, Fact(none, present(Binding.TaggedPattern(alternate, index)), none))
                     },

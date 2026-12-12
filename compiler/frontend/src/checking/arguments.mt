@@ -52,18 +52,14 @@ fn mark_format_choice<region r>(read context: Context<region r>, mut body: Body,
 
 fn format_message_product<region r>(read context: Context<region r>, expected: DataType, span: Span): ProductId throws CheckError {
     if let present(message) = context.types.store.product_of(expected) { return message }
-    match expected {
-        DataType.RegionProduct(message, _) => message,
-        _ => {
-            if let present(core_root) = context.libraries.get(b"core".to_vec()),
-                let present(fmt_mod) = declared_module(context.sources, *core_root, b"fmt".to_vec()),
-                let present(found_message) = context.declarations[fmt_mod.index].type_names.get(b"Message".to_vec()),
-                let NominalType.Product(message) = *found_message {
-                message
-            } else {
-                throw CheckError(CheckPhase.Signature, span, "a 'format' parameter must have type core.fmt.Message")
-            }
-        }
+    if let present((message, _)) = context.types.store.region_product_of(expected) { return message }
+    if let present(core_root) = context.libraries.get(b"core".to_vec()),
+        let present(fmt_mod) = declared_module(context.sources, *core_root, b"fmt".to_vec()),
+        let present(found_message) = context.declarations[fmt_mod.index].type_names.get(b"Message".to_vec()),
+        let NominalType.Product(message) = *found_message {
+        message
+    } else {
+        throw CheckError(CheckPhase.Signature, span, "a 'format' parameter must have type core.fmt.Message")
     }
 }
 
@@ -184,8 +180,9 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
         let present(index) = functions.definition_ids[declaration.index] else { throw unsupported(item.span) }
         let literal = read functions.functions[index]
         if !literal.exported || !literal.unsafe_call || literal.error.is_present() || literal.track_caller ||
-            literal.parameters.len() != 1usize || !literal.parameters[0usize].is(DataType.Text(SliceBacking.Parameter(0usize))) ||
-            !literal.result.is(DataType.RegionProduct(message, SliceBacking.Parameter(0usize))) {
+            literal.parameters.len() != 1usize ||
+            !(if let present(SliceBacking.Parameter(0usize)) = context.types.store.text_backing_of(literal.parameters[0usize]) { true } else { false }) ||
+            !(if let present((msg, SliceBacking.Parameter(0usize))) = context.types.store.region_product_of(literal.result) { msg.is(message) } else { false }) {
             throw unsupported(item.span)
         }
         let value = present(ValueType.RegionProduct(message, SliceBacking.Static))
@@ -439,12 +436,12 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         let _ = body.mutable_arguments.insert(argument.index, MutArgument.AtomicPlace(operand))
         return actual.is_present()
     }
-    let descriptor = if let DataType.ExclusiveByteDescriptor(product, SliceBacking.Anonymous) = parameter {
+    let descriptor = if let present((product, SliceBacking.Anonymous)) = context.types.store.exclusive_byte_descriptor_of(parameter) {
         present(product)
     } else { none }
-    let exclusive = parameter.is(DataType.MutableBytes(SliceBacking.Anonymous)) || descriptor.is_present()
+    let exclusive = (if let present(SliceBacking.Anonymous) = context.types.store.mutable_bytes_of(parameter) { true } else { false }) || descriptor.is_present()
     if exclusive && !scoped_bytes { throw unsupported(span) }
-    if scoped_bytes && (exclusive || parameter.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))) {
+    if scoped_bytes && (exclusive || (if let present((SliceElement.Byte, SliceBacking.Anonymous)) = context.types.store.tracked_slice_of(parameter) { true } else { false })) {
         var operand = ungroup(parsed, argument)
         if let present(product) = descriptor {
             let call = node(parsed, operand)
@@ -486,7 +483,11 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         let backing = SliceBacking.Temporary(argument.index)
         let view = if let present(id) = descriptor {
             ValueType.ExclusiveByteDescriptor(id, backing)
-        } else { ValueType.from_data(context.types.store, backing.byte_view(exclusive)) }
+        } else if exclusive {
+            ValueType.MutableBytes(backing)
+        } else {
+            ValueType.TrackedSlice(SliceElement.Byte, backing)
+        }
         let mode = if exclusive { LoanMode.Exclusive } else { LoanMode.Shared }
         let subject = node(parsed, base)
         if subject.kind.is(NodeKind.Name) || subject.kind.is(NodeKind.Field),
@@ -543,8 +544,13 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
             read context.source.bytes.as_slice()[(try operator_span(parsed, outer)).begin as usize..(try operator_span(parsed, outer)).end as usize] == b"mut" &&
             node(parsed, ungroup(parsed, child(parsed, outer, 0u32))).kind.is(NodeKind.Name)
     }
-    let store_view_param = if let DataType.Store(tid) = parameter { context.types.store.is_view(tid) } else { false }
-    let store_view_read = if let DataType.Store(tid) = parameter, context.types.store.is_view(tid) {
+    let native_bridge_view = context.types.store.tracked_slice_of(parameter).is_present() ||
+        context.types.store.mutable_bytes_of(parameter).is_present() ||
+        context.types.store.text_backing_of(parameter).is_present() ||
+        context.types.store.region_product_of(parameter).is_present() ||
+        context.types.store.exclusive_byte_descriptor_of(parameter).is_present()
+    let store_view_param = if !native_bridge_view, let DataType.Store(tid) = parameter { context.types.store.is_view(tid) } else { false }
+    let store_view_read = if store_view_param, let DataType.Store(tid) = parameter {
         !mode_is_mut(context.types.store.view(tid).mode)
     } else { false }
     let actual = if store_view_param {
@@ -554,16 +560,17 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         try place_argument(context, mut body, argument, reachable, context.types.store.is_read_place(parameter) || context.types.store.is_receiver_borrow(parameter),
             false, present(ValueType.from_data(context.types.store, parameter)))
     } else {
-        let erased_param = parameter.is_byte_view() || parameter.is_text() ||
+        let param_byte_view = context.types.store.is_byte_view_data(parameter)
+        let param_text = context.types.store.is_text_data(parameter)
+        let erased_param = param_byte_view || param_text ||
             (if let present(PointerAccess.Read) = context.types.store.byte_slice_pointer_of(parameter) { true } else { false }) ||
-            match parameter {
-            DataType.TrackedSlice(_, _) => true,
-            DataType.Store(tid) => context.types.store.is_view(tid) || context.types.store.is_slice(tid) || context.types.store.is_optional(tid),
-            _ => false
-        }
-        try expression(context, mut body, argument, reachable, parameter.is_byte_view(),
+            context.types.store.tracked_slice_of(parameter).is_present() ||
+            (if !native_bridge_view, let DataType.Store(tid) = parameter {
+                context.types.store.is_view(tid) || context.types.store.is_slice(tid) || context.types.store.is_optional(tid)
+            } else { false })
+        try expression(context, mut body, argument, reachable, param_byte_view,
             false, present(ValueType.from_data(context.types.store, parameter)), false, false, erased_param, false,
-            if parameter.is_byte_view() { ArrayOperand.ReadArgument } else { ArrayOperand.None })
+            if param_byte_view { ArrayOperand.ReadArgument } else { ArrayOperand.None })
     }
     // Product places are looked up first: the reference compiler cannot lower their nested patterns inside this tuple.
     let product_place = if let present((id, _)) = context.types.store.product_place(parameter) { present(id) } else { none }
@@ -612,7 +619,26 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
             (fname == b"String" && (ename == b"Path" || ename == b"OsStr"))
         }
     } else { false }
-    let matching_read = pointer_read || actual_ptr_read || product_value_match || mut_byte_slice_match || read_byte_slice_match || read_byte_product_match || match (actual, parameter, product_place, read_product_place) {
+    let param_mut_bytes = context.types.store.mutable_bytes_of(parameter).is_present()
+    let param_tracked_slice = context.types.store.tracked_slice_of(parameter)
+    let slice_or_mut_bytes_match = if param_mut_bytes {
+        match actual {
+            present(ValueType.Array(a)) => a.element.is(Scalar.U8),
+            present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)) => true,
+            _ => false
+        }
+    } else if let present((b, _)) = param_tracked_slice {
+        match actual {
+            present(ValueType.TrackedSlice(a, _)) => a.is(b),
+            present(ValueType.Array(a)) => match b {
+                SliceElement.Scalar(s) => a.element.is(s),
+                SliceElement.Byte => a.element.is(Scalar.U8),
+                _ => false
+            },
+            _ => false
+        }
+    } else { false }
+    let matching_read = pointer_read || actual_ptr_read || product_value_match || mut_byte_slice_match || read_byte_slice_match || read_byte_product_match || slice_or_mut_bytes_match || match (actual, parameter, product_place, read_product_place) {
         (present(ValueType.MutReceiverResult(found)), _, present(expected), _) =>
             found.module_index == expected.module_index && found.index == expected.index,
         (present(ValueType.RegionProduct(found, _)), _, present(expected), _) =>
@@ -621,11 +647,6 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
             found.module_index == expected.module_index && found.index == expected.index,
         (present(ValueType.ReadByteProduct(found)), _, _, present(expected)) =>
             found.module_index == expected.module_index && found.index == expected.index,
-        (present(ValueType.Array(a)), DataType.MutableBytes(_), _, _) => a.element.is(Scalar.U8),
-        (present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)), DataType.MutableBytes(_), _, _) => true,
-        (present(ValueType.TrackedSlice(a, _)), DataType.TrackedSlice(b, _), _, _) => a.is(b),
-        (present(ValueType.Array(a)), DataType.TrackedSlice(SliceElement.Scalar(s), _), _, _) => a.element.is(s),
-        (present(ValueType.Array(a)), DataType.TrackedSlice(SliceElement.Byte, _), _, _) => a.element.is(Scalar.U8),
         (present(v), _, _, present(expected)) => {
             let pname = context.declarations[expected.module_index].products[expected.index].name.as_slice()
             (v.is_text() && pname == b"String") || (v.is_bytes() && pname == b"List<u8>")
@@ -635,9 +656,10 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         _ => false
     }
     if let present(value) = actual, !matching_read && !store_unify(context, mut body, value, ValueType.from_data(context.types.store, parameter)),
-        !(parameter.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) && value.is_byte_view()),
-        !(parameter.is(DataType.Text(SliceBacking.Anonymous)) && value.is_text()) {
-        if parameter.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)), let ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = value {
+        !((if let present((SliceElement.Byte, SliceBacking.Anonymous)) = param_tracked_slice { true } else { false }) && value.is_byte_view()),
+        !((if let present(SliceBacking.Anonymous) = context.types.store.text_backing_of(parameter) { true } else { false }) && value.is_text()) {
+        if (if let present((SliceElement.Byte, SliceBacking.Static)) = param_tracked_slice { true } else { false }),
+            let ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = value {
             try require_type(context.types.store, mut body, actual, ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static), span)
         }
         super.super.record_type_mismatch(mut body, ValueType.from_data(context.types.store, parameter), value, span)

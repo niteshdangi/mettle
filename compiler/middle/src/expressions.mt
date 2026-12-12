@@ -209,7 +209,8 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
             text_literal(literal.as_slice(), span, mut diagnostics)
         }
         let present(bytes) = take decoded else { throw LoweringError.Inconsistent(span) }
-        builder.emit_value(Operation.StaticView(take bytes, true), DataType.Text(SliceBacking.Static), span)
+        let text_ty = builder.types.text_data(SliceBacking.Static)
+        builder.emit_value(Operation.StaticView(take bytes, true), text_ty, span)
         let tail = try builder.pop_value(span)
         let present(view) = fact.view else { throw LoweringError.Inconsistent(span) }
         var arguments = List<usize>()
@@ -290,11 +291,14 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
         return
     }
     if let present(Binding.TypeName(identity)) = fact.binding {
-        builder.emit_value(Operation.StaticView(type_name_bytes(checked, builder.types, identity), true), DataType.Text(SliceBacking.Static), span)
+        let tn_bytes = type_name_bytes(checked, builder.types, identity)
+        let text_ty = builder.types.text_data(SliceBacking.Static)
+        builder.emit_value(Operation.StaticView(take tn_bytes, true), text_ty, span)
         return
     }
     if let present(Binding.ConstantText(owner, literal)) = fact.binding {
-        try emit_literal_view(mut builder, source_file(sources, owner), literal, DataType.Text(SliceBacking.Static), span)
+        let text_ty = builder.types.text_data(SliceBacking.Static)
+        try emit_literal_view(mut builder, source_file(sources, owner), literal, text_ty, span)
         return
     }
     if let present(Binding.EnumVariant(bits)) = fact.binding {
@@ -839,7 +843,8 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
             }
             if let present(Binding.ByteWindows(base, width)) = fact.binding {
                 if let present(wf) = expressions.expression(width), let present(0u128) = wf.integer {
-                    builder.emit_value(Operation.StaticView(b"window size must be nonzero".to_vec(), true), DataType.Text(SliceBacking.Static), span)
+                    let text_ty = builder.types.text_data(SliceBacking.Static)
+                    builder.emit_value(Operation.StaticView(b"window size must be nonzero".to_vec(), true), text_ty, span)
                     let message = try builder.pop_value(span)
                     builder.close(Terminator.Panic(message.slot))
                     return
@@ -858,7 +863,8 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                     let bad_blk = builder.continuation(none, span)
                     builder.branch(nonzero.slot, ok_blk, bad_blk)
                     builder.enter(bad_blk)
-                    builder.emit_value(Operation.StaticView(b"window size must be nonzero".to_vec(), true), DataType.Text(SliceBacking.Static), span)
+                    let text_ty = builder.types.text_data(SliceBacking.Static)
+                    builder.emit_value(Operation.StaticView(b"window size must be nonzero".to_vec(), true), text_ty, span)
                     let message = try builder.pop_value(span)
                     builder.close(Terminator.Panic(message.slot))
                     builder.enter(ok_blk)
@@ -1103,7 +1109,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                             },
                             present(Binding.ByteArrayArgument(writable, descriptor)) => builder.work.push(Work.ByteArrayView(argument.index, writable, descriptor, at)),
                             present(Binding.SliceRange(lower, upper, inclusive)) => {
-                                let writable = if let present(DataType.MutableBytes(_)) = argument_fact.view { true } else { false }
+                                let writable = if let present(v) = argument_fact.view { builder.types.mutable_bytes_of(v).is_present() } else { false }
                                 builder.work.push(Work.SliceRange(lower.is_present(), upper.is_present(), inclusive, true, at))
                                 builder.work.push(Work.ByteArrayView(argument.index, writable, none, at))
                                 builder.work.push(Work.Borrow(borrowed, at, writable))
@@ -1243,7 +1249,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                 let base_is_array = if let present(bf) = expressions.expression(base_id),
                     let present(bvt) = value_type(mut builder.types, bf),
                     builder.types.array_of(bvt).is_present() { true } else { false }
-                let writable_range = if let present(DataType.MutableBytes(_)) = fact.view { true }
+                let writable_range = if let present(v) = fact.view, builder.types.mutable_bytes_of(v).is_present() { true }
                     else if let present(v) = fact.view, let present(mettle_types.PointerAccess.Mut) = builder.types.byte_slice_pointer_of(v) { true }
                     else { false }
                 if base_is_array {

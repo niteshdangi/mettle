@@ -179,17 +179,21 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                     FieldType.Array(array)
                 } else if let present(outcome) = store.outcome_of(field) {
                     FieldType.Outcome(outcome)
-                } else { match field {
-                    DataType.Text(SliceBacking.Static) => FieldType.Text(SliceBacking.Static),
-                    DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static),
-                    DataType.Store(id) => {
-                        if item.copyable && !store.is_copy(id) {
-                            throw CheckError(CheckPhase.Type, span, "Copy enum payload is not Copy")
-                        }
-                        FieldType.Store(id)
-                    },
-                    _ => { throw unsupported(span) },
-                } }
+                } else if let present(SliceBacking.Static) = store.text_backing_of(field) {
+                    FieldType.Text(SliceBacking.Static)
+                } else if store.is_static_bytes_data(field) {
+                    FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static)
+                } else if store.text_backing_of(field).is_present() || store.tracked_slice_of(field).is_present() ||
+                    store.mutable_bytes_of(field).is_present() || store.region_product_of(field).is_present() ||
+                    store.exclusive_byte_descriptor_of(field).is_present() {
+                    throw unsupported(span)
+                } else {
+                    let DataType.Store(id) = field
+                    if item.copyable && !store.is_copy(id) {
+                        throw CheckError(CheckPhase.Type, span, "Copy enum payload is not Copy")
+                    }
+                    FieldType.Store(id)
+                }
                 let present(_) = layout.append(try field_layout(layouts, declarations, store, field_type, span)) else {
                     throw CheckError(CheckPhase.Type, span, "enum size exceeds target address space")
                 }
@@ -267,9 +271,9 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                         item.copyable && !layouts[target.module_index][target.index].value_eligible { throw unsupported(annotation.span) }
                     store.optional_data(payload)
                 },
-                FieldType.Text(SliceBacking.Static) => DataType.Text(SliceBacking.Static),
-                FieldType.Text(SliceBacking.Anonymous) => DataType.Text(SliceBacking.Anonymous),
-                FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
+                FieldType.Text(SliceBacking.Static) => store.text_data(SliceBacking.Static),
+                FieldType.Text(SliceBacking.Anonymous) => store.text_data(SliceBacking.Anonymous),
+                FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) => store.tracked_slice(SliceElement.Byte, SliceBacking.Static),
                 FieldType.ByteSlicePointer(access) => store.byte_slice_pointer(access),
                 FieldType.ErasedPointer(_, shape) => store.erased_data(shape),
                 FieldType.Array(array) => store.array_data(array),

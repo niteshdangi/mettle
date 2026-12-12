@@ -257,10 +257,10 @@ internal fn byte_slice_annotation(read bytes: [u8], read parsed: Parsed, annotat
     read bytes[element.begin as usize..element.end as usize] == b"u8"
 }
 
-internal fn byte_slice_parameter(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode, read access: [u8]): DataType? {
+internal fn byte_slice_parameter(read store: mettle_types.TypeStore, read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode, read access: [u8]): DataType? {
     if !byte_slice_annotation(bytes, parsed, annotation) { return none }
-    if read access == b"read" { return present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
-    if read access == b"mut" { return present(DataType.MutableBytes(SliceBacking.Anonymous)) }
+    if read access == b"read" { return store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous) }
+    if read access == b"mut" { return store.find_mutable_bytes(SliceBacking.Anonymous) }
     none
 }
 
@@ -780,7 +780,7 @@ internal fn canonical_format_message(read sources: List<SourceModule>, read decl
     product
 }
 
-internal fn region_product_type(read sources: List<SourceModule>, read declarations: List<Declarations>,
+internal fn region_product_type(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
     owner: usize, annotation: SyntaxNode, binder: NodeId?, source: usize?, exclusive: bool = false,
     receiver_source: bool = false): DataType? throws CheckError {
@@ -816,9 +816,9 @@ internal fn region_product_type(read sources: List<SourceModule>, read declarati
     }
     if exclusive {
         let SliceBacking.Parameter(_) = backing else { throw unsupported(origin.span) }
-        return present(DataType.ExclusiveByteDescriptor(product, SliceBacking.Anonymous))
+        return store.find_exclusive_byte_descriptor(product, SliceBacking.Anonymous)
     }
-    present(DataType.RegionProduct(product, backing))
+    store.find_region_product(product, backing)
 }
 
 internal fn thin_pointee(target: Pointee, read layouts: List<List<ProductState>>): bool {
@@ -830,6 +830,14 @@ internal fn thin_pointee(target: Pointee, read layouts: List<List<ProductState>>
         },
         _ => true
     }
+}
+
+fn find_anon_slice(read store: mettle_types.TypeStore, se: SliceElement): DataType? {
+    if let present(dt) = store.find_backing_view(SliceBacking.Anonymous, se) { return present(dt) }
+    if let SliceElement.Optional(cp) = se, let present(DataType.Store(opt_tid)) = store.find_optional_data(cp) {
+        return store.find_backing_view(SliceBacking.Anonymous, SliceElement.Store(opt_tid))
+    }
+    none
 }
 
 internal fn read_optional_data(read store: mettle_types.TypeStore, read declarations: List<Declarations>,
@@ -866,10 +874,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         if syntax.kind.is(NodeKind.TypeSources) || syntax.kind.is(NodeKind.TypeBorrow) {
             let inner = try signature_type(store, sources, declarations, layouts, mounts, libraries, module_index, syntax, true, false, true, true)
             let payload = if let present((id, _)) = store.product_place(inner) { mettle_types.CopyPayload.ReadProduct(id) } else if let present((id, place_access)) = store.enumeration_place(inner), let PointerAccess.Read = place_access { if declarations[id.module_index].enumerations[id.index].copyable { mettle_types.CopyPayload.Enumeration(id) }
-                    else { mettle_types.CopyPayload.ReadEnumeration(id) } } else if let present(s) = inner.scalar() { mettle_types.CopyPayload.Scalar(s) } else if let present(id) = store.product_of(inner) { mettle_types.CopyPayload.Product(id) } else if let present(id) = store.enumeration_of(inner) { mettle_types.CopyPayload.Enumeration(id) } else if let present(id) = store.read_byte_product_of(inner) { mettle_types.CopyPayload.Product(id) } else if let present(shape) = store.erased_of(inner) { mettle_types.CopyPayload.Erased(shape) } else { match inner {
-                DataType.Text(_) => mettle_types.CopyPayload.Text,
-                _ => { return store.byte_slice_pointer(PointerAccess.Read) },
-            } }
+                    else { mettle_types.CopyPayload.ReadEnumeration(id) } } else if let present(s) = inner.scalar() { mettle_types.CopyPayload.Scalar(s) } else if let present(id) = store.product_of(inner) { mettle_types.CopyPayload.Product(id) } else if let present(id) = store.enumeration_of(inner) { mettle_types.CopyPayload.Enumeration(id) } else if let present(id) = store.read_byte_product_of(inner) { mettle_types.CopyPayload.Product(id) } else if let present(shape) = store.erased_of(inner) { mettle_types.CopyPayload.Erased(shape) } else if store.is_text_data(inner) { mettle_types.CopyPayload.Text } else { return store.byte_slice_pointer(PointerAccess.Read) }
             return try read_optional_data(store, declarations, module_index, annotation.span, payload)
         }
         if syntax.kind.is(NodeKind.TypeErased) {
@@ -917,10 +922,10 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         return DataType.from_scalar(Scalar.Never)
     }
     if permits_aggregate, let present(pointee) = try static_read_pointee(bytes, source.syntax, annotation) {
-        if byte_slice_annotation(bytes, source.syntax, pointee) { return DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) }
+        if byte_slice_annotation(bytes, source.syntax, pointee) { return store.find_tracked_slice(SliceElement.Byte, SliceBacking.Static).or_panic() }
         if pointee.kind.is(NodeKind.TypeName),
             let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, module_index, pointee) {
-            return DataType.Text(SliceBacking.Static)
+            return store.find_text_data(SliceBacking.Static).or_panic()
         }
     }
     if permits_aggregate && annotation.kind.is(NodeKind.TypeSources) && annotation.children.end - annotation.children.begin == 2u32 {
@@ -930,20 +935,21 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
             let is_mut = read bytes[access.begin as usize..access.end as usize] == b"mut"
             let inner = node(source.syntax, child(source.syntax, view, 0u32))
             if inner.kind.is(NodeKind.TypeSlice) {
-                if !is_mut && byte_slice_annotation(bytes, source.syntax, inner) { return DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) }
+                if !is_mut && byte_slice_annotation(bytes, source.syntax, inner) { return store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic() }
                 if !is_mut && inner.children.end - inner.children.begin == 1u32 {
                     let elem = node(source.syntax, child(source.syntax, inner, 0u32))
                     if let success(resolved) = capture signature_type(store, sources, declarations, layouts, mounts, libraries,
                         module_index, elem, true, false, false, true),
-                        let present(se) = store.slice_element_from_data(resolved) {
-                        return SliceBacking.Anonymous.view(se)
+                        let present(se) = store.slice_element_from_data(resolved),
+                        let present(dt) = find_anon_slice(store, se) {
+                        return dt
                     }
                 }
                 return store.byte_slice_pointer(if is_mut { PointerAccess.Mut } else { PointerAccess.Read })
             }
             if inner.kind.is(NodeKind.TypeName),
                 let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, module_index, inner) {
-                return if is_mut { store.byte_slice_pointer(PointerAccess.Mut) } else { DataType.Text(SliceBacking.Anonymous) }
+                return if is_mut { store.byte_slice_pointer(PointerAccess.Mut) } else { store.find_text_data(SliceBacking.Anonymous).or_panic() }
             }
             if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, mounts, libraries, module_index, none, inner) {
                 if has_byte_tail(layouts[id.module_index][id.index]) { return store.read_byte_product(id) }
@@ -959,10 +965,10 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         }
         let origin = node(source.syntax, child(source.syntax, annotation, 1u32))
         if read bytes[origin.span.begin as usize..origin.span.end as usize] == b"static" {
-            if byte_slice_annotation(bytes, source.syntax, view) { return DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) }
+            if byte_slice_annotation(bytes, source.syntax, view) { return store.find_tracked_slice(SliceElement.Byte, SliceBacking.Static).or_panic() }
             if view.kind.is(NodeKind.TypeName),
                 let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, module_index, view) {
-                return DataType.Text(SliceBacking.Static)
+                return store.find_text_data(SliceBacking.Static).or_panic()
             }
         }
         return store.byte_slice_pointer(PointerAccess.Read)
@@ -981,20 +987,21 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         let is_mut = read bytes[access.begin as usize..access.end as usize] == b"mut"
         let inner = node(source.syntax, child(source.syntax, annotation, 0u32))
         if inner.kind.is(NodeKind.TypeSlice) {
-            if !is_mut && byte_slice_annotation(bytes, source.syntax, inner) { return DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) }
+            if !is_mut && byte_slice_annotation(bytes, source.syntax, inner) { return store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic() }
             if !is_mut && inner.children.end - inner.children.begin == 1u32 {
                 let elem = node(source.syntax, child(source.syntax, inner, 0u32))
                 if let success(resolved) = capture signature_type(store, sources, declarations, layouts, mounts, libraries,
                     module_index, elem, true, false, false, true),
-                    let present(se) = store.slice_element_from_data(resolved) {
-                    return SliceBacking.Anonymous.view(se)
+                    let present(se) = store.slice_element_from_data(resolved),
+                    let present(dt) = find_anon_slice(store, se) {
+                    return dt
                 }
             }
             return store.byte_slice_pointer(if is_mut { PointerAccess.Mut } else { PointerAccess.Read })
         }
         if inner.kind.is(NodeKind.TypeName),
             let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, module_index, inner) {
-            return if is_mut { store.byte_slice_pointer(PointerAccess.Mut) } else { DataType.Text(SliceBacking.Anonymous) }
+            return if is_mut { store.byte_slice_pointer(PointerAccess.Mut) } else { store.find_text_data(SliceBacking.Anonymous).or_panic() }
         }
         if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, mounts, libraries, module_index, none, inner) {
             if has_byte_tail(layouts[id.module_index][id.index]) { return store.read_byte_product(id) }
@@ -1085,7 +1092,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         let inner = node(source.syntax, child(source.syntax, annotation, 0u32))
         if inner.kind.is(NodeKind.TypeName),
             let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, module_index, inner) {
-            return if let PointerAccess.Mut = access { store.byte_slice_pointer(PointerAccess.Mut) } else { DataType.Text(SliceBacking.Anonymous) }
+            return if let PointerAccess.Mut = access { store.byte_slice_pointer(PointerAccess.Mut) } else { store.find_text_data(SliceBacking.Anonymous).or_panic() }
         }
         let target = try product_pointee(sources, declarations, mounts, libraries, module_index, none, inner)
         return match target {

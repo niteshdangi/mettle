@@ -696,7 +696,7 @@ fn control_expression<region r>(read context: Context<region r>, mut body: Body,
                                 !context.declarations[p.module_index].products[p.index].copyable {
                                 context.types.store.place(Pointee.Product(p), PointerAccess.Read)
                             } else { context.types.store.copy_value_type(payload) },
-                        present(ValueType.ByteSlicePointer(_)) => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
+                        present(ValueType.ByteSlicePointer(_)) => context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic(),
                         present(ValueType.Store(tid)) => {
                             let (inner_tid, _, _) = store_unwrap_view(context, tid)
                             let present(pay_tid) = context.types.store.optional_payload(inner_tid) else {
@@ -1317,6 +1317,7 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
     let negations = take body.negations
     var expressions = List<Expression?>()
     var pending_arrays = List<(usize, mettle_types.ScalarArray)>()
+    var pending_slices = List<(usize, ValueType)>()
     expressions.reserve_exact(count)
     for draft in take drafts {
         let expression = if let present(fact) = draft {
@@ -1336,20 +1337,75 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
                         (none, none, none, none, none)
                     }
                 },
-                present(ValueType.RegionProduct(id, backing)) => (none, none, present(DataType.RegionProduct(id, backing)), none, none),
+                present(ValueType.RegionProduct(id, backing)) => {
+                    if let present(dt) = context.types.store.find_region_product(id, backing) {
+                        (none, none, present(dt), none, none)
+                    } else {
+                        pending_slices.push((expressions.len(), ValueType.RegionProduct(id, backing)))
+                        (none, none, none, none, none)
+                    }
+                },
                 present(ValueType.ReadProduct(id)) => (none, none, present(context.types.store.place(Pointee.Product(id), PointerAccess.Read)), none, none),
                 present(ValueType.MutReceiverResult(id)) => (none, none, present(context.types.store.place(Pointee.Product(id), PointerAccess.Mut)), none, none),
                 present(ValueType.ReadByteProduct(id)) => (none, none, present(context.types.store.read_byte_product(id)), none, none),
                 present(ValueType.RawBytePointer(id, _)) => (none, none, present(context.types.store.raw_byte_pointer(id)), none, none),
                 present(ValueType.Enumeration(id)) => (none, none, none, none, present(id)),
-                present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) | present(ValueType.ByteArray(_)) => (none, none, present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)), none, none),
-                present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) => (none, none, present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)), none, none),
-                present(ValueType.MutableBytes(backing)) => (none, none, present(DataType.MutableBytes(backing)), none, none),
-                present(ValueType.ExclusiveByteDescriptor(id, backing)) => (none, none, present(DataType.ExclusiveByteDescriptor(id, backing)), none, none),
-                present(ValueType.TrackedSlice(element, backing)) => (none, none, present(DataType.TrackedSlice(element, backing)), none, none),
-                present(ValueType.Text(SliceBacking.Static)) => (none, none, present(DataType.Text(SliceBacking.Static)), none, none),
-                present(ValueType.Text(SliceBacking.Anonymous)) => (none, none, present(DataType.Text(SliceBacking.Anonymous)), none, none),
-                present(ValueType.Text(SliceBacking.Parameter(index))) => (none, none, present(DataType.Text(SliceBacking.Parameter(index))), none, none),
+                present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) | present(ValueType.ByteArray(_)) => {
+                    if let present(dt) = context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Static) {
+                        (none, none, present(dt), none, none)
+                    } else {
+                        pending_slices.push((expressions.len(), ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)))
+                        (none, none, none, none, none)
+                    }
+                },
+                present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) => {
+                    if let present(dt) = context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous) {
+                        (none, none, present(dt), none, none)
+                    } else {
+                        pending_slices.push((expressions.len(), ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)))
+                        (none, none, none, none, none)
+                    }
+                },
+                present(ValueType.MutableBytes(backing)) => {
+                    if let present(dt) = context.types.store.find_mutable_bytes(backing) {
+                        (none, none, present(dt), none, none)
+                    } else {
+                        pending_slices.push((expressions.len(), ValueType.MutableBytes(backing)))
+                        (none, none, none, none, none)
+                    }
+                },
+                present(ValueType.ExclusiveByteDescriptor(id, backing)) => {
+                    if let present(dt) = context.types.store.find_exclusive_byte_descriptor(id, backing) {
+                        (none, none, present(dt), none, none)
+                    } else {
+                        pending_slices.push((expressions.len(), ValueType.ExclusiveByteDescriptor(id, backing)))
+                        (none, none, none, none, none)
+                    }
+                },
+                present(ValueType.TrackedSlice(element, backing)) => {
+                    if let present(dt) = context.types.store.find_tracked_slice(element, backing) {
+                        (none, none, present(dt), none, none)
+                    } else {
+                        pending_slices.push((expressions.len(), ValueType.TrackedSlice(element, backing)))
+                        (none, none, none, none, none)
+                    }
+                },
+                present(ValueType.Text(SliceBacking.Temporary(_))) => {
+                    if let present(dt) = context.types.store.find_text_data(SliceBacking.Anonymous) {
+                        (none, none, present(dt), none, none)
+                    } else {
+                        pending_slices.push((expressions.len(), ValueType.Text(SliceBacking.Anonymous)))
+                        (none, none, none, none, none)
+                    }
+                },
+                present(ValueType.Text(backing)) => {
+                    if let present(dt) = context.types.store.find_text_data(backing) {
+                        (none, none, present(dt), none, none)
+                    } else {
+                        pending_slices.push((expressions.len(), ValueType.Text(backing)))
+                        (none, none, none, none, none)
+                    }
+                },
                 present(ValueType.DoublePointer(access, _)) => (none, none, none, present(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))), none),
                 present(ValueType.AtomicPlace(scalar)) => (none, none, present(context.types.store.read_atomic_pointer(scalar)), none, none),
                 present(ValueType.AtomicOrdering) => (none, none, present(context.types.store.ordering_data()), none, none),
@@ -1415,6 +1471,6 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
         expressions[index] = present(Expression(present(scalar), fact.binding, present(bits), none, none, none, none, none, none, none))
     }
     CheckedDefinition.Body(BodyFacts(take body.captures, begin, take expressions, take body.mutable_arguments, take body.erasures, take body.addressed_locals, take body.addressed_parameters,
-        take body.taken_places, take pending_arrays),
+        take body.taken_places, take pending_arrays, take pending_slices),
         locals, take body.specializations)
 }

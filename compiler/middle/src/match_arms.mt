@@ -37,7 +37,7 @@ fn arm_has_nested_subpattern(read parsed: Parsed, read expressions: BodyFacts, p
 fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, item: SyntaxNode,
     input: Value, joined: usize?, read checked: List<CheckedModule>, temporary: usize?): Unit throws LoweringError {
     let (positive, negative) = if builder.types.byte_slice_pointer_of(input.value_type).is_present() {
-        (DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), none)
+        (builder.types.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous), none)
     } else if let present((payload, acc)) = builder.types.optional_cell_of(input.value_type), let PointerAccess.Mut = acc {
         var scrut = child(parsed, item, 0usize)
         while parsed.nodes[scrut.index as usize].kind.is(NodeKind.Group) {
@@ -88,7 +88,8 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
             let null_ptr = try builder.pop_value(item.span)
             builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, item.span)
             let is_non_null = try builder.pop_value(item.span)
-            builder.emit_value(Operation.RawToByteSlice(input.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), item.span)
+            let slice_ty = builder.types.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous)
+            builder.emit_value(Operation.RawToByteSlice(input.slot), slice_ty, item.span)
             let view_v = try builder.pop_value(item.span)
             let base_e = builder.edge(pos_blk)
             var full = alloc.vec.from_array([view_v.slot])
@@ -417,12 +418,10 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
         let borrowed_result = if let present(join) = joined, builder.blocks[join].result_root.is_none(),
             !builder.blocks[join].parameters.is_empty() {
             let rt = builder.blocks[join].parameters[builder.blocks[join].parameters.len() - 1usize]
-            builder.types.is_read_place(rt) || builder.types.stored_type(rt).is_present() || rt.is_byte_view() || rt.is_text() || rt.slice().is_present() ||
+            builder.types.is_read_place(rt) || builder.types.stored_type(rt).is_present() || builder.types.is_byte_view_data(rt) || builder.types.is_text_data(rt) || builder.types.slice_of(rt).is_present() ||
                 builder.types.pointer_of(rt).is_present() || builder.types.byte_slice_pointer_of(rt).is_present() ||
-                builder.types.read_byte_product_of(rt).is_present() || match rt {
-                    DataType.RegionProduct(_, _) | DataType.MutableBytes(_) => true,
-                    _ => false,
-                }
+                builder.types.read_byte_product_of(rt).is_present() ||
+                builder.types.region_product_of(rt).is_present() || builder.types.mutable_bytes_of(rt).is_present()
         } else { false }
         while let present((branch_id, blk, slots, owned_slots)) = deferred.pop() {
             if let present(join) = joined { builder.work.push(Work.Jump(join)) }
@@ -444,12 +443,10 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
     let borrowed_result = if let present(join) = joined, builder.blocks[join].result_root.is_none(),
         !builder.blocks[join].parameters.is_empty() {
         let rt = builder.blocks[join].parameters[builder.blocks[join].parameters.len() - 1usize]
-        builder.types.is_read_place(rt) || builder.types.stored_type(rt).is_present() || rt.is_byte_view() || rt.is_text() || rt.slice().is_present() ||
+        builder.types.is_read_place(rt) || builder.types.stored_type(rt).is_present() || builder.types.is_byte_view_data(rt) || builder.types.is_text_data(rt) || builder.types.slice_of(rt).is_present() ||
             builder.types.pointer_of(rt).is_present() || builder.types.byte_slice_pointer_of(rt).is_present() ||
-            builder.types.read_byte_product_of(rt).is_present() || match rt {
-                DataType.RegionProduct(_, _) | DataType.MutableBytes(_) => true,
-                _ => false,
-            }
+            builder.types.read_byte_product_of(rt).is_present() ||
+            builder.types.region_product_of(rt).is_present() || builder.types.mutable_bytes_of(rt).is_present()
     } else { false }
     if let present(block) = joined { builder.work.push(Work.Enter(block)) }
     let mark = builder.locals.len()
@@ -505,7 +502,8 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
         let null_ptr = try builder.pop_value(item.span)
         builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, item.span)
         let is_non_null = try builder.pop_value(item.span)
-        builder.emit_value(Operation.RawToByteSlice(input.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), item.span)
+        let slice_ty = builder.types.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous)
+        builder.emit_value(Operation.RawToByteSlice(input.slot), slice_ty, item.span)
         let view_v = try builder.pop_value(item.span)
         let sblk = success_blk.or_panic()
         let base_e = builder.edge(sblk)
@@ -967,11 +965,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
         if let present((_, _)) = builder.types.array_place(input.value_type) { true }
         else if builder.types.array_of(input.value_type).is_present() { true }
         else if input.value_type.scalar().is_present() { true }
-        else { match input.value_type {
-            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.MutableBytes(_) => true,
-            DataType.TrackedSlice(_, _) => true,
-            _ => false,
-        } }
+        else { builder.types.tracked_slice_of(input.value_type).is_present() || builder.types.mutable_bytes_of(input.value_type).is_present() }
     } else { false }
     if is_scalar_or_seq, let present(raw_input) = input {
         let subj = if builder.types.array_of(raw_input.value_type).is_present() {

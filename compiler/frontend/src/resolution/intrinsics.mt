@@ -600,11 +600,11 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
             else if let present(ValueType.ByteSlicePointer(acc)) = expected { present(ValueType.ByteSlicePointer(acc)) }
             else if let present(exp) = expected, exp.is_bytes() { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
             else if let present(exp) = expected, let present((se, _)) = exp.slice() {
-                present(ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(se)))
+                present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
             } else if let present(ValueType.Store(tid)) = p_val,
                 let present(pt) = context.types.store.thin_pointer_parts(tid),
                 let present(se) = SliceElement.from_pointee(pt.pointee) {
-                present(ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(se)))
+                present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
             } else { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
         body.record(id, Fact(res, present(Binding.Ext(8u8, 0u8, p_id, l_id, NodeId(0u32))), none))
         return true
@@ -1053,12 +1053,12 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             let res = if !l_val.is_present() { none }
                 else if csp == b"slice_ptr" {
                     let fn_res = context.declarations[context.owner.module_index].functions[context.owner.index].result
-                    if let present((se, _)) = fn_res.slice() {
-                        present(ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(se)))
+                    if let present((se, _)) = context.types.store.slice_of(fn_res) {
+                        present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
                     } else if let present(ValueType.Store(tid)) = p_val,
                         let present(pt) = context.types.store.thin_pointer_parts(tid),
                         let present(se) = SliceElement.from_pointee(pt.pointee) {
-                        present(ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(se)))
+                        present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
                     } else { present(ValueType.ByteSlicePointer(acc)) }
                 } else if csp == b"slice_ptr_mut", let present(ValueType.Store(tid)) = p_val,
                     let present(pt) = context.types.store.thin_pointer_parts(tid),

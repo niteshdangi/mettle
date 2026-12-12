@@ -619,7 +619,7 @@ internal fn implement_typed_interface(read store: mettle_types.TypeStore, read s
                 interfaces.witness_value(store, table.associated_type(implementation.index, actual_slot))
             } else { try signature_type(store, sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
                 owner, annotation, true, true, false, true) }
-            if !required.is(result) || (error.is_present() && !result.is_effect_payload()) { throw mismatch }
+            if !required.is(result) || (error.is_present() && store.effect_payload(result).is_none()) { throw mismatch }
             let parameter = match implementation.target {
                 interfaces.Target.Scalar(scalar) => {
                     if !scalar.has_scalar_storage() { throw unsupported(member.span) }
@@ -676,9 +676,9 @@ internal fn implement_typed_interface(read store: mettle_types.TypeStore, read s
             for index in 0usize..arguments.len() {
                 if !expected_args[index].is(arguments[index]) &&
                     !store.byte_slice_pointer_of(expected_args[index]).is_present() &&
-                    !(if let DataType.RegionProduct(a, _) = expected_args[index], let present(b) = store.product_of(arguments[index]) { a.is(b) } else { false }) &&
-                    !(if let DataType.RegionProduct(a, _) = expected_args[index], let present(b) = store.mut_product_place(arguments[index]) { a.is(b) } else { false }) &&
-                    !(if let present(a) = store.mut_product_place(expected_args[index]), let DataType.RegionProduct(b, _) = arguments[index] { a.is(b) } else { false }) &&
+                    !(if let present((a, _)) = store.region_product_of(expected_args[index]), let present(b) = store.product_of(arguments[index]) { a.is(b) } else { false }) &&
+                    !(if let present((a, _)) = store.region_product_of(expected_args[index]), let present(b) = store.mut_product_place(arguments[index]) { a.is(b) } else { false }) &&
+                    !(if let present(a) = store.mut_product_place(expected_args[index]), let present((b, _)) = store.region_product_of(arguments[index]) { a.is(b) } else { false }) &&
                     !(if let present(a) = store.mut_product_place(expected_args[index]), let present(b) = store.product_of(arguments[index]) { a.is(b) } else { false }) &&
                     !(if let present(a) = store.product_of(expected_args[index]), let present(b) = store.mut_product_place(arguments[index]) { a.is(b) } else { false }) { throw mismatch }
             }

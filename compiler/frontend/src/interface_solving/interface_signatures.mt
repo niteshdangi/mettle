@@ -176,7 +176,7 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
     while node_syntax.kind.is(NodeKind.TypeGroup) {
         node_syntax = node(source.syntax, child(source.syntax, node_syntax, 0u32))
     }
-    if !result, let present(view) = byte_slice_parameter(source.bytes.as_slice(), source.syntax, node_syntax, access) {
+    if !result, let present(view) = byte_slice_parameter(store, source.bytes.as_slice(), source.syntax, node_syntax, access) {
         return view
     }
     if node_syntax.kind.is(NodeKind.TypeSources) && node_syntax.children.end - node_syntax.children.begin == 2u32 {
@@ -186,7 +186,7 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
             let mode = read source.bytes[op.begin as usize..op.end as usize]
             let inner = node(source.syntax, child(source.syntax, view, 0u32))
             if inner.kind.is(NodeKind.TypeSlice) {
-                if mode == b"read" && byte_slice_annotation(source.bytes.as_slice(), source.syntax, inner) { return DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) }
+            if mode == b"read" && byte_slice_annotation(source.bytes.as_slice(), source.syntax, inner) { return store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic() }
                 return store.byte_slice_pointer(if mode == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
             }
             if inner.kind.is(NodeKind.TypeErased) {
@@ -203,7 +203,7 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
         let mode = read source.bytes[op.begin as usize..op.end as usize]
         let inner = node(source.syntax, child(source.syntax, node_syntax, 0u32))
         if inner.kind.is(NodeKind.TypeSlice) {
-            if mode == b"read" && byte_slice_annotation(source.bytes.as_slice(), source.syntax, inner) { return DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) }
+        if mode == b"read" && byte_slice_annotation(source.bytes.as_slice(), source.syntax, inner) { return store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic() }
             return store.byte_slice_pointer(if mode == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
         }
         return try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, inner, mode, false, instance)
@@ -213,7 +213,7 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
     }
     if node_syntax.kind.is(NodeKind.TypeName) && node_syntax.children.end - node_syntax.children.begin == 1u32 && read access == b"read",
         let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts[sources[owner].package_index], libraries, owner, node_syntax) {
-        return DataType.Text(SliceBacking.Anonymous)
+    return store.find_text_data(SliceBacking.Anonymous).or_panic()
     }
     if node_syntax.kind.is(NodeKind.TypeOptional) {
         var inner = node(source.syntax, child(source.syntax, node_syntax, 0u32))
@@ -526,13 +526,13 @@ internal fn typed_interface_signature(read store: mettle_types.TypeStore, read s
             let base = if input.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, input, 0u32)) } else { input }
             let product = try canonical_format_message(sources, declarations, mounts[sources[owner].package_index], libraries,
                 owner, base, node(parsed, child(parsed, parameter, 0u32)).span)
-            parameters.push(DataType.RegionProduct(product, SliceBacking.Parameter(slot)))
+            parameters.push(store.find_region_product(product, SliceBacking.Parameter(slot)).or_panic())
         } else if shape.region_binder.is_present(), (exclusive || read access == b"read"),
-            let present(descriptor) = try region_product_type(sources, declarations, layouts,
+            let present(descriptor) = try region_product_type(store, sources, declarations, layouts,
                 mounts[sources[owner].package_index], libraries, owner, input, shape.region_binder, present(slot), exclusive) {
             if region_source { throw unsupported(input.span) }
             if !exclusive {
-                let DataType.RegionProduct(id, SliceBacking.Parameter(_)) = descriptor else { throw unsupported(input.span) }
+                let present((id, SliceBacking.Parameter(_))) = store.region_product_of(descriptor) else { throw unsupported(input.span) }
                 let state = read layouts[id.module_index][id.index]
                 if state.fields.len() != 1usize || state.region_field != present(0usize) ||
                     !declarations[id.module_index].products[id.index].copyable { throw unsupported(input.span) }
@@ -584,7 +584,7 @@ internal fn family_method_error(read store: mettle_types.TypeStore, read sources
         let effect = node(parsed, error)
         let ty = try signature_type(store, sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
             owner, effect, true, true, false, true)
-        if !ty.is_effect_payload() { throw unsupported(effect.span) }
+        if store.effect_payload(ty).is_none() { throw unsupported(effect.span) }
         return present(ty)
     }
     none

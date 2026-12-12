@@ -1486,7 +1486,7 @@ extend Table {
         if let present(AssociatedValue.ReadProduct(id)) = self.instances[instance].types[slot] {
             store.place(Pointee.Product(id), PointerAccess.Read)
         } else if let present(AssociatedValue.BorrowedText) = self.instances[instance].types[slot] {
-            DataType.Text(SliceBacking.Anonymous)
+            store.find_text_data(SliceBacking.Anonymous).or_panic()
         } else { witness_value(store, self.associated_type(instance, slot)) }
     }
 

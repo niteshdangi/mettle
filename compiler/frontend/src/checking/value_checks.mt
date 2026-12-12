@@ -928,7 +928,7 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                             TypeIdentity.Text => ValueType.Text(SliceBacking.Static),
                             TypeIdentity.Slice(pt) => {
                                 let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(item.span) }
-                                ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(se))
+                                ValueType.TrackedSlice(se, SliceBacking.Anonymous)
                             },
                             TypeIdentity.Store(id) => ValueType.Store(id),
                             TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(item.span) }
@@ -960,7 +960,7 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                             TypeIdentity.Text => ValueType.Text(SliceBacking.Static),
                             TypeIdentity.Slice(pt) => {
                                 let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(item.span) }
-                                ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(se))
+                                ValueType.TrackedSlice(se, SliceBacking.Anonymous)
                             },
                             TypeIdentity.Store(id) => ValueType.Store(id),
                             TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(item.span) }
@@ -1187,10 +1187,10 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                 if borrowed { try require_borrow_field(value, item.span) }
                 let field_type = context.layouts[product.module_index][product.index].fields[field_index].field_type
                 let value = if let ValueType.RegionProduct(_, backing) = actual {
-                    if let FieldType.Text(SliceBacking.Parameter(_)) = field_type, let present(text) = backing.text_view() {
-                        ValueType.from_data(context.types.store, text)
+                    if let FieldType.Text(SliceBacking.Parameter(_)) = field_type {
+                        if let SliceBacking.Temporary(_) = backing { value } else { ValueType.Text(backing) }
                     } else if let FieldType.Slice(_, SliceBacking.Parameter(_)) = field_type, let present((element, _)) = value.slice() {
-                        ValueType.from_data(context.types.store, backing.view(element))
+                        ValueType.TrackedSlice(element, backing)
                     } else { value }
                 } else { value }
                 let result = present(value)

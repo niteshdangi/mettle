@@ -663,6 +663,7 @@ pub type BodyFacts {
     addressed_parameters: Set<usize>
     taken_places: Set<(bool, usize)>
     pub pending_arrays: List<(usize, mettle_types.ScalarArray)>
+    pub pending_slices: List<(usize, ValueType)>
 }
 
 extend BodyFacts {
@@ -718,7 +719,7 @@ extend BodyFacts {
             fact.product, fact.view, fact.pointer, fact.enumeration, fact.outcome, fact.optional, fact.callable))
     }
 
-    mut fn resolve_pending_arrays(mut store: mettle_types.TypeStore): Unit {
+    mut fn resolve_pending(mut store: mettle_types.TypeStore): Unit {
         for (index, array) in self.pending_arrays.as_slice() {
             if let present(fact) = self.expressions[index] {
                 let dt = store.array_data(array)
@@ -727,6 +728,28 @@ extend BodyFacts {
             }
         }
         self.pending_arrays.clear()
+        for (index, val) in self.pending_slices.as_slice() {
+            if let present(fact) = self.expressions[index] {
+                let dt: DataType? = match val {
+                    ValueType.RegionProduct(id, backing) => present(store.region_product(id, backing)),
+                    ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.ByteArray(_) => present(store.tracked_slice(SliceElement.Byte, SliceBacking.Static)),
+                    ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => present(store.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous)),
+                    ValueType.MutableBytes(backing) => present(store.mutable_bytes(backing)),
+                    ValueType.ExclusiveByteDescriptor(id, backing) => present(store.exclusive_byte_descriptor(id, backing)),
+                    ValueType.TrackedSlice(element, backing) => present(store.tracked_slice(element, backing)),
+                    ValueType.Text(SliceBacking.Static) => present(store.text_data(SliceBacking.Static)),
+                    ValueType.Text(SliceBacking.Anonymous) => present(store.text_data(SliceBacking.Anonymous)),
+                    ValueType.Text(SliceBacking.Parameter(p)) => present(store.text_data(SliceBacking.Parameter(p))),
+                    ValueType.Text(SliceBacking.Temporary(_)) => present(store.text_data(SliceBacking.Anonymous)),
+                    _ => none
+                }
+                if let present(resolved) = dt {
+                    self.expressions[index] = present(Expression(fact.scalar, fact.binding, fact.integer,
+                        fact.product, present(resolved), fact.pointer, fact.enumeration, fact.outcome, fact.optional, fact.callable))
+                }
+            }
+        }
+        self.pending_slices.clear()
     }
 }
 
@@ -1066,26 +1089,20 @@ extend ValueType {
     }
 
     static fn from_data(read store: mettle_types.TypeStore, value: DataType): ValueType {
-        if let present((scalar, _)) = store.scalar_place(value) { ValueType.Concrete(scalar) } else if let present((array, _)) = store.array_place(value) { ValueType.Array(array) } else if let present((id, _)) = store.product_place(value) { ValueType.Product(id) } else if let present((id, _)) = store.enumeration_place(value) { ValueType.Enumeration(id) } else if let present((pointee, access)) = store.place_of(value), let present(tid) = store.find_thin_pointer(mettle_types.ThinPointer(access, pointee)) { ValueType.Store(tid) } else if let present(id) = store.product_of(value) { ValueType.Product(id) } else if let present(id) = store.enumeration_of(value) { ValueType.Enumeration(id) } else if let present(array) = store.array_of(value) { ValueType.Array(array) } else if let present(payload) = store.optional_payload_of(value) { ValueType.Optional(payload) } else if let present(outcome) = store.outcome_of(value) { ValueType.Outcome(outcome) } else if store.is_ordering(value) { ValueType.AtomicOrdering } else if let present(sc) = store.read_atomic_of(value) { ValueType.AtomicPlace(sc) } else if let present(acc) = store.byte_slice_pointer_of(value) { ValueType.ByteSlicePointer(acc) } else if let present(id) = store.read_byte_product_of(value) { ValueType.ReadByteProduct(id) } else if let present(id) = store.raw_byte_pointer_product(value) { ValueType.RawBytePointer(present(id), none) } else if store.is_raw_byte_pointer(value) { ValueType.RawBytePointer(none, none) } else if let present(id) = store.callable_of(value) { ValueType.Callable(id) } else if let present(shape) = store.erased_of(value) { ValueType.Erased(shape) } else if store.optional_cell_of(value).is_present() { panic("owned optional cell is an internal storage operand") } else { ValueType.from_value(value) }
+        if let present((id, backing)) = store.exclusive_byte_descriptor_of(value) { ValueType.ExclusiveByteDescriptor(id, backing) }
+        else if let present((id, backing)) = store.region_product_of(value) { ValueType.RegionProduct(id, backing) }
+        else if let present((element, backing)) = store.tracked_slice_of(value) { ValueType.TrackedSlice(element, backing) }
+        else if let present(backing) = store.text_backing_of(value) {
+            if let SliceBacking.Temporary(_) = backing { ValueType.Text(SliceBacking.Anonymous) } else { ValueType.Text(backing) }
+        } else if let present(backing) = store.mutable_bytes_of(value) { ValueType.MutableBytes(backing) }
+        else if let present((scalar, _)) = store.scalar_place(value) { ValueType.Concrete(scalar) } else if let present((array, _)) = store.array_place(value) { ValueType.Array(array) } else if let present((id, _)) = store.product_place(value) { ValueType.Product(id) } else if let present((id, _)) = store.enumeration_place(value) { ValueType.Enumeration(id) } else if let present((pointee, access)) = store.place_of(value), let present(tid) = store.find_thin_pointer(mettle_types.ThinPointer(access, pointee)) { ValueType.Store(tid) } else if let present(id) = store.product_of(value) { ValueType.Product(id) } else if let present(id) = store.enumeration_of(value) { ValueType.Enumeration(id) } else if let present(array) = store.array_of(value) { ValueType.Array(array) } else if let present(payload) = store.optional_payload_of(value) { ValueType.Optional(payload) } else if let present(outcome) = store.outcome_of(value) { ValueType.Outcome(outcome) } else if store.is_ordering(value) { ValueType.AtomicOrdering } else if let present(sc) = store.read_atomic_of(value) { ValueType.AtomicPlace(sc) } else if let present(acc) = store.byte_slice_pointer_of(value) { ValueType.ByteSlicePointer(acc) } else if let present(id) = store.read_byte_product_of(value) { ValueType.ReadByteProduct(id) } else if let present(id) = store.raw_byte_pointer_product(value) { ValueType.RawBytePointer(present(id), none) } else if store.is_raw_byte_pointer(value) { ValueType.RawBytePointer(none, none) } else if let present(id) = store.callable_of(value) { ValueType.Callable(id) } else if let present(shape) = store.erased_of(value) { ValueType.Erased(shape) } else if store.optional_cell_of(value).is_present() { panic("owned optional cell is an internal storage operand") } else { ValueType.from_value(value) }
     }
 
     // A value type for any data type that is not a store place or thin pointer.
     static fn from_value(value: DataType): ValueType {
         if let present(scalar) = value.scalar() { return ValueType.Concrete(scalar) }
-        match value {
-            DataType.RegionProduct(id, backing) => ValueType.RegionProduct(id, backing),
-            DataType.ExclusiveByteDescriptor(id, backing) => ValueType.ExclusiveByteDescriptor(id, backing),
-            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
-            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
-            DataType.MutableBytes(backing) => ValueType.MutableBytes(backing),
-            DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous) => ValueType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous),
-            DataType.TrackedSlice(element, backing) => ValueType.TrackedSlice(element, backing),
-            DataType.Text(SliceBacking.Static) => ValueType.Text(SliceBacking.Static),
-            DataType.Text(SliceBacking.Anonymous) => ValueType.Text(SliceBacking.Anonymous),
-            DataType.Text(SliceBacking.Parameter(index)) => ValueType.Text(SliceBacking.Parameter(index)),
-            DataType.Text(SliceBacking.Temporary(_)) => ValueType.Text(SliceBacking.Anonymous),
-            DataType.Store(id) => ValueType.Store(id)
-        }
+        let DataType.Store(id) = value
+        ValueType.Store(id)
     }
 
     fn is_non_scalar(): bool {
@@ -1135,15 +1152,8 @@ extend ValueType {
         }
     }
 
-    fn region_operand(): DataType? {
-        if let ValueType.RegionProduct(id, backing) = self { return present(DataType.RegionProduct(id, backing)) }
-        if let present((element, backing)) = self.slice() { return present(backing.view(element)) }
-        match self {
-            ValueType.Text(SliceBacking.Static) => present(DataType.Text(SliceBacking.Static)),
-            ValueType.Text(SliceBacking.Anonymous) => present(DataType.Text(SliceBacking.Anonymous)),
-            ValueType.Text(SliceBacking.Parameter(index)) => present(DataType.Text(SliceBacking.Parameter(index))),
-            _ => none
-        }
+    fn text_backing(): SliceBacking? {
+        if let ValueType.Text(backing) = self { present(backing) } else { none }
     }
 
     fn is_text(): bool {
@@ -1497,9 +1507,10 @@ extend<region r> Context<region r> {
         if let present((payload, cell_access)) = self.types.store.optional_cell_of(parameter), let PointerAccess.Read = cell_access {
             return present(Local(none, Binding.OptionalCellParameter(index, payload), false))
         }
-        let exclusive_descriptor = if let DataType.ExclusiveByteDescriptor(_, _) = parameter { true } else { false }
+        let exclusive_descriptor = self.types.store.exclusive_byte_descriptor_of(parameter).is_present()
+        let anon_mut_bytes = if let present(SliceBacking.Anonymous) = self.types.store.mutable_bytes_of(parameter) { true } else { false }
         present(Local(present(ValueType.from_data(self.types.store, parameter)), Binding.Parameter(index),
-            parameter.is(DataType.MutableBytes(SliceBacking.Anonymous)) || exclusive_descriptor ||
+            anon_mut_bytes || exclusive_descriptor ||
                 (self.types.store.stored_type(parameter).is_present() && !self.types.store.is_read_place(parameter))))
     }
 }
@@ -1693,7 +1704,7 @@ fn require_type(read store: mettle_types.TypeStore, mut body: Body, value: Value
     }
     if expected.is_text() {
         if actual.is_text() {
-            if expected.region_operand().or_panic().accepts(actual.region_operand().or_panic()) { return }
+            if expected.text_backing().or_panic().accepts(actual.text_backing().or_panic()) { return }
             if let ValueType.Text(SliceBacking.Static) = expected {
                 throw CheckError(CheckPhase.Region, span, "borrowed Text does not have static backing storage")
             }
@@ -1848,7 +1859,7 @@ fn value_field_type(field: FieldType, span: Span): ValueType throws CheckError {
         FieldType.ByteTail => ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
         FieldType.Slice(pointee, SliceBacking.Parameter(_)) => {
             let present(element) = SliceElement.from_pointee(pointee) else { throw unsupported(span) }
-            ValueType.from_value(SliceBacking.Anonymous.view(element))
+            ValueType.TrackedSlice(element, SliceBacking.Anonymous)
         },
         FieldType.Slice(_, _) => throw unsupported(span),
         FieldType.RegionProduct(target, _, PointerAccess.Read) => ValueType.ReadProduct(target),
@@ -2089,6 +2100,13 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
                 present(ValueType.Optional(payload)) => present(registry.store.optional_data(payload)),
                 present(ValueType.Outcome(outcome)) => present(registry.store.outcome_data(outcome)),
                 present(ValueType.Array(array)) => present(registry.store.array_data(array)),
+                present(ValueType.Text(SliceBacking.Temporary(_))) => present(registry.store.text_data(SliceBacking.Anonymous)),
+                present(ValueType.Text(backing)) => present(registry.store.text_data(backing)),
+                present(ValueType.MutableBytes(backing)) => present(registry.store.mutable_bytes(backing)),
+                present(ValueType.TrackedSlice(element, backing)) => present(registry.store.tracked_slice(element, backing)),
+                present(ValueType.ByteArray(_)) => present(registry.store.tracked_slice(SliceElement.Byte, SliceBacking.Static)),
+                present(ValueType.RegionProduct(pid, backing)) => present(registry.store.region_product(pid, backing)),
+                present(ValueType.ExclusiveByteDescriptor(pid, backing)) => present(registry.store.exclusive_byte_descriptor(pid, backing)),
                 present(ValueType.Store(tid)) => present(if let present(sc) = checking.store_support.store_scalar(tid) { DataType.from_scalar(sc) } else { DataType.Store(tid) }),
                 _ => none
             }
@@ -2218,7 +2236,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     var initializers = with_capacity<BodyFacts>(constant_items.len())
     for constant in constant_items.as_slice() {
         if constant.elements.is_present() || (if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct(_, _) | ConstantType.Deferred(_) = constant.ty { true } else { false }) {
-            initializers.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>()))
+            initializers.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>(), List<(usize, ValueType)>()))
             continue
         }
         let owner = constant.module_index
@@ -2226,7 +2244,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             let annotation = node(source_file(sources, owner).syntax, id)
             let ty = try signature_type(registry.store, sources, declarations, product_states, mounts[sources[owner].package_index],
                 libraries, owner, annotation, true, true)
-            if !ty.is(DataType.Text(SliceBacking.Static)) { throw unsupported(annotation.span) }
+            if !ty.is(registry.store.text_data(SliceBacking.Static)) { throw unsupported(annotation.span) }
         }
         let context = Context(source_file(sources, owner), read sources, FunctionId(owner, 0usize), read declarations,
             read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
@@ -2248,7 +2266,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             throw unsupported(node(context.source.syntax, constant.initializer).span)
         }
         var facts = take facts
-        facts.resolve_pending_arrays(mut registry.store)
+        facts.resolve_pending(mut registry.store)
         initializers.push(take facts)
     }
     var enqueued = Set<(usize, usize)>()
@@ -2261,7 +2279,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
         var owner_bodies = with_capacity<BodyFacts>(count)
         var owner_counts = with_capacity<usize>(count)
         for index in 0usize..count {
-            owner_bodies.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>()))
+            owner_bodies.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>(), List<(usize, ValueType)>()))
             owner_counts.push(0usize)
             if !is_lib {
                 let fn_decl = node(source_file(sources, owner).syntax, declarations[owner].functions[index].declaration)
@@ -2297,7 +2315,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             } else { false }
             if function.is_c_import() || is_async_ctor {
                 CheckedDefinition.Body(
-                    BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>()),
+                    BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>(), List<(usize, ValueType)>()),
                     0usize, List<Specialization>())
             } else {
                 let context = Context(source_file(sources, owner), read sources, id, read declarations,
@@ -2435,7 +2453,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             }
         }
         var facts = take facts
-        facts.resolve_pending_arrays(mut registry.store)
+        facts.resolve_pending(mut registry.store)
         for request in take requests {
             let call = request.call
             let effect = request.effect
@@ -2532,7 +2550,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             }
         }
         while bodies[owner].len() <= id.index {
-            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>()))
+            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>(), List<(usize, ValueType)>()))
             counts[owner].push(0usize)
         }
         bodies[owner][id.index] = take facts
@@ -2541,7 +2559,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     for owner in 0usize..sources.len() {
         let total = declarations[owner].functions.len()
         while bodies[owner].len() < total {
-            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>()))
+            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>(), List<(usize, ValueType)>()))
             counts[owner].push(0usize)
         }
     }

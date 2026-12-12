@@ -440,12 +440,15 @@ internal fn resolve_defaults(mut store: mettle_types.TypeStore, read sources: Li
                     let parameter = node(parsed, header.parameters[position])
                     let data_type = function.parameters[position + recv_offset]
                     let required = parameter.children.end - parameter.children.begin != parameter_annotation(parsed, parameter) + 2u32
-                    let supported = if let present((_, place_access)) = store.product_place(data_type), let PointerAccess.Read = place_access { true } else if let present((_, place_access)) = store.product_place(data_type), let PointerAccess.Mut = place_access { required } else if let present(_) = store.pointer_of(data_type) { required } else if let present((_, place_access)) = store.scalar_place(data_type), let PointerAccess.Read = place_access { required } else if let present((_, place_access)) = store.scalar_place(data_type), let PointerAccess.Mut = place_access { required } else if data_type.scalar().is_present() { parameter.operation.is_none() } else if store.product_of(data_type).is_present() || store.enumeration_of(data_type).is_present() { true } else if store.byte_slice_pointer_of(data_type).is_present() { required } else if store.read_byte_product_of(data_type).is_present() { required } else if store.optional_payload_of(data_type).is_present() { true } else if store.array_of(data_type).is_present() { required } else { match data_type {
-                        DataType.Text(SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.Text(SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => true,
-                        DataType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous) => required,
-                        DataType.TrackedSlice(_, SliceBacking.Parameter(_)) => required,
-                        _ => required,
-                    } }
+                    let supported = if let present((_, place_access)) = store.product_place(data_type), let PointerAccess.Read = place_access { true } else if let present((_, place_access)) = store.product_place(data_type), let PointerAccess.Mut = place_access { required } else if let present(_) = store.pointer_of(data_type) { required } else if let present((_, place_access)) = store.scalar_place(data_type), let PointerAccess.Read = place_access { required } else if let present((_, place_access)) = store.scalar_place(data_type), let PointerAccess.Mut = place_access { required } else if data_type.scalar().is_present() { parameter.operation.is_none() } else if store.product_of(data_type).is_present() || store.enumeration_of(data_type).is_present() { true } else if store.byte_slice_pointer_of(data_type).is_present() { required } else if store.read_byte_product_of(data_type).is_present() { required } else if store.optional_payload_of(data_type).is_present() { true                     } else if store.array_of(data_type).is_present() { required } else if let present(backing) = store.text_backing_of(data_type) {
+                        if let SliceBacking.Anonymous | SliceBacking.Static = backing { true } else { required }
+                    } else if let present((element, backing)) = store.tracked_slice_of(data_type) {
+                        match (element, backing) {
+                            (SliceElement.Byte, SliceBacking.Anonymous | SliceBacking.Static) => true,
+                            _ => required
+                        }
+                    } else if store.mutable_bytes_of(data_type).is_present() || store.region_product_of(data_type).is_present() ||
+                        store.exclusive_byte_descriptor_of(data_type).is_present() { required } else { required }
                     if !supported { throw unsupported(parameter.span) }
                 }
                 var first = true
@@ -477,11 +480,10 @@ internal fn resolve_defaults(mut store: mettle_types.TypeStore, read sources: Li
                         earlier.push(take helper_param)
                     }
                     let data_type = function.parameters[position + recv_offset]
-                    let result = if let present((id, place_access)) = store.product_place(data_type), let PointerAccess.Read = place_access { store.product_data(id) } else { match data_type {
-                        DataType.Text(SliceBacking.Anonymous) => DataType.Text(SliceBacking.Static),
-                        DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
-                        _ => data_type,
-                    } }
+                    let result = if let present((id, place_access)) = store.product_place(data_type), let PointerAccess.Read = place_access { store.product_data(id) }
+                        else if let present(SliceBacking.Anonymous) = store.text_backing_of(data_type) { store.text_data(SliceBacking.Static) }
+                        else if let present((SliceElement.Byte, SliceBacking.Anonymous)) = store.tracked_slice_of(data_type) { store.tracked_slice(SliceElement.Byte, SliceBacking.Static) }
+                        else { data_type }
                     helpers.push((Function(default_node, default_node, result,
                         take earlier, false, 0usize, InlineHint.Default, false, false, none, none, none, none, List<usize>()), index))
                 }
