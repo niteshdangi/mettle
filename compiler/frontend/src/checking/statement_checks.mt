@@ -582,11 +582,12 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
         if target.kind.is(NodeKind.Unary) {
             let u_op = try operator_span(parsed, target)
             if read bytes[u_op.begin as usize..u_op.end as usize] == b"*" {
-                if !body.unsafe_context {
-                    throw CheckError(CheckPhase.Unsafe, u_op, "operation requires an unsafe block or unsafe function")
-                }
                 let ptr_id = child(parsed, target, 0u32)
                 let pv = try expression(context, mut body, ptr_id, reachable, false, false, none, false, false, true)
+                let is_raw_ptr = if let present(ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_)) = pv { true } else { false }
+                if is_raw_ptr && !body.unsafe_context {
+                    throw CheckError(CheckPhase.Unsafe, u_op, "operation requires an unsafe block or unsafe function")
+                }
                 let expected_rhs: ValueType? = if let present(p_actual) = pv {
                     match p_actual {
                         ValueType.Pointer(pt) => {
@@ -607,7 +608,10 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                             }
                             present(ValueType.Concrete(Scalar.U8))
                         },
-                        _ => throw CheckError(CheckPhase.Type, node(parsed, ptr_id).span, "cannot dereference non-pointer")
+                        ValueType.MutReceiverResult(p) => present(ValueType.Product(p)),
+                        ValueType.MutableBytes(_) => present(ValueType.Concrete(Scalar.U8)),
+                        ValueType.ReadProduct(_) => throw CheckError(CheckPhase.Type, node(parsed, ptr_id).span, "cannot write through a read view"),
+                        other => present(other)
                     }
                 } else { none }
                 let rv = try expression(context, mut body, rhs, reachable && pv.is_present(), false, false, expected_rhs, false, false, true)

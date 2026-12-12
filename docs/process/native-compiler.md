@@ -343,6 +343,9 @@ IR verifies the destructor, the field and receiver types, the concrete
 callee's unsafe signature, and each argument. The raw pointer
 is passed directly to the witness; no general raw place or safe loan is created.
 The caller of the unsafe code must ensure the pointer has provenance for live,
+aligned storage; safe mutable views dereference for assignment without `unsafe`.
+Thin pointers support `read`, `write`, `ptr<mut T?>`, and sized `PanicHookInfo` pointees;
+float `to_int_unchecked<Int>` is checked in `unsafe` contexts.
 aligned, initialized storage of the exact pointee and exclusive access without
 conflicting aliases for the whole call. Neither checking nor LLVM lowering
 assumes those obligations are proved by the pointer's type.
