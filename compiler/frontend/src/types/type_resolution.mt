@@ -836,6 +836,8 @@ internal fn collect_callable_types(mut store: mettle_types.TypeStore, read sourc
     declarations[0usize].callables = take callables
     for id in 0usize..declarations[0usize].callables.len() {
         let _ = store.register_native_callable(id)
+        if let present(o) = declarations[0usize].callables[id].outcome { let _ = store.outcome_data(o) }
+        if let present(err) = declarations[0usize].callables[id].error { let _ = store.optional_data(err) }
     }
 }
 

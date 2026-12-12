@@ -136,7 +136,7 @@ fn check_enum_template(read sources: List<SourceModule>, read declarations: List
 
 fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, read store: TypeStore, id: EnumId): (ObjectLayout, List<List<DataType>>) throws CheckError {
+    read libraries: Map<List<u8>, usize>, mut store: TypeStore, id: EnumId): (ObjectLayout, List<List<DataType>>) throws CheckError {
     let source = source_file(sources, id.module_index)
     let item = read declarations[id.module_index].enumerations[id.index]
     let package_mounts = read mounts[sources[id.module_index].package_index]
@@ -173,10 +173,13 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 } else if store.erased_of(field).is_present() || store.read_byte_product_of(field).is_present() ||
                     store.optional_cell_of(field).is_present() || store.is_raw_byte_pointer(field) {
                     throw unsupported(span)
+                } else if let present(payload) = store.optional_payload_of(field) {
+                    FieldType.Optional(payload)
+                } else if let present(array) = store.array_of(field) {
+                    FieldType.Array(array)
+                } else if let present(outcome) = store.outcome_of(field) {
+                    FieldType.Outcome(outcome)
                 } else { match field {
-                    DataType.Optional(payload) => FieldType.Optional(payload),
-                    DataType.Array(array) => FieldType.Array(array),
-                    DataType.Outcome(outcome) => FieldType.Outcome(outcome),
                     DataType.Text(SliceBacking.Static) => FieldType.Text(SliceBacking.Static),
                     DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static),
                     DataType.Store(id) => {
@@ -262,15 +265,15 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 FieldType.Optional(payload) => {
                     if let mettle_types.CopyPayload.Product(target) = payload,
                         item.copyable && !layouts[target.module_index][target.index].value_eligible { throw unsupported(annotation.span) }
-                    DataType.Optional(payload)
+                    store.optional_data(payload)
                 },
                 FieldType.Text(SliceBacking.Static) => DataType.Text(SliceBacking.Static),
                 FieldType.Text(SliceBacking.Anonymous) => DataType.Text(SliceBacking.Anonymous),
                 FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
                 FieldType.ByteSlicePointer(access) => store.byte_slice_pointer(access),
                 FieldType.ErasedPointer(_, shape) => store.erased_data(shape),
-                FieldType.Array(array) => DataType.Array(array),
-                FieldType.Outcome(outcome) => DataType.Outcome(outcome),
+                FieldType.Array(array) => store.array_data(array),
+                FieldType.Outcome(outcome) => store.outcome_data(outcome),
                 FieldType.Callable(callable_id) => store.callable_data(callable_id),
                 FieldType.Store(id) => {
                     if item.copyable && !store.is_copy(id) {
@@ -435,10 +438,10 @@ fn prune_product_storage(read store: mettle_types.TypeStore, mut states: List<Li
                         add_storage_dependency(mut users, StorageGate.Read(target), user, states, declarations)
                     } else if let present(target) = store.enumeration_of(field) {
                         add_storage_dependency(mut users, StorageGate.Enumeration(target), user, states, declarations)
-                    } else {
-                        let gate = match field {
-                            DataType.Optional(mettle_types.CopyPayload.Product(target)) => StorageGate.Read(target),
-                            DataType.Optional(mettle_types.CopyPayload.Enumeration(target)) => StorageGate.Enumeration(target),
+                    } else if let present(payload) = store.optional_payload_of(field) {
+                        let gate = match payload {
+                            mettle_types.CopyPayload.Product(target) => StorageGate.Read(target),
+                            mettle_types.CopyPayload.Enumeration(target) => StorageGate.Enumeration(target),
                             _ => { continue }
                         }
                         add_storage_dependency(mut users, gate, user, states, declarations)
@@ -473,7 +476,7 @@ fn prune_product_storage(read store: mettle_types.TypeStore, mut states: List<Li
 
 internal fn layout_products(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
-    read store: TypeStore): List<List<ProductState>> throws CheckError {
+    mut store: TypeStore): List<List<ProductState>> throws CheckError {
     var states = List<List<ProductState>>()
     var enum_entered = List<List<bool>>()
     var work = List<LayoutWork>()
@@ -529,7 +532,7 @@ internal fn layout_products(read sources: List<SourceModule>, mut declarations: 
         enum_entered.push(take entered)
     }
     work.reverse()
-    try finish_product_layouts(sources, mut declarations, mounts, libraries, store, mut states, mut enum_entered, mut work)
+    try finish_product_layouts(sources, mut declarations, mounts, libraries, mut store, mut states, mut enum_entered, mut work)
     prune_product_storage(store, mut states, mut declarations)
     for owner in 0usize..states.len() {
         for index in 0usize..states[owner].len() {
@@ -558,7 +561,7 @@ internal fn product_application_fields(mut header: ProductHeader): List<ProductF
 
 internal fn finish_product_layouts(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
-    read store: TypeStore,
+    mut store: TypeStore,
     mut states: List<List<ProductState>>, mut enum_entered: List<List<bool>>, mut work: List<LayoutWork>): Unit throws CheckError {
     while let present(task) = work.pop() {
         match task {
@@ -586,16 +589,18 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                                 if declarations[target.module_index].enumerations[target.index].has_payloads {
                                     work.push(LayoutWork.StartEnum(target, span))
                                 }
-                            } else { match field {
-                                DataType.Optional(mettle_types.CopyPayload.Product(target)) =>
-                                    work.push(LayoutWork.StartProduct(target, span)),
-                                DataType.Optional(mettle_types.CopyPayload.Enumeration(target)) => {
-                                    if declarations[target.module_index].enumerations[target.index].has_payloads {
-                                        work.push(LayoutWork.StartEnum(target, span))
-                                    }
-                                },
-                                _ => {}
-                            } }
+                            } else if let present(payload) = store.optional_payload_of(field) {
+                                match payload {
+                                    mettle_types.CopyPayload.Product(target) =>
+                                        work.push(LayoutWork.StartProduct(target, span)),
+                                    mettle_types.CopyPayload.Enumeration(target) => {
+                                        if declarations[target.module_index].enumerations[target.index].has_payloads {
+                                            work.push(LayoutWork.StartEnum(target, span))
+                                        }
+                                    },
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                     continue
@@ -634,7 +639,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                 }
             },
             LayoutWork.FinishEnum(id) => {
-                let (layout, variants) = try payload_enum_layout(sources, declarations, states, mounts, libraries, store, id)
+                let (layout, variants) = try payload_enum_layout(sources, declarations, states, mounts, libraries, mut store, id)
                 var eligible = declarations[id.module_index].enumerations[id.index].regions.is_empty()
                 for types in variants.as_slice() {
                     for field in types.as_slice() {
@@ -643,12 +648,12 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                             if !state.read_eligible || state.layout.is_none() { eligible = false }
                         } else if let present(target) = store.enumeration_of(field) {
                             if !declarations[target.module_index].enumerations[target.index].value_eligible { eligible = false }
-                        } else {
-                            if let DataType.Optional(mettle_types.CopyPayload.Product(target)) = field {
+                        } else if let present(payload) = store.optional_payload_of(field) {
+                            if let mettle_types.CopyPayload.Product(target) = payload {
                                 let state = read states[target.module_index][target.index]
                                 if !state.read_eligible || state.layout.is_none() { eligible = false }
                             }
-                            if let DataType.Optional(mettle_types.CopyPayload.Enumeration(target)) = field,
+                            if let mettle_types.CopyPayload.Enumeration(target) = payload,
                                 !declarations[target.module_index].enumerations[target.index].value_eligible { eligible = false }
                         }
                     }

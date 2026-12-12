@@ -3,7 +3,7 @@
 // thin pointers are `ptr<read T>`/`ptr<mut T>` store pointers, as in the seed's TypeStore.
 import alloc.hash_map.Map
 import alloc.vec.List
-import super.{ CopyPayload, DataType, EffectPayload, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceElement, ThinPointer }
+import super.{ CopyPayload, DataType, EffectPayload, EnumId, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceElement, ThinPointer }
 pub import super.{ id_scalar, scalar_id }
 import super.store.records.{ AggregateKind, BUILTIN_TYPE_COUNT, CallableType, ParameterMode, TypeField, TypeId }
 import super.store.store.{ Entry, EntryKind, TypeStore, entry_ordinal }
@@ -42,6 +42,9 @@ pub type NativeNominals {
     pub raw_byte_none: TypeId
     pub raw_byte_products: Map<(usize, usize), TypeId>
     pub raw_byte_product_of: Map<u32, ProductId>
+    pub text_anon: TypeId
+    pub outcomes: Map<((usize, usize, usize), (usize, usize, usize)), TypeId>
+    pub outcome_of: Map<u32, OutcomeType>
 }
 
 extend NativeNominals {
@@ -51,7 +54,8 @@ extend NativeNominals {
             Map<usize, TypeId>(), Map<u32, usize>(), Map<usize, TypeId>(), Map<u32, usize>(),
             Map<(usize, usize), TypeId>(), Map<u32, ProductId>(),
             Map<(usize, usize, u8), TypeId>(), Map<u32, (ProductId, PointerAccess)>(),
-            TypeId.unknown(), Map<(usize, usize), TypeId>(), Map<u32, ProductId>())
+            TypeId.unknown(), Map<(usize, usize), TypeId>(), Map<u32, ProductId>(),
+            TypeId.unknown(), Map<((usize, usize, usize), (usize, usize, usize)), TypeId>(), Map<u32, OutcomeType>())
     }
 }
 
@@ -98,8 +102,30 @@ extend TypeStore {
                 let present(ty) = self.enumeration_id_type(id) else { return TypeId.unknown() }
                 self.view_type(ty, ParameterMode.Read)
             },
-            CopyPayload.Store(ty) => ty,
-            _ => TypeId.unknown()
+            CopyPayload.Callable(id) => if let present(ty) = self.native.callables.get(id) { *ty } else { TypeId.unknown() },
+            CopyPayload.Erased(shape) => if let present(ty) = self.native.erasures.get(shape) { *ty } else { TypeId.unknown() },
+            CopyPayload.Text => self.native.text_anon,
+            CopyPayload.Store(ty) => ty
+        }
+    }
+
+    pub fn find_copy_payload_type(payload: CopyPayload): TypeId {
+        match payload {
+            CopyPayload.Scalar(scalar) => scalar_id(scalar),
+            CopyPayload.Product(id) => if let present(ty) = self.product_id_type(id) { ty } else { TypeId.unknown() },
+            CopyPayload.Enumeration(id) => if let present(ty) = self.enumeration_id_type(id) { ty } else { TypeId.unknown() },
+            CopyPayload.ReadProduct(id) => {
+                let present(ty) = self.product_id_type(id) else { return TypeId.unknown() }
+                if let present(found) = self.find_view_entry(EntryKind.View, ty, ParameterMode.Read) { found } else { TypeId.unknown() }
+            },
+            CopyPayload.ReadEnumeration(id) => {
+                let present(ty) = self.enumeration_id_type(id) else { return TypeId.unknown() }
+                if let present(found) = self.find_view_entry(EntryKind.View, ty, ParameterMode.Read) { found } else { TypeId.unknown() }
+            },
+            CopyPayload.Callable(id) => if let present(ty) = self.native.callables.get(id) { *ty } else { TypeId.unknown() },
+            CopyPayload.Erased(shape) => if let present(ty) = self.native.erasures.get(shape) { *ty } else { TypeId.unknown() },
+            CopyPayload.Text => self.native.text_anon,
+            CopyPayload.Store(ty) => ty
         }
     }
 
@@ -150,16 +176,23 @@ extend TypeStore {
             return Pointee.Array(ScalarArray(scalar, count as usize))
         }
         if let present(payload) = self.optional_payload(ty) {
-            if let present(scalar) = id_scalar(payload) { return Pointee.Optional(CopyPayload.Scalar(scalar)) }
-            if let present(id) = self.native_product(payload) { return Pointee.Optional(CopyPayload.Product(id)) }
-            if let present(id) = self.native_enumeration(payload) { return Pointee.Optional(CopyPayload.Enumeration(id)) }
-            if let present((inner, mode)) = self.view_parts(payload), let ParameterMode.Read = mode {
-                if let present(id) = self.native_product(inner) { return Pointee.Optional(CopyPayload.ReadProduct(id)) }
-                if let present(id) = self.native_enumeration(inner) { return Pointee.Optional(CopyPayload.ReadEnumeration(id)) }
-            }
-            return Pointee.Optional(CopyPayload.Store(payload))
+            return Pointee.Optional(self.copy_payload_from_type(payload))
         }
         Pointee.Store(ty)
+    }
+
+    pub fn copy_payload_from_type(payload: TypeId): CopyPayload {
+        if let present(scalar) = id_scalar(payload) { return CopyPayload.Scalar(scalar) }
+        if let present(id) = self.native_product(payload) { return CopyPayload.Product(id) }
+        if let present(id) = self.native_enumeration(payload) { return CopyPayload.Enumeration(id) }
+        if let present((inner, mode)) = self.view_parts(payload), let ParameterMode.Read = mode {
+            if let present(id) = self.native_product(inner) { return CopyPayload.ReadProduct(id) }
+            if let present(id) = self.native_enumeration(inner) { return CopyPayload.ReadEnumeration(id) }
+        }
+        if let present(id) = self.native.callable_of.get(payload.index) { return CopyPayload.Callable(*id) }
+        if let present(shape) = self.native.erased_of.get(payload.index) { return CopyPayload.Erased(*shape) }
+        if !self.native.text_anon.is_unknown() && payload.same(self.native.text_anon) { return CopyPayload.Text }
+        CopyPayload.Store(payload)
     }
 
     fn view_parts(ty: TypeId): (TypeId, ParameterMode)? {
@@ -208,6 +241,9 @@ extend TypeStore {
         let key = result.index
         { let k = id; let v = result; let _ = self.native.callables.insert(k, v) }
         { let k = key; let v = id; let _ = self.native.callable_of.insert(k, v) }
+        var ocomps = List<TypeId>()
+        { let copied0 = result; ocomps.push(copied0) }
+        let _ = self.structural(AggregateKind.Optional, take ocomps)
         result
     }
 
@@ -222,6 +258,9 @@ extend TypeStore {
         let key = result.index
         { let k = shape; let v = result; let _ = self.native.erasures.insert(k, v) }
         { let k = key; let v = shape; let _ = self.native.erased_of.insert(k, v) }
+        var ocomps = List<TypeId>()
+        { let copied0 = result; ocomps.push(copied0) }
+        let _ = self.structural(AggregateKind.Optional, take ocomps)
         result
     }
 
@@ -287,14 +326,44 @@ extend TypeStore {
             self.define_product(raw, take fields)
             self.native.raw_byte_none = raw
         }
+        if self.native.text_anon.is_unknown() {
+            let txt = self.declare_product(b"<text>".to_vec(), true)
+            var tfields = List<TypeField>()
+            { let copied0 = ptr_u8; tfields.push(TypeField.named(b"data", copied0)) }
+            tfields.push(TypeField.named(b"len", TypeId.usize()))
+            self.define_product(txt, take tfields)
+            self.native.text_anon = txt
+            var tcomps = List<TypeId>()
+            { let copied0 = txt; tcomps.push(copied0) }
+            let _ = self.structural(AggregateKind.Optional, take tcomps)
+        }
+        for n in [1usize, 2usize, 4usize, 8usize, 16usize] {
+            let _ = self.array_data(ScalarArray(Scalar.U8, n))
+        }
         var payloads = List<TypeId>()
-        for index in 1u32..19u32 { payloads.push(TypeId(index)) }
+        for index in 1u32..19u32 {
+            payloads.push(TypeId(index))
+            if let present(sc) = id_scalar(TypeId(index)), sc.has_scalar_storage() || sc.is(Scalar.Unit) {
+                var ocomps = List<TypeId>()
+                ocomps.push(TypeId(index))
+                let _ = self.structural(AggregateKind.Optional, take ocomps)
+            }
+        }
         let stored = self.entries.len()
         for index in 0usize..stored {
             let ty = self.type_at(index)
             if self.native_product(ty).is_present() || self.native_enumeration(ty).is_present() || self.is_array(ty) ||
                 self.is_optional(ty) || self.is_product(ty) || self.is_pointer(ty) || self.is_slice(ty) || self.is_erased(ty) {
                 { let copied0 = ty; payloads.push(copied0) }
+            }
+            if self.native_enumeration(ty).is_present() {
+                var ecomps = List<TypeId>()
+                { let copied0 = ty; ecomps.push(copied0) }
+                let _ = self.structural(AggregateKind.Optional, take ecomps)
+                let erview = self.view_type(ty, ParameterMode.Read)
+                var ercomps = List<TypeId>()
+                { let copied0 = erview; ercomps.push(copied0) }
+                let _ = self.structural(AggregateKind.Optional, take ercomps)
             }
             if let present(id) = self.native_product(ty) {
                 let pkey = (id.module_index, id.index)
@@ -331,6 +400,10 @@ extend TypeStore {
                     { let k = rkey; let v = (id, PointerAccess.Read); let _ = self.native.optional_cell_of.insert(k, v) }
                     { let k = mkey; let v = (id, PointerAccess.Mut); let _ = self.native.optional_cell_of.insert(k, v) }
                 }
+                let prod_rview = self.view_type(ty, ParameterMode.Read)
+                var rpcomps = List<TypeId>()
+                { let copied0 = prod_rview; rpcomps.push(copied0) }
+                let _ = self.structural(AggregateKind.Optional, take rpcomps)
             }
         }
         for payload in payloads.as_slice() {
@@ -338,6 +411,15 @@ extend TypeStore {
             let _ = self.view_type(payload, ParameterMode.Mut)
             let _ = self.pointer_type(payload, ParameterMode.Read)
             let _ = self.pointer_type(payload, ParameterMode.Mut)
+        }
+        self.sync_lookup()
+        for index in 1u32..19u32 {
+            if let present(sc) = id_scalar(TypeId(index)), sc.has_scalar_storage() {
+                let p = EffectPayload.Value(CopyPayload.Scalar(sc))
+                let _ = self.outcome_data(OutcomeType(p, p))
+                let pt = self.effect_thin_pointer(ThinPointer(PointerAccess.Mut, Pointee.Scalar(sc)))
+                let _ = self.outcome_data(OutcomeType(pt, pt))
+            }
         }
         self.sync_lookup()
     }
@@ -439,6 +521,7 @@ extend TypeStore {
     pub fn slice_element_from_data(ty: DataType): SliceElement? {
         if let present(id) = self.product_of(ty) { return present(SliceElement.Product(id)) }
         if let present(id) = self.enumeration_of(ty) { return present(SliceElement.Enumeration(id)) }
+        if let present(payload) = self.optional_payload_of(ty) { return present(SliceElement.Optional(payload)) }
         SliceElement.from_data(ty)
     }
 
@@ -446,6 +529,8 @@ extend TypeStore {
         match pointee {
             Pointee.Product(id) => self.product_data(id),
             Pointee.Enumeration(id) => self.enumeration_data(id),
+            Pointee.Array(array) => self.find_array_data(array).or_panic(),
+            Pointee.Optional(payload) => self.find_optional_data(payload).or_panic(),
             _ => pointee.value_type()
         }
     }
@@ -454,6 +539,7 @@ extend TypeStore {
         match element {
             SliceElement.Product(id) => self.product_data(id),
             SliceElement.Enumeration(id) => self.enumeration_data(id),
+            SliceElement.Optional(payload) => self.find_optional_data(payload).or_panic(),
             _ => element.value_type()
         }
     }
@@ -551,6 +637,97 @@ extend TypeStore {
         if let DataType.Store(ty) = value, let present(found) = self.native.raw_byte_product_of.get(ty.index) { present(*found) } else { none }
     }
 
+    pub mut fn array_data(array: ScalarArray): DataType {
+        let count = self.constant(TypeId.usize(), array.count as i64)
+        DataType.Store(self.array_type(scalar_id(array.element), count))
+    }
+
+    pub fn find_array_data(array: ScalarArray): DataType? {
+        let elem = scalar_id(array.element)
+        let elem_idx = elem.index
+        let want = array.count as u64
+        var key = List<u32>()
+        { let k = elem_idx; key.push(k) }
+        if let present(candidates) = self.lookup.aggregates.get(key) {
+            for index in candidates.as_slice() {
+                let ty = self.type_at(index as usize)
+                if let present((e, c)) = self.array_parts(ty), e.index == elem_idx && c == want {
+                    return present(DataType.Store(ty))
+                }
+            }
+        }
+        for index in self.lookup.synced..self.entries.len() {
+            let ty = self.type_at(index)
+            if let present((e, c)) = self.array_parts(ty), e.index == elem_idx && c == want {
+                return present(DataType.Store(ty))
+            }
+        }
+        none
+    }
+
+    pub fn array_of(value: DataType): ScalarArray? {
+        let DataType.Store(ty) = value else { return none }
+        let present((elem, count)) = self.array_parts(ty) else { return none }
+        let present(sc) = id_scalar(elem) else { return none }
+        present(ScalarArray(sc, count as usize))
+    }
+
+    pub mut fn optional_data(payload: CopyPayload): DataType {
+        let inner = self.copy_payload_type(payload)
+        if inner.is_unknown() { panic("optional payload was not registered") }
+        var comps = List<TypeId>()
+        comps.push(inner)
+        DataType.Store(self.structural(AggregateKind.Optional, take comps))
+    }
+
+    pub fn find_optional_data(payload: CopyPayload): DataType? {
+        let inner = self.find_copy_payload_type(payload)
+        if inner.is_unknown() { return none }
+        let inner_idx = inner.index
+        var key = List<u32>()
+        { let k = inner_idx; key.push(k) }
+        if let present(candidates) = self.lookup.aggregates.get(key) {
+            for index in candidates.as_slice() {
+                let ty = self.type_at(index as usize)
+                if let present(p) = self.optional_payload(ty), p.index == inner_idx {
+                    return present(DataType.Store(ty))
+                }
+            }
+        }
+        for index in self.lookup.synced..self.entries.len() {
+            let ty = self.type_at(index)
+            if let present(p) = self.optional_payload(ty), p.index == inner_idx {
+                return present(DataType.Store(ty))
+            }
+        }
+        none
+    }
+
+    pub fn optional_payload_of(value: DataType): CopyPayload? {
+        let DataType.Store(ty) = value else { return none }
+        let present(inner) = self.optional_payload(ty) else { return none }
+        present(self.copy_payload_from_type(inner))
+    }
+
+    pub mut fn outcome_data(outcome: OutcomeType): DataType {
+        let key = (outcome.ok.identity_key(), outcome.err.identity_key())
+        if let present(found) = self.native.outcomes.get(key) { return DataType.Store(*found) }
+        let tid = self.declare_product(b"<outcome>".to_vec(), false)
+        let idx = tid.index
+        { let k = key; let v = tid; let _ = self.native.outcomes.insert(k, v) }
+        { let k = idx; let v = outcome; let _ = self.native.outcome_of.insert(k, v) }
+        DataType.Store(tid)
+    }
+
+    pub fn find_outcome_data(outcome: OutcomeType): DataType? {
+        let key = (outcome.ok.identity_key(), outcome.err.identity_key())
+        if let present(found) = self.native.outcomes.get(key) { present(DataType.Store(*found)) } else { none }
+    }
+
+    pub fn outcome_of(value: DataType): OutcomeType? {
+        if let DataType.Store(ty) = value, let present(found) = self.native.outcome_of.get(ty.index) { present(*found) } else { none }
+    }
+
     // A product by value or through any place.
     pub fn product_or_place(value: DataType): ProductId? {
         if let present(id) = self.product_of(value) { return present(id) }
@@ -559,7 +736,7 @@ extend TypeStore {
     }
     // An array by value or through any place.
     pub fn array_or_place(value: DataType): ScalarArray? {
-        if let DataType.Array(array) = value { return present(array) }
+        if let present(array) = self.array_of(value) { return present(array) }
         let present((array, _)) = self.array_place(value) else { return none }
         present(array)
     }
@@ -596,6 +773,7 @@ extend TypeStore {
     pub fn effect_value_type(payload: EffectPayload): DataType {
         match payload {
             EffectPayload.Value(inner) => self.copy_value_type(inner),
+            EffectPayload.Optional(inner) => self.find_optional_data(inner).or_panic(),
             EffectPayload.ByteSlicePointer(access) => self.byte_slice_pointer(access),
             _ => payload.value_type()
         }
@@ -611,12 +789,15 @@ extend TypeStore {
         if let present(shape) = self.erased_of(value) { return present(CopyPayload.Erased(shape)) }
         if self.is_place(value) || self.is_thin_pointer(value) || self.is_ordering(value) ||
             self.read_atomic_of(value).is_present() || self.byte_slice_pointer_of(value).is_present() ||
-            self.optional_cell_of(value).is_present() || self.is_raw_byte_pointer(value) { return none }
+            self.optional_cell_of(value).is_present() || self.is_raw_byte_pointer(value) ||
+            self.array_of(value).is_present() || self.optional_payload_of(value).is_present() ||
+            self.outcome_of(value).is_present() { return none }
         value.copy_payload()
     }
 
     pub fn effect_payload(value: DataType): EffectPayload? {
         if let present(access) = self.byte_slice_pointer_of(value) { return present(EffectPayload.ByteSlicePointer(access)) }
+        if let present(payload) = self.optional_payload_of(value) { return present(payload.as_effect(true)) }
         if self.is_place(value) {
             return if let present(payload) = self.copy_payload(value) { present(payload.as_effect()) } else { none }
         }
@@ -634,10 +815,10 @@ extend TypeStore {
         if let present(id) = self.product_of(value) {
             return present(self.place(Pointee.Product(id), PointerAccess.Mut))
         }
-        match value {
-            DataType.Array(array) => present(self.place(Pointee.Array(array), PointerAccess.Mut)),
-            _ => none
+        if let present(array) = self.array_of(value) {
+            return present(self.place(Pointee.Array(array), PointerAccess.Mut))
         }
+        none
     }
 
     pub fn as_read_place(value: DataType): DataType? {
@@ -650,17 +831,17 @@ extend TypeStore {
         if let present(id) = self.enumeration_of(value) {
             return present(self.place(Pointee.Enumeration(id), PointerAccess.Read))
         }
-        match value {
-            DataType.Array(array) => present(self.place(Pointee.Array(array), PointerAccess.Read)),
-            _ => none
+        if let present(array) = self.array_of(value) {
+            return present(self.place(Pointee.Array(array), PointerAccess.Read))
         }
+        none
     }
 
     // The stored value type behind a place (the closed form's `stored_type`).
     pub fn stored_type(value: DataType): DataType? {
         let present((pointee, access)) = self.place_of(value) else { return none }
         match pointee {
-            Pointee.Array(array) => present(DataType.Array(array)),
+            Pointee.Array(array) => self.find_array_data(array),
             Pointee.Scalar(scalar) => present(DataType.from_scalar(scalar)),
             Pointee.Product(id) => present(self.product_data(id)),
             Pointee.Enumeration(id) => if let PointerAccess.Read = access { present(self.enumeration_data(id)) } else { none },
@@ -680,7 +861,7 @@ extend TypeStore {
     }
 
     pub fn borrowed_field(value: DataType): DataType {
-        if let DataType.Optional(CopyPayload.Product(id)) = value { return self.optional_cell(id, PointerAccess.Mut) }
+        if let present(CopyPayload.Product(id)) = self.optional_payload_of(value) { return self.optional_cell(id, PointerAccess.Mut) }
         if let present(place) = self.as_read_place(value) { place } else { value }
     }
 

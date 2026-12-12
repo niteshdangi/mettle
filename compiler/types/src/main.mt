@@ -225,7 +225,6 @@ extend SliceElement {
             return if scalar.is(Scalar.U8) { present(SliceElement.Byte) } else { present(SliceElement.Scalar(scalar)) }
         }
         match ty {
-            DataType.Optional(payload) => present(SliceElement.Optional(payload)),
             DataType.Text(_) => present(SliceElement.Text),
             DataType.Store(id) => present(SliceElement.Store(id)),
             _ => none
@@ -238,7 +237,7 @@ extend SliceElement {
             SliceElement.Product(_) => panic("products are store types: use TypeStore.slice_element_value_type"),
             SliceElement.Scalar(scalar) => DataType.from_scalar(scalar),
             SliceElement.Enumeration(_) => panic("enumerations are store types: use TypeStore.slice_element_value_type"),
-            SliceElement.Optional(payload) => DataType.Optional(payload),
+            SliceElement.Optional(_) => panic("optionals are store types: use TypeStore.slice_element_value_type"),
             SliceElement.Text => DataType.Text(SliceBacking.Anonymous),
             SliceElement.Store(id) => DataType.Store(id)
         }
@@ -313,9 +312,8 @@ extend ScalarArray {
 
 pub copy enum DataType {
     RegionProduct(ProductId, SliceBacking), ExclusiveByteDescriptor(ProductId, SliceBacking),
-    Array(ScalarArray),
     MutableBytes(SliceBacking), TrackedSlice(SliceElement, SliceBacking),
-    Outcome(OutcomeType), Optional(CopyPayload), Text(SliceBacking),
+    Text(SliceBacking),
     // A type represented directly in the compilation's TypeStore (strangler migration to TypeId).
     Store(TypeId)
 }
@@ -368,6 +366,8 @@ extend EffectPayload {
     // Whether two payloads have the same value type, without the TypeStore.
     pub fn same_value_type(other: EffectPayload): bool {
         if let EffectPayload.Value(a) = self, let EffectPayload.Value(b) = other { return a.same_value_type(b) }
+        if let EffectPayload.Optional(a) = self { return if let EffectPayload.Optional(b) = other { a.same_value_type(b) } else { false } }
+        if let EffectPayload.Optional(_) = other { return false }
         if let EffectPayload.ByteSlicePointer(a) = self { return if let EffectPayload.ByteSlicePointer(b) = other { a as u32 == b as u32 } else { false } }
         if let EffectPayload.ByteSlicePointer(_) = other { return false }
         if let EffectPayload.Value(CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_) | CopyPayload.Callable(_) | CopyPayload.Erased(_)) = self { return false }
@@ -377,7 +377,7 @@ extend EffectPayload {
     pub fn value_type(): DataType {
         match self {
             EffectPayload.Value(payload) => payload.value_type(),
-            EffectPayload.Optional(payload) => DataType.Optional(payload),
+            EffectPayload.Optional(_) => panic("optionals are store types: use TypeStore.effect_value_type"),
             EffectPayload.BorrowedBytes => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
             EffectPayload.ByteSlicePointer(_) => panic("byte slice pointers are store types: use TypeStore.effect_value_type")
         }
@@ -418,15 +418,12 @@ extend OutcomeType {
 extend DataType {
     pub fn is(other: DataType): bool {
         match (self, other) {
-            (DataType.Array(left), DataType.Array(right)) => left.is(right),
             (DataType.RegionProduct(left, a), DataType.RegionProduct(right, b)) => left.is(right) && a.is(b),
             (DataType.ExclusiveByteDescriptor(left, a), DataType.ExclusiveByteDescriptor(right, b)) => left.is(right) && a.is(b),
             (DataType.TrackedSlice(left, a), DataType.TrackedSlice(right, b)) => left.is(right) && a.is(b),
             (DataType.MutableBytes(left), DataType.MutableBytes(right)) => left.is(right),
             (DataType.Text(left), DataType.Text(right)) => left.is(right),
             (DataType.Store(left), DataType.Store(right)) => left.same(right),
-            (DataType.Outcome(left), DataType.Outcome(right)) => left.is(right),
-            (DataType.Optional(left), DataType.Optional(right)) => left.same_value_type(right),
             _ => false
         }
     }
@@ -520,7 +517,6 @@ extend DataType {
 
     pub fn effect_payload(): EffectPayload? {
         if let DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = self { return present(EffectPayload.BorrowedBytes) }
-        if let DataType.Optional(payload) = self { return present(payload.as_effect(true)) }
         if let present(payload) = self.copy_payload() { present(payload.as_effect()) } else { none }
     }
 
@@ -592,8 +588,8 @@ extend Pointee {
             Pointee.Scalar(scalar) => DataType.from_scalar(scalar),
             Pointee.Product(_) => panic("products are store types: use TypeStore.pointee_value_type"),
             Pointee.Enumeration(_) => panic("enumerations are store types: use TypeStore.pointee_value_type"),
-            Pointee.Array(array) => DataType.Array(array),
-            Pointee.Optional(payload) => DataType.Optional(payload),
+            Pointee.Array(_) => panic("arrays are store types: use TypeStore.pointee_value_type"),
+            Pointee.Optional(_) => panic("optionals are store types: use TypeStore.pointee_value_type"),
             Pointee.Store(id) => DataType.Store(id)
         }
     }

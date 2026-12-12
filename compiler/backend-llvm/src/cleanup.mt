@@ -46,7 +46,7 @@ pub parent fn append_optional_drop(mut out: String, read program: Program, paylo
     append_format(mut out, f"  %tag.{field} = load i32, ptr ")
     if field == 0usize { out.push_str("%object") } else { append_format(mut out, f"%payload.{field}") }
     append_format(mut out, f"\n  %present.{field} = icmp eq i32 %tag.{field}, 1\n  br i1 %present.{field}, label %drop.{field}, label %done\ndrop.{field}:\n  %member.{field} = getelementptr ")
-    append_data_type(mut out, program, DataType.Optional(payload))
+    append_data_type(mut out, program, program.types.find_optional_data(payload).or_panic())
     out.push_str(", ptr ")
     if field == 0usize { out.push_str("%object") } else { append_format(mut out, f"%payload.{field}") }
     out.push_str(", i32 0, i32 1\n  call void ")
@@ -68,10 +68,10 @@ fn append_outcome_drop(mut out: String, read program: Program, outcome: mettle_t
         let arm_label = if arm == 0usize { ok_label } else { err_label }
         let field = arm + 1usize
         append_format(mut out, f"{arm_label}:\n  %payload.{field} = getelementptr ")
-        append_data_type(mut out, program, DataType.Outcome(outcome))
+        append_data_type(mut out, program, program.types.find_outcome_data(outcome).or_panic())
         append_format(mut out, f", ptr %object, i32 0, i32 {field}\n")
         let payload = if arm == 0usize { ok } else { err }
-        if let DataType.Optional(inner) = payload { append_optional_drop(mut out, program, inner, field) }
+        if let present(inner) = program.types.optional_payload_of(payload) { append_optional_drop(mut out, program, inner, field) }
         else {
             out.push_str("  call void ")
             append_drop_address(mut out, program, payload, false)
@@ -93,11 +93,9 @@ fn append_tagged_root_drop(mut out: String, read program: Program, id: FunctionI
     append_tagged_drop_address(mut out, id, root)
     out.push_str("(ptr %object, ptr %live, i32 %unwinding) uwtable {\nentry:\n")
     out.push_str("  %active = load i1, ptr %live\n  br i1 %active, label %dispatch, label %done\ndispatch:\n  store i1 false, ptr %live\n")
-    match ty {
-        DataType.Optional(payload) => append_optional_drop(mut out, program, payload, 0usize),
-        DataType.Outcome(outcome) => append_outcome_drop(mut out, program, outcome),
-        _ => core.panic.panic("missing verified tagged owner")
-    }
+    if let present(payload) = program.types.optional_payload_of(ty) { append_optional_drop(mut out, program, payload, 0usize) }
+    else if let present(outcome) = program.types.outcome_of(ty) { append_outcome_drop(mut out, program, outcome) }
+    else { core.panic.panic("missing verified tagged owner") }
     out.push_str("done:\n  ret void\n}\n\n")
 }
 
@@ -107,7 +105,7 @@ pub parent fn append_root_drop(mut out: String, read program: Program, id: Funct
         return
     }
     out.push_str("  call void ")
-    if let DataType.Outcome(_) | DataType.Optional(_) = ty { append_tagged_drop_address(mut out, id, root) }
+    if program.types.outcome_of(ty).is_present() || program.types.optional_payload_of(ty).is_present() { append_tagged_drop_address(mut out, id, root) }
     else { append_drop_address(mut out, program, ty, true) }
     let mode = unwinding as u32
     append_format(mut out, f"(ptr %root{root}, ptr %live{root}, i32 {mode})\n")
@@ -116,7 +114,7 @@ pub parent fn append_root_drop(mut out: String, read program: Program, id: Funct
 pub parent fn append_cell_replace(mut out: String, read program: Program, id: ProductId): Unit {
     let owner = id.module_index
     let index = id.index
-    let optional = DataType.Optional(mettle_types.CopyPayload.Product(id))
+    let optional = program.types.find_optional_data(mettle_types.CopyPayload.Product(id)).or_panic()
     append_format(mut out, f"define internal void @mettle.cell.replace.{owner}.{index}(ptr %dst, ptr %src, ptr %live) uwtable {{\nentry:\n")
     out.push_str("  %ctx = alloca { ptr, ptr, ptr, i1 }\n  store ptr %dst, ptr %ctx\n")
     out.push_str("  %source = getelementptr { ptr, ptr, ptr, i1 }, ptr %ctx, i32 0, i32 1\n  store ptr %src, ptr %source\n")
@@ -155,7 +153,8 @@ pub parent fn append_owned_wrapper(mut out: String, read program: Program, id: F
     let index = id.index
     for root in 0usize..function.owned.len() {
         let ty = function.owned[root].value_type
-        if mettle_ir.is_owned(program, ty), let DataType.Outcome(_) | DataType.Optional(_) = ty {
+        if mettle_ir.is_owned(program, ty),
+            program.types.outcome_of(ty).is_present() || program.types.optional_payload_of(ty).is_present() {
             append_tagged_root_drop(mut out, program, id, root, ty)
         }
     }
@@ -221,11 +220,11 @@ pub parent fn append_product_drop(mut out: String, read program: Program, id: Pr
         if mettle_ir.is_owned(program, value) { fields.push((member, value)) }
     }
     for (field, child) in fields.as_slice() {
-        if let DataType.Outcome(outcome) = child {
+        if let present(outcome) = program.types.outcome_of(child) {
             append_format(mut out, f"define internal void @mettle.drop.product.field.{owner}.{index}.{field}(ptr %object, i32 %unwinding) uwtable {{\nentry:\n")
             append_outcome_drop(mut out, program, outcome)
             out.push_str("done:\n  ret void\n}\n\n")
-        } else if let DataType.Optional(payload) = child {
+        } else if let present(payload) = program.types.optional_payload_of(child) {
             append_format(mut out, f"define internal void @mettle.drop.product.field.{owner}.{index}.{field}(ptr %object, i32 %unwinding) uwtable {{\nentry:\n")
             append_optional_drop(mut out, program, payload, 0usize)
             out.push_str("done:\n  ret void\n}\n\n")
@@ -267,7 +266,7 @@ pub parent fn append_product_drop(mut out: String, read program: Program, id: Pr
             append_format(mut out, f"{field} = getelementptr ")
             append_product_type(mut out, id)
             append_format(mut out, f", ptr %object, i32 0, i32 {field}\n  call void ")
-            if let DataType.Outcome(_) | DataType.Optional(_) = child {
+            if program.types.outcome_of(child).is_present() || program.types.optional_payload_of(child).is_present() {
                 append_format(mut out, f"@mettle.drop.product.field.{owner}.{index}.{field}")
             } else { append_drop_address(mut out, program, child, false) }
             append_format(mut out, f"(ptr %field{field}, i32 %unwinding)\n")
@@ -289,11 +288,11 @@ pub parent fn append_enum_drop(mut out: String, read program: Program, id: EnumI
             let child = variant.types[offset]
             if !mettle_ir.is_owned(program, child) { continue }
             let field = variant.first + offset
-            if let DataType.Outcome(outcome) = child {
+            if let present(outcome) = program.types.outcome_of(child) {
                 append_format(mut out, f"define internal void @mettle.drop.enum.field.{owner}.{index}.{field}(ptr %object, i32 %unwinding) uwtable {{\nentry:\n")
                 append_outcome_drop(mut out, program, outcome)
                 out.push_str("done:\n  ret void\n}\n\n")
-            } else if let DataType.Optional(payload) = child {
+            } else if let present(payload) = program.types.optional_payload_of(child) {
                 append_format(mut out, f"define internal void @mettle.drop.enum.field.{owner}.{index}.{field}(ptr %object, i32 %unwinding) uwtable {{\nentry:\n")
                 append_optional_drop(mut out, program, payload, 0usize)
                 out.push_str("done:\n  ret void\n}\n\n")
@@ -345,7 +344,7 @@ pub parent fn append_enum_drop(mut out: String, read program: Program, id: EnumI
             append_variant_type(mut out, id, ordinal)
             append_format(mut out, f", ptr %object, i32 0, i32 {member}\n  call void ")
             let child = variant.types[offset]
-            if let DataType.Outcome(_) | DataType.Optional(_) = child {
+            if program.types.outcome_of(child).is_present() || program.types.optional_payload_of(child).is_present() {
                 append_format(mut out, f"@mettle.drop.enum.field.{owner}.{index}.{field}")
             } else { append_drop_address(mut out, program, child, false) }
             append_format(mut out, f"(ptr %field{field}, i32 %unwinding)\n")
@@ -407,13 +406,17 @@ fn collect_store_type_id(read program: Program, id: mettle_types.TypeId, mut see
 
 pub parent fn collect_store_drops(read program: Program, ty: DataType, mut seen: Set<u32>, mut list: List<mettle_types.TypeId>): Unit {
     if program.types.product_of(ty).is_present() || program.types.enumeration_of(ty).is_present() { return }
+    if let present(payload) = program.types.optional_payload_of(ty) {
+        if let mettle_types.CopyPayload.Store(id) = payload { collect_store_type_id(program, id, mut seen, mut list) }
+        return
+    }
+    if let present(outcome) = program.types.outcome_of(ty) {
+        collect_store_drops(program, program.types.effect_value_type(outcome.ok), mut seen, mut list)
+        collect_store_drops(program, program.types.effect_value_type(outcome.err), mut seen, mut list)
+        return
+    }
     match ty {
         DataType.Store(id) => collect_store_type_id(program, id, mut seen, mut list),
-        DataType.Optional(mettle_types.CopyPayload.Store(id)) => collect_store_type_id(program, id, mut seen, mut list),
-        DataType.Outcome(outcome) => {
-            collect_store_drops(program, program.types.effect_value_type(outcome.ok), mut seen, mut list)
-            collect_store_drops(program, program.types.effect_value_type(outcome.err), mut seen, mut list)
-        },
         _ => {}
     }
 }

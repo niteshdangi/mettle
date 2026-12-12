@@ -354,17 +354,17 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
             }
             let ValueType.Callable(contract) = res_vt else { throw unsupported(item.span) }
             let c_sig = read context.declarations[0usize].callables[contract]
-            let res_ty = if let present(o) = c_sig.outcome {
-                DataType.Outcome(o)
-            } else if let present(rt) = substitute(context.types.store, generic.result, actual_types.as_slice(), context.layouts) { rt }
-            else { DataType.from_scalar(c_sig.result) }
+            let (res_ty, spec_res_vt): (DataType?, ValueType?) = if let present(o) = c_sig.outcome {
+                (context.types.store.find_outcome_data(o), present(ValueType.Outcome(o)))
+            } else if let present(rt) = substitute(context.types.store, generic.result, actual_types.as_slice(), context.layouts) { (present(rt), none) }
+            else { (present(DataType.from_scalar(c_sig.result)), none) }
             let err_ty = if let present(abstract_err) = generic.error {
                 substitute(context.types.store, abstract_err, actual_types.as_slice(), context.layouts)
             } else if let present(ep) = c_sig.error {
                 present(context.types.store.copy_value_type(ep))
             } else { none }
             body.specializations.push(Specialization(id, declaration,
-                SpecializationArguments.Explicit(take actual_types, res_ty, err_ty, none), SpecializedEffect.Plain))
+                SpecializationArguments.Explicit(take actual_types, res_ty, err_ty, none, spec_res_vt), SpecializedEffect.Plain))
             let res = present(res_vt)
             body.record(id, Fact(res, none, none))
             return res

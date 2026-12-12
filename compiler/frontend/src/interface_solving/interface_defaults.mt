@@ -543,7 +543,7 @@ internal fn check_abstract_interface_defaults(read store: mettle_types.TypeStore
                     read bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Self" { continue }
                 let result = try signature_type(store, sources, declarations, layouts, module_mounts, libraries, owner, annotation, true, true)
                 if !result.is_scalar(Scalar.Bool) && !result.is_scalar(Scalar.Unit) {
-                    let DataType.Optional(mettle_types.CopyPayload.Enumeration(_)) = result else { throw unsupported(annotation.span) }
+                    let present(mettle_types.CopyPayload.Enumeration(_)) = store.optional_payload_of(result) else { throw unsupported(annotation.span) }
                 }
                 let present(body) = method.shape.body else { continue }
                 let block = node(parsed, body)
@@ -566,7 +566,7 @@ internal fn check_abstract_interface_defaults(read store: mettle_types.TypeStore
                 } else { value }
                 let returned = node(parsed, try table.abstract_read_call(index, bytes, parsed, method, call))
                 let ty = try signature_type(store, sources, declarations, layouts, module_mounts, libraries, owner, returned, true, true)
-                if matching, let DataType.Optional(mettle_types.CopyPayload.Enumeration(enumeration)) = ty {
+                if matching, let present(mettle_types.CopyPayload.Enumeration(enumeration)) = store.optional_payload_of(ty) {
                     try check_abstract_optional_default(sources, declarations, owner, enumeration, value)
                 } else if matching || !ty.is_scalar(Scalar.Bool) {
                     throw CheckError(CheckPhase.Type, value.span, "default body does not match the declared result type")

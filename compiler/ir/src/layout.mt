@@ -119,6 +119,11 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                     try verify_callable(program, id, root_item.span)
                 } else if let present(shape) = program.types.erased_of(field) {
                     if shape >= program.erased.len() { throw InvalidIr(Violation.Product, root_item.span) }
+                } else if program.types.array_of(field).is_present() {
+                } else if let present(payload) = program.types.optional_payload_of(field) {
+                    try verify_payload(program, payload, root_item.span, !root_item.copyable)
+                } else if let present(outcome) = program.types.outcome_of(field) {
+                    try verify_outcome(program, outcome, root_item.span)
                 } else { match field {
                     DataType.Store(id) => {
                         if !program.types.contains(id) { throw InvalidIr(Violation.Product, root_item.span) }
@@ -129,9 +134,7 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                             throw InvalidIr(Violation.Ownership, root_item.span)
                         }
                     },
-                    DataType.Array(_) | DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) => {},
-                    DataType.Optional(payload) => try verify_payload(program, payload, root_item.span, !root_item.copyable),
-                    DataType.Outcome(outcome) => try verify_outcome(program, outcome, root_item.span),
+                    DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) => {},
                     DataType.RegionProduct(target, _) => {
                         if nominal_product(program, target).is_none() { throw InvalidIr(Violation.Product, root_item.span) }
                     },
@@ -146,7 +149,7 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
 }
 
 fn layout_node(read program: Program, field: DataType): (usize, usize)? {
-    let payload = if let DataType.Optional(payload) = field { program.types.copy_value_type(payload) } else { field }
+    let payload = if let present(payload) = program.types.optional_payload_of(field) { program.types.copy_value_type(payload) } else { field }
     if let present(id) = program.types.product_of(payload) {
         return if id.module_index < program.modules.len() && id.index < program.modules[id.module_index].products.len() {
             present((id.module_index, id.index))
@@ -184,7 +187,7 @@ pub parent fn verify_value_storage(read program: Program, read layouts: List<Lis
         if layout.address_only || layout.object.tagged_optional().is_none() { throw InvalidIr(Violation.Product, span) }
         return
     }
-    if let DataType.Outcome(outcome) = value {
+    if let present(outcome) = program.types.outcome_of(value) {
         try verify_value_storage(program, layouts, program.types.effect_value_type(outcome.ok), span)
         try verify_value_storage(program, layouts, program.types.effect_value_type(outcome.err), span)
         return
@@ -198,13 +201,14 @@ pub parent fn verify_value_storage(read program: Program, read layouts: List<Lis
 
 fn field_object_layout(read program: Program, read layouts: List<List<LayoutFacts?>>,
     field: DataType, span: Span): (ObjectLayout, bool) throws InvalidIr {
-    if let DataType.Outcome(outcome) = field {
+    if let present(outcome) = program.types.outcome_of(field) {
         let (ok, ok_addr) = try field_object_layout(program, layouts, program.types.effect_value_type(outcome.ok), span)
         let (err, err_addr) = try field_object_layout(program, layouts, program.types.effect_value_type(outcome.err), span)
         let present(storage) = ok.tagged_outcome(err) else { throw InvalidIr(Violation.Product, span) }
         return (storage, ok_addr || err_addr)
     }
-    let payload = if let DataType.Optional(payload) = field { program.types.copy_value_type(payload) } else { field }
+    let opt_payload = program.types.optional_payload_of(field)
+    let payload = if let present(p) = opt_payload { program.types.copy_value_type(p) } else { field }
     var address_only = false
     let place_layout = if let present((pointee, _)) = program.types.place_of(payload) {
         let tail = if let Pointee.Product(id) = pointee { has_byte_tail(program, id) } else { false }
@@ -223,12 +227,11 @@ fn field_object_layout(read program: Program, read layouts: List<List<LayoutFact
         let present(layout) = layouts[owner][slot] else { throw InvalidIr(Violation.Product, span) }
         address_only = layout.address_only
         layout.object
+    } else if let present(array) = program.types.array_of(payload) {
+        let present(layout) = array.hosted_layout() else { throw InvalidIr(Violation.Product, span) }
+        address_only = true
+        layout
     } else { match payload {
-        DataType.Array(array) => {
-            let present(layout) = array.hosted_layout() else { throw InvalidIr(Violation.Product, span) }
-            address_only = true
-            layout
-        },
         DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) =>
             ObjectLayout(16u64, 8u64),
         DataType.Store(id) => {
@@ -253,7 +256,7 @@ fn field_object_layout(read program: Program, read layouts: List<List<LayoutFact
             layout.object
         },
     } }
-    let present(storage) = (if let DataType.Optional(_) = field { layout.tagged_optional() } else { present(layout) }) else {
+    let present(storage) = (if opt_payload.is_present() { layout.tagged_optional() } else { present(layout) }) else {
         throw InvalidIr(Violation.Product, span)
     }
     (storage, address_only)
@@ -307,10 +310,7 @@ pub parent fn verify_layouts(read program: Program): List<List<LayoutFacts?>> th
                                         if let present(layout) = layouts[child.module_index][child.index] {
                                             layout.plain_storage
                                         } else { false }
-                                    } else { match field {
-                                        DataType.Array(_) => true,
-                                        _ => false
-                                    } }
+                                    } else { program.types.array_of(field).is_present() }
                             }
                         }
                         layouts[module_index][index] = present(LayoutFacts(result.finish(), address_only, plain_storage))
@@ -319,7 +319,7 @@ pub parent fn verify_layouts(read program: Program): List<List<LayoutFacts?>> th
                         status[module_index][index] = 1u8
                         work.push((module_index, index, true))
                         for field in item.fields.as_slice() {
-                            if let DataType.Outcome(outcome) = field {
+                            if let present(outcome) = program.types.outcome_of(field) {
                                 if let present((child, field_slot)) = layout_node(program, program.types.effect_value_type(outcome.ok)) { work.push((child, field_slot, false)) }
                                 if let present((child, field_slot)) = layout_node(program, program.types.effect_value_type(outcome.err)) { work.push((child, field_slot, false)) }
                             } else if let present((child, field_slot)) = layout_node(program, field) { work.push((child, field_slot, false)) }
@@ -349,7 +349,7 @@ pub parent fn verify_layouts(read program: Program): List<List<LayoutFacts?>> th
                         work.push((module_index, index, true))
                         for variant in item.variants.as_slice() {
                             for field in variant.types.as_slice() {
-                                if let DataType.Outcome(outcome) = field {
+                                if let present(outcome) = program.types.outcome_of(field) {
                                     if let present((child, field_slot)) = layout_node(program, program.types.effect_value_type(outcome.ok)) { work.push((child, field_slot, false)) }
                                     if let present((child, field_slot)) = layout_node(program, program.types.effect_value_type(outcome.err)) { work.push((child, field_slot, false)) }
                                 } else if let present((child, field_slot)) = layout_node(program, field) { work.push((child, field_slot, false)) }

@@ -198,6 +198,15 @@ fn append_data_type(mut out: String, read types: mettle_types.TypeStore, ty: Dat
             } else if let present((id, access)) = types.optional_cell_of(ty) {
                 if let PointerAccess.Read = access { out.push_str("read cell ") } else { out.push_str("cell ") }
                 append_product_id(mut out, id)
+            } else if let present(arr) = types.array_of(ty) {
+                let elem = arr.element.spelling()
+                let count = arr.count
+                append_format(mut out, f"[{elem}; {count}]")
+            } else if let present(outcome) = types.outcome_of(ty) {
+                append_outcome_type(mut out, outcome)
+            } else if let present(payload) = types.optional_payload_of(ty) {
+                append_copy_payload(mut out, payload)
+                out.push('?')
             } else if let present(id) = types.product_of(ty) { append_product_id(mut out, id) } else if let present(id) = types.enumeration_of(ty) { append_enum_id(mut out, id) } else { match ty {
         DataType.RegionProduct(id, backing) => {
             append_product_id(mut out, id)
@@ -209,11 +218,6 @@ fn append_data_type(mut out: String, read types: mettle_types.TypeStore, ty: Dat
             append_product_id(mut out, id)
             out.push_str(" from ")
             append_backing(mut out, backing)
-        },
-        DataType.Array(arr) => {
-            let elem = arr.element.spelling()
-            let count = arr.count
-            append_format(mut out, f"[{elem}; {count}]")
         },
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => out.push_str("static [u8]"),
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => out.push_str("read [u8]"),
@@ -235,11 +239,6 @@ fn append_data_type(mut out: String, read types: mettle_types.TypeStore, ty: Dat
         DataType.Store(id) => {
             let index = id.index
             append_format(mut out, f"store#{index}")
-        },
-        DataType.Outcome(outcome) => append_outcome_type(mut out, outcome),
-        DataType.Optional(payload) => {
-            append_copy_payload(mut out, payload)
-            out.push('?')
         },
         DataType.Text(SliceBacking.Static) => out.push_str("static Text"),
         DataType.Text(SliceBacking.Anonymous) => out.push_str("read Text"),

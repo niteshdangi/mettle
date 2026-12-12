@@ -662,8 +662,8 @@ internal fn implement_typed_interface(read store: mettle_types.TypeStore, read s
             let res_ok = expected_result.is(result) ||
                 store.byte_slice_pointer_of(expected_result).is_present() ||
                 store.byte_slice_pointer_of(result).is_present() ||
-                (if let DataType.Optional(_) = expected_result, let DataType.Optional(_) = result { true } else { false }) ||
-                (if expected_result.is_scalar(Scalar.Unit), let DataType.Optional(_) = result { true } else { false }) ||
+                (if store.optional_payload_of(expected_result).is_present() && store.optional_payload_of(result).is_present() { true } else { false }) ||
+                (if expected_result.is_scalar(Scalar.Unit) && store.optional_payload_of(result).is_present() { true } else { false }) ||
                 (if let present(a) = store.enumeration_of(expected_result), let present(b) = store.enumeration_of(result) {
                     declarations[b.module_index].enumerations[b.index].application.is_present() ||
                     !declarations[a.module_index].enumerations[a.index].parameters.is_empty()
@@ -817,7 +817,7 @@ internal fn materialize_regional_witness(read sources: List<SourceModule>, mut d
     }
     for index in start..functions.len() {
         declarations[owner].parameter_owners.push(first_scope + index - start)
-        if let DataType.Optional(mettle_types.CopyPayload.ReadProduct(_)) = functions[index].result,
+        if let present(mettle_types.CopyPayload.ReadProduct(_)) = store.optional_payload_of(functions[index].result),
             functions[index].parameters.len() == 1usize, functions[index].parameters[0usize].is(store.place(Pointee.Product(product), PointerAccess.Mut)) {
             functions[index].result_source = present(0usize)
         }

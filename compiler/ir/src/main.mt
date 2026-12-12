@@ -52,22 +52,12 @@ extend ExtOp {
             DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) => (21u8, Scalar.U8, 0usize, 0usize),
             DataType.Text(SliceBacking.Static) => (47u8, Scalar.U8, 0usize, 0usize),
             DataType.MutableBytes(_) => (23u8, Scalar.U8, 0usize, 0usize),
-            DataType.Optional(CopyPayload.Scalar(s)) => (25u8, s, 0usize, 0usize),
-            DataType.Optional(CopyPayload.Product(p)) => (26u8, Scalar.Unit, p.module_index, p.index),
-            DataType.Optional(CopyPayload.ReadProduct(p)) => (27u8, Scalar.Unit, p.module_index, p.index),
-            DataType.Optional(CopyPayload.Enumeration(e)) => (28u8, Scalar.Unit, e.module_index, e.index),
-            DataType.Optional(CopyPayload.ReadEnumeration(e)) => (62u8, Scalar.Unit, e.module_index, e.index),
-            DataType.Optional(CopyPayload.Text) => (29u8, Scalar.Unit, 0usize, 0usize),
-            DataType.Optional(CopyPayload.Callable(id)) => (48u8, Scalar.Unit, 0usize, id),
             DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Callable(id)), _) => (49u8, Scalar.Unit, 0usize, id),
             DataType.Store(id) => (82u8, Scalar.Unit, 0usize, id.index as usize),
-            DataType.Optional(CopyPayload.Erased(shape)) => (78u8, Scalar.Unit, 0usize, shape),
             DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Erased(shape)), _) => (79u8, Scalar.Unit, 0usize, shape),
-            DataType.Optional(CopyPayload.Store(id)) => (87u8, Scalar.Unit, 0usize, id.index as usize),
             DataType.TrackedSlice(SliceElement.Store(id), _) => (88u8, Scalar.Unit, 0usize, id.index as usize),
             DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Store(id)), _) => (89u8, Scalar.Unit, 0usize, id.index as usize),
             DataType.RegionProduct(p, _) => (30u8, Scalar.Unit, p.module_index, p.index),
-            DataType.Array(a) => (38u8, a.element, a.count, 0usize),
             DataType.ExclusiveByteDescriptor(p, _) => (45u8, Scalar.U8, p.module_index, p.index),
             _ => (0u8, Scalar.U8, 0usize, 0usize)
         }
@@ -83,29 +73,19 @@ extend ExtOp {
             21u8 => DataType.Text(SliceBacking.Anonymous),
             23u8 => DataType.MutableBytes(SliceBacking.Anonymous),
             24u8 => DataType.TrackedSlice(SliceElement.Text, SliceBacking.Anonymous),
-            25u8 => DataType.Optional(CopyPayload.Scalar(self.scalar)),
-            26u8 => DataType.Optional(CopyPayload.Product(ProductId(self.mod_idx, self.type_idx))),
-            27u8 => DataType.Optional(CopyPayload.ReadProduct(ProductId(self.mod_idx, self.type_idx))),
-            28u8 => DataType.Optional(CopyPayload.Enumeration(EnumId(self.mod_idx, self.type_idx))),
-            29u8 => DataType.Optional(CopyPayload.Text),
             30u8 => DataType.RegionProduct(ProductId(self.mod_idx, self.type_idx), SliceBacking.Anonymous),
             33u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Scalar(self.scalar)), SliceBacking.Anonymous),
             34u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Product(ProductId(self.mod_idx, self.type_idx))), SliceBacking.Anonymous),
             35u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.ReadProduct(ProductId(self.mod_idx, self.type_idx))), SliceBacking.Anonymous),
             36u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Enumeration(EnumId(self.mod_idx, self.type_idx))), SliceBacking.Anonymous),
-            62u8 => DataType.Optional(CopyPayload.ReadEnumeration(EnumId(self.mod_idx, self.type_idx))),
             63u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.ReadEnumeration(EnumId(self.mod_idx, self.type_idx))), SliceBacking.Anonymous),
             37u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Text), SliceBacking.Anonymous),
-            38u8 => DataType.Array(ScalarArray(self.scalar, self.mod_idx)),
             45u8 => DataType.ExclusiveByteDescriptor(ProductId(self.mod_idx, self.type_idx), SliceBacking.Anonymous),
             46u8 => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
             47u8 => DataType.Text(SliceBacking.Static),
-            48u8 => DataType.Optional(CopyPayload.Callable(self.type_idx)),
             49u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Callable(self.type_idx)), SliceBacking.Anonymous),
-            78u8 => DataType.Optional(CopyPayload.Erased(self.type_idx)),
             79u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Erased(self.type_idx)), SliceBacking.Anonymous),
             82u8 => DataType.Store(mettle_types.TypeId(self.type_idx as u32)),
-            87u8 => DataType.Optional(CopyPayload.Store(mettle_types.TypeId(self.type_idx as u32))),
             88u8 => DataType.TrackedSlice(SliceElement.Store(mettle_types.TypeId(self.type_idx as u32)), SliceBacking.Anonymous),
             89u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Store(mettle_types.TypeId(self.type_idx as u32))), SliceBacking.Anonymous),
             _ => DataType.from_scalar(Scalar.Unit)
@@ -317,11 +297,11 @@ pub fn is_owned(read program: Program, value: DataType): bool {
     if let present(id) = program.types.enumeration_of(value) {
         return if let present(item) = enumeration(program, id) { !item.copyable } else { false }
     }
-    if let DataType.Store(id) = value { return program.types.contains(id) && program.types.needs_drop(id) }
-    if let DataType.Optional(payload) = value { return is_owned(program, program.types.copy_value_type(payload)) }
-    if let DataType.Outcome(outcome) = value {
+    if let present(payload) = program.types.optional_payload_of(value) { return is_owned(program, program.types.copy_value_type(payload)) }
+    if let present(outcome) = program.types.outcome_of(value) {
         return is_owned(program, program.types.effect_value_type(outcome.ok)) || is_owned(program, program.types.effect_value_type(outcome.err))
     }
+    if let DataType.Store(id) = value { return program.types.contains(id) && program.types.needs_drop(id) }
     false
 }
 

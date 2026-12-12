@@ -44,28 +44,31 @@ fn child(read parsed: Parsed, parent: SyntaxNode, index: usize): NodeId {
 
 copy type Value { slot: usize; value_type: DataType; root: usize? }
 
-fn owns_value(read checked: List<CheckedModule>, ty: DataType): bool {
-    if let present(id) = checked[0usize].types.product_of(ty) {
+fn owns_value(read checked: List<CheckedModule>, read types: mettle_types.TypeStore, ty: DataType): bool {
+    if let present(id) = types.product_of(ty) {
         let p = read checked[id.module_index].products[id.index]
         return !p.copyable && !(p.layout.is_none() && p.fields.len() == 1usize)
     }
-    if checked[0usize].types.enumeration_of(ty).is_present() {
-        let id = checked[0usize].types.enumeration_of(ty).or_panic()
+    if let present(id) = types.enumeration_of(ty) {
         return !checked[id.module_index].enumerations[id.index].copyable
     }
-    if checked[0usize].types.callable_of(ty).is_present() || checked[0usize].types.erased_of(ty).is_present() ||
-        checked[0usize].types.read_byte_product_of(ty).is_present() || checked[0usize].types.optional_cell_of(ty).is_present() ||
-        checked[0usize].types.is_raw_byte_pointer(ty) {
+    if types.callable_of(ty).is_present() || types.erased_of(ty).is_present() ||
+        types.read_byte_product_of(ty).is_present() || types.optional_cell_of(ty).is_present() ||
+        types.is_raw_byte_pointer(ty) || types.array_of(ty).is_present() {
         return false
+    }
+    if let present(payload) = types.optional_payload_of(ty) {
+        return owns_value(checked, types, types.copy_value_type(payload))
+    }
+    if let present(outcome) = types.outcome_of(ty) {
+        return owns_value(checked, types, types.effect_value_type(outcome.ok)) || owns_value(checked, types, types.effect_value_type(outcome.err))
     }
     match ty {
         DataType.RegionProduct(id, _) => {
             let p = read checked[id.module_index].products[id.index]
             !p.copyable && !(p.layout.is_none() && p.fields.len() == 1usize)
         },
-        DataType.Optional(payload) => owns_value(checked, checked[0usize].types.copy_value_type(payload)),
-        DataType.Outcome(outcome) => owns_value(checked, checked[0usize].types.effect_value_type(outcome.ok)) || owns_value(checked, checked[0usize].types.effect_value_type(outcome.err)),
-        DataType.Store(id) => !checked.is_empty() && checked[0usize].types.contains(id) && checked[0usize].types.needs_drop(id),
+        DataType.Store(id) => !checked.is_empty() && types.contains(id) && types.needs_drop(id),
         _ => false
     }
 }
@@ -104,7 +107,7 @@ internal fn store_backing_array(size: u64, align: u64): ScalarArray {
 internal fn emit_zero_array_place<region r>(mut builder: Builder<region r>, arr: ScalarArray, span: Span): Value throws LoweringError {
     builder.emit(Operation.Integer(arr.element, 0u128), arr.element, span)
     let zero = try builder.pop_value(span)
-    let arr_ty = DataType.Array(arr)
+    let arr_ty = builder.types.array_data(arr)
     builder.emit_value(Operation.RepeatArray(arr, zero.slot), arr_ty, span)
     let rep = try builder.pop_value(span)
     builder.emit_value(Operation.LocalStorage(arr_ty, rep.slot), builder.types.place(Pointee.Array(arr), PointerAccess.Mut), span)
@@ -113,8 +116,8 @@ internal fn emit_zero_array_place<region r>(mut builder: Builder<region r>, arr:
 
 internal fn spill_store_value<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, value: Value, span: Span): (Value, u64) throws LoweringError {
     let DataType.Store(id) = value.value_type else { throw LoweringError.Inconsistent(span) }
-    if checked.is_empty() || !checked[0usize].types.contains(id) { throw LoweringError.Inconsistent(span) }
-    let present(lay) = mettle_types.store.layout.object_layout(checked[0usize].types, id) else { throw LoweringError.Unsupported(span) }
+    if checked.is_empty() || !builder.types.contains(id) { throw LoweringError.Inconsistent(span) }
+    let present(lay) = mettle_types.store.layout.object_layout(builder.types, id) else { throw LoweringError.Unsupported(span) }
     let arr = store_backing_array(lay.size, lay.alignment)
     let place = try emit_zero_array_place(mut builder, arr, span)
     if lay.size > 0u64 {
@@ -125,14 +128,16 @@ internal fn spill_store_value<region r>(mut builder: Builder<region r>, read che
 }
 
 internal fn address_value<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, value: Value, span: Span): Value throws LoweringError {
-    if checked[0usize].types.product_of(value.value_type).is_none() && checked[0usize].types.enumeration_of(value.value_type).is_none() &&
-        checked[0usize].types.byte_slice_pointer_of(value.value_type).is_none() && checked[0usize].types.read_atomic_of(value.value_type).is_none() &&
-        !checked[0usize].types.is_ordering(value.value_type) && checked[0usize].types.callable_of(value.value_type).is_none() &&
-        checked[0usize].types.erased_of(value.value_type).is_none() && checked[0usize].types.read_byte_product_of(value.value_type).is_none() &&
-        checked[0usize].types.optional_cell_of(value.value_type).is_none() && !checked[0usize].types.is_raw_byte_pointer(value.value_type),
+    if builder.types.product_of(value.value_type).is_none() && builder.types.enumeration_of(value.value_type).is_none() &&
+        builder.types.byte_slice_pointer_of(value.value_type).is_none() && builder.types.read_atomic_of(value.value_type).is_none() &&
+        !builder.types.is_ordering(value.value_type) && builder.types.callable_of(value.value_type).is_none() &&
+        builder.types.erased_of(value.value_type).is_none() && builder.types.read_byte_product_of(value.value_type).is_none() &&
+        builder.types.optional_cell_of(value.value_type).is_none() && !builder.types.is_raw_byte_pointer(value.value_type) &&
+        builder.types.array_of(value.value_type).is_none() && builder.types.optional_payload_of(value.value_type).is_none() &&
+        builder.types.outcome_of(value.value_type).is_none(),
         let DataType.Store(id) = value.value_type {
         let (place, _) = try spill_store_value(mut builder, checked, value, span)
-        let ptr_ty = checked[0usize].types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Store(id)))
+        let ptr_ty = builder.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Store(id)))
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, ptr_ty, place.slot)), ptr_ty, span)
         return try builder.pop_value(span)
     }
@@ -166,14 +171,14 @@ fn branch_view(read types: mettle_types.TypeStore, read parsed: Parsed, read exp
     }
 }
 
-fn value_type(read types: mettle_types.TypeStore, fact: Expression): DataType? {
+fn value_type(mut types: mettle_types.TypeStore, fact: Expression): DataType? {
     if fact.view.is_present() { fact.view }
     else if let present(id) = fact.product { present(types.product_data(id)) }
     else if let present(id) = fact.enumeration { present(types.enumeration_data(id)) }
     else if let present(callable) = fact.callable { present(types.callable_data(callable)) }
     else if let present(pointer) = fact.pointer { present(types.thin_pointer(pointer)) }
-    else if let present(outcome) = fact.outcome { present(DataType.Outcome(outcome)) }
-    else if let present(payload) = fact.optional { present(DataType.Optional(payload)) }
+    else if let present(outcome) = fact.outcome { present(types.outcome_data(outcome)) }
+    else if let present(payload) = fact.optional { present(types.optional_data(payload)) }
     else if let present(scalar) = fact.scalar { present(DataType.from_scalar(scalar)) }
     else { none }
 }
@@ -260,8 +265,8 @@ type Builder<region r> {
     // live flags make drops of roots that are not initialized no-ops.
     failure_cleanup: usize?
     failure_error: DataType
-    // The compilation's TypeStore, read-only while lowering.
-    types: read mettle_types.TypeStore from r
+    // The compilation's TypeStore, mutable while lowering.
+    types: mut mettle_types.TypeStore from r
 }
 
 extend<region r> Builder<region r> {
@@ -454,7 +459,8 @@ extend<region r> Builder<region r> {
                 let present(ok_payload) = self.types.effect_payload(body_result) else { throw LoweringError.Inconsistent(span) }
                 let present(err_payload) = self.types.effect_payload(err_ty) else { throw LoweringError.Inconsistent(span) }
                 let outcome = OutcomeType(ok_payload, err_payload)
-                self.emit_value(Operation.ConstructOutcome(outcome, raised, output.slot), DataType.Outcome(outcome), span)
+                let outcome_ty = self.types.outcome_data(outcome)
+                self.emit_value(Operation.ConstructOutcome(outcome, raised, output.slot), outcome_ty, span)
                 (try self.pop_value(span)).slot
             } else { output.slot }
             self.emit_value(Operation.ConstructVariant(poll_enum, 0usize, alloc.vec.from_array([payload_slot])),
@@ -495,7 +501,7 @@ extend<region r> Builder<region r> {
                     throw LoweringError.Unsupported(span)
                 } else {
                     match value.value_type {
-                        DataType.Store(_) | DataType.Optional(_) | DataType.Outcome(_) => value.value_type,
+                        DataType.Store(_) => value.value_type,
                         _ => { throw LoweringError.Unsupported(span) }
                     }
                 }
@@ -510,7 +516,7 @@ extend<region r> Builder<region r> {
             return
         }
         let present(root) = value.root else { throw LoweringError.Inconsistent(span) }
-        let DataType.Optional(CopyPayload.Product(payload)) = value.value_type else { throw LoweringError.Inconsistent(span) }
+        let present(CopyPayload.Product(payload)) = self.types.optional_payload_of(value.value_type) else { throw LoweringError.Inconsistent(span) }
         self.emit_value(Operation.BorrowOwned(root, false), value.value_type, span)
         let address = try self.pop_value(span)
         let view = self.types.optional_cell(payload, PointerAccess.Mut)
@@ -794,7 +800,7 @@ fn eval_simple_index<region r>(mut builder: Builder<region r>, read source: Sour
         let lhs = try eval_simple_index(mut builder, source, parsed, checked, expressions, signature, child(parsed, idx_node, 0usize))
         let rhs = try eval_simple_index(mut builder, source, parsed, checked, expressions, signature, child(parsed, idx_node, 1usize))
         let op = try operator(source, idx_node)
-        let operation = try binary(checked[0usize].types, op, lhs, rhs, span)
+        let operation = try binary(builder.types, op, lhs, rhs, span)
         let sc = try lhs.scalar(span)
         builder.emit(take operation, sc, span)
         return try builder.pop_value(span)
@@ -846,13 +852,13 @@ fn eval_simple_index<region r>(mut builder: Builder<region r>, read source: Sour
     throw LoweringError.Inconsistent(span)
 }
 
-fn type_name_bytes(read checked: List<CheckedModule>, identity: TypeIdentity): List<u8> {
+fn type_name_bytes(read checked: List<CheckedModule>, read types: mettle_types.TypeStore, identity: TypeIdentity): List<u8> {
     let pointee = match identity {
         TypeIdentity.Text => { return b"Text".to_vec() },
         TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { return b"any".to_vec() },
         TypeIdentity.Store(id) => {
-            if !checked.is_empty() && checked[0usize].types.contains(id) {
-                return checked[0usize].types.name(id).as_slice().to_vec()
+            if !checked.is_empty() && types.contains(id) {
+                return types.name(id).as_slice().to_vec()
             }
             return b"store".to_vec()
         },
@@ -863,13 +869,13 @@ fn type_name_bytes(read checked: List<CheckedModule>, identity: TypeIdentity): L
         Pointee.Product(id) => checked[id.module_index].products[id.index].name.as_slice().to_vec(),
         Pointee.Enumeration(id) => checked[id.module_index].enumerations[id.index].name.as_slice().to_vec(),
         Pointee.Store(id) => {
-            if !checked.is_empty() && checked[0usize].types.contains(id) {
-                checked[0usize].types.name(id).as_slice().to_vec()
+            if !checked.is_empty() && types.contains(id) {
+                types.name(id).as_slice().to_vec()
             } else { b"store".to_vec() }
         },
         Pointee.Optional(CopyPayload.Store(id)) => {
-            if !checked.is_empty() && checked[0usize].types.contains(id) {
-                var name = checked[0usize].types.name(id).as_slice().to_vec()
+            if !checked.is_empty() && types.contains(id) {
+                var name = types.name(id).as_slice().to_vec()
                 name.push(b'?')
                 take name
             } else { b"Optional".to_vec() }
@@ -968,13 +974,13 @@ fn find_local_slot_in_subtree<region r>(read source: SourceFile, read parsed: Pa
     none
 }
 
-fn find_local_type_in_subtree(read types: mettle_types.TypeStore, read parsed: Parsed, read expressions: BodyFacts, root: NodeId, slot: usize): DataType? {
+fn find_local_type_in_subtree(mut types: mettle_types.TypeStore, read parsed: Parsed, read expressions: BodyFacts, root: NodeId, slot: usize): DataType? {
     var stack = alloc.vec.from_array([root])
     while let present(nid) = stack.pop() {
         if let present(f) = expressions.expression(nid) {
             match f.binding {
                 present(Binding.Local(s)) | present(Binding.TakeLocal(s)) | present(Binding.TakeOwned(false, s)) => {
-                    if s == slot, let present(vt) = value_type(types, f) { return present(vt) }
+                    if s == slot, let present(vt) = value_type(mut types, f) { return present(vt) }
                 },
                 _ => {}
             }
@@ -988,18 +994,18 @@ fn find_local_type_in_subtree(read types: mettle_types.TypeStore, read parsed: P
     none
 }
 
-fn find_iterator_next(read sources: List<SourceModule>, read checked: List<CheckedModule>, iter_id: ProductId): (FunctionId, mettle_types.CopyPayload)? {
+fn find_iterator_next(read sources: List<SourceModule>, read checked: List<CheckedModule>, read types: mettle_types.TypeStore, iter_id: ProductId): (FunctionId, mettle_types.CopyPayload)? {
     let mod_idx = iter_id.module_index
     let src = source_file(sources, mod_idx)
     let fns = read checked[mod_idx].functions
     let bodies = read checked[mod_idx].bodies
-    let target_param = checked[0usize].types.place(Pointee.Product(iter_id), PointerAccess.Mut)
+    let target_param = types.place(Pointee.Product(iter_id), PointerAccess.Mut)
     for fi in 0usize..fns.len() {
         if bodies[fi].expression_count() == 0usize { continue }
         let f = read fns[fi]
         if f.parameters.len() != 1usize || f.error.is_present() { continue }
         if !f.parameters[0usize].is(target_param) { continue }
-        let DataType.Optional(payload) = f.result else { continue }
+        let present(payload) = types.optional_payload_of(f.result) else { continue }
         let decl = src.syntax.nodes[f.declaration.index as usize]
         for ci in decl.children.begin..decl.children.end {
             let ch = src.syntax.nodes[src.syntax.children[ci as usize].index as usize]
@@ -1024,13 +1030,13 @@ fn find_product_by_name(read checked: List<CheckedModule>, read target_name: [u8
 }
 
 fn emit_zero_value<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, ty: DataType, span: Span): Value throws LoweringError {
-    if let present(pointer) = checked[0usize].types.pointer_of(ty) { builder.emit_value(Operation.NullPointer(pointer), ty, span); try builder.pop_value(span) } else if let present(scalar) = ty.scalar() {
+    if let present(pointer) = builder.types.pointer_of(ty) { builder.emit_value(Operation.NullPointer(pointer), ty, span); try builder.pop_value(span) } else if let present(scalar) = ty.scalar() {
         if scalar.is(Scalar.Unit) { builder.emit(Operation.Unit, Scalar.Unit, span) }
         else if scalar.is(Scalar.Bool) { builder.emit(Operation.Boolean(false), Scalar.Bool, span) }
         else if scalar.is_float() { builder.emit(Operation.Float(scalar, 0u64), scalar, span) }
         else { builder.emit(Operation.Integer(scalar, 0u128), scalar, span) }
         try builder.pop_value(span)
-    } else if let present(id) = checked[0usize].types.enumeration_of(ty) {
+    } else if let present(id) = builder.types.enumeration_of(ty) {
         let enum_def = read checked[id.module_index].enumerations[id.index]
         if !enum_def.has_payloads {
             let first_tag = if enum_def.variants.is_empty() { 0u128 } else { enum_def.variants[0usize].discriminant_bits }
@@ -1045,38 +1051,45 @@ fn emit_zero_value<region r>(mut builder: Builder<region r>, read checked: List<
             builder.emit_value(Operation.ConstructVariant(id, 0usize, take vargs), ty, span)
         }
         try builder.pop_value(span)
-    } else if let present(id) = checked[0usize].types.product_of(ty) {
+    } else if let present(id) = builder.types.product_of(ty) {
         let fields = read checked[id.module_index].products[id.index].fields
         var args = with_capacity<usize>(fields.len())
         for field in fields.as_slice() {
-            let ft = try field_data_type(checked[0usize].types, field.field_type, span)
+            let ft = try field_data_type(mut builder.types, field.field_type, span)
             let v = try emit_zero_value(mut builder, checked, ft, span)
             args.push(v.slot)
         }
         builder.emit_value(Operation.Construct(id, take args), ty, span)
         try builder.pop_value(span)
-    } else if let present(access) = checked[0usize].types.byte_slice_pointer_of(ty) {
+    } else if let present(access) = builder.types.byte_slice_pointer_of(ty) {
         builder.emit_value(Operation.StaticView(List<u8>(), false), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static), span)
         let sv = try builder.pop_value(span)
         builder.emit_value(Operation.ByteSliceToRaw(access, sv.slot), ty, span)
         try builder.pop_value(span)
-    } else if checked[0usize].types.callable_of(ty).is_present() {
+    } else if builder.types.callable_of(ty).is_present() {
         let ptr_ty = mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8))
-        builder.emit_value(Operation.NullPointer(ptr_ty), checked[0usize].types.thin_pointer(ptr_ty), span)
+        let ptr_dt = builder.types.thin_pointer(ptr_ty)
+        builder.emit_value(Operation.NullPointer(ptr_ty), ptr_dt, span)
         let np = try builder.pop_value(span)
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, ty, np.slot)), ty, span)
         try builder.pop_value(span)
-    } else if checked[0usize].types.read_atomic_of(ty).is_present() || checked[0usize].types.is_ordering(ty) ||
-        checked[0usize].types.erased_of(ty).is_present() || checked[0usize].types.read_byte_product_of(ty).is_present() ||
-        checked[0usize].types.optional_cell_of(ty).is_present() || checked[0usize].types.is_raw_byte_pointer(ty) {
+    } else if builder.types.read_atomic_of(ty).is_present() || builder.types.is_ordering(ty) ||
+        builder.types.erased_of(ty).is_present() || builder.types.read_byte_product_of(ty).is_present() ||
+        builder.types.optional_cell_of(ty).is_present() || builder.types.is_raw_byte_pointer(ty) {
         throw LoweringError.Unsupported(span)
+    } else if let present(payload) = builder.types.optional_payload_of(ty) {
+        builder.emit_value(Operation.ConstructOptional(payload, none), ty, span)
+        try builder.pop_value(span)
+    } else if let present(arr) = builder.types.array_of(ty) {
+        let elem = try emit_zero_value(mut builder, checked, DataType.from_scalar(arr.element), span)
+        builder.emit_value(Operation.RepeatArray(arr, elem.slot), ty, span)
+        try builder.pop_value(span)
+    } else if let present(outcome) = builder.types.outcome_of(ty) {
+        let ok_ty = builder.types.effect_value_type(outcome.ok)
+        let ok_v = try emit_zero_value(mut builder, checked, ok_ty, span)
+        builder.emit_value(Operation.ConstructOutcome(outcome, false, ok_v.slot), ty, span)
+        try builder.pop_value(span)
     } else { match ty {
-        DataType.Optional(payload) => { builder.emit_value(Operation.ConstructOptional(payload, none), ty, span); try builder.pop_value(span) },
-        DataType.Array(arr) => {
-            let elem = try emit_zero_value(mut builder, checked, DataType.from_scalar(arr.element), span)
-            builder.emit_value(Operation.RepeatArray(arr, elem.slot), ty, span)
-            try builder.pop_value(span)
-        },
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => {
             builder.emit_value(Operation.StaticView(List<u8>(), false), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static), span)
             try builder.pop_value(span)
@@ -1085,14 +1098,10 @@ fn emit_zero_value<region r>(mut builder: Builder<region r>, read checked: List<
             builder.emit_value(Operation.StaticView(List<u8>(), true), DataType.Text(SliceBacking.Static), span)
             try builder.pop_value(span)
         },
-        DataType.Outcome(outcome) => {
-            let ok_v = try emit_zero_value(mut builder, checked, checked[0usize].types.effect_value_type(outcome.ok), span)
-            builder.emit_value(Operation.ConstructOutcome(outcome, false, ok_v.slot), ty, span)
-            try builder.pop_value(span)
-        },
         DataType.TrackedSlice(_, _) => {
             let null_pt = mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8))
-            builder.emit_value(Operation.NullPointer(null_pt), checked[0usize].types.thin_pointer(null_pt), span)
+            let null_dt = builder.types.thin_pointer(null_pt)
+            builder.emit_value(Operation.NullPointer(null_pt), null_dt, span)
             let p = try builder.pop_value(span)
             builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
             let z = try builder.pop_value(span)
@@ -1103,7 +1112,7 @@ fn emit_zero_value<region r>(mut builder: Builder<region r>, read checked: List<
             let fields = read checked[id.module_index].products[id.index].fields
             var args = with_capacity<usize>(fields.len())
             for field in fields.as_slice() {
-                let ft = try field_data_type(checked[0usize].types, field.field_type, span)
+                let ft = try field_data_type(mut builder.types, field.field_type, span)
                 let v = try emit_zero_value(mut builder, checked, ft, span)
                 args.push(v.slot)
             }
@@ -1111,30 +1120,31 @@ fn emit_zero_value<region r>(mut builder: Builder<region r>, read checked: List<
             try builder.pop_value(span)
         },
         DataType.Store(id) => {
-            if checked.is_empty() || !checked[0usize].types.contains(id) { throw LoweringError.Inconsistent(span) }
-            let store = read checked[0usize].types
+            if checked.is_empty() || !builder.types.contains(id) { throw LoweringError.Inconsistent(span) }
             if let present(sc) = store_builtin_scalar(id) {
                 let zv = try emit_zero_value(mut builder, checked, DataType.from_scalar(sc), span)
                 builder.emit_value(Operation.Ext(ExtOp.make(3u8, ty, zv.slot)), ty, span)
                 return try builder.pop_value(span)
             }
-            if store.is_pointer(id) || store.is_callable_entry(id) {
+            if builder.types.is_pointer(id) || builder.types.is_callable_entry(id) {
                 let ptr_ty = mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8))
-                builder.emit_value(Operation.NullPointer(ptr_ty), checked[0usize].types.thin_pointer(ptr_ty), span)
+                let ptr_dt = builder.types.thin_pointer(ptr_ty)
+                builder.emit_value(Operation.NullPointer(ptr_ty), ptr_dt, span)
                 let np = try builder.pop_value(span)
                 builder.emit_value(Operation.Ext(ExtOp.make(3u8, ty, np.slot)), ty, span)
                 return try builder.pop_value(span)
             }
-            if store.is_slice(id) {
+            if builder.types.is_slice(id) {
                 let null_pt = mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8))
-                builder.emit_value(Operation.NullPointer(null_pt), checked[0usize].types.thin_pointer(null_pt), span)
+                let null_dt = builder.types.thin_pointer(null_pt)
+                builder.emit_value(Operation.NullPointer(null_pt), null_dt, span)
                 let p = try builder.pop_value(span)
                 builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
                 let z = try builder.pop_value(span)
                 builder.emit_value(Operation.Ext(ExtOp.make(8u8, ty, p.slot, z.slot)), ty, span)
                 return try builder.pop_value(span)
             }
-            let present(lay) = mettle_types.store.layout.object_layout(store, id) else { throw LoweringError.Unsupported(span) }
+            let present(lay) = mettle_types.store.layout.object_layout(builder.types, id) else { throw LoweringError.Unsupported(span) }
             if lay.size == 0u64 {
                 builder.emit(Operation.Unit, Scalar.Unit, span)
                 let u = try builder.pop_value(span)
@@ -1152,11 +1162,11 @@ fn emit_zero_value<region r>(mut builder: Builder<region r>, read checked: List<
 
 fn lower_unwrap_outcome<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, at: Span): Unit throws LoweringError {
     let input = try builder.pop_value(at)
-    let DataType.Outcome(outcome) = input.value_type else { throw LoweringError.Inconsistent(at) }
-    let ok_ty = checked[0usize].types.effect_value_type(outcome.ok)
-    let err_ty = checked[0usize].types.effect_value_type(outcome.err)
-    let ok_owned = owns_value(checked, ok_ty)
-    let err_owned = owns_value(checked, err_ty)
+    let present(outcome) = builder.types.outcome_of(input.value_type) else { throw LoweringError.Inconsistent(at) }
+    let ok_ty = builder.types.effect_value_type(outcome.ok)
+    let err_ty = builder.types.effect_value_type(outcome.err)
+    let ok_owned = owns_value(checked, builder.types, ok_ty)
+    let err_owned = owns_value(checked, builder.types, err_ty)
     let ok_root = if ok_owned { builder.new_root(ok_ty).root } else { none }
     let err_root = if err_owned { builder.new_root(err_ty).root } else { none }
     let ok_block = builder.continuation(if ok_owned { none } else { present(ok_ty) }, at)
@@ -1186,15 +1196,16 @@ fn lower_to_vec<region r>(mut builder: Builder<region r>, read parsed: Parsed, r
         present(Binding.ClonedToVec(_, clone, recv)) => (recv, present(clone)),
         _ => { throw LoweringError.Inconsistent(span) }
     }
-    let present(list_id) = checked[0usize].types.product_or_place_opt(value_type(checked[0usize].types, fact)) else {
+    let fact_vt = value_type(mut builder.types, fact)
+    let present(list_id) = builder.types.product_or_place_opt(fact_vt) else {
         throw LoweringError.Inconsistent(span)
     }
-    let list_ty = checked[0usize].types.product_data(list_id)
+    let list_ty = builder.types.product_data(list_id)
     let list_fields = read checked[list_id.module_index].products[list_id.index].fields
     var ctor_args = with_capacity<usize>(list_fields.len())
     for fi in 0usize..list_fields.len() {
-        let ft = try field_data_type(checked[0usize].types, list_fields[fi].field_type, span)
-        if fi == 0usize, let present(_) = checked[0usize].types.pointer_of(ft) {
+        let ft = try field_data_type(mut builder.types, list_fields[fi].field_type, span)
+        if fi == 0usize, let present(_) = builder.types.pointer_of(ft) {
             builder.emit(Operation.Integer(Scalar.Usize, 8u128), Scalar.Usize, span)
             let align_v = try builder.pop_value(span)
             builder.emit_value(Operation.Ext(ExtOp.make(0u8, ft, align_v.slot)), ft, span)
@@ -1217,7 +1228,7 @@ fn lower_to_vec<region r>(mut builder: Builder<region r>, read parsed: Parsed, r
         let present(list_root) = list_root_val.root else { throw LoweringError.Inconsistent(span) }
         for elem in elems.as_slice() {
             let ev = try builder.take_value(elem, span)
-            builder.emit_value(Operation.BorrowOwned(list_root, true), checked[0usize].types.place(Pointee.Product(list_id), PointerAccess.Mut), span)
+            builder.emit_value(Operation.BorrowOwned(list_root, true), builder.types.place(Pointee.Product(list_id), PointerAccess.Mut), span)
             let place = try builder.pop_value(span)
             builder.emit_value(Operation.Call(FunctionId(push_fn.module_index, push_fn.index), alloc.vec.from_array([place.slot, ev.slot])), DataType.from_scalar(Scalar.Unit), span)
             let _ = try builder.pop_value(span)
@@ -1258,20 +1269,20 @@ fn lower_to_vec<region r>(mut builder: Builder<region r>, read parsed: Parsed, r
     let b_idx = builder.values[base_vals]
     let b_len = builder.values[base_vals + 1usize]
     let b_slice = builder.values[base_vals + 2usize]
-    let present(elem_ty) = checked[0usize].types.slice_element_of(b_slice.value_type) else { throw LoweringError.Inconsistent(span) }
+    let present(elem_ty) = builder.types.slice_element_of(b_slice.value_type) else { throw LoweringError.Inconsistent(span) }
     let elem = if let present(clone) = clone_fn {
         // Owned elements: borrow each in place and push its clone.
-        let present(elem_id) = checked[0usize].types.product_of(checked[0usize].types.stored_type(elem_ty).or(elem_ty)) else { throw LoweringError.Inconsistent(span) }
-        let place_ty = checked[0usize].types.place(Pointee.Product(elem_id), PointerAccess.Read)
+        let present(elem_id) = builder.types.product_of(builder.types.stored_type(elem_ty).or(elem_ty)) else { throw LoweringError.Inconsistent(span) }
+        let place_ty = builder.types.place(Pointee.Product(elem_id), PointerAccess.Read)
         builder.emit_value(Operation.SliceIndex(b_slice.slot, b_idx.slot, Scalar.Usize, place_ty, false), place_ty, span)
         let place = try builder.pop_value(span)
-        builder.emit_value(Operation.Call(FunctionId(clone.module_index, clone.index), alloc.vec.from_array([place.slot])), checked[0usize].types.product_data(elem_id), span)
+        builder.emit_value(Operation.Call(FunctionId(clone.module_index, clone.index), alloc.vec.from_array([place.slot])), builder.types.product_data(elem_id), span)
         try builder.pop_value(span)
     } else {
         builder.emit_value(Operation.SliceIndex(b_slice.slot, b_idx.slot, Scalar.Usize, elem_ty, false), elem_ty, span)
         try builder.pop_value(span)
     }
-    builder.emit_value(Operation.BorrowOwned(list_root, true), checked[0usize].types.place(Pointee.Product(list_id), PointerAccess.Mut), span)
+    builder.emit_value(Operation.BorrowOwned(list_root, true), builder.types.place(Pointee.Product(list_id), PointerAccess.Mut), span)
     let place = try builder.pop_value(span)
     builder.emit_value(Operation.Call(FunctionId(push_fn.module_index, push_fn.index), alloc.vec.from_array([place.slot, elem.slot])), DataType.from_scalar(Scalar.Unit), span)
     let _ = try builder.pop_value(span)
@@ -1297,23 +1308,23 @@ fn lower_list_index<region r>(mut builder: Builder<region r>, read source: Sourc
         try builder.pop_value(span)
     }
     let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(span) }
-    let present(elem_ty) = value_type(checked[0usize].types, fact) else { throw LoweringError.Inconsistent(span) }
+    let present(elem_ty) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(span) }
     let ptr_ty = checked[product.module_index].products[product.index].fields[0usize].field_type
-    let ptr_dt = try field_data_type(checked[0usize].types, ptr_ty, span)
+    let ptr_dt = try field_data_type(mut builder.types, ptr_ty, span)
     let base = if let DataType.RegionProduct(rp, _) = base.value_type {
-        let place_ty = checked[0usize].types.place(Pointee.Product(rp), PointerAccess.Read)
+        let place_ty = builder.types.place(Pointee.Product(rp), PointerAccess.Read)
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, place_ty, base.slot)), place_ty, span)
         try builder.pop_value(span)
     } else { base }
-    let by_address = checked[0usize].types.is_read_place(base.value_type) || base.value_type.is(checked[0usize].types.place(Pointee.Product(product), PointerAccess.Mut)) ||
-        (if let present(pt) = checked[0usize].types.pointer_of(base.value_type), let Pointee.Product(pp) = pt.pointee { pp.is(product) } else { false })
+    let by_address = builder.types.is_read_place(base.value_type) || base.value_type.is(builder.types.place(Pointee.Product(product), PointerAccess.Mut)) ||
+        (if let present(pt) = builder.types.pointer_of(base.value_type), let Pointee.Product(pp) = pt.pointee { pp.is(product) } else { false })
     if by_address {
         builder.emit_value(Operation.LoadField(product, 0usize, base.slot), ptr_dt, span)
     } else {
         builder.emit_value(Operation.Project(product, 0usize, base.slot), ptr_dt, span)
     }
     let ptr_val = try builder.pop_value(span)
-    if let DataType.Optional(CopyPayload.Product(payload)) = elem_ty, owns_value(checked, elem_ty) {
+    if let present(CopyPayload.Product(payload)) = builder.types.optional_payload_of(elem_ty), owns_value(checked, builder.types, elem_ty) {
         if by_address {
             builder.emit_value(Operation.LoadField(product, 1usize, base.slot), DataType.from_scalar(Scalar.Usize), span)
         } else {
@@ -1323,27 +1334,27 @@ fn lower_list_index<region r>(mut builder: Builder<region r>, read source: Sourc
         let slice = mettle_types.SliceBacking.Anonymous.view(mettle_types.SliceElement.Optional(CopyPayload.Product(payload)))
         builder.emit_value(Operation.Ext(ExtOp.make(8u8, slice, ptr_val.slot, length.slot)), slice, span)
         let view = try builder.pop_value(span)
-        let cell = checked[0usize].types.optional_cell(payload, PointerAccess.Mut)
+        let cell = builder.types.optional_cell(payload, PointerAccess.Mut)
         builder.emit_value(Operation.SliceIndex(view.slot, idx.slot, try idx.scalar(span), cell, false), cell, span)
         return
     }
-    if let present(p) = checked[0usize].types.read_product_place(elem_ty) {
-        builder.emit_value(Operation.Ext(ExtOp.make(4u8, checked[0usize].types.product_data(p), ptr_val.slot, idx.slot)), ptr_dt, span)
+    if let present(p) = builder.types.read_product_place(elem_ty) {
+        builder.emit_value(Operation.Ext(ExtOp.make(4u8, builder.types.product_data(p), ptr_val.slot, idx.slot)), ptr_dt, span)
         let elem_ptr = try builder.pop_value(span)
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, elem_ty, elem_ptr.slot)), elem_ty, span)
         return
     }
-    if let present(p) = checked[0usize].types.product_of(elem_ty), owns_value(checked, elem_ty) {
+    if let present(p) = builder.types.product_of(elem_ty), owns_value(checked, builder.types, elem_ty) {
         builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_ty, ptr_val.slot, idx.slot)), ptr_dt, span)
         let elem_ptr = try builder.pop_value(span)
-        let rp = checked[0usize].types.place(Pointee.Product(p), PointerAccess.Read)
+        let rp = builder.types.place(Pointee.Product(p), PointerAccess.Read)
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, rp, elem_ptr.slot)), rp, span)
         return
     }
-    if let present(e) = checked[0usize].types.enumeration_of(elem_ty), owns_value(checked, elem_ty) {
+    if let present(e) = builder.types.enumeration_of(elem_ty), owns_value(checked, builder.types, elem_ty) {
         builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_ty, ptr_val.slot, idx.slot)), ptr_dt, span)
         let elem_ptr = try builder.pop_value(span)
-        let re = checked[0usize].types.place(Pointee.Enumeration(e), PointerAccess.Read)
+        let re = builder.types.place(Pointee.Enumeration(e), PointerAccess.Read)
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, re, elem_ptr.slot)), re, span)
         return
     }
@@ -1352,7 +1363,7 @@ fn lower_list_index<region r>(mut builder: Builder<region r>, read source: Sourc
     builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem_ty, elem_ptr.slot)), elem_ty, span)
 }
 
-fn unwrap_byte_list_chain(read checked: List<CheckedModule>, start: ProductId): List<ProductId>? {
+fn unwrap_byte_list_chain(read checked: List<CheckedModule>, read types: mettle_types.TypeStore, start: ProductId): List<ProductId>? {
     var chain = List<ProductId>()
     var cur = start
     var depth = 0usize
@@ -1361,7 +1372,7 @@ fn unwrap_byte_list_chain(read checked: List<CheckedModule>, start: ProductId): 
         let cur_i = cur.index
         chain.push(ProductId(cur_m, cur_i))
         let cf = read checked[cur_m].products[cur_i].fields
-        if cf.len() == 4usize, let present(fpt) = checked[0usize].types.field_pointer_of(cf[0usize].field_type),
+        if cf.len() == 4usize, let present(fpt) = types.field_pointer_of(cf[0usize].field_type),
             let Pointee.Scalar(Scalar.U8) = fpt.pointee {
             return present(take chain)
         }
@@ -1374,13 +1385,13 @@ fn unwrap_byte_list_chain(read checked: List<CheckedModule>, start: ProductId): 
 }
 
 fn lower_function(read sources: List<SourceModule>, owner: usize, read expressions: BodyFacts, read signature: frontend.Function,
-    read checked: List<CheckedModule>, read arrays: Map<usize, usize>,
+    read checked: List<CheckedModule>, mut store: mettle_types.TypeStore, read arrays: Map<usize, usize>,
     take async_setup: (CoroutinePlan, ProductId, EnumId, DataType?, List<DataType>, DataType)? = none): Function throws LoweringError {
     let source = source_file(sources, owner)
     let parsed = read source.syntax
     let span = parsed.nodes[signature.body.index as usize].span
     let constructed = if signature.result_source.is_none() && parsed.nodes[signature.declaration.index as usize].kind.is(NodeKind.Constructor),
-        let present(id) = checked[0usize].types.mut_product_place(signature.result) {
+        let present(id) = store.mut_product_place(signature.result) {
         present(id)
     } else { none }
     let param_slots = if let present(setup) = async_setup.as_view() { setup.4.len() } else { signature.parameters.len() }
@@ -1388,7 +1399,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
     local_indices.resize(signature.local_count + param_slots, none)
     let split_targets = places.split_bindings(source, parsed, expressions, signature.local_count)
     var builder = Builder(List<PendingBlock>(), 0usize, List<Value>(), List<LocalValue>(), take local_indices,
-        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), take split_targets, Map<usize, usize>(), List<usize>(), none, none, DataType.from_scalar(Scalar.Unit), read checked[0usize].types)
+        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), take split_targets, Map<usize, usize>(), List<usize>(), none, none, DataType.from_scalar(Scalar.Unit), mut store)
     let _ = builder.add_block(List<DataType>(), span)
     match take async_setup {
         present((plan, coro_id, poll_enum, body_error, body_params, body_result)) => {
@@ -1398,12 +1409,12 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
         none => {
             for index in 0usize..signature.parameters.len() {
                 let ty = signature.parameters[index]
-                if owns_value(checked, ty) { let _ = builder.new_root(ty, present(index)) }
+                if owns_value(checked, builder.types, ty) { let _ = builder.new_root(ty, present(index)) }
             }
             var root = 0usize
             for index in 0usize..signature.parameters.len() {
                 let ty = signature.parameters[index]
-                if owns_value(checked, ty) {
+                if owns_value(checked, builder.types, ty) {
                     let value = Value(0usize, ty, present(root))
                     root += 1usize
                     try builder.bind_maybe_split(expressions, checked, signature.local_count + index, value, span)
@@ -1414,7 +1425,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 }
             }
             for index in 0usize..signature.parameters.len() {
-                if !expressions.parameter_is_addressed(index) || checked[0usize].types.as_place(signature.parameters[index]).is_none() { continue }
+                if !expressions.parameter_is_addressed(index) || builder.types.as_place(signature.parameters[index]).is_none() { continue }
                 builder.emit_value(Operation.Parameter(index), signature.parameters[index], span)
                 let input = try builder.pop_value(span)
                 try builder.address(input, span)
@@ -1454,7 +1465,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
             Work.MoveLocal(slot) => builder.blocks[builder.current].locals.push(LocalEvent.Move(slot)),
             Work.LoadView(at) => {
                 let value = try builder.pop_value(at)
-                if let present((_, _)) = checked[0usize].types.scalar_place(value.value_type) {
+                if let present((_, _)) = builder.types.scalar_place(value.value_type) {
                     let loaded = try builder.load(value, at)
                     builder.values.push(loaded)
                 } else { builder.values.push(value) }
@@ -1467,14 +1478,14 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                     try unsize_owner(mut builder, checked, value, pair.0, pair.1, table, at)
                 } else if let present(table) = erasure.table.as_view() {
                     let shape = table.shape
-                    builder.emit_value(Operation.EraseView(table.duplicate(), value.slot), checked[0usize].types.erased_data(shape), at)
+                    builder.emit_value(Operation.EraseView(table.duplicate(), value.slot), builder.types.erased_data(shape), at)
                 } else {
                     let path = read erasure.path
                         var current = value
                         for parent in path.as_slice() {
-                            let present(shape) = checked[0usize].types.erased_of(current.value_type) else { throw LoweringError.Inconsistent(at) }
+                            let present(shape) = builder.types.erased_of(current.value_type) else { throw LoweringError.Inconsistent(at) }
                             let next = checked[0usize].erased_shapes[shape].parents[parent]
-                            builder.emit_value(Operation.ErasedUpcast(current.slot, parent), checked[0usize].types.erased_data(next), at)
+                            builder.emit_value(Operation.ErasedUpcast(current.slot, parent), builder.types.erased_data(next), at)
                             current = try builder.pop_value(at)
                         }
                         builder.values.push(current)
@@ -1489,7 +1500,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                             builder.blocks[builder.current].locals.push(LocalEvent.Read(id, operand))
                         }
                         let address = try builder.read_value(place, at, writable || expressions.local_is_addressed(id))
-                        if address.root.is_none() && checked[0usize].types.stored_type(address.value_type).is_none() && checked[0usize].types.as_place(address.value_type).is_present() {
+                        if address.root.is_none() && builder.types.stored_type(address.value_type).is_none() && builder.types.as_place(address.value_type).is_present() {
                             try builder.address(address, at)
                         } else {
                             builder.values.push(address)
@@ -1501,7 +1512,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                         builder.values.push(address)
                     },
                     MutArgument.StaticScalar(index, scalar) =>
-                        builder.emit_value(Operation.StaticAddress(StaticId(index)), checked[0usize].types.place(Pointee.Scalar(scalar), PointerAccess.Read), at),
+                        builder.emit_value(Operation.StaticAddress(StaticId(index)), builder.types.place(Pointee.Scalar(scalar), PointerAccess.Read), at),
                     MutArgument.AtomicPlace(node) => builder.work.push(Work.Evaluate(node)),
                     MutArgument.Projected(id) => {
                         let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, id, writable)
@@ -1518,9 +1529,9 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 if value.root.is_present() {
                     let addr = try builder.read_value(value, at)
                     builder.values.push(addr)
-                } else if checked[0usize].types.stored_type(value.value_type).is_present() {
+                } else if builder.types.stored_type(value.value_type).is_present() {
                     builder.values.push(value)
-                } else if checked[0usize].types.read_byte_product_of(value.value_type).is_present() || (if let DataType.RegionProduct(_, _) = value.value_type { true } else { false }) {
+                } else if builder.types.read_byte_product_of(value.value_type).is_present() || (if let DataType.RegionProduct(_, _) = value.value_type { true } else { false }) {
                     builder.values.push(value)
                 } else if value.value_type.is_text() || value.value_type.is_byte_view() {
                     builder.values.push(value)
@@ -1528,7 +1539,10 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
             },
             Work.ByteArrayView(site, writable, descriptor, at) => {
                 let address = try builder.pop_value(at)
-                let present(DataType.Array(array)) = checked[0usize].types.stored_type(address.value_type) else {
+                let present(addr_stored) = builder.types.stored_type(address.value_type) else {
+                    throw LoweringError.Inconsistent(at)
+                }
+                let present(array) = builder.types.array_of(addr_stored) else {
                     throw LoweringError.Inconsistent(at)
                 }
                 let backing = SliceBacking.Temporary(site)
@@ -1578,50 +1592,53 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
             Work.Await(id) => { try lower_await(mut builder, parsed, expressions, checked, id) },
             Work.ConstructOutcome(outcome, failed, at) => {
                 var operand = try builder.pop_value(at)
-                let target_ty = if failed { checked[0usize].types.effect_value_type(outcome.err) } else { checked[0usize].types.effect_value_type(outcome.ok) }
+                let target_ty = if failed { builder.types.effect_value_type(outcome.err) } else { builder.types.effect_value_type(outcome.ok) }
                 if operand.root.is_none() && !operand.value_type.is(target_ty) {
                     operand = try coerce_value_to(mut builder, checked, operand, target_ty, at)
                 }
                 let operand = try builder.take_value(operand, at)
-                builder.emit_value(Operation.ConstructOutcome(outcome, failed, operand.slot), DataType.Outcome(outcome), at)
-                if owns_value(checked, DataType.Outcome(outcome)) { try builder.protect(DataType.Outcome(outcome), at) }
+                let outcome_ty = builder.types.outcome_data(outcome)
+                builder.emit_value(Operation.ConstructOutcome(outcome, failed, operand.slot), outcome_ty, at)
+                if owns_value(checked, builder.types, outcome_ty) { try builder.protect(outcome_ty, at) }
             },
             Work.BlackBox(id) => {
                 let at = parsed.nodes[id.index as usize].span
                 let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
-                let present(ty) = value_type(checked[0usize].types, fact) else { throw LoweringError.Inconsistent(at) }
+                let present(ty) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(at) }
                 let input = try builder.pop_value(at)
                 if !ty.is(input.value_type) { throw LoweringError.Inconsistent(at) }
                 let operand = try builder.take_value(input, at)
                 builder.emit_value(Operation.BlackBox(ty, operand.slot), ty, at)
-                if owns_value(checked, ty) { try builder.protect(ty, at) }
+                if owns_value(checked, builder.types, ty) { try builder.protect(ty, at) }
             },
             Work.ConstructPresent(payload, at) => {
                 var operand = try builder.pop_value(at)
                 if let CopyPayload.ReadProduct(p) = payload {
                     if operand.root.is_present() {
                         operand = try builder.read_value(operand, at, false)
-                    } else if operand.value_type.is(checked[0usize].types.product_data(p)) {
+                    } else if operand.value_type.is(builder.types.product_data(p)) {
                         try builder.address(operand, at)
                         operand = try builder.pop_value(at)
                     }
                 } else if let CopyPayload.ReadEnumeration(e) = payload {
                     if operand.root.is_present() {
                         operand = try builder.read_value(operand, at, false)
-                    } else if operand.value_type.is(checked[0usize].types.enumeration_data(e)) {
+                    } else if operand.value_type.is(builder.types.enumeration_data(e)) {
                         try builder.address(operand, at)
                         operand = try builder.pop_value(at)
                     }
-                } else if let present(st) = checked[0usize].types.stored_type(operand.value_type), st.is(checked[0usize].types.copy_value_type(payload)) {
-                    builder.emit_value(Operation.Ext(ExtOp.make(5u8, checked[0usize].types.copy_value_type(payload), operand.slot)), checked[0usize].types.copy_value_type(payload), at)
+                } else if let present(st) = builder.types.stored_type(operand.value_type), st.is(builder.types.copy_value_type(payload)) {
+                    let cp_ty = builder.types.copy_value_type(payload)
+                    builder.emit_value(Operation.Ext(ExtOp.make(5u8, cp_ty, operand.slot)), cp_ty, at)
                     operand = try builder.pop_value(at)
-                } else if operand.root.is_none() && !operand.value_type.is(checked[0usize].types.copy_value_type(payload)) {
-                    operand = try coerce_value_to(mut builder, checked, operand, checked[0usize].types.copy_value_type(payload), at)
+                } else if operand.root.is_none() && !operand.value_type.is(builder.types.copy_value_type(payload)) {
+                    let cp_ty = builder.types.copy_value_type(payload)
+                    operand = try coerce_value_to(mut builder, checked, operand, cp_ty, at)
                 }
                 let operand = try builder.take_value(operand, at)
-                let ty = DataType.Optional(payload)
+                let ty = builder.types.optional_data(payload)
                 builder.emit_value(Operation.ConstructOptional(payload, present(operand.slot)), ty, at)
-                if owns_value(checked, ty) { try builder.protect(ty, at) }
+                if owns_value(checked, builder.types, ty) { try builder.protect(ty, at) }
             },
             Work.BindPayload(_, _) | Work.StageArmPayloads(_) | Work.LoadStagedPayload(_) =>
                 try lower_pattern_work(mut builder, task, source, parsed, expressions, checked, signature),
@@ -1645,13 +1662,13 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 if let present(owner) = result, let present(root) = owner.root {
                     let value = try builder.pop_value(at)
                     var raw = try builder.take_value(value, at)
-                    if let present(ep) = checked[0usize].types.product_of(owner.value_type), let present(ap) = checked[0usize].types.product_of(raw.value_type), !ep.is(ap) {
+                    if let present(ep) = builder.types.product_of(owner.value_type), let present(ap) = builder.types.product_of(raw.value_type), !ep.is(ap) {
                         let efields = read checked[ep.module_index].products[ep.index].fields
                         let afields = read checked[ap.module_index].products[ap.index].fields
                         if efields.len() == afields.len() {
                             var parts = with_capacity<usize>(efields.len())
                             for fi in 0usize..efields.len() {
-                                let fdt = try field_data_type(checked[0usize].types, afields[fi].field_type, at)
+                                let fdt = try field_data_type(mut builder.types, afields[fi].field_type, at)
                                 builder.emit_value(Operation.Project(ap, fi, raw.slot), fdt, at)
                                 parts.push((try builder.pop_value(at)).slot)
                             }
@@ -1682,8 +1699,8 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                         if top.root.is_present() {
                             let exp_ty = builder.blocks[block].parameters[pcount - 1usize]
                             let popped = try builder.pop_value(at)
-                            let unpacked = if checked[0usize].types.stored_type(exp_ty).is_present() {
-                                try builder.read_value(popped, at, !checked[0usize].types.is_read_place(exp_ty))
+                            let unpacked = if builder.types.stored_type(exp_ty).is_present() {
+                                try builder.read_value(popped, at, !builder.types.is_read_place(exp_ty))
                             } else {
                                 try builder.take_value(popped, at)
                             }
@@ -1772,15 +1789,15 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                     let _ = try builder.pop_value(item.span)
                     builder.work.push(if literal { yes } else { no })
                 } else {
-                    var result = value_type(checked[0usize].types, fact)
+                    var result = value_type(mut builder.types, fact)
                     // An if choosing between borrowed products joins the borrow, not an owned copy.
-                    if let present(res_ty) = result, let present(pid) = checked[0usize].types.product_of(res_ty), item.children.end - item.children.begin == 3u32,
-                        let present(yes_view) = branch_view(checked[0usize].types, parsed, expressions, child(parsed, item, 1)), let present(yes_id) = checked[0usize].types.read_product_place(yes_view),
-                        let present(no_view) = branch_view(checked[0usize].types, parsed, expressions, child(parsed, item, 2)), let present(no_id) = checked[0usize].types.read_product_place(no_view),
+                    if let present(res_ty) = result, let present(pid) = builder.types.product_of(res_ty), item.children.end - item.children.begin == 3u32,
+                        let present(yes_view) = branch_view(builder.types, parsed, expressions, child(parsed, item, 1)), let present(yes_id) = builder.types.read_product_place(yes_view),
+                        let present(no_view) = branch_view(builder.types, parsed, expressions, child(parsed, item, 2)), let present(no_id) = builder.types.read_product_place(no_view),
                         yes_id.is(pid) && no_id.is(pid) {
-                        result = present(checked[0usize].types.place(Pointee.Product(pid), PointerAccess.Read))
+                        result = present(builder.types.place(Pointee.Product(pid), PointerAccess.Read))
                     }
-                    let owned = if let present(ty) = result { owns_value(checked, ty) } else { false }
+                    let owned = if let present(ty) = result { owns_value(checked, builder.types, ty) } else { false }
                     try builder.select(yes, no, result, item.span, owned)
                 }
             },
@@ -1789,9 +1806,9 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
             },
             Work.SelectOptionalOr(default_id, at) => {
                 let input = try builder.pop_value(at)
-                let DataType.Optional(payload) = input.value_type else { throw LoweringError.Inconsistent(at) }
-                let ty = checked[0usize].types.copy_value_type(payload)
-                let owned = owns_value(checked, ty)
+                let present(payload) = builder.types.optional_payload_of(input.value_type) else { throw LoweringError.Inconsistent(at) }
+                let ty = builder.types.copy_value_type(payload)
+                let owned = owns_value(checked, builder.types, ty)
                 let joined = builder.continuation(present(ty), at, owned)
                 if let present(src_root) = input.root {
                     let present(owner) = builder.blocks[joined].result_root else { throw LoweringError.Inconsistent(at) }
@@ -1892,11 +1909,11 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                         builder.emit_value(Operation.BorrowOwned(r, false), owner.value_type, at)
                         let bv = try builder.pop_value(at)
                         builder.emit_value(Operation.Ext(ExtOp.make(5u8, owner.value_type, bv.slot)), owner.value_type, at)
-                    } else if owns_value(checked, owner.value_type), let DataType.Optional(CopyPayload.Product(_)) = owner.value_type {
+                    } else if owns_value(checked, builder.types, owner.value_type), let present(CopyPayload.Product(_)) = builder.types.optional_payload_of(owner.value_type) {
                         try builder.borrow_owned_optional(owner, at)
-                    } else if let DataType.Optional(_) | DataType.Outcome(_) = owner.value_type {
+                    } else if builder.types.optional_payload_of(owner.value_type).is_present() || builder.types.outcome_of(owner.value_type).is_present() {
                         builder.emit_value(Operation.BorrowOwned(r, false), owner.value_type, at)
-                    } else if let present(rp) = checked[0usize].types.as_read_place(owner.value_type) {
+                    } else if let present(rp) = builder.types.as_read_place(owner.value_type) {
                         builder.emit_value(Operation.BorrowOwned(r, false), rp, at)
                     } else {
                         builder.emit_value(Operation.BorrowOwned(r, false), owner.value_type, at)
@@ -1985,7 +2002,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
         }
     }
     var effective_result_source = signature.result_source
-    if effective_result_source.is_none(), let present(_) = checked[0usize].types.mut_product_place(signature.result), !signature.parameters.is_empty() {
+    if effective_result_source.is_none(), let present(_) = builder.types.mut_product_place(signature.result), !signature.parameters.is_empty() {
         var has_finish = false
         for blk in blocks.as_slice() {
             for inst in blk.instructions.as_slice() {
@@ -2011,24 +2028,41 @@ fn static_array_ids(read checked: List<CheckedModule>): Map<usize, usize> {
     take ids
 }
 
-pub fn check_initialization(read sources: List<SourceModule>, read checked: List<CheckedModule>): Unit throws LoweringError {
+pub fn check_initialization(read sources: List<SourceModule>, mut checked: List<CheckedModule>): Unit throws LoweringError {
     let arrays = static_array_ids(checked)
+    var store = if checked.is_empty() { mettle_types.TypeStore.new() }
+        else { core.mem.replace(mut checked[0usize].types, mettle_types.TypeStore.new()) }
+    var first_error: LoweringError? = none
     for index in 0usize..checked.len() {
         let facts = read checked[index]
         for function in 0usize..facts.bodies.len() {
             let body = read facts.bodies[function]
             if body.expression_count() == 0usize { continue }
             let signature = read facts.functions[function]
-            if signature.result_source.is_none(), let present(id) = checked[0usize].types.mut_product_place(signature.result) {
-                let lowered = try lower_function(sources, index, body, signature, checked, arrays)
-                if let failure(error) = capture mettle_ir.verify_result_initialization(lowered, checked[id.module_index].products[id.index].fields.len()) {
-                    throw LoweringError.Invalid(error)
+            if signature.result_source.is_none(), let present(id) = store.mut_product_place(signature.result) {
+                match take capture lower_function(sources, index, body, signature, checked, mut store, arrays) {
+                    success(lowered) => {
+                        if let failure(error) = capture mettle_ir.verify_result_initialization(lowered, checked[id.module_index].products[id.index].fields.len()) {
+                            first_error = present(LoweringError.Invalid(error))
+                            break
+                        }
+                    },
+                    failure(error) => {
+                        first_error = present(error)
+                        break
+                    }
                 }
             } else if body.has_place_takes() {
-                let _ = try lower_function(sources, index, body, signature, checked, arrays)
+                if let failure(error) = take capture lower_function(sources, index, body, signature, checked, mut store, arrays) {
+                    first_error = present(error)
+                    break
+                }
             }
         }
+        if first_error.is_present() { break }
     }
+    if !checked.is_empty() { checked[0usize].types = take store }
+    if let present(error) = first_error { throw error }
 }
 
 // Prints one lowering failure with its line and source text, so a run can list them all.
@@ -2068,6 +2102,8 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
     var modules = List<Module>()
     var entry: FunctionId? = none
     let arrays = static_array_ids(checked)
+    var store = if checked.is_empty() { mettle_types.TypeStore.new() }
+        else { core.mem.replace(mut checked[0usize].types, mettle_types.TypeStore.new()) }
     var first_error: LoweringError? = none
     for index in 0usize..sources.len() {
         let source = source_file(sources, index)
@@ -2086,7 +2122,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
             if let present(kind) = facts.async_functions.get(function) {
                 match kind {
                     AsyncKind.Poll(coro_id, _, _, body_params, _) => {
-                        let plan = try plan_coroutine_product(source.syntax, facts.bodies[function], checked, body_params)
+                        let plan = try plan_coroutine_product(source.syntax, facts.bodies[function], checked, mut store, body_params)
                         let _ = coro_plans.insert(coro_id.index, take plan)
                     },
                     _ => {}
@@ -2124,14 +2160,14 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                 match kind {
                     AsyncKind.Constructor(coro_id, _) => {
                         let present(plan) = coro_plans.get(coro_id.index) else { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
-                        functions.push(try lower_async_constructor(plan, coro_id, signature, checked,
+                        functions.push(try lower_async_constructor(plan, coro_id, signature, checked, mut store,
                             source.syntax.nodes[body_index].span))
                     },
                     AsyncKind.Poll(coro_id, poll_enum, body_error, body_params, body_result) => {
-                        let plan = try plan_coroutine_product(source.syntax, facts.bodies[function], checked, body_params)
+                        let plan = try plan_coroutine_product(source.syntax, facts.bodies[function], checked, mut store, body_params)
                         var copied_params = with_capacity<DataType>(body_params.len())
                         for p in body_params.as_slice() { copied_params.push(p) }
-                        functions.push(try lower_function(sources, index, facts.bodies[function], signature, checked, arrays,
+                        functions.push(try lower_function(sources, index, facts.bodies[function], signature, checked, mut store, arrays,
                             present((take plan, coro_id, poll_enum, body_error, take copied_params, body_result))))
                     }
                 }
@@ -2148,7 +2184,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                 continue
             }
             // Keep going after a failed function so one run reports every one.
-            match take capture lower_function(sources, index, facts.bodies[function], signature, checked, arrays) {
+            match take capture lower_function(sources, index, facts.bodies[function], signature, checked, mut store, arrays) {
                 success(lowered) => functions.push(take lowered),
                 failure(error) => {
                     report_lowering_error(sources, error)
@@ -2211,7 +2247,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
             }
             var fields = with_capacity<DataType>(product.fields.len())
             for field in product.fields.as_slice() {
-                fields.push(try field_data_type(checked[0usize].types, field.field_type, span))
+                fields.push(try field_data_type(mut store, field.field_type, span))
             }
             let destructor = if let present(id) = product.destructor { present(FunctionId(id.module_index, id.index)) } else { none }
             products.push(present(Product(take fields, span, false, product.region_field, product.copyable, destructor)))
@@ -2248,10 +2284,10 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                         if variant.discriminant_bits != vi as u128 { all_valid = false; break }
                         total_fields += variant.types.len()
                         for field in variant.types.as_slice() {
-                            if item.copyable && owns_value(checked, field) { all_valid = false; break }
-                            let ok = if let present(_) = checked[0usize].types.pointer_of(field) { true } else if checked[0usize].types.byte_slice_pointer_of(field).is_present() { true } else if checked[0usize].types.read_atomic_of(field).is_present() || checked[0usize].types.is_ordering(field) || checked[0usize].types.callable_of(field).is_present() || checked[0usize].types.erased_of(field).is_present() || checked[0usize].types.optional_cell_of(field).is_present() || checked[0usize].types.is_raw_byte_pointer(field) { false } else if let present(t) = checked[0usize].types.read_byte_product_of(field) { checked[t.module_index].products[t.index].layout.is_none() || !checked[t.module_index].products[t.index].generic_template } else if let present((t, place_access)) = checked[0usize].types.product_place(field), let PointerAccess.Read = place_access { !checked[t.module_index].products[t.index].generic_template && checked[t.module_index].products[t.index].layout.is_present() } else if field.is_scalar(Scalar.Never) { false } else if let present(t) = checked[0usize].types.product_of(field) { !checked[t.module_index].products[t.index].generic_template && checked[t.module_index].products[t.index].layout.is_present() } else if let present(t) = checked[0usize].types.enumeration_of(field) { !checked[t.module_index].enumerations[t.index].variants.is_empty() } else { match field {
-                                DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.Optional(_) | DataType.Outcome(_) => true,
-                                DataType.Store(id) => !checked.is_empty() && checked[0usize].types.contains(id) && mettle_types.store.layout.object_layout(checked[0usize].types, id).is_present(),
+                            if item.copyable && owns_value(checked, store, field) { all_valid = false; break }
+                            let ok = if let present(_) = store.pointer_of(field) { true } else if store.byte_slice_pointer_of(field).is_present() { true } else if store.read_atomic_of(field).is_present() || store.is_ordering(field) || store.callable_of(field).is_present() || store.erased_of(field).is_present() || store.optional_cell_of(field).is_present() || store.is_raw_byte_pointer(field) { false } else if let present(t) = store.read_byte_product_of(field) { checked[t.module_index].products[t.index].layout.is_none() || !checked[t.module_index].products[t.index].generic_template } else if let present((t, place_access)) = store.product_place(field), let PointerAccess.Read = place_access { !checked[t.module_index].products[t.index].generic_template && checked[t.module_index].products[t.index].layout.is_present() } else if field.is_scalar(Scalar.Never) { false } else if let present(t) = store.product_of(field) { !checked[t.module_index].products[t.index].generic_template && checked[t.module_index].products[t.index].layout.is_present() } else if let present(t) = store.enumeration_of(field) { !checked[t.module_index].enumerations[t.index].variants.is_empty() } else if store.array_of(field).is_present() { false } else if store.optional_payload_of(field).is_present() || store.outcome_of(field).is_present() { true } else { match field {
+                                DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) => true,
+                                DataType.Store(id) => !checked.is_empty() && store.contains(id) && mettle_types.store.layout.object_layout(store, id).is_present(),
                                 _ => false,
                             } }
                             if !ok { all_valid = false; break }
@@ -2300,10 +2336,8 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
         }
     }
     if let present(error) = first_error { throw error }
-    let types = if checked.is_empty() { mettle_types.TypeStore.new() }
-        else { core.mem.replace(mut checked[0usize].types, mettle_types.TypeStore.new()) }
     var issues = List<InvalidIr>()
-    match take capture mettle_ir.verify_collecting(Program(take modules, entry, take callables, take static_arrays, take statics, take erased, take types), mut issues) {
+    match take capture mettle_ir.verify_collecting(Program(take modules, entry, take callables, take static_arrays, take statics, take erased, take store), mut issues) {
         success(verified) => verified,
         failure(error) => {
             for issue in issues.as_slice() {
@@ -2321,43 +2355,43 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
 fn unsize_owner<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, value: Value, source: ProductId, target: ProductId,
     read table: mettle_types.ErasedTable, at: Span): Unit throws LoweringError {
     let rooted = if value.root.is_present() { value } else {
-        let root = builder.new_root(checked[0usize].types.product_data(source))
+        let root = builder.new_root(builder.types.product_data(source))
         let present(index) = root.root else { throw LoweringError.Inconsistent(at) }
         builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(index, value.slot), at))
         root
     }
     let present(source_root) = rooted.root else { throw LoweringError.Inconsistent(at) }
-    builder.emit_value(Operation.BorrowOwned(source_root, false), checked[0usize].types.place(Pointee.Product(source), PointerAccess.Read), at)
+    builder.emit_value(Operation.BorrowOwned(source_root, false), builder.types.place(Pointee.Product(source), PointerAccess.Read), at)
     let place = try builder.pop_value(at)
     let fields = read checked[source.module_index].products[source.index].fields
     var operands = with_capacity<usize>(fields.len())
     for index in 0usize..fields.len() {
-        let field_type = try field_data_type(checked[0usize].types, fields[index].field_type, at)
-        if index != 0usize && owns_value(checked, field_type) { throw LoweringError.Unsupported(at) }
+        let field_type = try field_data_type(mut builder.types, fields[index].field_type, at)
+        if index != 0usize && owns_value(checked, builder.types, field_type) { throw LoweringError.Unsupported(at) }
         builder.emit_value(Operation.LoadField(source, index, place.slot), field_type, at)
         let loaded = try builder.pop_value(at)
         if index != 0usize { operands.push(loaded.slot); continue }
-        let present(pointer) = checked[0usize].types.pointer_of(field_type) else { throw LoweringError.Inconsistent(at) }
+        let present(pointer) = builder.types.pointer_of(field_type) else { throw LoweringError.Inconsistent(at) }
         let payload_place = match pointer.pointee {
-            Pointee.Product(id) => checked[0usize].types.place(Pointee.Product(id), PointerAccess.Mut),
-            Pointee.Scalar(scalar) => checked[0usize].types.place(Pointee.Scalar(scalar), PointerAccess.Mut),
-            Pointee.Enumeration(id) => checked[0usize].types.place(Pointee.Enumeration(id), PointerAccess.Read),
-            Pointee.Store(_) | Pointee.Optional(CopyPayload.Store(_)) => checked[0usize].types.place(Pointee.Scalar(Scalar.U8), PointerAccess.Mut),
+            Pointee.Product(id) => builder.types.place(Pointee.Product(id), PointerAccess.Mut),
+            Pointee.Scalar(scalar) => builder.types.place(Pointee.Scalar(scalar), PointerAccess.Mut),
+            Pointee.Enumeration(id) => builder.types.place(Pointee.Enumeration(id), PointerAccess.Read),
+            Pointee.Store(_) | Pointee.Optional(CopyPayload.Store(_)) => builder.types.place(Pointee.Scalar(Scalar.U8), PointerAccess.Mut),
             _ => { throw LoweringError.Unsupported(at) }
         }
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, payload_place, loaded.slot)), payload_place, at)
         let payload = try builder.pop_value(at)
         let shape = table.shape
-        builder.emit_value(Operation.EraseView(table.duplicate(), payload.slot), checked[0usize].types.erased_data(shape), at)
+        builder.emit_value(Operation.EraseView(table.duplicate(), payload.slot), builder.types.erased_data(shape), at)
         let erased = try builder.pop_value(at)
         operands.push(erased.slot)
     }
-    builder.emit_value(Operation.Construct(target, take operands), checked[0usize].types.product_data(target), at)
+    builder.emit_value(Operation.Construct(target, take operands), builder.types.product_data(target), at)
     let rebuilt = try builder.pop_value(at)
-    builder.emit_value(Operation.MoveOwned(source_root), checked[0usize].types.product_data(source), at)
+    builder.emit_value(Operation.MoveOwned(source_root), builder.types.product_data(source), at)
     let moved = try builder.pop_value(at)
     builder.emit_value(Operation.Ext(ExtOp.make(24u8, DataType.from_scalar(Scalar.Unit), moved.slot)), DataType.from_scalar(Scalar.Unit), at)
     let _ = try builder.pop_value(at)
     builder.values.push(rebuilt)
-    try builder.protect(checked[0usize].types.product_data(target), at)
+    try builder.protect(builder.types.product_data(target), at)
 }

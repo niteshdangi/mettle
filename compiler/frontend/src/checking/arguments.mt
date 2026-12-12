@@ -166,7 +166,7 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
                         }
                         if let present(ga) = gen_arg {
                             body.specializations.push(Specialization(part_id, rs_decl,
-                                SpecializationArguments.Explicit(alloc.vec.from_array([ga]), DataType.from_scalar(Scalar.Unit), err_ty, none),
+                                SpecializationArguments.Explicit(alloc.vec.from_array([ga]), present(DataType.from_scalar(Scalar.Unit)), err_ty, none, none),
                                 SpecializedEffect.FunctionAddress))
                         }
                     }
@@ -373,8 +373,39 @@ fn generic_direct_read<region r>(read context: Context<region r>, value: ValueTy
         }
 }
 
+internal fn call_argument_value<region r>(read context: Context<region r>, mut body: Body, argument: NodeId,
+    reachable: bool, expected: ValueType): bool throws CheckError {
+    let parsed = read context.source.syntax
+    let argument = if node(parsed, argument).kind.is(NodeKind.NamedArgument) {
+        child(parsed, node(parsed, argument), 1u32)
+    } else { argument }
+    let span = node(parsed, argument).span
+    let erased_param = if let ValueType.Optional(_) = expected { true } else { false }
+    let actual = try expression(context, mut body, argument, reachable, false, false,
+        present(expected), false, false, erased_param, false, ArrayOperand.None)
+    let matching_read = if let present(ValueType.Optional(cp1)) = actual, let ValueType.Optional(cp2) = expected {
+        (if let mettle_types.CopyPayload.Product(p1) = cp1, let mettle_types.CopyPayload.ReadProduct(p2) = cp2 { p1.is(p2) } else { false }) ||
+        (if let mettle_types.CopyPayload.Enumeration(e1) = cp1, let mettle_types.CopyPayload.ReadEnumeration(e2) = cp2 { e1.is(e2) } else { false }) ||
+        coerce_placeholder_value(context, mut body, argument, actual, ValueType.Optional(cp2))
+    } else { false }
+    if let present(value) = actual, !matching_read && !store_unify(context, mut body, value, expected) {
+        if let ValueType.Optional(payload) = expected, store_unify(context, mut body, value, ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload))) {
+            throw unsupported(span)
+        }
+        super.super.record_type_mismatch(mut body, expected, value, span)
+        throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
+    }
+    actual.is_present()
+}
+
 internal fn call_argument<region r>(read context: Context<region r>, mut body: Body, argument: NodeId,
     reachable: bool, parameter: DataType, scoped_bytes: bool = false): bool throws CheckError {
+    if let present(payload) = context.types.store.optional_payload_of(parameter) {
+        return try call_argument_value(context, mut body, argument, reachable, ValueType.Optional(payload))
+    }
+    if let present(array) = context.types.store.array_of(parameter) {
+        return try call_argument_value(context, mut body, argument, reachable, ValueType.Array(array))
+    }
     let parsed = read context.source.syntax
     let argument = if node(parsed, argument).kind.is(NodeKind.NamedArgument) {
         child(parsed, node(parsed, argument), 1u32)
@@ -526,7 +557,7 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         let erased_param = parameter.is_byte_view() || parameter.is_text() ||
             (if let present(PointerAccess.Read) = context.types.store.byte_slice_pointer_of(parameter) { true } else { false }) ||
             match parameter {
-            DataType.Optional(mettle_types.CopyPayload.ReadProduct(_)) | DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(_)) | DataType.TrackedSlice(_, _) => true,
+            DataType.TrackedSlice(_, _) => true,
             DataType.Store(tid) => context.types.store.is_view(tid) || context.types.store.is_slice(tid) || context.types.store.is_optional(tid),
             _ => false
         }
@@ -601,18 +632,11 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         },
         (present(ValueType.Product(p1)), _, present(p2), _) =>
             p1.is(p2) || coerce_placeholder_value(context, mut body, argument, actual, ValueType.Product(p2)),
-        (present(ValueType.Optional(cp1)), DataType.Optional(cp2), _, _) =>
-            (if let mettle_types.CopyPayload.Product(p1) = cp1, let mettle_types.CopyPayload.ReadProduct(p2) = cp2 { p1.is(p2) } else { false }) ||
-            (if let mettle_types.CopyPayload.Enumeration(e1) = cp1, let mettle_types.CopyPayload.ReadEnumeration(e2) = cp2 { e1.is(e2) } else { false }) ||
-            coerce_placeholder_value(context, mut body, argument, actual, ValueType.Optional(cp2)),
         _ => false
     }
     if let present(value) = actual, !matching_read && !store_unify(context, mut body, value, ValueType.from_data(context.types.store, parameter)),
         !(parameter.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) && value.is_byte_view()),
         !(parameter.is(DataType.Text(SliceBacking.Anonymous)) && value.is_text()) {
-        if let DataType.Optional(payload) = parameter, store_unify(context, mut body, value, ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload))) {
-            throw unsupported(span)
-        }
         if parameter.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)), let ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = value {
             try require_type(context.types.store, mut body, actual, ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static), span)
         }

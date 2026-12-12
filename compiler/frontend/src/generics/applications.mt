@@ -93,7 +93,7 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
                 let inner = node(parsed, child(parsed, annotation, 0u32))
                 let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                     mut applications, substitutions, TypeWork.Target(owner, inner, TypeBindings.Outer, depth + 1usize, false))
-                DataType.Optional(try copy_payload_from_pointee(pointee, inner.span))
+                registry.store.optional_data(try copy_payload_from_pointee(pointee, inner.span))
             } else if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32,
                 let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), parsed, node(parsed, child(parsed, annotation, 0u32))))) {
                 match *argument {
@@ -113,7 +113,7 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
                         registry.store.enumeration_data(enumeration)
                     },
                     TypeIdentity.Named(other) => registry.store.pointee_value_type(other),
-                    TypeIdentity.Optional(pointee) => DataType.Optional(try copy_payload_from_pointee(pointee, annotation.span)),
+                    TypeIdentity.Optional(pointee) => registry.store.optional_data(try copy_payload_from_pointee(pointee, annotation.span)),
                     TypeIdentity.Store(tid) => DataType.Store(tid),
                     TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(annotation.span) }
                 }

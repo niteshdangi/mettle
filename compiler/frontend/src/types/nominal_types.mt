@@ -832,6 +832,13 @@ internal fn thin_pointee(target: Pointee, read layouts: List<List<ProductState>>
     }
 }
 
+internal fn read_optional_data(read store: mettle_types.TypeStore, read declarations: List<Declarations>,
+    module_index: usize, span: Span, payload: mettle_types.CopyPayload): DataType throws CheckError {
+    if let present(dt) = store.find_optional_data(payload) { return dt }
+    if let present(tid) = declarations[module_index].typed_annotations.get(span.begin) { return DataType.Store(*tid) }
+    throw unsupported(span)
+}
+
 internal fn signature_type(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
     module_index: usize, annotation: SyntaxNode, permits_aggregate: bool, result: bool,
@@ -858,15 +865,16 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         while syntax.kind.is(NodeKind.TypeGroup) { syntax = node(source.syntax, child(source.syntax, syntax, 0u32)) }
         if syntax.kind.is(NodeKind.TypeSources) || syntax.kind.is(NodeKind.TypeBorrow) {
             let inner = try signature_type(store, sources, declarations, layouts, mounts, libraries, module_index, syntax, true, false, true, true)
-            return if let present((id, _)) = store.product_place(inner) { DataType.Optional(mettle_types.CopyPayload.ReadProduct(id)) } else if let present((id, place_access)) = store.enumeration_place(inner), let PointerAccess.Read = place_access { if declarations[id.module_index].enumerations[id.index].copyable { DataType.Optional(mettle_types.CopyPayload.Enumeration(id)) }
-                    else { DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(id)) } } else if let present(s) = inner.scalar() { DataType.Optional(mettle_types.CopyPayload.Scalar(s)) } else if let present(id) = store.product_of(inner) { DataType.Optional(mettle_types.CopyPayload.Product(id)) } else if let present(id) = store.enumeration_of(inner) { DataType.Optional(mettle_types.CopyPayload.Enumeration(id)) } else if let present(id) = store.read_byte_product_of(inner) { DataType.Optional(mettle_types.CopyPayload.Product(id)) } else if let present(shape) = store.erased_of(inner) { DataType.Optional(mettle_types.CopyPayload.Erased(shape)) } else { match inner {
-                DataType.Text(_) => DataType.Optional(mettle_types.CopyPayload.Text),
-                _ => store.byte_slice_pointer(PointerAccess.Read),
+            let payload = if let present((id, _)) = store.product_place(inner) { mettle_types.CopyPayload.ReadProduct(id) } else if let present((id, place_access)) = store.enumeration_place(inner), let PointerAccess.Read = place_access { if declarations[id.module_index].enumerations[id.index].copyable { mettle_types.CopyPayload.Enumeration(id) }
+                    else { mettle_types.CopyPayload.ReadEnumeration(id) } } else if let present(s) = inner.scalar() { mettle_types.CopyPayload.Scalar(s) } else if let present(id) = store.product_of(inner) { mettle_types.CopyPayload.Product(id) } else if let present(id) = store.enumeration_of(inner) { mettle_types.CopyPayload.Enumeration(id) } else if let present(id) = store.read_byte_product_of(inner) { mettle_types.CopyPayload.Product(id) } else if let present(shape) = store.erased_of(inner) { mettle_types.CopyPayload.Erased(shape) } else { match inner {
+                DataType.Text(_) => mettle_types.CopyPayload.Text,
+                _ => { return store.byte_slice_pointer(PointerAccess.Read) },
             } }
+            return try read_optional_data(store, declarations, module_index, annotation.span, payload)
         }
         if syntax.kind.is(NodeKind.TypeErased) {
             if let present(shape) = erased_view(declarations, source.syntax, module_index, syntax) {
-                return DataType.Optional(mettle_types.CopyPayload.Erased(shape))
+                return try read_optional_data(store, declarations, module_index, annotation.span, mettle_types.CopyPayload.Erased(shape))
             }
             return store.byte_slice_pointer(PointerAccess.Read)
         }
@@ -877,7 +885,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
             throw unsupported(annotation.span)
         }
         let inner = try signature_type(store, sources, declarations, layouts, mounts, libraries, module_index, syntax, true, false, false, allow_owned)
-        if let present(payload) = store.copy_payload(inner) { return DataType.Optional(payload) }
+        if let present(payload) = store.copy_payload(inner) { return try read_optional_data(store, declarations, module_index, annotation.span, payload) }
         return store.byte_slice_pointer(PointerAccess.Read)
     }
     if permits_aggregate && annotation.kind.is(NodeKind.TypeOutcome) {
@@ -896,7 +904,9 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         let err = try signature_type(store, sources, declarations, layouts, mounts, libraries, module_index, err_syntax, true, false, false, allow_owned)
         let ok_payload = if let present(p) = store.effect_payload(ok) { p } else { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.U64)) }
         let err_payload = if let present(p) = store.effect_payload(err) { p } else { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.U64)) }
-        return DataType.Outcome(OutcomeType(ok_payload, err_payload))
+        if let present(dt) = store.find_outcome_data(OutcomeType(ok_payload, err_payload)) { return dt }
+        if let present(tid) = declarations[module_index].typed_annotations.get(annotation.span.begin) { return DataType.Store(*tid) }
+        throw unsupported(annotation.span)
     }
     if annotation.kind.is(NodeKind.TypeGroup) {
         return try signature_type(store, sources, declarations, layouts, mounts, libraries, module_index,
@@ -1031,20 +1041,26 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         } else if pointee.kind.is(NodeKind.TypeOptional) {
             let inner_dt = try signature_type(store, sources, declarations, layouts, mounts, libraries,
                 module_index, pointee, true, false, false, true)
-            let DataType.Optional(payload) = inner_dt else { throw unsupported(pointee.span) }
-            Pointee.from_optional(payload)
+            if let present(payload) = store.optional_payload_of(inner_dt) {
+                Pointee.from_optional(payload)
+            } else if let DataType.Store(tid) = inner_dt {
+                Pointee.Store(tid)
+            } else { throw unsupported(pointee.span) }
         } else { try product_pointee(sources, declarations, mounts, libraries, module_index, none, pointee) }
         if !thin_pointee(target, layouts) { throw unsupported(pointee.span) }
         return store.thin_pointer(mettle_types.ThinPointer(access, target))
     }
     if permits_aggregate && annotation.kind.is(NodeKind.TypeArray) {
         if let success(arr) = capture scalar_array_annotation(bytes, source.syntax, annotation) {
-            return DataType.Array(arr)
+            if let present(dt) = store.find_array_data(arr) { return dt }
+            if let present(tid) = declarations[module_index].typed_annotations.get(annotation.span.begin) { return DataType.Store(*tid) }
+            throw unsupported(annotation.span)
         }
         if let present(tid) = declarations[module_index].typed_annotations.get(annotation.span.begin) {
             return DataType.Store(*tid)
         }
-        return DataType.Array(try scalar_array_annotation(bytes, source.syntax, annotation))
+        let _ = try scalar_array_annotation(bytes, source.syntax, annotation)
+        throw unsupported(annotation.span)
     }
     if permits_aggregate && implicit_read && annotation.kind.is(NodeKind.TypeName),
         let present(NominalType.Interface(_)) = try annotation_nominal(sources, declarations, mounts, libraries, module_index, annotation) {

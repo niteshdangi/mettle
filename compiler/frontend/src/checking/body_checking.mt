@@ -469,7 +469,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                     let method = read context.declarations[next.module_index].functions[next.index]
                     if method.parameters.len() != 1usize || !method.parameters[0usize].is(context.types.store.place(Pointee.Product(product), PointerAccess.Mut)) ||
                         method.error.is_present() || method.unsafe_call { throw unsupported(source.span) }
-                    let DataType.Optional(payload) = method.result else { throw unsupported(source.span) }
+                    let present(payload) = context.types.store.optional_payload_of(method.result) else { throw unsupported(source.span) }
                     let slot = try table.associated_index(contract.index, b"Item".to_vec(), source.span)
                     if !context.types.store.copy_value_type(payload).is(table.associated_value_type(context.types.store, witness, slot)) {
                         throw CheckError(CheckPhase.Type, source.span, "iterator result does not match its associated Item type")
@@ -1140,7 +1140,7 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
 // The result type a function without a declared result takes from its body, as the seed's
 // inferFunctionResult does: the body's value type, integer literals defaulting to i32. none
 // keeps the declared Unit (no value, or a value this native port cannot yet name).
-internal fn infer_body_result<region r>(read context: Context<region r>, root: NodeId, unsafe_context: bool): DataType? throws CheckError {
+internal fn infer_body_result<region r>(read context: Context<region r>, root: NodeId, unsafe_context: bool): ValueType? throws CheckError {
     let parsed = read context.source.syntax
     var first = root
     while node(parsed, first).children.begin != node(parsed, first).children.end {
@@ -1160,14 +1160,9 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
     for _ in 0usize..count { body.expressions.push(none) }
     let present(value) = try expression(context, mut body, root, true, false, false, none) else { return none }
     match value {
-        ValueType.Concrete(scalar) => if scalar.is(Scalar.Unit) { none } else { present(DataType.from_scalar(scalar)) },
-        ValueType.Integer(_) => present(DataType.from_scalar(body.integers.known(value).or(Scalar.I32))),
-        ValueType.Product(id) => present(context.types.store.product_data(id)),
-        ValueType.Enumeration(id) => present(context.types.store.enumeration_data(id)),
-        ValueType.Optional(payload) => present(DataType.Optional(payload)),
-        ValueType.Outcome(outcome) => present(DataType.Outcome(outcome)),
-        ValueType.Array(array) => present(DataType.Array(array)),
-        ValueType.Store(tid) => present(store_to_data_type(context, tid)),
+        ValueType.Concrete(scalar) => if scalar.is(Scalar.Unit) { none } else { present(value) },
+        ValueType.Integer(_) => present(ValueType.Concrete(body.integers.known(value).or(Scalar.I32))),
+        ValueType.Product(_) | ValueType.Enumeration(_) | ValueType.Optional(_) | ValueType.Outcome(_) | ValueType.Array(_) | ValueType.Store(_) => present(value),
         _ => none
     }
 }
@@ -1321,6 +1316,7 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
     let literals = take body.literals
     let negations = take body.negations
     var expressions = List<Expression?>()
+    var pending_arrays = List<(usize, mettle_types.ScalarArray)>()
     expressions.reserve_exact(count)
     for draft in take drafts {
         let expression = if let present(fact) = draft {
@@ -1332,7 +1328,14 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
                     } else { (none, present(id), none, none, none) }
                 },
                 present(ValueType.Closure(_)) => (present(Scalar.Unit), none, none, none, none),
-                present(ValueType.Array(array)) => (none, none, present(DataType.Array(array)), none, none),
+                present(ValueType.Array(array)) => {
+                    if let present(dt) = context.types.store.find_array_data(array) {
+                        (none, none, present(dt), none, none)
+                    } else {
+                        pending_arrays.push((expressions.len(), array))
+                        (none, none, none, none, none)
+                    }
+                },
                 present(ValueType.RegionProduct(id, backing)) => (none, none, present(DataType.RegionProduct(id, backing)), none, none),
                 present(ValueType.ReadProduct(id)) => (none, none, present(context.types.store.place(Pointee.Product(id), PointerAccess.Read)), none, none),
                 present(ValueType.MutReceiverResult(id)) => (none, none, present(context.types.store.place(Pointee.Product(id), PointerAccess.Mut)), none, none),
@@ -1412,6 +1415,6 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
         expressions[index] = present(Expression(present(scalar), fact.binding, present(bits), none, none, none, none, none, none, none))
     }
     CheckedDefinition.Body(BodyFacts(take body.captures, begin, take expressions, take body.mutable_arguments, take body.erasures, take body.addressed_locals, take body.addressed_parameters,
-        take body.taken_places),
+        take body.taken_places, take pending_arrays),
         locals, take body.specializations)
 }

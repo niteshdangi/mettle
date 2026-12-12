@@ -4,7 +4,7 @@ import mettle_foundation.Span
 import mettle_syntax.{ NodeKind, SyntaxNode }
 import mettle_types.{ DataType, EffectPayload, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
 import super.super.{ CheckError, CheckPhase, Declarations, Enumeration, NominalType, ProductState, SourceFile, SourceModule, annotation_nominal, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, generic_type_argument, has_byte_tail, name, node, operator_span, owned_product_value, parameter_annotation, primitive_scalar, read_product_type, receiver_borrow_product, region_product_type, signature_type, source_file, sourced_borrow, unsupported }
-import super.super.types.nominal_types.erased_view
+import super.super.types.nominal_types.{ erased_view, read_optional_data }
 import super.interfaces
 
 internal fn resolve_superinterfaces(read sources: List<SourceModule>, mut declarations: List<Declarations>,
@@ -220,13 +220,13 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
         while inner.kind.is(NodeKind.TypeGroup) { inner = node(source.syntax, child(source.syntax, inner, 0u32)) }
         if inner.kind.is(NodeKind.TypeErased) {
             if let present(shape) = erased_view(declarations, source.syntax, owner, inner) {
-                return DataType.Optional(mettle_types.CopyPayload.Erased(shape))
+                return try read_optional_data(store, declarations, owner, node_syntax.span, mettle_types.CopyPayload.Erased(shape))
             }
             return store.byte_slice_pointer(PointerAccess.Read)
         }
         let resolved = try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, inner, b"", false, instance)
-        if let present(id) = store.read_byte_product_of(resolved) { return DataType.Optional(mettle_types.CopyPayload.ReadProduct(id)) }
-        if let present(payload) = store.copy_payload(resolved) { return DataType.Optional(payload) }
+        if let present(id) = store.read_byte_product_of(resolved) { return try read_optional_data(store, declarations, owner, node_syntax.span, mettle_types.CopyPayload.ReadProduct(id)) }
+        if let present(payload) = store.copy_payload(resolved) { return try read_optional_data(store, declarations, owner, node_syntax.span, payload) }
         return store.byte_slice_pointer(PointerAccess.Read)
     }
     if node_syntax.kind.is(NodeKind.TypeOutcome) {
@@ -239,7 +239,9 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
             let err = try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, err_s, b"", false, instance)
             let ok_p = if let present(p) = store.effect_payload(ok) { p } else { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.U64)) }
             let err_p = if let present(p) = store.effect_payload(err) { p } else { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.U64)) }
-            return DataType.Outcome(OutcomeType(ok_p, err_p))
+            if let present(dt) = store.find_outcome_data(OutcomeType(ok_p, err_p)) { return dt }
+            if let present(tid) = declarations[owner].typed_annotations.get(node_syntax.span.begin) { return DataType.Store(*tid) }
+            throw unsupported(node_syntax.span)
         }
     }
     if node_syntax.kind.is(NodeKind.TypeName) && node_syntax.children.end - node_syntax.children.begin == 1u32 {

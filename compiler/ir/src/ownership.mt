@@ -43,10 +43,18 @@ pub parent fn product_holds_region_borrow(read program: Program, id: ProductId):
         if program.types.callable_of(field).is_present() || program.types.erased_of(field).is_present() { continue }
         let is_borrow = if program.types.product_of(field).is_present() || program.types.enumeration_of(field).is_present() {
             false
+        } else if let present(payload) = program.types.optional_payload_of(field) {
+            match payload {
+                CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_) | CopyPayload.Text | CopyPayload.Erased(_) => true,
+                CopyPayload.Store(tid) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
+                _ => false
+            }
+        } else if program.types.outcome_of(field).is_present() || program.types.array_of(field).is_present() {
+            false
         } else { match field {
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => false,
-            DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.RegionProduct(_, _) | DataType.MutableBytes(_) | DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) => true,
-            DataType.Store(tid) | DataType.Optional(CopyPayload.Store(tid)) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
+            DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.RegionProduct(_, _) | DataType.MutableBytes(_) => true,
+            DataType.Store(tid) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
             _ => false
         } }
         if is_borrow { return true }
@@ -60,11 +68,16 @@ fn is_borrowed_view(read program: Program, ty: DataType): bool {
     if program.types.product_of(ty).is_present() || program.types.enumeration_of(ty).is_present() { return false }
     if program.types.is_raw_byte_pointer(ty) || program.types.callable_of(ty).is_present() { return false }
     if program.types.erased_of(ty).is_present() || program.types.optional_cell_of(ty).is_present() || program.types.is_receiver_borrow(ty) { return true }
+    if let present(payload) = program.types.optional_payload_of(ty) {
+        return match payload {
+            CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_) | CopyPayload.Text | CopyPayload.Erased(_) => true,
+            CopyPayload.Store(tid) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
+            _ => false
+        }
+    }
+    if program.types.outcome_of(ty).is_present() || program.types.array_of(ty).is_present() { return false }
     match ty {
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.Text(SliceBacking.Static) => false,
-        DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) | DataType.Optional(CopyPayload.Text) | DataType.Optional(CopyPayload.Erased(_)) => true,
-        DataType.Optional(CopyPayload.Store(tid)) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
-        DataType.Optional(_) => false,
         DataType.RegionProduct(_, _) | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) => true,
         DataType.Store(tid) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
         _ => program.types.is_receiver_borrow(ty) || ty.is_byte_view() || ty.is_text() || ty.slice().is_present()
@@ -107,7 +120,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
     var seen_local = false
     for root in 0usize..function.owned.len() {
         let descriptor = function.owned[root]
-        if let DataType.Outcome(outcome) = descriptor.value_type { try verify_outcome(program, outcome, function.span) }
+        if let present(outcome) = program.types.outcome_of(descriptor.value_type) { try verify_outcome(program, outcome, function.span) }
         if let present(parameter) = descriptor.parameter {
             if seen_local || parameter < next_parameter || parameter >= function.parameters.len() || !owned_parameters.insert(parameter) ||
                 !function.parameters[parameter].is(descriptor.value_type) {
@@ -221,7 +234,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                 Operation.ConstructOutcome(outcome, _, operand) => {
                     if consumed.contains(operand) { throw InvalidIr(Violation.Ownership, span) }
                     if values.remove(operand) { let _ = consumed.insert(operand) }
-                    owned = is_owned(program, DataType.Outcome(outcome))
+                    owned = is_owned(program, program.types.effect_value_type(outcome.ok)) || is_owned(program, program.types.effect_value_type(outcome.err))
                 },
                 Operation.ConstructOptional(payload, operand) => {
                     if let present(slot) = operand {
@@ -232,7 +245,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                         }
                         if values.remove(slot) { let _ = consumed.insert(slot) }
                     }
-                    owned = is_owned(program, DataType.Optional(payload))
+                    owned = is_owned(program, program.types.copy_value_type(payload))
                 },
                 Operation.Call(id, arguments) | Operation.CallVariadic(id, arguments, _) | Operation.RawWitnessCall(id, _, arguments) | Operation.CaptureCall(id, arguments) => {
                     for index in 0usize..arguments.len() {

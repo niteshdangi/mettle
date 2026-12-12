@@ -97,7 +97,7 @@ pub parent fn append_array_stores(mut out: String, read program: Program, read f
             append_format(mut out, f"  %item.deref.{index}.{position}.{element} = load ")
             append_product_type(mut out, product)
             out.push_str(", ptr ")
-            append_value(mut out, value_at(block, block_id, base, slot))
+            append_value(mut out, value_at(program, block, block_id, base, slot))
             out.push('\n')
         }
         append_format(mut out, f"  %item.{index}.{position}.{element} = getelementptr ")
@@ -106,7 +106,7 @@ pub parent fn append_array_stores(mut out: String, read program: Program, read f
         append_product_type(mut out, product)
         out.push_str(" ")
         if deref { append_format(mut out, f"%item.deref.{index}.{position}.{element}") }
-        else { append_value(mut out, value_at(block, block_id, base, slot)) }
+        else { append_value(mut out, value_at(program, block, block_id, base, slot)) }
         append_format(mut out, f", ptr %item.{index}.{position}.{element}\n")
     }
     append_format(mut out, f"  %array.ptr.{index}.{position} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %array.{index}.{position}, 0\n")
@@ -145,7 +145,7 @@ pub parent fn append_call<region r>(mut out: String, read program: Program, read
             append_format(mut out, f"  %call.deref.{block_id}.{call_index}.{position} = load ")
             append_data_type(mut out, program, parameter)
             out.push_str(", ptr ")
-            append_value(mut out, value_at(block, block_id, base, slot))
+            append_value(mut out, value_at(program, block, block_id, base, slot))
             out.push('\n')
             deref_positions.push(1u8)
         } else if needs_place_spill(program, caller, block, parameter, slot) {
@@ -158,14 +158,14 @@ pub parent fn append_call<region r>(mut out: String, read program: Program, read
                 out.push_str("\n  store ")
                 append_data_type(mut out, program, actual_ty)
                 out.push_str(" ")
-                append_value(mut out, value_at(block, block_id, base, slot))
+                append_value(mut out, value_at(program, block, block_id, base, slot))
                 append_format(mut out, f", ptr %call.spill.{block_id}.{call_index}.{position}\n")
                 deref_positions.push(3u8)
             }
         } else if let present(conv) = try check_product_to_fat_ptr(program, caller, block, parameter, slot, span) {
             var tag = new()
             append_format(mut tag, f"call.fat.{block_id}.{call_index}.{position}")
-            append_product_to_fat_ptr(mut out, program, conv, value_at(block, block_id, base, slot), tag.as_text())
+            append_product_to_fat_ptr(mut out, program, conv, value_at(program, block, block_id, base, slot), tag.as_text())
             deref_positions.push(4u8)
         } else {
             deref_positions.push(0u8)
@@ -179,7 +179,7 @@ pub parent fn append_call<region r>(mut out: String, read program: Program, read
             let opcode = if scalar.is_signed() { "sext" } else { "zext" }
             let ty = llvm_type(scalar)
             append_format(mut out, f"  %vararg.{block_id}.{call_index}.{position} = {opcode} {ty} ")
-            append_value(mut out, value_at(block, block_id, base, arguments[callee.parameters.len() + position]))
+            append_value(mut out, value_at(program, block, block_id, base, arguments[callee.parameters.len() + position]))
             out.push_str(" to i32\n")
         }
     }
@@ -236,7 +236,7 @@ pub parent fn append_call<region r>(mut out: String, read program: Program, read
             }
             else if deref_positions[position] == 3u8 { append_format(mut out, f"%call.spill.{block_id}.{call_index}.{position}") }
             else if deref_positions[position] == 4u8 { append_format(mut out, f"%call.fat.{block_id}.{call_index}.{position}") }
-            else { append_value(mut out, value_at(block, block_id, base, slot)) }
+            else { append_value(mut out, value_at(program, block, block_id, base, slot)) }
         }
         else { throw EmitError.InvalidIr(span) }
     }
@@ -250,7 +250,7 @@ pub parent fn append_call<region r>(mut out: String, read program: Program, read
             append_data_type(mut out, program, value_type)
             out.push_str(" ")
             if argument_index + position < arguments.len() {
-                append_value(mut out, value_at(block, block_id, base, arguments[argument_index + position]))
+                append_value(mut out, value_at(program, block, block_id, base, arguments[argument_index + position]))
             } else { throw EmitError.InvalidIr(span) }
         }
     }
@@ -266,7 +266,7 @@ pub parent fn append_indirect_call(mut out: String, read program: Program, read 
     base: usize, target: usize, id: usize, read arguments: List<usize>, result_index: usize?): Unit {
     if id >= program.callables.len() { core.panic.panic("missing callable contract in indirect call") }
     let contract = read program.callables[id]
-    let result = if let present(o) = contract.outcome { DataType.Outcome(o) } else { DataType.from_scalar(contract.result) }
+    let result = if let present(o) = contract.outcome { program.types.find_outcome_data(o).or_panic() } else { DataType.from_scalar(contract.result) }
     let error = if let present(payload) = contract.error { present(program.types.copy_value_type(payload)) } else { none }
     let call_index = if let present(index) = result_index { index } else { base + block.instructions.len() }
     var deref_positions = List<u8>()
@@ -278,7 +278,7 @@ pub parent fn append_indirect_call(mut out: String, read program: Program, read 
                 append_format(mut out, f"  %icall.deref.{block_id}.{call_index}.{position} = load ")
                 append_data_type(mut out, program, parameter)
                 out.push_str(", ptr ")
-                append_value(mut out, value_at(block, block_id, base, slot))
+                append_value(mut out, value_at(program, block, block_id, base, slot))
                 out.push('\n')
                 deref_positions.push(1u8)
             } else if needs_place_spill(program, caller, block, parameter, slot) {
@@ -291,14 +291,14 @@ pub parent fn append_indirect_call(mut out: String, read program: Program, read 
                     out.push_str("\n  store ")
                     append_data_type(mut out, program, actual_ty)
                     out.push_str(" ")
-                    append_value(mut out, value_at(block, block_id, base, slot))
+                    append_value(mut out, value_at(program, block, block_id, base, slot))
                     append_format(mut out, f", ptr %icall.spill.{block_id}.{call_index}.{position}\n")
                     deref_positions.push(3u8)
                 }
             } else if let present(conv) = product_to_fat_ptr_kind(program, caller, block, parameter, slot) {
                 var tag = new()
                 append_format(mut tag, f"icall.fat.{block_id}.{call_index}.{position}")
-                append_product_to_fat_ptr(mut out, program, conv, value_at(block, block_id, base, slot), tag.as_text())
+                append_product_to_fat_ptr(mut out, program, conv, value_at(program, block, block_id, base, slot), tag.as_text())
                 deref_positions.push(4u8)
             } else { deref_positions.push(0u8) }
         } else { deref_positions.push(0u8) }
@@ -311,7 +311,7 @@ pub parent fn append_indirect_call(mut out: String, read program: Program, read 
     out.push_str("call ")
     append_result_type(mut out, program, result, error)
     out.push_str(" ")
-    append_value(mut out, value_at(block, block_id, base, target))
+    append_value(mut out, value_at(program, block, block_id, base, target))
     out.push_str("(")
     var first = true
     for position in 0usize..contract.parameters.len() {
@@ -329,7 +329,7 @@ pub parent fn append_indirect_call(mut out: String, read program: Program, read 
             }
             else if deref_positions[position] == 3u8 { append_format(mut out, f"%icall.spill.{block_id}.{call_index}.{position}") }
             else if deref_positions[position] == 4u8 { append_format(mut out, f"%icall.fat.{block_id}.{call_index}.{position}") }
-            else { append_value(mut out, value_at(block, block_id, base, slot)) }
+            else { append_value(mut out, value_at(program, block, block_id, base, slot)) }
         }
         else { core.panic.panic("missing argument in indirect call") }
     }
@@ -342,9 +342,9 @@ pub parent fn append_erased_call(mut out: String, read program: Program, read ca
     base: usize, subject: usize, shape: usize, method: usize, read arguments: List<usize>, index: usize): Unit {
     let signature = read program.erased[shape].methods[method]
     append_format(mut out, f"  %ecall.data.{index} = extractvalue {{ ptr, ptr }} ")
-    append_value(mut out, value_at(block, block_id, base, subject))
+    append_value(mut out, value_at(program, block, block_id, base, subject))
     append_format(mut out, f", 0\n  %ecall.table.{index} = extractvalue {{ ptr, ptr }} ")
-    append_value(mut out, value_at(block, block_id, base, subject))
+    append_value(mut out, value_at(program, block, block_id, base, subject))
     append_format(mut out, f", 1\n  %ecall.slot.{index} = getelementptr ptr, ptr %ecall.table.{index}, i64 {method}\n")
     append_format(mut out, f"  %ecall.fn.{index} = load ptr, ptr %ecall.slot.{index}\n")
     var deref_positions = List<u8>()
@@ -355,7 +355,7 @@ pub parent fn append_erased_call(mut out: String, read program: Program, read ca
             append_format(mut out, f"  %ecall.deref.{index}.{position} = load ")
             append_data_type(mut out, program, parameter)
             out.push_str(", ptr ")
-            append_value(mut out, value_at(block, block_id, base, slot))
+            append_value(mut out, value_at(program, block, block_id, base, slot))
             out.push('\n')
             deref_positions.push(1u8)
         } else if needs_place_spill(program, caller, block, parameter, slot) {
@@ -368,7 +368,7 @@ pub parent fn append_erased_call(mut out: String, read program: Program, read ca
                 out.push_str("\n  store ")
                 append_data_type(mut out, program, actual_ty)
                 out.push_str(" ")
-                append_value(mut out, value_at(block, block_id, base, slot))
+                append_value(mut out, value_at(program, block, block_id, base, slot))
                 append_format(mut out, f", ptr %ecall.spill.{index}.{position}\n")
                 deref_positions.push(3u8)
             }
@@ -390,7 +390,7 @@ pub parent fn append_erased_call(mut out: String, read program: Program, read ca
             append_value(mut out, underlying_place_value(program, caller, block, block_id, base, slot).or_panic())
         }
         else if deref_positions[position] == 3u8 { append_format(mut out, f"%ecall.spill.{index}.{position}") }
-        else { append_value(mut out, value_at(block, block_id, base, slot)) }
+        else { append_value(mut out, value_at(program, block, block_id, base, slot)) }
     }
     out.push_str(")\n")
 }

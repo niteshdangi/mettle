@@ -501,7 +501,7 @@ type GenericSignature {
     error: GenericType?
 }
 enum SpecializationArguments {
-    Explicit(List<GenericArgument>, DataType, DataType?, usize?), ReadProducts(List<DataType>),
+    Explicit(List<GenericArgument>, DataType?, DataType?, usize?, ValueType?), ReadProducts(List<DataType>),
     ConsumingMethod(NodeId, ProductId, ProductId, ProductId, interfaces.InterfaceId, usize, Map<List<u8>, usize>)
 }
 copy enum SpecializedEffect { Plain, FunctionAddress, ErasedWriteSink(ProductId, usize), ConsumingReceiver, Propagate(DataType), Capture(OutcomeType) }
@@ -545,9 +545,11 @@ extend TupleComponent {
             TupleComponent.Pointee(Pointee.Scalar(scalar)) => ValueType.Concrete(scalar),
             TupleComponent.Pointee(Pointee.Product(product)) => ValueType.Product(product),
             TupleComponent.Pointee(Pointee.Enumeration(id)) => ValueType.Enumeration(id),
+            TupleComponent.Pointee(Pointee.Array(array)) => ValueType.Array(array),
+            TupleComponent.Pointee(Pointee.Optional(payload)) => ValueType.Optional(payload),
+            TupleComponent.Pointee(Pointee.Store(id)) => ValueType.Store(id),
             TupleComponent.Outcome(outcome) => ValueType.Outcome(outcome),
             TupleComponent.Optional(payload) => ValueType.Optional(payload),
-            TupleComponent.Pointee(other) => ValueType.from_value(other.value_type()),
             TupleComponent.StaticText => ValueType.Text(SliceBacking.Static),
             TupleComponent.BorrowedText => ValueType.Text(SliceBacking.Anonymous),
             TupleComponent.StaticBytes => ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
@@ -660,6 +662,7 @@ pub type BodyFacts {
     addressed_locals: Set<usize>
     addressed_parameters: Set<usize>
     taken_places: Set<(bool, usize)>
+    pub pending_arrays: List<(usize, mettle_types.ScalarArray)>
 }
 
 extend BodyFacts {
@@ -713,6 +716,17 @@ extend BodyFacts {
         let present(fact) = self.expressions[index] else { panic("missing checked call") }
         self.expressions[index] = present(Expression(fact.scalar, present(binding), fact.integer,
             fact.product, fact.view, fact.pointer, fact.enumeration, fact.outcome, fact.optional, fact.callable))
+    }
+
+    mut fn resolve_pending_arrays(mut store: mettle_types.TypeStore): Unit {
+        for (index, array) in self.pending_arrays.as_slice() {
+            if let present(fact) = self.expressions[index] {
+                let dt = store.array_data(array)
+                self.expressions[index] = present(Expression(fact.scalar, fact.binding, fact.integer,
+                    fact.product, present(dt), fact.pointer, fact.enumeration, fact.outcome, fact.optional, fact.callable))
+            }
+        }
+        self.pending_arrays.clear()
     }
 }
 
@@ -1052,14 +1066,13 @@ extend ValueType {
     }
 
     static fn from_data(read store: mettle_types.TypeStore, value: DataType): ValueType {
-        if let present((scalar, _)) = store.scalar_place(value) { ValueType.Concrete(scalar) } else if let present((array, _)) = store.array_place(value) { ValueType.Array(array) } else if let present((id, _)) = store.product_place(value) { ValueType.Product(id) } else if let present((id, _)) = store.enumeration_place(value) { ValueType.Enumeration(id) } else if let present((pointee, access)) = store.place_of(value), let present(tid) = store.find_thin_pointer(mettle_types.ThinPointer(access, pointee)) { ValueType.Store(tid) } else if let present(id) = store.product_of(value) { ValueType.Product(id) } else if let present(id) = store.enumeration_of(value) { ValueType.Enumeration(id) } else if store.is_ordering(value) { ValueType.AtomicOrdering } else if let present(sc) = store.read_atomic_of(value) { ValueType.AtomicPlace(sc) } else if let present(acc) = store.byte_slice_pointer_of(value) { ValueType.ByteSlicePointer(acc) } else if let present(id) = store.read_byte_product_of(value) { ValueType.ReadByteProduct(id) } else if let present(id) = store.raw_byte_pointer_product(value) { ValueType.RawBytePointer(present(id), none) } else if store.is_raw_byte_pointer(value) { ValueType.RawBytePointer(none, none) } else if let present(id) = store.callable_of(value) { ValueType.Callable(id) } else if let present(shape) = store.erased_of(value) { ValueType.Erased(shape) } else if store.optional_cell_of(value).is_present() { panic("owned optional cell is an internal storage operand") } else { ValueType.from_value(value) }
+        if let present((scalar, _)) = store.scalar_place(value) { ValueType.Concrete(scalar) } else if let present((array, _)) = store.array_place(value) { ValueType.Array(array) } else if let present((id, _)) = store.product_place(value) { ValueType.Product(id) } else if let present((id, _)) = store.enumeration_place(value) { ValueType.Enumeration(id) } else if let present((pointee, access)) = store.place_of(value), let present(tid) = store.find_thin_pointer(mettle_types.ThinPointer(access, pointee)) { ValueType.Store(tid) } else if let present(id) = store.product_of(value) { ValueType.Product(id) } else if let present(id) = store.enumeration_of(value) { ValueType.Enumeration(id) } else if let present(array) = store.array_of(value) { ValueType.Array(array) } else if let present(payload) = store.optional_payload_of(value) { ValueType.Optional(payload) } else if let present(outcome) = store.outcome_of(value) { ValueType.Outcome(outcome) } else if store.is_ordering(value) { ValueType.AtomicOrdering } else if let present(sc) = store.read_atomic_of(value) { ValueType.AtomicPlace(sc) } else if let present(acc) = store.byte_slice_pointer_of(value) { ValueType.ByteSlicePointer(acc) } else if let present(id) = store.read_byte_product_of(value) { ValueType.ReadByteProduct(id) } else if let present(id) = store.raw_byte_pointer_product(value) { ValueType.RawBytePointer(present(id), none) } else if store.is_raw_byte_pointer(value) { ValueType.RawBytePointer(none, none) } else if let present(id) = store.callable_of(value) { ValueType.Callable(id) } else if let present(shape) = store.erased_of(value) { ValueType.Erased(shape) } else if store.optional_cell_of(value).is_present() { panic("owned optional cell is an internal storage operand") } else { ValueType.from_value(value) }
     }
 
     // A value type for any data type that is not a store place or thin pointer.
     static fn from_value(value: DataType): ValueType {
         if let present(scalar) = value.scalar() { return ValueType.Concrete(scalar) }
         match value {
-            DataType.Array(array) => ValueType.Array(array),
             DataType.RegionProduct(id, backing) => ValueType.RegionProduct(id, backing),
             DataType.ExclusiveByteDescriptor(id, backing) => ValueType.ExclusiveByteDescriptor(id, backing),
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
@@ -1071,8 +1084,6 @@ extend ValueType {
             DataType.Text(SliceBacking.Anonymous) => ValueType.Text(SliceBacking.Anonymous),
             DataType.Text(SliceBacking.Parameter(index)) => ValueType.Text(SliceBacking.Parameter(index)),
             DataType.Text(SliceBacking.Temporary(_)) => ValueType.Text(SliceBacking.Anonymous),
-            DataType.Outcome(outcome) => ValueType.Outcome(outcome),
-            DataType.Optional(payload) => ValueType.Optional(payload),
             DataType.Store(id) => ValueType.Store(id)
         }
     }
@@ -2029,7 +2040,7 @@ pub fn phase_time(read phase: Text, mut clock: std.time.Instant): Unit {
 // checked yet keeps Unit here; checking it for real reports its error.
 fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declarations>, read product_states: List<List<ProductState>>,
     read constant_items: List<Constant>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
-    read applications: ProductApplications, read library_packages: Set<usize>, read registry: TypeRegistry): Set<(usize, usize)> throws CheckError {
+    read applications: ProductApplications, read library_packages: Set<usize>, mut registry: TypeRegistry): Set<(usize, usize)> throws CheckError {
     var failed = Set<(usize, usize)>()
     var candidates = List<FunctionId>()
     for owner in 0usize..sources.len() {
@@ -2071,7 +2082,17 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
                     }
                 }
             }
-            if let present(result) = inferred, !declarations[id.module_index].functions[id.index].result.is(result) {
+            let inferred_data: DataType? = match inferred {
+                present(ValueType.Concrete(scalar)) => present(DataType.from_scalar(scalar)),
+                present(ValueType.Product(pid)) => present(registry.store.product_data(pid)),
+                present(ValueType.Enumeration(eid)) => present(registry.store.enumeration_data(eid)),
+                present(ValueType.Optional(payload)) => present(registry.store.optional_data(payload)),
+                present(ValueType.Outcome(outcome)) => present(registry.store.outcome_data(outcome)),
+                present(ValueType.Array(array)) => present(registry.store.array_data(array)),
+                present(ValueType.Store(tid)) => present(if let present(sc) = checking.store_support.store_scalar(tid) { DataType.from_scalar(sc) } else { DataType.Store(tid) }),
+                _ => none
+            }
+            if let present(result) = inferred_data, !declarations[id.module_index].functions[id.index].result.is(result) {
                 declarations[id.module_index].functions[id.index].result = result
                 changed = true
             }
@@ -2110,11 +2131,11 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     for owner in 0usize..declarations.len() {
         declarations[owner].typed_annotations = core.mem.replace(mut registry.annotations[owner], Map<u32, TypeId>())
     }
-    var product_states = try layout_products(sources, mut declarations, mounts, libraries, registry.store)
+    var product_states = try layout_products(sources, mut declarations, mounts, libraries, mut registry.store)
     phase_time("types and layouts", mut clock)
-    try resolve_signatures(registry.store, sources, mut declarations, mut product_states, mounts, libraries)
+    try resolve_signatures(mut registry.store, sources, mut declarations, mut product_states, mounts, libraries)
     phase_time("signatures", mut clock)
-    match capture resolve_defaults(registry.store, sources, mut declarations, product_states) {
+    match capture resolve_defaults(mut registry.store, sources, mut declarations, product_states) {
         success(_) => {},
         failure(error) => { throw error }
     }
@@ -2128,7 +2149,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
         let pkg = sources[*root].package_index
         if pkg != sources[0usize].package_index { let _ = library_packages.insert(pkg) }
     }
-    let uninferred = try infer_results(sources, mut declarations, product_states, constant_items, mounts, libraries, applications, library_packages, registry)
+    let uninferred = try infer_results(sources, mut declarations, product_states, constant_items, mounts, libraries, applications, library_packages, mut registry)
     fill_erased_shapes(sources, mut declarations)
     try check_opaque_results(registry.store, sources, declarations, mounts, libraries)
     var pending = vec_deque.new<DefinitionWork>()
@@ -2197,7 +2218,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     var initializers = with_capacity<BodyFacts>(constant_items.len())
     for constant in constant_items.as_slice() {
         if constant.elements.is_present() || (if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct(_, _) | ConstantType.Deferred(_) = constant.ty { true } else { false }) {
-            initializers.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
+            initializers.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>()))
             continue
         }
         let owner = constant.module_index
@@ -2226,6 +2247,8 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
         let CheckedDefinition.Body(facts, _, _) = take definition else {
             throw unsupported(node(context.source.syntax, constant.initializer).span)
         }
+        var facts = take facts
+        facts.resolve_pending_arrays(mut registry.store)
         initializers.push(take facts)
     }
     var enqueued = Set<(usize, usize)>()
@@ -2238,7 +2261,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
         var owner_bodies = with_capacity<BodyFacts>(count)
         var owner_counts = with_capacity<usize>(count)
         for index in 0usize..count {
-            owner_bodies.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
+            owner_bodies.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>()))
             owner_counts.push(0usize)
             if !is_lib {
                 let fn_decl = node(source_file(sources, owner).syntax, declarations[owner].functions[index].declaration)
@@ -2274,7 +2297,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             } else { false }
             if function.is_c_import() || is_async_ctor {
                 CheckedDefinition.Body(
-                    BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()),
+                    BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>()),
                     0usize, List<Specialization>())
             } else {
                 let context = Context(source_file(sources, owner), read sources, id, read declarations,
@@ -2412,10 +2435,11 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             }
         }
         var facts = take facts
+        facts.resolve_pending_arrays(mut registry.store)
         for request in take requests {
             let call = request.call
             let effect = request.effect
-            let target = try intern_specialization(registry.store, take request, sources, product_states, mut declarations, mut instances, mut pending)
+            let target = try intern_specialization(mut registry.store, take request, sources, product_states, mut declarations, mut instances, mut pending)
             let _ = enqueued.insert((target.module_index, target.index))
             let binding = match effect {
                 SpecializedEffect.Plain => if node(source_file(sources, owner).syntax, call).kind.is(NodeKind.GenericApply) {
@@ -2508,7 +2532,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             }
         }
         while bodies[owner].len() <= id.index {
-            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
+            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>()))
             counts[owner].push(0usize)
         }
         bodies[owner][id.index] = take facts
@@ -2517,7 +2541,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     for owner in 0usize..sources.len() {
         let total = declarations[owner].functions.len()
         while bodies[owner].len() < total {
-            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
+            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>()))
             counts[owner].push(0usize)
         }
     }

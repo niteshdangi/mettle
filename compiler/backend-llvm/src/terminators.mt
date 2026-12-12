@@ -92,7 +92,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
     match read block.terminator {
         Terminator.Abort => out.push_str("  call void @llvm.trap()\n  unreachable\n"),
         Terminator.Panic(message) => {
-            let view = value_at(block, block_id, base, message)
+            let view = value_at(program, block, block_id, base, message)
             append_format(mut out, f"  %panic.message.{block_id} = extractvalue {{ ptr, i64 }} ")
             append_value(mut out, view)
             append_format(mut out, f", 0\n  %panic.length.{block_id} = extractvalue {{ ptr, i64 }} ")
@@ -116,7 +116,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                     append_indirect_call(mut out, program, signature, block, block_id, base, operand, contract, arguments, none)
                     if contract < program.callables.len(), let present(error) = program.callables[contract].error {
                         let sig = read program.callables[contract]
-                        let res = if let present(o) = sig.outcome { DataType.Outcome(o) } else { DataType.from_scalar(sig.result) }
+                        let res = if let present(o) = sig.outcome { program.types.find_outcome_data(o).or_panic() } else { DataType.from_scalar(sig.result) }
                         present((res, program.types.copy_value_type(error)))
                     } else { none }
                 }
@@ -132,12 +132,12 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
         Terminator.SwitchOutcome(outcome, value, succeeded, failed) => {
             let tagged = if is_llvm_ptr_slot(program, signature, block, value) {
                 append_format(mut out, f"  %sw.deref.{block_id} = load ")
-                append_data_type(mut out, program, DataType.Outcome(outcome))
+                append_data_type(mut out, program, program.types.find_outcome_data(outcome).or_panic())
                 out.push_str(", ptr ")
-                append_value(mut out, value_at(block, block_id, base, value))
+                append_value(mut out, value_at(program, block, block_id, base, value))
                 out.push('\n')
                 Value.SwitchDeref(block_id)
-            } else { value_at(block, block_id, base, value) }
+            } else { value_at(program, block, block_id, base, value) }
             append_tagged_dispatch(mut out, program, program.types.effect_value_type(outcome.ok), program.types.effect_value_type(outcome.err),
                 tagged, block_id, present(succeeded.block), failed.block)
         },
@@ -155,7 +155,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                 if !is_unit_type(payload) {
                     let field = arm + 1usize
                     append_format(mut out, f"  %owned.payload.{arm_label}.{block_id} = getelementptr ")
-                    append_data_type(mut out, program, DataType.Outcome(outcome))
+                    append_data_type(mut out, program, program.types.find_outcome_data(outcome).or_panic())
                     append_format(mut out, f", ptr %root{root}, i32 0, i32 {field}\n  %invoke.{arm_label}.{block_id} = load ")
                     append_data_type(mut out, program, payload)
                     append_format(mut out, f", ptr %owned.payload.{arm_label}.{block_id}\n")
@@ -173,7 +173,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             append_format(mut out, f"  %optional.present.{block_id} = icmp eq i32 %invoke.tag.{block_id}, 1\n")
             append_format(mut out, f"  br i1 %optional.present.{block_id}, label %owned.success.{block_id}, label %b{no_block}\nowned.success.{block_id}:\n")
             append_format(mut out, f"  %owned.payload.success.{block_id} = getelementptr ")
-            append_data_type(mut out, program, DataType.Optional(payload))
+            append_data_type(mut out, program, program.types.find_optional_data(payload).or_panic())
             append_format(mut out, f", ptr %root{root}, i32 0, i32 1\n  %invoke.success.{block_id} = load ")
             let ty = program.types.copy_value_type(payload)
             append_data_type(mut out, program, ty)
@@ -182,8 +182,8 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             append_format(mut out, f"  br label %b{yes_block}\n")
         },
         Terminator.SwitchOptional(payload, value, yes, no) => {
-            let optional = DataType.Optional(payload)
-            let raw_val = value_at(block, block_id, base, value)
+            let optional = program.types.find_optional_data(payload).or_panic()
+            let raw_val = value_at(program, block, block_id, base, value)
             let deref = is_llvm_ptr_slot(program, signature, block, value)
             if deref {
                 append_format(mut out, f"  %sw.deref.{block_id} = load ")
@@ -224,7 +224,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             }
             let variant = read item.variants[ordinal]
             let deref = is_llvm_ptr_slot(program, signature, block, operand)
-            let value = value_at(block, block_id, base, operand)
+            let value = value_at(program, block, block_id, base, operand)
             let owner = id.module_index
             let item_index = id.index
             if deref {
@@ -324,7 +324,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                 return
             }
             let variant = read item.variants[ordinal]
-            let address = value_at(block, block_id, base, operand)
+            let address = value_at(program, block, block_id, base, operand)
             append_format(mut out, f"  %variant.tag.{block_id} = load i32, ptr ")
             append_value(mut out, address)
             out.push_str("\n")
@@ -355,7 +355,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             append_format(mut out, f"  br label %b{succeeded}\n")
         },
         Terminator.BranchOptionalCell(id, operand, yes, no) => {
-            let address = value_at(block, block_id, base, operand)
+            let address = value_at(program, block, block_id, base, operand)
             let failed = no.block
             let succeeded = yes.block
             append_format(mut out, f"  %variant.tag.{block_id} = load i32, ptr ")
@@ -369,13 +369,13 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             }
             if by_ref {
                 append_format(mut out, f"variant.ready.{block_id}:\n  %variant.field.{block_id}.0 = getelementptr ")
-                append_data_type(mut out, program, DataType.Optional(mettle_types.CopyPayload.Product(id)))
+                append_data_type(mut out, program, program.types.find_optional_data(mettle_types.CopyPayload.Product(id)).or_panic())
                 out.push_str(", ptr ")
                 append_value(mut out, address)
                 append_format(mut out, f", i32 0, i32 1\n  br label %b{succeeded}\n")
             } else {
                 append_format(mut out, f"variant.ready.{block_id}:\n  %variant.address.{block_id}.0 = getelementptr ")
-                append_data_type(mut out, program, DataType.Optional(mettle_types.CopyPayload.Product(id)))
+                append_data_type(mut out, program, program.types.find_optional_data(mettle_types.CopyPayload.Product(id)).or_panic())
                 out.push_str(", ptr ")
                 append_value(mut out, address)
                 append_format(mut out, f", i32 0, i32 1\n  %variant.field.{block_id}.0 = load ")
@@ -392,7 +392,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                 append_format(mut out, f"  %raise.deref.{block_id} = load ")
                 append_data_type(mut out, program, error)
                 out.push_str(", ptr ")
-                append_value(mut out, value_at(block, block_id, base, raised))
+                append_value(mut out, value_at(program, block, block_id, base, raised))
                 out.push('\n')
                 append_format(mut out, f"  %raise.{block_id} = insertvalue ")
                 append_result_type(mut out, program, result, present(error))
@@ -406,7 +406,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                 append_format(mut out, f" %outcome.{block_id}\n")
                 return
             }
-            append_effect_return(mut out, program, result, error, value_at(block, block_id, base, raised), block_id, true)
+            append_effect_return(mut out, program, result, error, value_at(program, block, block_id, base, raised), block_id, true)
         },
         Terminator.Return(returned) => {
             if let present(id) = signature.constructed_result(program.types) {
@@ -414,7 +414,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                     out.push_str("  store ")
                     append_product_type(mut out, id)
                     out.push_str(" ")
-                    append_value(mut out, value_at(block, block_id, base, returned))
+                    append_value(mut out, value_at(program, block, block_id, base, returned))
                     out.push_str(", ptr %result.slot\n")
                 }
                 out.push_str("  ret void\n")
@@ -425,7 +425,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                     append_format(mut out, f"  %ret.deref.{block_id} = load ")
                     append_data_type(mut out, program, result)
                     out.push_str(", ptr ")
-                    append_value(mut out, value_at(block, block_id, base, returned))
+                    append_value(mut out, value_at(program, block, block_id, base, returned))
                     out.push('\n')
                     append_format(mut out, f"  %outcome.{block_id} = insertvalue ")
                     append_result_type(mut out, program, result, present(error))
@@ -445,7 +445,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                         out.push_str("\n  store ")
                         append_data_type(mut out, program, actual_ty)
                         out.push_str(" ")
-                        append_value(mut out, value_at(block, block_id, base, returned))
+                        append_value(mut out, value_at(program, block, block_id, base, returned))
                         append_format(mut out, f", ptr %coerce.{block_id}.2\n")
                         Value.Coerced(block_id, 2u8)
                     }
@@ -455,18 +455,18 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                 if let present(conv) = product_to_fat_ptr_kind(program, signature, block, result, returned) {
                     var tag = new()
                     append_format(mut tag, f"coerce.{block_id}.3")
-                    append_product_to_fat_ptr(mut out, program, conv, value_at(block, block_id, base, returned), tag.as_text())
+                    append_product_to_fat_ptr(mut out, program, conv, value_at(program, block, block_id, base, returned), tag.as_text())
                     append_effect_return(mut out, program, result, error, Value.Coerced(block_id, 3u8), block_id, false)
                     return
                 }
-                append_effect_return(mut out, program, result, error, value_at(block, block_id, base, returned), block_id, false)
+                append_effect_return(mut out, program, result, error, value_at(program, block, block_id, base, returned), block_id, false)
                 return
             }
             if needs_place_deref(program, signature, block, result, returned) {
                 append_format(mut out, f"  %ret.deref.{block_id} = load ")
                 append_data_type(mut out, program, result)
                 out.push_str(", ptr ")
-                append_value(mut out, value_at(block, block_id, base, returned))
+                append_value(mut out, value_at(program, block, block_id, base, returned))
                 out.push_str("\n  ret ")
                 append_result_type(mut out, program, result)
                 append_format(mut out, f" %ret.deref.{block_id}\n")
@@ -488,7 +488,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                 out.push_str("\n  store ")
                 append_data_type(mut out, program, actual_ty)
                 out.push_str(" ")
-                append_value(mut out, value_at(block, block_id, base, returned))
+                append_value(mut out, value_at(program, block, block_id, base, returned))
                 append_format(mut out, f", ptr %ret.spill.{block_id}\n  ret ")
                 append_result_type(mut out, program, result)
                 append_format(mut out, f" %ret.spill.{block_id}\n")
@@ -497,7 +497,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             if let present(conv) = product_to_fat_ptr_kind(program, signature, block, result, returned) {
                 var tag = new()
                 append_format(mut tag, f"ret.fat.{block_id}")
-                append_product_to_fat_ptr(mut out, program, conv, value_at(block, block_id, base, returned), tag.as_text())
+                append_product_to_fat_ptr(mut out, program, conv, value_at(program, block, block_id, base, returned), tag.as_text())
                 out.push_str("  ret ")
                 append_result_type(mut out, program, result)
                 append_format(mut out, f" %ret.fat.{block_id}\n")
@@ -507,7 +507,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             append_result_type(mut out, program, result)
             if !is_unit_type(result) {
                 out.push_str(" ")
-                append_value(mut out, value_at(block, block_id, base, returned))
+                append_value(mut out, value_at(program, block, block_id, base, returned))
             }
             out.push_str("\n")
         },
@@ -521,12 +521,12 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             let deref = needs_place_deref(program, signature, block, DataType.from_scalar(Scalar.Bool), condition)
             if deref {
                 append_format(mut out, f"  %br.deref.{block_id} = load i1, ptr ")
-                append_value(mut out, value_at(block, block_id, base, condition))
+                append_value(mut out, value_at(program, block, block_id, base, condition))
                 out.push('\n')
             }
             out.push_str("  br i1 ")
             if deref { append_format(mut out, f"%br.deref.{block_id}") }
-            else { append_value(mut out, value_at(block, block_id, base, condition)) }
+            else { append_value(mut out, value_at(program, block, block_id, base, condition)) }
             append_format(mut out, f", label %b{true_block}, label %b{false_block}\n")
         }
     }

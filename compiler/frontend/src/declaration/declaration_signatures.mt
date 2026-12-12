@@ -240,7 +240,7 @@ fn check_overlapping_constructors(read sources: List<SourceModule>, read declara
     }
 }
 
-internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
+internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>): Unit throws CheckError {
     try resolve_interface_contracts(store, sources, mut declarations, layouts, mounts, libraries)
@@ -736,7 +736,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                                     module_index, annotation, true, false, false, true) {
                                     success(dt) if store.product_of(dt).is_present() => GenericType.Product(store.product_of(dt).or_panic()),
                                     success(dt) if store.enumeration_of(dt).is_present() => GenericType.Enumeration(store.enumeration_of(dt).or_panic()),
-                                    success(DataType.Optional(payload)) => GenericType.Optional(payload),
+                                    success(dt) if store.optional_payload_of(dt).is_present() => GenericType.Optional(store.optional_payload_of(dt).or_panic()),
                                     success(dt) if dt.scalar().is_present() => { let scalar = dt.scalar().or_panic(); GenericType.Scalar(scalar) },
                                     success(dt) if store.byte_slice_pointer_of(dt).is_present() => GenericType.ByteSlicePointer(store.byte_slice_pointer_of(dt).or_panic()),
                                     success(DataType.Store(tid)) => if store.is_pointer(tid) { GenericType.Store(tid) } else { GenericType.Scalar(Scalar.Unit) },
@@ -792,7 +792,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                                 annotation, true, true, false, true) {
                                 success(dt) if store.product_of(dt).is_present() => present(GenericType.Product(store.product_of(dt).or_panic())),
                                 success(dt) if store.enumeration_of(dt).is_present() => present(GenericType.Enumeration(store.enumeration_of(dt).or_panic())),
-                                success(DataType.Optional(payload)) => present(GenericType.Optional(payload)),
+                                success(dt) if store.optional_payload_of(dt).is_present() => present(GenericType.Optional(store.optional_payload_of(dt).or_panic())),
                                 success(dt) if dt.scalar().is_present() => { let scalar = dt.scalar().or_panic(); present(GenericType.Scalar(scalar)) },
                                 success(dt) if store.byte_slice_pointer_of(dt).is_present() => present(GenericType.ByteSlicePointer(store.byte_slice_pointer_of(dt).or_panic())),
                                 success(DataType.Store(tid)) => if store.is_pointer(tid) { present(GenericType.Store(tid)) } else { present(GenericType.Scalar(Scalar.Unit)) },
@@ -1101,12 +1101,12 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                         throw unsupported(annotation.span)
                     }
                     let place = if let present(place) = store.as_read_place(resolved) { place }
-                        else if let DataType.Optional(mettle_types.CopyPayload.Product(product)) = resolved,
+                        else if let present(mettle_types.CopyPayload.Product(product)) = store.optional_payload_of(resolved),
                             !declarations[product.module_index].products[product.index].copyable {
-                            DataType.Optional(mettle_types.CopyPayload.ReadProduct(product))
-                        } else if let DataType.Optional(mettle_types.CopyPayload.Enumeration(enumeration)) = resolved,
+                            store.optional_data(mettle_types.CopyPayload.ReadProduct(product))
+                        } else if let present(mettle_types.CopyPayload.Enumeration(enumeration)) = store.optional_payload_of(resolved),
                             !declarations[enumeration.module_index].enumerations[enumeration.index].copyable {
-                            DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(enumeration))
+                            store.optional_data(mettle_types.CopyPayload.ReadEnumeration(enumeration))
                         } else { resolved }
                     parameters.push(place)
                 } else if mutable {
@@ -1288,28 +1288,27 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                 let output_ty = if let present(err) = error {
                     let present(ok) = store.effect_payload(result) else { throw unsupported(annotation.span) }
                     let present(err_payload) = store.effect_payload(err) else { throw unsupported(annotation.span) }
-                    DataType.Outcome(OutcomeType(ok, err_payload))
+                    store.outcome_data(OutcomeType(ok, err_payload))
                 } else { result }
                 let output_owned = if let present(p) = store.product_of(output_ty) {
                     !declarations[p.module_index].products[p.index].copyable
                 } else if let present(e) = store.enumeration_of(output_ty) {
                     !declarations[e.module_index].enumerations[e.index].copyable
-                } else { match output_ty {
-                    DataType.Outcome(o) => {
-                        let ok_own = match o.ok {
-                            EffectPayload.Value(mettle_types.CopyPayload.Product(p)) => !declarations[p.module_index].products[p.index].copyable,
-                            EffectPayload.Value(mettle_types.CopyPayload.Enumeration(e)) => !declarations[e.module_index].enumerations[e.index].copyable,
-                            _ => false
-                        }
-                        let err_own = match o.err {
-                            EffectPayload.Value(mettle_types.CopyPayload.Product(p)) => !declarations[p.module_index].products[p.index].copyable,
-                            EffectPayload.Value(mettle_types.CopyPayload.Enumeration(e)) => !declarations[e.module_index].enumerations[e.index].copyable,
-                            _ => false
-                        }
-                        ok_own || err_own
-                    },
-                    _ => false
-                } }
+                } else if let present(o) = store.outcome_of(output_ty) {
+                    let ok_own = match o.ok {
+                        EffectPayload.Value(mettle_types.CopyPayload.Product(p)) => !declarations[p.module_index].products[p.index].copyable,
+                        EffectPayload.Value(mettle_types.CopyPayload.Enumeration(e)) => !declarations[e.module_index].enumerations[e.index].copyable,
+                        _ => false
+                    }
+                    let err_own = match o.err {
+                        EffectPayload.Value(mettle_types.CopyPayload.Product(p)) => !declarations[p.module_index].products[p.index].copyable,
+                        EffectPayload.Value(mettle_types.CopyPayload.Enumeration(e)) => !declarations[e.module_index].enumerations[e.index].copyable,
+                        _ => false
+                    }
+                    ok_own || err_own
+                } else if let DataType.Store(tid) = output_ty, let present((ok_tid, err_tid)) = store.outcome_parts(tid) {
+                    !store.is_copy(ok_tid) || !store.is_copy(err_tid)
+                } else { false }
                 let poll_enum = EnumId(module_index, base_enum_count + new_enums.len())
                 var poll_variants = List<EnumVariant>()
                 poll_variants.push(EnumVariant(b"Ready".to_vec(), 0u128, IndexRange(0u32, 0u32), alloc.vec.from_array([output_ty])))

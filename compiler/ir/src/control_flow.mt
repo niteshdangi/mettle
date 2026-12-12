@@ -219,8 +219,9 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
             try verify_edge(program, function, values, live, failed, span, err)
         },
         Terminator.SwitchOutcome(outcome, value, succeeded, failed) => {
-            if is_owned(program, DataType.Outcome(outcome)) { throw InvalidIr(Violation.Ownership, block.span) }
-            if value >= values.len() || !values[value].is(DataType.Outcome(outcome)) {
+            let present(ty) = program.types.find_outcome_data(outcome) else { throw InvalidIr(Violation.Operand, block.span) }
+            if is_owned(program, ty) { throw InvalidIr(Violation.Ownership, block.span) }
+            if value >= values.len() || !values[value].is(ty) {
                 throw InvalidIr(Violation.Operand, block.span)
             }
             if succeeded.block == failed.block { throw InvalidIr(Violation.BranchTarget, block.span) }
@@ -228,8 +229,8 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
             try verify_edge(program, function, values, live, failed, block.span, present(program.types.effect_value_type(outcome.err)))
         },
         Terminator.SwitchOwnedOutcome(outcome, source, success_root, failure_root, succeeded, failed) => {
-            let ty = DataType.Outcome(outcome)
             try verify_outcome(program, outcome, block.span)
+            let present(ty) = program.types.find_outcome_data(outcome) else { throw InvalidIr(Violation.Ownership, block.span) }
             if !(try owned_root(function, source, block.span)).is(ty) {
                 throw InvalidIr(Violation.Ownership, block.span)
             }
@@ -241,7 +242,8 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
         },
         Terminator.SwitchOptional(payload, value, yes, no) => {
             try verify_payload(program, payload, block.span, true)
-            if value >= values.len() || !compatible_operand(program, DataType.Optional(payload), values[value]) {
+            let present(ty) = program.types.find_optional_data(payload) else { throw InvalidIr(Violation.Operand, block.span) }
+            if value >= values.len() || !compatible_operand(program, ty, values[value]) {
                 throw InvalidIr(Violation.Operand, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
@@ -249,8 +251,8 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
             try verify_edge(program, function, values, live, no, block.span)
         },
         Terminator.SwitchOwnedOptional(payload, source, destination, yes, no) => {
-            let ty = DataType.Optional(payload)
             try verify_payload(program, payload, block.span, true)
+            let present(ty) = program.types.find_optional_data(payload) else { throw InvalidIr(Violation.Ownership, block.span) }
             if !(try owned_root(function, source, block.span)).is(ty) ||
                 !compatible_operand(program, program.types.copy_value_type(payload), try owned_root(function, destination, block.span)) {
                 throw InvalidIr(Violation.Ownership, block.span)

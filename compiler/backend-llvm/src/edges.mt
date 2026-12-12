@@ -127,7 +127,7 @@ fn append_incoming_value(mut out: String, read program: Program, read function: 
             let alt = alternate as u32
             append_format(mut out, f"%edge.fat.{source}.{alt}.{index}")
         } else {
-            append_value(mut out, value_at(block, source, base, s))
+            append_value(mut out, value_at(program, block, source, base, s))
         }
     }
     else { throw EmitError.InvalidIr(span) }
@@ -148,7 +148,7 @@ fn append_edge_derefs(mut out: String, read program: Program, read function: Fun
             append_format(mut out, f"  %edge.deref.{block_id}.{alt}.{param_idx} = load ")
             append_data_type(mut out, program, expected)
             out.push_str(", ptr ")
-            append_value(mut out, value_at(block, block_id, base, slot))
+            append_value(mut out, value_at(program, block, block_id, base, slot))
             out.push('\n')
         } else if needs_place_spill(program, function, block, expected, slot) {
             if underlying_place_value(program, function, block, block_id, base, slot).is_none() {
@@ -158,13 +158,13 @@ fn append_edge_derefs(mut out: String, read program: Program, read function: Fun
                 out.push_str("\n  store ")
                 append_data_type(mut out, program, actual_ty)
                 out.push_str(" ")
-                append_value(mut out, value_at(block, block_id, base, slot))
+                append_value(mut out, value_at(program, block, block_id, base, slot))
                 append_format(mut out, f", ptr %edge.spill.{block_id}.{alt}.{param_idx}\n")
             }
         } else if let present(conv) = product_to_fat_ptr_kind(program, function, block, expected, slot) {
             var tag = new()
             append_format(mut tag, f"edge.fat.{block_id}.{alt}.{param_idx}")
-            append_product_to_fat_ptr(mut out, program, conv, value_at(block, block_id, base, slot), tag.as_text())
+            append_product_to_fat_ptr(mut out, program, conv, value_at(program, block, block_id, base, slot), tag.as_text())
         }
     }
 }

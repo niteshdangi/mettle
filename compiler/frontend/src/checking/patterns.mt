@@ -260,14 +260,16 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
                 try check_scalar_pattern(context, mut body, child_id, scalar, register_bindings)
                 continue
             }
-            let value = present(match ty {
+            let value = present(if context.types.store.array_of(ty).is_present() || context.types.store.optional_payload_of(ty).is_present() || context.types.store.outcome_of(ty).is_present() {
+                ValueType.from_data(context.types.store, ty)
+            } else { match ty {
                 DataType.Store(tid) => {
                     if read_payload && !context.types.store.is_copy(tid), let present(product) = store_product_id(context, tid) {
                         ValueType.ReadProduct(product)
                     } else { store_value_type(context, tid) }
                 },
                 _ => ValueType.from_data(context.types.store, ty),
-            })
+            } })
             let slot = if subpattern.kind.is(NodeKind.PatternWildcard) { none }
             else if subpattern.kind.is(NodeKind.PatternArray) {
                 let present(vt) = value else { throw unsupported(subpattern.span) }
@@ -278,7 +280,7 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
                 let _ = try check_subpattern(context, mut body, child_id, vt, bind_payload && !read_payload, register_bindings)
                 none
             } else if subpattern.kind.is(NodeKind.PatternVariant) {
-                if let DataType.Optional(opt_payload) = ty {
+                if let present(opt_payload) = context.types.store.optional_payload_of(ty) {
                     let sub_arity = subpattern.children.end - subpattern.children.begin
                     if sub_arity == 0u32 { throw unsupported(subpattern.span) }
                     let sub_tag = node(parsed, child(parsed, subpattern, 0u32)).span
@@ -575,7 +577,7 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
         throw CheckError(CheckPhase.Type, subpattern.span, "tuple pattern requires a tuple value")
     }
     if subpattern.kind.is(NodeKind.PatternVariant) {
-        if let DataType.Optional(opt_payload) = payload {
+        if let present(opt_payload) = context.types.store.optional_payload_of(payload) {
             let sub_arity = subpattern.children.end - subpattern.children.begin
             if sub_arity == 0u32 { throw unsupported(subpattern.span) }
             let sub_tag = node(parsed, child(parsed, subpattern, 0u32)).span
@@ -629,7 +631,10 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
     }
     let index = body.local_count
     body.local_count += 1usize
-    let local_val = if read_payload, let DataType.Store(tid) = payload, !context.types.store.is_copy(tid),
+    let is_bridge_store = context.types.store.array_of(payload).is_present() || context.types.store.optional_payload_of(payload).is_present() || context.types.store.outcome_of(payload).is_present()
+    let local_val = if is_bridge_store {
+        ValueType.from_result(context.types.store, payload)
+    } else if read_payload, let DataType.Store(tid) = payload, !context.types.store.is_copy(tid),
         let present(product) = store_product_id(context, tid) {
         ValueType.ReadProduct(product)
     } else if writable {
