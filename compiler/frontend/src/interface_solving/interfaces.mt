@@ -225,6 +225,8 @@ type Interface {
     parents: List<Parent>
     static_bound: bool
     sized_bound: bool
+    // Every method declaration in source order (the erased shape's slot order).
+    method_declarations: List<NodeId>
 }
 
 pub fn unsafe_extension(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem): bool {
@@ -632,6 +634,7 @@ extend Table {
         var consuming_methods = Map<List<u8>, NodeId>()
         var generic_methods = Map<List<u8>, NodeId>()
         var abstract_methods = Map<List<u8>, AbstractReadMethod>()
+        var method_declarations = List<NodeId>()
         abstract_parameters = abstract_parameters && associated.is_empty() && !unsafe_interface
         if abstract_parameters {
             for index in members.children.begin..members.children.end {
@@ -717,6 +720,7 @@ extend Table {
             let id = parsed.children[index as usize]
             let member = node(parsed, id)
             if member.kind.is(NodeKind.AssociatedType) || member.kind.is(NodeKind.Constant) { continue }
+            if member.kind.is(NodeKind.Function) { let declared = id; method_declarations.push(declared) }
             if abstract_parameters {
                 let method = try Interface.abstract_read_method(bytes, parsed, id, generics)
                 let spelling = method.shape.name.as_slice().to_vec()
@@ -800,7 +804,7 @@ extend Table {
             take consuming_methods, take generic_methods, take associated, take associated_families, take associated_bounds,
             take associated_defaults,
             Map<InstanceKey, usize>(), Map<InstanceKey, usize>(),
-            take parent_annotations, List<Parent>(), false, false))
+            take parent_annotations, List<Parent>(), false, false, take method_declarations))
         (take spelling, index)
     }
 
@@ -808,6 +812,8 @@ extend Table {
         let methods = read self.declarations[index].typed_methods
         if methods.is_empty() { none } else { present(methods) }
     }
+
+    pub fn method_declarations(index: usize): read [NodeId] from self { self.declarations[index].method_declarations.as_slice() }
 
     pub fn abstract_methods(index: usize): read Map<List<u8>, AbstractReadMethod> from self {
         read self.declarations[index].abstract_methods

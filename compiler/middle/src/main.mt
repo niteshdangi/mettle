@@ -753,7 +753,7 @@ fn eval_simple_index(mut builder: Builder, read source: SourceFile, read parsed:
 fn type_name_bytes(read checked: List<CheckedModule>, identity: TypeIdentity): List<u8> {
     let pointee = match identity {
         TypeIdentity.Text => { return b"Text".to_vec() },
-        TypeIdentity.Erased => { return b"any".to_vec() },
+        TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { return b"any".to_vec() },
         TypeIdentity.Named(value) | TypeIdentity.Slice(value) | TypeIdentity.Optional(value) | TypeIdentity.Pointer(_, value) => value
     }
     let spelling = match pointee {
@@ -1313,7 +1313,10 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
             Work.Erase(argument, at) => {
                 let value = try builder.pop_value(at)
                 let present(erasure) = expressions.erasure(argument) else { throw LoweringError.Inconsistent(at) }
-                if let present(table) = erasure.table.as_view() {
+                let owner_pair: (ProductId, ProductId)? = erasure.owner
+                if let present(pair) = owner_pair, let present(table) = erasure.table.as_view() {
+                    try unsize_owner(mut builder, checked, value, pair.0, pair.1, table, at)
+                } else                 if let present(table) = erasure.table.as_view() {
                     let shape = table.shape
                     builder.emit_value(Operation.EraseView(table.duplicate(), value.slot), DataType.Erased(shape), at)
                 } else {
@@ -2162,4 +2165,49 @@ pub fn lower(read sources: List<SourceModule>, read checked: List<CheckedModule>
             throw LoweringError.Invalid(error)
         }
     }
+}
+
+// Owner unsizing (`Heap<T>` to `Heap<any I>`): a bitwise move that rebuilds the owner with its payload
+// pointer erased through `table`. The fields are read from a borrow of the source, the target is
+// constructed from them, then the source is forgotten (its destructor must not run).
+fn unsize_owner(mut builder: Builder, read checked: List<CheckedModule>, value: Value, source: ProductId, target: ProductId,
+    read table: mettle_types.ErasedTable, at: Span): Unit throws LoweringError {
+    let rooted = if value.root.is_present() { value } else {
+        let root = builder.new_root(DataType.Product(source))
+        let present(index) = root.root else { throw LoweringError.Inconsistent(at) }
+        builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(index, value.slot), at))
+        root
+    }
+    let present(source_root) = rooted.root else { throw LoweringError.Inconsistent(at) }
+    builder.emit_value(Operation.BorrowOwned(source_root, false), DataType.ReadProductPlace(source), at)
+    let place = try builder.pop_value(at)
+    let fields = read checked[source.module_index].products[source.index].fields
+    var operands = with_capacity<usize>(fields.len())
+    for index in 0usize..fields.len() {
+        let field_type = try field_data_type(fields[index].field_type, at)
+        if index != 0usize && owns_value(checked, field_type) { throw LoweringError.Unsupported(at) }
+        builder.emit_value(Operation.LoadField(source, index, place.slot), field_type, at)
+        let loaded = try builder.pop_value(at)
+        if index != 0usize { operands.push(loaded.slot); continue }
+        let DataType.Pointer(pointer) = field_type else { throw LoweringError.Inconsistent(at) }
+        let payload_place = match pointer.pointee {
+            Pointee.Product(id) => DataType.ProductPlace(id),
+            Pointee.Scalar(scalar) => DataType.ScalarPlace(scalar),
+            Pointee.Enumeration(id) => DataType.ReadEnumPlace(id),
+            _ => { throw LoweringError.Unsupported(at) }
+        }
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, payload_place, loaded.slot)), payload_place, at)
+        let payload = try builder.pop_value(at)
+        let shape = table.shape
+        builder.emit_value(Operation.EraseView(table.duplicate(), payload.slot), DataType.Erased(shape), at)
+        let erased = try builder.pop_value(at)
+        operands.push(erased.slot)
+    }
+    builder.emit_value(Operation.Construct(target, take operands), DataType.Product(target), at)
+    let rebuilt = try builder.pop_value(at)
+    builder.emit_value(Operation.MoveOwned(source_root), DataType.Product(source), at)
+    let moved = try builder.pop_value(at)
+    builder.emit_value(Operation.Ext(ExtOp.make(24u8, DataType.Scalar(Scalar.Unit), moved.slot)), DataType.Scalar(Scalar.Unit), at)
+    let _ = try builder.pop_value(at)
+    builder.values.push(rebuilt)
 }

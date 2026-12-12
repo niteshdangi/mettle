@@ -1311,7 +1311,7 @@ fn generic_arg_from_identity(identity: TypeIdentity): GenericArgument? {
         TypeIdentity.Slice(pt) => present(GenericArgument.Slice(pt)),
         TypeIdentity.Pointer(acc, pt) => present(GenericArgument.Pointer(acc, pt)),
         TypeIdentity.Text => present(GenericArgument.Text),
-        TypeIdentity.Erased => none
+        TypeIdentity.Erased | TypeIdentity.ErasedView(_) => none
     }
 }
 

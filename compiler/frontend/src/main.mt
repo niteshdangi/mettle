@@ -147,7 +147,8 @@ fn format_type_identity<region r>(read context: Context<region r>, id: TypeIdent
             if let PointerAccess.Mut = access { out.push_str("*mut ") } else { out.push_str("*const ") }
             format_pointee(context, pointee, mut out)
         },
-        TypeIdentity.Erased => out.push_str("_")
+        TypeIdentity.Erased => out.push_str("_"),
+        TypeIdentity.ErasedView(_) => out.push_str("any _")
     }
 }
 
@@ -1814,6 +1815,7 @@ fn value_field_type(field: FieldType, span: Span): ValueType throws CheckError {
         FieldType.Outcome(outcome) => ValueType.Outcome(outcome),
         FieldType.Callable(id) => ValueType.Callable(id),
         FieldType.ByteSlicePointer(access) => ValueType.ByteSlicePointer(access),
+        FieldType.ErasedPointer(_, shape) => ValueType.Erased(shape),
         FieldType.MutableRegionBytes => ValueType.MutableBytes(SliceBacking.Anonymous),
         FieldType.ThinPointer(access, pointee) => ValueType.Pointer(mettle_types.ThinPointer(access, pointee))
     }
@@ -2060,9 +2062,10 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     let (scopes, constant_items) = try collect_scopes(sources, mounts, libraries, false)
     phase_time("scopes", mut clock)
     var declarations = take scopes
+    // Erased shapes first: owner applications over `any I` (`heap any I`) carry their shape.
+    collect_erased_types(sources, mut declarations, mounts, libraries)
     var applications = try collect_product_applications(sources, mut declarations, mounts, libraries, constant_items)
     collect_callable_types(sources, mut declarations, mounts, libraries)
-    collect_erased_types(sources, mut declarations, mounts, libraries)
     var product_states = try layout_products(sources, mut declarations, mounts, libraries)
     var registry = TypeRegistry.new(sources.len())
     declare_nominals(sources, declarations, mut registry)
@@ -2629,7 +2632,9 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
 
 // How an argument becomes an erased view (port of bootstrap/semantics erasure coercions): erase a
 // concrete place through a method table, or walk direct-parent tables for a superinterface upcast.
-pub type ErasedArgument { pub upcast: NodeId?; pub path: List<usize>; pub table: mettle_types.ErasedTable? }
+// `owner`: an owner coercion `Heap<T>` to `Heap<any I>` (source and target instances), erasing the
+// payload pointer through `table`; see bootstrap/semantics/unsizing.cpp ownerUnsizeCoercion.
+pub type ErasedArgument { pub upcast: NodeId?; pub path: List<usize>; pub table: mettle_types.ErasedTable?; pub owner: (ProductId, ProductId)? }
 
 // Port of the seed's opaque-result check: the hidden type a `some I` body yields must implement I.
 fn check_opaque_results(read sources: List<SourceModule>, read declarations: List<Declarations>,

@@ -795,7 +795,7 @@ pub fn identity_type(read sources: List<SourceModule>, read declarations: List<D
             let mode = match access { PointerAccess.Read => ParameterMode.Read, PointerAccess.Mut => ParameterMode.Mut }
             present(registry.store.pointer_type(payload, mode))
         },
-        TypeIdentity.Erased => none
+        TypeIdentity.Erased | TypeIdentity.ErasedView(_) => none
     }
 }
 

@@ -683,7 +683,9 @@ extend Pointee {
     }
 }
 
-pub copy enum TypeIdentity { Named(Pointee), Text, Slice(Pointee), Optional(Pointee), Pointer(PointerAccess, Pointee), Erased }
+pub copy enum TypeIdentity { Named(Pointee), Text, Slice(Pointee), Optional(Pointee), Pointer(PointerAccess, Pointee), Erased,
+    // An `any I` type argument with its erased shape (Declarations.erased_shapes); `Erased` alone is an unknown argument.
+    ErasedView(usize) }
 extend TypeIdentity {
     pub fn key(): (usize, usize, usize) {
         match self {
@@ -692,7 +694,8 @@ extend TypeIdentity {
             TypeIdentity.Text => (6usize, 0usize, 0usize),
             TypeIdentity.Optional(value) => value.identity_key(7usize),
             TypeIdentity.Pointer(access, value) => value.identity_key(if let PointerAccess.Mut = access { 10usize } else { 13usize }),
-            TypeIdentity.Erased => (16usize, 0usize, 0usize)
+            TypeIdentity.Erased => (16usize, 0usize, 0usize),
+            TypeIdentity.ErasedView(shape) => (17usize, shape, 0usize)
         }
     }
 }
@@ -700,7 +703,9 @@ extend TypeIdentity {
 pub copy enum FieldType {
     Scalar(Scalar), ThinPointer(PointerAccess, Pointee), ByteSlicePointer(PointerAccess), Product(ProductId), Enumeration(EnumId), StaticBytes,
     Optional(CopyPayload), Outcome(OutcomeType), StaticText, BorrowedText, RegionText(usize), RegionSlice(Pointee, usize), RegionReadProduct(ProductId, usize), RegionMutProduct(ProductId, usize),
-    ErasedMutWrite(ProductId, usize), MutableRegionBytes, ByteTail, Callable(usize), Array(ScalarArray)
+    ErasedMutWrite(ProductId, usize), MutableRegionBytes, ByteTail, Callable(usize), Array(ScalarArray),
+    // `ptr<access any I>` in a generic owner (`Heap<any I>.p`): data pointer and method table, like DataType.Erased.
+    ErasedPointer(PointerAccess, usize)
 }
 
 pub copy type ObjectLayout {

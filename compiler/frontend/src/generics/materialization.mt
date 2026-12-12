@@ -586,7 +586,9 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
         } else if actual.kind.is(NodeKind.TypeSlice) {
             TypeIdentity.Slice(Pointee.Scalar(Scalar.U8))
         } else if actual.kind.is(NodeKind.TypeErased) {
-            TypeIdentity.Erased
+            if let present(shape) = super.super.types.nominal_types.erased_view(declarations, parsed, scope, actual) {
+                TypeIdentity.ErasedView(shape)
+            } else { TypeIdentity.Erased }
         } else if actual.kind.is(NodeKind.TypeName),
             let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, scope, actual) {
             TypeIdentity.Text
@@ -642,6 +644,7 @@ fn identity_to_data(identity: TypeIdentity, read declarations: List<Declarations
         TypeIdentity.Optional(p) => DataType.Optional(try copy_payload_from_pointee(p, span)),
         TypeIdentity.Pointer(acc, p) => DataType.Pointer(mettle_types.ThinPointer(acc, p)),
         TypeIdentity.Text => if read access == b"mut" { DataType.ByteSlicePointer(PointerAccess.Mut) } else { DataType.BorrowedText },
+        TypeIdentity.ErasedView(shape) => DataType.Erased(shape),
         TypeIdentity.Slice(_) | TypeIdentity.Erased => DataType.ByteSlicePointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
     }
 }

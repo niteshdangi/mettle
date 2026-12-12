@@ -3,8 +3,8 @@
 import alloc.vec.List;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode };
-import mettle_types.{ ErasedTable, FunctionRef };
-import super.super.{ Binding, Body, CheckError, CheckPhase, Context, ErasedArgument, Fact, ValueType, child, name, node };
+import mettle_types.{ ErasedTable, FieldType, FunctionRef, Pointee, PointerAccess, ProductId, Scalar, TypeIdentity };
+import super.super.{ Binding, Body, CheckError, CheckPhase, Context, ErasedArgument, Fact, ValueType, child, declared_module, name, node };
 import super.super.interface_solving.interfaces;
 import super.super.resolution.intrinsics.operator_span;
 import super.places.ungroup;
@@ -102,7 +102,7 @@ internal fn erased_argument<region r>(read context: Context<region r>, mut body:
         let present(path) = upcast_path(context, actual, shape) else {
             throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
         }
-        let key0 = argument.index; let _ = body.erasures.insert(key0, ErasedArgument(present(inner), take path, none))
+        let key0 = argument.index; let _ = body.erasures.insert(key0, ErasedArgument(present(inner), take path, none, none))
         body.record(argument, Fact(present(ValueType.Erased(shape)), none, none))
         return value.is_present()
     }
@@ -115,12 +115,12 @@ internal fn erased_argument<region r>(read context: Context<region r>, mut body:
         let present(path) = upcast_path(context, found, shape) else {
             throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
         }
-        let key0 = argument.index; let _ = body.erasures.insert(key0, ErasedArgument(present(inner), take path, none))
+        let key0 = argument.index; let _ = body.erasures.insert(key0, ErasedArgument(present(inner), take path, none, none))
         return true
     }
     let target = try erasure_target(actual, span)
     let table = try erased_table(context, shape, target, span)
-    let key0 = argument.index; let _ = body.erasures.insert(key0, ErasedArgument(none, List<usize>(), present(table)))
+    let key0 = argument.index; let _ = body.erasures.insert(key0, ErasedArgument(none, List<usize>(), present(table), none))
     actual.is_present()
 }
 
@@ -179,4 +179,74 @@ fn blocked_shape<region r>(read context: Context<region r>, shape: usize): bool 
         if blocked_shape(context, parent) { return true }
     }
     false
+}
+
+// Whether `origin` is one of alloc's owner types (bootstrap/types/type.cpp ownerSpelling).
+fn owner_origin<region r>(read context: Context<region r>, origin: ProductId): bool {
+    if origin.module_index >= context.declarations.len() || origin.index >= context.declarations[origin.module_index].products.len() { return false }
+    let present(root) = context.libraries.get(b"alloc".to_vec()) else { return false }
+    let name = read context.declarations[origin.module_index].products[origin.index].name
+    let module_name = if name.as_slice() == b"Heap" { b"boxed".to_vec() }
+        else if name.as_slice() == b"Shared" { b"arc".to_vec() }
+        else if name.as_slice() == b"LocalShared" { b"rc".to_vec() }
+        else { return false }
+    let present(owner_module) = declared_module(context.sources, *root, take module_name) else { return false }
+    owner_module.index == origin.module_index
+}
+
+// Owner unsizing (bootstrap/semantics/unsizing.cpp ownerUnsizeCoercion): `source` and `target` are
+// instances of the same owner whose payload pointer goes from `ptr<mut T>` (T sized) to
+// `ptr<mut any I>`, every other argument equal. Returns the erased shape and T's interface target.
+fn owner_unsize<region r>(read context: Context<region r>, source: ProductId, target: ProductId): (usize, interfaces.Target)? {
+    if source.module_index >= context.declarations.len() || source.index >= context.declarations[source.module_index].products.len() { return none }
+    if source.index >= context.layouts[source.module_index].len() || target.index >= context.layouts[target.module_index].len() { return none }
+    let present(from) = context.declarations[source.module_index].products[source.index].application.as_view() else { return none }
+    let present(to) = context.declarations[target.module_index].products[target.index].application.as_view() else { return none }
+    if !from.origin.is(to.origin) || !owner_origin(context, from.origin) { return none }
+    if from.arguments.len() < 2usize || from.arguments.len() != to.arguments.len() { return none }
+    let from_fields = read context.layouts[source.module_index][source.index].fields
+    let to_fields = read context.layouts[target.module_index][target.index].fields
+    if from_fields.is_empty() || from_fields.len() != to_fields.len() { return none }
+    let TypeIdentity.ErasedView(shape) = to.arguments[0usize] else { return none }
+    let TypeIdentity.Named(payload) = from.arguments[0usize] else { return none }
+    let FieldType.ThinPointer(PointerAccess.Mut, pointee) = from_fields[0usize].field_type else { return none }
+    let FieldType.ErasedPointer(PointerAccess.Mut, field_shape) = to_fields[0usize].field_type else { return none }
+    if field_shape != shape || pointee.identity_key() != payload.identity_key() { return none }
+    for index in 1usize..from.arguments.len() {
+        if from.arguments[index].key() != to.arguments[index].key() { return none }
+    }
+    let erased_target = match payload {
+        Pointee.Product(id) => interfaces.Target.Product(id),
+        Pointee.Enumeration(id) => interfaces.Target.Enumeration(id),
+        Pointee.Scalar(scalar) => interfaces.Target.Scalar(scalar),
+        _ => { return none }
+    }
+    present((shape, erased_target))
+}
+
+// Check `id` where the owner instance `target` (a `Heap<any I>`) is expected: an owner of a sized
+// payload coerces by erasing its payload pointer.
+internal fn owner_erasure<region r>(read context: Context<region r>, mut body: Body, id: NodeId, reachable: bool,
+    target: ProductId): ValueType? throws CheckError {
+    let span = node(context.source.syntax, id).span
+    let value = try expression(context, mut body, id, reachable)
+    let present(ValueType.Product(source)) = value else { return value }
+    if source.is(target) { return value }
+    let present((shape, erased_target)) = owner_unsize(context, source, target) else {
+        throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
+    }
+    if blocked_shape(context, shape) {
+        throw CheckError(CheckPhase.Type, span, "interface method is not dispatchable with this erased contract")
+    }
+    let table = try erased_table(context, shape, erased_target, span)
+    let key0 = id.index; let _ = body.erasures.insert(key0, ErasedArgument(none, List<usize>(), present(table), present((source, target))))
+    present(ValueType.Product(target))
+}
+
+// Whether `target` is an owner instance over an erased payload (`Heap<any I>`).
+internal fn erased_owner<region r>(read context: Context<region r>, target: ProductId): bool {
+    if target.module_index >= context.declarations.len() || target.index >= context.declarations[target.module_index].products.len() { return false }
+    let present(to) = context.declarations[target.module_index].products[target.index].application.as_view() else { return false }
+    if to.arguments.is_empty() { return false }
+    if let TypeIdentity.ErasedView(_) = to.arguments[0usize] { owner_origin(context, to.origin) } else { false }
 }

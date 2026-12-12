@@ -309,7 +309,7 @@ fn append_type_identity(mut out: String, identity: TypeIdentity): Unit {
             append_pointee(mut out, pointee)
             out.push('>')
         },
-        TypeIdentity.Erased => out.push_str("any")
+        TypeIdentity.Erased | TypeIdentity.ErasedView(_) => out.push_str("any")
     }
 }
 

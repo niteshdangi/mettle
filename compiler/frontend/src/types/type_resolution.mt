@@ -566,7 +566,10 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                             if !parameters[frame.index].unsized {
                                 throw CheckError(CheckPhase.Type, actual.span, "generic type argument must be sized")
                             }
-                            work.push(TypeWork.Bind(frame, present(TypeIdentity.Erased)))
+                            let erased = if let present(shape) = super.nominal_types.erased_view(declarations, parsed, frame.scope, actual) {
+                                TypeIdentity.ErasedView(shape)
+                            } else { TypeIdentity.Erased }
+                            work.push(TypeWork.Bind(frame, present(erased)))
                         } else if let present(scalar) = try atomic_scalar_field(sources, declarations,
                             mounts[sources[frame.scope].package_index], libraries, frame.scope, actual) {
                             work.push(TypeWork.Bind(frame, present(TypeIdentity.Named(Pointee.Scalar(scalar)))))
@@ -881,14 +884,15 @@ internal fn fill_erased_shapes(read sources: List<SourceModule>, mut declaration
         var methods = List<mettle_types.ErasedMethod>()
         let source = source_file(sources, module_index)
         let table = read declarations[module_index].interfaces
-        if let present(typed) = table.typed_methods(index) {
+        let declared = table.method_declarations(index)
+        if !declared.is_empty() {
             let witness = table.some_instance(index)
-            for method_id in interfaces.source_ordered(typed).as_slice() {
+            for method_id in declared {
                 let item = node(source.syntax, method_id)
                 let success(shape) = capture interfaces.method_shape(source.bytes.as_slice(), source.syntax, item) else {
                     // Async methods have no dispatch shape: calls through the view are rejected.
                     if !declaration_has_word(source.bytes.as_slice(), item.span.begin, item.span.end, b"async") { continue }
-                    let present(method_name) = method_name_of(typed, method_id) else { continue }
+                    let present(method_name) = function_name_of(source.bytes.as_slice(), source.syntax, item) else { continue }
                     var message = b"async method '".to_vec()
                     append_bytes(mut message, method_name.as_slice())
                     append_bytes(mut message, b"' is not available through 'any ")
@@ -903,12 +907,15 @@ internal fn fill_erased_shapes(read sources: List<SourceModule>, mut declaration
                         shapes[cursor].blocked = b"interface method is not dispatchable: it takes a Self input".to_vec()
                     }
                 }
+                if shape.receiver_mode as u32 == interfaces.Receiver.Static as u32 {
+                    shapes[cursor].blocked = b"interface method is not dispatchable: it has no receiver".to_vec()
+                }
                 let mutable = shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32
                 var parameters = List<DataType>()
                 var result = DataType.Scalar(Scalar.Unit)
                 if let present(instance) = witness, let present(target) = table.instance_methods(instance).get(shape.name) {
                     let function = read declarations[target.module_index].functions[target.index]
-                    for position in 1usize..function.parameters.len() {
+                    for position in 1usize..(if function.parameters.is_empty() { 1usize } else { function.parameters.len() }) {
                         let copied0 = function.parameters[position]
                         parameters.push(copied0)
                     }
@@ -942,9 +949,11 @@ fn identifier_byte(value: u8): bool {
     (value >= 97u8 && value <= 122u8) || (value >= 65u8 && value <= 90u8) || (value >= 48u8 && value <= 57u8) || value == 95u8
 }
 
-fn method_name_of(read methods: Map<List<u8>, mettle_syntax.NodeId>, id: mettle_syntax.NodeId): List<u8>? {
-    for entry in methods {
-        if entry.value.index == id.index { return present(entry.key.as_slice().to_vec()) }
+// The declared name of a function node (its first Name child).
+fn function_name_of(read bytes: [u8], read parsed: mettle_syntax.Parsed, item: SyntaxNode): List<u8>? {
+    for position in item.children.begin..item.children.end {
+        let part = node(parsed, parsed.children[position as usize])
+        if part.kind.is(NodeKind.Name) { return present(bytes[part.span.begin as usize..part.span.end as usize].to_vec()) }
     }
     none
 }

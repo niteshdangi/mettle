@@ -245,6 +245,7 @@ internal fn same_type_identity(a: TypeIdentity, b: TypeIdentity): bool {
         (TypeIdentity.Slice(x), TypeIdentity.Slice(y)) => same_pointee(x, y),
         (TypeIdentity.Pointer(ax, x), TypeIdentity.Pointer(ay, y)) => (ax as u32) == (ay as u32) && same_pointee(x, y),
         (TypeIdentity.Text, TypeIdentity.Text) | (TypeIdentity.Erased, TypeIdentity.Erased) => true,
+        (TypeIdentity.ErasedView(x), TypeIdentity.ErasedView(y)) => x == y,
         _ => false
     }
 }

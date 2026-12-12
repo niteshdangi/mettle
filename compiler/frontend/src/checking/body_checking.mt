@@ -7,7 +7,7 @@ import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar };
 import mettle_types.TypeIdentity;
 import super.super.types.type_resolution.copy_payload_from_pointee;
 import super.calls.{ call_expression, owner_expression };
-import super.erasure.erased_argument;
+import super.erasure.{ erased_argument, erased_owner, owner_erasure };
 import super.value_checks.{ check_index, check_name_or_field, value_expression };
 import super.statement_checks.{ check_binding, check_block, statement_expression };
 import super.patterns.{ bind_copy_tuple_pattern, bind_variant_payload, check_array_pattern, check_match, check_scalar_pattern, check_subpattern, coerce_placeholder_value, is_array_or_slice_value, join_tuple_or_demand,
@@ -231,6 +231,12 @@ internal fn expression<region r>(read context: Context<region r>, mut body: Body
         item.kind.is(NodeKind.Return) || item.kind.is(NodeKind.Throw) || item.kind.is(NodeKind.Loop)) {
         return if try erased_argument(context, mut body, id, reachable, shape) { present(ValueType.Erased(shape)) } else { none }
     }
+    // An erased owner (`heap any I`) expected of a leaf expression: an owner of a sized payload unsizes into it.
+    if let present(ValueType.Product(target)) = expected_value, !(item.kind.is(NodeKind.Block) || item.kind.is(NodeKind.If) ||
+        item.kind.is(NodeKind.Match) || item.kind.is(NodeKind.Group) || item.kind.is(NodeKind.Unsafe) ||
+        item.kind.is(NodeKind.Return) || item.kind.is(NodeKind.Throw) || item.kind.is(NodeKind.Loop)), erased_owner(context, target) {
+        return try owner_erasure(context, mut body, id, reachable, target)
+    }
     match item.kind {
         NodeKind.Owner => try owner_expression(context, mut body, item, id, reachable, expected_value),
         NodeKind.Call => try call_expression(context, mut body, item, id, reachable, byte_view,
@@ -415,7 +421,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                             TypeIdentity.Optional(p) => present(ValueType.Optional(try copy_payload_from_pointee(p, source.span))),
                             TypeIdentity.Pointer(acc, p) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, p))),
                             TypeIdentity.Text => present(ValueType.StaticText),
-                            TypeIdentity.Slice(_) | TypeIdentity.Erased => present(ValueType.Concrete(Scalar.U8))
+                            TypeIdentity.Slice(_) | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => present(ValueType.Concrete(Scalar.U8))
                         }
                     } else if header.name.as_slice() == b"Chars" {
                         present(ValueType.Concrete(Scalar.Char))

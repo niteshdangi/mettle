@@ -721,6 +721,7 @@ pub parent fn field_data_type(field: FieldType, span: Span): DataType throws Low
         FieldType.Outcome(outcome) => DataType.Outcome(outcome),
         FieldType.Callable(id) => DataType.Callable(id),
         FieldType.ByteSlicePointer(access) => DataType.ByteSlicePointer(access),
+        FieldType.ErasedPointer(_, shape) => DataType.Erased(shape),
         FieldType.ThinPointer(access, pointee) => DataType.Pointer(mettle_types.ThinPointer(access, pointee)),
         _ => { throw LoweringError.Inconsistent(span) }
     }

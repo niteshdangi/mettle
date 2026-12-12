@@ -112,7 +112,7 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
                     TypeIdentity.Named(other) => other.value_type(),
                     TypeIdentity.Optional(pointee) => DataType.Optional(try copy_payload_from_pointee(pointee, annotation.span)),
                     TypeIdentity.Pointer(access, pointee) => DataType.Pointer(mettle_types.ThinPointer(access, pointee)),
-                    TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased => { throw unsupported(annotation.span) }
+                    TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(annotation.span) }
                 }
             } else {
                 match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
@@ -231,7 +231,7 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 TypeIdentity.Named(other) => FieldType.Optional(other.optional_payload().or_panic()),
                 TypeIdentity.Optional(pointee) => FieldType.Optional(try copy_payload_from_pointee(pointee, application.span)),
                 TypeIdentity.Pointer(access, pointee) => FieldType.ThinPointer(access, pointee),
-                TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased => FieldType.Scalar(Scalar.Unit)
+                TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => FieldType.Scalar(Scalar.Unit)
             }
         } else { FieldType.Scalar(Scalar.Unit) }
         fields.push(ProductField(b"value".to_vec(), payload, 0u64, false, header.declaration))
@@ -250,7 +250,7 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 },
                 TypeIdentity.Optional(Pointee.Scalar(_)) | TypeIdentity.Named(_) => true,
                 TypeIdentity.Optional(_) => false,
-                TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased => false
+                TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => false
             }
             applications.pending[owner][slot].copyable = copyable
         }
@@ -273,6 +273,7 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
             let spelling = read definition.bytes[target.span.begin as usize..target.span.end as usize]
             if let present(argument) = substitutions.get(spelling.to_vec()) {
                 match *argument {
+                    TypeIdentity.ErasedView(shape) => FieldType.ErasedPointer(access, shape),
                     TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased => FieldType.ByteSlicePointer(access),
                     TypeIdentity.Named(pointee) => FieldType.ThinPointer(access, pointee),
                     TypeIdentity.Pointer(_, _) => FieldType.ThinPointer(access, Pointee.Scalar(Scalar.Usize)),
@@ -294,7 +295,7 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 match *argument {
                     TypeIdentity.Named(pointee) | TypeIdentity.Optional(pointee) => FieldType.Optional(try copy_payload_from_pointee(pointee, inner.span)),
                     TypeIdentity.Pointer(access, pointee) => FieldType.ThinPointer(access, pointee),
-                    TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased => { throw unsupported(inner.span) }
+                    TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(inner.span) }
                 }
             } else {
                 match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
@@ -330,6 +331,7 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
             } else if pointee.kind.is(NodeKind.TypeName) && pointee.children.end - pointee.children.begin == 1u32,
                 let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, pointee, 0u32))))) {
                 match *argument {
+                    TypeIdentity.ErasedView(shape) => FieldType.ErasedPointer(PointerAccess.Read, shape),
                     TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased => FieldType.ByteSlicePointer(PointerAccess.Read),
                     TypeIdentity.Pointer(_, _) => FieldType.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.Usize)),
                     TypeIdentity.Named(pt) | TypeIdentity.Optional(pt) => FieldType.ThinPointer(PointerAccess.Read, pt)
@@ -352,6 +354,7 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
             } else if pointee.kind.is(NodeKind.TypeName) && pointee.children.end - pointee.children.begin == 1u32,
                 let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, pointee, 0u32))))) {
                 match *argument {
+                    TypeIdentity.ErasedView(shape) => FieldType.ErasedPointer(PointerAccess.Mut, shape),
                     TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased => FieldType.ByteSlicePointer(PointerAccess.Mut),
                     TypeIdentity.Named(Pointee.Product(product)) =>
                         if let present(index) = binder { FieldType.RegionMutProduct(product, index) }
@@ -382,7 +385,7 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 TypeIdentity.Named(other) => FieldType.Optional(other.optional_payload().or_panic()),
                 TypeIdentity.Optional(pointee) => FieldType.Optional(try copy_payload_from_pointee(pointee, annotation.span)),
                 TypeIdentity.Pointer(access, pointee) => FieldType.ThinPointer(access, pointee),
-                TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased => { throw unsupported(annotation.span) }
+                TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(annotation.span) }
             }
         } else {
             match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,

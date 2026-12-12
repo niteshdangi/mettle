@@ -261,6 +261,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 FieldType.StaticBytes => DataType.StaticBytes,
                 FieldType.ThinPointer(access, pointee) => DataType.Pointer(mettle_types.ThinPointer(access, pointee)),
                 FieldType.ByteSlicePointer(access) => DataType.ByteSlicePointer(access),
+                FieldType.ErasedPointer(_, shape) => DataType.Erased(shape),
                 FieldType.Array(array) => DataType.Array(array),
                 FieldType.Outcome(outcome) => DataType.Outcome(outcome),
                 FieldType.Callable(callable_id) => DataType.Callable(callable_id),

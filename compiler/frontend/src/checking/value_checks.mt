@@ -809,7 +809,7 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                                 let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(item.span) }
                                 ValueType.from_data(SliceBacking.Anonymous.view(se))
                             },
-                            TypeIdentity.Erased => { throw unsupported(item.span) }
+                            TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(item.span) }
                         }
                         if origin_name == b"List" && scalar_index {
                             binding = present(Binding.ListIndex(product))
@@ -841,7 +841,7 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                                 let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(item.span) }
                                 ValueType.from_data(SliceBacking.Anonymous.view(se))
                             },
-                            TypeIdentity.Erased => { throw unsupported(item.span) }
+                            TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(item.span) }
                         }
                         if scalar_index {
                             if let present(d) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, b"get".to_vec())) {

@@ -316,7 +316,7 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                 TypeIdentity.Optional(pointee) =>
                     try field_layout(context.layouts, context.declarations, FieldType.Optional(try copy_payload_from_pointee(pointee, annotation.span)), annotation.span),
                 TypeIdentity.Named(other) => try field_layout(context.layouts, context.declarations, FieldType.Optional(other.optional_payload().or_panic()), annotation.span),
-                TypeIdentity.Text | TypeIdentity.Slice(_) | TypeIdentity.Erased => ObjectLayout(16u64, 8u64)
+                TypeIdentity.Text | TypeIdentity.Slice(_) | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => ObjectLayout(16u64, 8u64)
             }
             return present(if size { layout.size } else { layout.alignment })
         }
@@ -463,7 +463,7 @@ internal fn field_layout(read layouts: List<List<ProductState>>, read declaratio
         FieldType.RegionReadProduct(target, _) =>
             if has_byte_tail(layouts[target.module_index][target.index]) { ObjectLayout(16u64, 8u64) }
             else { ObjectLayout(8u64, 8u64) },
-        FieldType.StaticBytes | FieldType.StaticText | FieldType.BorrowedText | FieldType.RegionText(_) | FieldType.RegionSlice(_, _) | FieldType.MutableRegionBytes | FieldType.ByteSlicePointer(_) =>
+        FieldType.StaticBytes | FieldType.StaticText | FieldType.BorrowedText | FieldType.RegionText(_) | FieldType.RegionSlice(_, _) | FieldType.MutableRegionBytes | FieldType.ByteSlicePointer(_) | FieldType.ErasedPointer(_, _) =>
             ObjectLayout(16u64, 8u64),
         FieldType.Enumeration(target) => {
             let item = read declarations[target.module_index].enumerations[target.index]

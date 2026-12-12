@@ -3390,7 +3390,7 @@ fn hash_opaque_product(read checked: List<CheckedModule>, prod: ProductId): bool
     if def.copyable { return false }
     for field in def.fields.as_slice() {
         match field.field_type {
-            FieldType.ThinPointer(_, _) | FieldType.ByteSlicePointer(_) | FieldType.ErasedMutWrite(_, _) => { return true },
+            FieldType.ThinPointer(_, _) | FieldType.ErasedPointer(_, _) | FieldType.ByteSlicePointer(_) | FieldType.ErasedMutWrite(_, _) => { return true },
             _ => {}
         }
     }
