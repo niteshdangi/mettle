@@ -3,7 +3,7 @@ import alloc.vec.{ List, with_capacity };
 import core.iter.Iterator;
 import core.text.Text;
 import mettle_foundation.Phase;
-import mettle_syntax.NodeKind;
+import mettle_syntax.{ NodeId, NodeKind };
 import mettle_types.{ CallableSignature, DataType, EnumId, InlineHint, ProductId, Scalar, SliceBacking };
 import mettle_types.TypeIdentity;
 import super.source_items.module_declaration;

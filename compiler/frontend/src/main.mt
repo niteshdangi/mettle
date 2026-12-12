@@ -2194,12 +2194,12 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         if let ConstantType.StaticScalar(scalar, _) = constant.ty {
             let span = node(source_file(sources, constant.module_index).syntax, constant.initializer).span
             let present(constants.Value.Bits(bits)) = values[index] else { throw unsupported(span) }
-            let init = if constant.mutable {
+            let static_init = if constant.mutable {
                 mettle_types.StaticInitializer.MutableScalar(scalar, bits)
             } else {
                 mettle_types.StaticInitializer.Scalar(scalar, bits)
             }
-            statics.push((init, span))
+            statics.push((static_init, span))
         }
         if let ConstantType.StaticAtomic(scalar, _) = constant.ty {
             let owner = constant.module_index
