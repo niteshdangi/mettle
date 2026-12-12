@@ -748,7 +748,7 @@ internal fn thin_pointee(target: Pointee, read layouts: List<List<ProductState>>
         Pointee.Scalar(_) => true,
         Pointee.Product(id) => {
             let state = read layouts[id.module_index][id.index]
-            state.layout.is_present() && (state.value_eligible || state.read_eligible) && state.region_field.is_none()
+            state.layout.is_present() && !has_byte_tail(state)
         },
         _ => true
     }
@@ -921,6 +921,11 @@ internal fn signature_type(read sources: List<SourceModule>, read declarations: 
         let target = if pointee.kind.is(NodeKind.TypeName) &&
             read bytes[pointee.span.begin as usize..pointee.span.end as usize] == b"Never" {
             Pointee.Scalar(Scalar.Never)
+        } else if pointee.kind.is(NodeKind.TypeOptional) {
+            let inner_dt = try signature_type(sources, declarations, layouts, mounts, libraries,
+                module_index, pointee, true, false, false, true)
+            let DataType.Optional(payload) = inner_dt else { throw unsupported(pointee.span) }
+            Pointee.from_optional(payload)
         } else { try product_pointee(sources, declarations, mounts, libraries, module_index, none, pointee) }
         if !thin_pointee(target, layouts) { throw unsupported(pointee.span) }
         return DataType.Pointer(mettle_types.ThinPointer(access, target))
