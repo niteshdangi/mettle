@@ -131,6 +131,15 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                     throw CheckError(CheckPhase.Type, item.span, "cannot infer element type of empty array")
                 }
                 if ty.is_non_scalar() {
+                    if repeat {
+                        if let ValueType.Product(p) = ty,
+                            !context.declarations[p.module_index].products[p.index].copyable {
+                            throw CheckError(CheckPhase.Ownership, item.span, "array repetition requires Copy element type")
+                        }
+                        if let ValueType.MutableBytes(_) | ValueType.RegionProduct(_, _) | ValueType.ReadProduct(_) = ty {
+                            throw CheckError(CheckPhase.Ownership, item.span, "array repetition requires Copy element type")
+                        }
+                    }
                     match ty {
                         ValueType.Product(p) | ValueType.ReadProduct(p) => present(ValueType.BorrowedProducts(p)),
                         ValueType.Enumeration(e) => present(ValueType.TrackedSlice(SliceElement.Enumeration(e), SliceBacking.Anonymous)),
@@ -144,7 +153,7 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                     try require_type(mut body, element, ValueType.Concrete(scalar), item.span)
                     let array = mettle_types.ScalarArray(scalar, count)
                     if array.hosted_layout().is_none() {
-                        throw CheckError(CheckPhase.Type, item.span, "array size exceeds target address space")
+                        throw CheckError(CheckPhase.Limit, item.span, "array size exceeds target address space")
                     }
                     present(ValueType.Array(array))
                 }

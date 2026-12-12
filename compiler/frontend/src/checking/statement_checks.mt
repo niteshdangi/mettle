@@ -211,7 +211,10 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                 body.record(id, Fact(outcome, none, none))
                 return outcome
             }
-            if !node(parsed, operand).kind.is(NodeKind.Call) { throw unsupported(item.span) }
+            if !node(parsed, operand).kind.is(NodeKind.Call) {
+                let _ = try expression(context, mut body, child(parsed, item, 0u32), reachable)
+                throw CheckError(CheckPhase.Effects, item.span, "try/capture requires a typed throwing expression")
+            }
             let outer = body.propagating
             let previous = body.effect
             body.propagating = true
@@ -697,6 +700,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                     if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) = context.constants[index].ty {
                         throw CheckError(CheckPhase.Ownership, target.span, "cannot write to immutable static storage")
                     }
+                    throw CheckError(CheckPhase.Type, target.span, "cannot assign immutable binding")
                 }
                 throw CheckError(CheckPhase.Name, target.span, "unresolved value")
             }

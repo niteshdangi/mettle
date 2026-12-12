@@ -412,6 +412,22 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         body.record(id, Fact(none, present(Binding.Abort), none))
         return true
     }
+    let is_hint_assert = try intrinsic_path(context, body, path, b"assert_unchecked", scope, b"hint")
+    if is_hint_assert && arguments.children.end - arguments.children.begin == 1u32 {
+        try require_call_safety(true, body.unsafe_context, path.span)
+        let c_id = child(parsed, arguments, 0u32)
+        let cv = try expression(context, mut body, c_id, reachable, false, false, present(ValueType.Concrete(Scalar.Bool)))
+        try require_type(mut body, cv, ValueType.Concrete(Scalar.Bool), node(parsed, c_id).span)
+        let res = if cv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+        body.record(id, Fact(res, none, none))
+        return true
+    }
+    let is_hint_cold = try intrinsic_path(context, body, path, b"cold_path", scope, b"hint")
+    if is_hint_cold && arguments.children.begin == arguments.children.end {
+        let res = present(ValueType.Concrete(Scalar.Unit))
+        body.record(id, Fact(res, none, none))
+        return true
+    }
     let member = node(parsed, child(parsed, path, 1u32)).span
     let spelling = read bytes[member.begin as usize..member.end as usize]
     let writable_slice = spelling == b"from_raw_parts_mut"

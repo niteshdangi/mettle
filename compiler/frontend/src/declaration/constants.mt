@@ -1114,6 +1114,30 @@ fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>
         NodeKind.Call => {
             let callee = node(parsed, child(parsed, item, 0u32))
             let arguments = node(parsed, child(parsed, item, 1u32))
+            if let present(fact) = fact_opt, let present(Binding.Abort) = fact.binding {
+                throw CheckError(CheckPhase.Constant, item.span, "unreachable_unchecked reached during constant evaluation")
+            }
+            if callee.kind.is(NodeKind.Field) {
+                let m = node(parsed, child(parsed, callee, 1u32))
+                let msp = read bytes[m.span.begin as usize..m.span.end as usize]
+                let b0 = node(parsed, child(parsed, callee, 0u32))
+                if b0.kind.is(NodeKind.Field),
+                    read bytes[node(parsed, child(parsed, b0, 1u32)).span.begin as usize..node(parsed, child(parsed, b0, 1u32)).span.end as usize] == b"hint",
+                    read bytes[node(parsed, child(parsed, b0, 0u32)).span.begin as usize..node(parsed, child(parsed, b0, 0u32)).span.end as usize] == b"core" {
+                    if msp == b"assert_unchecked" && arguments.children.end - arguments.children.begin == 1u32 {
+                        let cond = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
+                            const_index, module_index, child(parsed, arguments, 0u32), mut env, mut returning, depth, mut steps)
+                        let (_, bits) = try eval_bits(read cond, item.span)
+                        if bits == 0u128 {
+                            throw CheckError(CheckPhase.Constant, item.span, "assert_unchecked precondition is false")
+                        }
+                        return EvalValue.Bits(Scalar.Unit, 0u128)
+                    }
+                    if msp == b"cold_path" {
+                        return EvalValue.Bits(Scalar.Unit, 0u128)
+                    }
+                }
+            }
             if let present(fact) = fact_opt, let present(Binding.IntegerMethod(method)) = fact.binding {
                 let recv_id = child(parsed, callee, 0u32)
                 let recv = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,

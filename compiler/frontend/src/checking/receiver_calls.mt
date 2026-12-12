@@ -1001,6 +1001,10 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             body.product_demand = present(ProductDemand.GenericMethod(product, take method_name, callee.span))
             throw unsupported(callee.span)
         }
+        if (spelling == b"drop" || spelling == b"`drop`") &&
+            context.declarations[product.module_index].products[product.index].destructor.is_present() {
+            throw CheckError(CheckPhase.Ownership, callee.span, "cannot invoke a destructor directly")
+        }
         throw unsupported(callee.span)
     }
     let function = read context.declarations[target.module_index].functions[target.index]
