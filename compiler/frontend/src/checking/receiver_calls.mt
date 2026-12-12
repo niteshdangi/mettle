@@ -609,6 +609,37 @@ fn check_retain_call<region r>(read context: Context<region r>, mut body: Body, 
     res
 }
 
+fn check_resize_with_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
+    callee_span: Span, n_arg: NodeId, closure_arg: NodeId, elem_pt: Pointee, product: ProductId,
+    reachable: bool): ValueType? throws CheckError {
+    let parsed = read context.source.syntax
+    let n_val = try expression(context, mut body, n_arg, reachable, false, false, present(ValueType.Concrete(Scalar.Usize)))
+    try require_type(mut body, n_val, ValueType.Concrete(Scalar.Usize), node(parsed, n_arg).span)
+    let closure = node(parsed, ungroup(parsed, closure_arg))
+    if !closure.kind.is(NodeKind.Closure) || closure.children.end - closure.children.begin != 3u32 {
+        let _ = try expression(context, mut body, closure_arg, reachable, false, false, none, false, false, true)
+        throw CheckError(CheckPhase.Type, closure.span, "resize_with generator must be a closure")
+    }
+    let inputs = node(parsed, child(parsed, closure, 0u32))
+    if inputs.children.begin != inputs.children.end { throw unsupported(inputs.span) }
+    let present(push_decl) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, b"push".to_vec())) else {
+        body.product_demand = present(ProductDemand.GenericMethod(product, b"push".to_vec(), callee_span))
+        throw unsupported(callee_span)
+    }
+    let present(push_idx) = context.declarations[push_decl.module_index].definition_ids[push_decl.index] else {
+        body.product_demand = present(ProductDemand.GenericMethod(product, b"push".to_vec(), callee_span))
+        throw unsupported(callee_span)
+    }
+    let push_fn = FunctionId(push_decl.module_index, push_idx)
+    let elem_vt = ValueType.from_data(elem_pt.value_type())
+    let closure_body = child(parsed, closure, 2u32)
+    let res_v = try expression(context, mut body, closure_body, reachable, false, false, present(elem_vt))
+    try require_type(mut body, res_v, elem_vt, node(parsed, closure_body).span)
+    let res = present(ValueType.Concrete(Scalar.Unit))
+    body.record(id, Fact(res, present(Binding.ResizeWith(n_arg, closure_body, product, elem_pt, push_fn)), none))
+    res
+}
+
 fn check_partition_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
     arguments: SyntaxNode, element: SliceElement, list: ProductId?, reachable: bool): ReceiverCall throws CheckError {
     let parsed = read context.source.syntax
@@ -695,6 +726,23 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             spelling == b"retain_mut", is_deque, reachable)
         body.exclusive_loans.release_to(mark)
         return ReceiverCall.Checked(ret_res)
+    }
+    if spelling == b"resize_with" && arguments.children.end - arguments.children.begin == 2u32,
+        let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
+        !application.arguments.is_empty(), let TypeIdentity.Named(pointee) = application.arguments[0usize],
+        let present(alloc_root) = context.libraries.get(b"alloc".to_vec()),
+        let present(vec_mod) = declared_module(context.sources, *alloc_root, b"vec".to_vec()),
+        vec_mod.index == application.origin.module_index,
+        context.declarations[vec_mod.index].products[application.origin.index].name.as_slice() == b"List" {
+        if let present(place) = placed.as_view() {
+            try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Exclusive)
+        } else {
+            let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
+        }
+        let rw_res = try check_resize_with_call(context, mut body, id, callee.span,
+            child(parsed, arguments, 0u32), child(parsed, arguments, 1u32), pointee, product, reachable)
+        body.exclusive_loans.release_to(mark)
+        return ReceiverCall.Checked(rw_res)
     }
     if spelling == b"as_mut_slice" && arguments.children.begin == arguments.children.end,
         let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),

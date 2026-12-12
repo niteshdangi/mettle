@@ -387,6 +387,106 @@ pub parent fn lower_partition(mut builder: Builder, read checked: List<CheckedMo
             let back_drop = builder.edge(loop_hdr)
             builder.close(Terminator.Jump(take back_drop))
         },
+        Work.ResizeWith(body_expr, prod, elem_pt, push_fn, span) => {
+            let target_len = try builder.pop_value(span)
+            let input = try builder.pop_value(span)
+            let place = try builder.read_value(input, span, true)
+            let ptr_dt = try field_data_type(checked[prod.module_index].products[prod.index].fields[0usize].field_type, span)
+            builder.emit_value(Operation.LoadField(prod, 0usize, place.slot), ptr_dt, span)
+            let dp = try builder.pop_value(span)
+            builder.emit_value(Operation.LoadField(prod, 1usize, place.slot), DataType.Scalar(Scalar.Usize), span)
+            let cur_len = try builder.pop_value(span)
+            if input.root.is_present() { builder.drop_value(input, span) }
+            let base = builder.values.len()
+            let done = builder.continuation(none, span)
+            builder.work.push(Work.Unit(span))
+            builder.work.push(Work.Enter(done))
+            builder.values.push(place)
+            builder.values.push(dp)
+            builder.values.push(target_len)
+            builder.values.push(cur_len)
+            let shrink_hdr = builder.continuation(none, span)
+            let start_shrink = builder.edge(shrink_hdr)
+            builder.close(Terminator.Jump(take start_shrink))
+            builder.enter(shrink_hdr)
+            let s_idx = builder.values[base + 3usize]
+            let s_target = builder.values[base + 2usize]
+            builder.emit(Operation.Compare(Comparison.Greater, Scalar.Usize, s_idx.slot, s_target.slot), Scalar.Bool, span)
+            let need_shrink = try builder.pop_value(span)
+            let shrink_step = builder.continuation(none, span)
+            let shrink_done = builder.continuation(none, span)
+            let go_shrink_step = builder.edge(shrink_step)
+            let go_shrink_done = builder.edge(shrink_done)
+            builder.values.truncate(base + 4usize)
+            builder.close(Terminator.Branch(need_shrink.slot, take go_shrink_step, take go_shrink_done))
+            builder.enter(shrink_step)
+            builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
+            let one_s = try builder.pop_value(span)
+            builder.emit(Operation.Arithmetic(Arithmetic.Subtract, Scalar.Usize, s_idx.slot, one_s.slot), Scalar.Usize, span)
+            let next_s_idx = try builder.pop_value(span)
+            let elem_ty_s = elem_pt.value_type()
+            if owns_value(checked, elem_ty_s) {
+                let dp_s = builder.values[base + 1usize]
+                let p_s = try sort_elem_ptr(mut builder, dp_s, next_s_idx.slot, elem_pt, span)
+                builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem_ty_s, p_s.slot)), elem_ty_s, span)
+                let dead_val = try builder.pop_value(span)
+                builder.values.push(dead_val)
+                try builder.protect(elem_ty_s, span)
+                let protected_dead = try builder.pop_value(span)
+                builder.drop_value(protected_dead, span)
+            }
+            builder.values[base + 3usize] = next_s_idx
+            builder.values.truncate(base + 4usize)
+            let back_shrink = builder.edge(shrink_hdr)
+            builder.close(Terminator.Jump(take back_shrink))
+            builder.enter(shrink_done)
+            let final_s_idx = builder.values[base + 3usize]
+            let pl_s = builder.values[base]
+            builder.emit_value(Operation.ProjectStorage(prod, 1usize, pl_s.slot), DataType.ScalarPlace(Scalar.Usize), span)
+            let len_pl_s = try builder.pop_value(span)
+            builder.emit(Operation.StoreStorage(len_pl_s.slot, final_s_idx.slot), Scalar.Unit, span)
+            let _ = try builder.pop_value(span)
+            builder.values.truncate(base + 4usize)
+            let grow_hdr = builder.continuation(none, span)
+            let start_grow = builder.edge(grow_hdr)
+            builder.close(Terminator.Jump(take start_grow))
+            builder.enter(grow_hdr)
+            let g_idx = builder.values[base + 3usize]
+            let g_target = builder.values[base + 2usize]
+            builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, g_idx.slot, g_target.slot), Scalar.Bool, span)
+            let need_grow = try builder.pop_value(span)
+            let grow_step = builder.continuation(none, span)
+            let grow_done = builder.continuation(none, span)
+            let go_grow_step = builder.edge(grow_step)
+            let go_grow_done = builder.edge(grow_done)
+            builder.values.truncate(base + 4usize)
+            builder.close(Terminator.Branch(need_grow.slot, take go_grow_step, take go_grow_done))
+            builder.enter(grow_done)
+            builder.values.truncate(base)
+            let go_rw_done = builder.edge(done)
+            builder.close(Terminator.Jump(take go_rw_done))
+            builder.enter(grow_step)
+            let locals = builder.locals.len()
+            builder.values.truncate(base + 4usize)
+            builder.work.push(Work.ResizeGrowStep(prod, push_fn, base, locals, grow_hdr, span))
+            builder.work.push(Work.Evaluate(body_expr))
+        },
+        Work.ResizeGrowStep(prod, push_fn, base, locals, grow_hdr, span) => {
+            let elem_val = try builder.pop_value(span)
+            builder.leave_scope(locals, span, true)
+            let raw_elem = if elem_val.root.is_present() { try builder.take_value(elem_val, span) } else { elem_val }
+            let pl_g = builder.values[base]
+            builder.emit(Operation.Call(push_fn, alloc.vec.from_array([pl_g.slot, raw_elem.slot])), Scalar.Unit, span)
+            let _ = try builder.pop_value(span)
+            let g_idx = builder.values[base + 3usize]
+            builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
+            let one_g = try builder.pop_value(span)
+            builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, g_idx.slot, one_g.slot), Scalar.Usize, span)
+            builder.values[base + 3usize] = try builder.pop_value(span)
+            builder.values.truncate(base + 4usize)
+            let back_grow = builder.edge(grow_hdr)
+            builder.close(Terminator.Jump(take back_grow))
+        },
         Work.PartitionPoint(predicate, slot, list, span) => {
             let input = try builder.pop_value(span)
             let slice = if let present(product) = list {

@@ -421,6 +421,7 @@ pub copy enum Binding {
     PartitionPoint(NodeId, usize, ProductId?),
     SortSlice(NodeId, usize, Pointee, bool, bool),
     RetainCollection(NodeId, usize, Pointee, bool, bool),
+    ResizeWith(NodeId, NodeId, ProductId, Pointee, FunctionId),
     ByteWindows(NodeId, NodeId),
     IteratorLoop(FunctionId, usize?),
     InitializeResultField(ProductId, usize), ReadResultField(ProductId, usize),

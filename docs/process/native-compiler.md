@@ -165,8 +165,10 @@ owned results. Local closure literals can capture borrowed places and take
 ownership of local values. Direct calls to these closures use the enclosing
 frame and bind the arguments for each invocation. Capture-free scalar closures
 can also use a matching thin function pointer signature. Capturing closures
-cannot coerce to thin pointers. General escaping environments, closure-valued
-generic fields and callbacks on generic collection methods remain unsupported.
+cannot coerce to thin pointers. Local closures can also be wrapped with `alloc.boxed.new`,
+and `List`/`Deque` support `retain`, `retain_mut`, and `List.resize_with` with
+capturing closures. General escaping environments, closure-valued
+generic fields and iterator adapter callbacks remain unsupported.
 Native checking supports same-module static scalar interface methods and
 read receiver methods on scalars and eligible Copy products with scalar inputs
 and results. Concrete scalar read methods can also borrow scalar arguments,
