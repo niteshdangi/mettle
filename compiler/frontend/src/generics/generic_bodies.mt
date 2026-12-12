@@ -1173,7 +1173,8 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
                             if !completes { return GenericType.Scalar(Scalar.Never) }
                             var remapped_args = with_capacity<GenericType>(called.names.len())
                             for slot in 0usize..called.names.len() {
-                                remapped_args.push(inferred[slot].or(GenericType.Parameter(slot)))
+                                let inf = inferred[slot]
+                                remapped_args.push(inf.or(GenericType.Parameter(slot)))
                             }
                             let region_args = with_capacity<usize>(called.regions.len())
                             return try remap_generic_type(context, mut moved, called.result,
@@ -1446,7 +1447,11 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
             var positional = List<usize>()
             for s in 0usize..supplied.len() { positional.push(s) }
             var concrete_positional = Map<usize, Pointee>()
-            for s in 0usize..supplied.len() { let _ = concrete_positional.insert(s, supplied[s]) }
+            for s in 0usize..supplied.len() {
+                let k = s
+                let v = supplied[s]
+                let _ = concrete_positional.insert(k, v)
+            }
             try require_abstract_interface(signature.bounds[slot],
                 super.super.InterfaceRequirement(slot, contract, take positional, take concrete_positional,
                     take equalities, Map<usize, super.super.RegionalEquality>()), regions.as_slice(), annotation.span)
