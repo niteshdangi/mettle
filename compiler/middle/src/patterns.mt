@@ -64,7 +64,7 @@ fn lower_let_else<region r>(mut builder: Builder<region r>, read parsed: Parsed,
                 builder.work.push(if alternate { Work.EnterReadArm(else_target, 1usize) } else { Work.Enter(else_target) })
                 return
             }
-            if let DataType.ByteSlicePointer(access) = value.value_type {
+            if let present(access) = checked[0usize].types.byte_slice_pointer_of(value.value_type) {
                 let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
                 builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), value.slot)), checked[0usize].types.thin_pointer(ptr_ty), at)
                 let raw_ptr = try builder.pop_value(at)
@@ -438,7 +438,7 @@ pub parent fn lower_pattern_test<region r>(mut builder: Builder<region r>, read 
             builder.enter(joined)
             return
         }
-        if let DataType.ByteSlicePointer(access) = input.value_type {
+        if let present(access) = checked[0usize].types.byte_slice_pointer_of(input.value_type) {
             let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
             builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), input.slot)), checked[0usize].types.thin_pointer(ptr_ty), span)
             let raw_ptr = try builder.pop_value(span)
@@ -710,7 +710,7 @@ pub parent fn field_data_type(read types: mettle_types.TypeStore, field: FieldTy
         FieldType.Optional(payload) => DataType.Optional(payload),
         FieldType.Outcome(outcome) => DataType.Outcome(outcome),
         FieldType.Callable(id) => DataType.Callable(id),
-        FieldType.ByteSlicePointer(access) => DataType.ByteSlicePointer(access),
+        FieldType.ByteSlicePointer(access) => types.byte_slice_pointer(access),
         FieldType.ErasedPointer(_, shape) => DataType.Erased(shape),
         FieldType.Store(id) => DataType.Store(id),
         _ => { throw LoweringError.Inconsistent(span) }
@@ -917,7 +917,7 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
                     let sub_ty: DataType? = if let present(DataType.Optional(payload)) = expected_ty { present(checked[0usize].types.copy_value_type(payload)) }
                         else if let present(DataType.Outcome(outcome)) = expected_ty {
                             if let present(Binding.TaggedPattern(true, _)) = pf.binding { present(checked[0usize].types.effect_value_type(outcome.err)) } else { present(checked[0usize].types.effect_value_type(outcome.ok)) }
-                        } else if let present(DataType.ByteSlicePointer(_)) = expected_ty { present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
+                        } else if let present(et) = expected_ty, checked[0usize].types.byte_slice_pointer_of(et).is_present() { present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
                         else { none }
                     collect_pattern_bindings(source, parsed, expressions, checked, child(parsed, pnode, 1usize), mut slots, mut types, read_mode, scope_node, sub_ty)
                 }
@@ -991,7 +991,7 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
             collect_pattern_bindings(source, parsed, expressions, checked, child(parsed, pnode, 1usize), mut slots, mut types, read_mode, scope_node, present(inner_ty))
             return
         }
-        if let present(DataType.ByteSlicePointer(_)) = expected_ty, pnode.children.end - pnode.children.begin >= 2u32 {
+        if let present(et) = expected_ty, checked[0usize].types.byte_slice_pointer_of(et).is_present(), pnode.children.end - pnode.children.begin >= 2u32 {
             collect_pattern_bindings(source, parsed, expressions, checked, child(parsed, pnode, 1usize), mut slots, mut types, read_mode, scope_node, present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)))
             return
         }
@@ -1433,7 +1433,7 @@ pub parent fn lower_nested_pattern<region r>(mut builder: Builder<region r>, rea
                 return
             },
             present(Binding.OptionalPattern(binding_index)) | present(Binding.TaggedPattern(false, binding_index)) => {
-                if let DataType.ByteSlicePointer(access) = value.value_type {
+                if let present(access) = checked[0usize].types.byte_slice_pointer_of(value.value_type) {
                     let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
                     builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), value.slot)), checked[0usize].types.thin_pointer(ptr_ty), at)
                     let raw_ptr = try builder.pop_value(at)
@@ -1826,7 +1826,7 @@ pub parent fn lower_nested_pattern<region r>(mut builder: Builder<region r>, rea
         }
     }
     if pnode.kind.is(NodeKind.PatternVariant) || pnode.kind.is(NodeKind.None) {
-        if let DataType.ByteSlicePointer(access) = value.value_type {
+        if let present(access) = checked[0usize].types.byte_slice_pointer_of(value.value_type) {
             let is_none_pat = pnode.kind.is(NodeKind.None) || (pnode.children.end - pnode.children.begin == 1u32)
             let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
             builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), value.slot)), checked[0usize].types.thin_pointer(ptr_ty), at)

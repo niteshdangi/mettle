@@ -119,7 +119,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                         Operation.RawToByteSlice(base) => {
                             if function.unsafe_call && slice_result && source.is_present() {
                                 if program.types.product_of(values[base]).is_present() { break }
-                                if base >= block.parameters.len(), let DataType.ByteSlicePointer(_) = values[base] {
+                                if base >= block.parameters.len() && program.types.byte_slice_pointer_of(values[base]).is_present() {
                                     match read block.instructions[base - block.parameters.len()].operation {
                                         Operation.Ext(raw) => { if raw.kind == 8u8 && raw.flags == 1u8 { break } },
                                         _ => {}
@@ -140,7 +140,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                         Operation.Call(target, arguments) => {
                             let present(callee) = lookup(program, target) else { throw InvalidIr(Violation.Return, block.span) }
                             let index = if let present(index) = callee.result_source { index }
-                                else if callee.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || program.types.is_receiver_borrow(callee.result) || callee.result.slice().is_present() || callee.result.is_text() || program.types.stored_type(callee.result).is_present() || (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) = callee.result { true } else { false }) { 0usize }
+                                else if callee.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || program.types.is_receiver_borrow(callee.result) || callee.result.slice().is_present() || callee.result.is_text() || program.types.stored_type(callee.result).is_present() || program.types.byte_slice_pointer_of(callee.result).is_present() || (if let DataType.MutableBytes(_) = callee.result { true } else { false }) { 0usize }
                                 else { throw InvalidIr(Violation.Return, block.span) }
                             if arguments.is_empty() { break }
                             if index >= arguments.len() { throw InvalidIr(Violation.Return, block.span) }

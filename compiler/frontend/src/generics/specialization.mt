@@ -39,7 +39,7 @@ internal fn concrete_generic_type(read store: mettle_types.TypeStore, value: Gen
         GenericType.Enumeration(id) => present(store.enumeration_data(id)),
         GenericType.Optional(payload) => present(DataType.Optional(payload)),
         GenericType.FixedArray(array) => present(DataType.Array(array)),
-        GenericType.ByteSlicePointer(access) => present(DataType.ByteSlicePointer(access)),
+        GenericType.ByteSlicePointer(access) => present(store.byte_slice_pointer(access)),
         GenericType.StaticText => present(DataType.Text(SliceBacking.Static)),
         GenericType.Bytes => present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
         GenericType.Store(id) => present(DataType.Store(id)),
@@ -50,10 +50,10 @@ internal fn concrete_generic_type(read store: mettle_types.TypeStore, value: Gen
 fn substitute_pointer(read store: mettle_types.TypeStore, access: PointerAccess, argument: GenericArgument,
     read layouts: List<List<ProductState>>): DataType? {
     if let GenericArgument.Slice(Pointee.Scalar(element)) = argument, element.is(Scalar.U8) {
-        return present(DataType.ByteSlicePointer(access))
+        return present(store.byte_slice_pointer(access))
     }
     if let GenericArgument.Text = argument {
-        return present(DataType.ByteSlicePointer(access))
+        return present(store.byte_slice_pointer(access))
     }
     if let GenericArgument.Store(id) = argument, store.is_pointer(id) {
         if let present(found) = store.find_thin_pointer(mettle_types.ThinPointer(access, Pointee.Store(id))) {
@@ -144,6 +144,9 @@ internal fn generic_tuple_component<region r>(read context: Context<region r>, o
     if let present(scalar) = resolved_comp.scalar() { return GenericType.Scalar(scalar) }
     if let present(product) = context.types.store.product_of(resolved_comp) { return GenericType.Product(product) }
     if let present(id) = context.types.store.enumeration_of(resolved_comp) { return GenericType.Enumeration(id) }
+    if context.types.store.is_ordering(resolved_comp) || context.types.store.read_atomic_of(resolved_comp).is_present() || context.types.store.byte_slice_pointer_of(resolved_comp).is_present() {
+        throw unsupported(component.span)
+    }
     match resolved_comp {
         DataType.Store(id) => GenericType.Store(id),
         _ => { throw unsupported(component.span) }
@@ -178,6 +181,8 @@ fn specialize_tuple_result<region r>(read context: Context<region r>, mut body: 
             let enumeration = read context.declarations[id.module_index].enumerations[id.index]
             if !enumeration.copyable || !enumeration.value_eligible { throw unsupported(component.span) }
             TupleComponent.Pointee(Pointee.Enumeration(id))
+        } else if let present(res_dt) = resolved, context.types.store.is_ordering(res_dt) || context.types.store.read_atomic_of(res_dt).is_present() || context.types.store.byte_slice_pointer_of(res_dt).is_present() {
+            throw unsupported(component.span)
         } else { match resolved {
             present(DataType.Outcome(outcome)) => TupleComponent.Outcome(outcome),
             present(DataType.Optional(payload)) => TupleComponent.Optional(payload),
@@ -864,7 +869,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
         if let GenericType.DirectCallback(slot, bound) = parameter {
             let target = try direct_callback_argument(context, mut body, argument, declaration.module_index, bound)
             let result = context.declarations[target.module_index].functions[target.index].result
-            let identity = if let present(scalar) = result.scalar() { GenericArgument.Named(Pointee.Scalar(scalar)) } else if let present(product) = context.types.store.product_of(result) { GenericArgument.Named(Pointee.Product(product)) } else if let present(enum_id) = context.types.store.enumeration_of(result) { GenericArgument.Named(Pointee.Enumeration(enum_id)) } else { match result {
+            let identity = if let present(scalar) = result.scalar() { GenericArgument.Named(Pointee.Scalar(scalar)) } else if let present(product) = context.types.store.product_of(result) { GenericArgument.Named(Pointee.Product(product)) } else if let present(enum_id) = context.types.store.enumeration_of(result) { GenericArgument.Named(Pointee.Enumeration(enum_id)) } else if context.types.store.is_ordering(result) || context.types.store.read_atomic_of(result).is_present() || context.types.store.byte_slice_pointer_of(result).is_present() { throw unsupported(span) } else { match result {
                 DataType.Optional(cp) => match cp {
                     mettle_types.CopyPayload.Scalar(s) => GenericArgument.Optional(Pointee.Scalar(s)),
                     mettle_types.CopyPayload.Product(p) | mettle_types.CopyPayload.ReadProduct(p) => GenericArgument.Optional(Pointee.Product(p)),
@@ -1569,7 +1574,7 @@ internal fn specialize_read_call<region r>(read context: Context<region r>, mut 
         GenericType.Enumeration(e) => context.types.store.enumeration_data(e),
         GenericType.Optional(payload) => DataType.Optional(payload),
         GenericType.Store(id) => DataType.Store(id),
-        GenericType.ByteSlicePointer(acc) => DataType.ByteSlicePointer(acc),
+        GenericType.ByteSlicePointer(acc) => context.types.store.byte_slice_pointer(acc),
         _ => DataType.from_scalar(Scalar.Unit)
     }
     let error_data = if let present(err) = signature.error {
@@ -1713,7 +1718,7 @@ internal fn intern_specialization(read store: mettle_types.TypeStore, take reque
                 GenericType.Enumeration(e) => store.enumeration_data(e),
                 GenericType.Optional(payload) => DataType.Optional(payload),
                 GenericType.Store(id) => DataType.Store(id),
-                GenericType.ByteSlicePointer(acc) => DataType.ByteSlicePointer(acc),
+                GenericType.ByteSlicePointer(acc) => store.byte_slice_pointer(acc),
                 _ => DataType.from_scalar(Scalar.Unit)
             }
             let err_ty = if let present(err) = gen.error {

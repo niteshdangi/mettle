@@ -738,8 +738,8 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                                     success(dt) if store.enumeration_of(dt).is_present() => GenericType.Enumeration(store.enumeration_of(dt).or_panic()),
                                     success(DataType.Optional(payload)) => GenericType.Optional(payload),
                                     success(dt) if dt.scalar().is_present() => { let scalar = dt.scalar().or_panic(); GenericType.Scalar(scalar) },
+                                    success(dt) if store.byte_slice_pointer_of(dt).is_present() => GenericType.ByteSlicePointer(store.byte_slice_pointer_of(dt).or_panic()),
                                     success(DataType.Store(tid)) => if store.is_pointer(tid) { GenericType.Store(tid) } else { GenericType.Scalar(Scalar.Unit) },
-                                    success(DataType.ByteSlicePointer(access)) => GenericType.ByteSlicePointer(access),
                                     _ => GenericType.Scalar(Scalar.Unit)
                                 }
                             }
@@ -794,8 +794,8 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                                 success(dt) if store.enumeration_of(dt).is_present() => present(GenericType.Enumeration(store.enumeration_of(dt).or_panic())),
                                 success(DataType.Optional(payload)) => present(GenericType.Optional(payload)),
                                 success(dt) if dt.scalar().is_present() => { let scalar = dt.scalar().or_panic(); present(GenericType.Scalar(scalar)) },
+                                success(dt) if store.byte_slice_pointer_of(dt).is_present() => present(GenericType.ByteSlicePointer(store.byte_slice_pointer_of(dt).or_panic())),
                                 success(DataType.Store(tid)) => if store.is_pointer(tid) { present(GenericType.Store(tid)) } else { present(GenericType.Scalar(Scalar.Unit)) },
-                                success(DataType.ByteSlicePointer(access)) => present(GenericType.ByteSlicePointer(access)),
                                 success(DataType.Text(SliceBacking.Static)) => present(GenericType.StaticText),
                                 _ => present(GenericType.Scalar(Scalar.Unit))
                             }
@@ -929,7 +929,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                 } else { b"" }
                 if access == b"read" && !foreign && imported_module(declarations, module_index, b"core".to_vec()).is_none(),
                     let present(scalar) = try atomic_annotation(sources, module_mounts, libraries, module_index, annotation) {
-                    parameters.push(DataType.ReadAtomicPointer(scalar))
+                    parameters.push(store.read_atomic_pointer(scalar))
                     continue
                 }
                 if access == b"read" && !foreign && !header.unsafe_call && header.method_receiver.is_none() &&
@@ -991,7 +991,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                                 if let present(se) = store.slice_element_from_data(resolved) {
                                     parameters.push(DataType.TrackedSlice(se, SliceBacking.Parameter(source)))
                                 } else {
-                                    parameters.push(DataType.ByteSlicePointer(PointerAccess.Read))
+                                    parameters.push(store.byte_slice_pointer(PointerAccess.Read))
                                 }
                             }
                             continue
@@ -1072,9 +1072,9 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                             libraries, module_index, element, true, false, false, true)
                         if let present(se) = store.slice_element_from_data(resolved_elem) {
                             parameters.push(SliceBacking.Anonymous.view(se))
-                        } else { parameters.push(DataType.ByteSlicePointer(PointerAccess.Read)) }
+                        } else { parameters.push(store.byte_slice_pointer(PointerAccess.Read)) }
                     } else {
-                        parameters.push(DataType.ByteSlicePointer(PointerAccess.Mut))
+                        parameters.push(store.byte_slice_pointer(PointerAccess.Mut))
                     }
                     continue
                 }
@@ -1132,9 +1132,9 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                         libraries, module_index, elem, true, false, false, true),
                         let present(se) = store.slice_element_from_data(resolved) {
                         present(SliceBacking.Anonymous.view(se))
-                    } else { present(DataType.ByteSlicePointer(PointerAccess.Read)) }
+                    } else { present(store.byte_slice_pointer(PointerAccess.Read)) }
                 } else if inner.kind.is(NodeKind.TypeSlice) {
-                    present(DataType.ByteSlicePointer(PointerAccess.Read))
+                    present(store.byte_slice_pointer(PointerAccess.Read))
                 } else if let success(Pointee.Enumeration(id)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, inner) {
                     present(store.enumeration_data(id))
                 } else if let success(Pointee.Scalar(scalar)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, inner),
@@ -1180,16 +1180,16 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                             libraries, module_index, elem, true, false, false, true),
                             let present(se) = store.slice_element_from_data(resolved) {
                             present(SliceBacking.Anonymous.view(se))
-                        } else { present(DataType.ByteSlicePointer(PointerAccess.Read)) }
+                        } else { present(store.byte_slice_pointer(PointerAccess.Read)) }
                     } else if inner.kind.is(NodeKind.TypeSlice) {
-                        present(DataType.ByteSlicePointer(PointerAccess.Read))
+                        present(store.byte_slice_pointer(PointerAccess.Read))
                     } else if inner.kind.is(NodeKind.TypeName),
                         let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, inner) {
                         present(DataType.Text(SliceBacking.Anonymous))
                     } else if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, inner) {
                         present(if has_byte_tail(layouts[id.module_index][id.index]) { DataType.ReadByteProduct(id) } else { store.place(Pointee.Product(id), PointerAccess.Read) })
                     } else {
-                        present(DataType.ByteSlicePointer(PointerAccess.Read))
+                        present(store.byte_slice_pointer(PointerAccess.Read))
                     }
                 } else { none }
             } else { none }
@@ -1216,11 +1216,11 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                             Pointee.Scalar(s) => if let PointerAccess.Mut = access { store.place(Pointee.Scalar(s), PointerAccess.Mut) } else { store.place(Pointee.Scalar(s), PointerAccess.Read) },
                             Pointee.Product(p) => if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) } else if let PointerAccess.Mut = access { store.place(Pointee.Product(p), PointerAccess.Mut) } else { store.place(Pointee.Product(p), PointerAccess.Read) },
                             Pointee.Enumeration(e) => if let PointerAccess.Mut = access { store.enumeration_data(e) } else { store.place(Pointee.Enumeration(e), PointerAccess.Read) },
-                            _ => DataType.ByteSlicePointer(access)
+                            _ => store.byte_slice_pointer(access)
                         })
                     } else if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, view) {
                         present(if has_byte_tail(layouts[id.module_index][id.index]) { DataType.ReadByteProduct(id) } else { store.place(Pointee.Product(id), PointerAccess.Read) })
-                    } else { present(DataType.ByteSlicePointer(PointerAccess.Read)) }
+                    } else { present(store.byte_slice_pointer(PointerAccess.Read)) }
                 } else if let present(binder) = header.region_binder, let present(source) = region_source,
                     annotation.kind.is(NodeKind.TypeSources) && annotation.children.end - annotation.children.begin == 2u32,
                     node(parsed, child(parsed, annotation, 0u32)).kind.is(NodeKind.TypeName),
@@ -1233,7 +1233,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                         Pointee.Scalar(s) => if let PointerAccess.Mut = access { store.place(Pointee.Scalar(s), PointerAccess.Mut) } else { store.place(Pointee.Scalar(s), PointerAccess.Read) },
                         Pointee.Product(p) => if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) } else if let PointerAccess.Mut = access { store.place(Pointee.Product(p), PointerAccess.Mut) } else { store.place(Pointee.Product(p), PointerAccess.Read) },
                         Pointee.Enumeration(e) => if let PointerAccess.Mut = access { store.enumeration_data(e) } else { store.place(Pointee.Enumeration(e), PointerAccess.Read) },
-                        _ => DataType.ByteSlicePointer(access)
+                        _ => store.byte_slice_pointer(access)
                     })
                 } else {
                     try region_product_type(sources, declarations, layouts, module_mounts, libraries, module_index,

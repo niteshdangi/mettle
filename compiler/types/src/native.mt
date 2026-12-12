@@ -26,11 +26,17 @@ pub type NativeNominals {
     pub enumerations: Map<(usize, usize), TypeId>
     pub product_of: Map<u32, ProductId>
     pub enumeration_of: Map<u32, EnumId>
+    pub ordering: TypeId
+    pub atomic_reads: Map<usize, TypeId>
+    pub read_atomic_of: Map<u32, Scalar>
+    pub byte_slice_read: TypeId
+    pub byte_slice_mut: TypeId
 }
 
 extend NativeNominals {
     pub static fn new(): NativeNominals {
-        NativeNominals(Map<(usize, usize), TypeId>(), Map<(usize, usize), TypeId>(), Map<u32, ProductId>(), Map<u32, EnumId>())
+        NativeNominals(Map<(usize, usize), TypeId>(), Map<(usize, usize), TypeId>(), Map<u32, ProductId>(), Map<u32, EnumId>(),
+            TypeId.unknown(), Map<usize, TypeId>(), Map<u32, Scalar>(), TypeId.unknown(), TypeId.unknown())
     }
 }
 
@@ -180,6 +186,7 @@ extend TypeStore {
     }
 
     pub fn place_parts(ty: TypeId): (Pointee, PointerAccess)? {
+        if self.native.read_atomic_of.contains_key(ty.index) { return none }
         let present((payload, mode)) = self.view_parts(ty) else { return none }
         let present(access) = mode_access(mode) else { return none }
         present((self.pointee_form(payload), access))
@@ -200,6 +207,7 @@ extend TypeStore {
     pub fn thin_pointer_parts(ty: TypeId): ThinPointer? {
         if !self.is_pointer(ty) { return none }
         let view = self.view(ty)
+        if self.is_slice(view.payload) || self.is_erased(view.payload) { return none }
         let present(access) = mode_access(view.mode) else { return none }
         present(ThinPointer(access, self.pointee_form(view.payload)))
     }
@@ -209,6 +217,27 @@ extend TypeStore {
     // Interns `read`/`mut` views and `ptr<read>`/`ptr<mut>` pointers of every scalar, registered
     // nominal, array and optional, so read-only stages can name any place or thin pointer.
     pub mut fn intern_native_views() {
+        if self.native.ordering.is_unknown() {
+            self.native.ordering = self.structural(AggregateKind.Ordering, List<TypeId>())
+        }
+        if self.native.atomic_reads.is_empty() {
+            for index in 1u32..19u32 {
+                if let present(sc) = id_scalar(TypeId(index)), sc.has_scalar_storage() {
+                    var comps = List<TypeId>()
+                    comps.push(TypeId(index))
+                    let atomic = self.structural(AggregateKind.Atomic, take comps)
+                    let view = self.view_type(atomic, ParameterMode.Read)
+                    let key = view.index
+                    { let copied0 = view; let _ = self.native.atomic_reads.insert(sc as usize, copied0) }
+                    let _ = self.native.read_atomic_of.insert(key, sc)
+                }
+            }
+        }
+        if self.native.byte_slice_read.is_unknown() {
+            let byte_slice = self.slice_type(TypeId.u8())
+            self.native.byte_slice_read = self.pointer_type(byte_slice, ParameterMode.Read)
+            self.native.byte_slice_mut = self.pointer_type(byte_slice, ParameterMode.Mut)
+        }
         var payloads = List<TypeId>()
         for index in 1u32..19u32 { payloads.push(TypeId(index)) }
         let stored = self.entries.len()
@@ -349,6 +378,37 @@ extend TypeStore {
         if let present((element, _)) = ty.slice() { present(self.slice_element_value_type(element)) } else { none }
     }
 
+    pub fn ordering_data(): DataType {
+        if self.native.ordering.is_unknown() { panic("ordering type was not interned") }
+        DataType.Store(self.native.ordering)
+    }
+
+    pub fn is_ordering(value: DataType): bool {
+        if let DataType.Store(ty) = value { !self.native.ordering.is_unknown() && ty.same(self.native.ordering) } else { false }
+    }
+
+    pub fn read_atomic_pointer(scalar: Scalar): DataType {
+        let present(found) = self.native.atomic_reads.get(scalar as usize) else { panic("atomic read pointer was not interned") }
+        DataType.Store(*found)
+    }
+
+    pub fn read_atomic_of(value: DataType): Scalar? {
+        if let DataType.Store(ty) = value, let present(found) = self.native.read_atomic_of.get(ty.index) { present(*found) } else { none }
+    }
+
+    pub fn byte_slice_pointer(access: PointerAccess): DataType {
+        let ty = if let PointerAccess.Mut = access { self.native.byte_slice_mut } else { self.native.byte_slice_read }
+        if ty.is_unknown() { panic("byte slice pointer was not interned") }
+        DataType.Store(ty)
+    }
+
+    pub fn byte_slice_pointer_of(value: DataType): PointerAccess? {
+        let DataType.Store(ty) = value else { return none }
+        if !self.native.byte_slice_read.is_unknown() && ty.same(self.native.byte_slice_read) { return present(PointerAccess.Read) }
+        if !self.native.byte_slice_mut.is_unknown() && ty.same(self.native.byte_slice_mut) { return present(PointerAccess.Mut) }
+        none
+    }
+
     // A product by value or through any place.
     pub fn product_or_place(value: DataType): ProductId? {
         if let present(id) = self.product_of(value) { return present(id) }
@@ -392,6 +452,7 @@ extend TypeStore {
     pub fn effect_value_type(payload: EffectPayload): DataType {
         match payload {
             EffectPayload.Value(inner) => self.copy_value_type(inner),
+            EffectPayload.ByteSlicePointer(access) => self.byte_slice_pointer(access),
             _ => payload.value_type()
         }
     }
@@ -401,11 +462,13 @@ extend TypeStore {
         if let present((id, access)) = self.enumeration_place(value), let PointerAccess.Read = access { return present(CopyPayload.ReadEnumeration(id)) }
         if let present(id) = self.product_of(value) { return present(CopyPayload.Product(id)) }
         if let present(id) = self.enumeration_of(value) { return present(CopyPayload.Enumeration(id)) }
-        if self.is_place(value) || self.is_thin_pointer(value) { return none }
+        if self.is_place(value) || self.is_thin_pointer(value) || self.is_ordering(value) ||
+            self.read_atomic_of(value).is_present() || self.byte_slice_pointer_of(value).is_present() { return none }
         value.copy_payload()
     }
 
     pub fn effect_payload(value: DataType): EffectPayload? {
+        if let present(access) = self.byte_slice_pointer_of(value) { return present(EffectPayload.ByteSlicePointer(access)) }
         if self.is_place(value) {
             return if let present(payload) = self.copy_payload(value) { present(payload.as_effect()) } else { none }
         }

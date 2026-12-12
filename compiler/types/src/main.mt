@@ -317,7 +317,7 @@ pub copy enum DataType {
     MutableBytes(SliceBacking), TrackedSlice(SliceElement, SliceBacking),
     Callable(usize),
     Outcome(OutcomeType), Optional(CopyPayload), Text(SliceBacking), ReadByteProduct(ProductId),
-    RawBytePointer(ProductId?), ByteSlicePointer(PointerAccess), ReadAtomicPointer(Scalar), AtomicOrdering,
+    RawBytePointer(ProductId?),
     // A `read T?` parameter place (Read) or the writable cell pointer derived from it (Mut).
     OptionalCell(ProductId, PointerAccess),
     // A view of an erased (`any I`) value: its data pointer and the method table of an ErasedShape.
@@ -372,6 +372,8 @@ extend EffectPayload {
     // Whether two payloads have the same value type, without the TypeStore.
     pub fn same_value_type(other: EffectPayload): bool {
         if let EffectPayload.Value(a) = self, let EffectPayload.Value(b) = other { return a.same_value_type(b) }
+        if let EffectPayload.ByteSlicePointer(a) = self { return if let EffectPayload.ByteSlicePointer(b) = other { a as u32 == b as u32 } else { false } }
+        if let EffectPayload.ByteSlicePointer(_) = other { return false }
         if let EffectPayload.Value(CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_)) = self { return false }
         if let EffectPayload.Value(CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_)) = other { return false }
         self.value_type().is(other.value_type())
@@ -381,7 +383,7 @@ extend EffectPayload {
             EffectPayload.Value(payload) => payload.value_type(),
             EffectPayload.Optional(payload) => DataType.Optional(payload),
             EffectPayload.BorrowedBytes => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
-            EffectPayload.ByteSlicePointer(access) => DataType.ByteSlicePointer(access)
+            EffectPayload.ByteSlicePointer(_) => panic("byte slice pointers are store types: use TypeStore.effect_value_type")
         }
     }
 
@@ -435,10 +437,7 @@ extend DataType {
             (DataType.Callable(left), DataType.Callable(right)) => left == right,
             (DataType.Erased(left), DataType.Erased(right)) => left == right,
             (DataType.Store(left), DataType.Store(right)) => left.same(right),
-            (DataType.ReadAtomicPointer(left), DataType.ReadAtomicPointer(right)) => left.is(right),
             (DataType.OptionalCell(left, a), DataType.OptionalCell(right, b)) => left.is(right) && a as u32 == b as u32,
-            (DataType.AtomicOrdering, DataType.AtomicOrdering) => true,
-            (DataType.ByteSlicePointer(left), DataType.ByteSlicePointer(right)) => left as u32 == right as u32,
             (DataType.Outcome(left), DataType.Outcome(right)) => left.is(right),
             (DataType.Optional(left), DataType.Optional(right)) => left.same_value_type(right),
             _ => false
@@ -534,7 +533,6 @@ extend DataType {
 
     pub fn effect_payload(): EffectPayload? {
         if let DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = self { return present(EffectPayload.BorrowedBytes) }
-        if let DataType.ByteSlicePointer(access) = self { return present(EffectPayload.ByteSlicePointer(access)) }
         if let DataType.Optional(payload) = self { return present(payload.as_effect(true)) }
         if let present(payload) = self.copy_payload() { present(payload.as_effect()) } else { none }
     }

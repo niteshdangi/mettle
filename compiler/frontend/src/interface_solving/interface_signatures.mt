@@ -187,13 +187,13 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
             let inner = node(source.syntax, child(source.syntax, view, 0u32))
             if inner.kind.is(NodeKind.TypeSlice) {
                 if mode == b"read" && byte_slice_annotation(source.bytes.as_slice(), source.syntax, inner) { return DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) }
-                return DataType.ByteSlicePointer(if mode == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
+                return store.byte_slice_pointer(if mode == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
             }
             if inner.kind.is(NodeKind.TypeErased) {
                 if let present(shape) = erased_view(declarations, source.syntax, owner, inner) {
                     return DataType.Erased(shape)
                 }
-                return DataType.ByteSlicePointer(if mode == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
+                return store.byte_slice_pointer(if mode == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
             }
             return try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, inner, mode, false, instance)
         }
@@ -204,12 +204,12 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
         let inner = node(source.syntax, child(source.syntax, node_syntax, 0u32))
         if inner.kind.is(NodeKind.TypeSlice) {
             if mode == b"read" && byte_slice_annotation(source.bytes.as_slice(), source.syntax, inner) { return DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) }
-            return DataType.ByteSlicePointer(if mode == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
+            return store.byte_slice_pointer(if mode == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
         }
         return try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, inner, mode, false, instance)
     }
     if node_syntax.kind.is(NodeKind.TypeSlice) {
-        return DataType.ByteSlicePointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
+        return store.byte_slice_pointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
     }
     if node_syntax.kind.is(NodeKind.TypeName) && node_syntax.children.end - node_syntax.children.begin == 1u32 && read access == b"read",
         let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts[sources[owner].package_index], libraries, owner, node_syntax) {
@@ -222,12 +222,12 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
             if let present(shape) = erased_view(declarations, source.syntax, owner, inner) {
                 return DataType.Optional(mettle_types.CopyPayload.Erased(shape))
             }
-            return DataType.ByteSlicePointer(PointerAccess.Read)
+            return store.byte_slice_pointer(PointerAccess.Read)
         }
         let resolved = try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, inner, b"", false, instance)
         if let DataType.ReadByteProduct(id) = resolved { return DataType.Optional(mettle_types.CopyPayload.ReadProduct(id)) }
         if let present(payload) = store.copy_payload(resolved) { return DataType.Optional(payload) }
-        return DataType.ByteSlicePointer(PointerAccess.Read)
+        return store.byte_slice_pointer(PointerAccess.Read)
     }
     if node_syntax.kind.is(NodeKind.TypeOutcome) {
         let parsed = read source.syntax
@@ -295,7 +295,7 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
                     }
                 }
             }
-            return DataType.ByteSlicePointer(PointerAccess.Read)
+            return store.byte_slice_pointer(PointerAccess.Read)
         }
     }
     if node_syntax.kind.is(NodeKind.TypeProjection), let present((def, inst_idx)) = instance {
@@ -327,7 +327,7 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
     if node_syntax.kind.is(NodeKind.TypeName),
         let success(present(NominalType.Interface(_))) = capture annotation_nominal(sources, declarations,
             mounts[sources[owner].package_index], libraries, owner, node_syntax) {
-        return DataType.ByteSlicePointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
+        return store.byte_slice_pointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
     }
     if node_syntax.kind.is(NodeKind.TypeApply) {
         if let success(ty) = capture signature_type(store, sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
@@ -336,7 +336,7 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
             if read access == b"mut" { if let present(p) = store.as_place(ty) { return p } }
             return ty
         }
-        return DataType.ByteSlicePointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
+        return store.byte_slice_pointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
     }
     let ty = try signature_type(store, sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
         owner, node_syntax, true, result, read access == b"read" || read access == b"mut", true)

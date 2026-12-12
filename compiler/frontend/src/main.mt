@@ -1052,7 +1052,7 @@ extend ValueType {
     }
 
     static fn from_data(read store: mettle_types.TypeStore, value: DataType): ValueType {
-        if let present((scalar, _)) = store.scalar_place(value) { ValueType.Concrete(scalar) } else if let present((array, _)) = store.array_place(value) { ValueType.Array(array) } else if let present((id, _)) = store.product_place(value) { ValueType.Product(id) } else if let present((id, _)) = store.enumeration_place(value) { ValueType.Enumeration(id) } else if let present((pointee, access)) = store.place_of(value), let present(tid) = store.find_thin_pointer(mettle_types.ThinPointer(access, pointee)) { ValueType.Store(tid) } else if let present(id) = store.product_of(value) { ValueType.Product(id) } else if let present(id) = store.enumeration_of(value) { ValueType.Enumeration(id) } else { ValueType.from_value(value) }
+        if let present((scalar, _)) = store.scalar_place(value) { ValueType.Concrete(scalar) } else if let present((array, _)) = store.array_place(value) { ValueType.Array(array) } else if let present((id, _)) = store.product_place(value) { ValueType.Product(id) } else if let present((id, _)) = store.enumeration_place(value) { ValueType.Enumeration(id) } else if let present((pointee, access)) = store.place_of(value), let present(tid) = store.find_thin_pointer(mettle_types.ThinPointer(access, pointee)) { ValueType.Store(tid) } else if let present(id) = store.product_of(value) { ValueType.Product(id) } else if let present(id) = store.enumeration_of(value) { ValueType.Enumeration(id) } else if store.is_ordering(value) { ValueType.AtomicOrdering } else if let present(sc) = store.read_atomic_of(value) { ValueType.AtomicPlace(sc) } else if let present(acc) = store.byte_slice_pointer_of(value) { ValueType.ByteSlicePointer(acc) } else { ValueType.from_value(value) }
     }
 
     // A value type for any data type that is not a store place or thin pointer.
@@ -1073,14 +1073,11 @@ extend ValueType {
             DataType.Text(SliceBacking.Anonymous) => ValueType.Text(SliceBacking.Anonymous),
             DataType.Text(SliceBacking.Parameter(index)) => ValueType.Text(SliceBacking.Parameter(index)),
             DataType.Text(SliceBacking.Temporary(_)) => ValueType.Text(SliceBacking.Anonymous),
-            DataType.ByteSlicePointer(access) => ValueType.ByteSlicePointer(access),
             DataType.Callable(id) => ValueType.Callable(id),
             DataType.Erased(shape) => ValueType.Erased(shape),
             DataType.Outcome(outcome) => ValueType.Outcome(outcome),
             DataType.Optional(payload) => ValueType.Optional(payload),
-            DataType.ReadAtomicPointer(scalar) => ValueType.AtomicPlace(scalar),
             DataType.OptionalCell(_, _) => panic("owned optional cell is an internal storage operand"),
-            DataType.AtomicOrdering => ValueType.AtomicOrdering,
             DataType.Store(id) => ValueType.Store(id)
         }
     }

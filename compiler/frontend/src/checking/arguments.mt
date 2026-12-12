@@ -392,7 +392,7 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         body.record(argument, Fact(none, present(Binding.OptionalCellArgument(source, payload)), none))
         return true
     }
-    if let DataType.ReadAtomicPointer(expected) = parameter {
+    if let present(expected) = context.types.store.read_atomic_of(parameter) {
         var operand = ungroup(parsed, argument)
         let outer = node(parsed, operand)
         if outer.kind.is(NodeKind.Unary) {
@@ -506,7 +506,7 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
     }
     // `mut name` passed to a raw mutable byte pointer lends the named storage; evaluating it
     // by value would hand the callee a copy to fill.
-    let raw_mut_place = parameter.is(DataType.ByteSlicePointer(PointerAccess.Mut)) && {
+    let raw_mut_place = (if let present(PointerAccess.Mut) = context.types.store.byte_slice_pointer_of(parameter) { true } else { false }) && {
         let outer = node(parsed, ungroup(parsed, argument))
         outer.kind.is(NodeKind.Unary) &&
             read context.source.bytes.as_slice()[(try operator_span(parsed, outer)).begin as usize..(try operator_span(parsed, outer)).end as usize] == b"mut" &&
@@ -523,8 +523,10 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         try place_argument(context, mut body, argument, reachable, context.types.store.is_read_place(parameter) || context.types.store.is_receiver_borrow(parameter),
             false, present(ValueType.from_data(context.types.store, parameter)))
     } else {
-        let erased_param = parameter.is_byte_view() || parameter.is_text() || match parameter {
-            DataType.ByteSlicePointer(PointerAccess.Read) | DataType.Optional(mettle_types.CopyPayload.ReadProduct(_)) | DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(_)) | DataType.TrackedSlice(_, _) => true,
+        let erased_param = parameter.is_byte_view() || parameter.is_text() ||
+            (if let present(PointerAccess.Read) = context.types.store.byte_slice_pointer_of(parameter) { true } else { false }) ||
+            match parameter {
+            DataType.Optional(mettle_types.CopyPayload.ReadProduct(_)) | DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(_)) | DataType.TrackedSlice(_, _) => true,
             DataType.Store(tid) => context.types.store.is_view(tid) || context.types.store.is_slice(tid) || context.types.store.is_optional(tid),
             _ => false
         }
@@ -560,7 +562,16 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
             _ => false
         }
     } else { false }
-    let matching_read = pointer_read || actual_ptr_read || product_value_match || match (actual, parameter, product_place, read_product_place) {
+    let byte_slice_access = context.types.store.byte_slice_pointer_of(parameter)
+    let mut_byte_slice_match = if let present(PointerAccess.Mut) = byte_slice_access {
+        match actual {
+            present(ValueType.Array(a)) => a.element.is(Scalar.U8),
+            present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)) => true,
+            _ => false
+        }
+    } else { false }
+    let read_byte_slice_match = (if let present(PointerAccess.Read) = byte_slice_access { true } else { false }) && actual.is_present()
+    let matching_read = pointer_read || actual_ptr_read || product_value_match || mut_byte_slice_match || read_byte_slice_match || match (actual, parameter, product_place, read_product_place) {
         (present(ValueType.MutReceiverResult(found)), _, present(expected), _) =>
             found.module_index == expected.module_index && found.index == expected.index,
         (present(ValueType.RegionProduct(found, _)), _, present(expected), _) =>
@@ -577,8 +588,8 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
                 (fname == b"OsString" && (ename == b"OsStr" || ename == b"Path")) ||
                 (fname == b"String" && (ename == b"Path" || ename == b"OsStr"))
             },
-        (present(ValueType.Array(a)), DataType.MutableBytes(_) | DataType.ByteSlicePointer(PointerAccess.Mut), _, _) => a.element.is(Scalar.U8),
-        (present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)), DataType.MutableBytes(_) | DataType.ByteSlicePointer(PointerAccess.Mut), _, _) => true,
+        (present(ValueType.Array(a)), DataType.MutableBytes(_), _, _) => a.element.is(Scalar.U8),
+        (present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)), DataType.MutableBytes(_), _, _) => true,
         (present(ValueType.TrackedSlice(a, _)), DataType.TrackedSlice(b, _), _, _) => a.is(b),
         (present(ValueType.Array(a)), DataType.TrackedSlice(SliceElement.Scalar(s), _), _, _) => a.element.is(s),
         (present(ValueType.Array(a)), DataType.TrackedSlice(SliceElement.Byte, _), _, _) => a.element.is(Scalar.U8),
@@ -592,7 +603,6 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
             (if let mettle_types.CopyPayload.Product(p1) = cp1, let mettle_types.CopyPayload.ReadProduct(p2) = cp2 { p1.is(p2) } else { false }) ||
             (if let mettle_types.CopyPayload.Enumeration(e1) = cp1, let mettle_types.CopyPayload.ReadEnumeration(e2) = cp2 { e1.is(e2) } else { false }) ||
             coerce_placeholder_value(context, mut body, argument, actual, ValueType.Optional(cp2)),
-        (present(_), DataType.ByteSlicePointer(PointerAccess.Read), _, _) => true,
         _ => false
     }
     if let present(value) = actual, !matching_read && !store_unify(context, mut body, value, ValueType.from_data(context.types.store, parameter)),

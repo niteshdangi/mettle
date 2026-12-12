@@ -269,7 +269,6 @@ fn data_layout(read program: Program, value_type: DataType, mut layouts: Map<(us
             let element = scalar_layout(array.element)
             (element.0 * array.count as u64, element.1)
         },
-        DataType.AtomicOrdering => (4u64, 4u64),
         DataType.RegionProduct(id, _) => {
             let present(item) = mettle_ir.nominal_product(program, id) else {
                 core.panic.panic("missing product metadata in LLVM layout")
@@ -282,7 +281,7 @@ fn data_layout(read program: Program, value_type: DataType, mut layouts: Map<(us
             let _ = layouts.insert((0usize, id.module_index, id.index), (result.0, result.1))
             result
         },
-        DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.Text(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) => (16u64, 8u64),
+        DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.Text(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) => (16u64, 8u64),
         DataType.Erased(_) => (16u64, 8u64),
         DataType.Store(id) => {
             let present(stored) = mettle_types.store.layout.object_layout(program.types, id) else {
@@ -290,7 +289,7 @@ fn data_layout(read program: Program, value_type: DataType, mut layouts: Map<(us
             }
             (stored.size, stored.alignment)
         },
-        DataType.ReadAtomicPointer(_) | DataType.OptionalCell(_, _) | DataType.Callable(_) => (8u64, 8u64),
+        DataType.OptionalCell(_, _) | DataType.Callable(_) => (8u64, 8u64),
         DataType.Outcome(outcome) => {
             let ok = program.types.effect_value_type(outcome.ok)
             var layout = add_field((0u64, 1u64), (1u64, 1u64))
@@ -356,8 +355,7 @@ fn append_data_type(mut out: String, read program: Program, value_type: DataType
             let ty = llvm_type(array.element)
             append_format(mut out, f"[{count} x {ty}]")
         },
-        DataType.ReadAtomicPointer(_) | DataType.OptionalCell(_, _) => out.push_str("ptr"),
-        DataType.AtomicOrdering => out.push_str("i32"),
+        DataType.OptionalCell(_, _) => out.push_str("ptr"),
         DataType.RegionProduct(id, _) => {
             let present(item) = mettle_ir.nominal_product(program, id) else {
                 core.panic.panic("missing product metadata in LLVM type emission")
@@ -368,7 +366,7 @@ fn append_data_type(mut out: String, read program: Program, value_type: DataType
                 append_product_type(mut out, id)
             }
         },
-        DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.Text(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) => out.push_str("{ ptr, i64 }"),
+        DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.Text(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) => out.push_str("{ ptr, i64 }"),
         DataType.Erased(_) => out.push_str("{ ptr, ptr }"),
         DataType.Store(id) => append_store_type(mut out, program, id),
         DataType.Callable(_) => out.push_str("ptr"),
@@ -839,7 +837,7 @@ fn is_byte_tail_product(read program: Program, id: ProductId): bool {
 
 fn is_llvm_ptr_type(read program: Program, value_type: DataType): bool {
     if let present((id, _)) = program.types.product_place(value_type) { !is_byte_tail_product(program, id) } else if let present(_) = program.types.pointer_of(value_type) { true } else if let present((_, _)) = program.types.place_of(value_type) { true } else { match value_type {
-        DataType.ReadAtomicPointer(_) | DataType.OptionalCell(_, _) | DataType.Callable(_) => true,
+        DataType.OptionalCell(_, _) | DataType.Callable(_) => true,
         DataType.Store(id) => {
             let cur = unwrap_store_wrapper(program, id)
             program.types.is_function_pointer(cur) ||
@@ -852,7 +850,7 @@ fn is_llvm_ptr_type(read program: Program, value_type: DataType): bool {
 
 fn is_llvm_fat_ptr_type(read program: Program, value_type: DataType): bool {
     if let present((id, _)) = program.types.product_place(value_type) { is_byte_tail_product(program, id) } else if let present(id) = program.types.product_of(value_type) { is_byte_tail_product(program, id) } else { match value_type {
-        DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.Text(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) => true,
+        DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.Text(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) => true,
         DataType.RegionProduct(id, _) => is_byte_tail_product(program, id),
         DataType.Store(id) => {
             let cur = unwrap_store_wrapper(program, id)
@@ -887,8 +885,7 @@ fn is_llvm_ptr_slot(read program: Program, read function: Function, read block: 
             Operation.Parameter(p) => { return p < function.parameters.len() && is_llvm_ptr_type(program, function.parameters[p]) },
             Operation.LocalStorage(_, _) | Operation.ConstructStorage(_, _) | Operation.BorrowOwned(_, _) | Operation.BorrowOptionalField(_, _, _) | Operation.ProjectStorage(_, _, _) | Operation.ProjectOptionalField(_, _, _, _) | Operation.FinishResult | Operation.IndexArray(_, _, _, _) | Operation.StaticAddress(_) | Operation.NullPointer(_) | Operation.PointerAdd(_, _, _) | Operation.PointerCast(_, _) | Operation.ErasedData(_, _) | Operation.FunctionAddress(_, _) | Operation.ConstructArray(_, _) | Operation.IntegerBigEndianBytes(_, _) | Operation.RepeatArray(_, _) => { return true },
             Operation.AtomicLoad(addr, _) => {
-                if let DataType.ReadAtomicPointer(_) = slot_data_type(program, function, block, addr) { return true }
-                return false
+                return program.types.read_atomic_of(slot_data_type(program, function, block, addr)).is_present()
             },
             Operation.SliceIndex(_, _, _, element, writable) => {
                 return writable || program.types.is_read_place(element) || (if let DataType.OptionalCell(_, PointerAccess.Mut) = element { true } else { false })
@@ -1062,24 +1059,23 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
             Operation.Boolean(_) | Operation.Compare(_, _, _, _) | Operation.EnumTest(_, _, _) | Operation.PointerEqual(_, _, _) | Operation.OwnedOptionalPresent(_) => { return DataType.from_scalar(Scalar.Bool) },
             Operation.TrailingZeros(_, _) => { return DataType.from_scalar(Scalar.U32) },
             Operation.TypeIdentity(_) | Operation.SliceLength(_) => { return DataType.from_scalar(Scalar.Usize) },
-            Operation.AtomicOrder(_) => { return DataType.AtomicOrdering },
+            Operation.AtomicOrder(_) => { return program.types.ordering_data() },
             Operation.AtomicLoad(addr, _) => {
-                return if let present((sc, _)) = program.types.scalar_place(slot_data_type(program, function, block, addr)) { DataType.from_scalar(sc) } else { match slot_data_type(program, function, block, addr) {
-                    DataType.ReadAtomicPointer(sc) => program.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Scalar(sc))),
-                    _ => core.panic.panic("invalid atomic load address in slot_data_type"),
-                } }
+                let addr_ty = slot_data_type(program, function, block, addr)
+                return if let present((sc, _)) = program.types.scalar_place(addr_ty) { DataType.from_scalar(sc) }
+                    else if let present(sc) = program.types.read_atomic_of(addr_ty) {
+                        program.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Scalar(sc)))
+                    } else { core.panic.panic("invalid atomic load address in slot_data_type") }
             },
             Operation.AtomicCompareExchange(addr, _, _, _, _) => {
-                return if let present((sc, _)) = program.types.scalar_place(slot_data_type(program, function, block, addr)) {
+                let addr_ty = slot_data_type(program, function, block, addr)
+                return if let present((sc, _)) = program.types.scalar_place(addr_ty) {
                         let p = mettle_types.EffectPayload.Value(mettle_types.CopyPayload.Scalar(sc))
                         DataType.Outcome(mettle_types.OutcomeType(p, p))
-                    } else { match slot_data_type(program, function, block, addr) {
-                    DataType.ReadAtomicPointer(sc) => {
+                    } else if let present(sc) = program.types.read_atomic_of(addr_ty) {
                         let p = program.types.effect_thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Scalar(sc)))
                         DataType.Outcome(mettle_types.OutcomeType(p, p))
-                    },
-                    _ => core.panic.panic("invalid atomic cmpxchg address in slot_data_type"),
-                } }
+                    } else { core.panic.panic("invalid atomic cmpxchg address in slot_data_type") }
             },
             Operation.EnumVariant(id, _) | Operation.ConstructVariant(id, _, _) => { return program.types.enumeration_data(id) },
             Operation.Construct(id, _) | Operation.CallerLocation(id) | Operation.ByteParts(id, _) => { return program.types.product_data(id) },
@@ -1095,7 +1091,7 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                 if id.index >= program.statics.len() { core.panic.panic("invalid static id in slot_data_type") }
                 return match program.statics[id.index].initializer {
                     mettle_types.StaticInitializer.Scalar(scalar, _) | mettle_types.StaticInitializer.MutableScalar(scalar, _) => program.types.place(Pointee.Scalar(scalar), PointerAccess.Read),
-                    mettle_types.StaticInitializer.AtomicNull(scalar) => DataType.ReadAtomicPointer(scalar),
+                    mettle_types.StaticInitializer.AtomicNull(scalar) => program.types.read_atomic_pointer(scalar),
                     mettle_types.StaticInitializer.EmptyOptionalCell(payload) => DataType.OptionalCell(payload, PointerAccess.Read)
                 }
             },

@@ -726,12 +726,13 @@ fn lower_byte_view_op<region r>(mut builder: Builder<region r>, haystack: Value,
     } else if is_text_recv {
         DataType.Optional(CopyPayload.Text)
     } else if let present(fr) = fact_res {
-        match fr {
-            DataType.ByteSlicePointer(_) | DataType.Optional(_) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => fr,
-            _ => DataType.ByteSlicePointer(PointerAccess.Read)
-        }
+        if builder.types.byte_slice_pointer_of(fr).is_present() { fr }
+        else { match fr {
+            DataType.Optional(_) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => fr,
+            _ => builder.types.byte_slice_pointer(PointerAccess.Read)
+        } }
     } else {
-        DataType.ByteSlicePointer(PointerAccess.Read)
+        builder.types.byte_slice_pointer(PointerAccess.Read)
     }
     let base_vals = builder.values.len()
     let done = builder.continuation(present(res_ty), at)
@@ -816,17 +817,16 @@ fn lower_byte_view_op<region r>(mut builder: Builder<region r>, haystack: Value,
     builder.close(Terminator.Branch(b_eq.slot, take go_next, take go_bad))
     builder.enter(mismatch)
     if is_strip {
-        match res_ty {
+        if let present(acc) = builder.types.byte_slice_pointer_of(res_ty) {
+            let ptr_ty = mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8))
+            builder.emit_value(Operation.NullPointer(ptr_ty), builder.types.thin_pointer(ptr_ty), at)
+            let np = try builder.pop_value(at)
+            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
+            let z = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(8u8, res_ty, np.slot, z.slot, 0usize, 1u8)), res_ty, at)
+        } else { match res_ty {
             DataType.Optional(cp) => {
                 builder.emit_value(Operation.ConstructOptional(cp, none), res_ty, at)
-            },
-            DataType.ByteSlicePointer(acc) => {
-                let ptr_ty = mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8))
-                builder.emit_value(Operation.NullPointer(ptr_ty), builder.types.thin_pointer(ptr_ty), at)
-                let np = try builder.pop_value(at)
-                builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
-                let z = try builder.pop_value(at)
-                builder.emit_value(Operation.Ext(ExtOp.make(8u8, res_ty, np.slot, z.slot, 0usize, 1u8)), res_ty, at)
             },
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => {
                 builder.emit_value(Operation.StaticView(List<u8>(), false), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static), at)
@@ -836,7 +836,7 @@ fn lower_byte_view_op<region r>(mut builder: Builder<region r>, haystack: Value,
                 let sv = try builder.pop_value(at)
                 builder.emit_value(Operation.Ext(ExtOp.make(3u8, res_ty, sv.slot)), res_ty, at)
             }
-        }
+        } }
     } else {
         builder.emit(Operation.Boolean(false), Scalar.Bool, at)
     }
@@ -849,15 +849,14 @@ fn lower_byte_view_op<region r>(mut builder: Builder<region r>, haystack: Value,
         builder.values.truncate(base_vals)
         builder.emit_value(Operation.SliceRange(ok_hay.slot, ok_plen.slot, none, false, DataType.from_scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
         let tail_slice = try builder.pop_value(at)
-        match res_ty {
+        if let present(acc) = builder.types.byte_slice_pointer_of(res_ty) {
+            builder.emit_value(Operation.ByteSliceToRaw(acc, tail_slice.slot), res_ty, at)
+        } else { match res_ty {
             DataType.Optional(cp) => {
                 let pay_ty = builder.types.copy_value_type(cp)
                 builder.emit_value(Operation.Ext(ExtOp.make(3u8, pay_ty, tail_slice.slot)), pay_ty, at)
                 let pay_val = try builder.pop_value(at)
                 builder.emit_value(Operation.ConstructOptional(cp, present(pay_val.slot)), res_ty, at)
-            },
-            DataType.ByteSlicePointer(acc) => {
-                builder.emit_value(Operation.ByteSliceToRaw(acc, tail_slice.slot), res_ty, at)
             },
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => {
                 builder.values.push(tail_slice)
@@ -865,7 +864,7 @@ fn lower_byte_view_op<region r>(mut builder: Builder<region r>, haystack: Value,
             _ => {
                 builder.emit_value(Operation.Ext(ExtOp.make(3u8, res_ty, tail_slice.slot)), res_ty, at)
             }
-        }
+        } }
     } else {
         builder.emit(Operation.Boolean(true), Scalar.Bool, at)
     }
@@ -3875,7 +3874,7 @@ fn lower_hash_write<region r>(mut builder: Builder<region r>, read checked: List
     }
     // A nullable byte-slice pointer is the representation of `[u8]?`: hash it
     // like `T?` over `[u8]` (u8 0 for none; u8 1, length, bytes for present).
-    if let DataType.ByteSlicePointer(acc) = val.value_type {
+    if let present(acc) = checked[0usize].types.byte_slice_pointer_of(val.value_type) {
         let ptr_ty = mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8))
         builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), val.slot)), checked[0usize].types.thin_pointer(ptr_ty), span)
         let rp = try builder.pop_value(span)
@@ -3917,7 +3916,8 @@ fn lower_hash_write<region r>(mut builder: Builder<region r>, read checked: List
         try emit_hash_scalar(mut builder, wf, wf_param, state_place, val, span)
         return
     }
-    if checked[0usize].types.product_of(val.value_type).is_none() && checked[0usize].types.enumeration_of(val.value_type).is_none(),
+    if checked[0usize].types.product_of(val.value_type).is_none() && checked[0usize].types.enumeration_of(val.value_type).is_none() &&
+        checked[0usize].types.read_atomic_of(val.value_type).is_none() && !checked[0usize].types.is_ordering(val.value_type),
         let DataType.Store(id) = val.value_type {
         if checked.is_empty() || !checked[0usize].types.contains(id) { throw LoweringError.Inconsistent(span) }
         let store = read checked[0usize].types
@@ -4715,7 +4715,8 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
         let operand = try builder.pop_value(span)
         if let present(pointer) = fact.pointer {
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, checked[0usize].types.thin_pointer(pointer), operand.slot)), checked[0usize].types.thin_pointer(pointer), span)
-        } else if let present(DataType.ByteSlicePointer(access)) = value_type(checked[0usize].types, fact),
+        } else if let present(vt) = value_type(checked[0usize].types, fact),
+            let present(access) = checked[0usize].types.byte_slice_pointer_of(vt),
             let present(id) = checked[0usize].types.product_or_place(operand.value_type) {
             if id.module_index >= checked.len() || id.index >= checked[id.module_index].products.len() { throw LoweringError.Unsupported(span) }
             let fields = read checked[id.module_index].products[id.index].fields
@@ -4726,7 +4727,7 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
                     present(fpt.access)
                 } else { none }
             } else { none }
-            let target = DataType.ByteSlicePointer(access)
+            let target = checked[0usize].types.byte_slice_pointer(access)
             if let present(source_access) = is_ptr_len {
                 let (address, count) = if let present(root) = operand.root {
                     if checked[id.module_index].products[id.index].destructor.is_present() { throw LoweringError.Unsupported(span) }
@@ -5023,7 +5024,7 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
         return
     }
     if k == 18u8 {
-        if fact.pointer.is_none(), let present(DataType.ByteSlicePointer(acc)) = value_type(checked[0usize].types, fact) {
+        if fact.pointer.is_none(), let present(vt) = value_type(checked[0usize].types, fact), let present(acc) = checked[0usize].types.byte_slice_pointer_of(vt) {
             let operand = if flags == 1u8 {
                 var target_a = a
                 while parsed.nodes[target_a.index as usize].kind.is(NodeKind.Group) {
@@ -5042,7 +5043,7 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
                     _ => try storage_place(mut builder, source, parsed, checked, expressions, signature, target_a, true)
                 }
             } else { try builder.pop_value(span) }
-            builder.emit_value(Operation.ByteSliceToRaw(acc, operand.slot), DataType.ByteSlicePointer(acc), span)
+            builder.emit_value(Operation.ByteSliceToRaw(acc, operand.slot), checked[0usize].types.byte_slice_pointer(acc), span)
             return
         }
         let present(pointer) = fact.pointer else { throw LoweringError.Inconsistent(span) }
@@ -5109,7 +5110,10 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
                         }
                         let addr_v = try builder.read_value(place, span, true)
                         if addr_v.root.is_none() && checked[0usize].types.stored_type(addr_v.value_type).is_none() &&
-                            (checked[0usize].types.as_place(addr_v.value_type).is_present() || (checked[0usize].types.product_of(addr_v.value_type).is_none() && checked[0usize].types.enumeration_of(addr_v.value_type).is_none() && (if let DataType.Store(_) = addr_v.value_type { true } else { false }))) {
+                            (checked[0usize].types.as_place(addr_v.value_type).is_present() ||
+                            (checked[0usize].types.product_of(addr_v.value_type).is_none() && checked[0usize].types.enumeration_of(addr_v.value_type).is_none() &&
+                            checked[0usize].types.byte_slice_pointer_of(addr_v.value_type).is_none() && checked[0usize].types.read_atomic_of(addr_v.value_type).is_none() &&
+                            !checked[0usize].types.is_ordering(addr_v.value_type) && (if let DataType.Store(_) = addr_v.value_type { true } else { false }))) {
                             try address_value(mut builder, checked, addr_v, span)
                         } else { addr_v }
                     },
@@ -5433,7 +5437,7 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
             (ok_tb, ok_mid)
         } else if slice.value_type.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || slice.value_type.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) ||
             slice.value_type.slice().is_present() ||
-            (checked[0usize].types.array_or_place(slice.value_type).is_present() || (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) = slice.value_type { true } else { false })) {
+            (checked[0usize].types.array_or_place(slice.value_type).is_present() || checked[0usize].types.byte_slice_pointer_of(slice.value_type).is_present() || (if let DataType.MutableBytes(_) = slice.value_type { true } else { false })) {
             (slice, mid)
         } else {
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), slice.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
@@ -6721,7 +6725,9 @@ fn lower_value_cmp<region r>(mut builder: Builder<region r>, read checked: List<
             return
         }
     }
-    if checked[0usize].types.product_of(left.value_type).is_none() && checked[0usize].types.enumeration_of(left.value_type).is_none(),
+    if checked[0usize].types.product_of(left.value_type).is_none() && checked[0usize].types.enumeration_of(left.value_type).is_none() &&
+        checked[0usize].types.byte_slice_pointer_of(left.value_type).is_none() && checked[0usize].types.read_atomic_of(left.value_type).is_none() &&
+        !checked[0usize].types.is_ordering(left.value_type),
         let DataType.Store(id) = left.value_type {
         if checked.is_empty() || !checked[0usize].types.contains(id) { throw LoweringError.Inconsistent(span) }
         let store = read checked[0usize].types

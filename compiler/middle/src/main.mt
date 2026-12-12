@@ -119,7 +119,9 @@ internal fn spill_store_value<region r>(mut builder: Builder<region r>, read che
 }
 
 internal fn address_value<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, value: Value, span: Span): Value throws LoweringError {
-    if checked[0usize].types.product_of(value.value_type).is_none() && checked[0usize].types.enumeration_of(value.value_type).is_none(),
+    if checked[0usize].types.product_of(value.value_type).is_none() && checked[0usize].types.enumeration_of(value.value_type).is_none() &&
+        checked[0usize].types.byte_slice_pointer_of(value.value_type).is_none() && checked[0usize].types.read_atomic_of(value.value_type).is_none() &&
+        !checked[0usize].types.is_ordering(value.value_type),
         let DataType.Store(id) = value.value_type {
         let (place, _) = try spill_store_value(mut builder, checked, value, span)
         let ptr_ty = checked[0usize].types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Store(id)))
@@ -1042,6 +1044,13 @@ fn emit_zero_value<region r>(mut builder: Builder<region r>, read checked: List<
         }
         builder.emit_value(Operation.Construct(id, take args), ty, span)
         try builder.pop_value(span)
+    } else if let present(access) = checked[0usize].types.byte_slice_pointer_of(ty) {
+        builder.emit_value(Operation.StaticView(List<u8>(), false), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static), span)
+        let sv = try builder.pop_value(span)
+        builder.emit_value(Operation.ByteSliceToRaw(access, sv.slot), ty, span)
+        try builder.pop_value(span)
+    } else if checked[0usize].types.read_atomic_of(ty).is_present() || checked[0usize].types.is_ordering(ty) {
+        throw LoweringError.Unsupported(span)
     } else { match ty {
         DataType.Optional(payload) => { builder.emit_value(Operation.ConstructOptional(payload, none), ty, span); try builder.pop_value(span) },
         DataType.Array(arr) => {
@@ -1055,12 +1064,6 @@ fn emit_zero_value<region r>(mut builder: Builder<region r>, read checked: List<
         },
         DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) => {
             builder.emit_value(Operation.StaticView(List<u8>(), true), DataType.Text(SliceBacking.Static), span)
-            try builder.pop_value(span)
-        },
-        DataType.ByteSlicePointer(access) => {
-            builder.emit_value(Operation.StaticView(List<u8>(), false), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static), span)
-            let sv = try builder.pop_value(span)
-            builder.emit_value(Operation.ByteSliceToRaw(access, sv.slot), ty, span)
             try builder.pop_value(span)
         },
         DataType.Outcome(outcome) => {
@@ -2234,8 +2237,8 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                         total_fields += variant.types.len()
                         for field in variant.types.as_slice() {
                             if item.copyable && owns_value(checked, field) { all_valid = false; break }
-                            let ok = if let present(_) = checked[0usize].types.pointer_of(field) { true } else if let present((t, place_access)) = checked[0usize].types.product_place(field), let PointerAccess.Read = place_access { !checked[t.module_index].products[t.index].generic_template && checked[t.module_index].products[t.index].layout.is_present() } else if field.is_scalar(Scalar.Never) { false } else if let present(t) = checked[0usize].types.product_of(field) { !checked[t.module_index].products[t.index].generic_template && checked[t.module_index].products[t.index].layout.is_present() } else if let present(t) = checked[0usize].types.enumeration_of(field) { !checked[t.module_index].enumerations[t.index].variants.is_empty() } else { match field {
-                                DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.ByteSlicePointer(_) | DataType.Optional(_) | DataType.Outcome(_) => true,
+                            let ok = if let present(_) = checked[0usize].types.pointer_of(field) { true } else if checked[0usize].types.byte_slice_pointer_of(field).is_present() { true } else if checked[0usize].types.read_atomic_of(field).is_present() || checked[0usize].types.is_ordering(field) { false } else if let present((t, place_access)) = checked[0usize].types.product_place(field), let PointerAccess.Read = place_access { !checked[t.module_index].products[t.index].generic_template && checked[t.module_index].products[t.index].layout.is_present() } else if field.is_scalar(Scalar.Never) { false } else if let present(t) = checked[0usize].types.product_of(field) { !checked[t.module_index].products[t.index].generic_template && checked[t.module_index].products[t.index].layout.is_present() } else if let present(t) = checked[0usize].types.enumeration_of(field) { !checked[t.module_index].enumerations[t.index].variants.is_empty() } else { match field {
+                                DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.Optional(_) | DataType.Outcome(_) => true,
                                 DataType.ReadByteProduct(t) => checked[t.module_index].products[t.index].layout.is_none() || !checked[t.module_index].products[t.index].generic_template,
                                 DataType.Store(id) => !checked.is_empty() && checked[0usize].types.contains(id) && mettle_types.store.layout.object_layout(checked[0usize].types, id).is_present(),
                                 _ => false,

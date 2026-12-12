@@ -307,7 +307,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                 let success(dt) = dt_res else {
                     throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
                 }
-                let valid = if let present(_) = context.types.store.pointer_of(dt) { true } else { match dt {
+                let valid = if let present(_) = context.types.store.pointer_of(dt) { true } else if context.types.store.byte_slice_pointer_of(dt).is_present() { false } else { match dt {
                     DataType.Store(tid) => {
                         if let present(sc) = store_scalar(tid) {
                             !sc.is(Scalar.F32) && !sc.is(Scalar.Bool) && !sc.is(Scalar.Char) &&

@@ -83,7 +83,7 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
                 } else { PointerAccess.Read }
                 let target = node(parsed, child(parsed, annotation, 0u32))
                 if target.kind.is(NodeKind.TypeSlice) {
-                    DataType.ByteSlicePointer(access)
+                    registry.store.byte_slice_pointer(access)
                 } else {
                     let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                         mut applications, substitutions, TypeWork.Target(owner, target, TypeBindings.Outer, depth + 1usize, false))

@@ -661,8 +661,8 @@ internal fn implement_typed_interface(read store: mettle_types.TypeStore, read s
             let (arguments, result, error, result_source) = try typed_interface_signature(store, 
                 sources, declarations, layouts, mounts, libraries, owner, present(implementation.target), shape, inst)
             let res_ok = expected_result.is(result) ||
-                (if let DataType.ByteSlicePointer(_) = expected_result { true } else { false }) ||
-                (if let DataType.ByteSlicePointer(_) = result { true } else { false }) ||
+                store.byte_slice_pointer_of(expected_result).is_present() ||
+                store.byte_slice_pointer_of(result).is_present() ||
                 (if let DataType.Optional(_) = expected_result, let DataType.Optional(_) = result { true } else { false }) ||
                 (if expected_result.is_scalar(Scalar.Unit), let DataType.Optional(_) = result { true } else { false }) ||
                 (if let present(a) = store.enumeration_of(expected_result), let present(b) = store.enumeration_of(result) {
@@ -672,11 +672,11 @@ internal fn implement_typed_interface(read store: mettle_types.TypeStore, read s
             if expected_source != result_source || !res_ok || expected_args.len() != arguments.len() ||
                 expected_error.is_present() != error.is_present() { throw mismatch }
             if let present(actual) = error, let present(exp_err) = expected_error {
-                if !actual.is(exp_err) && !(if let DataType.ByteSlicePointer(_) = exp_err { true } else { false }) { throw mismatch }
+                if !actual.is(exp_err) && !store.byte_slice_pointer_of(exp_err).is_present() { throw mismatch }
             }
             for index in 0usize..arguments.len() {
                 if !expected_args[index].is(arguments[index]) &&
-                    !(if let DataType.ByteSlicePointer(_) = expected_args[index] { true } else { false }) &&
+                    !store.byte_slice_pointer_of(expected_args[index]).is_present() &&
                     !(if let DataType.RegionProduct(a, _) = expected_args[index], let present(b) = store.product_of(arguments[index]) { a.is(b) } else { false }) &&
                     !(if let DataType.RegionProduct(a, _) = expected_args[index], let present(b) = store.mut_product_place(arguments[index]) { a.is(b) } else { false }) &&
                     !(if let present(a) = store.mut_product_place(expected_args[index]), let DataType.RegionProduct(b, _) = arguments[index] { a.is(b) } else { false }) &&

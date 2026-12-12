@@ -37,11 +37,13 @@ pub parent fn product_holds_region_borrow(read program: Program, id: ProductId):
             if let PointerAccess.Read = access { return true }
             continue
         }
+        if program.types.read_atomic_of(field).is_present() || program.types.is_ordering(field) { continue }
+        if program.types.byte_slice_pointer_of(field).is_present() { return true }
         let is_borrow = if program.types.product_of(field).is_present() || program.types.enumeration_of(field).is_present() {
             false
         } else { match field {
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => false,
-            DataType.ReadByteProduct(_) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.RegionProduct(_, _) | DataType.ByteSlicePointer(_) | DataType.RawBytePointer(_) | DataType.MutableBytes(_) | DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) => true,
+            DataType.ReadByteProduct(_) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.RegionProduct(_, _) | DataType.RawBytePointer(_) | DataType.MutableBytes(_) | DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) => true,
             DataType.Store(tid) | DataType.Optional(CopyPayload.Store(tid)) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
             _ => false
         } }
@@ -51,13 +53,15 @@ pub parent fn product_holds_region_borrow(read program: Program, id: ProductId):
 }
 
 fn is_borrowed_view(read program: Program, ty: DataType): bool {
+    if program.types.read_atomic_of(ty).is_present() || program.types.is_ordering(ty) { return false }
+    if program.types.byte_slice_pointer_of(ty).is_present() { return true }
     if program.types.product_of(ty).is_present() || program.types.enumeration_of(ty).is_present() { return false }
     match ty {
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.Text(SliceBacking.Static) => false,
         DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) | DataType.Optional(CopyPayload.Text) | DataType.Optional(CopyPayload.Erased(_)) => true,
         DataType.Optional(CopyPayload.Store(tid)) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
         DataType.Optional(_) => false,
-        DataType.Erased(_) | DataType.OptionalCell(_, _) | DataType.ByteSlicePointer(_) | DataType.RegionProduct(_, _) | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) => true,
+        DataType.Erased(_) | DataType.OptionalCell(_, _) | DataType.RegionProduct(_, _) | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) => true,
         DataType.Store(tid) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
         _ => program.types.is_receiver_borrow(ty) || ty.is_byte_view() || ty.is_text() || ty.slice().is_present()
     }

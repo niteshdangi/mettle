@@ -465,7 +465,7 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
             try check_generic_format_argument(context, signature, parameters, mut moved, argument, message)
             continue
         }
-        if let DataType.ByteSlicePointer(PointerAccess.Read) = inputs[position] {
+        if let present(PointerAccess.Read) = context.types.store.byte_slice_pointer_of(inputs[position]) {
             let annotation = node(source.syntax, child(source.syntax, parameter, offset))
             if annotation.kind.is(NodeKind.TypeName),
                 let present(NominalType.Interface(bound)) = try annotation_nominal(context.sources, context.declarations,
@@ -483,7 +483,9 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
                 continue
             }
         }
-        if let DataType.ByteSlicePointer(PointerAccess.Mut) | DataType.MutableBytes(_) = inputs[position] {
+        let is_mut_bytes = (if let present(PointerAccess.Mut) = context.types.store.byte_slice_pointer_of(inputs[position]) { true } else { false }) ||
+            (if let DataType.MutableBytes(_) = inputs[position] { true } else { false })
+        if is_mut_bytes {
             let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, false)
             let GenericType.ByteView(root, true) = actual else { throw unsupported(span) }
             if moved.slots[root] || !mutable_roots.insert(root) {

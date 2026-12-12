@@ -1347,15 +1347,15 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
                 present(ValueType.Text(SliceBacking.Anonymous)) => (none, none, present(DataType.Text(SliceBacking.Anonymous)), none, none),
                 present(ValueType.Text(SliceBacking.Parameter(index))) => (none, none, present(DataType.Text(SliceBacking.Parameter(index))), none, none),
                 present(ValueType.DoublePointer(access, _)) => (none, none, none, present(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))), none),
-                present(ValueType.AtomicPlace(scalar)) => (none, none, present(DataType.ReadAtomicPointer(scalar)), none, none),
-                present(ValueType.AtomicOrdering) => (none, none, present(DataType.AtomicOrdering), none, none),
+                present(ValueType.AtomicPlace(scalar)) => (none, none, present(context.types.store.read_atomic_pointer(scalar)), none, none),
+                present(ValueType.AtomicOrdering) => (none, none, present(context.types.store.ordering_data()), none, none),
                 present(ValueType.Erased(shape) | ValueType.ErasedPointer(_, shape)) => (none, none, present(DataType.Erased(shape)), none, none),
                 present(ValueType.Store(tid)) => if let present(sc) = store_scalar(tid) {
                     (present(sc), none, none, none, none)
                 } else { (none, none, present(DataType.Store(tid)), none, none) },
                 present(ValueType.ScalarView(scalar, mutable)) =>
                     (none, none, present(if mutable { context.types.store.place(Pointee.Scalar(scalar), PointerAccess.Mut) } else { context.types.store.place(Pointee.Scalar(scalar), PointerAccess.Read) }), none, none),
-                present(ValueType.ByteSlicePointer(access)) => (none, none, present(DataType.ByteSlicePointer(access)), none, none),
+                present(ValueType.ByteSlicePointer(access)) => (none, none, present(context.types.store.byte_slice_pointer(access)), none, none),
                 present(ValueType.Outcome(_)) | present(ValueType.Optional(_)) | present(ValueType.Callable(_)) | present(ValueType.ConstantArray(_)) =>
                     (none, none, none, none, none),
                 present(value) => (present(integers.known(value).or(Scalar.I32)), none, none, none, none),

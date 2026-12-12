@@ -660,17 +660,17 @@ fn identity_to_data(read store: mettle_types.TypeStore, identity: TypeIdentity, 
             else { store.enumeration_data(e) },
         TypeIdentity.Named(other) => store.pointee_value_type(other),
         TypeIdentity.Optional(p) => DataType.Optional(try copy_payload_from_pointee(p, span)),
-        TypeIdentity.Text => if read access == b"mut" { DataType.ByteSlicePointer(PointerAccess.Mut) } else { DataType.Text(SliceBacking.Anonymous) },
+        TypeIdentity.Text => if read access == b"mut" { store.byte_slice_pointer(PointerAccess.Mut) } else { DataType.Text(SliceBacking.Anonymous) },
         TypeIdentity.ErasedView(shape) => DataType.Erased(shape),
         TypeIdentity.Store(id) => DataType.Store(id),
         TypeIdentity.Slice(pt) => {
             if read access != b"mut", let present(se) = SliceElement.from_pointee(pt) {
                 SliceBacking.Anonymous.view(se)
             } else {
-                DataType.ByteSlicePointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
+                store.byte_slice_pointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
             }
         },
-        TypeIdentity.Erased => DataType.ByteSlicePointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
+        TypeIdentity.Erased => store.byte_slice_pointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
     }
 }
 
@@ -713,7 +713,7 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
                 if let present(tid) = declarations[owner].typed_annotations.get(ann.span.begin) {
                     return DataType.Store(*tid)
                 }
-                DataType.ByteSlicePointer(PointerAccess.Read)
+                registry.store.byte_slice_pointer(PointerAccess.Read)
             },
         } }
     }
@@ -738,16 +738,16 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
         let elem = node(parsed, child(parsed, ann, 0u32))
         let resolved_elem = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
             mut applications, owner, product, substitutions, elem, b"", false)
-        if read access == b"mut" { return DataType.ByteSlicePointer(PointerAccess.Mut) }
+        if read access == b"mut" { return registry.store.byte_slice_pointer(PointerAccess.Mut) }
         if let present(se) = registry.store.slice_element_from_data(resolved_elem) {
             return SliceBacking.Anonymous.view(se)
         }
-        return DataType.ByteSlicePointer(PointerAccess.Read)
+        return registry.store.byte_slice_pointer(PointerAccess.Read)
     }
     if ann.kind.is(NodeKind.TypePointer) {
         let acc = try thin_pointer_access(bytes, parsed, ann)
         let pt = node(parsed, child(parsed, ann, 0u32))
-        if pt.kind.is(NodeKind.TypeSlice) { return DataType.ByteSlicePointer(acc) }
+        if pt.kind.is(NodeKind.TypeSlice) { return registry.store.byte_slice_pointer(acc) }
         let res = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
             mut applications, owner, product, substitutions, pt, b"", false)
         return if let present(_) = registry.store.pointer_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.Usize))) } else if let present(s) = res.scalar() { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(s))) } else if let present(p) = registry.store.product_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Product(p))) } else if let present(e) = registry.store.enumeration_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Enumeration(e))) } else { match res {

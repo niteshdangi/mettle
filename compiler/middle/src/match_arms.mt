@@ -36,7 +36,9 @@ fn arm_has_nested_subpattern(read parsed: Parsed, read expressions: BodyFacts, p
 
 fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, item: SyntaxNode,
     input: Value, joined: usize?, read checked: List<CheckedModule>, temporary: usize?): Unit throws LoweringError {
-    let (positive, negative) = match input.value_type {
+    let (positive, negative) = if checked[0usize].types.byte_slice_pointer_of(input.value_type).is_present() {
+        (DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), none)
+    } else { match input.value_type {
         DataType.Outcome(outcome) => (checked[0usize].types.effect_value_type(outcome.ok), present(checked[0usize].types.effect_value_type(outcome.err))),
         DataType.Optional(payload) => (checked[0usize].types.copy_value_type(payload), none),
         DataType.OptionalCell(payload, PointerAccess.Mut) => {
@@ -48,9 +50,8 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                 let present(CopyPayload.Product(_)) = sf.optional { true } else { false }
             (if mut_cell { checked[0usize].types.place(Pointee.Product(payload), PointerAccess.Mut) } else { checked[0usize].types.place(Pointee.Product(payload), PointerAccess.Read) }, none)
         },
-        DataType.ByteSlicePointer(_) => (DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), none),
         _ => throw LoweringError.Inconsistent(item.span)
-    }
+    } }
     let arm_total = (item.children.end - item.children.begin - 1u32) as usize
     var simple_two = arm_total == 2usize
     if simple_two {
@@ -69,8 +70,8 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
     }
     if !simple_two {
         let mark = builder.locals.len()
-        let borrowed = match input.value_type {
-            DataType.OptionalCell(_, PointerAccess.Mut) | DataType.ByteSlicePointer(_) => true,
+        let borrowed = checked[0usize].types.byte_slice_pointer_of(input.value_type).is_present() || match input.value_type {
+            DataType.OptionalCell(_, PointerAccess.Mut) => true,
             _ => false
         }
         let pos_root = if input.root.is_present() && owns_value(checked, positive) { builder.new_root(positive).root } else { none }
@@ -79,7 +80,21 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
             else { builder.continuation(if pos_root.is_present() { none } else { present(positive) }, item.span) }
         let neg_blk = builder.continuation(if neg_root.is_present() { none } else { negative }, item.span)
         let neg_edge = builder.edge(neg_blk)
-        match input.value_type {
+        if let present(access) = checked[0usize].types.byte_slice_pointer_of(input.value_type) {
+            let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
+            builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), input.slot)), checked[0usize].types.thin_pointer(ptr_ty), item.span)
+            let raw_ptr = try builder.pop_value(item.span)
+            builder.emit_value(Operation.NullPointer(ptr_ty), checked[0usize].types.thin_pointer(ptr_ty), item.span)
+            let null_ptr = try builder.pop_value(item.span)
+            builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, item.span)
+            let is_non_null = try builder.pop_value(item.span)
+            builder.emit_value(Operation.RawToByteSlice(input.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), item.span)
+            let view_v = try builder.pop_value(item.span)
+            let base_e = builder.edge(pos_blk)
+            var full = alloc.vec.from_array([view_v.slot])
+            for ex in base_e.arguments.as_slice() { full.push(ex) }
+            builder.close(Terminator.Branch(is_non_null.slot, Edge(pos_blk, take full), take neg_edge))
+        } else { match input.value_type {
             DataType.Outcome(outcome) => {
                 let pos_edge = builder.edge(pos_blk)
                 if let present(root) = input.root {
@@ -97,23 +112,8 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                 let pos_edge = builder.edge(pos_blk)
                 builder.close(Terminator.BranchOptionalCell(payload, input.slot, take pos_edge, take neg_edge))
             },
-            DataType.ByteSlicePointer(access) => {
-                let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
-                builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), input.slot)), checked[0usize].types.thin_pointer(ptr_ty), item.span)
-                let raw_ptr = try builder.pop_value(item.span)
-                builder.emit_value(Operation.NullPointer(ptr_ty), checked[0usize].types.thin_pointer(ptr_ty), item.span)
-                let null_ptr = try builder.pop_value(item.span)
-                builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, item.span)
-                let is_non_null = try builder.pop_value(item.span)
-                builder.emit_value(Operation.RawToByteSlice(input.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), item.span)
-                let view_v = try builder.pop_value(item.span)
-                let base_e = builder.edge(pos_blk)
-                var full = alloc.vec.from_array([view_v.slot])
-                for ex in base_e.arguments.as_slice() { full.push(ex) }
-                builder.close(Terminator.Branch(is_non_null.slot, Edge(pos_blk, take full), take neg_edge))
-            },
             _ => throw LoweringError.Inconsistent(item.span)
-        }
+        } }
         var deferred = List<(NodeId, usize, List<usize>, List<(usize, usize)>)>()
         if let present(block) = joined { builder.work.push(Work.Enter(block)) }
         if borrowed { builder.enter(pos_blk, 1usize) } else { builder.enter(pos_blk) }
@@ -421,10 +421,10 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
             !builder.blocks[join].parameters.is_empty() {
             let rt = builder.blocks[join].parameters[builder.blocks[join].parameters.len() - 1usize]
             checked[0usize].types.is_read_place(rt) || checked[0usize].types.stored_type(rt).is_present() || rt.is_byte_view() || rt.is_text() || rt.slice().is_present() ||
-                if let present(_) = checked[0usize].types.pointer_of(rt) { true } else { match rt {
-                    DataType.ReadByteProduct(_) | DataType.ByteSlicePointer(_) | DataType.RegionProduct(_, _) | DataType.MutableBytes(_) => true,
+                checked[0usize].types.pointer_of(rt).is_present() || checked[0usize].types.byte_slice_pointer_of(rt).is_present() || match rt {
+                    DataType.ReadByteProduct(_) | DataType.RegionProduct(_, _) | DataType.MutableBytes(_) => true,
                     _ => false,
-                } }
+                }
         } else { false }
         while let present((branch_id, blk, slots, owned_slots)) = deferred.pop() {
             if let present(join) = joined { builder.work.push(Work.Jump(join)) }
@@ -447,10 +447,10 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
         !builder.blocks[join].parameters.is_empty() {
         let rt = builder.blocks[join].parameters[builder.blocks[join].parameters.len() - 1usize]
         checked[0usize].types.is_read_place(rt) || checked[0usize].types.stored_type(rt).is_present() || rt.is_byte_view() || rt.is_text() || rt.slice().is_present() ||
-            if let present(_) = checked[0usize].types.pointer_of(rt) { true } else { match rt {
-                DataType.ReadByteProduct(_) | DataType.ByteSlicePointer(_) | DataType.RegionProduct(_, _) | DataType.MutableBytes(_) => true,
+            checked[0usize].types.pointer_of(rt).is_present() || checked[0usize].types.byte_slice_pointer_of(rt).is_present() || match rt {
+                DataType.ReadByteProduct(_) | DataType.RegionProduct(_, _) | DataType.MutableBytes(_) => true,
                 _ => false,
-            } }
+            }
     } else { false }
     if let present(block) = joined { builder.work.push(Work.Enter(block)) }
     let mark = builder.locals.len()
@@ -462,7 +462,7 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
         let present(Binding.TaggedPattern(alternate, binding_index)) = pattern.binding else { throw LoweringError.Inconsistent(arm.span) }
         let payload = if alternate { negative } else { present(positive) }
         let root = if input.root.is_present(), let present(ty) = payload, owns_value(checked, ty) { builder.new_root(ty).root } else { none }
-        let borrowed = !alternate && (match input.value_type { DataType.OptionalCell(_, PointerAccess.Mut) | DataType.ByteSlicePointer(_) => true, _ => false })
+        let borrowed = !alternate && (checked[0usize].types.byte_slice_pointer_of(input.value_type).is_present() || (match input.value_type { DataType.OptionalCell(_, PointerAccess.Mut) => true, _ => false }))
         let block = if borrowed { builder.continuation(none, arm.span, false, alloc.vec.from_array([positive])) }
             else { builder.continuation(if root.is_present() { none } else { payload }, arm.span) }
         if alternate { failed = present(builder.edge(block)); failure_root = root }
@@ -496,7 +496,22 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
     }
     let present(succeeded) = take succeeded else { throw LoweringError.Inconsistent(item.span) }
     let present(failed) = take failed else { throw LoweringError.Inconsistent(item.span) }
-    match input.value_type {
+    if let present(access) = checked[0usize].types.byte_slice_pointer_of(input.value_type) {
+        let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
+        builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), input.slot)), checked[0usize].types.thin_pointer(ptr_ty), item.span)
+        let raw_ptr = try builder.pop_value(item.span)
+        builder.emit_value(Operation.NullPointer(ptr_ty), checked[0usize].types.thin_pointer(ptr_ty), item.span)
+        let null_ptr = try builder.pop_value(item.span)
+        builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, item.span)
+        let is_non_null = try builder.pop_value(item.span)
+        builder.emit_value(Operation.RawToByteSlice(input.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), item.span)
+        let view_v = try builder.pop_value(item.span)
+        let sblk = success_blk.or_panic()
+        let base_e = builder.edge(sblk)
+        var full = alloc.vec.from_array([view_v.slot])
+        for ex in base_e.arguments.as_slice() { full.push(ex) }
+        builder.close(Terminator.Branch(is_non_null.slot, Edge(sblk, take full), take failed))
+    } else { match input.value_type {
         DataType.Outcome(outcome) => {
             if let present(root) = input.root {
                 builder.close(Terminator.SwitchOwnedOutcome(outcome, root, success_root, failure_root, take succeeded, take failed))
@@ -512,24 +527,8 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
         },
         DataType.OptionalCell(payload, PointerAccess.Mut) =>
             builder.close(Terminator.BranchOptionalCell(payload, input.slot, take succeeded, take failed)),
-        DataType.ByteSlicePointer(access) => {
-            let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
-            builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), input.slot)), checked[0usize].types.thin_pointer(ptr_ty), item.span)
-            let raw_ptr = try builder.pop_value(item.span)
-            builder.emit_value(Operation.NullPointer(ptr_ty), checked[0usize].types.thin_pointer(ptr_ty), item.span)
-            let null_ptr = try builder.pop_value(item.span)
-            builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, item.span)
-            let is_non_null = try builder.pop_value(item.span)
-            builder.emit_value(Operation.RawToByteSlice(input.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), item.span)
-            let view_v = try builder.pop_value(item.span)
-            let sblk = success_blk.or_panic()
-            let base_e = builder.edge(sblk)
-            var full = alloc.vec.from_array([view_v.slot])
-            for ex in base_e.arguments.as_slice() { full.push(ex) }
-            builder.close(Terminator.Branch(is_non_null.slot, Edge(sblk, take full), take failed))
-        },
         _ => throw LoweringError.Inconsistent(item.span)
-    }
+    } }
 }
 
 pub parent fn optional_cell_address<region r>(mut builder: Builder<region r>, source: frontend.CellSource, payload: ProductId, span: Span): Unit {
@@ -952,7 +951,8 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
             candidate
         } else { evaluated }
     } else { evaluated }
-    if let present(input) = input, let DataType.Outcome(_) | DataType.Optional(_) | DataType.OptionalCell(_, PointerAccess.Mut) | DataType.ByteSlicePointer(_) = input.value_type {
+    if let present(input) = input, (checked[0usize].types.byte_slice_pointer_of(input.value_type).is_present() ||
+        (if let DataType.Outcome(_) | DataType.Optional(_) | DataType.OptionalCell(_, PointerAccess.Mut) = input.value_type { true } else { false })) {
         return try lower_tagged_match(mut builder, source, parsed, expressions, item, input, joined, checked, temporary)
     }
     if let present(input) = input, let present(tuple_id) = checked[0usize].types.product_of(input.value_type), input.root.is_none() {

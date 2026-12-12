@@ -943,7 +943,7 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
         builder.enter(done)
         return
     }
-    if let DataType.ByteSlicePointer(acc) = left.value_type {
+    if let present(acc) = checked[0usize].types.byte_slice_pointer_of(left.value_type) {
         let ptr_ty = mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8))
         builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), left.slot)), checked[0usize].types.thin_pointer(ptr_ty), at)
         let lp = try builder.pop_value(at)
@@ -1278,7 +1278,8 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
         }
         return
     }
-    if checked[0usize].types.product_of(left.value_type).is_none() && checked[0usize].types.enumeration_of(left.value_type).is_none(),
+    if checked[0usize].types.product_of(left.value_type).is_none() && checked[0usize].types.enumeration_of(left.value_type).is_none() &&
+        checked[0usize].types.read_atomic_of(left.value_type).is_none() && !checked[0usize].types.is_ordering(left.value_type),
         let DataType.Store(id) = left.value_type {
         if checked.is_empty() || !checked[0usize].types.contains(id) { throw LoweringError.Inconsistent(at) }
         let store = read checked[0usize].types
@@ -1741,7 +1742,9 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
         return
     }
     if (op == b"==" || op == b"!="),
-        (checked[0usize].types.array_place(left.value_type).is_present() || (if let DataType.Optional(_) | DataType.OptionalCell(_, PointerAccess.Mut) | DataType.Outcome(_) | DataType.Array(_) | DataType.ByteSlicePointer(_) | DataType.Store(_) = left.value_type { true } else { false })) {
+        (checked[0usize].types.array_place(left.value_type).is_present() || checked[0usize].types.byte_slice_pointer_of(left.value_type).is_present() ||
+            (!checked[0usize].types.is_ordering(left.value_type) && checked[0usize].types.read_atomic_of(left.value_type).is_none() &&
+            (if let DataType.Optional(_) | DataType.OptionalCell(_, PointerAccess.Mut) | DataType.Outcome(_) | DataType.Array(_) | DataType.Store(_) = left.value_type { true } else { false }))) {
         try lower_value_eq(mut builder, checked, left, right, op == b"==", at)
         return
     }
@@ -2335,7 +2338,7 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
                         let same_len = try builder.pop_value(at)
                         let base_vals = builder.values.len()
                         let bad_blk = builder.continuation(none, at)
-                        let dst_val = Value(dst_slot, recv_ty.or(DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut)), none)
+                        let dst_val = Value(dst_slot, recv_ty.or(checked[0usize].types.byte_slice_pointer(mettle_types.PointerAccess.Mut)), none)
                         let src_val = Value(src_slot, src_ty.or(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)), none)
                         builder.values.push(dst_val)
                         builder.values.push(src_val)

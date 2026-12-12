@@ -113,7 +113,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
         let parameter = fn_params[root.index]
         if let present(_) = context.types.store.mut_product_place(parameter) { false }
         else { context.types.store.is_read_place(parameter) || context.types.store.is_receiver_borrow(parameter) || value_is_owned(context, found.scalar) ||
-            (if let DataType.ReadAtomicPointer(_) = parameter { true } else { false }) }
+            context.types.store.read_atomic_of(parameter).is_present() }
     } else if let present(ValueType.Product(id)) = found.scalar,
         !context.layouts[id.module_index][id.index].value_eligible &&
         !value_is_owned(context, present(ValueType.Product(id))) { false }

@@ -97,6 +97,10 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                     continue
                 }
                 if field.is_scalar(Scalar.Never) { throw InvalidIr(Violation.Product, root_item.span) }
+                if program.types.is_ordering(field) || program.types.read_atomic_of(field).is_present() {
+                    throw InvalidIr(Violation.Product, root_item.span)
+                }
+                if program.types.byte_slice_pointer_of(field).is_present() { continue }
                 if let present(id) = program.types.enumeration_of(field) {
                     if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, root_item.span) }
                 } else if let present(target) = program.types.product_of(field) {
@@ -120,7 +124,7 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                             throw InvalidIr(Violation.Ownership, root_item.span)
                         }
                     },
-                    DataType.Array(_) | DataType.Text(SliceBacking.Static) | DataType.ByteSlicePointer(_) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) => {},
+                    DataType.Array(_) | DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) => {},
                     DataType.Callable(id) => try verify_callable(program, id, root_item.span),
                     DataType.Optional(payload) => try verify_payload(program, payload, root_item.span, !root_item.copyable),
                     DataType.Outcome(outcome) => try verify_outcome(program, outcome, root_item.span),
@@ -224,7 +228,7 @@ fn field_object_layout(read program: Program, read layouts: List<List<LayoutFact
             address_only = true
             layout
         },
-        DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.Erased(_) | DataType.ReadByteProduct(_) =>
+        DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.Erased(_) | DataType.ReadByteProduct(_) =>
             ObjectLayout(16u64, 8u64),
         DataType.Store(id) => {
             let present(stored) = mettle_types.store.layout.object_layout(program.types, id) else {

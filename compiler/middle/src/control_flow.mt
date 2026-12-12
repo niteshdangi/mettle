@@ -636,7 +636,7 @@ pub parent fn lower_if_optional<region r>(mut builder: Builder<region r>, read s
             builder.close(Terminator.SwitchOptional(payload, input.slot, take taken, take skipped))
             block
         }
-    } else if let DataType.ByteSlicePointer(access) = input.value_type {
+    } else if let present(access) = checked[0usize].types.byte_slice_pointer_of(input.value_type) {
         let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
         builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), input.slot)), checked[0usize].types.thin_pointer(ptr_ty), at)
         let raw_ptr = try builder.pop_value(at)
@@ -669,7 +669,8 @@ pub parent fn lower_if_optional<region r>(mut builder: Builder<region r>, read s
     if let present(block) = joined { builder.work.push(Work.Jump(block)) }
     builder.work.push(Work.LeaveScope(mark, at))
     builder.work.push(Work.Evaluate(child(parsed, item, 1)))
-    if let DataType.OptionalCell(_, PointerAccess.Mut) | DataType.ByteSlicePointer(_) = input.value_type { builder.enter(consequent, 1usize) }
+    if (if let DataType.OptionalCell(_, PointerAccess.Mut) = input.value_type { true } else { false }) ||
+        checked[0usize].types.byte_slice_pointer_of(input.value_type).is_present() { builder.enter(consequent, 1usize) }
     else { builder.enter(consequent) }
     let data = if let present(od) = owned_dest { od } else { try builder.pop_value(at) }
     if let present(sub) = sub_tuple {
@@ -945,7 +946,7 @@ pub parent fn lower_if_guard<region r>(mut builder: Builder<region r>, read sour
             builder.enter(matched, 1usize)
             let data = try builder.pop_value(at)
             if let present(index) = binding_index { try builder.bind(expressions, index, data, at) }
-        } else if let DataType.ByteSlicePointer(access) = value.value_type {
+        } else if let present(access) = checked[0usize].types.byte_slice_pointer_of(value.value_type) {
             let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
             builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), value.slot)), checked[0usize].types.thin_pointer(ptr_ty), at)
             let raw_ptr = try builder.pop_value(at)
@@ -1327,7 +1328,7 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                     let pv = try builder.pop_value(at)
                     builder.emit_value(Operation.Ext(ExtOp.make(25u8, ctrl_ptr_ty, ctrl_sl.slot)), ctrl_ptr_ty, at)
                     let cv = try builder.pop_value(at)
-                    let ctrl_len_slot = if let DataType.ByteSlicePointer(_) = ctrl_sl.value_type {
+                    let ctrl_len_slot = if checked[0usize].types.byte_slice_pointer_of(ctrl_sl.value_type).is_present() {
                         builder.emit_value(Operation.RawToByteSlice(ctrl_sl.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
                         (try builder.pop_value(at)).slot
                     } else { ctrl_sl.slot }

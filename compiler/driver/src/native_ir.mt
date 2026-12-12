@@ -174,7 +174,16 @@ fn append_data_type(mut out: String, read types: mettle_types.TypeStore, ty: Dat
         } else if let present((id, place_access)) = types.enumeration_place(ty), let PointerAccess.Read = place_access {
             out.push_str("read ")
             append_enum_id(mut out, id)
-        } else if let present((pointee, access)) = types.place_of(ty) { append_pointer_type(mut out, mettle_types.ThinPointer(access, pointee)) } else if let present(scalar) = ty.scalar() { out.push_str(scalar.spelling()) } else if let present(id) = types.product_of(ty) { append_product_id(mut out, id) } else if let present(id) = types.enumeration_of(ty) { append_enum_id(mut out, id) } else { match ty {
+        } else if let present((pointee, access)) = types.place_of(ty) { append_pointer_type(mut out, mettle_types.ThinPointer(access, pointee)) } else         if let present(scalar) = ty.scalar() { out.push_str(scalar.spelling()) }
+            else if types.is_ordering(ty) { out.push_str("AtomicOrdering") }
+            else if let present(scalar) = types.read_atomic_of(ty) {
+                out.push_str("atomic ")
+                out.push_str(scalar.spelling())
+            } else if let present(access) = types.byte_slice_pointer_of(ty) {
+                out.push_str("ptr<")
+                append_access(mut out, access)
+                out.push_str(" [u8]>")
+            } else if let present(id) = types.product_of(ty) { append_product_id(mut out, id) } else if let present(id) = types.enumeration_of(ty) { append_enum_id(mut out, id) } else { match ty {
         DataType.RegionProduct(id, backing) => {
             append_product_id(mut out, id)
             out.push_str(" from ")
@@ -232,16 +241,6 @@ fn append_data_type(mut out: String, read types: mettle_types.TypeStore, ty: Dat
             append_product_id(mut out, id)
         },
         DataType.RawBytePointer(none) => out.push_str("raw-bytes"),
-        DataType.ByteSlicePointer(access) => {
-            out.push_str("ptr<")
-            append_access(mut out, access)
-            out.push_str(" [u8]>")
-        },
-        DataType.ReadAtomicPointer(scalar) => {
-            out.push_str("atomic ")
-            out.push_str(scalar.spelling())
-        },
-        DataType.AtomicOrdering => out.push_str("AtomicOrdering"),
         DataType.OptionalCell(id, PointerAccess.Read) => {
             out.push_str("read cell ")
             append_product_id(mut out, id)

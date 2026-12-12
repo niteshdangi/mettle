@@ -345,8 +345,9 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
         return
     }
     if let present(Binding.StaticAtomic(index)) = fact.binding {
-        let present(DataType.ReadAtomicPointer(scalar)) = fact.view else { throw LoweringError.Inconsistent(span) }
-        builder.emit_value(Operation.StaticAddress(StaticId(index)), DataType.ReadAtomicPointer(scalar), span)
+        let present(view) = fact.view else { throw LoweringError.Inconsistent(span) }
+        let present(scalar) = checked[0usize].types.read_atomic_of(view) else { throw LoweringError.Inconsistent(span) }
+        builder.emit_value(Operation.StaticAddress(StaticId(index)), checked[0usize].types.read_atomic_pointer(scalar), span)
         return
     }
     if let present(Binding.OptionalCellArgument(source, payload)) = fact.binding {
@@ -354,7 +355,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
         return
     }
     if let present(Binding.AtomicOrder(order)) = fact.binding {
-        builder.emit_value(Operation.AtomicOrder(order), DataType.AtomicOrdering, span)
+        builder.emit_value(Operation.AtomicOrder(order), checked[0usize].types.ordering_data(), span)
         return
     }
     match item.kind {
@@ -445,7 +446,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                                             if inferred.is_none() {
                                                 for f in pfields.as_slice() {
                                                     if let FieldType.ByteSlicePointer(acc) = f.field_type {
-                                                        inferred = present(DataType.ByteSlicePointer(acc))
+                                                        inferred = present(checked[0usize].types.byte_slice_pointer(acc))
                                                         break
                                                     }
                                                 }
@@ -459,7 +460,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                                         }
                                         if inferred.is_none() {
                                             for p in cparams.as_slice() {
-                                                if let DataType.ByteSlicePointer(_) = p { inferred = present(p); break }
+                                                if checked[0usize].types.byte_slice_pointer_of(p).is_present() { inferred = present(p); break }
                                             }
                                         }
                                     },
@@ -472,7 +473,9 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                     }
                 }
                 if inferred.is_none() {
-                    if let DataType.Optional(_) | DataType.ByteSlicePointer(_) = signature.result {
+                    if let DataType.Optional(_) = signature.result {
+                        inferred = present(signature.result)
+                    } else if checked[0usize].types.byte_slice_pointer_of(signature.result).is_present() {
                         inferred = present(signature.result)
                     }
                 }
@@ -480,13 +483,14 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                     let ty = DataType.Optional(payload)
                     builder.emit_value(Operation.ConstructOptional(payload, none), ty, span)
                     if owns_value(checked, ty) { try builder.protect(ty, span) }
-                } else if let present(DataType.ByteSlicePointer(acc)) = inferred {
+                } else if let present(inf) = inferred, let present(acc) = checked[0usize].types.byte_slice_pointer_of(inf) {
                     let ptr_ty = mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8))
                     builder.emit_value(Operation.NullPointer(ptr_ty), checked[0usize].types.thin_pointer(ptr_ty), span)
                     let np = try builder.pop_value(span)
                     builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
                     let z = try builder.pop_value(span)
-                    builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.ByteSlicePointer(acc), np.slot, z.slot, 0usize, 1u8)), DataType.ByteSlicePointer(acc), span)
+                    let bsp = checked[0usize].types.byte_slice_pointer(acc)
+                    builder.emit_value(Operation.Ext(ExtOp.make(8u8, bsp, np.slot, z.slot, 0usize, 1u8)), bsp, span)
                 } else { throw LoweringError.Inconsistent(span) }
             }
         },
@@ -1237,7 +1241,9 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                 let base_id = child(parsed, item, 0)
                 let base_is_array = if let present(bf) = expressions.expression(base_id),
                     let present(DataType.Array(_)) = value_type(checked[0usize].types, bf) { true } else { false }
-                let writable_range = if let present(DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut)) = fact.view { true } else { false }
+                let writable_range = if let present(DataType.MutableBytes(_)) = fact.view { true }
+                    else if let present(v) = fact.view, let present(mettle_types.PointerAccess.Mut) = checked[0usize].types.byte_slice_pointer_of(v) { true }
+                    else { false }
                 if base_is_array {
                     if let present(place) = expressions.mutable_argument(base_id) {
                         builder.work.push(Work.Borrow(place, parsed.nodes[base_id.index as usize].span, writable_range))

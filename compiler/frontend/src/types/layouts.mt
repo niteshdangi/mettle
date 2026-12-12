@@ -166,8 +166,9 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                     }
                     if payload.variants.is_empty() { throw unsupported(span) }
                     FieldType.Enumeration(target)
+                } else if let present(access) = store.byte_slice_pointer_of(field) {
+                    FieldType.ByteSlicePointer(access)
                 } else { match field {
-                    DataType.ByteSlicePointer(access) => FieldType.ByteSlicePointer(access),
                     DataType.Optional(payload) => FieldType.Optional(payload),
                     DataType.Array(array) => FieldType.Array(array),
                     DataType.Outcome(outcome) => FieldType.Outcome(outcome),
@@ -219,7 +220,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                     let present(_) = layout.append(ObjectLayout(16u64, 8u64)) else {
                         throw CheckError(CheckPhase.Type, annotation.span, "enum size exceeds target address space")
                     }
-                    types.push(DataType.ByteSlicePointer(PointerAccess.Read))
+                    types.push(store.byte_slice_pointer(PointerAccess.Read))
                     continue
                 }
                 let target = try product_pointee(sources, declarations, package_mounts, libraries, id.module_index, none, pointee)
@@ -262,7 +263,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 FieldType.Text(SliceBacking.Static) => DataType.Text(SliceBacking.Static),
                 FieldType.Text(SliceBacking.Anonymous) => DataType.Text(SliceBacking.Anonymous),
                 FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
-                FieldType.ByteSlicePointer(access) => DataType.ByteSlicePointer(access),
+                FieldType.ByteSlicePointer(access) => store.byte_slice_pointer(access),
                 FieldType.ErasedPointer(_, shape) => DataType.Erased(shape),
                 FieldType.Array(array) => DataType.Array(array),
                 FieldType.Outcome(outcome) => DataType.Outcome(outcome),

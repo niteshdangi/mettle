@@ -249,7 +249,9 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
                 if !local_fields.contains_key(slot), item.kind.is(NodeKind.Condition) {
                     let expr_id = parsed.children[(item.children.begin + 1u32) as usize]
                     let ty_opt: DataType? = if let present(ef) = expressions.expression(expr_id), let present(et) = value_type(checked[0usize].types, ef) {
-                        match et {
+                        if checked[0usize].types.byte_slice_pointer_of(et).is_present() {
+                            present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))
+                        } else { match et {
                             DataType.Optional(payload) => {
                                 if parsed.nodes[expr_id.index as usize].kind.is(NodeKind.Field),
                                     let CopyPayload.Product(p) = payload,
@@ -257,9 +259,8 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
                                     present(checked[0usize].types.place(Pointee.Product(p), PointerAccess.Read))
                                 } else { present(checked[0usize].types.copy_value_type(payload)) }
                             },
-                            DataType.ByteSlicePointer(_) => present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
                             _ => none
-                        }
+                        } }
                     } else { none }
                     if let present(ty) = ty_opt, !ty.is_scalar(Scalar.Unit),
                         let present(stored) = coro_optional_type(checked, ty) {
@@ -297,12 +298,13 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
                         let present(it) = value_type(checked[0usize].types, inf) {
                         let bound: (usize, DataType)? = match pf.binding {
                             present(Binding.OptionalPattern(present(slot))) | present(Binding.TaggedPattern(false, present(slot))) => {
-                                match it {
+                                if checked[0usize].types.byte_slice_pointer_of(it).is_present() {
+                                    present((slot, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)))
+                                } else { match it {
                                     DataType.Optional(payload) => present((slot, checked[0usize].types.copy_value_type(payload))),
                                     DataType.Outcome(outcome) => present((slot, checked[0usize].types.effect_value_type(outcome.ok))),
-                                    DataType.ByteSlicePointer(_) => present((slot, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))),
                                     _ => none
-                                }
+                                } }
                             },
                             present(Binding.TaggedPattern(true, present(slot))) => {
                                 if let DataType.Outcome(outcome) = it {

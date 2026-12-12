@@ -129,10 +129,13 @@ internal fn store_enum_id<region r>(read context: Context<region r>, tid: TypeId
 }
 
 internal fn store_value_type<region r>(read context: Context<region r>, tid: TypeId): ValueType {
+    let store = read context.types.store
+    if store.is_ordering(DataType.Store(tid)) { return ValueType.AtomicOrdering }
+    if let present(sc) = store.read_atomic_of(DataType.Store(tid)) { return ValueType.AtomicPlace(sc) }
+    if let present(acc) = store.byte_slice_pointer_of(DataType.Store(tid)) { return ValueType.ByteSlicePointer(acc) }
     if let present(sc) = store_scalar(tid) { return ValueType.Concrete(sc) }
     if let present(p) = store_product_id(context, tid) { return ValueType.Product(p) }
     if let present(e) = store_enum_id(context, tid) { return ValueType.Enumeration(e) }
-    let store = read context.types.store
     if store.is_view(tid) {
         let inner = store.view(tid).payload
         if !mode_is_mut(store.view(tid).mode), let present(p) = store_product_id(context, inner) {

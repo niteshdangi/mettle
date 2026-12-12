@@ -1880,12 +1880,11 @@ fn generic_optional_method<region r>(read context: Context<region r>, mut moved:
 }
 
 fn concrete_generic_type_data(read store: mettle_types.TypeStore, value: DataType): GenericType? {
-    if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { present(GenericType.MutProduct(id)) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { present(GenericType.ReadProduct(id)) } else if let present((id, place_access)) = store.enumeration_place(value), let PointerAccess.Read = place_access { present(GenericType.Enumeration(id)) } else if let present(scalar) = value.scalar() { present(GenericType.Scalar(scalar)) } else if let present(id) = store.product_of(value) { present(GenericType.Product(id)) } else if let present(id) = store.enumeration_of(value) { present(GenericType.Enumeration(id)) } else { match value {
+    if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { present(GenericType.MutProduct(id)) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { present(GenericType.ReadProduct(id)) } else if let present((id, place_access)) = store.enumeration_place(value), let PointerAccess.Read = place_access { present(GenericType.Enumeration(id)) } else if let present(scalar) = value.scalar() { present(GenericType.Scalar(scalar)) } else if let present(id) = store.product_of(value) { present(GenericType.Product(id)) } else if let present(id) = store.enumeration_of(value) { present(GenericType.Enumeration(id)) } else if let present(acc) = store.byte_slice_pointer_of(value) { present(GenericType.ByteSlicePointer(acc)) } else { match value {
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => present(GenericType.Bytes),
         DataType.Text(_) => present(GenericType.StaticText),
         DataType.ReadByteProduct(id) => present(GenericType.ReadByteProduct(id)),
         DataType.Optional(payload) => present(GenericType.Optional(payload)),
-        DataType.ByteSlicePointer(acc) => present(GenericType.ByteSlicePointer(acc)),
         DataType.TrackedSlice(se, _) => present(GenericType.ReadSlice(se)),
         DataType.Store(id) => present(GenericType.Store(id)),
         _ => none,
