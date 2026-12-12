@@ -660,6 +660,11 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
         return true
     }
     if callee.kind.is(NodeKind.Field) && (try intrinsic_path(context, body, path, b"data", scope, b"slice")) {
+        // A raw `ptr<read u8>` result goes through the library function, as it did before this intrinsic.
+        if let present(ValueType.Pointer(expected_pointer)) = expected,
+            let Pointee.Scalar(Scalar.U8) = expected_pointer.pointee, let PointerAccess.Read = expected_pointer.access {
+            return false
+        }
         if arguments.children.end - arguments.children.begin != 1u32 {
             throw CheckError(CheckPhase.Type, arguments.span, "primitive operation requires exactly one operand")
         }
