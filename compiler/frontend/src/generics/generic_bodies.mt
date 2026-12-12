@@ -1092,7 +1092,8 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
             return signature.result
         }
         let target = try constructor_target(context, context.owner.module_index, spelling, application.span)
-        if let present(custom_decl) = context.declarations[target.module_index].constructors.get(target.index) {
+        if let present(t_prod) = target,
+            let present(custom_decl) = context.declarations[t_prod.module_index].constructors.get(t_prod.index) {
             let args = node(parsed, child(parsed, item, 1u32))
             if let present(result) = try check_plain_target(context, signature, parameters, mut moved, *custom_decl, args, item.span) {
                 return result
