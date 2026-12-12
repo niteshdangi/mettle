@@ -945,7 +945,24 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
             }
         }
         let input = signature.parameters[*slot]
-        let GenericType.ReadInterface(bound) = input else {
+        let resolved_bound: interfaces.InterfaceId? = if let GenericType.ReadInterface(bound) = input {
+            present(bound)
+        } else if let GenericType.ReadParameter(type_slot) = input, has_resolved_obligations(signature.bounds[type_slot]) {
+            var matched_bound: interfaces.InterfaceId? = none
+            for ob in generic_obligations(signature.bounds[type_slot]) {
+                if (capture inherited_read_contract(context.declarations, ob.contract, method_name, method.span)).is_success() {
+                    if matched_bound.is_present() {
+                        throw CheckError(CheckPhase.Type, method.span, "ambiguous interface method; use explicit disambiguation")
+                    }
+                    matched_bound = present(ob.contract)
+                }
+            }
+            if matched_bound.is_none() {
+                throw CheckError(CheckPhase.Type, method.span, "unresolved method for this receiver type")
+            }
+            matched_bound
+        } else { none }
+        let present(bound) = resolved_bound else {
             if capturing.is_present() { throw unsupported(item.span) }
             if let GenericType.ReadProduct(owner) | GenericType.ReadByteProduct(owner) | GenericType.Product(owner) = input,
                 let present(result) = try check_concrete_plain_method(context, signature, parameters, mut moved,
@@ -1109,6 +1126,28 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
         let args = node(parsed, child(parsed, item, 1u32))
         try check_generic_copy_fields(context, signature, parameters, mut moved, product, args, application.span)
         return GenericType.Product(product)
+    }
+    if application.kind.is(NodeKind.Field) && !signature.constant {
+        var components = List<SyntaxNode>()
+        var head = node(parsed, child(parsed, application, 0u32))
+        while head.kind.is(NodeKind.Field) {
+            components.push(node(parsed, child(parsed, head, 1u32)))
+            head = node(parsed, child(parsed, head, 0u32))
+        }
+        if head.kind.is(NodeKind.Name),
+            let success(head_name) = take capture name(bytes, parsed, head),
+            moved.find_local(head_name.as_slice()).is_none() && !parameters.contains_key(head_name) {
+            components.push(head)
+            components.reverse()
+            if let success(mod_scope) = capture module_path_target(context, components.as_slice(), application.span),
+                let success(fn_name) = take capture name(bytes, parsed, node(parsed, child(parsed, application, 1u32))),
+                let success(target) = capture function_target(context, mod_scope, fn_name, application.span) {
+                let arguments = node(parsed, child(parsed, item, 1u32))
+                if let present(result) = try check_plain_target(context, signature, parameters, mut moved, target, arguments, item.span) {
+                    return result
+                }
+            }
+        }
     }
     if !application.kind.is(NodeKind.GenericApply) { throw unsupported(application.span) }
     let callee = node(parsed, child(parsed, application, 0u32))
@@ -2217,6 +2256,16 @@ internal fn check_generic_value<region r>(read context: Context<region r>, read 
             let operand = child(parsed, item, 0u32)
             let value = try check_generic_value(context, signature, parameters, mut moved, operand, false, false)
             if let GenericType.Scalar(Scalar.Never) = value { return value }
+            if let GenericType.Parameter(slot) = value {
+                if !signature.bounds[slot].copyable {
+                    throw CheckError(CheckPhase.Ownership, item.span, "array repetition requires Copy element type")
+                }
+                throw unsupported(item.span)
+            }
+            if let GenericType.Product(p) = value,
+                !context.declarations[p.module_index].products[p.index].copyable {
+                throw CheckError(CheckPhase.Ownership, item.span, "array repetition requires Copy element type")
+            }
             let GenericType.Scalar(scalar) = value else { throw unsupported(item.span) }
             let extent = node(parsed, child(parsed, item, 1u32))
             if let present(slot) = try generic_parameter(bytes, parsed, extent, signature.names),

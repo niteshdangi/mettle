@@ -12,6 +12,7 @@ pub fn supports(kind: NodeKind): bool {
         NodeKind.Group | NodeKind.Cast | NodeKind.Unary | NodeKind.Binary | NodeKind.Index => true,
         NodeKind.Call | NodeKind.Tuple | NodeKind.Array | NodeKind.Repeat | NodeKind.If | NodeKind.Match => true,
         NodeKind.Block | NodeKind.Binding | NodeKind.Assign | NodeKind.Return | NodeKind.Present => true,
+        NodeKind.While | NodeKind.Loop => true,
         NodeKind.None | NodeKind.Unsafe | NodeKind.Condition | NodeKind.Conditions | NodeKind.DefaultValue => true,
         _ => false
     }
@@ -649,7 +650,7 @@ fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>
     let bytes = source.bytes.as_slice()
     let item = node(parsed, id)
     if steps == 0usize {
-        throw CheckError(CheckPhase.Limit, item.span, "constant evaluation step limit exceeded")
+        throw CheckError(CheckPhase.Limit, item.span, "constant evaluation exceeded the step budget")
     }
     steps -= 1usize
     let fact_opt = if let present(ci) = const_index, ci < bodies.len() {
@@ -738,7 +739,7 @@ fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>
             let (_, count) = try eval_bits(read cnt_val, item.span)
             var elems = with_capacity<EvalValue>(count as usize)
             for _ in 0usize..(count as usize) {
-                if steps == 0usize { throw CheckError(CheckPhase.Limit, item.span, "constant evaluation step limit exceeded") }
+                if steps == 0usize { throw CheckError(CheckPhase.Limit, item.span, "constant evaluation exceeded the step budget") }
                 steps -= 1usize
                 elems.push(clone_eval(read elem))
             }
@@ -1039,6 +1040,29 @@ fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>
             returning.clear()
             returning.push(clone_eval(read val))
             val
+        },
+        NodeKind.While => {
+            let cond_id = child(parsed, item, 0u32)
+            let body_id = child(parsed, item, 1u32)
+            loop {
+                let cond = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
+                    const_index, module_index, cond_id, mut env, mut returning, depth, mut steps)
+                let (_, bits) = try eval_bits(read cond, item.span)
+                if bits == 0u128 { break }
+                let _ = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
+                    const_index, module_index, body_id, mut env, mut returning, depth, mut steps)
+                if !returning.is_empty() { break }
+            }
+            EvalValue.Unit
+        },
+        NodeKind.Loop => {
+            let body_id = child(parsed, item, 0u32)
+            loop {
+                let _ = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
+                    const_index, module_index, body_id, mut env, mut returning, depth, mut steps)
+                if !returning.is_empty() { break }
+            }
+            EvalValue.Unit
         },
         NodeKind.If => {
             let mark = env.len()
