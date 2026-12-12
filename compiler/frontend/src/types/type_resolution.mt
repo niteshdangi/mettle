@@ -72,7 +72,7 @@ internal fn effect_payload_value_eligible(payload: EffectPayload, read states: L
         EffectPayload.Product(target) => states[target.module_index][target.index].value_eligible,
         EffectPayload.Enumeration(target) => declarations[target.module_index].enumerations[target.index].copyable &&
             declarations[target.module_index].enumerations[target.index].value_eligible,
-        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) => true
+        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) | EffectPayload.Erased(_) | EffectPayload.OptionalErased(_) => true
     }
 }
 
@@ -83,7 +83,7 @@ internal fn effect_payload_read_eligible(payload: EffectPayload, read states: Li
         EffectPayload.Product(target) => states[target.module_index][target.index].read_eligible,
         EffectPayload.Enumeration(target) => declarations[target.module_index].enumerations[target.index].copyable &&
             declarations[target.module_index].enumerations[target.index].value_eligible,
-        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) => true
+        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) | EffectPayload.Erased(_) | EffectPayload.OptionalErased(_) => true
     }
 }
 
@@ -198,7 +198,7 @@ internal fn intern_tuple(read declarations: List<Declarations>, mut applications
                 name.extend_from_slice(b"Optional")
                 copyable = copyable && match payload {
                     mettle_types.CopyPayload.Scalar(_) | mettle_types.CopyPayload.Text | mettle_types.CopyPayload.ReadProduct(_) | mettle_types.CopyPayload.ReadEnumeration(_) => true,
-                    mettle_types.CopyPayload.Callable(_) => true,
+                    mettle_types.CopyPayload.Callable(_) | mettle_types.CopyPayload.Erased(_) => true,
                     mettle_types.CopyPayload.Product(id) => {
                         let base = declarations[id.module_index].products.len()
                         if id.index < base { declarations[id.module_index].products[id.index].copyable }

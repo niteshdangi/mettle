@@ -133,7 +133,8 @@ fn format_pointee<region r>(read context: Context<region r>, pointee: Pointee, m
         Pointee.OptionalReadProduct(id) => { out.push_str("read "); format_product_name(context, id, mut out); out.push_str("?") },
         Pointee.OptionalReadEnumeration(id) => { out.push_str("read "); format_enum_name(context, id, mut out); out.push_str("?") },
         Pointee.OptionalText => out.push_str("Text?"),
-        Pointee.OptionalCallable(_) => out.push_str("fn(...)?")
+        Pointee.OptionalCallable(_) => out.push_str("fn(...)?"),
+        Pointee.OptionalErased(_) => out.push_str("any _?")
     }
 }
 
@@ -160,7 +161,8 @@ fn format_copy_payload<region r>(read context: Context<region r>, payload: mettl
         mettle_types.CopyPayload.Enumeration(id) => format_enum_name(context, id, mut out),
         mettle_types.CopyPayload.ReadEnumeration(id) => { out.push_str("read "); format_enum_name(context, id, mut out) },
         mettle_types.CopyPayload.Text => out.push_str("Text"),
-        mettle_types.CopyPayload.Callable(_) => out.push_str("fn(...)")
+        mettle_types.CopyPayload.Callable(_) => out.push_str("fn(...)"),
+        mettle_types.CopyPayload.Erased(_) => out.push_str("any _")
     }
 }
 
@@ -182,7 +184,9 @@ fn format_effect_payload<region r>(read context: Context<region r>, payload: met
         mettle_types.EffectPayload.ByteSlicePointer(access) => {
             if let PointerAccess.Mut = access { out.push_str("*mut [u8]") } else { out.push_str("*const [u8]") }
         },
-        mettle_types.EffectPayload.BorrowedBytes => out.push_str("read [u8]")
+        mettle_types.EffectPayload.BorrowedBytes => out.push_str("read [u8]"),
+        mettle_types.EffectPayload.Erased(_) => out.push_str("any _"),
+        mettle_types.EffectPayload.OptionalErased(_) => out.push_str("any _?")
     }
 }
 
@@ -328,12 +332,13 @@ copy enum GenericType {
     BorrowedText(usize), BorrowedBytes(usize),
     FixedArray(mettle_types.ScalarArray), ConstArray(Scalar, usize, u8), ByteHalves(usize, bool), ByteView(usize, bool)
 }
-copy enum GenericArgument { Named(Pointee), Text, Slice(Pointee), Optional(Pointee), Pointer(PointerAccess, Pointee), DirectCallback(FunctionId), Constant(Scalar, u128) }
+copy enum GenericArgument { Named(Pointee), Erased(usize), Text, Slice(Pointee), Optional(Pointee), Pointer(PointerAccess, Pointee), DirectCallback(FunctionId), Constant(Scalar, u128) }
 
 extend GenericArgument {
     fn identity(): TypeIdentity? {
         match self {
             GenericArgument.Named(ty) => present(TypeIdentity.Named(ty)),
+            GenericArgument.Erased(shape) => present(TypeIdentity.ErasedView(shape)),
             GenericArgument.Text => present(TypeIdentity.Text),
             GenericArgument.Slice(ty) => present(TypeIdentity.Slice(ty)),
             GenericArgument.Pointer(acc, ty) => present(TypeIdentity.Pointer(acc, ty)),
@@ -527,7 +532,8 @@ extend TupleComponent {
                     mettle_types.CopyPayload.Enumeration(id) => Pointee.Enumeration(id).identity_key(),
                     mettle_types.CopyPayload.ReadEnumeration(id) => (22usize, id.module_index, id.index),
                     mettle_types.CopyPayload.Text => (17usize, 0usize, 0usize),
-                    mettle_types.CopyPayload.Callable(id) => (18usize, id, 0usize)
+                    mettle_types.CopyPayload.Callable(id) => (18usize, id, 0usize),
+                    mettle_types.CopyPayload.Erased(shape) => (23usize, shape, 0usize)
                 })
             },
             TupleComponent.Pointer(access, pointee) => {
@@ -1021,7 +1027,7 @@ copy enum ValueType {
     ExclusiveByteDescriptor(ProductId, SliceBacking), TrackedSlice(SliceElement, SliceBacking),
     AtomicPlace(Scalar), AtomicOrdering, VaList,
     // A view of an erased (`any I`) value: its erased shape (DataType.Erased).
-    Erased(usize),
+    Erased(usize), ErasedPointer(PointerAccess, usize),
     // The expected result of a body whose declared result is a scalar view (`read S from self`,
     // `mut S from self`): the result expression must yield the place, not a loaded copy.
     ScalarView(Scalar, bool)
@@ -1084,7 +1090,7 @@ extend ValueType {
         match self {
             ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.MutReceiverResult(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.ExclusiveByteDescriptor(_, _) => true,
             ValueType.RawBytePointer(_, _) | ValueType.Callable(_) | ValueType.Closure(_) => true,
-            ValueType.Erased(_) => true,
+            ValueType.Erased(_) | ValueType.ErasedPointer(_, _) => true,
             ValueType.Enumeration(_) | ValueType.Outcome(_) | ValueType.Optional(_) => true,
             ValueType.ConstantArray(_) | ValueType.Array(_) => true,
             ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.BorrowedProducts(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => true,
@@ -1273,7 +1279,7 @@ extend IntegerTypes {
             ValueType.ScalarView(scalar, _) => present(scalar),
             ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.MutReceiverResult(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.ExclusiveByteDescriptor(_, _) => none,
             ValueType.RawBytePointer(_, _) | ValueType.Callable(_) | ValueType.Closure(_) => none,
-            ValueType.Erased(_) => none,
+            ValueType.Erased(_) | ValueType.ErasedPointer(_, _) => none,
             ValueType.Enumeration(_) | ValueType.Outcome(_) | ValueType.Optional(_) => none,
             ValueType.ConstantArray(_) | ValueType.Array(_) => none,
             ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.BorrowedProducts(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => none,
@@ -1342,6 +1348,8 @@ extend IntegerTypes {
             (ValueType.Array(_), _) | (_, ValueType.Array(_)) => false,
             (ValueType.Closure(a), ValueType.Closure(b)) => a.index == b.index,
             (ValueType.Closure(_), _) | (_, ValueType.Closure(_)) => false,
+            (ValueType.ErasedPointer(a, x), ValueType.ErasedPointer(b, y)) => a as u8 == b as u8 && x == y,
+            (ValueType.ErasedPointer(_, _), _) | (_, ValueType.ErasedPointer(_, _)) => false,
             (ValueType.Erased(a), ValueType.Erased(b)) => a == b,
             (ValueType.Erased(_), _) | (_, ValueType.Erased(_)) => false,
             (ValueType.Callable(a), ValueType.Callable(b)) => a == b,
@@ -1815,7 +1823,7 @@ fn value_field_type(field: FieldType, span: Span): ValueType throws CheckError {
         FieldType.Outcome(outcome) => ValueType.Outcome(outcome),
         FieldType.Callable(id) => ValueType.Callable(id),
         FieldType.ByteSlicePointer(access) => ValueType.ByteSlicePointer(access),
-        FieldType.ErasedPointer(_, shape) => ValueType.Erased(shape),
+        FieldType.ErasedPointer(access, shape) => ValueType.ErasedPointer(access, shape),
         FieldType.MutableRegionBytes => ValueType.MutableBytes(SliceBacking.Anonymous),
         FieldType.ThinPointer(access, pointee) => ValueType.Pointer(mettle_types.ThinPointer(access, pointee))
     }
@@ -1931,7 +1939,7 @@ fn owned_effect_payload(read declarations: List<Declarations>, read layouts: Lis
     payload: EffectPayload, structural: bool, mut seen: Set<(usize, usize)>, mut pending: List<ProductId>): bool {
     match payload {
         EffectPayload.Scalar(scalar) => !scalar.is(Scalar.Never),
-        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) => true,
+        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) | EffectPayload.Erased(_) | EffectPayload.OptionalErased(_) => true,
         EffectPayload.Product(target) => {
             if layouts[target.module_index][target.index].value_eligible { true }
             else if structural {
@@ -1959,7 +1967,7 @@ fn owned_product_value(read declarations: List<Declarations>, read layouts: List
             let supported = match member.field_type {
                 FieldType.Scalar(scalar) => !scalar.is(Scalar.Never),
                 FieldType.StaticBytes | FieldType.StaticText | FieldType.BorrowedText | FieldType.RegionText(0usize) | FieldType.Callable(_) | FieldType.Optional(_) | FieldType.Array(_) | FieldType.ByteSlicePointer(_) => true,
-                FieldType.ThinPointer(_, _) | FieldType.RegionMutProduct(_, 0usize) | FieldType.ErasedMutWrite(_, 0usize) => true,
+                FieldType.ThinPointer(_, _) | FieldType.ErasedPointer(_, _) | FieldType.RegionMutProduct(_, 0usize) | FieldType.ErasedMutWrite(_, 0usize) => true,
                 FieldType.Product(target) => {
                     if layouts[target.module_index][target.index].value_eligible { true }
                     else {

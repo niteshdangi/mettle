@@ -103,7 +103,10 @@ internal fn erased_argument<region r>(read context: Context<region r>, mut body:
             throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
         }
         let key0 = argument.index; let _ = body.erasures.insert(key0, ErasedArgument(present(inner), take path, none, none))
-        body.record(argument, Fact(present(ValueType.Erased(shape)), none, none))
+        // EvaluateDirect still needs the local or parameter binding at the inner node.
+        if argument.index != inner.index {
+            body.record(argument, Fact(present(ValueType.Erased(shape)), none, none))
+        }
         return value.is_present()
     }
     let read_only = if let present(flag) = explicit { flag } else { !has_mutable_method(context, shape) }
@@ -146,13 +149,13 @@ internal fn erased_method<region r>(read context: Context<region r>, shape: usiz
 // A method call on an erased receiver named by `base`: dispatch through the table, upcasting to the
 // parent shape that declares the method.
 internal fn erased_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId, base: NodeId,
-    member: SyntaxNode, arguments: SyntaxNode, reachable: bool, shape: usize): ValueType? throws CheckError {
+    member: SyntaxNode, arguments: SyntaxNode, reachable: bool, shape: usize, evaluated: bool = false): ValueType? throws CheckError {
     let parsed = read context.source.syntax
     let spelling = try name(context.source.bytes.as_slice(), parsed, member)
     let present((owner, slot, _)) = erased_method(context, shape, spelling) else {
         throw CheckError(CheckPhase.Name, member.span, "unknown method for this erased interface")
     }
-    let subject = try expression(context, mut body, base, reachable)
+    let subject = if evaluated { present(ValueType.Erased(shape)) } else { try expression(context, mut body, base, reachable) }
     let method = read context.declarations[0usize].erased_shapes[owner].methods[slot]
     if !method.unavailable.is_empty() {
         body.detail = alloc.string.from_text("")

@@ -767,7 +767,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                         FieldType.Enumeration(target) => declarations[target.module_index].enumerations[target.index].value_eligible &&
                             !declarations[id.module_index].products[id.index].destructor.is_present(),
                         FieldType.StaticBytes | FieldType.StaticText | FieldType.BorrowedText | FieldType.Optional(_) | FieldType.Callable(_) | FieldType.ByteSlicePointer(_) | FieldType.Array(_) => true,
-                        FieldType.ThinPointer(_, _) => true,
+                        FieldType.ThinPointer(_, _) | FieldType.ErasedPointer(_, _) => true,
                         FieldType.Outcome(outcome) =>
                             effect_payload_value_eligible(outcome.ok, states, declarations) &&
                             effect_payload_value_eligible(outcome.err, states, declarations),

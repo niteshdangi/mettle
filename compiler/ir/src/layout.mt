@@ -80,6 +80,9 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                 if root_item.copyable && is_owned(program, field) { throw InvalidIr(Violation.Ownership, root_item.span) }
                 match field {
                     DataType.Scalar(Scalar.Never) => { throw InvalidIr(Violation.Product, root_item.span) },
+                    DataType.Erased(shape) => {
+                        if shape >= program.erased.len() { throw InvalidIr(Violation.Product, root_item.span) }
+                    },
                     DataType.Scalar(_) | DataType.Array(_) | DataType.StaticBytes | DataType.StaticText | DataType.ByteSlicePointer(_) | DataType.BorrowedBytes | DataType.BorrowedText | DataType.NamedText(_) | DataType.BorrowedProducts(_) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => {},
                     DataType.Pointer(pointer) => {
                         if module_index == 0usize { try verify_thin_pointer(program, pointer, root_item.span) }
@@ -178,7 +181,7 @@ fn field_object_layout(read program: Program, read layouts: List<List<LayoutFact
             address_only = true
             layout
         },
-        DataType.StaticBytes | DataType.StaticText | DataType.BorrowedBytes | DataType.BorrowedText | DataType.NamedText(_) | DataType.BorrowedProducts(_) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.ReadByteProduct(_) =>
+        DataType.StaticBytes | DataType.StaticText | DataType.BorrowedBytes | DataType.BorrowedText | DataType.NamedText(_) | DataType.BorrowedProducts(_) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.Erased(_) | DataType.ReadByteProduct(_) =>
             ObjectLayout(16u64, 8u64),
         DataType.Pointer(_) | DataType.Callable(_) | DataType.ReadScalarPlace(_) | DataType.ScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) => ObjectLayout(8u64, 8u64),
         DataType.ReadProductPlace(id) | DataType.ProductPlace(id) =>

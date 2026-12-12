@@ -83,7 +83,8 @@ fn append_copy_payload(mut out: String, payload: CopyPayload): Unit {
             append_enum_id(mut out, id)
         },
         CopyPayload.Callable(id) => append_format(mut out, f"callable#{id}"),
-        CopyPayload.Text => out.push_str("Text")
+        CopyPayload.Text => out.push_str("Text"),
+        CopyPayload.Erased(shape) => append_format(mut out, f"erased#{shape}")
     }
 }
 
@@ -113,7 +114,9 @@ fn append_effect_payload(mut out: String, payload: EffectPayload): Unit {
             out.push_str("ptr<")
             append_access(mut out, access)
             out.push_str(" [u8]>")
-        }
+        },
+        EffectPayload.Erased(shape) => append_format(mut out, f"erased#{shape}"),
+        EffectPayload.OptionalErased(shape) => append_format(mut out, f"erased#{shape}?")
     }
 }
 
@@ -146,6 +149,7 @@ fn append_pointee(mut out: String, pointee: Pointee): Unit {
         },
         Pointee.OptionalCallable(id) => append_format(mut out, f"callable#{id}?"),
         Pointee.OptionalText => out.push_str("Text?"),
+        Pointee.OptionalErased(shape) => append_format(mut out, f"erased#{shape}?"),
         Pointee.Array(a) => append_format(mut out, f"[{a.element.spelling()}; {a.count}]")
     }
 }
@@ -620,6 +624,10 @@ fn append_operation(mut out: String, read op: Operation): Unit {
             let shape = table.shape
             append_format(mut out, f"erase %{place} erased#{shape}")
         },
+        Operation.ErasedData(subject, _) => append_format(mut out, f"erased_data %{subject}"),
+        Operation.ErasedSize(subject) => append_format(mut out, f"erased_size %{subject}"),
+        Operation.ErasedAlign(subject) => append_format(mut out, f"erased_align %{subject}"),
+        Operation.ErasedDrop(subject) => append_format(mut out, f"erased_drop %{subject}"),
         Operation.ErasedCall(subject, method, args) => {
             append_format(mut out, f"erased_call %{subject} method#{method}(")
             append_slots(mut out, args)

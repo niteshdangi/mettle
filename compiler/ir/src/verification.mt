@@ -171,7 +171,10 @@ pub parent fn verify_payload(read program: Program, payload: CopyPayload, span: 
             if item.tags.is_empty() { throw InvalidIr(Violation.Enumeration, span) }
         },
         CopyPayload.Callable(id) => try verify_callable(program, id, span),
-        CopyPayload.Text => {}
+        CopyPayload.Text => {},
+        CopyPayload.Erased(shape) => {
+            if shape >= program.erased.len() { throw InvalidIr(Violation.Operand, span) }
+        }
     }
 }
 
@@ -787,6 +790,28 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
         return DataType.Scalar(Scalar.Unit)
     }
+    if k == 54u8 {
+        if ext.a >= values.len() || !values[ext.a].is(DataType.AtomicOrdering) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        return DataType.Scalar(Scalar.Unit)
+    }
+    if k == 55u8 {
+        if ext.flags < 1u8 || ext.flags > 4u8 || ext.a >= values.len() || ext.b >= values.len() || ext.c >= values.len() {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        let sc = match values[ext.a] {
+            DataType.ScalarPlace(s) | DataType.ReadScalarPlace(s) => s,
+            _ => throw InvalidIr(Violation.Operand, span)
+        }
+        if !sc.is(ext.scalar) || (!sc.is(Scalar.Bool) && sc.integer_width() == 0u32) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        if !values[ext.b].is_scalar(sc) || !values[ext.c].is(DataType.AtomicOrdering) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        return DataType.Scalar(if ext.flags == 1u8 { Scalar.Unit } else { sc })
+    }
     if k == 26u8 {
         if ext.flags > 1u8 || ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
         if ext.flags == 1u8 {
@@ -1303,27 +1328,44 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 if address >= values.len() || order >= values.len() || !values[order].is(DataType.AtomicOrdering) {
                     throw InvalidIr(Violation.Operand, span)
                 }
-                let DataType.ReadAtomicPointer(pointee) = values[address] else {
-                    throw InvalidIr(Violation.Operand, span)
+                match values[address] {
+                    DataType.ReadAtomicPointer(pointee) =>
+                        DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(pointee))),
+                    DataType.ScalarPlace(sc) | DataType.ReadScalarPlace(sc) => {
+                        if !sc.is(Scalar.Bool) && sc.integer_width() == 0u32 { throw InvalidIr(Violation.Operand, span) }
+                        DataType.Scalar(sc)
+                    },
+                    _ => throw InvalidIr(Violation.Operand, span)
                 }
-                DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(pointee)))
             },
             Operation.AtomicCompareExchange(address, expected, desired, success_order, failure_order) => {
                 if address >= values.len() || expected >= values.len() || desired >= values.len() ||
                     success_order >= values.len() || failure_order >= values.len() {
                     throw InvalidIr(Violation.Operand, span)
                 }
-                let DataType.ReadAtomicPointer(pointee) = values[address] else {
+                if !values[success_order].is(DataType.AtomicOrdering) || !values[failure_order].is(DataType.AtomicOrdering) {
                     throw InvalidIr(Violation.Operand, span)
                 }
-                let pointer = mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(pointee))
-                let ty = DataType.Pointer(pointer)
-                if !values[expected].is(ty) || !values[desired].is(ty) ||
-                    !values[success_order].is(DataType.AtomicOrdering) || !values[failure_order].is(DataType.AtomicOrdering) {
-                    throw InvalidIr(Violation.Operand, span)
+                match values[address] {
+                    DataType.ReadAtomicPointer(pointee) => {
+                        let pointer = mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(pointee))
+                        let ty = DataType.Pointer(pointer)
+                        if !values[expected].is(ty) || !values[desired].is(ty) {
+                            throw InvalidIr(Violation.Operand, span)
+                        }
+                        let payload = EffectPayload.Pointer(pointer)
+                        DataType.Outcome(OutcomeType(payload, payload))
+                    },
+                    DataType.ScalarPlace(sc) | DataType.ReadScalarPlace(sc) => {
+                        if (!sc.is(Scalar.Bool) && sc.integer_width() == 0u32) ||
+                            !values[expected].is_scalar(sc) || !values[desired].is_scalar(sc) {
+                            throw InvalidIr(Violation.Operand, span)
+                        }
+                        let payload = EffectPayload.Scalar(sc)
+                        DataType.Outcome(OutcomeType(payload, payload))
+                    },
+                    _ => throw InvalidIr(Violation.Operand, span)
                 }
-                let payload = EffectPayload.Pointer(pointer)
-                DataType.Outcome(OutcomeType(payload, payload))
             },
             Operation.LoadStorage(place) => {
                 let value = try verify_place(values, place, span)
@@ -1579,6 +1621,18 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 if place >= values.len() || !erasable_place(values[place]) { throw InvalidIr(Violation.Operand, span) }
                 try verify_erased_table(program, table, span)
                 DataType.Erased(table.shape)
+            },
+            Operation.ErasedData(subject, pointer) => {
+                try verify_erased_subject(program, values, subject, span)
+                DataType.Pointer(pointer)
+            },
+            Operation.ErasedSize(subject) | Operation.ErasedAlign(subject) => {
+                try verify_erased_subject(program, values, subject, span)
+                DataType.Scalar(Scalar.Usize)
+            },
+            Operation.ErasedDrop(subject) => {
+                try verify_erased_subject(program, values, subject, span)
+                DataType.Scalar(Scalar.Unit)
             },
             Operation.ErasedCall(subject, method, arguments) => {
                 if subject >= values.len() { throw InvalidIr(Violation.CallTarget, span) }
@@ -2333,6 +2387,12 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
         }
     }
     if !issues.is_empty() { throw issues[0usize] }
+}
+
+fn verify_erased_subject(read program: Program, read values: List<DataType>, subject: usize, span: Span): Unit throws InvalidIr {
+    if subject >= values.len() { throw InvalidIr(Violation.Operand, span) }
+    let DataType.Erased(shape) = values[subject] else { throw InvalidIr(Violation.Operand, span) }
+    if shape >= program.erased.len() { throw InvalidIr(Violation.Operand, span) }
 }
 
 // A place an erased view may point at: the erased data pointer stands for the method receiver.

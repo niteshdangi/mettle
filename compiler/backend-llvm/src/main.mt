@@ -588,7 +588,7 @@ fn value_at(read block: Block, block_id: usize, base: usize, index: usize): Valu
             Operation.AtomicOrder(order) => { return Value.Integer(order as u32 as u128) },
             Operation.Boolean(flag) => { return Value.Boolean(flag) },
             Operation.NullPointer(_) => { return Value.NullPointer },
-            Operation.Unit | Operation.InlineAssembly(_) | Operation.StoreStorage(_, _) | Operation.InitOwned(_, _) | Operation.DropOwned(_) | Operation.SplitOwned(_, _, _) | Operation.StoreOptionalField(_, _, _, _) | Operation.DropOptionalField(_, _, _) | Operation.ReplaceOptionalCell(_, _, _) => { return Value.Unit },
+            Operation.Unit | Operation.ErasedDrop(_) | Operation.InlineAssembly(_) | Operation.StoreStorage(_, _) | Operation.InitOwned(_, _) | Operation.DropOwned(_) | Operation.SplitOwned(_, _, _) | Operation.StoreOptionalField(_, _, _, _) | Operation.DropOptionalField(_, _, _) | Operation.ReplaceOptionalCell(_, _, _) => { return Value.Unit },
             Operation.BlackBox(ty, _) => {
                 if ty.is_scalar(Scalar.Unit) { return Value.Unit }
                 if let DataType.Array(_) = ty { return Value.Register(base + instruction) }
@@ -663,7 +663,11 @@ fn is_llvm_ptr_slot(read program: Program, read function: Function, read block: 
                 } else { return false }
             },
             Operation.Parameter(p) => { return p < function.parameters.len() && is_llvm_ptr_type(program, function.parameters[p]) },
-            Operation.LocalStorage(_, _) | Operation.ConstructStorage(_, _) | Operation.BorrowOwned(_, _) | Operation.BorrowOptionalField(_, _, _) | Operation.ProjectStorage(_, _, _) | Operation.ProjectOptionalField(_, _, _, _) | Operation.FinishResult | Operation.IndexArray(_, _, _, _) | Operation.StaticAddress(_) | Operation.NullPointer(_) | Operation.PointerAdd(_, _, _) | Operation.PointerCast(_, _) | Operation.AtomicLoad(_, _) | Operation.FunctionAddress(_, _) | Operation.ConstructArray(_, _) | Operation.IntegerBigEndianBytes(_, _) | Operation.RepeatArray(_, _) => { return true },
+            Operation.LocalStorage(_, _) | Operation.ConstructStorage(_, _) | Operation.BorrowOwned(_, _) | Operation.BorrowOptionalField(_, _, _) | Operation.ProjectStorage(_, _, _) | Operation.ProjectOptionalField(_, _, _, _) | Operation.FinishResult | Operation.IndexArray(_, _, _, _) | Operation.StaticAddress(_) | Operation.NullPointer(_) | Operation.PointerAdd(_, _, _) | Operation.PointerCast(_, _) | Operation.ErasedData(_, _) | Operation.FunctionAddress(_, _) | Operation.ConstructArray(_, _) | Operation.IntegerBigEndianBytes(_, _) | Operation.RepeatArray(_, _) => { return true },
+            Operation.AtomicLoad(addr, _) => {
+                if let DataType.ReadAtomicPointer(_) = slot_data_type(program, function, block, addr) { return true }
+                return false
+            },
             Operation.SliceIndex(_, _, _, element, writable) => {
                 return writable || element.is_read_place() || (if let DataType.RawOptionalCell(_) = element { true } else { false })
             },
@@ -771,6 +775,9 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                 slot = base_slot
             },
             Operation.EraseView(table, _) => { return DataType.Erased(table.shape) },
+            Operation.ErasedData(_, pointer) => { return DataType.Pointer(pointer) },
+            Operation.ErasedSize(_) | Operation.ErasedAlign(_) => { return DataType.Scalar(Scalar.Usize) },
+            Operation.ErasedDrop(_) => { return DataType.Scalar(Scalar.Unit) },
             Operation.ErasedCall(subject, method, _) => {
                 let DataType.Erased(shape) = slot_data_type(program, function, block, subject) else {
                     core.panic.panic("erased call receiver is not erased in slot_data_type")
@@ -797,8 +804,10 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                     return DataType.Scalar(Scalar.Usize)
                 } else if ext.kind == 2u8 {
                     return DataType.Scalar(Scalar.Bool)
-                } else if ext.kind == 6u8 || ext.kind == 7u8 || ext.kind == 17u8 || ext.kind == 19u8 || ext.kind == 24u8 {
+                } else if ext.kind == 6u8 || ext.kind == 7u8 || ext.kind == 17u8 || ext.kind == 19u8 || ext.kind == 24u8 || ext.kind == 54u8 {
                     return DataType.Scalar(Scalar.Unit)
+                } else if ext.kind == 55u8 {
+                    return DataType.Scalar(if ext.flags == 1u8 { Scalar.Unit } else { ext.scalar })
                 } else if ext.kind >= 9u8 && ext.kind <= 11u8 {
                     if ext.flags == 1u8 { return ext.decode_type() }
                     return DataType.Optional(mettle_types.CopyPayload.Scalar(ext.scalar))
@@ -832,15 +841,24 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
             Operation.TypeIdentity(_) | Operation.SliceLength(_) => { return DataType.Scalar(Scalar.Usize) },
             Operation.AtomicOrder(_) => { return DataType.AtomicOrdering },
             Operation.AtomicLoad(addr, _) => {
-                let addr_ty = slot_data_type(program, function, block, addr)
-                let DataType.ReadAtomicPointer(sc) = addr_ty else { core.panic.panic("invalid atomic load address in slot_data_type") }
-                return DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Scalar(sc)))
+                return match slot_data_type(program, function, block, addr) {
+                    DataType.ReadAtomicPointer(sc) => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Scalar(sc))),
+                    DataType.ScalarPlace(sc) | DataType.ReadScalarPlace(sc) => DataType.Scalar(sc),
+                    _ => core.panic.panic("invalid atomic load address in slot_data_type")
+                }
             },
             Operation.AtomicCompareExchange(addr, _, _, _, _) => {
-                let addr_ty = slot_data_type(program, function, block, addr)
-                let DataType.ReadAtomicPointer(sc) = addr_ty else { core.panic.panic("invalid atomic cmpxchg address in slot_data_type") }
-                let p = mettle_types.EffectPayload.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Scalar(sc)))
-                return DataType.Outcome(mettle_types.OutcomeType(p, p))
+                return match slot_data_type(program, function, block, addr) {
+                    DataType.ReadAtomicPointer(sc) => {
+                        let p = mettle_types.EffectPayload.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Scalar(sc)))
+                        DataType.Outcome(mettle_types.OutcomeType(p, p))
+                    },
+                    DataType.ScalarPlace(sc) | DataType.ReadScalarPlace(sc) => {
+                        let p = mettle_types.EffectPayload.Scalar(sc)
+                        DataType.Outcome(mettle_types.OutcomeType(p, p))
+                    },
+                    _ => core.panic.panic("invalid atomic cmpxchg address in slot_data_type")
+                }
             },
             Operation.EnumVariant(id, _) | Operation.ConstructVariant(id, _, _) => { return DataType.Enumeration(id) },
             Operation.Construct(id, _) | Operation.CallerLocation(id) | Operation.ByteParts(id, _) => { return DataType.Product(id) },
@@ -1265,13 +1283,23 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                 Operation.ReplaceOptionalCell(id, _, _) => { let _ = cell_replacements.insert((id.module_index, id.index)) },
                 Operation.StaticView(bytes, _) =>
                     append_byte_global(mut out, id, base + offset, bytes.as_slice()),
-                Operation.EraseView(table, _) => {
+                Operation.EraseView(table, place) => {
+                    let payload = match slot_data_type(program, function, block, place) {
+                        // Ext(3) changes the place type but aliases the original thin pointer.
+                        DataType.Pointer(pointer) => pointer.pointee.value_type(),
+                        DataType.ReadProductPlace(p) | DataType.ProductPlace(p) => DataType.Product(p),
+                        DataType.ReadScalarPlace(s) | DataType.ScalarPlace(s) => DataType.Scalar(s),
+                        DataType.ReadEnumPlace(e) => DataType.Enumeration(e),
+                        _ => { throw EmitError.InvalidIr(instructions[offset].span) }
+                    }
+                    var cache = Map<(usize, usize, usize), (u64, u64)>()
+                    let (size, alignment) = data_layout(program, payload, mut cache)
                     var tag = new()
                     let module_index = id.module_index
                     let function_index = id.index
                     let site = base + offset
                     append_format(mut tag, f"{module_index}.{function_index}.{site}")
-                    append_erased_table(mut out, tag.as_text(), table)
+                    append_erased_table(mut out, tag.as_text(), table, payload, mettle_ir.is_owned(program, payload), size, alignment)
                 },
                 Operation.TypeIdentity(identity) => {
                     if identities.insert(identity.key()) {
@@ -1757,6 +1785,104 @@ fn append_assembly(mut out: String, read block: Block, block_id: usize, base: us
     out.push('\n')
 }
 
+pub fn atomic_scalar_bits(sc: Scalar): u32 {
+    if sc.is(Scalar.Bool) { return 8u32 }
+    if sc.is(Scalar.Usize) || sc.is(Scalar.Isize) { return 64u32 }
+    sc.integer_width()
+}
+
+fn scalar_atomic_bit(bits: u32): u8 {
+    if bits == 8u32 { 1u8 } else if bits == 16u32 { 2u8 } else if bits == 32u32 { 4u8 } else if bits == 64u32 { 8u8 } else { 0u8 }
+}
+
+fn append_scalar_atomic_load(mut out: String, bits: u32): Unit {
+    let align = bits / 8u32
+    append_format(mut out, f"define private i{bits} @mettle.atomic.load.i{bits}(ptr %address, i32 %order) uwtable {{\nentry:\n")
+    out.push_str("  switch i32 %order, label %invalid [i32 0, label %relaxed i32 2, label %acquire i32 4, label %seqcst]\n")
+    append_format(mut out, f"relaxed:\n  %r = load atomic i{bits}, ptr %address monotonic, align {align}\n  ret i{bits} %r\n")
+    append_format(mut out, f"acquire:\n  %a = load atomic i{bits}, ptr %address acquire, align {align}\n  ret i{bits} %a\n")
+    append_format(mut out, f"seqcst:\n  %s = load atomic i{bits}, ptr %address seq_cst, align {align}\n  ret i{bits} %s\n")
+    out.push_str("invalid:\n  call void @mettle_rt_panic(i32 1)\n  unreachable\n}\n\n")
+}
+
+fn append_scalar_atomic_store(mut out: String, bits: u32): Unit {
+    let align = bits / 8u32
+    append_format(mut out, f"define private void @mettle.atomic.store.i{bits}(ptr %address, i{bits} %value, i32 %order) uwtable {{\nentry:\n")
+    out.push_str("  switch i32 %order, label %invalid [i32 0, label %relaxed i32 1, label %release i32 4, label %seqcst]\n")
+    append_format(mut out, f"relaxed:\n  store atomic i{bits} %value, ptr %address monotonic, align {align}\n  ret void\n")
+    append_format(mut out, f"release:\n  store atomic i{bits} %value, ptr %address release, align {align}\n  ret void\n")
+    append_format(mut out, f"seqcst:\n  store atomic i{bits} %value, ptr %address seq_cst, align {align}\n  ret void\n")
+    out.push_str("invalid:\n  call void @mettle_rt_panic(i32 1)\n  unreachable\n}\n\n")
+}
+
+fn append_scalar_atomic_rmw(mut out: String, op_name: read Text, bits: u32): Unit {
+    let align = bits / 8u32
+    append_format(mut out, f"define private i{bits} @mettle.atomic.rmw.{op_name}.i{bits}(ptr %address, i{bits} %value, i32 %order) uwtable {{\nentry:\n")
+    out.push_str("  switch i32 %order, label %invalid [i32 0, label %relaxed i32 1, label %release i32 2, label %acquire i32 3, label %acqrel i32 4, label %seqcst]\n")
+    append_format(mut out, f"relaxed:\n  %r = atomicrmw {op_name} ptr %address, i{bits} %value monotonic, align {align}\n  ret i{bits} %r\n")
+    append_format(mut out, f"release:\n  %l = atomicrmw {op_name} ptr %address, i{bits} %value release, align {align}\n  ret i{bits} %l\n")
+    append_format(mut out, f"acquire:\n  %a = atomicrmw {op_name} ptr %address, i{bits} %value acquire, align {align}\n  ret i{bits} %a\n")
+    append_format(mut out, f"acqrel:\n  %ar = atomicrmw {op_name} ptr %address, i{bits} %value acq_rel, align {align}\n  ret i{bits} %ar\n")
+    append_format(mut out, f"seqcst:\n  %s = atomicrmw {op_name} ptr %address, i{bits} %value seq_cst, align {align}\n  ret i{bits} %s\n")
+    out.push_str("invalid:\n  call void @mettle_rt_panic(i32 1)\n  unreachable\n}\n\n")
+}
+
+fn append_scalar_atomic_compare_exchange(mut out: String, bits: u32): Unit {
+    let align = bits / 8u32
+    let success_orders = [mettle_types.AtomicOrdering.Relaxed, mettle_types.AtomicOrdering.Release,
+        mettle_types.AtomicOrdering.Acquire, mettle_types.AtomicOrdering.AcqRel, mettle_types.AtomicOrdering.SeqCst]
+    let failure_orders = [mettle_types.AtomicOrdering.Relaxed, mettle_types.AtomicOrdering.Acquire, mettle_types.AtomicOrdering.SeqCst]
+    append_format(mut out, f"define private {{ i1, i{bits}, i{bits} }} @mettle.atomic.cmpxchg.i{bits}(ptr %address, i{bits} %expected, i{bits} %desired, i32 %success, i32 %failure) uwtable {{\nentry:\n")
+    out.push_str("  %success.valid = icmp ult i32 %success, 5\n  %failure.valid = icmp ult i32 %failure, 5\n")
+    out.push_str("  %valid = and i1 %success.valid, %failure.valid\n  br i1 %valid, label %dispatch, label %invalid\n")
+    out.push_str("dispatch:\n  %row = mul i32 %success, 5\n  %key = add i32 %row, %failure\n  switch i32 %key, label %invalid [\n")
+    for on_success in success_orders {
+        for on_failure in failure_orders {
+            let key = (on_success as u32) * 5u32 + (on_failure as u32)
+            append_format(mut out, f"    i32 {key}, label %order{key}\n")
+        }
+    }
+    out.push_str("  ]\n")
+    for on_success in success_orders {
+        for on_failure in failure_orders {
+            let key = (on_success as u32) * 5u32 + (on_failure as u32)
+            let joined = match (on_success, on_failure) {
+                (_, mettle_types.AtomicOrdering.SeqCst) => mettle_types.AtomicOrdering.SeqCst,
+                (mettle_types.AtomicOrdering.Relaxed, mettle_types.AtomicOrdering.Acquire) => mettle_types.AtomicOrdering.Acquire,
+                (mettle_types.AtomicOrdering.Release, mettle_types.AtomicOrdering.Acquire) => mettle_types.AtomicOrdering.AcqRel,
+                _ => on_success
+            }
+            let success_name = atomic_order_name(joined)
+            let failure_name = atomic_order_name(on_failure)
+            append_format(mut out, f"order{key}:\n  %pair{key} = cmpxchg ptr %address, i{bits} %expected, i{bits} %desired {success_name} {failure_name}, align {align}\n  br label %done\n")
+        }
+    }
+    append_format(mut out, f"done:\n  %pair = phi {{ i{bits}, i1 }} ")
+    var first = true
+    for on_success in success_orders {
+        for on_failure in failure_orders {
+            if !first { out.push_str(", ") }
+            first = false
+            let key = (on_success as u32) * 5u32 + (on_failure as u32)
+            append_format(mut out, f"[ %pair{key}, %order{key} ]")
+        }
+    }
+    append_format(mut out, f"\n  %old = extractvalue {{ i{bits}, i1 }} %pair, 0\n  %matched = extractvalue {{ i{bits}, i1 }} %pair, 1\n")
+    append_format(mut out, f"  %failed = xor i1 %matched, true\n  %tag = insertvalue {{ i1, i{bits}, i{bits} }} poison, i1 %failed, 0\n")
+    append_format(mut out, f"  %ok = insertvalue {{ i1, i{bits}, i{bits} }} %tag, i{bits} %old, 1\n  %result = insertvalue {{ i1, i{bits}, i{bits} }} %ok, i{bits} %old, 2\n")
+    append_format(mut out, f"  ret {{ i1, i{bits}, i{bits} }} %result\ninvalid:\n  call void @mettle_rt_panic(i32 1)\n  unreachable\n}}\n\n")
+}
+
+fn append_atomic_fence(mut out: String): Unit {
+    out.push_str("define private void @mettle.atomic.fence(i32 %order) uwtable {\nentry:\n")
+    out.push_str("  switch i32 %order, label %invalid [i32 1, label %release i32 2, label %acquire i32 3, label %acqrel i32 4, label %seqcst]\n")
+    out.push_str("release:\n  fence release\n  ret void\n")
+    out.push_str("acquire:\n  fence acquire\n  ret void\n")
+    out.push_str("acqrel:\n  fence acq_rel\n  ret void\n")
+    out.push_str("seqcst:\n  fence seq_cst\n  ret void\n")
+    out.push_str("invalid:\n  call void @mettle_rt_panic(i32 1)\n  unreachable\n}\n\n")
+}
+
 fn atomic_order_name(order: mettle_types.AtomicOrdering): read Text from static {
     match order {
         mettle_types.AtomicOrdering.Relaxed => "monotonic",
@@ -1898,6 +2024,7 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
         }
     }
     var identities = Set<(usize, usize, usize)>()
+    out.push_str("define internal void @mettle.erased.noop(ptr %object, i32 %unwinding) {\n  ret void\n}\n")
     var layouts = Map<(usize, usize, usize), (u64, u64)>()
     for module_index in 0usize..program.modules.len() {
         for index in 0usize..program.modules[module_index].products.len() {
@@ -2074,6 +2201,61 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
         can_panic = true
         append_atomic_compare_exchange(mut out)
     }
+    var atomic_fence = false
+    var scalar_atomic_loads = 0u8
+    var scalar_atomic_stores = 0u8
+    var scalar_atomic_adds = 0u8
+    var scalar_atomic_subs = 0u8
+    var scalar_atomic_xchgs = 0u8
+    var scalar_atomic_cmpxchg = 0u8
+    for module_index in 0usize..program.modules.len() {
+        let functions = read program.modules[module_index].functions
+        for fn_index in 0usize..functions.len() {
+            let func = read functions[fn_index]
+            for bi in 0usize..func.blocks.len() {
+                let blk = read func.blocks[bi]
+                for ii in 0usize..blk.instructions.len() {
+                    match read blk.instructions[ii].operation {
+                        Operation.AtomicLoad(addr, _) => {
+                            if let DataType.ScalarPlace(sc) | DataType.ReadScalarPlace(sc) = slot_data_type(program, func, blk, addr) {
+                                scalar_atomic_loads |= scalar_atomic_bit(atomic_scalar_bits(sc))
+                            }
+                        },
+                        Operation.AtomicCompareExchange(addr, _, _, _, _) => {
+                            if let DataType.ScalarPlace(sc) | DataType.ReadScalarPlace(sc) = slot_data_type(program, func, blk, addr) {
+                                scalar_atomic_cmpxchg |= scalar_atomic_bit(atomic_scalar_bits(sc))
+                            }
+                        },
+                        Operation.Ext(ext) => {
+                            if ext.kind == 54u8 {
+                                atomic_fence = true
+                            } else if ext.kind == 55u8 {
+                                let bit = scalar_atomic_bit(atomic_scalar_bits(ext.scalar))
+                                if ext.flags == 1u8 { scalar_atomic_stores |= bit }
+                                else if ext.flags == 2u8 { scalar_atomic_adds |= bit }
+                                else if ext.flags == 3u8 { scalar_atomic_subs |= bit }
+                                else if ext.flags == 4u8 { scalar_atomic_xchgs |= bit }
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if atomic_fence {
+        can_panic = true
+        append_atomic_fence(mut out)
+    }
+    for bits in [8u32, 16u32, 32u32, 64u32] {
+        let bit = scalar_atomic_bit(bits)
+        if (scalar_atomic_loads & bit) != 0u8 { can_panic = true; append_scalar_atomic_load(mut out, bits) }
+        if (scalar_atomic_stores & bit) != 0u8 { can_panic = true; append_scalar_atomic_store(mut out, bits) }
+        if (scalar_atomic_adds & bit) != 0u8 { can_panic = true; append_scalar_atomic_rmw(mut out, "add", bits) }
+        if (scalar_atomic_subs & bit) != 0u8 { can_panic = true; append_scalar_atomic_rmw(mut out, "sub", bits) }
+        if (scalar_atomic_xchgs & bit) != 0u8 { can_panic = true; append_scalar_atomic_rmw(mut out, "xchg", bits) }
+        if (scalar_atomic_cmpxchg & bit) != 0u8 { can_panic = true; append_scalar_atomic_compare_exchange(mut out, bits) }
+    }
     if can_abort { out.push_str("declare void @llvm.trap()\n\n") }
     out.push_str("declare void @llvm.va_start.p0(ptr)\ndeclare void @llvm.va_copy.p0(ptr, ptr)\ndeclare void @llvm.va_end.p0(ptr)\n")
     if has_overflow || (can_panic && (if let OverflowChecks.On = checks { true } else { false })) {
@@ -2120,15 +2302,16 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
     out
 }
 
-// Port of bootstrap/lowering/erasure.cpp table emission: `[methods..., parent tables...] x ptr`.
-fn append_erased_table(mut out: String, read tag: Text, read table: mettle_types.ErasedTable): Unit {
+// Port of bootstrap/lowering/erasure.cpp table emission: `[methods..., parent tables..., drop, size, align] x ptr`.
+fn append_erased_table(mut out: String, read tag: Text, read table: mettle_types.ErasedTable,
+    payload: DataType, needs_drop: bool, size: u64, alignment: u64): Unit {
     for position in 0usize..table.parents.len() {
         var nested = new()
         nested.push_str(tag)
         append_format(mut nested, f".p{position}")
-        append_erased_table(mut out, nested.as_text(), table.parents[position])
+        append_erased_table(mut out, nested.as_text(), table.parents[position], payload, needs_drop, size, alignment)
     }
-    let count = table.functions.len() + table.parents.len()
+    let count = table.functions.len() + table.parents.len() + 3usize
     out.push_str("@mettle.erased.")
     out.push_str(tag)
     append_format(mut out, f" = private constant [{count} x ptr] [")
@@ -2146,5 +2329,9 @@ fn append_erased_table(mut out: String, read tag: Text, read table: mettle_types
         out.push_str(tag)
         append_format(mut out, f".p{position}")
     }
-    out.push_str("]\n")
+    if !first { out.push_str(", ") }
+    out.push_str("ptr ")
+    if needs_drop { append_drop_address(mut out, payload, false) }
+    else { out.push_str("@mettle.erased.noop") }
+    append_format(mut out, f", ptr inttoptr (i64 {size} to ptr), ptr inttoptr (i64 {alignment} to ptr)]\n")
 }

@@ -2866,6 +2866,7 @@ internal fn generic_payload(payload: EffectPayload, span: Span): GenericType thr
         EffectPayload.OptionalProduct(id) => GenericType.Optional(mettle_types.CopyPayload.Product(id)),
         EffectPayload.OptionalEnumeration(id) => GenericType.Optional(mettle_types.CopyPayload.Enumeration(id)),
         EffectPayload.OptionalCallable(id) => GenericType.Optional(mettle_types.CopyPayload.Callable(id)),
+        EffectPayload.OptionalErased(shape) => GenericType.Optional(mettle_types.CopyPayload.Erased(shape)),
         _ => { throw unsupported(span) }
     }
 }

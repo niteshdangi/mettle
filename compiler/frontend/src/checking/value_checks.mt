@@ -408,6 +408,13 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
                 body.record(id, Fact(result, present(Binding.ByteReborrow(operand, product, origin)), none))
                 return result
             }
+            if let present(ValueType.ErasedPointer(_, shape)) = value {
+                let result = present(ValueType.Erased(shape))
+                let bind = present(Binding.Ext(26u8, 3u8, operand, NodeId(0u32), NodeId(0u32)))
+                body.record(input, Fact(result, bind, none))
+                body.record(id, Fact(result, bind, none))
+                return result
+            }
             if let present(ValueType.ByteSlicePointer(_)) = value {
                 let result = if let present(ValueType.ByteSlicePointer(_)) = expected_value {
                     expected_value
@@ -541,6 +548,14 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
             }
             if !body.unsafe_context {
                 throw CheckError(CheckPhase.Unsafe, u_op, "operation requires an unsafe block or unsafe function")
+            }
+            if let present(ValueType.ScalarView(wanted, true)) = expected_value,
+                let present(ValueType.Pointer(pt)) = pv, let PointerAccess.Mut = pt.access,
+                let Pointee.Scalar(pointee) = pt.pointee, pointee.is(wanted) {
+                let bind = present(Binding.Ext(26u8, 2u8, ptr_id, NodeId(0u32), NodeId(0u32)))
+                body.record(inner_id, Fact(expected_value, bind, none))
+                body.record(id, Fact(expected_value, bind, none))
+                return expected_value
             }
             if let present(ValueType.ByteSlicePointer(_)) = pv {
                 let res = if expected_value.is_present() { expected_value } else { present(ValueType.MutableBytes(SliceBacking.Anonymous)) }

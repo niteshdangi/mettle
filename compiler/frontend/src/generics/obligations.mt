@@ -601,10 +601,21 @@ fn requirement_positional_arguments(read obligation: InterfaceRequirement, targe
     present(take positional)
 }
 
+fn erased_shape_implements<region r>(read context: Context<region r>, shape: usize, contract: interfaces.InterfaceId): bool {
+    let contracts = read context.declarations[0usize].erased_interfaces
+    if shape >= contracts.len() { return false }
+    if contracts[shape].0 == contract.module_index && contracts[shape].1 == contract.index { return true }
+    let parents = read context.declarations[0usize].erased_shapes[shape].parents
+    for parent in parents.as_slice() {
+        if erased_shape_implements(context, parent, contract) { return true }
+    }
+    false
+}
+
 internal fn require_concrete_bounds<region r>(read context: Context<region r>, read bounds: GenericBounds, actual: GenericArgument,
     span: Span, read all_arguments: List<GenericArgument> = List<GenericArgument>()): Unit throws CheckError {
     let unsized = match actual {
-        GenericArgument.Text | GenericArgument.Slice(_) => true,
+        GenericArgument.Erased(_) | GenericArgument.Text | GenericArgument.Slice(_) => true,
         GenericArgument.Named(Pointee.Product(id)) => has_byte_tail(context.layouts[id.module_index][id.index]),
         _ => false
     }
@@ -621,6 +632,17 @@ internal fn require_concrete_bounds<region r>(read context: Context<region r>, r
     if !has_resolved_obligations(bounds) { return }
     let obligations = generic_obligations(bounds)
     if obligations.is_empty() { return }
+    if let GenericArgument.Erased(shape) = actual {
+        for obligation in obligations {
+            if !obligation.read_equalities.is_empty() || !obligation.positional.is_empty() || !obligation.equalities.is_empty() {
+                throw unsupported(span)
+            }
+            if !erased_shape_implements(context, shape, obligation.contract) {
+                throw CheckError(CheckPhase.Type, span, "type does not implement the required interface")
+            }
+        }
+        return
+    }
     let target = match actual {
         GenericArgument.Named(Pointee.Product(product)) => interfaces.Target.Product(product),
         GenericArgument.Named(Pointee.Scalar(scalar)) => interfaces.Target.Scalar(scalar),
@@ -937,7 +959,7 @@ internal fn check_thread_bounds<region r>(read context: Context<region r>, read 
             throw CheckError(CheckPhase.Type, span, "unsatisfied interface bound 'Shareable'")
         }
         let unsized = match actual_types[i] {
-            GenericArgument.Text | GenericArgument.Slice(_) => true,
+            GenericArgument.Erased(_) | GenericArgument.Text | GenericArgument.Slice(_) => true,
             GenericArgument.Named(Pointee.Product(id)) => has_byte_tail(context.layouts[id.module_index][id.index]),
             _ => false
         }

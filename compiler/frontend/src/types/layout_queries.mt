@@ -287,6 +287,11 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                         try field_layout(context.layouts, context.declarations, FieldType.Optional(other.optional_payload().or_panic()), annotation.span),
                     GenericArgument.Optional(pointee) =>
                         try field_layout(context.layouts, context.declarations, FieldType.Optional(try copy_payload_from_pointee(pointee, annotation.span)), annotation.span),
+                    GenericArgument.Erased(_) => {
+                        if !dynamic_val { throw CheckError(CheckPhase.Type, annotation.span, "erased value has no static layout") }
+                        // The operand supplies the actual layout at runtime.
+                        ObjectLayout(0u64, 1u64)
+                    },
                     GenericArgument.Text | GenericArgument.Slice(_) => ObjectLayout(16u64, 8u64),
                     GenericArgument.DirectCallback(_) | GenericArgument.Pointer(_, _) => ObjectLayout(8u64, 8u64),
                     GenericArgument.Constant(_, _) => {
@@ -316,7 +321,11 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                 TypeIdentity.Optional(pointee) =>
                     try field_layout(context.layouts, context.declarations, FieldType.Optional(try copy_payload_from_pointee(pointee, annotation.span)), annotation.span),
                 TypeIdentity.Named(other) => try field_layout(context.layouts, context.declarations, FieldType.Optional(other.optional_payload().or_panic()), annotation.span),
-                TypeIdentity.Text | TypeIdentity.Slice(_) | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => ObjectLayout(16u64, 8u64)
+                TypeIdentity.ErasedView(_) => {
+                    if !dynamic_val { throw CheckError(CheckPhase.Type, annotation.span, "erased value has no static layout") }
+                    ObjectLayout(0u64, 1u64)
+                },
+                TypeIdentity.Text | TypeIdentity.Slice(_) | TypeIdentity.Erased => ObjectLayout(16u64, 8u64)
             }
             return present(if size { layout.size } else { layout.alignment })
         }
@@ -369,6 +378,7 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                             (try field_layout(context.layouts, context.declarations, FieldType.Optional(payload), annotation.span),
                                 optional_payload_copyable(context.declarations, payload))
                         },
+                        GenericArgument.Erased(_) => { throw unsupported(annotation.span) },
                         GenericArgument.Text | GenericArgument.Slice(_) => (ObjectLayout(16u64, 8u64), true),
                         GenericArgument.DirectCallback(_) | GenericArgument.Pointer(_, _) => (ObjectLayout(8u64, 8u64), true),
                         GenericArgument.Constant(_, _) => {
@@ -497,7 +507,7 @@ internal fn field_layout(read layouts: List<List<ProductState>>, read declaratio
                 },
                 mettle_types.CopyPayload.ReadProduct(_) | mettle_types.CopyPayload.ReadEnumeration(_) => ObjectLayout(8u64, 8u64),
                 mettle_types.CopyPayload.Callable(_) => ObjectLayout(8u64, 8u64),
-                mettle_types.CopyPayload.Text => ObjectLayout(16u64, 8u64)
+                mettle_types.CopyPayload.Text | mettle_types.CopyPayload.Erased(_) => ObjectLayout(16u64, 8u64)
             }
             let present(tagged) = data.tagged_optional() else {
                 throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
@@ -556,6 +566,7 @@ fn effect_payload_layout(read layouts: List<List<ProductState>>, read declaratio
             tagged
         },
         EffectPayload.Pointer(_) | EffectPayload.Callable(_) => ObjectLayout(8u64, 8u64),
-        EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) => ObjectLayout(16u64, 8u64)
+        EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) | EffectPayload.Erased(_) => ObjectLayout(16u64, 8u64),
+        EffectPayload.OptionalErased(_) => ObjectLayout(24u64, 8u64)
     }
 }

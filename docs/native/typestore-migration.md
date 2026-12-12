@@ -25,18 +25,12 @@ so the migration is incremental, not a parallel rewrite.
 5. Port seed generic checking (bootstrap/semantics/generics.cpp, instances/specialize.cpp)
    onto TypeIds once facts are TypeId-based, retiring per-type materialization helpers.
 
-## Prerequisites found on the way
-
-- Owner sugar (`heap T` etc.) never worked natively: alloc was not mounted for owner keywords
-  (fixed: declaration/source_items.mt, ported from resolution/load.cpp), and `heap expr`
-  plus view results through pointers (`read *self.p`, as in `Heap.get`) are unsupported.
-
 ## Owned erasure design (step 3 detail)
 
 `Heap<any I>` body operations on `p: ptr<mut any I>` and what each needs:
 - `ptr<mut any I>` field: fat `{ data, table }`, same bits as `DataType.Erased(shape)`; the
-  application argument must carry its shape (`TypeIdentity.Erased(shape)`), so `Heap<any A>` and
-  `Heap<any B>` are distinct instances (today `identity_to_data` maps it to a byte-slice pointer).
+  application argument must carry its shape (`TypeIdentity.ErasedView(shape)`), so `Heap<any A>` and
+  `Heap<any B>` are distinct instances.
 - `read *self.p` (get): the erased view itself (no load).
 - `self.p.cast<u8>()`: extract the data pointer.
 - `layout_of_val(self.get())`, `size_of_val`/`align_of_val` on an erased view: table slots.
@@ -55,5 +49,28 @@ so the migration is incremental, not a parallel rewrite.
 - Done: alloc mounted for owner keywords (a8351f2e); scalar view results `read/mut S from self`,
   making `Heap.get` work (000ad162); `heap x` / `shared x` construction checked as the alloc
   constructor call (parser shapes it like a call).
-- Next: owned erasure per the design above; `shared x` still stops in alloc/rc.mt
-  (`WeakRelease(...)` constructor), `weak x` (= `x.downgrade()`) not yet handled.
+- The native checker now maps shaped erased arguments into the registry and preserves their
+  identities during specialization. Erased pointer fields retain access mode during checking.
+  IR operations `ErasedData`, `ErasedSize`, `ErasedAlign` and `ErasedDrop` use the table above.
+  The LLVM backend uses the concrete payload layout for the hosted 64-bit target.
+- `weak owner` resolves the shared owner's `downgrade` method. Generic constructor inference
+  can infer a single type parameter from a later field, as needed by `WeakRelease`.
+- Resolved optional erased views (`CopyPayload.Erased`, `EffectPayload.Erased`/`OptionalErased`,
+  `Pointee.OptionalErased`), mutable `BranchOptionalCell` places, erased read-parameter bounds
+  and projection dispatch, `Operation.ErasedData` pointer-slot tracking in LLVM codegen,
+  dereferenced pointer places (`Binding.Ext(26/5)`), and scalar `core.sync.atomic`
+  (`Atomic*.new`, `fence`, `load`, `store`, `swap`, `fetch_add`, `fetch_sub`, `compare_exchange`,
+  `compare_exchange_weak`).
+- 3-stage fixed-point bootstrap (`tools/native/verify.sh`, `b == c`) and all 6 focused machine
+  owner tests pass (`native-heap-owner`, `native-heap-mut-scalar`, `native-heap-erased-owner-drop`,
+  `native-local-shared-owner`, `native-weak-owner-upgrade-after-drop`,
+  `native-shared-unsized-erased-weak-drop`).
+- Still open: general weak expressions beyond places, introducing `DataType.Store(TypeId)` across
+  all stages, and migrating the closed `DataType`/`ValueType`/`TypeIdentity` families onto
+  store-backed `TypeId`s. Shaped erasure currently bridges into the store via `identity_type`;
+  the IR still uses `DataType.Erased`.
+
+Focused fixtures live in `tests/source/run/machine`. Start with `native-heap-owner`,
+`native-heap-mut-scalar` and `native-heap-erased-owner-drop`. The latter checks size,
+alignment, dispatch and exactly one drop. Then exercise `native-local-shared-owner`,
+`native-weak-owner-upgrade-after-drop` and `native-shared-unsized-erased-weak-drop`.

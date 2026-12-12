@@ -54,7 +54,8 @@ extend ExtOp {
                             CopyPayload.Enumeration(e) => (base + 3u8, Scalar.Unit, e.module_index, e.index),
                             CopyPayload.ReadEnumeration(e) => (64u8 + acc, Scalar.Unit, e.module_index, e.index),
                             CopyPayload.Text => (base + 4u8, Scalar.Unit, 0usize, 0usize),
-                            CopyPayload.Callable(id) => (base + 5u8, Scalar.Unit, 0usize, id)
+                            CopyPayload.Callable(id) => (base + 5u8, Scalar.Unit, 0usize, id),
+                            CopyPayload.Erased(shape) => (if acc == 0u8 { 80u8 } else { 81u8 }, Scalar.Unit, 0usize, shape)
                         }
                     }
                 }
@@ -92,6 +93,9 @@ extend ExtOp {
             DataType.Optional(CopyPayload.Text) => (29u8, Scalar.Unit, 0usize, 0usize),
             DataType.Optional(CopyPayload.Callable(id)) => (48u8, Scalar.Unit, 0usize, id),
             DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Callable(id)), _) => (49u8, Scalar.Unit, 0usize, id),
+            DataType.Erased(shape) => (77u8, Scalar.Unit, 0usize, shape),
+            DataType.Optional(CopyPayload.Erased(shape)) => (78u8, Scalar.Unit, 0usize, shape),
+            DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Erased(shape)), _) => (79u8, Scalar.Unit, 0usize, shape),
             DataType.RegionProduct(p, _) => (30u8, Scalar.Unit, p.module_index, p.index),
             DataType.Callable(c) => (31u8, Scalar.Unit, 0usize, c),
             DataType.ReadOptionalCell(p) => (32u8, Scalar.Unit, p.module_index, p.index),
@@ -182,6 +186,11 @@ extend ExtOp {
             49u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Callable(self.type_idx)), SliceBacking.Anonymous),
             66u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Array(ScalarArray(self.scalar, self.type_idx)))),
             76u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Array(ScalarArray(self.scalar, self.type_idx)))),
+            77u8 => DataType.Erased(self.type_idx),
+            78u8 => DataType.Optional(CopyPayload.Erased(self.type_idx)),
+            79u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Erased(self.type_idx)), SliceBacking.Anonymous),
+            80u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.OptionalErased(self.type_idx))),
+            81u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.OptionalErased(self.type_idx))),
             _ => DataType.Scalar(Scalar.Unit)
         }
     }
@@ -226,6 +235,7 @@ pub enum Operation {
     // Erased dispatch (port of bootstrap/lowering/erasure.cpp): erase a place to `any I` with a
     // constant method table, call table method `index` with the data pointer as receiver, and read a
     // direct parent's table for a superinterface upcast.
+    ErasedData(usize, mettle_types.ThinPointer), ErasedSize(usize), ErasedAlign(usize), ErasedDrop(usize),
     EraseView(mettle_types.ErasedTable, usize), ErasedCall(usize, usize, List<usize>), ErasedUpcast(usize, usize),
     Call(FunctionId, List<usize>), RawWitnessCall(FunctionId, usize, List<usize>), CaptureCall(FunctionId, List<usize>),
     CallVariadic(FunctionId, List<usize>, List<DataType>),
@@ -400,6 +410,9 @@ pub fn verify(take program: Program): VerifiedProgram throws InvalidIr {
 pub fn verify_collecting(take program: Program, mut issues: List<InvalidIr>): VerifiedProgram throws InvalidIr {
     let failed = capture verification.check_program(program, mut issues)
     // METTLE_SKIP_VERIFY=1 lets `--emit ir` dump an invalid program for debugging (tests/native-gaps/run.sh).
-    if failed.is_failure() && std.env.var_os(std.ffi.os_str_from_text("METTLE_SKIP_VERIFY")).is_none() { throw issues[0usize] }
+    if let failure(issue) = failed, std.env.var_os(std.ffi.os_str_from_text("METTLE_SKIP_VERIFY")).is_none() {
+        if issues.is_empty() { issues.push(issue) }
+        throw issues[0usize]
+    }
     VerifiedProgram(take program)
 }

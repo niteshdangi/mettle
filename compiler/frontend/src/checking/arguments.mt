@@ -330,7 +330,7 @@ internal fn place_argument<region r>(read context: Context<region r>, mut body: 
         let _ = body.mutable_arguments.insert(id.index, MutArgument.StaticScalar(index, scalar))
         return actual
     }
-    if projecting, let present(ValueType.ReadProduct(_)) = actual {
+    if projecting, let present(ValueType.ReadProduct(_) | ValueType.Erased(_)) = actual {
         record_read_wrappers(mut body, parsed, id, operand, actual)
         return actual
     }
@@ -355,7 +355,7 @@ fn generic_direct_read(value: ValueType?): bool {
     let present(actual) = value else { return false }
     actual.is_text() || actual.slice().is_present() || actual.receiver_borrow_operand().is_present() ||
         match actual {
-            ValueType.ByteSlicePointer(_) | ValueType.ReadByteProduct(_) | ValueType.Optional(_) | ValueType.Pointer(_) => true,
+            ValueType.ByteSlicePointer(_) | ValueType.ReadByteProduct(_) | ValueType.Optional(_) | ValueType.Pointer(_) | ValueType.Erased(_) => true,
             _ => false
         }
 }

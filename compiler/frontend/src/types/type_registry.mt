@@ -754,7 +754,7 @@ pub fn pointee_type(read sources: List<SourceModule>, read declarations: List<De
             let view = registry.store.view_type(text, ParameterMode.Read)
             present(optional_of(mut registry, view))
         },
-        Pointee.OptionalCallable(_) => none
+        Pointee.OptionalCallable(_) | Pointee.OptionalErased(_) => none
     }
 }
 
@@ -795,7 +795,15 @@ pub fn identity_type(read sources: List<SourceModule>, read declarations: List<D
             let mode = match access { PointerAccess.Read => ParameterMode.Read, PointerAccess.Mut => ParameterMode.Mut }
             present(registry.store.pointer_type(payload, mode))
         },
-        TypeIdentity.Erased | TypeIdentity.ErasedView(_) => none
+        TypeIdentity.ErasedView(shape) => {
+            if declarations.is_empty() || shape >= declarations[0usize].erased_interfaces.len() { return none }
+            let (owner, index) = declarations[0usize].erased_interfaces[shape]
+            let present(number) = registry.interface_numbers.get((owner, index)) else { return none }
+            let written_name = declarations[owner].interfaces.declaration_name(index)
+            let descriptor = ErasedType.new(canonical_name(sources, owner, written_name.as_slice()), *number)
+            present(registry.store.erased_type(take descriptor))
+        },
+        TypeIdentity.Erased => none
     }
 }
 

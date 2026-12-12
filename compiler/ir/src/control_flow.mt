@@ -314,7 +314,11 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                 throw InvalidIr(Violation.Operand, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
-            try verify_edge_fields(function, values, live, yes, block.span, [DataType.ReadProductPlace(payload)], true, true)
+            let cell_ty = if yes.block < function.blocks.len() && !function.blocks[yes.block].parameters.is_empty() &&
+                function.blocks[yes.block].parameters[0usize].is(DataType.ProductPlace(payload)) {
+                DataType.ProductPlace(payload)
+            } else { DataType.ReadProductPlace(payload) }
+            try verify_edge_fields(function, values, live, yes, block.span, [cell_ty], true, true)
             try verify_edge(function, values, live, no, block.span)
         },
         Terminator.Jump(edge) => { try verify_edge(function, values, live, edge, block.span) },

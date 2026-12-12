@@ -823,10 +823,14 @@ internal fn signature_type(read sources: List<SourceModule>, read declarations: 
                     else { DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(id)) },
                 DataType.Scalar(s) => DataType.Optional(mettle_types.CopyPayload.Scalar(s)),
                 DataType.BorrowedText | DataType.StaticText | DataType.NamedText(_) => DataType.Optional(mettle_types.CopyPayload.Text),
+                DataType.Erased(shape) => DataType.Optional(mettle_types.CopyPayload.Erased(shape)),
                 _ => DataType.ByteSlicePointer(PointerAccess.Read)
             }
         }
         if syntax.kind.is(NodeKind.TypeErased) {
+            if let present(shape) = erased_view(declarations, source.syntax, module_index, syntax) {
+                return DataType.Optional(mettle_types.CopyPayload.Erased(shape))
+            }
             return DataType.ByteSlicePointer(PointerAccess.Read)
         }
         if syntax.kind.is(NodeKind.TypeOptional) || syntax.kind.is(NodeKind.TypeOutcome) { throw unsupported(annotation.span) }

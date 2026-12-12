@@ -285,6 +285,10 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
         let pointer = match value {
             ValueType.Pointer(pointer) => pointer,
             ValueType.DoublePointer(access, _) => mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize)),
+            ValueType.ErasedPointer(access, _) => {
+                if !casts { throw unsupported(path.span) }
+                mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
+            },
             ValueType.ByteSlicePointer(access) => {
                 if !casts && !adds { throw unsupported(path.span) }
                 mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
@@ -472,7 +476,9 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         let p_id = child(parsed, arguments, 0u32)
         let pv = try expression(context, mut body, p_id, reachable, false, false, none, false, false, true)
         if let present(pa) = pv {
-            let _ = try pointer_pointee(pa, true, node(parsed, p_id).span)
+            if !(if let ValueType.ErasedPointer(PointerAccess.Mut, _) = pa { true } else { false }) {
+                let _ = try pointer_pointee(pa, true, node(parsed, p_id).span)
+            }
         }
         let res = if pv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
         body.record(id, Fact(res, present(Binding.Ext(19u8, 0u8, p_id, NodeId(0u32), NodeId(0u32))), none))
@@ -618,7 +624,7 @@ internal fn byte_pointer_intrinsic<region r>(read context: Context<region r>, mu
             spelling != b"forget" && spelling != b"drop" && spelling != b"from_raw_parts" &&
             spelling != b"from_raw_parts_mut" && spelling != b"assert_unchecked" &&
             spelling != b"unreachable_unchecked" && spelling != b"transmute_copy" &&
-            spelling != b"data" { return false }
+            spelling != b"data" && spelling != b"fence" && spelling != b"new" { return false }
     } else if !callee.kind.is(NodeKind.Name) ||
         (spelling != b"min" && spelling != b"max" && spelling != b"slice_ptr" && spelling != b"slice_ptr_mut") {
         return false
@@ -636,6 +642,54 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
     let from_mut = callee.kind.is(NodeKind.Field) && (try intrinsic_path(context, body, path, b"from_mut", scope, b"ptr"))
     let mem_replace = callee.kind.is(NodeKind.Field) && (try intrinsic_path(context, body, path, b"replace", scope, b"mem"))
     let transmute = callee.kind.is(NodeKind.GenericApply) && (try intrinsic_path(context, body, path, b"transmute", scope, b"mem"))
+    if callee.kind.is(NodeKind.Field), let present(_) = take try atomic_path(context, path, b"fence") {
+        if arguments.children.end - arguments.children.begin != 1u32 {
+            throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+        }
+        let order_id = child(parsed, arguments, 0u32)
+        let order_val = try expression(context, mut body, order_id, reachable, false, false, present(ValueType.AtomicOrdering))
+        try require_type(mut body, order_val, ValueType.AtomicOrdering, node(parsed, order_id).span)
+        if let present(of) = checked_fact(body, ungroup(parsed, order_id)),
+            let present(Binding.AtomicOrder(mettle_types.AtomicOrdering.Relaxed)) = of.binding {
+            throw CheckError(CheckPhase.Type, node(parsed, order_id).span, "invalid ordering for atomic fence")
+        }
+        let res = if order_val.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+        body.record(id, Fact(res, present(Binding.Ext(54u8, 0u8, order_id, NodeId(0u32), NodeId(0u32))), none))
+        return true
+    }
+    if callee.kind.is(NodeKind.Field) {
+        let member_node = node(parsed, child(parsed, path, 1u32))
+        if (try name(bytes, parsed, member_node)).as_slice() == b"new" {
+            let owner = node(parsed, child(parsed, path, 0u32))
+            if owner.kind.is(NodeKind.Field) {
+                let kind_word = try name(bytes, parsed, node(parsed, child(parsed, owner, 1u32)))
+                let kw = kind_word.as_slice()
+                let atomic_sc: Scalar? = if kw == b"AtomicBool" { present(Scalar.Bool) }
+                    else if kw == b"AtomicU8" { present(Scalar.U8) }
+                    else if kw == b"AtomicI8" { present(Scalar.I8) }
+                    else if kw == b"AtomicU16" { present(Scalar.U16) }
+                    else if kw == b"AtomicI16" { present(Scalar.I16) }
+                    else if kw == b"AtomicU32" { present(Scalar.U32) }
+                    else if kw == b"AtomicI32" { present(Scalar.I32) }
+                    else if kw == b"AtomicU64" { present(Scalar.U64) }
+                    else if kw == b"AtomicI64" { present(Scalar.I64) }
+                    else if kw == b"AtomicUsize" { present(Scalar.Usize) }
+                    else if kw == b"AtomicIsize" { present(Scalar.Isize) }
+                    else { none }
+                if let present(sc) = atomic_sc, (try atomic_path(context, owner, kind_word.as_slice())).is_present() {
+                    if arguments.children.end - arguments.children.begin != 1u32 {
+                        throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+                    }
+                    let val_id = child(parsed, arguments, 0u32)
+                    let val = try expression(context, mut body, val_id, reachable, false, false, present(ValueType.Concrete(sc)))
+                    try require_type(mut body, val, ValueType.Concrete(sc), node(parsed, val_id).span)
+                    let res = if val.is_present() { present(ValueType.Concrete(sc)) } else { none }
+                    body.record(id, Fact(res, present(Binding.Ext(54u8, 1u8, val_id, NodeId(0u32), NodeId(0u32))), none))
+                    return true
+                }
+            }
+        }
+    }
     if callee.kind.is(NodeKind.Field) && (try intrinsic_path(context, body, path, b"unreachable_unchecked", scope, b"hint")) {
         if !body.unsafe_context {
             throw CheckError(CheckPhase.Unsafe, path.span, "operation requires an unsafe block or unsafe function")

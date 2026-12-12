@@ -284,6 +284,7 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
                                 GenericArgument.Optional(pt) => TypeIdentity.Optional(pt),
                                 GenericArgument.Slice(pt) => TypeIdentity.Slice(pt),
                                 GenericArgument.Pointer(acc, pt) => TypeIdentity.Pointer(acc, pt),
+                                GenericArgument.Erased(shape) => TypeIdentity.ErasedView(shape),
                                 GenericArgument.Text => TypeIdentity.Text,
                                 _ => TypeIdentity.Named(Pointee.Scalar(Scalar.U8))
                             })

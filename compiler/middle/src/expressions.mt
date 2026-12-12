@@ -1153,7 +1153,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             if let present(Binding.IndirectCall(_)) = fact.binding {
                 builder.work.push(Work.Evaluate(child(parsed, item, 0usize)))
             }
-            if let present(Binding.ErasedCall(_, _, _)) = fact.binding {
+            if let present(Binding.ErasedCall(_, _, _)) = fact.binding, !callee.kind.is(NodeKind.Projection) {
                 builder.work.push(Work.Evaluate(child(parsed, callee, 0usize)))
             }
             if let present(borrowed) = method_receiver {

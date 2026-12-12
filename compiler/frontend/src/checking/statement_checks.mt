@@ -734,6 +734,19 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                     }
                 }
                 let pv = try expression(context, mut body, ptr_id, reachable, false, false, none, false, false, true)
+                // Keep a mutable scalar result as a place for the store. Ordinary
+                // value contexts load it immediately after the call.
+                let call_id = ungroup(parsed, ptr_id)
+                if let present(fact) = checked_fact(body, call_id),
+                    let present(Binding.Function(fn_id) | Binding.ValueReceiverCall(fn_id)) = fact.binding {
+                    let result = context.declarations[fn_id.module_index].functions[fn_id.index].result
+                    if let DataType.ReadScalarPlace(_) = result {
+                        throw CheckError(CheckPhase.Ownership, u_op, "cannot write through a read view")
+                    }
+                    if let DataType.ScalarPlace(scalar) = result {
+                        body.record(call_id, Fact(present(ValueType.ScalarView(scalar, true)), fact.binding, none))
+                    }
+                }
                 let is_raw_ptr = if let present(ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_)) = pv { true } else { false }
                 if is_raw_ptr && !body.unsafe_context {
                     throw CheckError(CheckPhase.Unsafe, u_op, "operation requires an unsafe block or unsafe function")

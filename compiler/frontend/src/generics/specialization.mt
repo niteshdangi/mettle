@@ -196,6 +196,7 @@ fn generic_value_argument(argument: GenericArgument): DataType? {
             _ => none
         },
         GenericArgument.Pointer(acc, pt) => present(DataType.Pointer(mettle_types.ThinPointer(acc, pt))),
+        GenericArgument.Erased(shape) => present(DataType.Erased(shape)),
         GenericArgument.Text => present(DataType.BorrowedText),
         GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(DataType.BorrowedBytes),
         GenericArgument.Slice(pt) => if let present(se) = SliceElement.from_pointee(pt) {
@@ -216,12 +217,13 @@ fn outcome_success_identity(payload: EffectPayload, span: Span): GenericArgument
         EffectPayload.OptionalEnumeration(id) => GenericArgument.Optional(Pointee.Enumeration(id)),
         EffectPayload.Text => GenericArgument.Text,
         EffectPayload.BorrowedBytes => GenericArgument.Slice(Pointee.Scalar(Scalar.U8)),
-        EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.ByteSlicePointer(_) => throw unsupported(span)
+        EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.ByteSlicePointer(_) | EffectPayload.Erased(_) | EffectPayload.OptionalErased(_) => throw unsupported(span)
     }
 }
 
 fn readonly_generic_type(argument: GenericArgument, read layouts: List<List<ProductState>>): DataType? {
     match argument {
+        GenericArgument.Erased(shape) => present(DataType.Erased(shape)),
         GenericArgument.Text => present(DataType.BorrowedText),
         GenericArgument.Slice(pointee) => {
             let present(element) = SliceElement.from_pointee(pointee) else { return none }
@@ -253,6 +255,7 @@ fn mutable_generic_type(argument: GenericArgument, read layouts: List<List<Produ
 }
 
 fn readonly_generic_identity(mut body: Body, value: ValueType): GenericArgument? {
+    if let ValueType.Erased(shape) = value { return present(GenericArgument.Erased(shape)) }
     if value.is_text() { return present(GenericArgument.Text) }
     if let present((element, backing)) = value.slice() {
         if let SliceBacking.Temporary(_) = backing { return none }
@@ -272,7 +275,7 @@ fn readonly_generic_identity(mut body: Body, value: ValueType): GenericArgument?
             mettle_types.CopyPayload.Scalar(s) => present(GenericArgument.Optional(Pointee.Scalar(s))),
             mettle_types.CopyPayload.Product(p) | mettle_types.CopyPayload.ReadProduct(p) => present(GenericArgument.Optional(Pointee.Product(p))),
             mettle_types.CopyPayload.Enumeration(e) | mettle_types.CopyPayload.ReadEnumeration(e) => present(GenericArgument.Optional(Pointee.Enumeration(e))),
-            mettle_types.CopyPayload.Text | mettle_types.CopyPayload.Callable(_) => none
+            mettle_types.CopyPayload.Text | mettle_types.CopyPayload.Callable(_) | mettle_types.CopyPayload.Erased(_) => none
         },
         ValueType.Pointer(pt) => present(GenericArgument.Pointer(pt.access, pt.pointee)),
         ValueType.ByteSlicePointer(_) => present(GenericArgument.Slice(Pointee.Scalar(Scalar.U8))),
@@ -313,6 +316,7 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
                 TypeIdentity.Optional(pt) => GenericArgument.Optional(pt),
                 TypeIdentity.Slice(pt) => GenericArgument.Slice(pt),
                 TypeIdentity.Pointer(acc, pt) => GenericArgument.Pointer(acc, pt),
+                TypeIdentity.ErasedView(shape) => GenericArgument.Erased(shape),
                 TypeIdentity.Text => GenericArgument.Text,
                 _ => GenericArgument.Named(Pointee.Scalar(Scalar.U8))
             }
@@ -350,6 +354,7 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
                                             GenericArgument.Optional(pt) => TypeIdentity.Optional(pt),
                                             GenericArgument.Slice(pt) => TypeIdentity.Slice(pt),
                                             GenericArgument.Pointer(acc, pt) => TypeIdentity.Pointer(acc, pt),
+                                            GenericArgument.Erased(shape) => TypeIdentity.ErasedView(shape),
                                             GenericArgument.Text => TypeIdentity.Text,
                                             _ => TypeIdentity.Named(Pointee.Scalar(Scalar.U8))
                                         })
@@ -410,7 +415,7 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
                 }
                 return GenericArgument.Optional(pointee)
             },
-            GenericArgument.Slice(_) | GenericArgument.Text => {
+            GenericArgument.Erased(_) | GenericArgument.Slice(_) | GenericArgument.Text => {
                 throw CheckError(CheckPhase.Type, inner.span, "Optional payload requires a sized type")
             },
             _ => { throw unsupported(inner.span) }
@@ -473,6 +478,7 @@ internal fn static_argument<region r>(read context: Context<region r>, value: Ge
         GenericArgument.Named(value) => pending.push(take value),
         GenericArgument.Optional(value) => pending.push(take value),
         GenericArgument.Slice(value) => pending.push(take value),
+        GenericArgument.Erased(_) => { return false },
         GenericArgument.Text | GenericArgument.DirectCallback(_) | GenericArgument.Pointer(_, _) | GenericArgument.Constant(_, _) => { return true }
     }
     var seen = Set<(usize, usize, usize)>()
@@ -826,6 +832,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                     _ => GenericArgument.Named(Pointee.Scalar(Scalar.Unit))
                 },
                 DataType.Pointer(pt) => GenericArgument.Pointer(pt.access, pt.pointee),
+                DataType.Erased(shape) => GenericArgument.Erased(shape),
                 DataType.StaticText | DataType.BorrowedText | DataType.NamedText(_) => GenericArgument.Text,
                 DataType.BorrowedBytes | DataType.StaticBytes => GenericArgument.Slice(Pointee.Scalar(Scalar.U8)),
                 _ => { throw unsupported(span) }
@@ -931,6 +938,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                     TypeIdentity.Optional(pointee) => GenericArgument.Optional(pointee),
                     TypeIdentity.Slice(pointee) => GenericArgument.Slice(pointee),
                     TypeIdentity.Pointer(access, pointee) => GenericArgument.Pointer(access, pointee),
+                    TypeIdentity.ErasedView(shape) => GenericArgument.Erased(shape),
                     TypeIdentity.Text => GenericArgument.Text,
                     _ => { throw unsupported(span) }
                 }
@@ -1012,6 +1020,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                             TypeIdentity.Optional(pt) => GenericArgument.Optional(pt),
                             TypeIdentity.Slice(pt) => GenericArgument.Slice(pt),
                             TypeIdentity.Pointer(acc, pt) => GenericArgument.Pointer(acc, pt),
+                            TypeIdentity.ErasedView(shape) => GenericArgument.Erased(shape),
                             TypeIdentity.Text => GenericArgument.Text,
                             _ => GenericArgument.Named(Pointee.Scalar(Scalar.U8))
                         }
@@ -1152,6 +1161,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                         _ => { throw unsupported(span) }
                     },
                     ValueType.Pointer(pt) => GenericArgument.Pointer(pt.access, pt.pointee),
+                    ValueType.Erased(shape) => GenericArgument.Erased(shape),
                     ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) => GenericArgument.Text,
                     ValueType.TrackedSlice(se, _) => match se {
                         SliceElement.Byte => GenericArgument.Slice(Pointee.Scalar(Scalar.U8)),
@@ -1325,6 +1335,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                         TypeIdentity.Optional(pt) => GenericArgument.Optional(pt),
                         TypeIdentity.Slice(pt) => GenericArgument.Slice(pt),
                         TypeIdentity.Pointer(acc, pt) => GenericArgument.Pointer(acc, pt),
+                        TypeIdentity.ErasedView(shape) => GenericArgument.Erased(shape),
                         TypeIdentity.Text => GenericArgument.Text,
                         _ => GenericArgument.Named(Pointee.Scalar(Scalar.U8))
                     }
@@ -1768,6 +1779,7 @@ internal fn intern_specialization(take request: Specialization, read sources: Li
                                 TypeIdentity.Optional(pt) => GenericArgument.Optional(pt).key(),
                                 TypeIdentity.Slice(pt) => GenericArgument.Slice(pt).key(),
                                 TypeIdentity.Pointer(acc, pt) => GenericArgument.Pointer(acc, pt).key(),
+                                TypeIdentity.ErasedView(shape) => GenericArgument.Erased(shape).key(),
                                 TypeIdentity.Text => GenericArgument.Text.key(),
                                 _ => (0usize, 0usize, 0usize)
                             }

@@ -2,7 +2,7 @@ import alloc.string.{ String, new }
 import mettle_foundation.Span
 import mettle_ir.{ Arithmetic, Bitwise, Block, Comparison, ExtOp, Function, FunctionId, Operation, Program, Shift, enumeration, product }
 import mettle_types.{ DataType, EnumId, ProductId, Scalar, ScalarArray }
-import super.{ CallerArguments, EmitError, OverflowChecks, Value, append_arithmetic, append_array_copy, append_assembly, append_assembly_type, append_compare, append_data_type, append_enum_type, append_format, append_guard, append_hex_u64, append_variant_type, append_identity_symbol, append_operands, append_product_to_fat_ptr, append_product_type, append_result_type, append_shift, append_value, array_byte_size, check_product_to_fat_ptr, is_llvm_fat_ptr_slot, is_llvm_fat_ptr_type, is_llvm_ptr_slot, is_llvm_ptr_type, llvm_float_name, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_field_type, product_to_fat_ptr_kind, require_product_field_type, returns_construction, slot_data_type, slot_is_i32, storage_type, underlying_place_value, value_at }
+import super.{ CallerArguments, EmitError, OverflowChecks, Value, append_arithmetic, append_array_copy, append_assembly, append_assembly_type, append_compare, append_data_type, append_enum_type, append_format, append_guard, append_hex_u64, append_variant_type, append_identity_symbol, append_operands, append_product_to_fat_ptr, append_product_type, append_result_type, append_shift, append_value, array_byte_size, atomic_scalar_bits, check_product_to_fat_ptr, is_llvm_fat_ptr_slot, is_llvm_fat_ptr_type, is_llvm_ptr_slot, is_llvm_ptr_type, llvm_float_name, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_field_type, product_to_fat_ptr_kind, require_product_field_type, returns_construction, slot_data_type, slot_is_i32, storage_type, underlying_place_value, value_at }
 import super.calls.{ append_array_stores, append_call, append_erased_call, append_indirect_call }
 import super.cleanup.{ append_drop_address, append_root_drop }
 
@@ -37,6 +37,44 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
         out.push_str("  call void @llvm.va_end.p0(ptr ")
         append_value(mut out, value_at(block, block_id, base, op.a))
         out.push_str(")\n")
+        return
+    }
+    if k == 54u8 {
+        out.push_str("  call void @mettle.atomic.fence(i32 ")
+        append_value(mut out, value_at(block, block_id, base, op.a))
+        out.push_str(")\n")
+        return
+    }
+    if k == 55u8 {
+        let bits = atomic_scalar_bits(op.scalar)
+        let is_bool = op.scalar.is(Scalar.Bool)
+        if is_bool {
+            append_format(mut out, f"  %a{index}.z = zext i1 ")
+            append_value(mut out, value_at(block, block_id, base, op.b))
+            out.push_str(" to i8\n")
+        }
+        if op.flags == 1u8 {
+            append_format(mut out, f"  call void @mettle.atomic.store.i{bits}(ptr ")
+            append_value(mut out, value_at(block, block_id, base, op.a))
+            append_format(mut out, f", i{bits} ")
+            if is_bool { append_format(mut out, f"%a{index}.z") } else { append_value(mut out, value_at(block, block_id, base, op.b)) }
+            out.push_str(", i32 ")
+            append_value(mut out, value_at(block, block_id, base, op.c))
+            out.push_str(")\n")
+        } else {
+            let rmw_name = if op.flags == 2u8 { "add" } else if op.flags == 3u8 { "sub" } else { "xchg" }
+            if is_bool { append_format(mut out, f"  %a{index}.r = call i{bits} @mettle.atomic.rmw.{rmw_name}.i{bits}(ptr ") }
+            else { append_format(mut out, f"  %v{index} = call i{bits} @mettle.atomic.rmw.{rmw_name}.i{bits}(ptr ") }
+            append_value(mut out, value_at(block, block_id, base, op.a))
+            append_format(mut out, f", i{bits} ")
+            if is_bool { append_format(mut out, f"%a{index}.z") } else { append_value(mut out, value_at(block, block_id, base, op.b)) }
+            out.push_str(", i32 ")
+            append_value(mut out, value_at(block, block_id, base, op.c))
+            out.push_str(")\n")
+            if is_bool {
+                append_format(mut out, f"  %v{index} = trunc i8 %a{index}.r to i1\n")
+            }
+        }
         return
     }
     if k == 26u8 {
@@ -883,24 +921,80 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 append_format(mut out, f", ptr %root{source}, ptr %live{source})\n")
             },
             Operation.AtomicLoad(address, order) => {
-                append_format(mut out, f"  %v{index} = call ptr @mettle.atomic.load(ptr ")
-                append_value(mut out, value_at(block, block_id, base, address))
-                out.push_str(", i32 ")
-                append_value(mut out, value_at(block, block_id, base, order))
-                out.push_str(")\n")
+                match slot_data_type(program, signature, block, address) {
+                    DataType.ScalarPlace(sc) | DataType.ReadScalarPlace(sc) => {
+                        let bits = atomic_scalar_bits(sc)
+                        if sc.is(Scalar.Bool) {
+                            append_format(mut out, f"  %a{index}.r = call i8 @mettle.atomic.load.i8(ptr ")
+                        } else {
+                            append_format(mut out, f"  %v{index} = call i{bits} @mettle.atomic.load.i{bits}(ptr ")
+                        }
+                        append_value(mut out, value_at(block, block_id, base, address))
+                        out.push_str(", i32 ")
+                        append_value(mut out, value_at(block, block_id, base, order))
+                        out.push_str(")\n")
+                        if sc.is(Scalar.Bool) {
+                            append_format(mut out, f"  %v{index} = trunc i8 %a{index}.r to i1\n")
+                        }
+                    },
+                    _ => {
+                        append_format(mut out, f"  %v{index} = call ptr @mettle.atomic.load(ptr ")
+                        append_value(mut out, value_at(block, block_id, base, address))
+                        out.push_str(", i32 ")
+                        append_value(mut out, value_at(block, block_id, base, order))
+                        out.push_str(")\n")
+                    }
+                }
             },
             Operation.AtomicCompareExchange(address, expected, desired, success_order, failure_order) => {
-                append_format(mut out, f"  %v{index} = call {{ i1, ptr, ptr }} @mettle.atomic.compare_exchange(ptr ")
-                append_value(mut out, value_at(block, block_id, base, address))
-                out.push_str(", ptr ")
-                append_value(mut out, value_at(block, block_id, base, expected))
-                out.push_str(", ptr ")
-                append_value(mut out, value_at(block, block_id, base, desired))
-                out.push_str(", i32 ")
-                append_value(mut out, value_at(block, block_id, base, success_order))
-                out.push_str(", i32 ")
-                append_value(mut out, value_at(block, block_id, base, failure_order))
-                out.push_str(")\n")
+                match slot_data_type(program, signature, block, address) {
+                    DataType.ScalarPlace(sc) | DataType.ReadScalarPlace(sc) => {
+                        let bits = atomic_scalar_bits(sc)
+                        if sc.is(Scalar.Bool) {
+                            append_format(mut out, f"  %a{index}.e = zext i1 ")
+                            append_value(mut out, value_at(block, block_id, base, expected))
+                            append_format(mut out, f" to i8\n  %a{index}.d = zext i1 ")
+                            append_value(mut out, value_at(block, block_id, base, desired))
+                            append_format(mut out, f" to i8\n  %a{index}.r = call {{ i1, i8, i8 }} @mettle.atomic.cmpxchg.i8(ptr ")
+                            append_value(mut out, value_at(block, block_id, base, address))
+                            append_format(mut out, f", i8 %a{index}.e, i8 %a{index}.d, i32 ")
+                            append_value(mut out, value_at(block, block_id, base, success_order))
+                            out.push_str(", i32 ")
+                            append_value(mut out, value_at(block, block_id, base, failure_order))
+                            append_format(mut out, f")\n  %a{index}.t = extractvalue {{ i1, i8, i8 }} %a{index}.r, 0\n")
+                            append_format(mut out, f"  %a{index}.v8 = extractvalue {{ i1, i8, i8 }} %a{index}.r, 1\n")
+                            append_format(mut out, f"  %a{index}.v = trunc i8 %a{index}.v8 to i1\n")
+                            append_format(mut out, f"  %a{index}.o0 = insertvalue {{ i1, i1, i1 }} poison, i1 %a{index}.t, 0\n")
+                            append_format(mut out, f"  %a{index}.o1 = insertvalue {{ i1, i1, i1 }} %a{index}.o0, i1 %a{index}.v, 1\n")
+                            append_format(mut out, f"  %v{index} = insertvalue {{ i1, i1, i1 }} %a{index}.o1, i1 %a{index}.v, 2\n")
+                        } else {
+                            append_format(mut out, f"  %v{index} = call {{ i1, i{bits}, i{bits} }} @mettle.atomic.cmpxchg.i{bits}(ptr ")
+                            append_value(mut out, value_at(block, block_id, base, address))
+                            append_format(mut out, f", i{bits} ")
+                            append_value(mut out, value_at(block, block_id, base, expected))
+                            append_format(mut out, f", i{bits} ")
+                            append_value(mut out, value_at(block, block_id, base, desired))
+                            out.push_str(", i32 ")
+                            append_value(mut out, value_at(block, block_id, base, success_order))
+                            out.push_str(", i32 ")
+                            append_value(mut out, value_at(block, block_id, base, failure_order))
+                            out.push_str(")\n")
+                        }
+                    },
+                    _ => {
+                        append_format(mut out, f"  %v{index} = call {{ i1, ptr, ptr }} @mettle.atomic.compare_exchange(ptr ")
+                        append_value(mut out, value_at(block, block_id, base, address))
+                        out.push_str(", ptr ")
+                        append_value(mut out, value_at(block, block_id, base, expected))
+                        out.push_str(", ptr ")
+                        append_value(mut out, value_at(block, block_id, base, desired))
+                        out.push_str(", i32 ")
+                        append_value(mut out, value_at(block, block_id, base, success_order))
+                        out.push_str(", i32 ")
+                        append_value(mut out, value_at(block, block_id, base, failure_order))
+                        out.push_str(")\n")
+                    }
+                }
             },
             Operation.TypeIdentity(identity) => {
                 append_format(mut out, f"  %v{index} = ptrtoint ptr ")
@@ -1823,6 +1917,30 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                     out.push_str(", 0\n")
                 }
                 append_format(mut out, f"  %v{index} = insertvalue {{ ptr, ptr }} %erase.half.{index}, ptr @mettle.erased.{module_index}.{function_index}.{index}, 1\n")
+            },
+            Operation.ErasedData(subject, _) => {
+                append_format(mut out, f"  %v{index} = extractvalue {{ ptr, ptr }} ")
+                append_value(mut out, value_at(block, block_id, base, subject))
+                out.push_str(", 0\n")
+            },
+            Operation.ErasedSize(subject) | Operation.ErasedAlign(subject) | Operation.ErasedDrop(subject) => {
+                let DataType.Erased(shape) = slot_data_type(program, signature, block, subject) else { throw EmitError.InvalidIr(instruction.span) }
+                let offset = match read instruction.operation {
+                    Operation.ErasedSize(_) => 1usize,
+                    Operation.ErasedAlign(_) => 2usize,
+                    _ => 0usize
+                }
+                let slot = program.erased[shape].methods.len() + program.erased[shape].parents.len() + offset
+                append_format(mut out, f"  %meta.table.{index} = extractvalue {{ ptr, ptr }} ")
+                append_value(mut out, value_at(block, block_id, base, subject))
+                append_format(mut out, f", 1\n  %meta.slot.{index} = getelementptr ptr, ptr %meta.table.{index}, i64 {slot}\n")
+                if offset == 0usize {
+                    append_format(mut out, f"  %meta.drop.{index} = load ptr, ptr %meta.slot.{index}\n  %meta.data.{index} = extractvalue {{ ptr, ptr }} ")
+                    append_value(mut out, value_at(block, block_id, base, subject))
+                    append_format(mut out, f", 0\n  call void %meta.drop.{index}(ptr %meta.data.{index}, i32 0)\n")
+                } else {
+                    append_format(mut out, f"  %v{index} = load i64, ptr %meta.slot.{index}\n")
+                }
             },
             Operation.ErasedCall(subject, method, arguments) => {
                 let DataType.Erased(shape) = slot_data_type(program, signature, block, subject) else { throw EmitError.InvalidIr(instruction.span) }

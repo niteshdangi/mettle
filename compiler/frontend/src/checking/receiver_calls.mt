@@ -159,8 +159,10 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
     let view_measure = !body.required_constant && (spelling == b"len" || empty)
     let integer_bytes = !body.required_constant && spelling == b"to_be_bytes"
     let is_local_receiver = try field_value_base(context, body, receiver_node)
-    let atomic_method = spelling == b"load" || spelling == b"compare_exchange"
-    let static_receiver = if !is_local_receiver && atomic_method && receiver_node.kind.is(NodeKind.Name) {
+    let atomic_method = spelling == b"load" || spelling == b"store" || spelling == b"swap" ||
+        spelling == b"fetch_add" || spelling == b"fetch_sub" ||
+        spelling == b"compare_exchange" || spelling == b"compare_exchange_weak"
+    let static_receiver = if !is_local_receiver && (spelling == b"load" || spelling == b"compare_exchange") && receiver_node.kind.is(NodeKind.Name) {
         if let present(constant) = try constant_target(context, context.owner.module_index,
             try name(bytes, parsed, receiver_node), receiver_node.span),
             let ConstantType.StaticAtomic(_, _) = context.constants[constant].ty { true } else { false }
@@ -239,6 +241,9 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                 found.scalar
             }
             else { try expression(context, mut body, receiver_id, reachable, false, false, none, false, false, true) }
+        if !body.required_constant && placed.is_none(), let present(ValueType.Erased(shape)) = input {
+            return ReceiverCall.Checked(try erased_call(context, mut body, id, receiver_id, member, arguments, reachable, shape, true))
+        }
         if let present(ValueType.VaList) = input {
             let arg_count = arguments.children.end - arguments.children.begin
             if let present(place) = placed.as_view() {
@@ -394,7 +399,7 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
     let bytes = context.source.bytes.as_slice()
     let spelling = read bytes[member_span.begin as usize..member_span.end as usize]
     if let present(ValueType.AtomicPlace(pointee)) = input {
-        if !atomic_method { throw unsupported(member_span) }
+        if spelling != b"load" && spelling != b"compare_exchange" { throw unsupported(member_span) }
         if let present(LoanMode.Exclusive) = explicit {
             throw CheckError(CheckPhase.Ownership, receiver_span, "atomic storage requires shared access")
         }
@@ -428,6 +433,73 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
         let binding = if exchange { Binding.AtomicCompareExchange(operand) } else { Binding.AtomicLoad(operand) }
         body.record(id, Fact(result, present(binding), none))
         return present(ReceiverCall.Checked(result))
+    }
+    if atomic_method, let present(ValueType.Concrete(sc)) = input, (sc.is(Scalar.Bool) || sc.integer_width() != 0u32) {
+        let arg_count = arguments.children.end - arguments.children.begin
+        let operand = ungroup(parsed, receiver_id)
+        if spelling == b"load" {
+            if arg_count != 1u32 {
+                throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+            }
+            let order_id = child(parsed, arguments, 0u32)
+            let order_val = try expression(context, mut body, order_id, reachable, false, false, present(ValueType.AtomicOrdering))
+            try require_type(mut body, order_val, ValueType.AtomicOrdering, node(parsed, order_id).span)
+            if let present(of) = checked_fact(body, ungroup(parsed, order_id)),
+                let present(Binding.AtomicOrder(mettle_types.AtomicOrdering.Release | mettle_types.AtomicOrdering.AcqRel)) = of.binding {
+                throw CheckError(CheckPhase.Type, node(parsed, order_id).span, "invalid ordering for atomic load")
+            }
+            let result = if order_val.is_present() { present(ValueType.Concrete(sc)) } else { none }
+            body.record(id, Fact(result, present(Binding.Ext(55u8, 0u8, operand, order_id, NodeId(0u32))), none))
+            return present(ReceiverCall.Checked(result))
+        }
+        if spelling == b"store" || spelling == b"fetch_add" || spelling == b"fetch_sub" || spelling == b"swap" {
+            if arg_count != 2u32 {
+                throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+            }
+            let val_id = child(parsed, arguments, 0u32)
+            let order_id = child(parsed, arguments, 1u32)
+            let val_actual = try expression(context, mut body, val_id, reachable, false, false, present(ValueType.Concrete(sc)))
+            try require_type(mut body, val_actual, ValueType.Concrete(sc), node(parsed, val_id).span)
+            let order_val = try expression(context, mut body, order_id, reachable && val_actual.is_present(), false, false, present(ValueType.AtomicOrdering))
+            try require_type(mut body, order_val, ValueType.AtomicOrdering, node(parsed, order_id).span)
+            if spelling == b"store", let present(of) = checked_fact(body, ungroup(parsed, order_id)),
+                let present(Binding.AtomicOrder(mettle_types.AtomicOrdering.Acquire | mettle_types.AtomicOrdering.AcqRel)) = of.binding {
+                throw CheckError(CheckPhase.Type, node(parsed, order_id).span, "invalid ordering for atomic store")
+            }
+            let op_flag: u8 = if spelling == b"store" { 1u8 }
+                else if spelling == b"fetch_add" { 2u8 }
+                else if spelling == b"fetch_sub" { 3u8 }
+                else { 4u8 }
+            let result = if val_actual.is_present() && order_val.is_present() {
+                present(ValueType.Concrete(if op_flag == 1u8 { Scalar.Unit } else { sc }))
+            } else { none }
+            body.record(id, Fact(result, present(Binding.Ext(55u8, op_flag, operand, val_id, order_id)), none))
+            return present(ReceiverCall.Checked(result))
+        }
+        if spelling == b"compare_exchange" || spelling == b"compare_exchange_weak" {
+            if arg_count != 4u32 {
+                throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+            }
+            var completes = true
+            for index in 0u32..4u32 {
+                let arg_id = child(parsed, arguments, index)
+                let arg_span = node(parsed, arg_id).span
+                let expected = if index < 2u32 { ValueType.Concrete(sc) } else { ValueType.AtomicOrdering }
+                let actual = try expression(context, mut body, arg_id, reachable && completes, false, false, present(expected))
+                try require_type(mut body, actual, expected, arg_span)
+                if index == 3u32, let present(of) = checked_fact(body, ungroup(parsed, arg_id)),
+                    let present(Binding.AtomicOrder(mettle_types.AtomicOrdering.Release | mettle_types.AtomicOrdering.AcqRel)) = of.binding {
+                    throw CheckError(CheckPhase.Type, arg_span, "invalid failure ordering for compare-exchange")
+                }
+                completes = completes && actual.is_present()
+            }
+            let result = if completes {
+                let payload = EffectPayload.Scalar(sc)
+                present(ValueType.Outcome(OutcomeType(payload, payload)))
+            } else { none }
+            body.record(id, Fact(result, present(Binding.Ext(55u8, 5u8, operand, NodeId(0u32), NodeId(0u32))), none))
+            return present(ReceiverCall.Checked(result))
+        }
     }
     if let present(ValueType.Optional(payload)) = input {
         if arguments.children.begin == arguments.children.end {
@@ -1384,7 +1456,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                         mettle_types.CopyPayload.Scalar(s) => present(GenericArgument.Optional(Pointee.Scalar(s))),
                         mettle_types.CopyPayload.Product(p) | mettle_types.CopyPayload.ReadProduct(p) => present(GenericArgument.Optional(Pointee.Product(p))),
                         mettle_types.CopyPayload.Enumeration(e) | mettle_types.CopyPayload.ReadEnumeration(e) => present(GenericArgument.Optional(Pointee.Enumeration(e))),
-                        mettle_types.CopyPayload.Text | mettle_types.CopyPayload.Callable(_) => none
+                        mettle_types.CopyPayload.Text | mettle_types.CopyPayload.Callable(_) | mettle_types.CopyPayload.Erased(_) => none
                     },
                     SliceElement.Text => none
                 }

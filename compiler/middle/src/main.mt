@@ -1316,7 +1316,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 let owner_pair: (ProductId, ProductId)? = erasure.owner
                 if let present(pair) = owner_pair, let present(table) = erasure.table.as_view() {
                     try unsize_owner(mut builder, checked, value, pair.0, pair.1, table, at)
-                } else                 if let present(table) = erasure.table.as_view() {
+                } else if let present(table) = erasure.table.as_view() {
                     let shape = table.shape
                     builder.emit_value(Operation.EraseView(table.duplicate(), value.slot), DataType.Erased(shape), at)
                 } else {
@@ -2210,4 +2210,5 @@ fn unsize_owner(mut builder: Builder, read checked: List<CheckedModule>, value: 
     builder.emit_value(Operation.Ext(ExtOp.make(24u8, DataType.Scalar(Scalar.Unit), moved.slot)), DataType.Scalar(Scalar.Unit), at)
     let _ = try builder.pop_value(at)
     builder.values.push(rebuilt)
+    try builder.protect(DataType.Product(target), at)
 }

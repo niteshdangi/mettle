@@ -39,7 +39,15 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
     let (positive, negative) = match input.value_type {
         DataType.Outcome(outcome) => (outcome.ok.value_type(), present(outcome.err.value_type())),
         DataType.Optional(payload) => (payload.value_type(), none),
-        DataType.RawOptionalCell(payload) => (DataType.ReadProductPlace(payload), none),
+        DataType.RawOptionalCell(payload) => {
+            var scrut = child(parsed, item, 0usize)
+            while parsed.nodes[scrut.index as usize].kind.is(NodeKind.Group) {
+                scrut = child(parsed, parsed.nodes[scrut.index as usize], 0usize)
+            }
+            let mut_cell = if let present(sf) = expressions.expression(scrut),
+                let present(CopyPayload.Product(_)) = sf.optional { true } else { false }
+            (if mut_cell { DataType.ProductPlace(payload) } else { DataType.ReadProductPlace(payload) }, none)
+        },
         DataType.ByteSlicePointer(_) => (DataType.BorrowedBytes, none),
         _ => throw LoweringError.Inconsistent(item.span)
     }

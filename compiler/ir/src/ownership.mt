@@ -45,9 +45,9 @@ pub parent fn product_holds_region_borrow(read program: Program, id: ProductId):
 fn is_borrowed_view(ty: DataType): bool {
     match ty {
         DataType.StaticBytes | DataType.StaticText => false,
-        DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) | DataType.Optional(CopyPayload.Text) => true,
+        DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) | DataType.Optional(CopyPayload.Text) | DataType.Optional(CopyPayload.Erased(_)) => true,
         DataType.Optional(_) => false,
-        DataType.RawOptionalCell(_) | DataType.ReadOptionalCell(_) | DataType.ByteSlicePointer(_) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) => true,
+        DataType.Erased(_) | DataType.RawOptionalCell(_) | DataType.ReadOptionalCell(_) | DataType.ByteSlicePointer(_) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) => true,
         _ => ty.is_read_place() || ty.stored_type().is_present() || ty.is_receiver_borrow() || ty.is_byte_view() || ty.is_text() || ty.slice().is_present()
     }
 }
@@ -240,6 +240,13 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                 Operation.EraseView(_, place) => {
                     try verify_owned_alias(aliases, state, generations, place, span)
                     origin = aliases[place]
+                },
+                Operation.ErasedData(subject, _) => {
+                    try verify_owned_alias(aliases, state, generations, subject, span)
+                    origin = aliases[subject]
+                },
+                Operation.ErasedSize(subject) | Operation.ErasedAlign(subject) | Operation.ErasedDrop(subject) => {
+                    try verify_owned_alias(aliases, state, generations, subject, span)
                 },
                 Operation.ErasedUpcast(subject, _) => { origin = aliases[subject] },
                 Operation.ErasedCall(subject, _, arguments) => {

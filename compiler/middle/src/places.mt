@@ -169,6 +169,24 @@ pub parent fn storage_place(mut builder: Builder, read source: SourceFile, read 
                 }
                 break try parameter_value(mut builder, expressions, signature, index, item.span)
             },
+            present(Binding.Ext(26u8 | 5u8, _, ptr_id, _, _)) => {
+                let ptr_place = try storage_place(mut builder, source, parsed, checked, expressions, signature, ptr_id, false)
+                let ptr_val = try builder.load(ptr_place, item.span)
+                if let DataType.Pointer(pt) = ptr_val.value_type {
+                    let deref_place = match pt.pointee {
+                        Pointee.Product(p) => present(if writable { DataType.ProductPlace(p) } else { DataType.ReadProductPlace(p) }),
+                        Pointee.Scalar(s) => present(if writable { DataType.ScalarPlace(s) } else { DataType.ReadScalarPlace(s) }),
+                        Pointee.Enumeration(e) => present(DataType.ReadEnumPlace(e)),
+                        Pointee.Array(a) => present(if writable { DataType.ArrayPlace(a) } else { DataType.ReadArrayPlace(a) }),
+                        _ => none
+                    }
+                    if let present(place_ty) = deref_place {
+                        builder.emit_value(Operation.Ext(ExtOp.make(3u8, place_ty, ptr_val.slot)), place_ty, item.span)
+                        break try builder.pop_value(item.span)
+                    }
+                }
+                break ptr_val
+            },
             present(Binding.ListIndex(list_id)) => {
                 let base_id = child(parsed, item, 0usize)
                 let idx_id = child(parsed, item, 1usize)

@@ -1931,16 +1931,28 @@ pub parent fn lower_call(mut builder: Builder, read sources: List<SourceModule>,
                 DataType.Scalar(Scalar.Unit), item.span)
         },
         present(Binding.ErasedCall(receiver_shape, owner, slot)) => {
-            var target = try builder.pop_value(item.span)
+            var target_slot = if parsed.nodes[child(parsed, item, 0usize).index as usize].kind.is(NodeKind.Projection) {
+                if arguments.is_empty() { throw LoweringError.Inconsistent(item.span) }
+                let first = arguments[0usize]
+                var rest = with_capacity<usize>(arguments.len() - 1usize)
+                for idx in 1usize..arguments.len() {
+                    let arg_slot = arguments[idx]
+                    rest.push(arg_slot)
+                }
+                arguments = take rest
+                first
+            } else {
+                (try builder.pop_value(item.span)).slot
+            }
             var shape = receiver_shape
             for parent in erased_path(checked, receiver_shape, owner).as_slice() {
                 let next = checked[0usize].erased_shapes[shape].parents[parent]
-                builder.emit_value(Operation.ErasedUpcast(target.slot, parent), DataType.Erased(next), item.span)
-                target = try builder.pop_value(item.span)
+                builder.emit_value(Operation.ErasedUpcast(target_slot, parent), DataType.Erased(next), item.span)
+                target_slot = (try builder.pop_value(item.span)).slot
                 shape = next
             }
             let result = checked[0usize].erased_shapes[owner].methods[slot].result
-            builder.emit_value(Operation.ErasedCall(target.slot, slot, take arguments), result, item.span)
+            builder.emit_value(Operation.ErasedCall(target_slot, slot, take arguments), result, item.span)
         },
         present(Binding.IndirectCall(effect)) => {
             let target = try builder.pop_value(item.span)

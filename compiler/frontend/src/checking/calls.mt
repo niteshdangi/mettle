@@ -11,6 +11,7 @@ import super.super.declaration.declaration_syntax.{ generic_parameter, required_
 import super.super.generics.obligations.{ dependent_copy_product, dependent_enum_instance, require_concrete_bounds }
 import super.patterns.coerce_placeholder_value
 import super.arguments.place_argument
+import super.erasure.erased_method
 import super.receiver_calls.{ ReceiverCall, check_receiver_call, check_sort_call }
 import super.super.interface_solving.interfaces
 import super.super.resolution.name_lookup.same_type_identity
@@ -352,6 +353,31 @@ fn check_direct_call<region r>(read context: Context<region r>, mut body: Body, 
     capturing: bool, projecting: bool, scoped_argument: bool): ValueType? throws CheckError {
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
+    if callee.kind.is(NodeKind.Field) && !body.required_constant &&
+        ((try intrinsic_path(context, body, callee, b"size_of_val", none, b"mem")) ||
+         (try intrinsic_path(context, body, callee, b"align_of_val", none, b"mem"))) {
+        if arguments.children.end - arguments.children.begin != 1u32 {
+            throw CheckError(CheckPhase.Type, arguments.span, "layout query requires one value")
+        }
+        let operand = child(parsed, arguments, 0u32)
+        let actual = try expression(context, mut body, operand, reachable, false, false, none, false, false, true)
+        let align = try intrinsic_path(context, body, callee, b"align_of_val", none, b"mem")
+        let constant: u128? = match actual {
+            present(ValueType.Erased(_)) | none => none,
+            present(ValueType.Concrete(s) | ValueType.ScalarView(s, _)) => {
+                let layout = s.hosted_layout()
+                present((if align { layout.alignment } else { layout.size }) as u128)
+            },
+            present(ValueType.Product(p) | ValueType.ReadProduct(p)) => {
+                let present(layout) = context.layouts[p.module_index][p.index].layout else { throw unsupported(item.span) }
+                present((if align { layout.alignment } else { layout.size }) as u128)
+            },
+            _ => { throw unsupported(item.span) }
+        }
+        let result = if actual.is_present() { present(ValueType.Concrete(Scalar.Usize)) } else { none }
+        body.record(id, Fact(result, present(Binding.SizeOfVal(align as u8, operand)), constant))
+        return result
+    }
     if try intrinsic_path(context, body, callee, b"abort") {
         if arguments.children.begin != arguments.children.end {
             throw CheckError(CheckPhase.Type, item.span, "function argument count does not match its parameters")
@@ -461,7 +487,7 @@ fn check_direct_call<region r>(read context: Context<region r>, mut body: Body, 
                         mettle_types.CopyPayload.Scalar(s) => present(GenericArgument.Optional(Pointee.Scalar(s))),
                         mettle_types.CopyPayload.Product(p) | mettle_types.CopyPayload.ReadProduct(p) => present(GenericArgument.Optional(Pointee.Product(p))),
                         mettle_types.CopyPayload.Enumeration(e) | mettle_types.CopyPayload.ReadEnumeration(e) => present(GenericArgument.Optional(Pointee.Enumeration(e))),
-                        mettle_types.CopyPayload.Text | mettle_types.CopyPayload.Callable(_) => none
+                        mettle_types.CopyPayload.Text | mettle_types.CopyPayload.Callable(_) | mettle_types.CopyPayload.Erased(_) => none
                     },
                     present(ValueType.StaticBytes) => present(GenericArgument.Named(Pointee.Scalar(Scalar.U8))),
                     _ => if arg_node.kind.is(NodeKind.Array) && arg_node.children.end > arg_node.children.begin {
@@ -624,6 +650,36 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 GenericArgument.Named(Pointee.Product(p)) => interfaces.Target.Product(p),
                 GenericArgument.Named(Pointee.Scalar(s)) => interfaces.Target.Scalar(s),
                 GenericArgument.Named(Pointee.Enumeration(e)) => interfaces.Target.Enumeration(e),
+                GenericArgument.Erased(shape) => {
+                    let m_sp = try name(bytes, parsed, node(parsed, child(parsed, callee, 2u32)))
+                    let argc = (arguments.children.end - arguments.children.begin) as usize
+                    if argc >= 1usize, let present((owner, slot, _)) = erased_method(context, shape, m_sp) {
+                        let method = read context.declarations[0usize].erased_shapes[owner].methods[slot]
+                        if method.unavailable.is_empty() && argc - 1usize == method.parameters.len() {
+                            let recv_id = child(parsed, arguments, 0u32)
+                            let recv_val = try expression(context, mut body, recv_id, reachable, false, false, present(ValueType.Erased(shape)), false, false, true)
+                            var completes = recv_val.is_present()
+                            for ai in 0usize..method.parameters.len() {
+                                let operand = child(parsed, arguments, (ai + 1usize) as u32)
+                                completes = (try call_argument(context, mut body, operand, reachable && completes, method.parameters[ai])) && completes
+                            }
+                            let res = if completes { present(ValueType.from_result(method.result)) } else { none }
+                            body.record(id, Fact(res, present(Binding.ErasedCall(shape, owner, slot)), none))
+                            return DirectCallTarget.Checked(res)
+                        }
+                    }
+                    var completes = true
+                    for ai in arguments.children.begin..arguments.children.end {
+                        completes = (try expression(context, mut body, parsed.children[ai as usize], reachable && completes,
+                            false, false, none, false, false, true)).is_present() && completes
+                    }
+                    let res = if completes { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+                    if body.propagating, let present(decl_err) = context.declared_error() {
+                        try body.add_effect(decl_err, item.span)
+                    }
+                    body.record(id, Fact(res, present(Binding.Ext(20u8, 0u8, NodeId(0u32), NodeId(0u32), NodeId(0u32))), none))
+                    return DirectCallTarget.Checked(res)
+                },
                 other => {
                     let m_sp = try name(bytes, parsed, node(parsed, child(parsed, callee, 2u32)))
                     let argc = arguments.children.end - arguments.children.begin
@@ -985,7 +1041,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
         }
         let construction = if inferred_product.is_present() { inferred_product } else if custom.is_none(),
             let present(target) = nominal,
-            context.declarations[target.module_index].products[target.index].parameters.len() > 1usize {
+            context.declarations[target.module_index].products[target.index].parameters.len() > 0usize {
             if let present(app_id) = context.declarations[context.owner.module_index].product_applications.get(callee.span.begin) {
                 present(*app_id)
             } else {
@@ -1311,7 +1367,8 @@ fn generic_arg_from_identity(identity: TypeIdentity): GenericArgument? {
         TypeIdentity.Slice(pt) => present(GenericArgument.Slice(pt)),
         TypeIdentity.Pointer(acc, pt) => present(GenericArgument.Pointer(acc, pt)),
         TypeIdentity.Text => present(GenericArgument.Text),
-        TypeIdentity.Erased | TypeIdentity.ErasedView(_) => none
+        TypeIdentity.ErasedView(shape) => present(GenericArgument.Erased(shape)),
+        TypeIdentity.Erased => none
     }
 }
 
@@ -1335,6 +1392,7 @@ fn generic_arg_from_value(mut body: Body, value: ValueType): GenericArgument? {
                 present(GenericArgument.Optional(Pointee.Enumeration(e))),
             _ => none
         },
+        ValueType.Erased(shape) => present(GenericArgument.Erased(shape)),
         ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) => present(GenericArgument.Text),
         ValueType.TrackedSlice(se, _) => match se {
             SliceElement.Byte => present(GenericArgument.Slice(Pointee.Scalar(Scalar.U8))),
@@ -1358,6 +1416,7 @@ fn value_from_generic_arg(arg: GenericArgument): ValueType? {
         GenericArgument.Optional(Pointee.Scalar(s)) => present(ValueType.Optional(mettle_types.CopyPayload.Scalar(s))),
         GenericArgument.Optional(Pointee.Product(p)) => present(ValueType.Optional(mettle_types.CopyPayload.Product(p))),
         GenericArgument.Optional(Pointee.Enumeration(e)) => present(ValueType.Optional(mettle_types.CopyPayload.Enumeration(e))),
+        GenericArgument.Erased(shape) => present(ValueType.Erased(shape)),
         GenericArgument.Text => present(ValueType.BorrowedText),
         GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(ValueType.BorrowedBytes),
         GenericArgument.Slice(pt) => if let present(se) = SliceElement.from_pointee(pt) {
@@ -1376,6 +1435,7 @@ fn data_from_generic_arg(arg: GenericArgument): DataType? {
         GenericArgument.Optional(Pointee.Scalar(s)) => present(DataType.Optional(mettle_types.CopyPayload.Scalar(s))),
         GenericArgument.Optional(Pointee.Product(p)) => present(DataType.Optional(mettle_types.CopyPayload.Product(p))),
         GenericArgument.Optional(Pointee.Enumeration(e)) => present(DataType.Optional(mettle_types.CopyPayload.Enumeration(e))),
+        GenericArgument.Erased(shape) => present(DataType.Erased(shape)),
         GenericArgument.Text => present(DataType.BorrowedText),
         GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(DataType.BorrowedBytes),
         GenericArgument.Slice(pt) => if let present(se) = SliceElement.from_pointee(pt) {
@@ -1958,6 +2018,7 @@ fn layout_operand_type<region r>(read context: Context<region r>, annotation: Sy
                     GenericArgument.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
                     GenericArgument.Optional(pt) => present(ValueType.Optional(try copy_payload_from_pointee(pt, ann.span))),
                     GenericArgument.Pointer(acc, pt) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt))),
+                    GenericArgument.Erased(shape) => present(ValueType.Erased(shape)),
                     GenericArgument.Text => present(ValueType.BorrowedText),
                     GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(ValueType.BorrowedBytes),
                     GenericArgument.Slice(pt) => if let present(se) = SliceElement.from_pointee(pt) {
@@ -1975,6 +2036,7 @@ fn layout_operand_type<region r>(read context: Context<region r>, annotation: Sy
                 TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
                 TypeIdentity.Optional(pt) => present(ValueType.Optional(try copy_payload_from_pointee(pt, ann.span))),
                 TypeIdentity.Pointer(acc, pt) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt))),
+                TypeIdentity.ErasedView(shape) => present(ValueType.Erased(shape)),
                 TypeIdentity.Text => present(ValueType.BorrowedText),
                 TypeIdentity.Slice(Pointee.Scalar(Scalar.U8)) => present(ValueType.BorrowedBytes),
                 TypeIdentity.Slice(pt) => if let present(se) = SliceElement.from_pointee(pt) {
@@ -2111,7 +2173,8 @@ fn generic_application_call<region r>(read context: Context<region r>, mut body:
                 try require_type(mut body, operand_val, exp_vt, node(parsed, operand_id).span)
             }
             let value = if operand_val.is_present() { present(ValueType.Concrete(Scalar.Usize)) } else { none }
-            body.record(id, Fact(value, present(Binding.SizeOfVal(if is_align { 1u8 } else { 0u8 }, operand_id)), present(bits as u128)))
+            let constant = if let present(ValueType.Erased(_)) = operand_val { none } else { present(bits as u128) }
+            body.record(id, Fact(value, present(Binding.SizeOfVal(if is_align { 1u8 } else { 0u8 }, operand_id)), constant))
             return value
         }
         if bits == 0xfffffffffffffffe_u64 || bits == 0xfffffffffffffffd_u64 {
@@ -2651,7 +2714,35 @@ internal fn owner_expression<region r>(read context: Context<region r>, mut body
     let keywords = node(parsed, child(parsed, item, 0u32))
     let arguments = node(parsed, child(parsed, item, 1u32))
     let words = read bytes[keywords.span.begin as usize..keywords.span.end as usize]
-    if owner_word(words, b"weak") { throw unsupported(keywords.span) }
+    if owner_word(words, b"weak") {
+        // The syntax already carries the receiver as the only argument.
+        let operand = child(parsed, arguments, 0u32)
+        let present(place) = try checked_place(context, mut body, operand) else { throw unsupported(keywords.span) }
+        let present(ValueType.Product(product) | ValueType.ReadProduct(product)) = place.target.scalar else {
+            throw CheckError(CheckPhase.Type, keywords.span, "weak requires a shared owner")
+        }
+        let present(app) = context.declarations[product.module_index].products[product.index].application.as_view() else {
+            throw CheckError(CheckPhase.Type, keywords.span, "weak requires a shared owner")
+        }
+        let origin = read context.declarations[app.origin.module_index].products[app.origin.index]
+        let present(root) = context.libraries.get(b"alloc".to_vec()) else { throw unsupported(keywords.span) }
+        let is_local = origin.name.as_slice() == b"LocalShared"
+        let module_name = if is_local { b"rc".to_vec() } else { b"arc".to_vec() }
+        let present(owner) = declared_module(context.sources, *root, take module_name) else { throw unsupported(keywords.span) }
+        if owner.index != app.origin.module_index || (!is_local && origin.name.as_slice() != b"Shared") {
+            throw CheckError(CheckPhase.Type, keywords.span, "weak requires a shared owner")
+        }
+        let present(decl) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, b"downgrade".to_vec())) else {
+            body.product_demand = present(ProductDemand.GenericMethod(product, b"downgrade".to_vec(), keywords.span))
+            throw unsupported(keywords.span)
+        }
+        let present(index) = context.declarations[decl.module_index].definition_ids[decl.index] else { throw unsupported(keywords.span) }
+        let target = FunctionId(decl.module_index, index)
+        let mark = body.exclusive_loans.mark()
+        let (result, call) = try check_direct_arguments(context, mut body, id, target, arguments, 0usize, false,
+            reachable, mark, false, false, item.span, keywords.span)
+        return finish_expression(mut body, id, result, present(call), false)
+    }
     let module_name = if owner_word(words, b"heap") { b"boxed".to_vec() }
         else if owner_word(words, b"local") { b"rc".to_vec() } else { b"arc".to_vec() }
     let function_name = if owner_word(words, b"pinned") { b"pin".to_vec() } else { b"new".to_vec() }

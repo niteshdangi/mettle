@@ -115,6 +115,7 @@ internal fn tagged_expression<region r>(read context: Context<region r>, mut bod
                     ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.ReadByteProduct(p) => present(mettle_types.CopyPayload.Product(p)),
                     ValueType.Enumeration(e) => present(mettle_types.CopyPayload.Enumeration(e)),
                     ValueType.Callable(id) => present(mettle_types.CopyPayload.Callable(id)),
+                    ValueType.Erased(shape) => present(mettle_types.CopyPayload.Erased(shape)),
                     _ => none
                 }
             }
@@ -226,7 +227,12 @@ internal fn expression<region r>(read context: Context<region r>, mut body: Body
     if body.default_argument && (item.kind.is(NodeKind.Unsafe) || item.kind.is(NodeKind.Throw) ||
         item.kind.is(NodeKind.Try) || item.kind.is(NodeKind.Capture)) { throw unsupported(item.span) }
     // An erased view expected of a leaf expression: coerce it (structural forms pass the expectation on).
-    if let present(ValueType.Erased(shape)) = expected_value, !(item.kind.is(NodeKind.Block) || item.kind.is(NodeKind.If) ||
+    let raw_reborrow = if item.kind.is(NodeKind.Unary), let present(ValueType.Erased(_)) = expected_value,
+        node(parsed, child(parsed, item, 0u32)).kind.is(NodeKind.Unary) {
+        let op = try operator_span(parsed, node(parsed, child(parsed, item, 0u32)))
+        read context.source.bytes.as_slice()[op.begin as usize..op.end as usize] == b"*"
+    } else { false }
+    if let present(ValueType.Erased(shape)) = expected_value, !raw_reborrow, !(item.kind.is(NodeKind.Block) || item.kind.is(NodeKind.If) ||
         item.kind.is(NodeKind.Match) || item.kind.is(NodeKind.Group) || item.kind.is(NodeKind.Unsafe) ||
         item.kind.is(NodeKind.Return) || item.kind.is(NodeKind.Throw) || item.kind.is(NodeKind.Loop)) {
         return if try erased_argument(context, mut body, id, reachable, shape) { present(ValueType.Erased(shape)) } else { none }
@@ -1163,7 +1169,7 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
                 present(ValueType.DoublePointer(access, _)) => (none, none, none, present(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))), none),
                 present(ValueType.AtomicPlace(scalar)) => (none, none, present(DataType.ReadAtomicPointer(scalar)), none, none),
                 present(ValueType.AtomicOrdering) => (none, none, present(DataType.AtomicOrdering), none, none),
-                present(ValueType.Erased(shape)) => (none, none, present(DataType.Erased(shape)), none, none),
+                present(ValueType.Erased(shape) | ValueType.ErasedPointer(_, shape)) => (none, none, present(DataType.Erased(shape)), none, none),
                 present(ValueType.ScalarView(scalar, mutable)) =>
                     (none, none, present(if mutable { DataType.ScalarPlace(scalar) } else { DataType.ReadScalarPlace(scalar) }), none, none),
                 present(ValueType.ByteSlicePointer(access)) => (none, none, present(DataType.ByteSlicePointer(access)), none, none),
