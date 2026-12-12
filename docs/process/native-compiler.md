@@ -318,10 +318,12 @@ use the same unary application form and receives cleanup for the exact
 concrete owner.
 
 A generated constructor can infer a single type parameter from a direct
-first field such as `Box(42)`. A matching expected product supplies its
-concrete arguments. Products with all-default parameters can resolve
-their default application before looking up an initializer or a method.
-Inference across multiple independent parameters remains unsupported.
+first field such as `Box(42)`, or multiple type parameters from direct
+field, pointer, and optional annotations. A matching expected product supplies
+its concrete arguments. Products with all-default parameters can resolve
+their default application before looking up an initializer or a method, and
+single-argument `String(text)` routes to `alloc.string.from_text`. Direct
+destructor calls (`value.drop()`) are rejected as ownership errors.
 
 A type-qualified call can supply an instance method's receiver as its
 first argument. This uses ordinary argument access rules, so a qualified
