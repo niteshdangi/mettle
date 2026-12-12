@@ -1166,7 +1166,7 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
                                     } else {
                                         inferred[slot] = present(actual)
                                     }
-                                } else if !formal.has_parameter() {
+                                } else if let GenericType.Scalar(_) = formal {
                                     try require_generic_type(actual, formal, node(parsed, operand).span)
                                 }
                             }
@@ -1194,7 +1194,7 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
             if owner_node.kind.is(NodeKind.Name) {
                 let owner_name = try name(bytes, parsed, owner_node)
                 if let present(NominalType.Product(origin)) = try visible_nominal(context, context.owner.module_index, owner_name, owner_node.span) {
-                    if let present(method_decl) = inherent_method_declaration(context.declarations, origin, member_name) {
+                    if let present(method_decl) = try inherent_method_declaration(context, InherentOwner.Product(origin), member, false) {
                         let method_header = read context.declarations[method_decl.module_index].function_headers[method_decl.index]
                         if method_header.method_receiver.is_none() {
                             try require_call_safety(method_header.unsafe_call, moved.unsafe_context, item.span)
