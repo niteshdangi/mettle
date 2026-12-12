@@ -165,7 +165,7 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
                         }
                         if let present(ga) = gen_arg {
                             body.specializations.push(Specialization(part_id, rs_decl,
-                                SpecializationArguments.Explicit(alloc.vec.from_array([ga]), DataType.Scalar(Scalar.Unit), err_ty, none),
+                                SpecializationArguments.Explicit(alloc.vec.from_array([ga]), DataType.from_scalar(Scalar.Unit), err_ty, none),
                                 SpecializedEffect.FunctionAddress))
                         }
                     }

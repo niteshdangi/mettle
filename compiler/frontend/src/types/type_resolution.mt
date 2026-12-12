@@ -765,11 +765,11 @@ fn callable_signature(read store: mettle_types.TypeStore, read sources: List<Sou
                 try product_field_type(store, sources, declarations, mounts, libraries, owner, none, annotation) else { return none }
             DataType.Store(tid)
         } else if let present(scalar) = callable_scalar(source, annotation) {
-            DataType.Scalar(scalar)
+            DataType.from_scalar(scalar)
         } else {
             let success(pt) = capture product_pointee(sources, declarations, mounts, libraries, owner, none, annotation) else { return none }
             match pt {
-                Pointee.Scalar(scalar) => DataType.Scalar(scalar),
+                Pointee.Scalar(scalar) => DataType.from_scalar(scalar),
                 Pointee.Product(id) => {
                     let header = read declarations[id.module_index].products[id.index]
                     if !header.copyable || header.c_layout || !header.regions.is_empty() { return none }
@@ -797,8 +797,7 @@ fn append_callable_key(read store: mettle_types.TypeStore, mut key: List<usize>,
                 Pointee.Enumeration(e) => { key.push(2usize); key.push(e.module_index); key.push(e.index) },
                 other => { let (a, b, c) = other.identity_key(); key.push(a); key.push(b); key.push(c) }
             }
-        } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { key.push(3usize); key.push(id.module_index); key.push(id.index) } else if let present((scalar, place_access)) = store.scalar_place(value), let PointerAccess.Mut = place_access { key.push(11usize); key.push(scalar as usize) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { key.push(9usize); key.push(id.module_index); key.push(id.index) } else { match value {
-        DataType.Scalar(scalar) => { key.push(0usize); key.push(scalar as usize) },
+        } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { key.push(3usize); key.push(id.module_index); key.push(id.index)         } else if let present((scalar, place_access)) = store.scalar_place(value), let PointerAccess.Mut = place_access { key.push(11usize); key.push(scalar as usize) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { key.push(9usize); key.push(id.module_index); key.push(id.index) } else if let present(scalar) = value.scalar() { key.push(0usize); key.push(scalar as usize) } else { match value {
         DataType.Text(SliceBacking.Anonymous) => key.push(2usize),
         DataType.ReadByteProduct(id) => { key.push(10usize); key.push(id.module_index); key.push(id.index) },
         DataType.Product(id) => { key.push(4usize); key.push(id.module_index); key.push(id.index) },
@@ -917,7 +916,7 @@ internal fn fill_erased_shapes(read sources: List<SourceModule>, mut declaration
                     append_bytes(mut message, b"' is not available through 'any ")
                     append_bytes(mut message, shapes[cursor].name.as_slice())
                     append_bytes(mut message, b"'")
-                    methods.push(mettle_types.ErasedMethod(take method_name, false, List<DataType>(), DataType.Scalar(Scalar.Unit), take message))
+                    methods.push(mettle_types.ErasedMethod(take method_name, false, List<DataType>(), DataType.from_scalar(Scalar.Unit), take message))
                     continue
                 }
                 for parameter in shape.parameters.as_slice() {
@@ -931,7 +930,7 @@ internal fn fill_erased_shapes(read sources: List<SourceModule>, mut declaration
                 }
                 let mutable = shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32
                 var parameters = List<DataType>()
-                var result = DataType.Scalar(Scalar.Unit)
+                var result = DataType.from_scalar(Scalar.Unit)
                 if let present(instance) = witness, let present(target) = table.instance_methods(instance).get(shape.name) {
                     let function = read declarations[target.module_index].functions[target.index]
                     for position in 1usize..(if function.parameters.is_empty() { 1usize } else { function.parameters.len() }) {

@@ -206,7 +206,7 @@ pub parent fn lower_aggregate_work<region r>(mut builder: Builder<region r>, tas
                     if !moved_slots.is_empty() {
                         let sl_val = try builder.pop_value(item.span)
                         for moved_slot in moved_slots.as_slice() {
-                            builder.emit(Operation.Ext(ExtOp.make(24u8, DataType.Scalar(Scalar.Unit), moved_slot)), Scalar.Unit, item.span)
+                            builder.emit(Operation.Ext(ExtOp.make(24u8, DataType.from_scalar(Scalar.Unit), moved_slot)), Scalar.Unit, item.span)
                             let _ = try builder.pop_value(item.span)
                         }
                         builder.values.push(sl_val)
@@ -244,7 +244,7 @@ pub parent fn lower_aggregate_work<region r>(mut builder: Builder<region r>, tas
             let ptr_dt = try field_data_type(checked[0usize].types, fields[0usize].field_type, at)
             builder.emit_value(Operation.LoadField(list_id, 0usize, place.slot), ptr_dt, at)
             let ptr_v = try builder.pop_value(at)
-            builder.emit_value(Operation.LoadField(list_id, 1usize, place.slot), DataType.Scalar(Scalar.Usize), at)
+            builder.emit_value(Operation.LoadField(list_id, 1usize, place.slot), DataType.from_scalar(Scalar.Usize), at)
             let len_v = try builder.pop_value(at)
             builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
             let zero_v = try builder.pop_value(at)
@@ -520,7 +520,7 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
     if let present(st) = checked[0usize].types.stored_type(right.value_type), !owns_value(checked, st) {
         right = try builder.load(right, at)
     }
-    if let DataType.Scalar(sc) = left.value_type {
+    if let present(sc) = left.value_type.scalar() {
         let cmp = if want_eq { Comparison.Equal } else { Comparison.NotEqual }
         builder.emit(Operation.Compare(cmp, sc, left.slot, right.slot), Scalar.Bool, at)
         return
@@ -553,7 +553,7 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
         if r_ev.root.is_present() { r_ev = try builder.read_value(r_ev, at, false) }
         let l_is_read = if let present(_) = checked[0usize].types.read_enumeration_place(l_ev.value_type) { true } else { false }
         let r_is_read = if let present(_) = checked[0usize].types.read_enumeration_place(r_ev.value_type) { true } else { false }
-        let done = builder.continuation(present(DataType.Scalar(Scalar.Bool)), at)
+        let done = builder.continuation(present(DataType.from_scalar(Scalar.Bool)), at)
         let mismatch = builder.continuation(none, at)
         let base_vals = builder.values.len()
         for ordinal in 0usize..enum_def.variants.len() {
@@ -719,7 +719,7 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
             builder.emit_value(Operation.Ext(ExtOp(26u8, 0u8, 1u8, Scalar.Unit, rp.module_index, rp.index, r_opt.slot, rp.module_index, rp.index)), opt_ty, at)
             r_opt = try builder.pop_value(at)
         }
-        let done = builder.continuation(present(DataType.Scalar(Scalar.Bool)), at)
+        let done = builder.continuation(present(DataType.from_scalar(Scalar.Bool)), at)
         let base_vals = builder.values.len()
         builder.values.push(r_opt)
         let l_some = match l_opt.value_type {
@@ -819,7 +819,7 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
         }
         let ok_ty = checked[0usize].types.effect_value_type(out_ty.ok)
         let err_ty = checked[0usize].types.effect_value_type(out_ty.err)
-        let done = builder.continuation(present(DataType.Scalar(Scalar.Bool)), at)
+        let done = builder.continuation(present(DataType.from_scalar(Scalar.Bool)), at)
         let base_vals = builder.values.len()
         builder.values.push(r_out)
         let l_ok = builder.continuation(present(ok_ty), at)
@@ -894,7 +894,7 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
         let total = try builder.pop_value(at)
         builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
         let zero = try builder.pop_value(at)
-        let done = builder.continuation(present(DataType.Scalar(Scalar.Bool)), at)
+        let done = builder.continuation(present(DataType.from_scalar(Scalar.Bool)), at)
         let mismatch = builder.continuation(none, at)
         let base_vals = builder.values.len()
         builder.values.push(zero)
@@ -920,9 +920,9 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
         let s_n = builder.values[base_vals + 1usize]
         let s_lhs = builder.values[base_vals + 2usize]
         let s_rhs = builder.values[base_vals + 3usize]
-        builder.emit_value(Operation.SliceIndex(s_lhs.slot, s_i.slot, Scalar.Usize, DataType.Scalar(arr.element), false), DataType.Scalar(arr.element), at)
+        builder.emit_value(Operation.SliceIndex(s_lhs.slot, s_i.slot, Scalar.Usize, DataType.from_scalar(arr.element), false), DataType.from_scalar(arr.element), at)
         let lv = try builder.pop_value(at)
-        builder.emit_value(Operation.SliceIndex(s_rhs.slot, s_i.slot, Scalar.Usize, DataType.Scalar(arr.element), false), DataType.Scalar(arr.element), at)
+        builder.emit_value(Operation.SliceIndex(s_rhs.slot, s_i.slot, Scalar.Usize, DataType.from_scalar(arr.element), false), DataType.from_scalar(arr.element), at)
         let rv = try builder.pop_value(at)
         builder.emit(Operation.Compare(Comparison.Equal, arr.element, lv.slot, rv.slot), Scalar.Bool, at)
         let b_eq = try builder.pop_value(at)
@@ -961,7 +961,7 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
         let l_null = try builder.pop_value(at)
         builder.emit(Operation.PointerEqual(true, rp.slot, np.slot), Scalar.Bool, at)
         let r_null = try builder.pop_value(at)
-        let done = builder.continuation(present(DataType.Scalar(Scalar.Bool)), at)
+        let done = builder.continuation(present(DataType.from_scalar(Scalar.Bool)), at)
         let base_vals = builder.values.len()
         builder.values.push(r_null)
         builder.values.push(left)
@@ -1020,7 +1020,7 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
         let rlen = try builder.pop_value(at)
         builder.emit(Operation.Compare(Comparison.Equal, Scalar.Usize, llen.slot, rlen.slot), Scalar.Bool, at)
         let same_len = try builder.pop_value(at)
-        let done = builder.continuation(present(DataType.Scalar(Scalar.Bool)), at)
+        let done = builder.continuation(present(DataType.from_scalar(Scalar.Bool)), at)
         let mismatch = builder.continuation(none, at)
         builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
         let zero = try builder.pop_value(at)
@@ -1114,15 +1114,15 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
             let ptr_dt = try field_data_type(checked[0usize].types, fields[0usize].field_type, at)
             builder.emit_value(Operation.LoadField(p, 0usize, l_pl.slot), ptr_dt, at)
             let l_ptr = try builder.pop_value(at)
-            builder.emit_value(Operation.LoadField(p, 1usize, l_pl.slot), DataType.Scalar(Scalar.Usize), at)
+            builder.emit_value(Operation.LoadField(p, 1usize, l_pl.slot), DataType.from_scalar(Scalar.Usize), at)
             let l_len = try builder.pop_value(at)
             builder.emit_value(Operation.LoadField(p, 0usize, r_pl.slot), ptr_dt, at)
             let r_ptr = try builder.pop_value(at)
-            builder.emit_value(Operation.LoadField(p, 1usize, r_pl.slot), DataType.Scalar(Scalar.Usize), at)
+            builder.emit_value(Operation.LoadField(p, 1usize, r_pl.slot), DataType.from_scalar(Scalar.Usize), at)
             let r_len = try builder.pop_value(at)
             builder.emit(Operation.Compare(Comparison.Equal, Scalar.Usize, l_len.slot, r_len.slot), Scalar.Bool, at)
             let same_len = try builder.pop_value(at)
-            let done = builder.continuation(present(DataType.Scalar(Scalar.Bool)), at)
+            let done = builder.continuation(present(DataType.from_scalar(Scalar.Bool)), at)
             let mismatch = builder.continuation(none, at)
             builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
             let zero = try builder.pop_value(at)
@@ -1294,7 +1294,7 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
                 builder.emit(Operation.Boolean(want_eq), Scalar.Bool, at)
                 return
             }
-            let st = DataType.Scalar(sc)
+            let st = DataType.from_scalar(sc)
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, st, left.slot)), st, at)
             let ls = try builder.pop_value(at)
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, st, right.slot)), st, at)
@@ -1367,11 +1367,11 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
                     let fty = DataType.Store(prod.fields[fi].ty)
                     builder.emit(Operation.Integer(Scalar.Usize, lay.fields[fi] as u128), Scalar.Usize, at)
                     let off_v = try builder.pop_value(at)
-                    builder.emit_value(Operation.Ext(ExtOp.make(4u8, DataType.Scalar(Scalar.U8), l_bytes_ptr.slot, off_v.slot)), u8_ptr, at)
+                    builder.emit_value(Operation.Ext(ExtOp.make(4u8, DataType.from_scalar(Scalar.U8), l_bytes_ptr.slot, off_v.slot)), u8_ptr, at)
                     let lfp = try builder.pop_value(at)
                     builder.emit_value(Operation.Ext(ExtOp.make(5u8, fty, lfp.slot)), fty, at)
                     let lfv = try builder.pop_value(at)
-                    builder.emit_value(Operation.Ext(ExtOp.make(4u8, DataType.Scalar(Scalar.U8), r_bytes_ptr.slot, off_v.slot)), u8_ptr, at)
+                    builder.emit_value(Operation.Ext(ExtOp.make(4u8, DataType.from_scalar(Scalar.U8), r_bytes_ptr.slot, off_v.slot)), u8_ptr, at)
                     let rfp = try builder.pop_value(at)
                     builder.emit_value(Operation.Ext(ExtOp.make(5u8, fty, rfp.slot)), fty, at)
                     let rfv = try builder.pop_value(at)
@@ -1452,7 +1452,7 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
         builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
         let zero = try builder.pop_value(at)
         let base_vals = builder.values.len()
-        let done = builder.continuation(present(DataType.Scalar(Scalar.Bool)), at)
+        let done = builder.continuation(present(DataType.from_scalar(Scalar.Bool)), at)
         builder.values.push(zero)
         builder.values.push(llen)
         builder.values.push(rlen)
@@ -1482,9 +1482,9 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
         let s_rl = builder.values[base_vals + 2usize]
         let s_lhs = builder.values[base_vals + 3usize]
         let s_rhs = builder.values[base_vals + 4usize]
-        builder.emit_value(Operation.SliceIndex(s_lhs.slot, s_i.slot, Scalar.Usize, DataType.Scalar(Scalar.U8), false), DataType.Scalar(Scalar.U8), at)
+        builder.emit_value(Operation.SliceIndex(s_lhs.slot, s_i.slot, Scalar.Usize, DataType.from_scalar(Scalar.U8), false), DataType.from_scalar(Scalar.U8), at)
         let lb = try builder.pop_value(at)
-        builder.emit_value(Operation.SliceIndex(s_rhs.slot, s_i.slot, Scalar.Usize, DataType.Scalar(Scalar.U8), false), DataType.Scalar(Scalar.U8), at)
+        builder.emit_value(Operation.SliceIndex(s_rhs.slot, s_i.slot, Scalar.Usize, DataType.from_scalar(Scalar.U8), false), DataType.from_scalar(Scalar.U8), at)
         let rb = try builder.pop_value(at)
         builder.emit(Operation.Compare(Comparison.Equal, Scalar.U8, lb.slot, rb.slot), Scalar.Bool, at)
         let b_eq = try builder.pop_value(at)
@@ -1523,7 +1523,7 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
         try lower_bytes_eq(mut builder, lb, rb, op == b"==", at)
         return
     }
-    if (op == b"==" || op == b"!="), let present(DataType.Scalar(sc)) = left.value_type.slice_element() {
+    if (op == b"==" || op == b"!="), let present(elem_dt) = left.value_type.slice_element(), let present(sc) = elem_dt.scalar() {
         let want_eq = op == b"=="
         builder.emit(Operation.SliceLength(left.slot), Scalar.Usize, at)
         let llen = try builder.pop_value(at)
@@ -1531,7 +1531,7 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
         let rlen = try builder.pop_value(at)
         builder.emit(Operation.Compare(Comparison.Equal, Scalar.Usize, llen.slot, rlen.slot), Scalar.Bool, at)
         let same_len = try builder.pop_value(at)
-        let done = builder.continuation(present(DataType.Scalar(Scalar.Bool)), at)
+        let done = builder.continuation(present(DataType.from_scalar(Scalar.Bool)), at)
         let mismatch = builder.continuation(none, at)
         builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
         let zero = try builder.pop_value(at)
@@ -1560,9 +1560,9 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
         let s_len = builder.values[base_vals + 1usize]
         let s_lhs = builder.values[base_vals + 2usize]
         let s_rhs = builder.values[base_vals + 3usize]
-        builder.emit_value(Operation.SliceIndex(s_lhs.slot, s_i.slot, Scalar.Usize, DataType.Scalar(sc), false), DataType.Scalar(sc), at)
+        builder.emit_value(Operation.SliceIndex(s_lhs.slot, s_i.slot, Scalar.Usize, DataType.from_scalar(sc), false), DataType.from_scalar(sc), at)
         let lb = try builder.pop_value(at)
-        builder.emit_value(Operation.SliceIndex(s_rhs.slot, s_i.slot, Scalar.Usize, DataType.Scalar(sc), false), DataType.Scalar(sc), at)
+        builder.emit_value(Operation.SliceIndex(s_rhs.slot, s_i.slot, Scalar.Usize, DataType.from_scalar(sc), false), DataType.from_scalar(sc), at)
         let rb = try builder.pop_value(at)
         builder.emit(Operation.Compare(Comparison.Equal, sc, lb.slot, rb.slot), Scalar.Bool, at)
         let b_eq = try builder.pop_value(at)
@@ -1597,7 +1597,7 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
         let rlen = try builder.pop_value(at)
         builder.emit(Operation.Compare(Comparison.Equal, Scalar.Usize, llen.slot, rlen.slot), Scalar.Bool, at)
         let same_len = try builder.pop_value(at)
-        let done = builder.continuation(present(DataType.Scalar(Scalar.Bool)), at)
+        let done = builder.continuation(present(DataType.from_scalar(Scalar.Bool)), at)
         let mismatch = builder.continuation(none, at)
         builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
         let zero = try builder.pop_value(at)
@@ -1658,13 +1658,13 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
             let ptr_dt = try field_data_type(checked[0usize].types, checked[list_p.module_index].products[list_p.index].fields[0usize].field_type, at)
             builder.emit_value(Operation.LoadField(list_p, 0usize, lp.slot), ptr_dt, at)
             let lptr = try builder.pop_value(at)
-            builder.emit_value(Operation.LoadField(list_p, 1usize, lp.slot), DataType.Scalar(Scalar.Usize), at)
+            builder.emit_value(Operation.LoadField(list_p, 1usize, lp.slot), DataType.from_scalar(Scalar.Usize), at)
             let l_len = try builder.pop_value(at)
             builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), lptr.slot, l_len.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
             let lbytes = try builder.pop_value(at)
             builder.emit_value(Operation.LoadField(list_p, 0usize, rp.slot), ptr_dt, at)
             let rptr = try builder.pop_value(at)
-            builder.emit_value(Operation.LoadField(list_p, 1usize, rp.slot), DataType.Scalar(Scalar.Usize), at)
+            builder.emit_value(Operation.LoadField(list_p, 1usize, rp.slot), DataType.from_scalar(Scalar.Usize), at)
             let r_len = try builder.pop_value(at)
             builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), rptr.slot, r_len.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
             let rbytes = try builder.pop_value(at)
@@ -1719,11 +1719,11 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
             var acc: Value? = none
             for fi in 0usize..fields.len() {
                 let FieldType.Scalar(sc) = fields[fi].field_type else { throw LoweringError.Inconsistent(at) }
-                if l_is_place { builder.emit_value(Operation.LoadField(p, fi, left.slot), DataType.Scalar(sc), at) }
-                else { builder.emit_value(Operation.Project(p, fi, left.slot), DataType.Scalar(sc), at) }
+                if l_is_place { builder.emit_value(Operation.LoadField(p, fi, left.slot), DataType.from_scalar(sc), at) }
+                else { builder.emit_value(Operation.Project(p, fi, left.slot), DataType.from_scalar(sc), at) }
                 let lf = try builder.pop_value(at)
-                if r_is_place { builder.emit_value(Operation.LoadField(p, fi, right.slot), DataType.Scalar(sc), at) }
-                else { builder.emit_value(Operation.Project(p, fi, right.slot), DataType.Scalar(sc), at) }
+                if r_is_place { builder.emit_value(Operation.LoadField(p, fi, right.slot), DataType.from_scalar(sc), at) }
+                else { builder.emit_value(Operation.Project(p, fi, right.slot), DataType.from_scalar(sc), at) }
                 let rf = try builder.pop_value(at)
                 builder.emit(Operation.Compare(Comparison.Equal, sc, lf.slot, rf.slot), Scalar.Bool, at)
                 let feq = try builder.pop_value(at)
@@ -2057,7 +2057,7 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
     match fact.binding {
         present(Binding.RawWitnessCall(target, _, field)) => {
             builder.emit_value(Operation.RawWitnessCall(FunctionId(target.module_index, target.index), field, take arguments),
-                DataType.Scalar(Scalar.Unit), item.span)
+                DataType.from_scalar(Scalar.Unit), item.span)
         },
         present(Binding.ErasedCall(receiver_shape, owner, slot)) => {
             var target_slot = if parsed.nodes[child(parsed, item, 0usize).index as usize].kind.is(NodeKind.Projection) {
@@ -2117,7 +2117,7 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
                 builder.emit_value(take operation, result, item.span)
                 // A scalar view result read as a value is loaded at the call.
                 if let present((viewed, _)) = checked[0usize].types.scalar_place(result),
-                    let present(DataType.Scalar(wanted)) = fact_res, wanted.is(viewed) {
+                    let present(res_dt) = fact_res, let present(wanted) = res_dt.scalar(), wanted.is(viewed) {
                     let place = try builder.pop_value(item.span)
                     let loaded = try builder.load(place, item.span)
                     builder.values.push(loaded)
@@ -2141,7 +2141,7 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
                 for fr in temp_forget_roots.as_slice() {
                     builder.emit_value(Operation.MoveOwned(fr), builder.owned[fr].value_type, item.span)
                     let mv = try builder.pop_value(item.span)
-                    builder.emit(Operation.Ext(ExtOp.make(24u8, DataType.Scalar(Scalar.Unit), mv.slot)), Scalar.Unit, item.span)
+                    builder.emit(Operation.Ext(ExtOp.make(24u8, DataType.from_scalar(Scalar.Unit), mv.slot)), Scalar.Unit, item.span)
                     let _ = try builder.pop_value(item.span)
                 }
             } else { builder.close(Terminator.CallNever(id, take arguments, take variadic, item.span)) }
@@ -2159,7 +2159,7 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
                 for fr in temp_forget_roots.as_slice() {
                     builder.emit_value(Operation.MoveOwned(fr), builder.owned[fr].value_type, item.span)
                     let mv = try builder.pop_value(item.span)
-                    builder.emit(Operation.Ext(ExtOp.make(24u8, DataType.Scalar(Scalar.Unit), mv.slot)), Scalar.Unit, item.span)
+                    builder.emit(Operation.Ext(ExtOp.make(24u8, DataType.from_scalar(Scalar.Unit), mv.slot)), Scalar.Unit, item.span)
                     let _ = try builder.pop_value(item.span)
                 }
             }
@@ -2177,7 +2177,7 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
             for fr in temp_forget_roots.as_slice() {
                 builder.emit_value(Operation.MoveOwned(fr), builder.owned[fr].value_type, item.span)
                 let mv = try builder.pop_value(item.span)
-                builder.emit(Operation.Ext(ExtOp.make(24u8, DataType.Scalar(Scalar.Unit), mv.slot)), Scalar.Unit, item.span)
+                builder.emit(Operation.Ext(ExtOp.make(24u8, DataType.from_scalar(Scalar.Unit), mv.slot)), Scalar.Unit, item.span)
                 let _ = try builder.pop_value(item.span)
             }
         },
@@ -2191,7 +2191,7 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
             for fr in temp_forget_roots.as_slice() {
                 builder.emit_value(Operation.MoveOwned(fr), builder.owned[fr].value_type, item.span)
                 let mv = try builder.pop_value(item.span)
-                builder.emit(Operation.Ext(ExtOp.make(24u8, DataType.Scalar(Scalar.Unit), mv.slot)), Scalar.Unit, item.span)
+                builder.emit(Operation.Ext(ExtOp.make(24u8, DataType.from_scalar(Scalar.Unit), mv.slot)), Scalar.Unit, item.span)
                 let _ = try builder.pop_value(item.span)
             }
         },
@@ -2213,7 +2213,7 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
             for fr in temp_forget_roots.as_slice() {
                 builder.emit_value(Operation.MoveOwned(fr), builder.owned[fr].value_type, item.span)
                 let mv = try builder.pop_value(item.span)
-                builder.emit(Operation.Ext(ExtOp.make(24u8, DataType.Scalar(Scalar.Unit), mv.slot)), Scalar.Unit, item.span)
+                builder.emit(Operation.Ext(ExtOp.make(24u8, DataType.from_scalar(Scalar.Unit), mv.slot)), Scalar.Unit, item.span)
                 let _ = try builder.pop_value(item.span)
             }
         },
@@ -2225,12 +2225,12 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
                     let msp = read source.bytes.as_slice()[member_node.span.begin as usize..member_node.span.end as usize]
                     if (msp == b"min" || msp == b"max") && arguments.len() == 2usize, let present(sc) = fact.scalar {
                         let cmp = if msp == b"min" { Comparison.Less } else { Comparison.Greater }
-                        let l_val = Value(arguments[0usize], DataType.Scalar(sc), none)
-                        let r_val = Value(arguments[1usize], DataType.Scalar(sc), none)
+                        let l_val = Value(arguments[0usize], DataType.from_scalar(sc), none)
+                        let r_val = Value(arguments[1usize], DataType.from_scalar(sc), none)
                         builder.emit(Operation.Compare(cmp, sc, l_val.slot, r_val.slot), Scalar.Bool, item.span)
                         let cond = try builder.pop_value(item.span)
                         let base_vals = builder.values.len()
-                        let done = builder.continuation(present(DataType.Scalar(sc)), item.span)
+                        let done = builder.continuation(present(DataType.from_scalar(sc)), item.span)
                         builder.values.push(l_val)
                         let take_l = builder.continuation(none, item.span)
                         let yes = builder.edge(take_l)
@@ -2270,7 +2270,7 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
                         builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
                         let zero = try builder.pop_value(at)
                         let base_vals = builder.values.len()
-                        let done = builder.continuation(present(DataType.Scalar(Scalar.Bool)), at)
+                        let done = builder.continuation(present(DataType.from_scalar(Scalar.Bool)), at)
                         let fail_blk = builder.continuation(none, at)
                         builder.values.push(zero)
                         builder.values.push(blen)
@@ -2293,7 +2293,7 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
                         let s_i = builder.values[base_vals]
                         let s_len = builder.values[base_vals + 1usize]
                         let s_b = builder.values[base_vals + 2usize]
-                        builder.emit_value(Operation.SliceIndex(s_b.slot, s_i.slot, Scalar.Usize, DataType.Scalar(Scalar.U8), false), DataType.Scalar(Scalar.U8), at)
+                        builder.emit_value(Operation.SliceIndex(s_b.slot, s_i.slot, Scalar.Usize, DataType.from_scalar(Scalar.U8), false), DataType.from_scalar(Scalar.U8), at)
                         let ch = try builder.pop_value(at)
                         builder.emit(Operation.Integer(Scalar.U8, 128u128), Scalar.U8, at)
                         let lim = try builder.pop_value(at)
@@ -2331,10 +2331,10 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
                         let recv_ty = if let present(rf) = expressions.expression(recv_id) { value_type(checked[0usize].types, rf) } else { none }
                         let src_ty = if let present(af) = expressions.expression(arg0_id) { value_type(checked[0usize].types, af) } else { none }
                         let elem_ty = if let present(st) = src_ty, let present(el) = st.slice_element() { el }
-                            else if let present(arr) = checked[0usize].types.array_or_place_opt(src_ty) { DataType.Scalar(arr.element) }
+                            else if let present(arr) = checked[0usize].types.array_or_place_opt(src_ty) { DataType.from_scalar(arr.element) }
                             else if let present(rt) = recv_ty, let present(el) = rt.slice_element() { el }
-                            else if let present(arr) = checked[0usize].types.array_or_place_opt(recv_ty) { DataType.Scalar(arr.element) }
-                            else { DataType.Scalar(Scalar.U8) }
+                            else if let present(arr) = checked[0usize].types.array_or_place_opt(recv_ty) { DataType.from_scalar(arr.element) }
+                            else { DataType.from_scalar(Scalar.U8) }
                         let dst_arr_opt: ScalarArray? = if let present(DataType.Array(arr)) = recv_ty { present(arr) } else if let present(ty) = recv_ty { checked[0usize].types.mut_array_place(ty) } else { none }
                         let src_arr_opt: ScalarArray? = if let present(arr) = checked[0usize].types.array_or_place_opt(src_ty) { present(arr) } else { none }
                         builder.emit(Operation.SliceLength(dst_slot), Scalar.Usize, at)
@@ -2601,7 +2601,7 @@ fn lower_format_recipe<region r>(mut builder: Builder<region r>, read source: So
                 let ptr_dt = try field_data_type(checked[0usize].types, checked[list_p.module_index].products[list_p.index].fields[0usize].field_type, span)
                 builder.emit_value(Operation.LoadField(list_p, 0usize, cur_v.slot), ptr_dt, span)
                 let p_v = try builder.pop_value(span)
-                builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.Scalar(Scalar.Usize), span)
+                builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.from_scalar(Scalar.Usize), span)
                 let l_v = try builder.pop_value(span)
                 builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), p_v.slot, l_v.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
                 let b_v = try builder.pop_value(span)

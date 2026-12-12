@@ -846,7 +846,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         return DataType.Erased(shape)
     }
     // `some I` results hide a concrete type inferred from the body (main.mt infer_results).
-    if result && annotation.kind.is(NodeKind.TypeOpaque) { return DataType.Scalar(Scalar.Unit) }
+    if result && annotation.kind.is(NodeKind.TypeOpaque) { return DataType.from_scalar(Scalar.Unit) }
     if annotation.kind.is(NodeKind.TypeCallable) {
         if permits_aggregate, let present(id) = declarations[module_index].callable_types.get(annotation.span.begin) {
             return DataType.Callable(*id)
@@ -859,10 +859,9 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         if syntax.kind.is(NodeKind.TypeSources) || syntax.kind.is(NodeKind.TypeBorrow) {
             let inner = try signature_type(store, sources, declarations, layouts, mounts, libraries, module_index, syntax, true, false, true, true)
             return if let present((id, _)) = store.product_place(inner) { DataType.Optional(mettle_types.CopyPayload.ReadProduct(id)) } else if let present((id, place_access)) = store.enumeration_place(inner), let PointerAccess.Read = place_access { if declarations[id.module_index].enumerations[id.index].copyable { DataType.Optional(mettle_types.CopyPayload.Enumeration(id)) }
-                    else { DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(id)) } } else { match inner {
+                    else { DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(id)) } } else if let present(s) = inner.scalar() { DataType.Optional(mettle_types.CopyPayload.Scalar(s)) } else { match inner {
                 DataType.Product(id) | DataType.ReadByteProduct(id) => DataType.Optional(mettle_types.CopyPayload.Product(id)),
                 DataType.Enumeration(id) => DataType.Optional(mettle_types.CopyPayload.Enumeration(id)),
-                DataType.Scalar(s) => DataType.Optional(mettle_types.CopyPayload.Scalar(s)),
                 DataType.Text(_) => DataType.Optional(mettle_types.CopyPayload.Text),
                 DataType.Erased(shape) => DataType.Optional(mettle_types.CopyPayload.Erased(shape)),
                 _ => DataType.ByteSlicePointer(PointerAccess.Read),
@@ -908,7 +907,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
     }
     if annotation.kind.is(NodeKind.TypeName) &&
         read bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Never" {
-        return DataType.Scalar(Scalar.Never)
+        return DataType.from_scalar(Scalar.Never)
     }
     if permits_aggregate, let present(pointee) = try static_read_pointee(bytes, source.syntax, annotation) {
         if byte_slice_annotation(bytes, source.syntax, pointee) { return DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) }
@@ -1089,7 +1088,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
     }
     let target = try product_pointee(sources, declarations, mounts, libraries, module_index, none, annotation)
     match target {
-        Pointee.Scalar(scalar) => DataType.Scalar(scalar),
+        Pointee.Scalar(scalar) => DataType.from_scalar(scalar),
         Pointee.Product(id) => {
             if has_byte_tail(layouts[id.module_index][id.index]) {
                 if implicit_read { return DataType.ReadByteProduct(id) }

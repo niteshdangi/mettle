@@ -242,7 +242,6 @@ fn data_layout(read program: Program, value_type: DataType, mut layouts: Map<(us
             }
             if item.byte_tail { (16u64, 8u64) } else { (8u64, 8u64) }
         } else if let present(_) = program.types.pointer_of(value_type) { (8u64, 8u64) } else if let present((_, _)) = program.types.place_of(value_type) { (8u64, 8u64) } else { match value_type {
-        DataType.Scalar(scalar) => scalar_layout(scalar),
         DataType.Array(array) => {
             let element = scalar_layout(array.element)
             (element.0 * array.count as u64, element.1)
@@ -323,8 +322,6 @@ fn append_data_type(mut out: String, read program: Program, value_type: DataType
                 out.push_str("ptr")
             }
         } else if let present(_) = program.types.pointer_of(value_type) { out.push_str("ptr") } else if let present((_, _)) = program.types.place_of(value_type) { out.push_str("ptr") } else { match value_type {
-        DataType.Scalar(Scalar.Unit) | DataType.Scalar(Scalar.Never) => out.push_str("{}"),
-        DataType.Scalar(scalar) => out.push_str(llvm_type(scalar)),
         DataType.Array(array) => {
             let count = array.count
             let ty = llvm_type(array.element)
@@ -391,11 +388,7 @@ internal fn store_scalar(id: mettle_types.TypeId): Scalar? {
 }
 
 internal fn data_scalar(ty: DataType): Scalar? {
-    match ty {
-        DataType.Scalar(sc) => present(sc),
-        DataType.Store(id) => store_scalar(id),
-        _ => none
-    }
+    ty.scalar()
 }
 
 internal fn is_unit_type(ty: DataType): bool {
@@ -988,8 +981,8 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
             },
             Operation.EraseView(table, _) => { return DataType.Erased(table.shape) },
             Operation.ErasedData(_, pointer) => { return program.types.thin_pointer(pointer) },
-            Operation.ErasedSize(_) | Operation.ErasedAlign(_) => { return DataType.Scalar(Scalar.Usize) },
-            Operation.ErasedDrop(_) => { return DataType.Scalar(Scalar.Unit) },
+            Operation.ErasedSize(_) | Operation.ErasedAlign(_) => { return DataType.from_scalar(Scalar.Usize) },
+            Operation.ErasedDrop(_) => { return DataType.from_scalar(Scalar.Unit) },
             Operation.ErasedCall(subject, method, _) => {
                 let DataType.Erased(shape) = slot_data_type(program, function, block, subject) else {
                     core.panic.panic("erased call receiver is not erased in slot_data_type")
@@ -1013,20 +1006,20 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                 } else if ext.kind == 5u8 || ext.kind == 8u8 || ext.kind == 0u8 || ext.kind == 25u8 || ext.kind == 42u8 || ext.kind == 43u8 || ext.kind == 44u8 || ext.kind == 45u8 || ext.kind == 51u8 {
                     return ext.decode_type()
                 } else if ext.kind == 1u8 {
-                    return DataType.Scalar(Scalar.Usize)
+                    return DataType.from_scalar(Scalar.Usize)
                 } else if ext.kind == 2u8 {
-                    return DataType.Scalar(Scalar.Bool)
+                    return DataType.from_scalar(Scalar.Bool)
                 } else if ext.kind == 6u8 || ext.kind == 7u8 || ext.kind == 17u8 || ext.kind == 19u8 || ext.kind == 24u8 || ext.kind == 50u8 || ext.kind == 52u8 || ext.kind == 53u8 || ext.kind == 54u8 {
-                    return DataType.Scalar(Scalar.Unit)
+                    return DataType.from_scalar(Scalar.Unit)
                 } else if ext.kind == 55u8 {
-                    return DataType.Scalar(if ext.flags == 1u8 { Scalar.Unit } else { ext.scalar })
+                    return DataType.from_scalar(if ext.flags == 1u8 { Scalar.Unit } else { ext.scalar })
                 } else if ext.kind >= 9u8 && ext.kind <= 11u8 {
                     if ext.flags == 1u8 { return ext.decode_type() }
                     return DataType.Optional(mettle_types.CopyPayload.Scalar(ext.scalar))
                 } else if (ext.kind >= 12u8 && ext.kind <= 14u8) || ext.kind == 16u8 || ext.kind == 22u8 {
-                    return DataType.Scalar(ext.scalar)
+                    return DataType.from_scalar(ext.scalar)
                 } else if ext.kind == 15u8 {
-                    return DataType.Scalar(if ext.flags == 0u8 || ext.flags == 1u8 { Scalar.U32 } else { ext.scalar })
+                    return DataType.from_scalar(if ext.flags == 0u8 || ext.flags == 1u8 { Scalar.U32 } else { ext.scalar })
                 } else if ext.kind == 20u8 {
                     return DataType.OptionalCell(ProductId(ext.mod_idx, ext.type_idx), PointerAccess.Mut)
                 } else if ext.kind == 21u8 {
@@ -1047,13 +1040,13 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                 if p >= function.parameters.len() { core.panic.panic("out-of-range parameter in slot_data_type") }
                 return function.parameters[p]
             },
-            Operation.Integer(s, _) | Operation.Float(s, _) | Operation.Arithmetic(_, s, _, _) | Operation.WrappingSub(s, _, _) | Operation.WrappingAdd(s, _, _) | Operation.WrappingMul(s, _, _) | Operation.RotateRight(s, _, _) | Operation.Bitwise(_, s, _, _) | Operation.Shift(_, s, _, _, _) | Operation.Negate(s, _) | Operation.Cast(_, s, _) | Operation.PointerReadUnaligned(s, _) => { return DataType.Scalar(s) },
-            Operation.Boolean(_) | Operation.Compare(_, _, _, _) | Operation.EnumTest(_, _, _) | Operation.PointerEqual(_, _, _) | Operation.OwnedOptionalPresent(_) => { return DataType.Scalar(Scalar.Bool) },
-            Operation.TrailingZeros(_, _) => { return DataType.Scalar(Scalar.U32) },
-            Operation.TypeIdentity(_) | Operation.SliceLength(_) => { return DataType.Scalar(Scalar.Usize) },
+            Operation.Integer(s, _) | Operation.Float(s, _) | Operation.Arithmetic(_, s, _, _) | Operation.WrappingSub(s, _, _) | Operation.WrappingAdd(s, _, _) | Operation.WrappingMul(s, _, _) | Operation.RotateRight(s, _, _) | Operation.Bitwise(_, s, _, _) | Operation.Shift(_, s, _, _, _) | Operation.Negate(s, _) | Operation.Cast(_, s, _) | Operation.PointerReadUnaligned(s, _) => { return DataType.from_scalar(s) },
+            Operation.Boolean(_) | Operation.Compare(_, _, _, _) | Operation.EnumTest(_, _, _) | Operation.PointerEqual(_, _, _) | Operation.OwnedOptionalPresent(_) => { return DataType.from_scalar(Scalar.Bool) },
+            Operation.TrailingZeros(_, _) => { return DataType.from_scalar(Scalar.U32) },
+            Operation.TypeIdentity(_) | Operation.SliceLength(_) => { return DataType.from_scalar(Scalar.Usize) },
             Operation.AtomicOrder(_) => { return DataType.AtomicOrdering },
             Operation.AtomicLoad(addr, _) => {
-                return if let present((sc, _)) = program.types.scalar_place(slot_data_type(program, function, block, addr)) { DataType.Scalar(sc) } else { match slot_data_type(program, function, block, addr) {
+                return if let present((sc, _)) = program.types.scalar_place(slot_data_type(program, function, block, addr)) { DataType.from_scalar(sc) } else { match slot_data_type(program, function, block, addr) {
                     DataType.ReadAtomicPointer(sc) => program.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Scalar(sc))),
                     _ => core.panic.panic("invalid atomic load address in slot_data_type"),
                 } }
@@ -1144,7 +1137,7 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
             Operation.BlackBox(ty, _) => { return ty },
             Operation.StaticArrayIndex(array, _, _) => {
                 if array >= program.static_arrays.len() { core.panic.panic("out-of-range static array in slot_data_type") }
-                return DataType.Scalar(program.static_arrays[array].element)
+                return DataType.from_scalar(program.static_arrays[array].element)
             },
             Operation.CaptureCall(target, _) => {
                 let present(callee) = lookup_function(program, target) else {
@@ -1174,7 +1167,7 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                     core.panic.panic("out-of-range callable contract in slot_data_type")
                 }
                 let sig = read program.callables[contract]
-                return if let present(o) = sig.outcome { DataType.Outcome(o) } else { DataType.Scalar(sig.result) }
+                return if let present(o) = sig.outcome { DataType.Outcome(o) } else { DataType.from_scalar(sig.result) }
             },
             Operation.AssemblyOutput(source, output) => {
                 if source < count || source - count >= block.instructions.len() {
@@ -1185,13 +1178,13 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                         if output >= asm.outputs.len() {
                             core.panic.panic("out-of-range AssemblyOutput index in slot_data_type")
                         }
-                        return DataType.Scalar(asm.outputs[output].0)
+                        return DataType.from_scalar(asm.outputs[output].0)
                     },
                     _ => { core.panic.panic("AssemblyOutput source is not InlineAssembly in slot_data_type") }
                 }
             },
             Operation.Unit | Operation.StoreStorage(_, _) | Operation.InitOwned(_, _) | Operation.DropOwned(_) | Operation.SplitOwned(_, _, _) | Operation.StoreOptionalField(_, _, _, _) | Operation.DropOptionalField(_, _, _) | Operation.ReplaceOptionalCell(_, _, _) | Operation.InitializeResultField(_, _, _) | Operation.FinishResult | Operation.InlineAssembly(_) => {
-                return DataType.Scalar(Scalar.Unit)
+                return DataType.from_scalar(Scalar.Unit)
             }
         }
     }
@@ -1405,14 +1398,14 @@ fn storage_type(read program: Program, read function: Function, read block: Bloc
         Operation.StaticAddress(id) => {
             if id.index >= program.statics.len() { core.panic.panic("out-of-range static in storage_type") }
             match program.statics[id.index].initializer {
-                mettle_types.StaticInitializer.Scalar(scalar, _) | mettle_types.StaticInitializer.MutableScalar(scalar, _) => DataType.Scalar(scalar),
+                mettle_types.StaticInitializer.Scalar(scalar, _) | mettle_types.StaticInitializer.MutableScalar(scalar, _) => DataType.from_scalar(scalar),
                 mettle_types.StaticInitializer.EmptyOptionalCell(id) => DataType.Optional(mettle_types.CopyPayload.Product(id)),
                 mettle_types.StaticInitializer.AtomicNull(_) => core.panic.panic("atomic static in storage_type")
             }
         },
         Operation.ProjectStorage(id, member, _) => product_field_type(program, id, member),
         Operation.ProjectOptionalField(payload_prod, _, _, _) => DataType.Optional(mettle_types.CopyPayload.Product(payload_prod)),
-        Operation.IndexArray(array, _, _, _) => DataType.Scalar(array.element),
+        Operation.IndexArray(array, _, _, _) => DataType.from_scalar(array.element),
         Operation.SliceIndex(_, _, _, element, true) => element,
         Operation.Ext(ext) => {
             let dt = ext.decode_type()
@@ -1506,7 +1499,7 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                     // Ext(3) changes the place type but aliases the original thin pointer.
                     let payload = if let present(pointer) = program.types.pointer_of(place_ty) { pointer.pointee.value_type() }
                         else if let present((p, _)) = program.types.product_place(place_ty) { DataType.Product(p) }
-                        else if let present((s, _)) = program.types.scalar_place(place_ty) { DataType.Scalar(s) }
+                        else if let present((s, _)) = program.types.scalar_place(place_ty) { DataType.from_scalar(s) }
                         else if let present(e) = program.types.read_enumeration_place(place_ty) { DataType.Enumeration(e) }
                         else { match place_ty {
                         DataType.Store(sid) => {

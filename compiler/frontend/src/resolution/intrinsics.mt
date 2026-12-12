@@ -808,7 +808,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             context.mounts, context.libraries, context.owner.module_index, target_node, true, true, false, false)
         let operand = child(parsed, arguments, 0u32)
         let value = try expression(context, mut body, operand, reachable, false, false, none, false, false, true)
-        if let present(src_vt) = value, let DataType.Scalar(target_sc) = target_dt {
+        if let present(src_vt) = value, let present(target_sc) = target_dt.scalar() {
             let target_size = target_sc.hosted_layout().size
             let src_size: u64 = match src_vt {
                 ValueType.Concrete(sc) => sc.hosted_layout().size,

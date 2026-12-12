@@ -357,7 +357,7 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
             let res_ty = if let present(o) = c_sig.outcome {
                 DataType.Outcome(o)
             } else if let present(rt) = substitute(context.types.store, generic.result, actual_types.as_slice(), context.layouts) { rt }
-            else { DataType.Scalar(c_sig.result) }
+            else { DataType.from_scalar(c_sig.result) }
             let err_ty = if let present(abstract_err) = generic.error {
                 substitute(context.types.store, abstract_err, actual_types.as_slice(), context.layouts)
             } else if let present(ep) = c_sig.error {
@@ -380,7 +380,8 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
 
 fn inferred_callable<region r>(read context: Context<region r>, read generic: super.super.GenericSignature,
     read arguments: [GenericArgument], unsafe_call: bool): usize? {
-    let present(DataType.Scalar(result)) = substitute(context.types.store, generic.result, arguments, context.layouts) else { return none }
+    let present(res_dt) = substitute(context.types.store, generic.result, arguments, context.layouts) else { return none }
+    let present(result) = res_dt.scalar() else { return none }
     if generic.error.is_present() || !generic.regions.is_empty() { return none }
     let callables = read context.declarations[0usize].callables
     for index in 0usize..callables.len() {
@@ -1645,7 +1646,7 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
             }
             if !matches { continue }
             let present(target) = context.declarations[owner].closure_bodies.get((context.owner.index, id.index)) else {
-                body.closure_demand = present(super.super.ClosureDemand(id, root, DataType.Scalar(scalar), present(index)))
+                body.closure_demand = present(super.super.ClosureDemand(id, root, DataType.from_scalar(scalar), present(index)))
                 throw unsupported(item.span)
             }
             return finish_expression(mut body, id, present(ValueType.Callable(index)), present(Binding.FunctionAddress(*target)), false)

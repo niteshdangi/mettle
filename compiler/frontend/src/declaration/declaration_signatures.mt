@@ -50,7 +50,7 @@ internal fn register_product_destructor(read store: mettle_types.TypeStore, read
     let parameter_owner = declarations[owner].parameters.len()
     declarations[owner].parameter_owners.push(parameter_owner)
     declarations[owner].parameters.push(take bindings)
-    declarations[owner].functions.push(Function(destructor, body, DataType.Scalar(Scalar.Unit),
+    declarations[owner].functions.push(Function(destructor, body, DataType.from_scalar(Scalar.Unit),
         alloc.vec.from_array([store.place(Pointee.Product(product), PointerAccess.Mut)]), false, 0usize,
         InlineHint.Default, false, false, none, none, none, none, List<usize>()))
     declarations[owner].products[product.index].destructor_function = present(FunctionId(owner, index))
@@ -607,7 +607,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                                 annotation, true, true, false, true) {
                                 success(DataType.Product(product)) => present(GenericType.Product(product)),
                                 success(DataType.Enumeration(id)) => present(GenericType.Enumeration(id)),
-                                success(DataType.Scalar(scalar)) => present(GenericType.Scalar(scalar)),
+                                success(dt) if dt.scalar().is_present() => { let scalar = dt.scalar().or_panic(); present(GenericType.Scalar(scalar)) },
                                 _ => present(GenericType.Scalar(Scalar.Unit))
                             }
                         }
@@ -640,7 +640,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                                 match capture signature_type(store, sources, declarations, layouts,
                                     module_mounts, libraries, module_index, annotation, true, false, false, true) {
                                     success(DataType.Product(product)) => GenericType.MutProduct(product),
-                                    success(DataType.Scalar(scalar)) => GenericType.Scalar(scalar),
+                                    success(dt) if dt.scalar().is_present() => { let scalar = dt.scalar().or_panic(); GenericType.Scalar(scalar) },
                                     success(DataType.Enumeration(id)) => GenericType.Enumeration(id),
                                     _ => GenericType.Scalar(Scalar.Unit)
                                 }
@@ -737,7 +737,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                                     success(DataType.Product(product)) => GenericType.Product(product),
                                     success(DataType.Enumeration(id)) => GenericType.Enumeration(id),
                                     success(DataType.Optional(payload)) => GenericType.Optional(payload),
-                                    success(DataType.Scalar(scalar)) => GenericType.Scalar(scalar),
+                                    success(dt) if dt.scalar().is_present() => { let scalar = dt.scalar().or_panic(); GenericType.Scalar(scalar) },
                                     success(DataType.Store(tid)) => if store.is_pointer(tid) { GenericType.Store(tid) } else { GenericType.Scalar(Scalar.Unit) },
                                     success(DataType.ByteSlicePointer(access)) => GenericType.ByteSlicePointer(access),
                                     _ => GenericType.Scalar(Scalar.Unit)
@@ -793,7 +793,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                                 success(DataType.Product(product)) => present(GenericType.Product(product)),
                                 success(DataType.Enumeration(id)) => present(GenericType.Enumeration(id)),
                                 success(DataType.Optional(payload)) => present(GenericType.Optional(payload)),
-                                success(DataType.Scalar(scalar)) => present(GenericType.Scalar(scalar)),
+                                success(dt) if dt.scalar().is_present() => { let scalar = dt.scalar().or_panic(); present(GenericType.Scalar(scalar)) },
                                 success(DataType.Store(tid)) => if store.is_pointer(tid) { present(GenericType.Store(tid)) } else { present(GenericType.Scalar(Scalar.Unit)) },
                                 success(DataType.ByteSlicePointer(access)) => present(GenericType.ByteSlicePointer(access)),
                                 success(DataType.Text(SliceBacking.Static)) => present(GenericType.StaticText),
@@ -884,7 +884,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                         DataType.Enumeration(enumeration)
                     },
                     InherentOwner.Scalar(scalar) => {
-                        if taking || !scalar.has_scalar_storage() { DataType.Scalar(scalar) }
+                        if taking || !scalar.has_scalar_storage() { DataType.from_scalar(scalar) }
                         else if writable { store.place(Pointee.Scalar(scalar), PointerAccess.Mut) }
                         else { store.place(Pointee.Scalar(scalar), PointerAccess.Read) }
                     },
@@ -1257,7 +1257,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                     annotation, binder, present(0usize), false, true)
             } else { none }
             let result = if let present(product) = header.constructor { store.place(Pointee.Product(product), PointerAccess.Mut) }
-                else if annotation.kind.is(NodeKind.Block) { DataType.Scalar(Scalar.Unit) }
+                else if annotation.kind.is(NodeKind.Block) { DataType.from_scalar(Scalar.Unit) }
                 else if annotation.kind.is(NodeKind.TypeName) &&
                     read bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Self",
                     let present(p) = method_owners.get((module_index, method_index)) { DataType.Product(*p) }
@@ -1422,7 +1422,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                 present(read_product_type(store, product, layouts[product.module_index][product.index]))
             } else if let interfaces.Target.Scalar(scalar) = implementation.target {
                 if scalar.has_scalar_storage() { present(store.place(Pointee.Scalar(scalar), PointerAccess.Read)) }
-                else if scalar.is(Scalar.Never) { present(DataType.Scalar(Scalar.Never)) }
+                else if scalar.is(Scalar.Never) { present(DataType.from_scalar(Scalar.Never)) }
                 else { none }
             } else if let interfaces.Target.Enumeration(id) = implementation.target {
                 present(DataType.Enumeration(id))

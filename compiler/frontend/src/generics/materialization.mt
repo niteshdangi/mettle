@@ -646,7 +646,7 @@ fn identity_to_data(read store: mettle_types.TypeStore, identity: TypeIdentity, 
         TypeIdentity.Named(Pointee.Scalar(s)) => {
             if read access == b"read" && s.has_scalar_storage() { store.place(Pointee.Scalar(s), PointerAccess.Read) }
             else if read access == b"mut" && s.has_scalar_storage() { store.place(Pointee.Scalar(s), PointerAccess.Mut) }
-            else { DataType.Scalar(s) }
+            else { DataType.from_scalar(s) }
         },
         TypeIdentity.Named(Pointee.Product(p)) => {
             if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) }
@@ -684,7 +684,7 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
     let module_mounts = read mounts[sources[owner].package_index]
     var ann = annotation
     while ann.kind.is(NodeKind.TypeGroup) { ann = node(parsed, child(parsed, ann, 0u32)) }
-    if ann.kind.is(NodeKind.Block) { return DataType.Scalar(Scalar.Unit) }
+    if ann.kind.is(NodeKind.Block) { return DataType.from_scalar(Scalar.Unit) }
     if ann.kind.is(NodeKind.TypeName) && ann.children.end - ann.children.begin == 1u32 {
         let sp = try name(bytes, parsed, node(parsed, child(parsed, ann, 0u32)))
         if sp.as_slice() == b"Self" {
@@ -749,8 +749,7 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
         if pt.kind.is(NodeKind.TypeSlice) { return DataType.ByteSlicePointer(acc) }
         let res = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
             mut applications, owner, product, substitutions, pt, b"", false)
-        return if let present(_) = registry.store.pointer_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.Usize))) } else { match res {
-            DataType.Scalar(s) => registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(s))),
+        return if let present(_) = registry.store.pointer_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.Usize))) } else if let present(s) = res.scalar() { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(s))) } else { match res {
             DataType.Product(p) => registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Product(p))),
             DataType.Enumeration(e) => registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Enumeration(e))),
             DataType.Optional(payload) => registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.from_optional(payload))),

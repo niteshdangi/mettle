@@ -409,7 +409,7 @@ pub parent fn lower_pattern_test<region r>(mut builder: Builder<region r>, read 
     let input = try builder.pop_value(span)
     if let present(cond_fact) = expressions.expression(condition_id),
         let present(Binding.OptionalPattern(binding_index)) = cond_fact.binding {
-        let joined = builder.continuation(present(DataType.Scalar(Scalar.Bool)), span)
+        let joined = builder.continuation(present(DataType.from_scalar(Scalar.Bool)), span)
         let missed = builder.continuation(none, span)
         if let DataType.OptionalCell(prod, PointerAccess.Mut) = input.value_type {
             let matched = builder.continuation(none, span, false, alloc.vec.from_array([checked[0usize].types.place(Pointee.Product(prod), PointerAccess.Read)]))
@@ -579,7 +579,7 @@ pub parent fn lower_pattern_test<region r>(mut builder: Builder<region r>, read 
         builder.emit(try enum_test(expressions, pattern, input.slot, span), Scalar.Bool, span)
         return
     }
-    let joined = builder.continuation(present(DataType.Scalar(Scalar.Bool)), span)
+    let joined = builder.continuation(present(DataType.from_scalar(Scalar.Bool)), span)
     let missed = builder.continuation(none, span)
     if let present(src_root) = input.root {
         match input.value_type {
@@ -702,7 +702,7 @@ pub parent fn lower_pattern_test<region r>(mut builder: Builder<region r>, read 
 
 pub parent fn field_data_type(read types: mettle_types.TypeStore, field: FieldType, span: Span): DataType throws LoweringError {
     match field {
-        FieldType.Scalar(scalar) => DataType.Scalar(scalar),
+        FieldType.Scalar(scalar) => DataType.from_scalar(scalar),
         FieldType.Array(array) => DataType.Array(array),
         FieldType.Product(target) => DataType.Product(target),
         FieldType.Enumeration(target) => DataType.Enumeration(target),
@@ -1029,8 +1029,8 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
         return
     }
     if pnode.kind.is(NodeKind.PatternArray) {
-        let elem_ty: DataType? = if let present(a) = checked[0usize].types.array_or_place_opt(expected_ty) { present(DataType.Scalar(a.element)) } else { match expected_ty {
-            present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.MutableBytes(_)) => present(DataType.Scalar(Scalar.U8)),
+        let elem_ty: DataType? = if let present(a) = checked[0usize].types.array_or_place_opt(expected_ty) { present(DataType.from_scalar(a.element)) } else { match expected_ty {
+            present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.MutableBytes(_)) => present(DataType.from_scalar(Scalar.U8)),
             present(DataType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous)) => present(if checked[p.module_index].products[p.index].copyable { DataType.Product(p) } else { checked[0usize].types.place(Pointee.Product(p), PointerAccess.Read) }),
             present(DataType.TrackedSlice(se, _)) => present(se.value_type()),
             _ => none
@@ -1765,7 +1765,7 @@ pub parent fn lower_nested_pattern<region r>(mut builder: Builder<region r>, rea
         let scalar_v = if let present((_, _)) = checked[0usize].types.scalar_place(value.value_type) {
             try builder.load(value, at)
         } else { value }
-        if let DataType.Scalar(sc) = scalar_v.value_type, pnode.children.end - pnode.children.begin == 2u32 {
+        if let present(sc) = scalar_v.value_type.scalar(), pnode.children.end - pnode.children.begin == 2u32 {
             let lo_id = child(parsed, pnode, 0usize)
             let hi_id = child(parsed, pnode, 1usize)
             let present(lo_bits) = scalar_pattern_bits(source, parsed, expressions, lo_id, sc) else {
@@ -1801,7 +1801,7 @@ pub parent fn lower_nested_pattern<region r>(mut builder: Builder<region r>, rea
         let scalar_v = if let present((_, _)) = checked[0usize].types.scalar_place(value.value_type) {
             try builder.load(value, at)
         } else { value }
-        if let DataType.Scalar(Scalar.Bool) = scalar_v.value_type {
+        if scalar_v.value_type.is_scalar(Scalar.Bool) {
             let bval = source.bytes[at.begin as usize] == b't'
             builder.emit(Operation.Boolean(bval), Scalar.Bool, at)
             let lit = try builder.pop_value(at)
@@ -1819,7 +1819,7 @@ pub parent fn lower_nested_pattern<region r>(mut builder: Builder<region r>, rea
         let scalar_v = if let present((_, _)) = checked[0usize].types.scalar_place(value.value_type) {
             try builder.load(value, at)
         } else { value }
-        if let DataType.Scalar(sc) = scalar_v.value_type,
+        if let present(sc) = scalar_v.value_type.scalar(),
             let present(bits) = scalar_pattern_bits(source, parsed, expressions, pat_id, sc) {
             let literal = if sc.is(Scalar.Bool) { Operation.Boolean(bits != 0u128) }
                 else { Operation.Integer(sc, bits) }

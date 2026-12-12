@@ -156,13 +156,13 @@ fn append_coro_field_types(read parsed: Parsed, read expressions: BodyFacts, rea
                         let present(Binding.ByteWindows(base_id, _)) = sf.binding,
                         let present(bf) = expressions.expression(base_id),
                         let present(bt) = value_type(checked[0usize].types, bf) {
-                        stack.push(DataType.Scalar(Scalar.Usize))
-                        stack.push(DataType.Scalar(Scalar.Usize))
+                        stack.push(DataType.from_scalar(Scalar.Usize))
+                        stack.push(DataType.from_scalar(Scalar.Usize))
                         stack.push(bt)
-                        stack.push(DataType.Scalar(Scalar.Usize))
+                        stack.push(DataType.from_scalar(Scalar.Usize))
                     } else if let present(sf) = expressions.expression(range_id), let present(st) = value_type(checked[0usize].types, sf) {
-                        stack.push(DataType.Scalar(Scalar.Usize))
-                        stack.push(DataType.Scalar(Scalar.Usize))
+                        stack.push(DataType.from_scalar(Scalar.Usize))
+                        stack.push(DataType.from_scalar(Scalar.Usize))
                         stack.push(st)
                     }
                 }
@@ -181,7 +181,7 @@ fn append_coro_field_types(read parsed: Parsed, read expressions: BodyFacts, rea
 pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
     read body_params: List<DataType>): CoroutinePlan throws LoweringError {
     var fields = List<DataType>()
-    fields.push(DataType.Scalar(Scalar.I32))
+    fields.push(DataType.from_scalar(Scalar.I32))
     var owned_params = with_capacity<bool>(body_params.len())
     for ty in body_params.as_slice() {
         owned_params.push(owns_value(checked, ty))
@@ -360,7 +360,7 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
 pub parent fn lower_async_constructor(read plan: CoroutinePlan, coro_id: ProductId, read signature: frontend.Function,
     read checked: List<CheckedModule>, span: Span): Function throws LoweringError {
     var builder = Builder(List<PendingBlock>(), 0usize, List<Value>(), List<LocalValue>(), List<usize?>(),
-        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), Set<usize>(), Map<usize, usize>(), List<usize>(), none, none, DataType.Scalar(Scalar.Unit), read checked[0usize].types)
+        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), Set<usize>(), Map<usize, usize>(), List<usize>(), none, none, DataType.from_scalar(Scalar.Unit), read checked[0usize].types)
     let _ = builder.add_block(List<DataType>(), span)
     var args = with_capacity<usize>(plan.fields.len())
     builder.emit(Operation.Integer(Scalar.I32, 0u128), Scalar.I32, span)
@@ -545,7 +545,7 @@ pub parent fn init_async_entry<region r>(mut builder: Builder<region r>, read ex
     }
     builder.emit_value(Operation.Parameter(0usize), builder.types.place(Pointee.Product(coro_id), PointerAccess.Mut), span)
     let self_param = try builder.pop_value(span)
-    builder.emit_value(Operation.LoadField(coro_id, 0usize, self_param.slot), DataType.Scalar(Scalar.I32), span)
+    builder.emit_value(Operation.LoadField(coro_id, 0usize, self_param.slot), DataType.from_scalar(Scalar.I32), span)
     var current_state = (try builder.pop_value(span)).slot
     builder.emit_value(Operation.ProjectStorage(coro_id, 0usize, self_param.slot), builder.types.place(Pointee.Scalar(Scalar.I32), PointerAccess.Mut), span)
     let state_ptr = try builder.pop_value(span)
@@ -556,7 +556,7 @@ pub parent fn init_async_entry<region r>(mut builder: Builder<region r>, read ex
     for case_idx in 0usize..total_cases {
         let target = if case_idx == 0usize { start_block } else { resumes[case_idx - 1usize] }
         let has_more = case_idx + 1usize < total_cases
-        let next_params = if has_more { alloc.vec.from_array([DataType.Scalar(Scalar.I32)]) } else { List<DataType>() }
+        let next_params = if has_more { alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]) } else { List<DataType>() }
         let next_dispatch = builder.add_block(take next_params, span)
         let next_args = if has_more { alloc.vec.from_array([current_state]) } else { List<usize>() }
         builder.emit(Operation.Integer(Scalar.I32, case_idx as u128), Scalar.I32, span)

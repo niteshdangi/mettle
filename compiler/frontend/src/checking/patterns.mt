@@ -253,11 +253,7 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
             let child_id = parsed.children[position as usize + index]
             let subpattern = node(parsed, child_id)
             let ty = fields[index]
-            let ty_scalar = match ty {
-                DataType.Scalar(scalar) => present(scalar),
-                DataType.Store(tid) => store_scalar(tid),
-                _ => none
-            }
+            let ty_scalar = ty.scalar()
             if let present(scalar) = ty_scalar,
                 subpattern.kind.is(NodeKind.PatternLiteral) || subpattern.kind.is(NodeKind.PatternRange) ||
                 subpattern.kind.is(NodeKind.PatternAt) || subpattern.kind.is(NodeKind.PatternOr) {
@@ -563,11 +559,7 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
     let id = child(parsed, pattern, 1u32)
     let subpattern = node(parsed, id)
     if subpattern.kind.is(NodeKind.PatternWildcard) { return none }
-    let payload_scalar = match payload {
-        DataType.Scalar(scalar) => present(scalar),
-        DataType.Store(tid) => store_scalar(tid),
-        _ => none
-    }
+    let payload_scalar = payload.scalar()
     if let present(scalar) = payload_scalar,
         subpattern.kind.is(NodeKind.PatternLiteral) || subpattern.kind.is(NodeKind.PatternRange) ||
         subpattern.kind.is(NodeKind.PatternAt) || subpattern.kind.is(NodeKind.PatternOr) {

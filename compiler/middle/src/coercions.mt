@@ -59,7 +59,7 @@ fn optional_usize_to_optional<region r>(mut builder: Builder<region r>, read che
     }
     let joined = builder.continuation(present(expected), span, owns_value(checked, expected))
     let joined_root: usize? = if let present(rr) = builder.blocks[joined].result_root { rr.root } else { none }
-    let matched = builder.continuation(present(DataType.Scalar(Scalar.Usize)), span)
+    let matched = builder.continuation(present(DataType.from_scalar(Scalar.Usize)), span)
     let missed = builder.continuation(none, span)
     let taken = builder.edge(matched)
     let skipped = builder.edge(missed)
@@ -173,7 +173,7 @@ fn optional_to_byte_slice_pointer<region r>(mut builder: Builder<region r>, read
             let ptr_dt = try field_data_type(checked[0usize].types, checked[list_p.module_index].products[list_p.index].fields[0usize].field_type, span)
             builder.emit_value(Operation.LoadField(list_p, 0usize, cur_v.slot), ptr_dt, span)
             let p_v = try builder.pop_value(span)
-            builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.Scalar(Scalar.Usize), span)
+            builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.from_scalar(Scalar.Usize), span)
             let l_v = try builder.pop_value(span)
             builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), p_v.slot, l_v.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let b_v = try builder.pop_value(span)
@@ -187,7 +187,7 @@ fn optional_to_byte_slice_pointer<region r>(mut builder: Builder<region r>, read
                 let ptr_dt = try field_data_type(checked[0usize].types, pfields[0usize].field_type, span)
                 builder.emit_value(Operation.Project(p, 0usize, inner.slot), ptr_dt, span)
                 let pv = try builder.pop_value(span)
-                builder.emit_value(Operation.Project(p, 1usize, inner.slot), DataType.Scalar(Scalar.Usize), span)
+                builder.emit_value(Operation.Project(p, 1usize, inner.slot), DataType.from_scalar(Scalar.Usize), span)
                 let lv = try builder.pop_value(span)
                 builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), pv.slot, lv.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
                 let bv = try builder.pop_value(span)
@@ -294,7 +294,6 @@ fn is_compatible_coercion(read types: mettle_types.TypeStore, expected: DataType
             (if let present(ap) = types.product_or_place(actual) { ep.is(ap) }
             else if let DataType.RegionProduct(ap, _) = actual { ep.is(ap) } else { false }),
         DataType.Array(ea) => if let present((aa, _)) = array_place { ea.is(aa) } else { false },
-        DataType.Scalar(es) => if let present((as_, _)) = types.scalar_place(actual) { es.is(as_) } else { false },
         DataType.Enumeration(ee) => if let present(ae) = types.read_enumeration_place(actual) { ee.is(ae) } else { false },
         DataType.Product(ep) =>
             (if let present((ap, _)) = types.product_place(actual) { ep.is(ap) }
@@ -322,7 +321,7 @@ pub parent fn coerce_call_arg<region r>(mut builder: Builder<region r>, read che
     }
     if let DataType.Optional(ep) = pty,
         let DataType.Optional(CopyPayload.Scalar(Scalar.Usize)) = value.value_type,
-        value.root.is_none(), !checked[0usize].types.copy_value_type(ep).is(DataType.Scalar(Scalar.Usize)) {
+        value.root.is_none(), !checked[0usize].types.copy_value_type(ep).is(DataType.from_scalar(Scalar.Usize)) {
         return present(try optional_usize_to_optional(mut builder, checked, value, ep, pty, span))
     }
     if let DataType.Product(ep) = pty, let DataType.Product(ap) = value.value_type, !ep.is(ap) {
@@ -451,7 +450,7 @@ pub parent fn coerce_call_arg<region r>(mut builder: Builder<region r>, read che
             let ptr_dt = try field_data_type(checked[0usize].types, checked[list_p.module_index].products[list_p.index].fields[0usize].field_type, span)
             builder.emit_value(Operation.LoadField(list_p, 0usize, cur_v.slot), ptr_dt, span)
             let p_v = try builder.pop_value(span)
-            builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.Scalar(Scalar.Usize), span)
+            builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.from_scalar(Scalar.Usize), span)
             let l_v = try builder.pop_value(span)
             builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), p_v.slot, l_v.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let b_v = try builder.pop_value(span)
@@ -501,7 +500,7 @@ pub parent fn coerce_call_arg<region r>(mut builder: Builder<region r>, read che
             let ptr_dt = try field_data_type(checked[0usize].types, checked[list_p.module_index].products[list_p.index].fields[0usize].field_type, span)
             builder.emit_value(Operation.LoadField(list_p, 0usize, cur_v.slot), ptr_dt, span)
             let p_v = try builder.pop_value(span)
-            builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.Scalar(Scalar.Usize), span)
+            builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.from_scalar(Scalar.Usize), span)
             let l_v = try builder.pop_value(span)
             builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), p_v.slot, l_v.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let b_v = try builder.pop_value(span)
@@ -566,7 +565,7 @@ pub parent fn coerce_call_arg<region r>(mut builder: Builder<region r>, read che
                 let ptr_dt = try field_data_type(checked[0usize].types, checked[list_p.module_index].products[list_p.index].fields[0usize].field_type, span)
                 builder.emit_value(Operation.LoadField(list_p, 0usize, cur_v.slot), ptr_dt, span)
                 let p_v = try builder.pop_value(span)
-                builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.Scalar(Scalar.Usize), span)
+                builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.from_scalar(Scalar.Usize), span)
                 let l_v = try builder.pop_value(span)
                 builder.emit_value(Operation.Ext(ExtOp.make(8u8, pty, p_v.slot, l_v.slot)), pty, span)
                 return present(try builder.pop_value(span))
@@ -675,7 +674,7 @@ pub parent fn coerce_call_arg<region r>(mut builder: Builder<region r>, read che
             let ptr_dt = try field_data_type(checked[0usize].types, checked[list_p.module_index].products[list_p.index].fields[0usize].field_type, span)
             builder.emit_value(Operation.LoadField(list_p, 0usize, cur_v.slot), ptr_dt, span)
             let p_v = try builder.pop_value(span)
-            builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.Scalar(Scalar.Usize), span)
+            builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.from_scalar(Scalar.Usize), span)
             let l_v = try builder.pop_value(span)
             builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), p_v.slot, l_v.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let b_v = try builder.pop_value(span)
@@ -758,7 +757,6 @@ fn store_matches_data_type(read checked: List<CheckedModule>, id: TypeId, other:
     let store = read checked[0usize].types
     if let present(_) = checked[0usize].types.pointer_of(other) { store.is_pointer(id) } else { match other {
         DataType.Store(oid) => id.same(oid),
-        DataType.Scalar(sc) => if let present(bsc) = store_builtin_scalar(id) { bsc.is(sc) } else { false },
         DataType.TrackedSlice(el, _) => {
             if let present(eid) = store.slice_element(id) {
                 match el {
@@ -799,7 +797,7 @@ pub parent fn coerce_value_to<region r>(mut builder: Builder<region r>, read che
     }
     if let DataType.Optional(ep) = expected,
         let DataType.Optional(CopyPayload.Scalar(Scalar.Usize)) = value.value_type,
-        value.root.is_none(), !checked[0usize].types.copy_value_type(ep).is(DataType.Scalar(Scalar.Usize)) {
+        value.root.is_none(), !checked[0usize].types.copy_value_type(ep).is(DataType.from_scalar(Scalar.Usize)) {
         return try optional_usize_to_optional(mut builder, checked, value, ep, expected, span)
     }
     if let present(st) = checked[0usize].types.stored_type(value.value_type), st.is(expected), !owns_value(checked, expected) {
@@ -814,7 +812,7 @@ pub parent fn coerce_value_to<region r>(mut builder: Builder<region r>, read che
                 let ptr_dt = try field_data_type(checked[0usize].types, afields[0usize].field_type, span)
                 builder.emit_value(Operation.Project(ap, 0usize, value.slot), ptr_dt, span)
                 let pv = try builder.pop_value(span)
-                builder.emit_value(Operation.Project(ap, 1usize, value.slot), DataType.Scalar(Scalar.Usize), span)
+                builder.emit_value(Operation.Project(ap, 1usize, value.slot), DataType.from_scalar(Scalar.Usize), span)
                 let lv = try builder.pop_value(span)
                 builder.emit_value(Operation.Ext(ExtOp.make(8u8, expected, pv.slot, lv.slot)), expected, span)
                 return try builder.pop_value(span)
@@ -830,7 +828,7 @@ pub parent fn coerce_value_to<region r>(mut builder: Builder<region r>, read che
                 let ptr_dt = try field_data_type(checked[0usize].types, afields[0usize].field_type, span)
                 builder.emit_value(Operation.Project(ap, 0usize, value.slot), ptr_dt, span)
                 let pv = try builder.pop_value(span)
-                builder.emit_value(Operation.Project(ap, 1usize, value.slot), DataType.Scalar(Scalar.Usize), span)
+                builder.emit_value(Operation.Project(ap, 1usize, value.slot), DataType.from_scalar(Scalar.Usize), span)
                 let lv = try builder.pop_value(span)
                 builder.emit_value(Operation.Ext(ExtOp.make(8u8, expected, pv.slot, lv.slot)), expected, span)
                 return try builder.pop_value(span)

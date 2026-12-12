@@ -29,7 +29,7 @@ import super.super.checking.arguments.{ call_argument, format_argument, optional
 
 internal fn concrete_generic_type(read store: mettle_types.TypeStore, value: GenericType): DataType? {
     match value {
-        GenericType.Scalar(scalar) => present(DataType.Scalar(scalar)),
+        GenericType.Scalar(scalar) => present(DataType.from_scalar(scalar)),
         GenericType.Product(id) => present(DataType.Product(id)),
         GenericType.ReadProduct(id) => present(store.place(Pointee.Product(id), PointerAccess.Read)),
         GenericType.ReadSlice(se) => present(SliceBacking.Anonymous.view(se)),
@@ -88,7 +88,7 @@ internal fn substitute(read store: mettle_types.TypeStore, value: GenericType, r
             present(if mode == 1u8 { store.place(Pointee.Array(array), PointerAccess.Read) }
                 else if mode == 2u8 { store.place(Pointee.Array(array), PointerAccess.Mut) } else { DataType.Array(array) })
         },
-        GenericType.DirectCallback(_, _) => present(DataType.Scalar(Scalar.Unit)),
+        GenericType.DirectCallback(_, _) => present(DataType.from_scalar(Scalar.Unit)),
         GenericType.Parameter(index) => generic_value_argument(store, arguments[index]),
         GenericType.ReadParameter(index) => readonly_generic_type(store, arguments[index], layouts),
         GenericType.ReadSliceParameter(index, _) => {
@@ -139,9 +139,10 @@ internal fn generic_tuple_component<region r>(read context: Context<region r>, o
             return GenericType.Outcome(slot, err_payload)
         }
     }
-    match try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
-        context.package_mounts[context.sources[owner].package_index], context.libraries, owner, component, true, false) {
-        DataType.Scalar(scalar) => GenericType.Scalar(scalar),
+    let resolved_comp = try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
+        context.package_mounts[context.sources[owner].package_index], context.libraries, owner, component, true, false)
+    if let present(scalar) = resolved_comp.scalar() { return GenericType.Scalar(scalar) }
+    match resolved_comp {
         DataType.Product(product) => GenericType.Product(product),
         DataType.Enumeration(id) => GenericType.Enumeration(id),
         DataType.Store(id) => GenericType.Store(id),
@@ -165,8 +166,7 @@ fn specialize_tuple_result<region r>(read context: Context<region r>, mut body: 
             let required = try generic_tuple_component(context, owner, generic, component)
             substitute(context.types.store, required, arguments, context.layouts)
         }
-        let ty = match resolved {
-            present(DataType.Scalar(scalar)) => TupleComponent.Pointee(Pointee.Scalar(scalar)),
+        let ty = if let present(res_dt) = resolved, let present(scalar) = res_dt.scalar() { TupleComponent.Pointee(Pointee.Scalar(scalar)) } else { match resolved {
             present(DataType.Product(product)) => {
                 if !context.layouts[product.module_index][product.index].value_eligible &&
                     !owned_product_value(context.declarations, context.layouts, product) {
@@ -183,7 +183,7 @@ fn specialize_tuple_result<region r>(read context: Context<region r>, mut body: 
             present(DataType.Optional(payload)) => TupleComponent.Optional(payload),
             present(DataType.Store(id)) => TupleComponent.Pointee(Pointee.Store(id)),
             _ => { throw unsupported(component.span) }
-        }
+        } }
         components.push(ty)
     }
     let key = tuple_key(components.as_slice())
@@ -194,7 +194,7 @@ fn specialize_tuple_result<region r>(read context: Context<region r>, mut body: 
 
 fn generic_value_argument(read store: mettle_types.TypeStore, argument: GenericArgument): DataType? {
     match argument {
-        GenericArgument.Named(Pointee.Scalar(scalar)) => present(DataType.Scalar(scalar)),
+        GenericArgument.Named(Pointee.Scalar(scalar)) => present(DataType.from_scalar(scalar)),
         GenericArgument.Named(Pointee.Product(id)) => present(DataType.Product(id)),
         GenericArgument.Named(Pointee.Enumeration(id)) => present(DataType.Enumeration(id)),
         GenericArgument.Optional(ty) => match ty {
@@ -211,7 +211,7 @@ fn generic_value_argument(read store: mettle_types.TypeStore, argument: GenericA
         GenericArgument.Slice(pt) => if let present(se) = SliceElement.from_pointee(pt) {
             present(SliceBacking.Anonymous.view(se))
         } else { none },
-        GenericArgument.DirectCallback(_) => present(DataType.Scalar(Scalar.Unit)),
+        GenericArgument.DirectCallback(_) => present(DataType.from_scalar(Scalar.Unit)),
         GenericArgument.Store(id) => present(DataType.Store(id)),
         _ => none
     }
@@ -248,7 +248,7 @@ fn readonly_generic_type(read store: mettle_types.TypeStore, argument: GenericAr
             let present(element) = SliceElement.from_pointee(pointee) else { return none }
             present(SliceBacking.Anonymous.view(element))
         },
-        GenericArgument.Named(Pointee.Scalar(scalar)) => store.as_read_place(DataType.Scalar(scalar)),
+        GenericArgument.Named(Pointee.Scalar(scalar)) => store.as_read_place(DataType.from_scalar(scalar)),
         GenericArgument.Named(Pointee.Product(id)) => {
             let state = read layouts[id.module_index][id.index]
             if !state.read_eligible && !state.value_eligible && !has_byte_tail(state) && state.layout.is_none() { return none }
@@ -694,8 +694,8 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
         }
         let result = try signature_type(context.types.store, context.sources, context.declarations, context.layouts, context.mounts,
             context.libraries, owner, annotation, true, true, false, true)
-        if let present(_) = context.types.store.pointer_of(result) {} else { match result {
-            DataType.Scalar(_) | DataType.Product(_) | DataType.Enumeration(_) => {},
+        if let present(_) = context.types.store.pointer_of(result) {} else if result.scalar().is_present() {} else { match result {
+            DataType.Product(_) | DataType.Enumeration(_) => {},
             DataType.Optional(_) | DataType.Text(SliceBacking.Static) => {},
             DataType.Text(SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => {},
             _ => { throw unsupported(annotation.span) },
@@ -861,8 +861,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
         if let GenericType.DirectCallback(slot, bound) = parameter {
             let target = try direct_callback_argument(context, mut body, argument, declaration.module_index, bound)
             let result = context.declarations[target.module_index].functions[target.index].result
-            let identity = match result {
-                DataType.Scalar(scalar) => GenericArgument.Named(Pointee.Scalar(scalar)),
+            let identity = if let present(scalar) = result.scalar() { GenericArgument.Named(Pointee.Scalar(scalar)) } else { match result {
                 DataType.Product(product) => GenericArgument.Named(Pointee.Product(product)),
                 DataType.Enumeration(enum_id) => GenericArgument.Named(Pointee.Enumeration(enum_id)),
                 DataType.Optional(cp) => match cp {
@@ -876,7 +875,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                 DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => GenericArgument.Slice(Pointee.Scalar(Scalar.U8)),
                 DataType.Store(id) => GenericArgument.Store(id),
                 _ => { throw unsupported(span) },
-            }
+            } }
             if let CallbackOutput.Parameter(output) = bound.output {
                 if let present(previous) = inferred[output], previous.key() != identity.key() {
                     throw CheckError(CheckPhase.Type, span, "callback result does not match the generic type argument")
@@ -1395,11 +1394,11 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             if let present(ValueType.Product(exp)) = expected_value,
                 context.declarations[exp.module_index].products[exp.index].application.is_present() {
                 DataType.Product(exp)
-            } else { DataType.Scalar(Scalar.Unit) }
+            } else { DataType.from_scalar(Scalar.Unit) }
         } else if let present(ValueType.Product(exp)) = expected_value,
             context.declarations[exp.module_index].products[exp.index].application.is_present() {
             DataType.Product(exp)
-        } else { DataType.Scalar(Scalar.Unit) }
+        } else { DataType.from_scalar(Scalar.Unit) }
     } else {
         let present(substituted) = substitute(context.types.store, generic.result, actual_types.as_slice(), context.layouts) else {
             throw unsupported(arguments.span)
@@ -1562,7 +1561,7 @@ internal fn specialize_read_call<region r>(read context: Context<region r>, mut 
     if reachable && completes { try body.exclusive_loans.check_activation(mark, arguments.span) }
     body.exclusive_loans.release_to(mark)
     let result_data = match signature.result {
-        GenericType.Scalar(s) => DataType.Scalar(s),
+        GenericType.Scalar(s) => DataType.from_scalar(s),
         GenericType.Product(p) => DataType.Product(p),
         GenericType.ReadProduct(p) => context.types.store.place(Pointee.Product(p), PointerAccess.Read),
         GenericType.ReadByteProduct(p) => DataType.ReadByteProduct(p),
@@ -1570,13 +1569,13 @@ internal fn specialize_read_call<region r>(read context: Context<region r>, mut 
         GenericType.Optional(payload) => DataType.Optional(payload),
         GenericType.Store(id) => DataType.Store(id),
         GenericType.ByteSlicePointer(acc) => DataType.ByteSlicePointer(acc),
-        _ => DataType.Scalar(Scalar.Unit)
+        _ => DataType.from_scalar(Scalar.Unit)
     }
     let error_data = if let present(err) = signature.error {
         match err {
             GenericType.Product(p) => present(DataType.Product(p)),
             GenericType.Enumeration(e) => present(DataType.Enumeration(e)),
-            GenericType.Scalar(s) => present(DataType.Scalar(s)),
+            GenericType.Scalar(s) => present(DataType.from_scalar(s)),
             _ => none
         }
     } else { none }
@@ -1706,7 +1705,7 @@ internal fn intern_specialization(read store: mettle_types.TypeStore, take reque
         SpecializationArguments.ReadProducts(values) => {
             let gen = declarations[owner].function_headers[declaration].generics.as_view().or_panic()
             let res_ty = match gen.result {
-                GenericType.Scalar(s) => DataType.Scalar(s),
+                GenericType.Scalar(s) => DataType.from_scalar(s),
                 GenericType.Product(p) => DataType.Product(p),
                 GenericType.ReadProduct(p) => store.place(Pointee.Product(p), PointerAccess.Read),
                 GenericType.ReadByteProduct(p) => DataType.ReadByteProduct(p),
@@ -1714,13 +1713,13 @@ internal fn intern_specialization(read store: mettle_types.TypeStore, take reque
                 GenericType.Optional(payload) => DataType.Optional(payload),
                 GenericType.Store(id) => DataType.Store(id),
                 GenericType.ByteSlicePointer(acc) => DataType.ByteSlicePointer(acc),
-                _ => DataType.Scalar(Scalar.Unit)
+                _ => DataType.from_scalar(Scalar.Unit)
             }
             let err_ty = if let present(err) = gen.error {
                 match err {
                     GenericType.Product(p) => present(DataType.Product(p)),
                     GenericType.Enumeration(e) => present(DataType.Enumeration(e)),
-                    GenericType.Scalar(s) => present(DataType.Scalar(s)),
+                    GenericType.Scalar(s) => present(DataType.from_scalar(s)),
                     _ => none
                 }
             } else { none }
@@ -1848,11 +1847,11 @@ internal fn intern_specialization(read store: mettle_types.TypeStore, take reque
         for position in required..header.parameters.len() {
             let default_node = parameter_default(parsed, node(parsed, header.parameters[position])).or_panic()
             let data_type = parameters[position + offset]
-            let result = match data_type {
+            let result = if data_type.scalar().is_present() { data_type } else { match data_type {
                 DataType.Text(SliceBacking.Anonymous) => DataType.Text(SliceBacking.Static),
-                DataType.Text(SliceBacking.Static) | DataType.Scalar(_) | DataType.Optional(_) => data_type,
+                DataType.Text(SliceBacking.Static) | DataType.Optional(_) => data_type,
                 _ => { throw unsupported(node(parsed, default_node).span) }
-            }
+            } }
             helpers.push(Function(default_node, default_node, result, List<DataType>(), false, 0usize,
                 InlineHint.Default, false, false, none, none, none, none, List<usize>()))
         }

@@ -661,8 +661,7 @@ fn check_typed_plain_target<region r>(read context: Context<region r>, read sign
         return none
     }
     if context.types.store.is_receiver_borrow(function.result) && function.result_source.is_none() { return none }
-    let output = if let present((id, place_access)) = context.types.store.product_place(function.result), let PointerAccess.Read = place_access { GenericType.ReadProduct(id) } else { match function.result {
-        DataType.Scalar(scalar) => GenericType.Scalar(scalar),
+    let output = if let present((id, place_access)) = context.types.store.product_place(function.result), let PointerAccess.Read = place_access { GenericType.ReadProduct(id) } else if let present(scalar) = function.result.scalar() { GenericType.Scalar(scalar) } else { match function.result {
         DataType.Optional(payload) => GenericType.Optional(payload),
         DataType.Enumeration(id) => GenericType.Enumeration(id),
         DataType.Product(id) => GenericType.Product(id),
@@ -1030,7 +1029,7 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
                 false, present(scalar))
             try require_generic_type(actual, GenericType.Scalar(scalar), node(parsed, operand).span)
         }
-        if let DataType.Scalar(scalar) = result { return GenericType.Scalar(scalar) }
+        if let present(scalar) = result.scalar() { return GenericType.Scalar(scalar) }
         if contract.borrows_receiver() {
             let root = *slot
             let product = if let present((id, place_access)) = context.types.store.product_place(result), let PointerAccess.Read = place_access { id } else { match result {
@@ -1162,7 +1161,7 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
                 !function.parameters[0usize].is(context.types.store.place(Pointee.Product(product), PointerAccess.Mut)) {
                 throw CheckError(CheckPhase.Type, actual.span, "argument does not match the parameter type")
             }
-            let DataType.Scalar(result) = function.result else { throw unsupported(item.span) }
+            let present(result) = function.result.scalar() else { throw unsupported(item.span) }
             return GenericType.Scalar(result)
         }
         let args = node(parsed, child(parsed, item, 1u32))
@@ -1766,7 +1765,7 @@ fn check_generic_view_method<region r>(read context: Context<region r>, mut move
     if function.parameters.len() != 1usize || function.error.is_present() ||
         (!function.parameters[0usize].is(context.types.store.place(Pointee.Product(owner), PointerAccess.Read)) &&
             !function.parameters[0usize].is(DataType.ReadByteProduct(owner))) { throw unsupported(member.span) }
-    if let DataType.Scalar(scalar) = function.result { return GenericType.Scalar(scalar) }
+    if let present(scalar) = function.result.scalar() { return GenericType.Scalar(scalar) }
     let header = read declarations.function_headers[target.index]
     let source = source_file(context.sources, target.module_index)
     let result = node(source.syntax, header.result)
@@ -1883,8 +1882,7 @@ fn generic_optional_method<region r>(read context: Context<region r>, mut moved:
 }
 
 fn concrete_generic_type_data(read store: mettle_types.TypeStore, value: DataType): GenericType? {
-    if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { present(GenericType.MutProduct(id)) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { present(GenericType.ReadProduct(id)) } else if let present((id, place_access)) = store.enumeration_place(value), let PointerAccess.Read = place_access { present(GenericType.Enumeration(id)) } else { match value {
-        DataType.Scalar(scalar) => present(GenericType.Scalar(scalar)),
+    if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { present(GenericType.MutProduct(id)) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { present(GenericType.ReadProduct(id)) } else if let present((id, place_access)) = store.enumeration_place(value), let PointerAccess.Read = place_access { present(GenericType.Enumeration(id)) } else if let present(scalar) = value.scalar() { present(GenericType.Scalar(scalar)) } else { match value {
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => present(GenericType.Bytes),
         DataType.Text(_) => present(GenericType.StaticText),
         DataType.Product(id) => present(GenericType.Product(id)),
@@ -2148,8 +2146,8 @@ fn check_generic_for<region r>(read context: Context<region r>, read signature: 
         if let GenericType.Scalar(Scalar.Never) = input { return input }
         let element = match input {
             GenericType.Bytes => present(SliceElement.Byte),
-            GenericType.ConstArray(element, _, _) => SliceElement.from_data(DataType.Scalar(element)),
-            GenericType.FixedArray(array) => SliceElement.from_data(DataType.Scalar(array.element)),
+            GenericType.ConstArray(element, _, _) => SliceElement.from_data(DataType.from_scalar(element)),
+            GenericType.FixedArray(array) => SliceElement.from_data(DataType.from_scalar(array.element)),
             GenericType.ReadSlice(element) => present(element),
             _ => generic_list_element(context, input),
         }
@@ -2245,8 +2243,8 @@ fn check_generic_index<region r>(read context: Context<region r>, read signature
     let view = match base {
         GenericType.Bytes | GenericType.BorrowedBytes(_) => present(SliceElement.Byte),
         GenericType.ReadSlice(element) => present(element),
-        GenericType.ConstArray(element, _, _) => SliceElement.from_data(DataType.Scalar(element)),
-        GenericType.FixedArray(array) => SliceElement.from_data(DataType.Scalar(array.element)),
+        GenericType.ConstArray(element, _, _) => SliceElement.from_data(DataType.from_scalar(element)),
+        GenericType.FixedArray(array) => SliceElement.from_data(DataType.from_scalar(array.element)),
         _ => generic_list_element(context, base),
     }
     let present(element) = view else { throw unsupported(item.span) }

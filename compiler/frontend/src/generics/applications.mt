@@ -97,7 +97,7 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
             } else if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32,
                 let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), parsed, node(parsed, child(parsed, annotation, 0u32))))) {
                 match *argument {
-                    TypeIdentity.Named(Pointee.Scalar(scalar)) => DataType.Scalar(scalar),
+                    TypeIdentity.Named(Pointee.Scalar(scalar)) => DataType.from_scalar(scalar),
                     TypeIdentity.Named(Pointee.Product(product)) => {
                         let base = declarations[product.module_index].products.len()
                         let p_copy = if product.index < base { declarations[product.module_index].products[product.index].copyable }
@@ -121,7 +121,7 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
                 match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                     mut applications, substitutions, TypeWork.Target(owner, annotation, TypeBindings.Outer, depth + 1usize, false)) {
                     Pointee.Scalar(Scalar.Never) => { throw unsupported(annotation.span) },
-                    Pointee.Scalar(scalar) => DataType.Scalar(scalar),
+                    Pointee.Scalar(scalar) => DataType.from_scalar(scalar),
                     Pointee.Product(product) => {
                         let base = declarations[product.module_index].products.len()
                         let p_copy = if product.index < base { declarations[product.module_index].products[product.index].copyable }

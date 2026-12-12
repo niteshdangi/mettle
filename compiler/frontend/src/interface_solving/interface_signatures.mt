@@ -154,7 +154,7 @@ fn pointee_interface_type(read store: mettle_types.TypeStore, pointee: Pointee, 
         Pointee.Scalar(scalar) => {
             if read access == b"read" && scalar.has_scalar_storage() { store.place(Pointee.Scalar(scalar), PointerAccess.Read) }
             else if read access == b"mut" && scalar.has_scalar_storage() { store.place(Pointee.Scalar(scalar), PointerAccess.Mut) }
-            else { DataType.Scalar(scalar) }
+            else { DataType.from_scalar(scalar) }
         },
         Pointee.Product(product) => {
             if has_byte_tail(layouts[product.module_index][product.index]) { DataType.ReadByteProduct(product) }
@@ -260,7 +260,7 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
                 interfaces.Target.Scalar(scalar) => {
                     if read access == b"read" && scalar.has_scalar_storage() { store.place(Pointee.Scalar(scalar), PointerAccess.Read) }
                     else if read access == b"mut" && scalar.has_scalar_storage() { store.place(Pointee.Scalar(scalar), PointerAccess.Mut) }
-                    else { DataType.Scalar(scalar) }
+                    else { DataType.from_scalar(scalar) }
                 },
                 interfaces.Target.Enumeration(id) => pointee_interface_type(store, Pointee.Enumeration(id), declarations, layouts, access)
             }
@@ -322,7 +322,7 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
                 }
             }
         }
-        return DataType.Scalar(Scalar.Unit)
+        return DataType.from_scalar(Scalar.Unit)
     }
     if node_syntax.kind.is(NodeKind.TypeName),
         let success(present(NominalType.Interface(_))) = capture annotation_nominal(sources, declarations,
@@ -455,7 +455,7 @@ internal fn typed_interface_signature(read store: mettle_types.TypeStore, read s
                     throw CheckError(CheckPhase.Region, source.span, "mutable result and receiver must name the declared region")
                 }
             }
-            if target.is_none() { return (List<DataType>(), DataType.Scalar(Scalar.Unit), none, present(0usize)) }
+            if target.is_none() { return (List<DataType>(), DataType.from_scalar(Scalar.Unit), none, present(0usize)) }
             let present(concrete) = product else { throw unsupported(receiver_type.span) }
             if !layouts[concrete.module_index][concrete.index].value_eligible ||
                 !declarations[concrete.module_index].products[concrete.index].copyable {
@@ -493,7 +493,7 @@ internal fn typed_interface_signature(read store: mettle_types.TypeStore, read s
                         else { store.place(Pointee.Product(id), PointerAccess.Read) }
                     },
                     interfaces.Target.Scalar(scalar) => {
-                        if shape.receiver_mode as u32 == interfaces.Receiver.Take as u32 || !scalar.has_scalar_storage() { DataType.Scalar(scalar) }
+                        if shape.receiver_mode as u32 == interfaces.Receiver.Take as u32 || !scalar.has_scalar_storage() { DataType.from_scalar(scalar) }
                         else if shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 { store.place(Pointee.Scalar(scalar), PointerAccess.Mut) }
                         else { store.place(Pointee.Scalar(scalar), PointerAccess.Read) }
                     },

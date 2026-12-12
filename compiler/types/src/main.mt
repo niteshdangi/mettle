@@ -6,6 +6,27 @@ pub import store.store.TypeStore
 
 pub copy enum Scalar { Unit, Bool, I32, U8, U32, U64, Usize, I8, I16, I64, Isize, U16, Never, U128, I128, Char, F32, F64 }
 
+pub fn scalar_id(scalar: Scalar): TypeId {
+    match scalar {
+        Scalar.I32 => TypeId(1u32), Scalar.Bool => TypeId(2u32), Scalar.Unit => TypeId(3u32), Scalar.Never => TypeId(4u32),
+        Scalar.Char => TypeId(5u32), Scalar.U8 => TypeId(6u32), Scalar.I8 => TypeId(7u32), Scalar.I16 => TypeId(8u32),
+        Scalar.I64 => TypeId(9u32), Scalar.I128 => TypeId(10u32), Scalar.Isize => TypeId(11u32), Scalar.U16 => TypeId(12u32),
+        Scalar.U32 => TypeId(13u32), Scalar.U64 => TypeId(14u32), Scalar.U128 => TypeId(15u32), Scalar.Usize => TypeId(16u32),
+        Scalar.F32 => TypeId(17u32), Scalar.F64 => TypeId(18u32)
+    }
+}
+
+pub fn id_scalar(ty: TypeId): Scalar? {
+    match ty.index {
+        1u32 => present(Scalar.I32), 2u32 => present(Scalar.Bool), 3u32 => present(Scalar.Unit), 4u32 => present(Scalar.Never),
+        5u32 => present(Scalar.Char), 6u32 => present(Scalar.U8), 7u32 => present(Scalar.I8), 8u32 => present(Scalar.I16),
+        9u32 => present(Scalar.I64), 10u32 => present(Scalar.I128), 11u32 => present(Scalar.Isize), 12u32 => present(Scalar.U16),
+        13u32 => present(Scalar.U32), 14u32 => present(Scalar.U64), 15u32 => present(Scalar.U128), 16u32 => present(Scalar.Usize),
+        17u32 => present(Scalar.F32), 18u32 => present(Scalar.F64),
+        _ => none
+    }
+}
+
 pub copy enum AssemblyOperand { Input(usize), Output(usize) }
 pub copy enum AssemblyPiece { Byte(u8), Operand(AssemblyOperand, u8) }
 pub copy enum AssemblyRegister { General, Vector }
@@ -200,9 +221,10 @@ extend SliceElement {
     }
 
     pub static fn from_data(ty: DataType): SliceElement? {
+        if let present(scalar) = ty.scalar() {
+            return if scalar.is(Scalar.U8) { present(SliceElement.Byte) } else { present(SliceElement.Scalar(scalar)) }
+        }
         match ty {
-            DataType.Scalar(Scalar.U8) => present(SliceElement.Byte),
-            DataType.Scalar(scalar) => present(SliceElement.Scalar(scalar)),
             DataType.Product(id) => present(SliceElement.Product(id)),
             DataType.Enumeration(id) => present(SliceElement.Enumeration(id)),
             DataType.Optional(payload) => present(SliceElement.Optional(payload)),
@@ -214,9 +236,9 @@ extend SliceElement {
 
     pub fn value_type(): DataType {
         match self {
-            SliceElement.Byte => DataType.Scalar(Scalar.U8),
+            SliceElement.Byte => DataType.from_scalar(Scalar.U8),
             SliceElement.Product(id) => DataType.Product(id),
-            SliceElement.Scalar(scalar) => DataType.Scalar(scalar),
+            SliceElement.Scalar(scalar) => DataType.from_scalar(scalar),
             SliceElement.Enumeration(id) => DataType.Enumeration(id),
             SliceElement.Optional(payload) => DataType.Optional(payload),
             SliceElement.Text => DataType.Text(SliceBacking.Anonymous),
@@ -280,7 +302,7 @@ extend ScalarArray {
 }
 
 pub copy enum DataType {
-    Scalar(Scalar), Product(ProductId), RegionProduct(ProductId, SliceBacking), ExclusiveByteDescriptor(ProductId, SliceBacking), Enumeration(EnumId),
+    Product(ProductId), RegionProduct(ProductId, SliceBacking), ExclusiveByteDescriptor(ProductId, SliceBacking), Enumeration(EnumId),
     Array(ScalarArray),
     MutableBytes(SliceBacking), TrackedSlice(SliceElement, SliceBacking),
     Callable(usize),
@@ -306,7 +328,7 @@ pub copy type OutcomeType { pub ok: EffectPayload; pub err: EffectPayload }
 extend CopyPayload {
     pub fn value_type(): DataType {
         match self {
-            CopyPayload.Scalar(scalar) => DataType.Scalar(scalar),
+            CopyPayload.Scalar(scalar) => DataType.from_scalar(scalar),
             CopyPayload.Product(id) => DataType.Product(id),
             CopyPayload.ReadProduct(_) => panic("read payloads are places: use TypeStore.copy_value_type"),
             CopyPayload.Enumeration(id) => DataType.Enumeration(id),
@@ -387,7 +409,6 @@ extend DataType {
     pub fn is(other: DataType): bool {
         match (self, other) {
             (DataType.Array(left), DataType.Array(right)) => left.is(right),
-            (DataType.Scalar(left), DataType.Scalar(right)) => left.is(right),
             (DataType.ReadByteProduct(left), DataType.ReadByteProduct(right)) => left.is(right),
             (DataType.RawBytePointer(left), DataType.RawBytePointer(right)) => match (left, right) {
                 (none, none) => true,
@@ -414,8 +435,10 @@ extend DataType {
         }
     }
 
+    pub static fn from_scalar(scalar: Scalar): DataType { DataType.Store(scalar_id(scalar)) }
+
     pub fn scalar(): Scalar? {
-        if let DataType.Scalar(scalar) = self { present(scalar) } else { none }
+        if let DataType.Store(ty) = self { id_scalar(ty) } else { none }
     }
 
     pub fn slice(): (SliceElement, SliceBacking)? {
@@ -471,7 +494,7 @@ extend DataType {
     }
 
     pub fn slice_element(): DataType? {
-        if let DataType.MutableBytes(_) = self { return present(DataType.Scalar(Scalar.U8)) }
+        if let DataType.MutableBytes(_) = self { return present(DataType.from_scalar(Scalar.U8)) }
         if let present((element, _)) = self.slice() { present(element.value_type()) } else { none }
     }
 
@@ -511,9 +534,10 @@ extend DataType {
     }
 
     pub fn copy_payload(): CopyPayload? {
+        if let present(scalar) = self.scalar() {
+            return if scalar.is(Scalar.Never) { none } else { present(CopyPayload.Scalar(scalar)) }
+        }
         match self {
-            DataType.Scalar(Scalar.Never) => none,
-            DataType.Scalar(scalar) => present(CopyPayload.Scalar(scalar)),
             DataType.Product(id) | DataType.ReadByteProduct(id) => present(CopyPayload.Product(id)),
             DataType.Enumeration(id) => present(CopyPayload.Enumeration(id)),
             DataType.Callable(id) => present(CopyPayload.Callable(id)),
@@ -525,21 +549,17 @@ extend DataType {
     }
 
     pub fn is_scalar(expected: Scalar): bool {
-        if let DataType.Scalar(actual) = self { actual.is(expected) } else { false }
+        if let present(actual) = self.scalar() { actual.is(expected) } else { false }
     }
 
     pub fn is_c_value(): bool {
-        match self {
-            DataType.Scalar(scalar) => !scalar.is(Scalar.Char) && scalar.integer_width() != 128u32,
-            _ => false
-        }
+        if let present(scalar) = self.scalar() { return !scalar.is(Scalar.Char) && scalar.integer_width() != 128u32 }
+        false
     }
 
     pub fn is_c_vararg(): bool {
-        match self {
-            DataType.Scalar(scalar) => self.is_c_value() && scalar.has_scalar_storage(),
-            _ => false
-        }
+        if let present(scalar) = self.scalar() { return self.is_c_value() && scalar.has_scalar_storage() }
+        false
     }
 }
 
@@ -578,7 +598,7 @@ extend Pointee {
 
     pub fn value_type(): DataType {
         match self {
-            Pointee.Scalar(scalar) => DataType.Scalar(scalar),
+            Pointee.Scalar(scalar) => DataType.from_scalar(scalar),
             Pointee.Product(id) => DataType.Product(id),
             Pointee.Enumeration(id) => DataType.Enumeration(id),
             Pointee.Array(array) => DataType.Array(array),

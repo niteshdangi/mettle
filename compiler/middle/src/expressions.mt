@@ -1278,11 +1278,11 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                     let initial = if owns_value(checked, decl_ty) {
                         let root = builder.new_root(decl_ty)
                         let present(root_id) = root.root else { throw LoweringError.Inconsistent(span) }
-                        builder.emit_value(Operation.InitOwned(root_id, zero.slot), DataType.Scalar(Scalar.Unit), span)
+                        builder.emit_value(Operation.InitOwned(root_id, zero.slot), DataType.from_scalar(Scalar.Unit), span)
                         let _ = try builder.pop_value(span)
                         root
                     } else { zero }
-                    if let DataType.Scalar(_) = decl_ty, let present(Binding.Local(slot)) = fact.binding,
+                    if decl_ty.scalar().is_present(), let present(Binding.Local(slot)) = fact.binding,
                         let present(op) = item.operation {
                         // The zero used for backing storage is not a source assignment.
                         let keyword = parsed.tokens[op as usize].span

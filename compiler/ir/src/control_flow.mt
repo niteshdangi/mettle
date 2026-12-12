@@ -10,7 +10,7 @@ fn verify_edge(read program: Program, read function: Function, read values: List
     payload: DataType? = none): Unit throws InvalidIr {
     if let present(ty) = payload { try verify_edge_fields(program, function, values, live, edge, span, [ty]) }
     else {
-        let empty = [DataType.Scalar(Scalar.Unit); 0]
+        let empty = [DataType.from_scalar(Scalar.Unit); 0]
         try verify_edge_fields(program, function, values, live, edge, span, read empty[..])
     }
 }
@@ -323,7 +323,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
         },
         Terminator.Jump(edge) => { try verify_edge(program, function, values, live, edge, block.span) },
         Terminator.Branch(value, yes, no) => {
-            if value >= values.len() || !values[value].is(DataType.Scalar(Scalar.Bool)) {
+            if value >= values.len() || !values[value].is(DataType.from_scalar(Scalar.Bool)) {
                 throw InvalidIr(Violation.BranchCondition, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }

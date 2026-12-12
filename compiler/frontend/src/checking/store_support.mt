@@ -143,7 +143,7 @@ internal fn store_value_type<region r>(read context: Context<region r>, tid: Typ
 }
 
 internal fn store_to_data_type<region r>(read context: Context<region r>, tid: TypeId): DataType {
-    if let present(sc) = store_scalar(tid) { return DataType.Scalar(sc) }
+    if let present(sc) = store_scalar(tid) { return DataType.from_scalar(sc) }
     if let present(p) = store_product_id(context, tid) { return DataType.Product(p) }
     if let present(e) = store_enum_id(context, tid) { return DataType.Enumeration(e) }
     DataType.Store(tid)

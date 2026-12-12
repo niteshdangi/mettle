@@ -4,29 +4,9 @@
 import alloc.hash_map.Map
 import alloc.vec.List
 import super.{ CopyPayload, DataType, EffectPayload, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, ThinPointer }
+pub import super.{ id_scalar, scalar_id }
 import super.store.records.{ AggregateKind, BUILTIN_TYPE_COUNT, ParameterMode, TypeId }
 import super.store.store.{ EntryKind, TypeStore, entry_ordinal }
-
-pub fn scalar_id(scalar: Scalar): TypeId {
-    match scalar {
-        Scalar.I32 => TypeId(1u32), Scalar.Bool => TypeId(2u32), Scalar.Unit => TypeId(3u32), Scalar.Never => TypeId(4u32),
-        Scalar.Char => TypeId(5u32), Scalar.U8 => TypeId(6u32), Scalar.I8 => TypeId(7u32), Scalar.I16 => TypeId(8u32),
-        Scalar.I64 => TypeId(9u32), Scalar.I128 => TypeId(10u32), Scalar.Isize => TypeId(11u32), Scalar.U16 => TypeId(12u32),
-        Scalar.U32 => TypeId(13u32), Scalar.U64 => TypeId(14u32), Scalar.U128 => TypeId(15u32), Scalar.Usize => TypeId(16u32),
-        Scalar.F32 => TypeId(17u32), Scalar.F64 => TypeId(18u32)
-    }
-}
-
-pub fn id_scalar(ty: TypeId): Scalar? {
-    match ty.index {
-        1u32 => present(Scalar.I32), 2u32 => present(Scalar.Bool), 3u32 => present(Scalar.Unit), 4u32 => present(Scalar.Never),
-        5u32 => present(Scalar.Char), 6u32 => present(Scalar.U8), 7u32 => present(Scalar.I8), 8u32 => present(Scalar.I16),
-        9u32 => present(Scalar.I64), 10u32 => present(Scalar.I128), 11u32 => present(Scalar.Isize), 12u32 => present(Scalar.U16),
-        13u32 => present(Scalar.U32), 14u32 => present(Scalar.U64), 15u32 => present(Scalar.U128), 16u32 => present(Scalar.Usize),
-        17u32 => present(Scalar.F32), 18u32 => present(Scalar.F64),
-        _ => none
-    }
-}
 
 pub fn access_mode(access: PointerAccess): ParameterMode {
     match access { PointerAccess.Read => ParameterMode.Read, PointerAccess.Mut => ParameterMode.Mut }
@@ -388,18 +368,22 @@ extend TypeStore {
     }
 
     pub fn as_place(value: DataType): DataType? {
+        if let present(scalar) = value.scalar() {
+            return if scalar.has_scalar_storage() { present(self.place(Pointee.Scalar(scalar), PointerAccess.Mut)) } else { none }
+        }
         match value {
             DataType.Array(array) => present(self.place(Pointee.Array(array), PointerAccess.Mut)),
-            DataType.Scalar(scalar) => if scalar.has_scalar_storage() { present(self.place(Pointee.Scalar(scalar), PointerAccess.Mut)) } else { none },
             DataType.Product(id) => present(self.place(Pointee.Product(id), PointerAccess.Mut)),
             _ => none
         }
     }
 
     pub fn as_read_place(value: DataType): DataType? {
+        if let present(scalar) = value.scalar() {
+            return if scalar.has_scalar_storage() { present(self.place(Pointee.Scalar(scalar), PointerAccess.Read)) } else { none }
+        }
         match value {
             DataType.Array(array) => present(self.place(Pointee.Array(array), PointerAccess.Read)),
-            DataType.Scalar(scalar) => if scalar.has_scalar_storage() { present(self.place(Pointee.Scalar(scalar), PointerAccess.Read)) } else { none },
             DataType.Product(id) => present(self.place(Pointee.Product(id), PointerAccess.Read)),
             DataType.Enumeration(id) => present(self.place(Pointee.Enumeration(id), PointerAccess.Read)),
             _ => none
@@ -411,7 +395,7 @@ extend TypeStore {
         let present((pointee, access)) = self.place_of(value) else { return none }
         match pointee {
             Pointee.Array(array) => present(DataType.Array(array)),
-            Pointee.Scalar(scalar) => present(DataType.Scalar(scalar)),
+            Pointee.Scalar(scalar) => present(DataType.from_scalar(scalar)),
             Pointee.Product(id) => present(DataType.Product(id)),
             Pointee.Enumeration(id) => if let PointerAccess.Read = access { present(DataType.Enumeration(id)) } else { none },
             _ => none

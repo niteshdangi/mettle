@@ -227,7 +227,7 @@ internal fn specialize_consuming_method<region r>(read context: Context<region r
 fn default_scalar_argument(read source: SourceFile, read shape: interfaces.MethodShape,
     read parameters: List<DataType>, item: SyntaxNode, expected: Scalar): Unit throws CheckError {
     if item.kind.is(NodeKind.Name) {
-        try default_parameter(source, shape, parameters, item, DataType.Scalar(expected))
+        try default_parameter(source, shape, parameters, item, DataType.from_scalar(expected))
         return
     }
     try default_scalar_literal(source, item, expected)
@@ -266,13 +266,13 @@ fn check_forward_argument(read source: SourceFile, read scope: Declarations, rea
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
     if item.kind.is(NodeKind.Name) {
-        if let DataType.Scalar(_) | DataType.Enumeration(_) = expected {
+        if expected.scalar().is_present() || (if let DataType.Enumeration(_) = expected { true } else { false }) {
             try default_parameter(source, shape, parameters, item, expected)
             return
         }
         throw unsupported(item.span)
     }
-    if let DataType.Scalar(scalar) = expected {
+    if let present(scalar) = expected.scalar() {
         try default_scalar_argument(source, shape, parameters, item, scalar)
         return
     }
@@ -309,7 +309,7 @@ fn check_forward_argument(read source: SourceFile, read scope: Declarations, rea
     }
     for index in 0usize..fields.len() {
         let argument = node(parsed, child(parsed, arguments, index as u32))
-        let DataType.Scalar(scalar) = fields[index] else { throw unsupported(argument.span) }
+        let present(scalar) = fields[index].scalar() else { throw unsupported(argument.span) }
         try default_scalar_argument(source, shape, parameters, argument, scalar)
     }
 }
@@ -381,7 +381,9 @@ fn check_forwarding_default(read store: mettle_types.TypeStore, read sources: Li
         throw CheckError(CheckPhase.Type, statement.span, "default body does not match the declared result type")
     }
     if discard {
-        let DataType.Scalar(_) | DataType.Enumeration(_) = returned else { throw unsupported(statement.span) }
+        if !returned.scalar().is_present() && !(if let DataType.Enumeration(_) = returned { true } else { false }) {
+            throw unsupported(statement.span)
+        }
     }
     let arguments = node(parsed, child(parsed, call, 1u32))
     if (arguments.children.end - arguments.children.begin) as usize != expected.len() {

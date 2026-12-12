@@ -151,8 +151,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
             layout = ProductLayout.new()
             var types = with_capacity<DataType>(variant.types.len())
             for field in variant.types.as_slice() {
-                let field_type = match field {
-                    DataType.Scalar(scalar) => FieldType.Scalar(scalar),
+                let field_type = if let present(scalar) = field.scalar() { FieldType.Scalar(scalar) } else { match field {
                     DataType.Product(target) => {
                         if item.copyable && !declarations[target.module_index].products[target.index].copyable {
                             throw CheckError(CheckPhase.Type, span, "Copy enum payload is not Copy")
@@ -184,7 +183,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                         FieldType.Store(id)
                     },
                     _ => { throw unsupported(span) },
-                }
+                } }
                 let present(_) = layout.append(try field_layout(layouts, declarations, store, field_type, span)) else {
                     throw CheckError(CheckPhase.Type, span, "enum size exceeds target address space")
                 }
@@ -238,7 +237,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
             let field_type = match ty {
                 FieldType.Scalar(scalar) => {
                     if scalar.is(Scalar.Never) { throw unsupported(annotation.span) }
-                    DataType.Scalar(scalar)
+                    DataType.from_scalar(scalar)
                 },
                 FieldType.Enumeration(target) => {
                     let payload = read declarations[target.module_index].enumerations[target.index]

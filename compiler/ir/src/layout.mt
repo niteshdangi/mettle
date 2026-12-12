@@ -98,8 +98,8 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                     if module_index == 0usize { try verify_thin_pointer(program, pointer, root_item.span) }
                     continue
                 }
+                if field.is_scalar(Scalar.Never) { throw InvalidIr(Violation.Product, root_item.span) }
                 match field {
-                    DataType.Scalar(Scalar.Never) => { throw InvalidIr(Violation.Product, root_item.span) },
                     DataType.Erased(shape) => {
                         if shape >= program.erased.len() { throw InvalidIr(Violation.Product, root_item.span) }
                     },
@@ -112,7 +112,7 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                             throw InvalidIr(Violation.Ownership, root_item.span)
                         }
                     },
-                    DataType.Scalar(_) | DataType.Array(_) | DataType.Text(SliceBacking.Static) | DataType.ByteSlicePointer(_) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) => {},
+                    DataType.Array(_) | DataType.Text(SliceBacking.Static) | DataType.ByteSlicePointer(_) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) => {},
                     DataType.Callable(id) => try verify_callable(program, id, root_item.span),
                     DataType.Optional(payload) => try verify_payload(program, payload, root_item.span, !root_item.copyable),
                     DataType.Outcome(outcome) => try verify_outcome(program, outcome, root_item.span),
@@ -204,8 +204,7 @@ fn field_object_layout(read program: Program, read layouts: List<List<LayoutFact
         let tail = if let Pointee.Product(id) = pointee { has_byte_tail(program, id) } else { false }
         present(if tail { ObjectLayout(16u64, 8u64) } else { ObjectLayout(8u64, 8u64) })
     } else if program.types.is_thin_pointer(payload) { present(ObjectLayout(8u64, 8u64)) } else { none }
-    let layout = if let present(found) = place_layout { found } else { match payload {
-        DataType.Scalar(scalar) => scalar.hosted_layout(),
+    let layout = if let present(found) = place_layout { found } else if let present(scalar) = payload.scalar() { scalar.hosted_layout() } else { match payload {
         DataType.Array(array) => {
             let present(layout) = array.hosted_layout() else { throw InvalidIr(Violation.Product, span) }
             address_only = true
@@ -285,13 +284,13 @@ pub parent fn verify_layouts(read program: Program): List<List<LayoutFacts?>> th
                         for field in item.fields.as_slice() {
                             address_only = (try append_field_layout(program, layouts, mut result, field, item.span)) || address_only
                             if plain_storage {
-                                plain_storage = match field {
-                                    DataType.Scalar(_) | DataType.Array(_) => true,
+                                plain_storage = if field.scalar().is_present() { true } else { match field {
+                                    DataType.Array(_) => true,
                                     DataType.Product(child) => if let present(layout) = layouts[child.module_index][child.index] {
                                         layout.plain_storage
                                     } else { false },
                                     _ => false
-                                }
+                                } }
                             }
                         }
                         layouts[module_index][index] = present(LayoutFacts(result.finish(), address_only, plain_storage))
@@ -316,7 +315,7 @@ pub parent fn verify_layouts(read program: Program): List<List<LayoutFacts?>> th
                         layouts[module_index][index] = present(LayoutFacts(item.representation.hosted_layout(), false, false))
                     } else if finish {
                         var result = ProductLayout.new()
-                        let _ = try append_field_layout(program, layouts, mut result, DataType.Scalar(Scalar.I32), item.span)
+                        let _ = try append_field_layout(program, layouts, mut result, DataType.from_scalar(Scalar.I32), item.span)
                         var address_only = false
                         for variant in item.variants.as_slice() {
                             for field in variant.types.as_slice() {

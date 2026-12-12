@@ -1057,8 +1057,8 @@ extend ValueType {
 
     // A value type for any data type that is not a store place or thin pointer.
     static fn from_value(value: DataType): ValueType {
+        if let present(scalar) = value.scalar() { return ValueType.Concrete(scalar) }
         match value {
-            DataType.Scalar(scalar) => ValueType.Concrete(scalar),
             DataType.Array(array) => ValueType.Array(array),
             DataType.Product(id) => ValueType.Product(id),
             DataType.RegionProduct(id, backing) => ValueType.RegionProduct(id, backing),
@@ -2198,7 +2198,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
         uninferred.contains((0usize, index)) {
         // A body that could not be inferred is checked against i32, so its own error is the one
         // reported, as the seed reports it, rather than the entry signature.
-        declarations[0].functions[index].result = DataType.Scalar(Scalar.I32)
+        declarations[0].functions[index].result = DataType.from_scalar(Scalar.I32)
     }
     let no_type_arguments = List<GenericArgument>()
     var initializers = with_capacity<BodyFacts>(constant_items.len())
@@ -2702,13 +2702,16 @@ fn check_opaque_results(read store: mettle_types.TypeStore, read sources: List<S
             let bound = node(syntax, child(syntax, annotation, 0u32))
             let present(NominalType.Interface(contract)) = try annotation_nominal(sources, declarations,
                 mounts[sources[owner].package_index], libraries, owner, bound) else { continue }
-            let target = if let present((id, _)) = store.product_place(declarations[owner].functions[index].result) { interfaces.Target.Product(id) } else { match declarations[owner].functions[index].result {
-                DataType.Product(id) => interfaces.Target.Product(id),
-                DataType.Enumeration(id) => interfaces.Target.Enumeration(id),
-                DataType.Scalar(Scalar.Unit) => { continue },
-                DataType.Scalar(scalar) => interfaces.Target.Scalar(scalar),
-                _ => { continue },
-            } }
+            let target = if let present(scalar) = declarations[owner].functions[index].result.scalar() {
+                if scalar.is(Scalar.Unit) { continue }
+                interfaces.Target.Scalar(scalar)
+            } else {
+                if let present((id, _)) = store.product_place(declarations[owner].functions[index].result) { interfaces.Target.Product(id) } else { match declarations[owner].functions[index].result {
+                    DataType.Product(id) => interfaces.Target.Product(id),
+                    DataType.Enumeration(id) => interfaces.Target.Enumeration(id),
+                    _ => { continue },
+                } }
+            }
             try declarations[contract.module_index].interfaces.require_instance(contract.index, target, Map<usize, Pointee>(), annotation.span)
         }
     }

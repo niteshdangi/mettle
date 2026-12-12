@@ -308,9 +308,6 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                     throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
                 }
                 let valid = if let present(_) = context.types.store.pointer_of(dt) { true } else { match dt {
-                    DataType.Scalar(sc) => !sc.is(Scalar.F32) && !sc.is(Scalar.Bool) && !sc.is(Scalar.Char) &&
-                        !sc.is(Scalar.Unit) && !sc.is(Scalar.Never) &&
-                        (sc.integer_width() == 0u32 || sc.integer_width() >= 32u32),
                     DataType.Product(p) => context.declarations[p.module_index].products[p.index].c_layout,
                     DataType.Store(tid) => {
                         if let present(sc) = store_scalar(tid) {
@@ -2478,11 +2475,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         let success(dt) = dt_res else {
             throw CheckError(CheckPhase.Type, callee.span, "invalid primitive operation or operand types")
         }
-        let target_sc_opt = match dt {
-            DataType.Scalar(sc) => present(sc),
-            DataType.Store(tid) => store_scalar(tid),
-            _ => none
-        }
+        let target_sc_opt = dt.scalar()
         let present(target_sc) = target_sc_opt else {
             throw CheckError(CheckPhase.Type, callee.span, "invalid primitive operation or operand types")
         }

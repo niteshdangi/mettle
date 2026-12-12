@@ -451,7 +451,7 @@ fn abstract_scalar_signature(read store: mettle_types.TypeStore, read sources: L
     let annotation = node(source.syntax, contract.shape.result)
     let subject_pointee = target.pointee()
     let subject_param = match target {
-        interfaces.Target.Scalar(Scalar.Never) => DataType.Scalar(Scalar.Never),
+        interfaces.Target.Scalar(Scalar.Never) => DataType.from_scalar(Scalar.Never),
         interfaces.Target.Scalar(scalar) => if contract.shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 {
             store.place(Pointee.Scalar(scalar), PointerAccess.Mut)
         } else { store.place(Pointee.Scalar(scalar), PointerAccess.Read) },
@@ -470,7 +470,7 @@ fn abstract_scalar_signature(read store: mettle_types.TypeStore, read sources: L
     for slot in contract.parameters.as_slice() {
         let argument = if slot == arguments.len() { subject_pointee } else { arguments[slot] }
         let param = match argument {
-            Pointee.Scalar(Scalar.Never) => DataType.Scalar(Scalar.Never),
+            Pointee.Scalar(Scalar.Never) => DataType.from_scalar(Scalar.Never),
             Pointee.Scalar(scalar) => store.place(Pointee.Scalar(scalar), PointerAccess.Read),
             Pointee.Product(product) => read_product_type(store, product, layouts[product.module_index][product.index]),
             Pointee.Enumeration(id) if !declarations[id.module_index].enumerations[id.index].copyable => store.place(Pointee.Enumeration(id), PointerAccess.Read),
@@ -481,7 +481,7 @@ fn abstract_scalar_signature(read store: mettle_types.TypeStore, read sources: L
     let result = if annotation.kind.is(NodeKind.TypeName) &&
         read source.bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Self" {
         match target {
-            interfaces.Target.Scalar(scalar) => DataType.Scalar(scalar),
+            interfaces.Target.Scalar(scalar) => DataType.from_scalar(scalar),
             interfaces.Target.Product(product) => DataType.Product(product),
             interfaces.Target.Enumeration(id) => DataType.Enumeration(id)
         }
@@ -503,7 +503,7 @@ internal fn implement_abstract_scalar(read store: mettle_types.TypeStore, read s
     let bytes = source.bytes.as_slice()
     let module_mounts = read mounts[sources[owner].package_index]
     let subject_type = match implementation.target {
-        interfaces.Target.Scalar(scalar) => DataType.Scalar(scalar),
+        interfaces.Target.Scalar(scalar) => DataType.from_scalar(scalar),
         interfaces.Target.Product(product) => DataType.Product(product),
         interfaces.Target.Enumeration(id) => DataType.Enumeration(id)
     }
@@ -534,24 +534,25 @@ internal fn implement_abstract_scalar(read store: mettle_types.TypeStore, read s
                 parameter.children.end - parameter.children.begin != 2u32 { throw mismatch }
             let ty = node(parsed, child(parsed, parameter, 1u32))
             let actual = if read bytes[ty.span.begin as usize..ty.span.end as usize] == b"Self" { subject_type }
-                else if read bytes[ty.span.begin as usize..ty.span.end as usize] == b"Never" { DataType.Scalar(Scalar.Never) }
+                else if read bytes[ty.span.begin as usize..ty.span.end as usize] == b"Never" { DataType.from_scalar(Scalar.Never) }
                 else { try signature_type(store, sources, declarations, layouts, module_mounts, libraries, owner, ty, true, false, true, true) }
             let place = if mode == b"take" {
-                match actual {
-                    DataType.Scalar(scalar) => if scalar.has_scalar_storage() { store.place(Pointee.Scalar(scalar), PointerAccess.Read) } else { DataType.Scalar(scalar) },
+                if let present(scalar) = actual.scalar() {
+                    if scalar.has_scalar_storage() { store.place(Pointee.Scalar(scalar), PointerAccess.Read) } else { actual }
+                } else { match actual {
                     DataType.Product(product) => read_product_type(store, product, layouts[product.module_index][product.index]),
                     other => other
-                }
+                } }
             } else {
-                match actual {
-                    DataType.Scalar(Scalar.Never) => DataType.Scalar(Scalar.Never),
-                    DataType.Scalar(scalar) => store.place(Pointee.Scalar(scalar), PointerAccess.Read),
+                if let present(scalar) = actual.scalar() {
+                    if scalar.is(Scalar.Never) { actual } else { store.place(Pointee.Scalar(scalar), PointerAccess.Read) }
+                } else { match actual {
                     DataType.Product(product) => read_product_type(store, product, layouts[product.module_index][product.index]),
                     DataType.ReadByteProduct(product) => DataType.ReadByteProduct(product),
                     DataType.Enumeration(id) if !declarations[id.module_index].enumerations[id.index].copyable => store.place(Pointee.Enumeration(id), PointerAccess.Read),
                     DataType.Enumeration(id) => DataType.Enumeration(id),
                     _ => { throw mismatch }
-                }
+                } }
             }
             if !parameters[index + param_offset].is(place) { throw mismatch }
         }
@@ -662,7 +663,7 @@ internal fn implement_typed_interface(read store: mettle_types.TypeStore, read s
                 (if let DataType.ByteSlicePointer(_) = expected_result { true } else { false }) ||
                 (if let DataType.ByteSlicePointer(_) = result { true } else { false }) ||
                 (if let DataType.Optional(_) = expected_result, let DataType.Optional(_) = result { true } else { false }) ||
-                (if let DataType.Scalar(Scalar.Unit) = expected_result, let DataType.Optional(_) = result { true } else { false }) ||
+                (if expected_result.is_scalar(Scalar.Unit), let DataType.Optional(_) = result { true } else { false }) ||
                 (if let DataType.Enumeration(a) = expected_result, let DataType.Enumeration(b) = result {
                     declarations[b.module_index].enumerations[b.index].application.is_present() ||
                     !declarations[a.module_index].enumerations[a.index].parameters.is_empty()

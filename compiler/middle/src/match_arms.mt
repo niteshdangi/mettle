@@ -834,7 +834,7 @@ fn lower_tuple_match_values<region r>(mut builder: Builder<region r>, read sourc
                     }
                     continue
                 }
-                if let present(bits) = sf.integer, let DataType.Scalar(sc) = comp.value_type {
+                if let present(bits) = sf.integer, let present(sc) = comp.value_type.scalar() {
                     let literal = if sc.is(Scalar.Bool) { Operation.Boolean(bits != 0u128) }
                         else { Operation.Integer(sc, bits) }
                     builder.emit(literal, sc, sp_node.span)
@@ -851,7 +851,7 @@ fn lower_tuple_match_values<region r>(mut builder: Builder<region r>, read sourc
                     builder.enter(cont)
                     continue
                 }
-                if sp_node.kind.is(NodeKind.Boolean), let DataType.Scalar(Scalar.Bool) = comp.value_type {
+                if sp_node.kind.is(NodeKind.Boolean), comp.value_type.is_scalar(Scalar.Bool) {
                     let bval = if let present(bits) = sf.integer { bits != 0u128 } else { false }
                     builder.emit(Operation.Boolean(bval), Scalar.Bool, sp_node.span)
                     let lit = try builder.pop_value(sp_node.span)
@@ -959,8 +959,8 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
         return try lower_tuple_match(mut builder, source, parsed, expressions, checked, item, input, tuple_id, joined)
     }
     let is_scalar_or_seq = if let present(input) = input {
-        if let present((_, _)) = checked[0usize].types.array_place(input.value_type) { true } else { match input.value_type {
-            DataType.Scalar(_) | DataType.Array(_) => true,
+        if let present((_, _)) = checked[0usize].types.array_place(input.value_type) { true } else if input.value_type.scalar().is_present() { true } else { match input.value_type {
+            DataType.Array(_) => true,
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.MutableBytes(_) => true,
             DataType.TrackedSlice(_, _) => true,
             _ => false,

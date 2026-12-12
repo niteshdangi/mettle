@@ -665,9 +665,8 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
         if base_bytes == b"Self" {
             let fn_params = read context.declarations[scope].functions[context.owner.index].parameters
             if fn_params.is_empty() { throw unsupported(base.span) }
-            if let present((p, _)) = context.types.store.product_place(fn_params[0usize]) { interfaces.Target.Product(p) } else if let present((s, _)) = context.types.store.scalar_place(fn_params[0usize]) { interfaces.Target.Scalar(s) } else if let present((e, place_access)) = context.types.store.enumeration_place(fn_params[0usize]), let PointerAccess.Read = place_access { interfaces.Target.Enumeration(e) } else { match fn_params[0usize] {
+            if let present((p, _)) = context.types.store.product_place(fn_params[0usize]) { interfaces.Target.Product(p) } else if let present((s, _)) = context.types.store.scalar_place(fn_params[0usize]) { interfaces.Target.Scalar(s) } else if let present((e, place_access)) = context.types.store.enumeration_place(fn_params[0usize]), let PointerAccess.Read = place_access { interfaces.Target.Enumeration(e) } else if let present(s) = fn_params[0usize].scalar() { interfaces.Target.Scalar(s) } else { match fn_params[0usize] {
                 DataType.Product(p) | DataType.ReadByteProduct(p) => interfaces.Target.Product(p),
-                DataType.Scalar(s) => interfaces.Target.Scalar(s),
                 DataType.Enumeration(e) => interfaces.Target.Enumeration(e),
                 DataType.Store(tid) => {
                     let (inner, _, _) = store_unwrap_view(context, tid)
@@ -1349,7 +1348,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 body.record(argument, Fact(present(ValueType.Product(sink_id)), none, none))
                 body.specializations.push(Specialization(argument, sw_decl,
                     SpecializationArguments.Explicit(alloc.vec.from_array([GenericArgument.Named(Pointee.Product(writer_prod))]),
-                        DataType.Scalar(Scalar.Unit), err_ty, none),
+                        DataType.from_scalar(Scalar.Unit), err_ty, none),
                     SpecializedEffect.ErasedWriteSink(sink_id, param_idx)))
                 let present(common) = backing.common(SliceBacking.Parameter(param_idx)) else { throw unsupported(span) }
                 backing = common
@@ -1625,7 +1624,7 @@ fn value_from_generic_arg<region r>(read context: Context<region r>, arg: Generi
 
 fn data_from_generic_arg<region r>(read context: Context<region r>, arg: GenericArgument): DataType? {
     match arg {
-        GenericArgument.Named(Pointee.Scalar(s)) => present(DataType.Scalar(s)),
+        GenericArgument.Named(Pointee.Scalar(s)) => present(DataType.from_scalar(s)),
         GenericArgument.Named(Pointee.Product(p)) => present(DataType.Product(p)),
         GenericArgument.Named(Pointee.Enumeration(e)) => present(DataType.Enumeration(e)),
         GenericArgument.Named(Pointee.Store(id)) => present(store_to_data_type(context, id)),
@@ -2171,7 +2170,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
             },
             _ => {
                 let concrete_opt = match parameter {
-                    GenericType.Scalar(s) => present(DataType.Scalar(s)),
+                    GenericType.Scalar(s) => present(DataType.from_scalar(s)),
                     GenericType.Product(p) => present(DataType.Product(p)),
                     GenericType.ReadProduct(p) => present(context.types.store.place(Pointee.Product(p), PointerAccess.Read)),
                     GenericType.MutProduct(p) => present(context.types.store.place(Pointee.Product(p), PointerAccess.Mut)),
@@ -2248,13 +2247,14 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
             let inner = node(decl_parsed, child(decl_parsed, res_node, 0u32))
             if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, inner, signature.names),
                 let present(dt) = data_from_generic_arg(context, actual_types[slot]) {
-                match dt {
-                    DataType.Scalar(s) => DataType.Optional(mettle_types.CopyPayload.Scalar(s)),
+                if let present(s) = dt.scalar() {
+                    DataType.Optional(mettle_types.CopyPayload.Scalar(s))
+                } else { match dt {
                     DataType.Product(p) => DataType.Optional(mettle_types.CopyPayload.Product(p)),
                     DataType.Enumeration(e) => DataType.Optional(mettle_types.CopyPayload.Enumeration(e)),
                     DataType.Store(tid) => DataType.Optional(mettle_types.CopyPayload.Store(tid)),
                     _ => throw CheckError(CheckPhase.Feature, arguments.span, "native generic parameter results require scalar types")
-                }
+                } }
             } else {
                 throw CheckError(CheckPhase.Feature, arguments.span, "native generic parameter results require scalar types")
             }

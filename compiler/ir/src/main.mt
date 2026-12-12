@@ -33,8 +33,8 @@ pub copy type ExtOp {
 
 extend ExtOp {
     pub static fn encode_type(ty: DataType): (u8, Scalar, usize, usize) {
+        if let present(s) = ty.scalar() { return (0u8, s, 0usize, 0usize) }
         match ty {
-            DataType.Scalar(s) => (0u8, s, 0usize, 0usize),
             DataType.Product(p) => (1u8, Scalar.Unit, p.module_index, p.index),
             DataType.Enumeration(e) => (2u8, Scalar.Unit, e.module_index, e.index),
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => (6u8, Scalar.U8, 0usize, 0usize),
@@ -87,7 +87,7 @@ extend ExtOp {
 
     pub fn decode_type(): DataType {
         match self.type_kind {
-            0u8 => DataType.Scalar(self.scalar),
+            0u8 => DataType.from_scalar(self.scalar),
             1u8 => DataType.Product(ProductId(self.mod_idx, self.type_idx)),
             2u8 => DataType.Enumeration(EnumId(self.mod_idx, self.type_idx)),
             6u8 => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
@@ -133,7 +133,7 @@ extend ExtOp {
             87u8 => DataType.Optional(CopyPayload.Store(mettle_types.TypeId(self.type_idx as u32))),
             88u8 => DataType.TrackedSlice(SliceElement.Store(mettle_types.TypeId(self.type_idx as u32)), SliceBacking.Anonymous),
             89u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Store(mettle_types.TypeId(self.type_idx as u32))), SliceBacking.Anonymous),
-            _ => DataType.Scalar(Scalar.Unit)
+            _ => DataType.from_scalar(Scalar.Unit)
         }
     }
 

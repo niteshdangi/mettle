@@ -266,7 +266,7 @@ pub parent fn append_indirect_call(mut out: String, read program: Program, read 
     base: usize, target: usize, id: usize, read arguments: List<usize>, result_index: usize?): Unit {
     if id >= program.callables.len() { core.panic.panic("missing callable contract in indirect call") }
     let contract = read program.callables[id]
-    let result = if let present(o) = contract.outcome { DataType.Outcome(o) } else { DataType.Scalar(contract.result) }
+    let result = if let present(o) = contract.outcome { DataType.Outcome(o) } else { DataType.from_scalar(contract.result) }
     let error = if let present(payload) = contract.error { present(program.types.copy_value_type(payload)) } else { none }
     let call_index = if let present(index) = result_index { index } else { base + block.instructions.len() }
     var deref_positions = List<u8>()

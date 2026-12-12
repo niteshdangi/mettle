@@ -1055,7 +1055,7 @@ extend Table {
                 return witness_value(target.pointee())
             }
         }
-        DataType.Scalar(if same_module { try self.scalar_annotation(bytes, parsed, annotation) }
+        DataType.from_scalar(if same_module { try self.scalar_annotation(bytes, parsed, annotation) }
             else { try scalar_type(bytes, annotation) })
     }
 
@@ -1134,7 +1134,7 @@ extend Table {
                             throw CheckError(CheckPhase.Type, member.span, "method signature does not match the interface")
                         }
                         true
-                    } else { store.as_read_place(actual).is_present() && (if let DataType.Scalar(_) = actual { false } else { true }) }
+                    } else { store.as_read_place(actual).is_present() && actual.scalar().is_none() }
                 } else {
                     if parameter.operation.is_present() {
                         throw CheckError(CheckPhase.Type, member.span, "method signature does not match the interface")
@@ -1146,7 +1146,7 @@ extend Table {
                 }
                 if borrowed {
                     let place = if let present(place) = store.as_read_place(actual) { place }
-                        else if let DataType.Enumeration(_) | DataType.Scalar(Scalar.Never) = actual { actual }
+                        else if actual.is_scalar(Scalar.Never) || (if let DataType.Enumeration(_) = actual { true } else { false }) { actual }
                         else { throw unsupported(parameter.span) }
                     parameters.push(place)
                 } else { parameters.push(actual) }
@@ -1341,7 +1341,7 @@ extend Table {
     pub fn read_result(read contract: Contract, span: Span): DataType throws CheckError {
         if !contract.has_receiver { throw unsupported(span) }
         match contract.result {
-            ContractResult.Value(ContractType.Concrete(scalar)) => DataType.Scalar(scalar),
+            ContractResult.Value(ContractType.Concrete(scalar)) => DataType.from_scalar(scalar),
             ContractResult.ReceiverBorrow(slot) | ContractResult.Nominal(slot) => self.nominal_results[slot],
             _ => { throw unsupported(span) }
         }

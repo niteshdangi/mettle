@@ -585,7 +585,7 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
                 parameters[index] = GenericType.StaticText
             } else {
                 match capture signature_type(store, sources, declarations, layouts, mounts, libraries, owner, ann, true, false, mode == b"read", true) {
-                    success(DataType.Scalar(sc)) => { parameters[index] = if mode == b"mut" { GenericType.MutScalar(sc) } else { GenericType.Scalar(sc) } },
+                    success(dt) if dt.scalar().is_present() => { let sc = dt.scalar().or_panic(); parameters[index] = if mode == b"mut" { GenericType.MutScalar(sc) } else { GenericType.Scalar(sc) } },
                     success(DataType.Product(p)) => {
                         parameters[index] = if mode == b"mut" { GenericType.MutProduct(p) }
                             else if mode == b"read" { GenericType.ReadProduct(p) }
@@ -615,7 +615,7 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
                 success(DataType.ReadByteProduct(p)) => GenericType.ReadByteProduct(p),
                 success(DataType.Enumeration(e)) => GenericType.Enumeration(e),
                 success(DataType.Optional(payload)) => GenericType.Optional(payload),
-                success(DataType.Scalar(s)) => GenericType.Scalar(s),
+                success(dt) if dt.scalar().is_present() => { let s = dt.scalar().or_panic(); GenericType.Scalar(s) },
                 success(DataType.Store(tid)) => if store.is_pointer(tid) { GenericType.Store(tid) } else { GenericType.Scalar(Scalar.Unit) },
                 success(DataType.ByteSlicePointer(acc)) => GenericType.ByteSlicePointer(acc),
                 _ => GenericType.Scalar(Scalar.Unit)
@@ -626,7 +626,7 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
         match capture signature_type(store, sources, declarations, layouts, mounts, libraries, owner, annotation, true, true, false, true) {
             success(DataType.Product(product)) => present(GenericType.Product(product)),
             success(DataType.Enumeration(e)) => present(GenericType.Enumeration(e)),
-            success(DataType.Scalar(s)) => present(GenericType.Scalar(s)),
+            success(dt) if dt.scalar().is_present() => { let s = dt.scalar().or_panic(); present(GenericType.Scalar(s)) },
             _ => present(GenericType.DeferredResult(id))
         }
     } else { none }

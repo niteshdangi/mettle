@@ -1160,8 +1160,8 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
     for _ in 0usize..count { body.expressions.push(none) }
     let present(value) = try expression(context, mut body, root, true, false, false, none) else { return none }
     match value {
-        ValueType.Concrete(scalar) => if scalar.is(Scalar.Unit) { none } else { present(DataType.Scalar(scalar)) },
-        ValueType.Integer(_) => present(DataType.Scalar(body.integers.known(value).or(Scalar.I32))),
+        ValueType.Concrete(scalar) => if scalar.is(Scalar.Unit) { none } else { present(DataType.from_scalar(scalar)) },
+        ValueType.Integer(_) => present(DataType.from_scalar(body.integers.known(value).or(Scalar.I32))),
         ValueType.Product(id) => present(DataType.Product(id)),
         ValueType.Enumeration(id) => present(DataType.Enumeration(id)),
         ValueType.Optional(payload) => present(DataType.Optional(payload)),
@@ -1308,10 +1308,10 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
         let eligible = if let ValueType.DoublePointer(access, _) = value {
             context.types.store.thin_pointer(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))).is_c_vararg()
         } else if let ValueType.Concrete(_) | ValueType.Integer(_) = value {
-            DataType.Scalar(integers.known(value).or(Scalar.I32)).is_c_vararg()
+            DataType.from_scalar(integers.known(value).or(Scalar.I32)).is_c_vararg()
         } else if let ValueType.Store(tid) = value {
             if context.types.store.is_pointer(tid) { true }
-            else if let present(sc) = store_scalar(tid) { DataType.Scalar(sc).is_c_vararg() }
+            else if let present(sc) = store_scalar(tid) { DataType.from_scalar(sc).is_c_vararg() }
             else { false }
         } else { false }
         if !eligible { throw CheckError(CheckPhase.Signature, span, "variadic argument has no C-compatible representation") }

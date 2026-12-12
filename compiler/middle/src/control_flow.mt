@@ -37,7 +37,7 @@ fn sort_elem_arg<region r>(mut builder: Builder<region r>, read checked: List<Ch
             try builder.pop_value(span)
         },
         Pointee.Scalar(s) => {
-            let sty = DataType.Scalar(s)
+            let sty = DataType.from_scalar(s)
             builder.emit_value(Operation.Ext(ExtOp.make(5u8, sty, ep.slot)), sty, span)
             try builder.pop_value(span)
         },
@@ -66,7 +66,7 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
                 let present(pointer) = checked[0usize].types.pointer_of(ptr_dt) else { throw LoweringError.Inconsistent(span) }
                 builder.emit_value(Operation.LoadField(list_prod, 0usize, place.slot), ptr_dt, span)
                 let dp = try builder.pop_value(span)
-                builder.emit_value(Operation.LoadField(list_prod, 1usize, place.slot), DataType.Scalar(Scalar.Usize), span)
+                builder.emit_value(Operation.LoadField(list_prod, 1usize, place.slot), DataType.from_scalar(Scalar.Usize), span)
                 let ln = try builder.pop_value(span)
                 (dp, ln, pointer.pointee)
             } else {
@@ -213,15 +213,15 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
             builder.emit_value(Operation.LoadField(coll_prod, 0usize, place.slot), ptr_dt, span)
             let dp = try builder.pop_value(span)
             let (ln, cap, head) = if is_deque {
-                builder.emit_value(Operation.LoadField(coll_prod, 1usize, place.slot), DataType.Scalar(Scalar.Usize), span)
+                builder.emit_value(Operation.LoadField(coll_prod, 1usize, place.slot), DataType.from_scalar(Scalar.Usize), span)
                 let c = try builder.pop_value(span)
-                builder.emit_value(Operation.LoadField(coll_prod, 2usize, place.slot), DataType.Scalar(Scalar.Usize), span)
+                builder.emit_value(Operation.LoadField(coll_prod, 2usize, place.slot), DataType.from_scalar(Scalar.Usize), span)
                 let h = try builder.pop_value(span)
-                builder.emit_value(Operation.LoadField(coll_prod, 3usize, place.slot), DataType.Scalar(Scalar.Usize), span)
+                builder.emit_value(Operation.LoadField(coll_prod, 3usize, place.slot), DataType.from_scalar(Scalar.Usize), span)
                 let l = try builder.pop_value(span)
                 (l, c, h)
             } else {
-                builder.emit_value(Operation.LoadField(coll_prod, 1usize, place.slot), DataType.Scalar(Scalar.Usize), span)
+                builder.emit_value(Operation.LoadField(coll_prod, 1usize, place.slot), DataType.from_scalar(Scalar.Usize), span)
                 let l = try builder.pop_value(span)
                 builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
                 let c = try builder.pop_value(span)
@@ -414,7 +414,7 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
             let ptr_dt = try field_data_type(checked[0usize].types, checked[prod.module_index].products[prod.index].fields[0usize].field_type, span)
             builder.emit_value(Operation.LoadField(prod, 0usize, place.slot), ptr_dt, span)
             let dp = try builder.pop_value(span)
-            builder.emit_value(Operation.LoadField(prod, 1usize, place.slot), DataType.Scalar(Scalar.Usize), span)
+            builder.emit_value(Operation.LoadField(prod, 1usize, place.slot), DataType.from_scalar(Scalar.Usize), span)
             let cur_len = try builder.pop_value(span)
             if input.root.is_present() { builder.drop_value(input, span) }
             let base = builder.values.len()
@@ -517,14 +517,14 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
                 let slice_type = SliceBacking.Anonymous.view(element)
                 builder.emit_value(Operation.LoadField(product, 0usize, place.slot), pointer_type, span)
                 let data = try builder.pop_value(span)
-                builder.emit_value(Operation.LoadField(product, 1usize, place.slot), DataType.Scalar(Scalar.Usize), span)
+                builder.emit_value(Operation.LoadField(product, 1usize, place.slot), DataType.from_scalar(Scalar.Usize), span)
                 let length = try builder.pop_value(span)
                 builder.emit_value(Operation.Ext(ExtOp.make(8u8, slice_type, data.slot, length.slot)), slice_type, span)
                 try builder.pop_value(span)
             } else { input }
             let present(element) = slice.value_type.slice_element() else { throw LoweringError.Inconsistent(span) }
             let base = builder.values.len()
-            let done = builder.continuation(present(DataType.Scalar(Scalar.Usize)), span)
+            let done = builder.continuation(present(DataType.from_scalar(Scalar.Usize)), span)
             let slice_slot = slice.slot
             builder.values.push(slice)
             builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
@@ -1086,7 +1086,7 @@ fn decode_utf8_cont_byte<region r>(mut builder: Builder<region r>, base_slot: us
     let off_v = try builder.pop_value(at)
     builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, index_slot, off_v.slot), Scalar.Usize, at)
     let byte_idx = try builder.pop_value(at)
-    builder.emit_value(Operation.SliceIndex(base_slot, byte_idx.slot, Scalar.Usize, DataType.Scalar(Scalar.U8), false), DataType.Scalar(Scalar.U8), at)
+    builder.emit_value(Operation.SliceIndex(base_slot, byte_idx.slot, Scalar.Usize, DataType.from_scalar(Scalar.U8), false), DataType.from_scalar(Scalar.U8), at)
     let b_u8 = try builder.pop_value(at)
     builder.emit(Operation.Cast(Scalar.U8, Scalar.U32, b_u8.slot), Scalar.U32, at)
     let b_u32 = try builder.pop_value(at)
@@ -1097,7 +1097,7 @@ fn decode_utf8_cont_byte<region r>(mut builder: Builder<region r>, base_slot: us
 }
 
 fn emit_utf8_char_done<region r>(mut builder: Builder<region r>, cp_u32: Value, index_slot: usize, step: usize, keep_values: usize, utf8_done: usize, at: Span): Unit throws LoweringError {
-    builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.Scalar(Scalar.Char), cp_u32.slot)), DataType.Scalar(Scalar.Char), at)
+    builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.from_scalar(Scalar.Char), cp_u32.slot)), DataType.from_scalar(Scalar.Char), at)
     let ch_val = try builder.pop_value(at)
     builder.emit(Operation.Integer(Scalar.Usize, step as u128), Scalar.Usize, at)
     let step_v = try builder.pop_value(at)
@@ -1341,7 +1341,7 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                     let pv = try builder.pop_value(at)
                     builder.emit_value(Operation.Project(slots_id, 1usize, slots_v.slot), ctrl_dt, at)
                     let cv = try builder.pop_value(at)
-                    builder.emit_value(Operation.Project(slots_id, 2usize, slots_v.slot), DataType.Scalar(Scalar.Usize), at)
+                    builder.emit_value(Operation.Project(slots_id, 2usize, slots_v.slot), DataType.from_scalar(Scalar.Usize), at)
                     let cp = try builder.pop_value(at)
                     (pv, cv, cp)
                 }
@@ -1368,9 +1368,9 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                 builder.enter(run_body)
                 let idx = builder.values[pending]
                 let cptr = builder.values[pending + 3usize]
-                builder.emit_value(Operation.Ext(ExtOp.make(4u8, DataType.Scalar(Scalar.U8), cptr.slot, idx.slot)), cptr.value_type, at)
+                builder.emit_value(Operation.Ext(ExtOp.make(4u8, DataType.from_scalar(Scalar.U8), cptr.slot, idx.slot)), cptr.value_type, at)
                 let cp = try builder.pop_value(at)
-                builder.emit(Operation.Ext(ExtOp.make(5u8, DataType.Scalar(Scalar.U8), cp.slot)), Scalar.U8, at)
+                builder.emit(Operation.Ext(ExtOp.make(5u8, DataType.from_scalar(Scalar.U8), cp.slot)), Scalar.U8, at)
                 let cv = try builder.pop_value(at)
                 builder.emit(Operation.Integer(Scalar.U8, 128u128), Scalar.U8, at)
                 let lim = try builder.pop_value(at)
@@ -1531,7 +1531,7 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                 builder.enter(check_ch)
                 let ce = builder.values[pending + 3usize]
                 let cb = builder.values[pending + 2usize]
-                builder.emit_value(Operation.SliceIndex(cb.slot, ce.slot, Scalar.Usize, DataType.Scalar(Scalar.U8), false), DataType.Scalar(Scalar.U8), at)
+                builder.emit_value(Operation.SliceIndex(cb.slot, ce.slot, Scalar.Usize, DataType.from_scalar(Scalar.U8), false), DataType.from_scalar(Scalar.U8), at)
                 let ch = try builder.pop_value(at)
                 builder.emit(Operation.Integer(Scalar.U8, sep as u128), Scalar.U8, at)
                 let sv = try builder.pop_value(at)
@@ -1554,12 +1554,12 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                 let seg_stop = builder.values[pending + 3usize]
                 let seg_len = builder.values[pending + 1usize]
                 let seg_bytes = builder.values[pending + 2usize]
-                builder.emit_value(Operation.SliceRange(seg_bytes.slot, seg_begin.slot, present(seg_stop.slot), false, DataType.Scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
+                builder.emit_value(Operation.SliceRange(seg_bytes.slot, seg_begin.slot, present(seg_stop.slot), false, DataType.from_scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
                 let seg_slice = try builder.pop_value(at)
                 builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, seg_stop.slot, seg_len.slot), Scalar.Bool, at)
                 let has_sep = try builder.pop_value(at)
                 builder.values.push(seg_slice)
-                let next_start_blk = builder.continuation(present(DataType.Scalar(Scalar.Usize)), at)
+                let next_start_blk = builder.continuation(present(DataType.from_scalar(Scalar.Usize)), at)
                 let plus1_blk = builder.continuation(none, at)
                 let at_end_blk = builder.continuation(none, at)
                 let p1_e = builder.edge(plus1_blk)
@@ -1663,7 +1663,7 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
             let ptr_dt = try field_data_type(checked[0usize].types, checked[list_id.module_index].products[list_id.index].fields[0usize].field_type, at)
             builder.emit_value(Operation.LoadField(list_id, 0usize, place.slot), ptr_dt, at)
             let ptr_val = try builder.pop_value(at)
-            builder.emit_value(Operation.LoadField(list_id, 1usize, place.slot), DataType.Scalar(Scalar.Usize), at)
+            builder.emit_value(Operation.LoadField(list_id, 1usize, place.slot), DataType.from_scalar(Scalar.Usize), at)
             let len_val = try builder.pop_value(at)
             let mut_elem_dt = elem_pt.value_type()
             let elem_dt = if let present(for_f) = expressions.expression(id),
@@ -1708,7 +1708,7 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
             let ptr_val = try builder.pop_value(at)
             builder.emit_value(Operation.LoadField(tbl_id, 1usize, tbl_place.slot), ctrl_dt, at)
             let ctrl_val = try builder.pop_value(at)
-            builder.emit_value(Operation.LoadField(tbl_id, 2usize, tbl_place.slot), DataType.Scalar(Scalar.Usize), at)
+            builder.emit_value(Operation.LoadField(tbl_id, 2usize, tbl_place.slot), DataType.from_scalar(Scalar.Usize), at)
             let cap_val = try builder.pop_value(at)
             map_iter = present((DataType.Product(bkt_id), ctrl_val))
             builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
@@ -1737,7 +1737,7 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
             let ptr_val = try builder.pop_value(at)
             builder.emit_value(Operation.LoadField(tbl_id, 1usize, tbl_place.slot), ctrl_dt, at)
             let ctrl_val = try builder.pop_value(at)
-            builder.emit_value(Operation.LoadField(tbl_id, 2usize, tbl_place.slot), DataType.Scalar(Scalar.Usize), at)
+            builder.emit_value(Operation.LoadField(tbl_id, 2usize, tbl_place.slot), DataType.from_scalar(Scalar.Usize), at)
             let cap_val = try builder.pop_value(at)
             set_iter = true
             map_iter = present((DataType.Product(bkt_id), ctrl_val))
@@ -1760,15 +1760,15 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
             }
             let bytes_val = try builder.pop_value(at)
             if is_place || base.root.is_present() {
-                builder.emit_value(Operation.LoadField(iter_id, 1usize, place.slot), DataType.Scalar(Scalar.Usize), at)
+                builder.emit_value(Operation.LoadField(iter_id, 1usize, place.slot), DataType.from_scalar(Scalar.Usize), at)
             } else {
-                builder.emit_value(Operation.Project(iter_id, 1usize, place.slot), DataType.Scalar(Scalar.Usize), at)
+                builder.emit_value(Operation.Project(iter_id, 1usize, place.slot), DataType.from_scalar(Scalar.Usize), at)
             }
             let front_val = try builder.pop_value(at)
             if is_place || base.root.is_present() {
-                builder.emit_value(Operation.LoadField(iter_id, 2usize, place.slot), DataType.Scalar(Scalar.Usize), at)
+                builder.emit_value(Operation.LoadField(iter_id, 2usize, place.slot), DataType.from_scalar(Scalar.Usize), at)
             } else {
-                builder.emit_value(Operation.Project(iter_id, 2usize, place.slot), DataType.Scalar(Scalar.Usize), at)
+                builder.emit_value(Operation.Project(iter_id, 2usize, place.slot), DataType.from_scalar(Scalar.Usize), at)
             }
             let back_val = try builder.pop_value(at)
             text_iter = true
@@ -1817,11 +1817,11 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
     var decoded_char: Value? = none
     if text_iter {
         let keep_values = pending + 4usize
-        let utf8_done = builder.continuation(none, at, false, alloc.vec.from_array([DataType.Scalar(Scalar.Char), DataType.Scalar(Scalar.Usize)]))
+        let utf8_done = builder.continuation(none, at, false, alloc.vec.from_array([DataType.from_scalar(Scalar.Char), DataType.from_scalar(Scalar.Usize)]))
         let index_v = builder.values[pending]
         let end_v = builder.values[pending + 1usize]
         let base_v = builder.values[pending + 2usize]
-        builder.emit_value(Operation.SliceIndex(base_v.slot, index_v.slot, Scalar.Usize, DataType.Scalar(Scalar.U8), false), DataType.Scalar(Scalar.U8), at)
+        builder.emit_value(Operation.SliceIndex(base_v.slot, index_v.slot, Scalar.Usize, DataType.from_scalar(Scalar.U8), false), DataType.from_scalar(Scalar.U8), at)
         let b0_u8 = try builder.pop_value(at)
         builder.emit(Operation.Cast(Scalar.U8, Scalar.U32, b0_u8.slot), Scalar.U32, at)
         let b0_u32 = try builder.pop_value(at)
@@ -2016,9 +2016,9 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
     if let present((DataType.Product(bkt_id), _)) = map_iter {
         let index = builder.values[pending]
         let ctrl_ptr = builder.values[pending + 3usize]
-        builder.emit_value(Operation.Ext(ExtOp.make(4u8, DataType.Scalar(Scalar.U8), ctrl_ptr.slot, index.slot)), ctrl_ptr.value_type, at)
+        builder.emit_value(Operation.Ext(ExtOp.make(4u8, DataType.from_scalar(Scalar.U8), ctrl_ptr.slot, index.slot)), ctrl_ptr.value_type, at)
         let cp = try builder.pop_value(at)
-        builder.emit(Operation.Ext(ExtOp.make(5u8, DataType.Scalar(Scalar.U8), cp.slot)), Scalar.U8, at)
+        builder.emit(Operation.Ext(ExtOp.make(5u8, DataType.from_scalar(Scalar.U8), cp.slot)), Scalar.U8, at)
         let cv = try builder.pop_value(at)
         builder.emit(Operation.Integer(Scalar.U8, 128u128), Scalar.U8, at)
         let limit = try builder.pop_value(at)
@@ -2174,7 +2174,7 @@ pub parent fn lower_for_windows<region r>(mut builder: Builder<region r>, read p
         let width = builder.values[pending + 3usize]
         builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, index.slot, width.slot), Scalar.Usize, at)
         let end = try builder.pop_value(at)
-        builder.emit_value(Operation.SliceRange(slice.slot, index.slot, present(end.slot), false, DataType.Scalar(Scalar.U8)),
+        builder.emit_value(Operation.SliceRange(slice.slot, index.slot, present(end.slot), false, DataType.from_scalar(Scalar.U8)),
             slice.value_type, at)
         let window = try builder.pop_value(at)
         try builder.bind(expressions, slot, window, at)

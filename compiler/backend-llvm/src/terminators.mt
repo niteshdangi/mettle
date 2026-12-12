@@ -116,7 +116,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                     append_indirect_call(mut out, program, signature, block, block_id, base, operand, contract, arguments, none)
                     if contract < program.callables.len(), let present(error) = program.callables[contract].error {
                         let sig = read program.callables[contract]
-                        let res = if let present(o) = sig.outcome { DataType.Outcome(o) } else { DataType.Scalar(sig.result) }
+                        let res = if let present(o) = sig.outcome { DataType.Outcome(o) } else { DataType.from_scalar(sig.result) }
                         present((res, program.types.copy_value_type(error)))
                     } else { none }
                 }
@@ -518,7 +518,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
         Terminator.Branch(condition, yes, no) => {
             let true_block = yes.block
             let false_block = no.block
-            let deref = needs_place_deref(program, signature, block, DataType.Scalar(Scalar.Bool), condition)
+            let deref = needs_place_deref(program, signature, block, DataType.from_scalar(Scalar.Bool), condition)
             if deref {
                 append_format(mut out, f"  %br.deref.{block_id} = load i1, ptr ")
                 append_value(mut out, value_at(block, block_id, base, condition))
