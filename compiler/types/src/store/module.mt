@@ -7,3 +7,4 @@ pub module capabilities;
 pub module parameters;
 pub module callables;
 pub module region_types;
+pub module display;
