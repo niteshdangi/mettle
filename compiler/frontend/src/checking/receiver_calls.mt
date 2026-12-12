@@ -607,6 +607,9 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
     let spelling = read bytes[member.span.begin as usize..member.span.end as usize]
+    if spelling == b"drop" && arguments.children.begin == arguments.children.end {
+        throw CheckError(CheckPhase.Ownership, callee.span, "cannot invoke a destructor directly")
+    }
     if spelling == b"partition_point",
         let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
         !application.arguments.is_empty(), let TypeIdentity.Named(pointee) = application.arguments[0usize],

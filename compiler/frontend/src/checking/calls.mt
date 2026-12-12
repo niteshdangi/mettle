@@ -12,7 +12,7 @@ import super.super.generics.obligations.{ dependent_copy_product, dependent_enum
 import super.patterns.coerce_placeholder_value
 import super.arguments.place_argument
 import super.receiver_calls.{ ReceiverCall, check_receiver_call, check_sort_call }
-import super.super.interface_solving.interfaces
+import super.super.resolution.name_lookup.same_type_identity
 import super.loans.LoanMode
 
 fn ref_cell_constructor<region r>(read context: Context<region r>, mut body: Body, callee: SyntaxNode,
@@ -778,6 +778,16 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
         }
         var nominal = try constructor_target(context, module_index, identifier, callee.span)
         if let present(origin) = nominal,
+            arguments.children.end - arguments.children.begin == 1u32,
+            let present(alloc_root) = context.libraries.get(b"alloc".to_vec()),
+            let present(str_mod) = declared_module(context.sources, *alloc_root, b"string".to_vec()),
+            origin.module_index == str_mod.index,
+            context.declarations[str_mod.index].products[origin.index].name.as_slice() == b"String",
+            let present(fd) = context.declarations[str_mod.index].names.get(b"from_text".to_vec()),
+            let present(fi) = context.declarations[str_mod.index].definition_ids[*fd] {
+            return DirectCallTarget.Resolved(FunctionId(str_mod.index, fi))
+        }
+        if let present(origin) = nominal,
             super.super.all_default_parameters(context.declarations[origin.module_index].products[origin.index].parameters) {
             if let present(ValueType.Product(exp) | ValueType.RegionProduct(exp, _)) = expected_value,
                 let present(app) = context.declarations[exp.module_index].products[exp.index].application.as_view(),
@@ -887,7 +897,103 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 }
             }
         }
-        let construction = if inferred_product.is_present() { inferred_product } else { nominal }
+        let construction = if inferred_product.is_present() { inferred_product } else if custom.is_none(),
+            let present(target) = nominal,
+            context.declarations[target.module_index].products[target.index].parameters.len() > 1usize {
+            if let present(app_id) = context.declarations[context.owner.module_index].product_applications.get(callee.span.begin) {
+                present(*app_id)
+            } else {
+                let header = read context.declarations[target.module_index].products[target.index]
+                let param_count = header.parameters.len()
+                var inferred = List<TypeIdentity?>()
+                for _ in 0usize..param_count { inferred.push(none) }
+                let source = source_file(context.sources, target.module_index)
+                let argc = (arguments.children.end - arguments.children.begin) as usize
+                var field_pos = header.members.children.begin
+                var fi = 0usize
+                while field_pos < header.members.children.end && fi < argc {
+                    let field = node(source.syntax, source.syntax.children[field_pos as usize])
+                    field_pos += 1u32
+                    if !field.kind.is(NodeKind.Field) { continue }
+                    let (_, ann, _) = try product_member(source.bytes.as_slice(), source.syntax, field)
+                    var matched_slot: usize? = none
+                    var match_kind = 0u8
+                    let ann_name = if ann.kind.is(NodeKind.TypeName) && ann.children.end - ann.children.begin == 1u32 {
+                        match_kind = 1u8
+                        present(node(source.syntax, child(source.syntax, ann, 0u32)).span)
+                    } else if ann.kind.is(NodeKind.TypePointer) && ann.children.end - ann.children.begin == 1u32 {
+                        let inner = node(source.syntax, child(source.syntax, ann, 0u32))
+                        if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32 {
+                            match_kind = 2u8
+                            present(node(source.syntax, child(source.syntax, inner, 0u32)).span)
+                        } else { none }
+                    } else if ann.kind.is(NodeKind.TypeOptional) && ann.children.end - ann.children.begin == 1u32 {
+                        let inner = node(source.syntax, child(source.syntax, ann, 0u32))
+                        if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32 {
+                            match_kind = 3u8
+                            present(node(source.syntax, child(source.syntax, inner, 0u32)).span)
+                        } else { none }
+                    } else { none }
+                    if let present(nsp) = ann_name {
+                        let nbytes = read source.bytes.as_slice()[nsp.begin as usize..nsp.end as usize]
+                        for slot in 0usize..param_count {
+                            if header.parameters[slot].name.as_slice() == nbytes {
+                                matched_slot = present(slot)
+                                break
+                            }
+                        }
+                    }
+                    if let present(slot) = matched_slot, inferred[slot].is_none() {
+                        let arg_id = child(parsed, arguments, fi as u32)
+                        let av = try expression(context, mut body, arg_id, reachable, false, false, none, false, false, true)
+                        if let present(actual) = av {
+                            let ti: TypeIdentity? = if match_kind == 2u8 {
+                                if let ValueType.Pointer(pt) = actual { present(TypeIdentity.Named(pt.pointee)) } else { none }
+                            } else if match_kind == 3u8 {
+                                if let ValueType.Optional(cp) = actual { present(TypeIdentity.Named(Pointee.from_optional(cp))) } else { none }
+                            } else {
+                                match actual {
+                                    ValueType.Product(p) | ValueType.ReadProduct(p) => present(TypeIdentity.Named(Pointee.Product(p))),
+                                    ValueType.Enumeration(e) => present(TypeIdentity.Named(Pointee.Enumeration(e))),
+                                    ValueType.Concrete(_) | ValueType.Integer(_) =>
+                                        present(TypeIdentity.Named(Pointee.Scalar(body.integers.known(actual).or(Scalar.I32)))),
+                                    ValueType.Pointer(pt) => present(TypeIdentity.Pointer(pt.access, pt.pointee)),
+                                    ValueType.Optional(cp) => present(TypeIdentity.Optional(Pointee.from_optional(cp))),
+                                    _ => if actual.is_text() { present(TypeIdentity.Text) } else { none }
+                                }
+                            }
+                            if ti.is_present() { inferred[slot] = ti }
+                        }
+                    }
+                    fi += 1usize
+                }
+                var all_ok = true
+                var wanted = List<TypeIdentity>()
+                for slot in 0usize..param_count {
+                    if let present(ti) = inferred[slot] { wanted.push(ti) }
+                    else { all_ok = false; break }
+                }
+                if all_ok {
+                    var found_id: ProductId? = none
+                    let candidates = read context.declarations[target.module_index].products
+                    for ci in 0usize..candidates.len() {
+                        if let present(app) = candidates[ci].application.as_view(),
+                            app.origin.is(target) && app.arguments.len() == param_count {
+                            var eq = true
+                            for pi in 0usize..param_count {
+                                if !same_type_identity(app.arguments[pi], wanted[pi]) { eq = false; break }
+                            }
+                            if eq { found_id = present(ProductId(target.module_index, ci)); break }
+                        }
+                    }
+                    if found_id.is_none() {
+                        body.product_demand = present(ProductDemand.MultiGeneric(context.owner.module_index, target, take wanted, callee.span))
+                        throw unsupported(callee.span)
+                    }
+                    found_id
+                } else { nominal }
+            }
+        } else { nominal }
         if custom.is_none(), let present(product) = try generated_constructor(context, construction, callee.span, expected_value) {
             let state = read context.layouts[product.module_index][product.index]
             let fields = read state.fields

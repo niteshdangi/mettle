@@ -983,6 +983,16 @@ internal fn materialize_unary_default(read sources: List<SourceModule>, mut decl
     }
 }
 
+internal fn materialize_multi_generic(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
+    scope: usize, origin: ProductId, take args: List<TypeIdentity>, span: Span): Unit throws CheckError {
+    let id = intern_product_application(declarations, mut applications, origin, take args, span, 0usize)
+    try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut applications)
+    register_generic_implementations_for(sources, mut declarations, layouts, mounts, libraries, id)
+    let _ = declarations[scope].product_applications.insert(span.begin, id)
+}
+
 internal fn materialize_unary_enum_default(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
