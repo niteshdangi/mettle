@@ -587,6 +587,16 @@ pub fn library_references(read source: SourceFile, read items: List<ActiveItem>)
             let token = parsed.tokens[index as usize]
             if token.kind.is(Kind.Space) || token.kind.is(Kind.Comment) || token.kind.is(Kind.Newline) { continue }
             let dot = token.kind.is(Kind.Symbol) && read bytes[token.span.begin as usize..token.span.end as usize] == b"."
+            // Owner types (`heap T`, `shared T`, `weak T`, `local shared T`) name alloc products
+            // (bootstrap/resolution/load.cpp), so an unqualified owner keyword mounts alloc.
+            if !dotted && token.kind.is(Kind.Word) {
+                let word = read bytes[token.span.begin as usize..token.span.end as usize]
+                let alloc_bit = 1u32 << (LibraryRoot.Alloc as u32)
+                if (seen & alloc_bit) == 0u32 && (word == b"heap" || word == b"shared" || word == b"weak" || word == b"local") {
+                    references.push((LibraryRoot.Alloc, token.span))
+                    seen |= alloc_bit
+                }
+            }
             if dot {
                 if let present(root) = previous {
                     let bit = 1u32 << (root as u32)
