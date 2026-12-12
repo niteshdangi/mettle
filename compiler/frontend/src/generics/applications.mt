@@ -460,6 +460,15 @@ internal fn collect_application_roots(read sources: List<SourceModule>, mut decl
             let _ = uses.insert(annotation.span.begin, id)
             continue
         }
+        if annotation.kind.is(NodeKind.TypeOwner) || (annotation.kind.is(NodeKind.TypePinned) &&
+            node(parsed, child(parsed, annotation, 0u32)).kind.is(NodeKind.TypeOwner)) {
+            let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
+                mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
+                panic("owner type must resolve to a product")
+            }
+            let _ = uses.insert(annotation.span.begin, id)
+            continue
+        }
         if annotation.kind.is(NodeKind.TypeApply) {
             if (try ref_cell_application(sources, declarations, module_mounts, libraries, owner, annotation)).is_present() {
                 let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,

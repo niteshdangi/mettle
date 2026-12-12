@@ -3,7 +3,7 @@ import mettle_foundation.Span
 import mettle_ir.{ Arithmetic, Bitwise, Block, Comparison, ExtOp, Function, FunctionId, Operation, Program, Shift, enumeration, product }
 import mettle_types.{ DataType, EnumId, ProductId, Scalar, ScalarArray }
 import super.{ CallerArguments, EmitError, OverflowChecks, Value, append_arithmetic, append_array_copy, append_assembly, append_assembly_type, append_compare, append_data_type, append_enum_type, append_format, append_guard, append_hex_u64, append_variant_type, append_identity_symbol, append_operands, append_product_to_fat_ptr, append_product_type, append_result_type, append_shift, append_value, array_byte_size, check_product_to_fat_ptr, is_llvm_fat_ptr_slot, is_llvm_fat_ptr_type, is_llvm_ptr_slot, is_llvm_ptr_type, llvm_float_name, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_field_type, product_to_fat_ptr_kind, require_product_field_type, returns_construction, slot_data_type, slot_is_i32, storage_type, underlying_place_value, value_at }
-import super.calls.{ append_array_stores, append_call, append_indirect_call }
+import super.calls.{ append_array_stores, append_call, append_erased_call, append_indirect_call }
 import super.cleanup.{ append_drop_address, append_root_drop }
 
 fn append_ext_op(mut out: String, read program: Program, read function: Function, read block: Block, block_id: usize,
@@ -1808,6 +1808,36 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 append_indirect_call(mut out, program, signature, block, block_id, base, target, id, arguments, present(index))
             },
             Operation.FunctionAddress(_, _) => {},
+            Operation.EraseView(_, place) => {
+                let module_index = function.module_index
+                let function_index = function.index
+                let data = value_at(block, block_id, base, place)
+                if is_llvm_fat_ptr_type(program, slot_data_type(program, signature, block, place)) {
+                    out.push_str("  %erase.data.")
+                    append_format(mut out, f"{index} = extractvalue {{ ptr, i64 }} ")
+                    append_value(mut out, data)
+                    append_format(mut out, f", 0\n  %erase.half.{index} = insertvalue {{ ptr, ptr }} undef, ptr %erase.data.{index}, 0\n")
+                } else {
+                    append_format(mut out, f"  %erase.half.{index} = insertvalue {{ ptr, ptr }} undef, ptr ")
+                    append_value(mut out, data)
+                    out.push_str(", 0\n")
+                }
+                append_format(mut out, f"  %v{index} = insertvalue {{ ptr, ptr }} %erase.half.{index}, ptr @mettle.erased.{module_index}.{function_index}.{index}, 1\n")
+            },
+            Operation.ErasedCall(subject, method, arguments) => {
+                let DataType.Erased(shape) = slot_data_type(program, signature, block, subject) else { throw EmitError.InvalidIr(instruction.span) }
+                append_erased_call(mut out, program, signature, block, block_id, base, subject, shape, method, arguments, index)
+            },
+            Operation.ErasedUpcast(subject, parent) => {
+                let DataType.Erased(shape) = slot_data_type(program, signature, block, subject) else { throw EmitError.InvalidIr(instruction.span) }
+                let slot = program.erased[shape].methods.len() + parent
+                append_format(mut out, f"  %upcast.table.{index} = extractvalue {{ ptr, ptr }} ")
+                append_value(mut out, value_at(block, block_id, base, subject))
+                append_format(mut out, f", 1\n  %upcast.slot.{index} = getelementptr ptr, ptr %upcast.table.{index}, i64 {slot}\n")
+                append_format(mut out, f"  %upcast.parent.{index} = load ptr, ptr %upcast.slot.{index}\n  %v{index} = insertvalue {{ ptr, ptr }} ")
+                append_value(mut out, value_at(block, block_id, base, subject))
+                append_format(mut out, f", ptr %upcast.parent.{index}, 1\n")
+            },
             Operation.Call(target, arguments) =>
                 try append_call(mut out, program, signature, block, block_id, base, target, arguments, present(index), instruction.span, tracking, mut callers),
             Operation.CallVariadic(target, arguments, variadic) =>

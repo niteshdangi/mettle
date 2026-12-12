@@ -6,6 +6,7 @@ import mettle_foundation.Phase;
 import mettle_syntax.{ NodeId, NodeKind };
 import mettle_types.{ CallableSignature, DataType, EnumId, InlineHint, ProductId, Scalar, SliceBacking };
 import mettle_types.TypeIdentity;
+import mettle_types.store.records.TypeId;
 import super.source_items.module_declaration;
 import super.constants;
 import super.super.resolution.imports;
@@ -416,7 +417,7 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
         take nominal_implementations, take inherent_extensions, take generic_extensions, Map<(u8, usize, List<u8>), FunctionDeclaration>(),
         Map<usize, FunctionDeclaration>(), Map<usize, (interfaces.InterfaceId, usize)>(),
         Map<usize, (FunctionId, EnumId, DataType)>(), Map<usize, AsyncKind>(),
-        Map<usize, Map<List<u8>, TypeIdentity>>(), take foreign_statics, Map<usize, List<u8>>())
+        Map<usize, Map<List<u8>, TypeIdentity>>(), take foreign_statics, Map<usize, List<u8>>(), Map<u32, TypeId>(), Map<u32, usize>(), List<mettle_types.ErasedShape>(), List<(usize, usize)>())
 }
 
 internal fn resolve_defaults(read sources: List<SourceModule>, mut declarations: List<Declarations>,

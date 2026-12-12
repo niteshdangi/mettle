@@ -9,6 +9,7 @@ import super.super.resolution.intrinsics.{ pointer_pointee, require_pointer_valu
 import super.patterns.{ coerce_placeholder_value, enum_owner }
 import super.loans.LoanMode
 import super.places.indexed_loan_base
+import super.erasure.{ erased_call, erased_local }
 import super.super.interface_solving.interfaces
 import super.super.types.nominal_types.product_pointee
 
@@ -100,6 +101,9 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
     let member = node(parsed, child(parsed, path, 1u32))
     let base = child(parsed, path, 0u32)
     let receiver_node = node(parsed, base)
+    if !body.required_constant, let present(shape) = try erased_local(context, body, base) {
+        return ReceiverCall.Checked(try erased_call(context, mut body, id, base, member, arguments, reachable, shape))
+    }
     let spelling = read bytes[member.span.begin as usize..member.span.end as usize]
     if !body.required_constant && spelling == b"or_insert" && arguments.children.end - arguments.children.begin == 1u32 &&
         receiver_node.kind.is(NodeKind.Call) {

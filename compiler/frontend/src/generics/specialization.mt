@@ -1217,7 +1217,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             let empty = List<GenericArgument>()
             let definition = Context(source_file(context.sources, owner), context.sources, FunctionId(owner, declaration.index), context.declarations,
                 context.layouts, context.constants, read context.package_mounts[context.sources[owner].package_index],
-                context.package_mounts, context.libraries, empty.as_slice(), context.tuples)
+                context.package_mounts, context.libraries, empty.as_slice(), context.tuples, context.types)
             let bits = try super.super.declaration.constants.scalar_expression(definition, initializer, parameter.scalar)
             actual_types.push(GenericArgument.Constant(parameter.scalar, bits))
         } else {

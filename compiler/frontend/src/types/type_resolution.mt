@@ -2,11 +2,49 @@ import alloc.hash_map.Map
 import alloc.vec.{ List, with_capacity }
 import core.text.Text
 import mettle_foundation.Span
+import super.super.interface_solving.interfaces
 import mettle_syntax.{ NodeKind, Parsed, SyntaxNode }
 import mettle_types.{ CallableSignature, DataType, EffectPayload, EnumId, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, TypeIdentity }
 import super.super.{ AliasId, AliasState, CheckError, CheckPhase, Declarations, Local, ModuleVisibility, NominalType, ProductApplications, ProductField, ProductHeader, ProductParameter, ProductState, SourceFile, SourceModule, TupleComponent, all_default_parameters, annotation_nominal, atomic_scalar_field, byte_slice_annotation, child, concrete_nominal, field_effect_payload, generic_type_argument, intern_enum_application, intern_product_application, intern_ref_cell, name, node, primitive_scalar, product_field_type, product_pointee, ref_cell_application, scalar_array_annotation, source_file, thin_pointer_access, unsupported }
 
 internal copy enum TypeBindings { Empty, Outer, Local(usize) }
+
+fn spelled_word(read words: [u8], read word: [u8]): bool {
+    if word.len() > words.len() { return false }
+    for start in 0usize..(words.len() - word.len() + 1usize) {
+        if read words[start..start + word.len()] == word { return true }
+    }
+    false
+}
+
+// The allocation-library product an owner type names (bootstrap/semantics/regions.cpp
+// Checker::annotation): `heap T` is `alloc.boxed.Heap<T>`, `shared T` is `alloc.arc.Shared<T>`,
+// `local shared T` is `alloc.rc.LocalShared<T>`, `weak T` is `alloc.arc.Weak<T>`, `local weak T`
+// is `alloc.rc.Weak<T>`; `pinned` over an owning owner is that library's `Pinned<T>`.
+internal fn owner_origin(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read libraries: Map<List<u8>, usize>, read bytes: [u8], read parsed: Parsed, owner_node: SyntaxNode, is_pinned: bool): ProductId throws CheckError {
+    let payload = node(parsed, child(parsed, owner_node, 0u32))
+    let words = read bytes[owner_node.span.begin as usize..payload.span.begin as usize]
+    let local_owner = spelled_word(words, b"local")
+    let weak_owner = spelled_word(words, b"weak")
+    if is_pinned && weak_owner { throw CheckError(CheckPhase.Type, owner_node.span, "weak handles cannot be pinned") }
+    let module_name = if spelled_word(words, b"heap") { b"boxed".to_vec() } else if local_owner { b"rc".to_vec() } else { b"arc".to_vec() }
+    let type_name = if weak_owner { b"Weak".to_vec() } else if is_pinned { b"Pinned".to_vec() }
+        else if spelled_word(words, b"heap") { b"Heap".to_vec() } else if local_owner { b"LocalShared".to_vec() } else { b"Shared".to_vec() }
+    let present(root) = libraries.get(b"alloc".to_vec()) else {
+        throw CheckError(CheckPhase.Name, owner_node.span, "owner types require the alloc library")
+    }
+    let present(found_module) = super.super.resolution.name_lookup.declared_module(sources, *root, take module_name) else {
+        throw CheckError(CheckPhase.Name, owner_node.span, "owner types require the alloc library")
+    }
+    let present(found) = declarations[found_module.index].type_names.get(type_name) else {
+        throw CheckError(CheckPhase.Name, owner_node.span, "owner types require the alloc library")
+    }
+    let NominalType.Product(origin) = *found else {
+        throw CheckError(CheckPhase.Name, owner_node.span, "owner types require the alloc library")
+    }
+    origin
+}
 
 copy type ApplicationFrame {
     origin: ProductId
@@ -330,6 +368,19 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                             work.push(TypeWork.Target(scope, member, bindings, depth, true))
                         }
                     }
+                } else if annotation.kind.is(NodeKind.TypeOwner) || (annotation.kind.is(NodeKind.TypePinned) &&
+                    node(parsed, child(parsed, annotation, 0u32)).kind.is(NodeKind.TypeOwner)) {
+                    if depth >= 128usize {
+                        throw CheckError(CheckPhase.Limit, annotation.span, "generic type expansion limit exceeded")
+                    }
+                    let is_pinned = annotation.kind.is(NodeKind.TypePinned)
+                    let owner_node = if is_pinned { node(parsed, child(parsed, annotation, 0u32)) } else { annotation }
+                    let origin = try owner_origin(sources, declarations, libraries, source.bytes.as_slice(), parsed, owner_node, is_pinned)
+                    let environment = environments.len()
+                    environments.push(ApplicationBindings(Map<List<u8>, TypeIdentity>(), with_capacity<TypeIdentity>(1usize)))
+                    // The owner node's only child is the payload: it stands in for the argument list.
+                    work.push(TypeWork.Argument(ApplicationFrame(origin, false, scope, owner_node, 1usize, bindings, environment,
+                        0usize, annotation.span, depth, alias_rhs)))
                 } else if annotation.kind.is(NodeKind.TypeApply) {
                     if depth >= 128usize {
                         throw CheckError(CheckPhase.Limit, annotation.span, "generic type expansion limit exceeded")
@@ -765,4 +816,94 @@ internal fn collect_callable_types(read sources: List<SourceModule>, mut declara
         }
     }
     declarations[0usize].callables = take callables
+}
+
+// Port of the erased-type interning of bootstrap/types/erasure.cpp: every `any I` over a bare
+// interface gets one program-wide shape. Methods and parents are filled once witnesses are typed
+// (checking/erasure.mt fill_erased_shapes).
+internal fn collect_erased_types(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>): Unit {
+    var interned = Map<(usize, usize), usize>()
+    var contracts = List<(usize, usize)>()
+    for owner in 0usize..sources.len() {
+        let source = source_file(sources, owner)
+        let package_index = sources[owner].package_index
+        for item in source.syntax.nodes.as_slice() {
+            if !item.kind.is(NodeKind.TypeErased) || item.children.end - item.children.begin != 1u32 { continue }
+            let bound = node(source.syntax, child(source.syntax, item, 0u32))
+            if !bound.kind.is(NodeKind.TypeName) { continue }
+            let success(present(NominalType.Interface(contract))) = capture annotation_nominal(sources, declarations,
+                mounts[package_index], libraries, owner, bound) else { continue }
+            let key = (contract.module_index, contract.index)
+            let id = if let present(id) = interned.get(key) { *id } else {
+                let copied0 = key; let _ = interned.insert(copied0, contracts.len())
+                contracts.push(key)
+                contracts.len() - 1usize
+            }
+            let _ = declarations[owner].erased_types.insert(item.span.begin, id)
+        }
+    }
+    var shapes = List<mettle_types.ErasedShape>()
+    for (module_index, index) in contracts.as_slice() {
+        shapes.push(mettle_types.ErasedShape(declarations[module_index].interfaces.declaration_name(index),
+            List<mettle_types.ErasedMethod>(), List<usize>()))
+    }
+    declarations[0usize].erased_shapes = take shapes
+    declarations[0usize].erased_interfaces = take contracts
+}
+
+// Fill each erased shape once witnesses are typed: the interface's methods in source order, each
+// typed off one witness (the receiver is the erased data pointer), then one slot per direct parent.
+internal fn fill_erased_shapes(read sources: List<SourceModule>, mut declarations: List<Declarations>): Unit {
+    var contracts = core.mem.replace(mut declarations[0usize].erased_interfaces, List<(usize, usize)>())
+    var shapes = core.mem.replace(mut declarations[0usize].erased_shapes, List<mettle_types.ErasedShape>())
+    var cursor = 0usize
+    while cursor < contracts.len() {
+        let (module_index, index) = contracts[cursor]
+        var parents = List<usize>()
+        var pending = List<(usize, usize)>()
+        for parent in declarations[module_index].interfaces.parents(index) {
+            pending.push((parent.contract.module_index, parent.contract.index))
+        }
+        for (parent_module, parent_index) in pending.as_slice() {
+            var found: usize? = none
+            for position in 0usize..contracts.len() {
+                if contracts[position].0 == parent_module && contracts[position].1 == parent_index { found = present(position) }
+            }
+            let id = if let present(id) = found { id } else {
+                contracts.push((parent_module, parent_index))
+                shapes.push(mettle_types.ErasedShape(declarations[parent_module].interfaces.declaration_name(parent_index),
+                    List<mettle_types.ErasedMethod>(), List<usize>()))
+                contracts.len() - 1usize
+            }
+            parents.push(id)
+        }
+        var methods = List<mettle_types.ErasedMethod>()
+        let source = source_file(sources, module_index)
+        let table = read declarations[module_index].interfaces
+        if let present(typed) = table.typed_methods(index) {
+            let witness = table.some_instance(index)
+            for method_id in interfaces.source_ordered(typed).as_slice() {
+                let item = node(source.syntax, method_id)
+                let success(shape) = capture interfaces.method_shape(source.bytes.as_slice(), source.syntax, item) else { continue }
+                let mutable = shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32
+                var parameters = List<DataType>()
+                var result = DataType.Scalar(Scalar.Unit)
+                if let present(instance) = witness, let present(target) = table.instance_methods(instance).get(shape.name) {
+                    let function = read declarations[target.module_index].functions[target.index]
+                    for position in 1usize..function.parameters.len() {
+                        let copied0 = function.parameters[position]
+                        parameters.push(copied0)
+                    }
+                    result = function.result
+                }
+                methods.push(mettle_types.ErasedMethod(shape.name.as_slice().to_vec(), mutable, take parameters, result))
+            }
+        }
+        shapes[cursor].methods = take methods
+        shapes[cursor].parents = take parents
+        cursor += 1usize
+    }
+    declarations[0usize].erased_shapes = take shapes
+    declarations[0usize].erased_interfaces = take contracts
 }

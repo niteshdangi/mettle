@@ -97,6 +97,12 @@ internal fn ref_cell_application(read sources: List<SourceModule>, read declarat
 internal fn product_pointee(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
     from: usize, self_type: ProductId?, annotation: SyntaxNode): Pointee throws CheckError {
+    if annotation.kind.is(NodeKind.TypeOwner) || annotation.kind.is(NodeKind.TypePinned) {
+        // Owner types are allocation-library products (see type_resolution owner_origin).
+        if let present(id) = declarations[from].product_applications.get(annotation.span.begin) {
+            return Pointee.Product(*id)
+        }
+    }
     if annotation.kind.is(NodeKind.TypeApply) || annotation.kind.is(NodeKind.TypeTuple) {
         if let present(id) = declarations[from].product_applications.get(annotation.span.begin) {
             return Pointee.Product(*id)
@@ -790,6 +796,11 @@ internal fn signature_type(read sources: List<SourceModule>, read declarations: 
         imported_module(declarations, module_index, b"core".to_vec()).is_none() {
         return DataType.AtomicOrdering
     }
+    if let present(shape) = erased_view(declarations, source.syntax, module_index, annotation) {
+        return DataType.Erased(shape)
+    }
+    // `some I` results hide a concrete type inferred from the body (main.mt infer_results).
+    if result && annotation.kind.is(NodeKind.TypeOpaque) { return DataType.Scalar(Scalar.Unit) }
     if annotation.kind.is(NodeKind.TypeCallable) {
         if permits_aggregate, let present(id) = declarations[module_index].callable_types.get(annotation.span.begin) {
             return DataType.Callable(*id)
@@ -1081,4 +1092,22 @@ internal fn inherited_read_contract(read declarations: List<Declarations>, bound
         throw CheckError(CheckPhase.Type, span, "method is not declared by the interface bound")
     }
     result
+}
+
+// A view of an erased value (`any I`, `read any I`, `mut any I from r`, grouped): its erased shape.
+// Owner forms (`heap any I`, ...) are library products and are not views.
+internal fn erased_view(read declarations: List<Declarations>, read parsed: Parsed, module_index: usize, annotation: SyntaxNode): usize? {
+    var current = annotation
+    loop {
+        if current.kind.is(NodeKind.TypeErased) {
+            if let present(shape) = declarations[module_index].erased_types.get(current.span.begin) { return present(*shape) }
+            return none
+        }
+        if (current.kind.is(NodeKind.TypeBorrow) || current.kind.is(NodeKind.TypeSources) || current.kind.is(NodeKind.TypeGroup)) &&
+            current.children.end > current.children.begin {
+            current = node(parsed, child(parsed, current, 0u32))
+            continue
+        }
+        return none
+    }
 }

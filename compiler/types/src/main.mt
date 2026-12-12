@@ -1,4 +1,5 @@
 import alloc.vec.List
+pub module store;
 
 pub copy enum Scalar { Unit, Bool, I32, U8, U32, U64, Usize, I8, I16, I64, Isize, U16, Never, U128, I128, Char, F32, F64 }
 
@@ -291,7 +292,9 @@ pub copy enum DataType {
     ScalarPlace(Scalar), ProductPlace(ProductId), ReadScalarPlace(Scalar), ReadProductPlace(ProductId), ReadEnumPlace(EnumId),
     Outcome(OutcomeType), Optional(CopyPayload), StaticText, BorrowedText, NamedText(usize), ReadByteProduct(ProductId),
     RawBytePointer(ProductId?), ByteSlicePointer(PointerAccess), ReadAtomicPointer(Scalar), AtomicOrdering,
-    ReadOptionalCell(ProductId), RawOptionalCell(ProductId)
+    ReadOptionalCell(ProductId), RawOptionalCell(ProductId),
+    // A view of an erased (`any I`) value: its data pointer and the method table of an ErasedShape.
+    Erased(usize)
 }
 
 pub copy enum CopyPayload { Scalar(Scalar), Product(ProductId), ReadProduct(ProductId), Enumeration(EnumId), ReadEnumeration(EnumId), Callable(usize), Text }
@@ -398,6 +401,7 @@ extend DataType {
             (DataType.NamedText(left), DataType.NamedText(right)) => left == right,
             (DataType.BorrowedProducts(left), DataType.BorrowedProducts(right)) => left.is(right),
             (DataType.Callable(left), DataType.Callable(right)) => left == right,
+            (DataType.Erased(left), DataType.Erased(right)) => left == right,
             (DataType.Pointer(left), DataType.Pointer(right)) => left.is(right),
             (DataType.ReadAtomicPointer(left), DataType.ReadAtomicPointer(right)) => left.is(right),
             (DataType.ReadOptionalCell(left), DataType.ReadOptionalCell(right)) => left.is(right),
@@ -766,4 +770,71 @@ extend ObjectLayout {
 fn align_up(value: u64, alignment: u64): u64 {
     let mask = alignment - 1u64
     (value + mask) & (18446744073709551615u64 ^ mask)
+}
+
+// Port of the erased-dispatch records of bootstrap/types/erasure.cpp and lowering/erasure.cpp.
+// One method of an erased interface: the receiver is the erased data pointer, viewed `read` or `mut`.
+pub type ErasedMethod {
+    pub name: alloc.vec.List<u8>
+    pub mutable: bool
+    pub parameters: alloc.vec.List<DataType>
+    pub result: DataType
+}
+
+// The dispatch shape of `any I`: I's methods in declaration order, then one slot per direct parent
+// interface holding that parent's table (superinterface upcasts read it).
+pub type ErasedShape {
+    pub name: alloc.vec.List<u8>
+    pub methods: alloc.vec.List<ErasedMethod>
+    pub parents: alloc.vec.List<usize>
+}
+
+pub copy type FunctionRef { pub module_index: usize; pub index: usize }
+
+// The constant method table of one concrete type erased to one shape.
+pub type ErasedTable {
+    pub shape: usize
+    pub functions: alloc.vec.List<FunctionRef>
+    pub parents: alloc.vec.List<ErasedTable>
+}
+
+extend ErasedTable {
+    pub fn duplicate(): ErasedTable {
+        var functions = alloc.vec.List<FunctionRef>()
+        for function in self.functions.as_slice() { { let copied0 = function; functions.push(copied0) } }
+        var parents = alloc.vec.List<ErasedTable>()
+        for parent in self.parents.as_slice() { parents.push(parent.duplicate()) }
+        ErasedTable(self.shape, take functions, take parents)
+    }
+    pub fn same(read other: ErasedTable): bool {
+        if self.shape != other.shape || self.functions.len() != other.functions.len() || self.parents.len() != other.parents.len() {
+            return false
+        }
+        for index in 0usize..self.functions.len() {
+            if self.functions[index].module_index != other.functions[index].module_index ||
+                self.functions[index].index != other.functions[index].index { return false }
+        }
+        for index in 0usize..self.parents.len() {
+            if !self.parents[index].same(other.parents[index]) { return false }
+        }
+        true
+    }
+}
+
+extend ErasedMethod {
+    pub fn duplicate(): ErasedMethod {
+        var parameters = alloc.vec.List<DataType>()
+        for parameter in self.parameters.as_slice() { { let copied0 = parameter; parameters.push(copied0) } }
+        ErasedMethod(self.name.as_slice().to_vec(), self.mutable, take parameters, self.result)
+    }
+}
+
+extend ErasedShape {
+    pub fn duplicate(): ErasedShape {
+        var methods = alloc.vec.List<ErasedMethod>()
+        for method in self.methods.as_slice() { methods.push(method.duplicate()) }
+        var parents = alloc.vec.List<usize>()
+        for parent in self.parents.as_slice() { { let copied0 = parent; parents.push(copied0) } }
+        ErasedShape(self.name.as_slice().to_vec(), take methods, take parents)
+    }
 }

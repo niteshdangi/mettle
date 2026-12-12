@@ -1,5 +1,5 @@
 import alloc.vec.{ List }
-import mettle_foundation.{ Diagnostics }
+import mettle_foundation.{ Diagnostics, Span }
 import mettle_frontend.{ Binding, BodyFacts, CheckedModule, MutArgument, SourceFile, SourceModule, source_file }
 import mettle_ir.{ ExtOp, FunctionId, Operation, StaticId, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, text_literal }
@@ -1081,6 +1081,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                         if pnames[pi].as_slice() == lbl { arg_slot = pi; break }
                     }
                 }
+                if schedule_erasure(mut builder, expressions, argument, parsed.nodes[argument.index as usize].span) { continue }
                 let arg_writable = if let present(t) = call_sig_opt,
                     arg_slot < checked[t.module_index].functions[t.index].parameters.len() {
                     let pty = checked[t.module_index].functions[t.index].parameters[arg_slot]
@@ -1150,6 +1151,9 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             }
             if let present(Binding.IndirectCall(_)) = fact.binding {
                 builder.work.push(Work.Evaluate(child(parsed, item, 0usize)))
+            }
+            if let present(Binding.ErasedCall(_, _, _)) = fact.binding {
+                builder.work.push(Work.Evaluate(child(parsed, callee, 0usize)))
             }
             if let present(borrowed) = method_receiver {
                 let base = child(parsed, callee, 0usize)
@@ -1296,7 +1300,9 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                 let initializer = if last_node.kind.is(NodeKind.LetElse) {
                     parsed.children[(last - 1u32) as usize]
                 } else { parsed.children[last as usize] }
-                builder.work.push(Work.Evaluate(initializer))
+                if !schedule_erasure(mut builder, expressions, initializer, parsed.nodes[initializer.index as usize].span) {
+                    builder.work.push(Work.Evaluate(initializer))
+                }
             }
         },
         NodeKind.Assign => {
@@ -1434,4 +1440,19 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
         },
         _ => { throw LoweringError.Unsupported(span) }
     }
+}
+
+// Lower an expression the checker coerced to an erased view (frontend ErasedArgument): the erased
+// view it upcasts, or the place it erases, then the erasure itself.
+pub parent fn schedule_erasure(mut builder: Builder, read expressions: BodyFacts, id: NodeId, at: Span): bool {
+    let present(erasure) = expressions.erasure(id) else { return false }
+    builder.work.push(Work.Erase(id, at))
+    match erasure {
+        frontend.ErasedArgument.Upcast(inner, _) => builder.work.push(Work.EvaluateDirect(inner)),
+        frontend.ErasedArgument.Erase(_) => {
+            if let present(borrowed) = expressions.mutable_argument(id) { builder.work.push(Work.Borrow(borrowed, at, true)) }
+            else { builder.work.push(Work.EvaluateDirect(id)) }
+        }
+    }
+    true
 }

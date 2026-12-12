@@ -9,6 +9,8 @@ import mettle_syntax.{ IndexRange, NodeId, NodeKind, Parsed, SyntaxNode };
 import mettle_types.{ CallableSignature, CSymbol, DataType, EffectPayload, EnumId, EnumRepresentation, FieldType, InlineHint,
     ObjectLayout, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement };
 import mettle_types.TypeIdentity;
+import mettle_types.store.records.TypeId;
+import types.type_registry.{ TypeRegistry, annotate_modules, declare_nominals, define_nominals, link_instances, link_tuples };
 
 module declaration;
 module checking;
@@ -23,7 +25,7 @@ import declaration.declaration_signatures.resolve_signatures;
 import interface_solving.interfaces;
 import interface_solving.interface_conformance.materialize_regional_witness;
 import interface_solving.interface_defaults.specialize_consuming_method;
-import types.type_resolution.{ collect_callable_types, copy_payload_from_pointee, tuple_key };
+import types.type_resolution.{ collect_callable_types, collect_erased_types, copy_payload_from_pointee, fill_erased_shapes, tuple_key };
 import types.layouts.layout_products;
 import resolution.imports.collect_scopes;
 import checking.loans.{ LoanIndex, LoanMode, PlacePath, PlaceRoot };
@@ -576,6 +578,8 @@ alias BinaryProductKey = (usize, (usize, usize, usize), (usize, usize, usize))
 enum CheckedDefinition { Body(BodyFacts, usize, List<Specialization>), Product(ProductDemand), Closure(ClosureDemand) }
 
 pub copy enum Binding {
+    // Erased dispatch: receiver shape, the shape declaring the method, and its slot there.
+    ErasedCall(usize, usize, usize),
     Closure(bool, bool, usize?), ClosureCall(NodeId), OptionalCallableLocal(usize, usize), MutableAlias(usize),
     Function(FunctionId), ValueReceiverCall(FunctionId), ThrowingCall(FunctionId, DataType, bool),
     EnumComparison(FunctionId),
@@ -652,6 +656,7 @@ pub type BodyFacts {
     first: usize
     expressions: List<Expression?>
     mutable_arguments: Map<u32, MutArgument>
+    erasures: Map<u32, ErasedArgument>
     addressed_locals: Set<usize>
     addressed_parameters: Set<usize>
     taken_places: Set<(bool, usize)>
@@ -670,6 +675,8 @@ extend BodyFacts {
     pub fn mutable_argument(id: NodeId): MutArgument? {
         if let present(argument) = self.mutable_arguments.get(id.index) { present(*argument) } else { none }
     }
+
+    pub fn erasure(id: NodeId): (read ErasedArgument from self)? { self.erasures.get(id.index) }
 
     pub fn local_is_addressed(index: usize): bool { self.addressed_locals.contains(index) }
     pub fn parameter_is_addressed(index: usize): bool { self.addressed_parameters.contains(index) }
@@ -780,6 +787,7 @@ pub type CheckedModule {
     pub bodies: List<BodyFacts>
     pub async_functions: Map<usize, AsyncKind>
     pub entry: usize?
+    pub erased_shapes: List<mettle_types.ErasedShape>
 }
 
 pub type SourceFile {
@@ -993,6 +1001,13 @@ type Declarations {
     member_substitutions: Map<usize, Map<List<u8>, TypeIdentity>>
     foreign_statics: List<(NodeId, List<u8>, bool, NodeId)>
     variadic_cursors: Map<usize, List<u8>>
+    // Span begin of an outermost written type -> its TypeStore identity (types/type_registry.mt).
+    typed_annotations: Map<u32, TypeId>
+    // Span begin of an `any I` node -> its program-wide erased shape (types/type_resolution.mt).
+    erased_types: Map<u32, usize>
+    // Module 0 only: the erased shapes, and the interface (module, index) behind each.
+    erased_shapes: List<mettle_types.ErasedShape>
+    erased_interfaces: List<(usize, usize)>
 }
 
 copy enum ValueType {
@@ -1003,7 +1018,9 @@ copy enum ValueType {
     Outcome(OutcomeType), Optional(mettle_types.CopyPayload), StaticText, BorrowedText, NamedText(usize), ReadByteProduct(ProductId),
     RawBytePointer(ProductId?, usize?), Callable(usize), RegionProduct(ProductId, SliceBacking),
     ExclusiveByteDescriptor(ProductId, SliceBacking), TrackedSlice(SliceElement, SliceBacking),
-    AtomicPlace(Scalar), AtomicOrdering, VaList
+    AtomicPlace(Scalar), AtomicOrdering, VaList,
+    // A view of an erased (`any I`) value: its erased shape (DataType.Erased).
+    Erased(usize)
 }
 
 extend ValueType {
@@ -1042,6 +1059,7 @@ extend ValueType {
             DataType.Pointer(pointer) => ValueType.Pointer(pointer),
             DataType.ByteSlicePointer(access) => ValueType.ByteSlicePointer(access),
             DataType.Callable(id) => ValueType.Callable(id),
+            DataType.Erased(shape) => ValueType.Erased(shape),
             DataType.Outcome(outcome) => ValueType.Outcome(outcome),
             DataType.Optional(payload) => ValueType.Optional(payload),
             DataType.ReadAtomicPointer(scalar) => ValueType.AtomicPlace(scalar),
@@ -1054,6 +1072,7 @@ extend ValueType {
         match self {
             ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.MutReceiverResult(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.ExclusiveByteDescriptor(_, _) => true,
             ValueType.RawBytePointer(_, _) | ValueType.Callable(_) | ValueType.Closure(_) => true,
+            ValueType.Erased(_) => true,
             ValueType.Enumeration(_) | ValueType.Outcome(_) | ValueType.Optional(_) => true,
             ValueType.ConstantArray(_) | ValueType.Array(_) => true,
             ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.BorrowedProducts(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => true,
@@ -1172,6 +1191,7 @@ type Body {
     receiver_loan_uses: Map<List<u8>, u32>?
     receiver_loan_expirations: Map<u32, List<usize>>
     mutable_arguments: Map<u32, MutArgument>
+    erasures: Map<u32, ErasedArgument>
     addressed_locals: Set<usize>
     addressed_parameters: Set<usize>
     taken_places: Set<(bool, usize)>
@@ -1240,6 +1260,7 @@ extend IntegerTypes {
             ValueType.Concrete(scalar) => present(scalar),
             ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.MutReceiverResult(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.ExclusiveByteDescriptor(_, _) => none,
             ValueType.RawBytePointer(_, _) | ValueType.Callable(_) | ValueType.Closure(_) => none,
+            ValueType.Erased(_) => none,
             ValueType.Enumeration(_) | ValueType.Outcome(_) | ValueType.Optional(_) => none,
             ValueType.ConstantArray(_) | ValueType.Array(_) => none,
             ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.BorrowedProducts(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => none,
@@ -1305,6 +1326,8 @@ extend IntegerTypes {
             (ValueType.Array(_), _) | (_, ValueType.Array(_)) => false,
             (ValueType.Closure(a), ValueType.Closure(b)) => a.index == b.index,
             (ValueType.Closure(_), _) | (_, ValueType.Closure(_)) => false,
+            (ValueType.Erased(a), ValueType.Erased(b)) => a == b,
+            (ValueType.Erased(_), _) | (_, ValueType.Erased(_)) => false,
             (ValueType.Callable(a), ValueType.Callable(b)) => a == b,
             (ValueType.Callable(_), _) | (_, ValueType.Callable(_)) => false,
             (ValueType.Pointer(a), ValueType.Pointer(b)) => a.is(b),
@@ -1358,6 +1381,8 @@ type Context<region r> {
     libraries: read Map<List<u8>, usize> from r
     type_arguments: read [GenericArgument] from r
     tuples: read Map<List<(usize, usize, usize)>, ProductId> from r
+    // The compilation's TypeStore with every nominal and written type registered.
+    types: read TypeRegistry from r
 }
 
 extend<region r> Context<region r> {
@@ -1955,7 +1980,7 @@ pub fn phase_time(read phase: Text, mut clock: std.time.Instant): Unit {
 // checked yet keeps Unit here; checking it for real reports its error.
 fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declarations>, read product_states: List<List<ProductState>>,
     read constant_items: List<Constant>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
-    read applications: ProductApplications, read library_packages: Set<usize>): Set<(usize, usize)> throws CheckError {
+    read applications: ProductApplications, read library_packages: Set<usize>, read registry: TypeRegistry): Set<(usize, usize)> throws CheckError {
     var failed = Set<(usize, usize)>()
     var candidates = List<FunctionId>()
     for owner in 0usize..sources.len() {
@@ -1966,7 +1991,9 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
             let header_index = declarations[owner].parameter_owners[index]
             if header_index >= declarations[owner].function_headers.len() { continue }
             let header = read declarations[owner].function_headers[header_index]
-            if header.body.index != function.body.index || header.result.index != header.body.index { continue }
+            let header_syntax = read source_file(sources, owner).syntax
+            let opaque = node(header_syntax, header.result).kind.is(NodeKind.TypeOpaque)
+            if header.body.index != function.body.index || (header.result.index != header.body.index && !opaque) { continue }
             if !function.result.is_scalar(Scalar.Unit) { continue }
             let syntax = read source_file(sources, owner).syntax
             if !node(syntax, function.declaration).kind.is(NodeKind.Function) { continue }
@@ -1982,7 +2009,7 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
                 let arguments = List<GenericArgument>()
                 let context = Context(source_file(sources, id.module_index), read sources, FunctionId(id.module_index, id.index), read declarations,
                     read product_states, read constant_items, read mounts[sources[id.module_index].package_index], read mounts, read libraries,
-                    arguments.as_slice(), read applications.tuples)
+                    arguments.as_slice(), read applications.tuples, read registry)
                 let function = read declarations[id.module_index].functions[id.index]
                 match capture infer_body_result(context, function.body, function.unsafe_call) {
                     success(result) => {
@@ -2020,7 +2047,17 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     var declarations = take scopes
     var applications = try collect_product_applications(sources, mut declarations, mounts, libraries, constant_items)
     collect_callable_types(sources, mut declarations, mounts, libraries)
+    collect_erased_types(sources, mut declarations, mounts, libraries)
     var product_states = try layout_products(sources, mut declarations, mounts, libraries)
+    var registry = TypeRegistry.new(sources.len())
+    declare_nominals(sources, declarations, mut registry)
+    link_tuples(sources, declarations, libraries, mut registry)
+    link_instances(sources, declarations, libraries, mut registry)
+    try define_nominals(sources, declarations, mounts, libraries, mut registry)
+    try annotate_modules(sources, declarations, mounts, libraries, mut registry)
+    for owner in 0usize..declarations.len() {
+        declarations[owner].typed_annotations = core.mem.replace(mut registry.annotations[owner], Map<u32, TypeId>())
+    }
     phase_time("types and layouts", mut clock)
     try resolve_signatures(sources, mut declarations, mut product_states, mounts, libraries)
     phase_time("signatures", mut clock)
@@ -2038,7 +2075,9 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
         let pkg = sources[*root].package_index
         if pkg != sources[0usize].package_index { let _ = library_packages.insert(pkg) }
     }
-    let uninferred = try infer_results(sources, mut declarations, product_states, constant_items, mounts, libraries, applications, library_packages)
+    let uninferred = try infer_results(sources, mut declarations, product_states, constant_items, mounts, libraries, applications, library_packages, registry)
+    fill_erased_shapes(sources, mut declarations)
+    try check_opaque_results(sources, declarations, mounts, libraries)
     var pending = vec_deque.new<DefinitionWork>()
     for owner in 0usize..sources.len() {
         if library_packages.contains(sources[owner].package_index) { continue }
@@ -2052,7 +2091,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                         let arguments = List<GenericArgument>()
                         let context = Context(source_file(sources, owner), read sources, FunctionId(owner, index), read declarations,
                             read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
-                            arguments.as_slice(), read applications.tuples)
+                            arguments.as_slice(), read applications.tuples, read registry)
                         try check_generic_body(context, header, signature, scope.parameters[index])
                     } else { none }
                 }
@@ -2100,7 +2139,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     var initializers = with_capacity<BodyFacts>(constant_items.len())
     for constant in constant_items.as_slice() {
         if constant.elements.is_present() || (if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct(_, _) | ConstantType.Deferred(_) = constant.ty { true } else { false }) {
-            initializers.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
+            initializers.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
             continue
         }
         let owner = constant.module_index
@@ -2112,7 +2151,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
         }
         let context = Context(source_file(sources, owner), read sources, FunctionId(owner, 0usize), read declarations,
             read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
-            no_type_arguments.as_slice(), read applications.tuples)
+            no_type_arguments.as_slice(), read applications.tuples, read registry)
         let checked = capture check_body_with_detail(context, constant.initializer, constant.ty.value_type(), true, false, false, mut detail)
         let definition = match take checked {
             success(definition) => take definition,
@@ -2141,7 +2180,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
         var owner_bodies = with_capacity<BodyFacts>(count)
         var owner_counts = with_capacity<usize>(count)
         for index in 0usize..count {
-            owner_bodies.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
+            owner_bodies.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
             owner_counts.push(0usize)
             if !is_lib {
                 let fn_decl = node(source_file(sources, owner).syntax, declarations[owner].functions[index].declaration)
@@ -2177,12 +2216,12 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             } else { false }
             if function.is_c_import() || is_async_ctor {
                 CheckedDefinition.Body(
-                    BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()),
+                    BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()),
                     0usize, List<Specialization>())
             } else {
                 let context = Context(source_file(sources, owner), read sources, id, read declarations,
                     read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
-                    arguments.as_slice(), read applications.tuples)
+                    arguments.as_slice(), read applications.tuples, read registry)
                 let (expected, asynchronous) = if let present(kind) = declarations[owner].async_functions.get(id.index) {
                     match kind {
                         AsyncKind.Poll(_, _, _, _, body_result) => (ValueType.from_result(body_result), true),
@@ -2410,7 +2449,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             }
         }
         while bodies[owner].len() <= id.index {
-            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
+            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
             counts[owner].push(0usize)
         }
         bodies[owner][id.index] = take facts
@@ -2419,7 +2458,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     for owner in 0usize..sources.len() {
         let total = declarations[owner].functions.len()
         while bodies[owner].len() < total {
-            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
+            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
             counts[owner].push(0usize)
         }
     }
@@ -2443,7 +2482,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             let owner = constant.module_index
             let context = Context(source_file(sources, owner), read sources, FunctionId(owner, 0usize), read declarations,
                 read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
-                no_type_arguments.as_slice(), read applications.tuples)
+                no_type_arguments.as_slice(), read applications.tuples, read registry)
             try atomic_null_initializer(context, constant.initializer, scalar)
             statics.push((mettle_types.StaticInitializer.AtomicNull(scalar), node(context.source.syntax, constant.initializer).span))
         }
@@ -2451,7 +2490,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             let owner = constant.module_index
             let context = Context(source_file(sources, owner), read sources, FunctionId(owner, 0usize), read declarations,
                 read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
-                no_type_arguments.as_slice(), read applications.tuples)
+                no_type_arguments.as_slice(), read applications.tuples, read registry)
             let payload = try cell_payload(context, owner, annotation)
             try empty_cell_initializer(context, constant.initializer)
             statics.push((mettle_types.StaticInitializer.EmptyOptionalCell(payload), node(context.source.syntax, constant.initializer).span))
@@ -2460,7 +2499,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             let owner = constant.module_index
             let context = Context(source_file(sources, owner), read sources, FunctionId(owner, 0usize), read declarations,
                 read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
-                no_type_arguments.as_slice(), read applications.tuples)
+                no_type_arguments.as_slice(), read applications.tuples, read registry)
             let annotation = node(context.source.syntax, annotation_id)
             let product = if let present(applied) = declarations[owner].product_applications.get(annotation.span.begin) {
                 present(*applied)
@@ -2568,7 +2607,37 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             core.mem.replace(mut statics, List<(mettle_types.StaticInitializer, Span)>())
         } else { List<(mettle_types.StaticInitializer, Span)>() }
         result.push(CheckedModule(take arrays, take storage, take scope.callables, take functions, take products, take scope.enumerations,
-            take scope_bodies, take scope.async_functions, if result.is_empty() { entry } else { none }))
+            take scope_bodies, take scope.async_functions, if result.is_empty() { entry } else { none }, take scope.erased_shapes))
     }
     result
+}
+
+// How an argument becomes an erased view (port of bootstrap/semantics erasure coercions): erase a
+// concrete place through a method table, or walk direct-parent tables for a superinterface upcast.
+pub enum ErasedArgument { Erase(mettle_types.ErasedTable), Upcast(NodeId, List<usize>) }
+
+// Port of the seed's opaque-result check: the hidden type a `some I` body yields must implement I.
+fn check_opaque_results(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>): Unit throws CheckError {
+    for owner in 0usize..sources.len() {
+        let syntax = read source_file(sources, owner).syntax
+        for index in 0usize..declarations[owner].functions.len() {
+            let header_index = declarations[owner].parameter_owners[index]
+            if header_index >= declarations[owner].function_headers.len() { continue }
+            let header = read declarations[owner].function_headers[header_index]
+            let annotation = node(syntax, header.result)
+            if !annotation.kind.is(NodeKind.TypeOpaque) || annotation.children.end == annotation.children.begin { continue }
+            let bound = node(syntax, child(syntax, annotation, 0u32))
+            let present(NominalType.Interface(contract)) = try annotation_nominal(sources, declarations,
+                mounts[sources[owner].package_index], libraries, owner, bound) else { continue }
+            let target = match declarations[owner].functions[index].result {
+                DataType.Product(id) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => interfaces.Target.Product(id),
+                DataType.Enumeration(id) => interfaces.Target.Enumeration(id),
+                DataType.Scalar(Scalar.Unit) => { continue },
+                DataType.Scalar(scalar) => interfaces.Target.Scalar(scalar),
+                _ => { continue }
+            }
+            try declarations[contract.module_index].interfaces.require_instance(contract.index, target, Map<usize, Pointee>(), annotation.span)
+        }
+    }
 }

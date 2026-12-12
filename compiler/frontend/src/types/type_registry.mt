@@ -1,0 +1,885 @@
+// The compilation's TypeStore and the annotation pass that names every written type by a TypeId.
+// Ports bootstrap/semantics/regions.cpp Checker::annotation (and the erased/opaque parts of
+// interfaces.cpp interfaceAnnotation/interfaceBound) over the native name resolution. Declaration-
+// level annotations follow the seed's non-semantic path: regions are unspecified and erased.
+import alloc.hash_map.{ Map, Set };
+import alloc.vec.List;
+import core.iter.Iterator;
+import mettle_foundation.Span;
+import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
+import mettle_types.{ EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, TypeIdentity };
+import mettle_types.store.records.{ AggregateKind, CallableParameter, CallableType, ErasedType, ParameterMode, TypeBinding,
+    TypeField, TypeId, VariantType };
+import mettle_types.store.regions.RegionId;
+import mettle_types.store.store.TypeStore;
+import mettle_types.store.numeric.builtin_type;
+import super.super.interface_solving.interfaces;
+import super.super.{ CheckError, CheckPhase, Declarations, NominalType, SourceModule, child, name, node, source_file, unsupported };
+import super.super.resolution.imports.import_scope;
+import super.super.resolution.name_lookup.declared_module;
+import super.super.resolution.intrinsics.operator_span;
+import super.nominal_types.{ annotation_nominal, product_member };
+
+// One generic environment: written names of type and const parameters with their store identities.
+type TypeScope { names: List<List<u8>>; types: List<TypeId> }
+
+extend TypeScope {
+    static fn empty(): TypeScope { TypeScope(List<List<u8>>(), List<TypeId>()) }
+    fn duplicate(): TypeScope {
+        var names = List<List<u8>>()
+        var types = List<TypeId>()
+        for position in 0usize..self.names.len() {
+            names.push(self.names[position].as_slice().to_vec())
+            { let copied0 = self.types[position]; types.push(copied0) }
+        }
+        TypeScope(take names, take types)
+    }
+    mut fn bind(read spelling: [u8], ty: TypeId) {
+        self.names.push(spelling.to_vec())
+        { let copied0 = ty; self.types.push(copied0) }
+    }
+    fn find(read spelling: [u8]): TypeId? {
+        var position = self.names.len()
+        while position > 0usize {
+            position -= 1usize
+            if self.names[position].as_slice() == spelling { return present(self.types[position]) }
+        }
+        none
+    }
+}
+
+pub type TypeRegistry {
+    pub store: TypeStore
+    pub products: Map<(usize, usize), TypeId>
+    pub enumerations: Map<(usize, usize), TypeId>
+    // Erased interface identities: (module, interface) -> the store's erased declaration number.
+    pub interface_numbers: Map<(usize, usize), u32>
+    // Per module: span begin of an outermost written type -> its TypeId.
+    pub annotations: List<Map<u32, TypeId>>
+    // Generic parameters of a nominal declaration, in declaration order.
+    product_parameters: Map<(usize, usize), List<TypeId>>
+    enumeration_parameters: Map<(usize, usize), List<TypeId>>
+    opaque_count: usize
+}
+
+extend TypeRegistry {
+    pub static fn new(modules: usize): TypeRegistry {
+        var annotations = List<Map<u32, TypeId>>()
+        for _ in 0usize..modules { annotations.push(Map<u32, TypeId>()) }
+        TypeRegistry(TypeStore.new(), Map<(usize, usize), TypeId>(), Map<(usize, usize), TypeId>(),
+            Map<(usize, usize), u32>(), take annotations, Map<(usize, usize), List<TypeId>>(),
+            Map<(usize, usize), List<TypeId>>(), 0usize)
+    }
+
+    pub fn annotation(module_index: usize, span_begin: u32): TypeId? {
+        if module_index >= self.annotations.len() { return none }
+        if let present(found) = self.annotations[module_index].get(span_begin) { return present(*found) }
+        none
+    }
+
+    pub fn product_type(id: ProductId): TypeId? {
+        if let present(found) = self.products.get((id.module_index, id.index)) { return present(*found) }
+        none
+    }
+
+    pub fn enumeration_type(id: EnumId): TypeId? {
+        if let present(found) = self.enumerations.get((id.module_index, id.index)) { return present(*found) }
+        none
+    }
+}
+
+fn copy_types(read values: [TypeId]): List<TypeId> {
+    var result = List<TypeId>()
+    for value in values { { let copied0 = value; result.push(copied0) } }
+    result
+}
+
+fn append(mut out: List<u8>, read text: [u8]) { for byte in text { { let copied0 = byte; out.push(copied0) } } }
+
+// Canonical `package::module::Name` spelling of a declaration, as the seed's definition names.
+fn canonical_name(read sources: List<SourceModule>, module_index: usize, read spelling: [u8]): List<u8> {
+    var parts = List<List<u8>>()
+    var current = module_index
+    while let present(parent) = sources[current].parent {
+        var keys = sources[parent].modules.keys()
+        var found = false
+        while let present(key) = keys.next() {
+            if let present(link) = sources[parent].modules.get(key.as_slice().to_vec()), link.index == current {
+                parts.push(key.as_slice().to_vec())
+                found = true
+                break
+            }
+        }
+        if !found { break }
+        current = parent
+    }
+    var out = List<u8>()
+    var position = parts.len()
+    while position > 0usize {
+        position -= 1usize
+        append(mut out, parts[position].as_slice())
+        append(mut out, b"::")
+    }
+    append(mut out, spelling)
+    out
+}
+
+fn is_type_node(kind: NodeKind): bool {
+    let ordinal = kind as u32
+    kind.is(NodeKind.TypeName) || (ordinal >= (NodeKind.TypeGroup as u32) && ordinal <= (NodeKind.TypeEffect as u32))
+}
+
+fn operator_word<region r>(read bytes: [u8] from r, read parsed: Parsed, item: SyntaxNode): read [u8] from r {
+    let present(operation) = item.operation else { return b"" }
+    let span = parsed.tokens[operation as usize].span
+    read bytes[span.begin as usize..span.end as usize]
+}
+
+// Declares every nominal product and enumeration, with its generic parameters, before any field is
+// resolved, so fields may name any nominal type of the compilation.
+pub fn declare_nominals(read sources: List<SourceModule>, read declarations: List<Declarations>, mut registry: TypeRegistry) {
+    for owner in 0usize..declarations.len() {
+        let scope = read declarations[owner]
+        for index in 0usize..scope.products.len() {
+            let header = read scope.products[index]
+            if header.application.is_present() || header.tuple_fields.is_present() { continue }
+            let ty = registry.store.declare_product(canonical_name(sources, owner, header.name.as_slice()), header.copyable)
+            { let copied0 = ty; let _ = registry.products.insert((owner, index), copied0) }
+            var parameters = List<TypeId>()
+            for parameter in header.parameters.as_slice() {
+                parameters.push(registry.store.declare_parameter(parameter.name.as_slice().to_vec(), false, !parameter.unsized))
+            }
+            if !parameters.is_empty() { registry.store.set_generic_parameters(ty, copy_types(parameters.as_slice())) }
+            let _ = registry.product_parameters.insert((owner, index), take parameters)
+        }
+        for index in 0usize..scope.enumerations.len() {
+            let header = read scope.enumerations[index]
+            if header.application.is_present() { continue }
+            let ty = registry.store.declare_product(canonical_name(sources, owner, header.name.as_slice()), header.copyable,
+                AggregateKind.Enumeration)
+            { let copied0 = ty; let _ = registry.enumerations.insert((owner, index), copied0) }
+            var parameters = List<TypeId>()
+            for parameter in header.parameters.as_slice() {
+                parameters.push(registry.store.declare_parameter(parameter.name.as_slice().to_vec(), false, !parameter.unsized))
+            }
+            if !parameters.is_empty() { registry.store.set_generic_parameters(ty, copy_types(parameters.as_slice())) }
+            let _ = registry.enumeration_parameters.insert((owner, index), take parameters)
+        }
+        for index in 0usize..scope.interfaces.declaration_count() {
+            let number = registry.interface_numbers.len() as u32
+            let _ = registry.interface_numbers.insert((owner, index), number)
+        }
+    }
+}
+
+// Defines the fields of every product and the variants of every enumeration.
+pub fn define_nominals(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry): Unit throws CheckError {
+    for owner in 0usize..declarations.len() {
+        let source = source_file(sources, owner)
+        let parsed = read source.syntax
+        let bytes = source.bytes.as_slice()
+        let package_mounts = read mounts[sources[owner].package_index]
+        for index in 0usize..declarations[owner].products.len() {
+            let header = read declarations[owner].products[index]
+            // Interned applications and tuples carry syntax of another declaration; their fields are
+            // the origin's fields under substitution, which instantiation derives.
+            if header.application.is_present() || header.tuple_fields.is_present() { continue }
+            let ty = *registry.products.get((owner, index)).or_panic()
+            var scope = TypeScope.empty()
+            if let present(parameters) = registry.product_parameters.get((owner, index)) {
+                for position in 0usize..header.parameters.len() {
+                    scope.bind(header.parameters[position].name.as_slice(), parameters[position])
+                }
+            }
+            scope.bind(b"Self", ty)
+            var fields = List<TypeField>()
+            for position in header.members.children.begin..header.members.children.end {
+                let field = node(parsed, parsed.children[position as usize])
+                if !field.kind.is(NodeKind.FieldDeclaration) { continue }
+                let (field_name, annotation, _) = try product_member(bytes, parsed, field)
+                // A field the store cannot name yet stays unknown; its legacy resolution still applies.
+                let field_type = match capture resolve_type(sources, declarations, package_mounts, libraries, mut registry, owner, scope, annotation) {
+                    success(ty) => ty,
+                    failure(_) => TypeId.unknown()
+                }
+                fields.push(TypeField(take field_name, field_type))
+            }
+            registry.store.define_product(ty, take fields)
+        }
+        for index in 0usize..declarations[owner].enumerations.len() {
+            let header = read declarations[owner].enumerations[index]
+            if header.application.is_present() { continue }
+            let ty = *registry.enumerations.get((owner, index)).or_panic()
+            var scope = TypeScope.empty()
+            if let present(parameters) = registry.enumeration_parameters.get((owner, index)) {
+                for position in 0usize..header.parameters.len() {
+                    scope.bind(header.parameters[position].name.as_slice(), parameters[position])
+                }
+            }
+            scope.bind(b"Self", ty)
+            var fields = List<TypeField>()
+            var variants = List<VariantType>()
+            for variant in header.variants.as_slice() {
+                var members = List<u32>()
+                var ordinal = 0usize
+                for position in variant.fields.begin..variant.fields.end {
+                    let payload = node(parsed, parsed.children[position as usize])
+                    let payload_type = match capture resolve_type(sources, declarations, package_mounts, libraries, mut registry, owner, scope, payload) {
+                        success(ty) => ty,
+                        failure(_) => TypeId.unknown()
+                    }
+                    members.push(fields.len() as u32)
+                    var field_name = variant.name.as_slice().to_vec()
+                    append(mut field_name, b".")
+                    append(mut field_name, ordinal_text(ordinal).as_slice())
+                    fields.push(TypeField(take field_name, payload_type))
+                    ordinal += 1usize
+                }
+                variants.push(VariantType(variant.name.as_slice().to_vec(), take members))
+            }
+            registry.store.define_enumeration(ty, take variants, take fields)
+        }
+    }
+    // Instances interned before their origin's fields were known take them now.
+    var origins = List<TypeId>()
+    var keys = registry.product_parameters.keys()
+    while let present(key) = keys.next() {
+        if registry.product_parameters.get(*key).or_panic().is_empty() { continue }
+        if let present(ty) = registry.products.get(*key) { { let copied0 = *ty; origins.push(copied0) } }
+    }
+    var enum_keys = registry.enumeration_parameters.keys()
+    while let present(key) = enum_keys.next() {
+        if registry.enumeration_parameters.get(*key).or_panic().is_empty() { continue }
+        if let present(ty) = registry.enumerations.get(*key) { { let copied0 = *ty; origins.push(copied0) } }
+    }
+    registry.store.refresh_product_instances(origins.as_slice())
+}
+
+fn ordinal_text(value: usize): List<u8> {
+    if value == 0usize { return b"0".to_vec() }
+    var digits = List<u8>()
+    var rest = value
+    while rest > 0usize {
+        { let copied0 = (rest % 10usize) as u8 + 48u8; digits.push(copied0) }
+        rest = rest / 10usize
+    }
+    digits.reverse()
+    digits
+}
+
+// Records the TypeId of every outermost written type of every module, resolving names in the
+// generic environment of the enclosing declarations.
+pub fn annotate_modules(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry): Unit throws CheckError {
+    for owner in 0usize..declarations.len() {
+        let source = source_file(sources, owner)
+        let parsed = read source.syntax
+        if parsed.nodes.is_empty() { continue }
+        let package_mounts = read mounts[sources[owner].package_index]
+        let root = node(parsed, NodeId(0u32))
+        var scope = TypeScope.empty()
+        try annotate_node(sources, declarations, package_mounts, libraries, mut registry, owner, mut scope, root)
+    }
+}
+
+fn bind_generic_parameters(read bytes: [u8], read parsed: Parsed, mut registry: TypeRegistry, mut scope: TypeScope,
+    parameters: SyntaxNode): Unit throws CheckError {
+    for position in parameters.children.begin..parameters.children.end {
+        let parameter = node(parsed, parsed.children[position as usize])
+        if !parameter.kind.is(NodeKind.GenericParameter) { continue }
+        let word = operator_word(bytes, parsed, parameter)
+        if word == b"region" { continue }
+        let spelling = try name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32)))
+        let ty = if word == b"const" {
+            registry.store.declare_const_parameter(spelling.as_slice().to_vec(), TypeId.unknown())
+        } else { registry.store.declare_parameter(spelling.as_slice().to_vec(), false, true) }
+        scope.bind(spelling.as_slice(), ty)
+    }
+}
+
+fn annotate_node(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, owner: usize,
+    mut scope: TypeScope, item: SyntaxNode): Unit throws CheckError {
+    let source = source_file(sources, owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    if is_type_node(item.kind) {
+        if registry.annotations[owner].contains_key(item.span.begin) { return }
+        match capture resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, item) {
+            success(ty) => { let _ = registry.annotations[owner].insert(item.span.begin, ty) },
+            // A type the store cannot name yet keeps its legacy resolution path.
+            failure(_) => {}
+        }
+        return
+    }
+    let opens_scope = item.kind.is(NodeKind.Function) || item.kind.is(NodeKind.Product) || item.kind.is(NodeKind.Union) ||
+        item.kind.is(NodeKind.Enumeration) || item.kind.is(NodeKind.Extension) || item.kind.is(NodeKind.Interface) ||
+        item.kind.is(NodeKind.Alias)
+    let depth = scope.names.len()
+    if opens_scope {
+        for position in item.children.begin..item.children.end {
+            let part = node(parsed, parsed.children[position as usize])
+            if part.kind.is(NodeKind.GenericParameters) {
+                try bind_generic_parameters(bytes, parsed, mut registry, mut scope, part)
+            }
+        }
+        if item.kind.is(NodeKind.Extension) {
+            // The extended type is the first written type after the generic parameters.
+            for position in item.children.begin..item.children.end {
+                let part = node(parsed, parsed.children[position as usize])
+                if is_type_node(part.kind) {
+                    if let success(target) = capture resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, part) {
+                        scope.bind(b"Self", target)
+                    }
+                    break
+                }
+            }
+        }
+    }
+    for position in item.children.begin..item.children.end {
+        let part = node(parsed, parsed.children[position as usize])
+        try annotate_node(sources, declarations, mounts, libraries, mut registry, owner, mut scope, part)
+    }
+    scope.names.truncate(depth)
+    scope.types.truncate(depth)
+}
+
+fn library_product(read sources: List<SourceModule>, read declarations: List<Declarations>, read libraries: Map<List<u8>, usize>,
+    read registry: TypeRegistry, read library: [u8], read module_name: [u8], read type_name: [u8], span: Span): TypeId throws CheckError {
+    let present(root) = libraries.get(library.to_vec()) else {
+        throw CheckError(CheckPhase.Name, span, "owner types require the alloc library")
+    }
+    let present(found_module) = declared_module(sources, *root, module_name.to_vec()) else {
+        throw CheckError(CheckPhase.Name, span, "owner types require the alloc library")
+    }
+    let present(found) = declarations[found_module.index].type_names.get(type_name.to_vec()) else {
+        throw CheckError(CheckPhase.Name, span, "owner types require the alloc library")
+    }
+    let NominalType.Product(origin) = *found else { throw CheckError(CheckPhase.Name, span, "owner types require the alloc library") }
+    let present(ty) = registry.product_type(origin) else { throw unsupported(span) }
+    ty
+}
+
+fn argument_types(read sources: List<SourceModule>, read declarations: List<Declarations>, read mounts: Map<List<u8>, usize>,
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, owner: usize, read scope: TypeScope,
+    arguments: SyntaxNode): List<TypeId> throws CheckError {
+    let parsed = read source_file(sources, owner).syntax
+    var result = List<TypeId>()
+    for position in arguments.children.begin..arguments.children.end {
+        let argument = node(parsed, parsed.children[position as usize])
+        if argument.kind.is(NodeKind.TypeRegionArgument) { continue }
+        if argument.kind.is(NodeKind.TypeConstArgument) { throw unsupported(argument.span) }
+        let written = if argument.kind.is(NodeKind.TypeArgument) {
+            node(parsed, child(parsed, argument, argument.children.end - argument.children.begin - 1u32))
+        } else { argument }
+        result.push(try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, written))
+    }
+    result
+}
+
+// Instantiates a generic nominal with written arguments, filling omitted trailing arguments from
+// the declaration's defaults (substituted with the earlier arguments), as the seed's defaults.
+fn instantiate_nominal(read sources: List<SourceModule>, read declarations: List<Declarations>, read mounts: Map<List<u8>, usize>,
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, origin_module: usize, origin: TypeId,
+    read parameters: List<TypeId>, read defaults: List<SyntaxNode?>, take written: List<TypeId>, span: Span): TypeId throws CheckError {
+    if written.len() > parameters.len() {
+        throw CheckError(CheckPhase.Type, span, "generic type argument count does not match")
+    }
+    var arguments = take written
+    while arguments.len() < parameters.len() {
+        let position = arguments.len()
+        let present(default_node) = defaults[position] else {
+            throw CheckError(CheckPhase.Type, span, "generic type argument count does not match")
+        }
+        var scope = TypeScope.empty()
+        let mounts_of = read mounts
+        let value = try resolve_type(sources, declarations, mounts_of, libraries, mut registry, origin_module, scope, default_node)
+        var bindings = List<TypeBinding>()
+        for prior in 0usize..arguments.len() { bindings.push(TypeBinding(parameters[prior], arguments[prior])) }
+        let substituted = registry.store.substitute(value, bindings.as_slice())
+        arguments.push(substituted)
+    }
+    registry.store.instantiate_product(origin, take arguments)
+}
+
+fn default_nodes(read parameters: List<super.super.ProductParameter>): List<SyntaxNode?> {
+    var result = List<SyntaxNode?>()
+    for parameter in parameters.as_slice() { { let copied0 = parameter.default_type; result.push(copied0) } }
+    result
+}
+
+fn erased_interface(read sources: List<SourceModule>, read declarations: List<Declarations>, read mounts: Map<List<u8>, usize>,
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, owner: usize, read scope: TypeScope, bound: SyntaxNode): TypeId throws CheckError {
+    let parsed = read source_file(sources, owner).syntax
+    var path = bound
+    var arguments: SyntaxNode? = none
+    if bound.kind.is(NodeKind.TypeApply) {
+        path = node(parsed, child(parsed, bound, 0u32))
+        arguments = present(node(parsed, child(parsed, bound, 1u32)))
+    }
+    if !path.kind.is(NodeKind.TypeName) { throw unsupported(bound.span) }
+    let present(NominalType.Interface(contract)) = try annotation_nominal(sources, declarations, mounts, libraries, owner, path) else {
+        throw CheckError(CheckPhase.Type, bound.span, "unknown interface bound")
+    }
+    let present(number) = registry.interface_numbers.get((contract.module_index, contract.index)) else { throw unsupported(bound.span) }
+    let written_name = declarations[contract.module_index].interfaces.declaration_name(contract.index)
+    var descriptor = ErasedType.new(canonical_name(sources, contract.module_index, written_name.as_slice()), *number)
+    if let present(list) = arguments {
+        descriptor.arguments = try argument_types(sources, declarations, mounts, libraries, mut registry, owner, scope, list)
+    }
+    registry.store.erased_type(take descriptor)
+}
+
+// Port of Checker::annotation for one written type.
+pub fn resolve_type(read sources: List<SourceModule>, read declarations: List<Declarations>, read mounts: Map<List<u8>, usize>,
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, owner: usize, read scope: TypeScope,
+    item: SyntaxNode): TypeId throws CheckError {
+    let source = source_file(sources, owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let count = item.children.end - item.children.begin
+    match item.kind {
+        NodeKind.TypeGroup => {
+            return try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, node(parsed, child(parsed, item, 0u32)))
+        },
+        NodeKind.TypeFor => {
+            // Declaration-level regions are erased: a higher-ranked binder names the same type.
+            return try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope,
+                node(parsed, child(parsed, item, count - 1u32)))
+        },
+        NodeKind.TypeSources => {
+            return try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, node(parsed, child(parsed, item, 0u32)))
+        },
+        NodeKind.TypeBorrow => {
+            let payload = try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, node(parsed, child(parsed, item, 0u32)))
+            let mode = if operator_word(bytes, parsed, item) == b"read" { ParameterMode.Read } else { ParameterMode.Mut }
+            return registry.store.view_type(payload, mode)
+        },
+        NodeKind.TypePointer => {
+            let payload = try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, node(parsed, child(parsed, item, 0u32)))
+            let mode = if operator_word(bytes, parsed, item) == b"mut" { ParameterMode.Mut } else { ParameterMode.Read }
+            return registry.store.pointer_type(payload, mode)
+        },
+        NodeKind.TypeSlice => {
+            let element = try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, node(parsed, child(parsed, item, 0u32)))
+            return registry.store.slice_type(element)
+        },
+        NodeKind.TypeOptional => {
+            var payload = try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, node(parsed, child(parsed, item, 0u32)))
+            var components = List<TypeId>()
+            { let copied0 = payload; components.push(copied0) }
+            payload = registry.store.structural(AggregateKind.Optional, take components)
+            if operator_word(bytes, parsed, item) == b"??" {
+                var outer = List<TypeId>()
+                { let copied0 = payload; outer.push(copied0) }
+                payload = registry.store.structural(AggregateKind.Optional, take outer)
+            }
+            return payload
+        },
+        NodeKind.TypeTuple => {
+            var components = List<TypeId>()
+            for position in item.children.begin..item.children.end {
+                components.push(try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope,
+                    node(parsed, parsed.children[position as usize])))
+            }
+            let size = components.len() as u32
+            return registry.store.structural(AggregateKind.Tuple, take components, size)
+        },
+        NodeKind.TypeOutcome => {
+            let arguments = node(parsed, child(parsed, item, 1u32))
+            let components = try argument_types(sources, declarations, mounts, libraries, mut registry, owner, scope, arguments)
+            return registry.store.structural(AggregateKind.Outcome, take components)
+        },
+        NodeKind.TypeArray => {
+            let element = try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, node(parsed, child(parsed, item, 0u32)))
+            let length = node(parsed, child(parsed, item, 1u32))
+            if !length.kind.is(NodeKind.Integer) { throw unsupported(length.span) }
+            let text = read bytes[length.span.begin as usize..length.span.end as usize]
+            var value = 0i64
+            for byte in text {
+                if byte >= 48u8 && byte <= 57u8 { value = value * 10i64 + (byte - 48u8) as i64 }
+                else if byte == 95u8 { continue }
+                else { break }
+            }
+            let count_type = registry.store.constant(TypeId.usize(), value)
+            return registry.store.array_type(element, count_type)
+        },
+        NodeKind.TypeOwner => {
+            let payload_node = node(parsed, child(parsed, item, 0u32))
+            let words = read bytes[item.span.begin as usize..payload_node.span.begin as usize]
+            let is_local = contains_word(words, b"local")
+            let is_weak = contains_word(words, b"weak")
+            let payload = try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, payload_node)
+            let module_name = if contains_word(words, b"heap") { b"boxed".to_vec() } else if is_local { b"rc".to_vec() } else { b"arc".to_vec() }
+            let type_name = if is_weak { b"Weak".to_vec() } else if contains_word(words, b"heap") { b"Heap".to_vec() }
+                else if is_local { b"LocalShared".to_vec() } else { b"Shared".to_vec() }
+            let origin = try library_product(sources, declarations, libraries, registry, b"alloc", module_name.as_slice(), type_name.as_slice(), item.span)
+            var arguments = List<TypeId>()
+            { let copied0 = payload; arguments.push(copied0) }
+            return registry.store.instantiate_product(origin, take arguments)
+        },
+        NodeKind.TypePinned => {
+            let element = node(parsed, child(parsed, item, 0u32))
+            if element.kind.is(NodeKind.TypeOwner) {
+                // A pinned owner is its own allocation-library type with the owner's layout; weak
+                // handles do not own the payload and cannot pin it.
+                let inner = node(parsed, child(parsed, element, 0u32))
+                let words = read bytes[element.span.begin as usize..inner.span.begin as usize]
+                if contains_word(words, b"weak") { throw CheckError(CheckPhase.Type, item.span, "weak handles cannot be pinned") }
+                let module_name = if contains_word(words, b"heap") { b"boxed".to_vec() } else if contains_word(words, b"local") { b"rc".to_vec() } else { b"arc".to_vec() }
+                let payload = try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, node(parsed, child(parsed, element, 0u32)))
+                let origin = try library_product(sources, declarations, libraries, registry, b"alloc", module_name.as_slice(), b"Pinned", item.span)
+                var arguments = List<TypeId>()
+                { let copied0 = payload; arguments.push(copied0) }
+                return registry.store.instantiate_product(origin, take arguments)
+            }
+            let value = try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, element)
+            if !registry.store.is_view(value) {
+                throw CheckError(CheckPhase.Type, item.span,
+                    "pinned requires a view or an owner; write `pinned heap T`, `pinned shared T` or `pinned local shared T` for owned storage")
+            }
+            var components = List<TypeId>()
+            { let copied0 = value; components.push(copied0) }
+            return registry.store.structural(AggregateKind.Pin, take components)
+        },
+        NodeKind.TypeErased => {
+            if count != 1u32 { throw CheckError(CheckPhase.Type, item.span, "erasure requires exactly one interface") }
+            return try erased_interface(sources, declarations, mounts, libraries, mut registry, owner, scope, node(parsed, child(parsed, item, 0u32)))
+        },
+        NodeKind.TypeOpaque => {
+            var bounds = List<TypeId>()
+            var copyable = false
+            for position in item.children.begin..item.children.end {
+                let bound = node(parsed, parsed.children[position as usize])
+                let spelling = read bytes[bound.span.begin as usize..bound.span.end as usize]
+                if spelling == b"Copy" { copyable = true; continue }
+                if spelling == b"Unpin" || spelling == b"Sized" || spelling == b"Transferable" || spelling == b"Shareable" { continue }
+                bounds.push(try erased_interface(sources, declarations, mounts, libraries, mut registry, owner, scope, bound))
+            }
+            var opaque_name = canonical_name(sources, owner, b"<opaque.")
+            append(mut opaque_name, ordinal_text(registry.opaque_count).as_slice())
+            append(mut opaque_name, b">")
+            registry.opaque_count += 1usize
+            return registry.store.opaque_type(take opaque_name, TypeId.unknown(), take bounds, copyable)
+        },
+        NodeKind.TypeCallable => { return try callable_annotation(sources, declarations, mounts, libraries, mut registry, owner, scope, item) },
+        NodeKind.TypeApply => {
+            let base = node(parsed, child(parsed, item, 0u32))
+            let arguments = node(parsed, child(parsed, item, 1u32))
+            let written = try argument_types(sources, declarations, mounts, libraries, mut registry, owner, scope, arguments)
+            let present(target) = try annotation_nominal(sources, declarations, mounts, libraries, owner, base) else {
+                throw CheckError(CheckPhase.Name, base.span, "unresolved or inaccessible type")
+            }
+            match target {
+                NominalType.Product(origin) => {
+                    let ty = *registry.products.get((origin.module_index, origin.index)).or_panic()
+                    let parameters = copy_types(registry.product_parameters.get((origin.module_index, origin.index)).or_panic().as_slice())
+                    let defaults = default_nodes(declarations[origin.module_index].products[origin.index].parameters)
+                    return try instantiate_nominal(sources, declarations, mounts, libraries, mut registry, origin.module_index, ty,
+                        parameters, defaults, take written, item.span)
+                },
+                NominalType.Enumeration(origin) => {
+                    let ty = *registry.enumerations.get((origin.module_index, origin.index)).or_panic()
+                    let parameters = copy_types(registry.enumeration_parameters.get((origin.module_index, origin.index)).or_panic().as_slice())
+                    let defaults = default_nodes(declarations[origin.module_index].enumerations[origin.index].parameters)
+                    return try instantiate_nominal(sources, declarations, mounts, libraries, mut registry, origin.module_index, ty,
+                        parameters, defaults, take written, item.span)
+                },
+                _ => { throw unsupported(item.span) }
+            }
+        },
+        NodeKind.TypeName => {
+            if count == 1u32 {
+                let spelling = read bytes[item.span.begin as usize..item.span.end as usize]
+                if let present(bound) = scope.find(spelling) { return bound }
+                if spelling == b"Unit" { return TypeId.unit() }
+                if spelling == b"Never" { return TypeId.never() }
+                let builtin = builtin_type(spelling)
+                if !builtin.is_unknown() { return builtin }
+            }
+            let present(target) = try annotation_nominal(sources, declarations, mounts, libraries, owner, item) else {
+                throw CheckError(CheckPhase.Name, item.span, "unresolved or inaccessible type")
+            }
+            match target {
+                NominalType.Product(origin) => {
+                    let ty = *registry.products.get((origin.module_index, origin.index)).or_panic()
+                    if declarations[origin.module_index].products[origin.index].parameters.is_empty() { return ty }
+                    let parameters = copy_types(registry.product_parameters.get((origin.module_index, origin.index)).or_panic().as_slice())
+                    let defaults = default_nodes(declarations[origin.module_index].products[origin.index].parameters)
+                    return try instantiate_nominal(sources, declarations, mounts, libraries, mut registry, origin.module_index, ty,
+                        parameters, defaults, List<TypeId>(), item.span)
+                },
+                NominalType.Enumeration(origin) => {
+                    let ty = *registry.enumerations.get((origin.module_index, origin.index)).or_panic()
+                    if declarations[origin.module_index].enumerations[origin.index].parameters.is_empty() { return ty }
+                    let parameters = copy_types(registry.enumeration_parameters.get((origin.module_index, origin.index)).or_panic().as_slice())
+                    let defaults = default_nodes(declarations[origin.module_index].enumerations[origin.index].parameters)
+                    return try instantiate_nominal(sources, declarations, mounts, libraries, mut registry, origin.module_index, ty,
+                        parameters, defaults, List<TypeId>(), item.span)
+                },
+                NominalType.Alias(alias_id) => {
+                    let definition = source_file(sources, alias_id.module_index)
+                    let target_node = node(definition.syntax, declarations[alias_id.module_index].aliases[alias_id.index].target)
+                    var alias_scope = TypeScope.empty()
+                    return try resolve_type(sources, declarations, mounts, libraries, mut registry, alias_id.module_index, alias_scope, target_node)
+                },
+                NominalType.Text => {
+                    return try library_product(sources, declarations, libraries, registry, b"core", b"text", b"Text", item.span)
+                },
+                NominalType.Interface(_) => {
+                    throw CheckError(CheckPhase.Type, item.span, "an interface is not a type; write `any I` or `some I`")
+                }
+            }
+        },
+        _ => { throw unsupported(item.span) }
+    }
+}
+
+fn contains_word(read text: [u8], read word: [u8]): bool {
+    if word.len() > text.len() { return false }
+    for start in 0usize..(text.len() - word.len() + 1usize) {
+        if read text[start..start + word.len()] == word { return true }
+    }
+    false
+}
+
+// Port of Checker::callableAnnotation for declaration-level callable types.
+fn callable_annotation(read sources: List<SourceModule>, read declarations: List<Declarations>, read mounts: Map<List<u8>, usize>,
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, owner: usize, read scope: TypeScope,
+    item: SyntaxNode): TypeId throws CheckError {
+    let source = source_file(sources, owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    var descriptor = CallableType.new()
+    var cursor = item.children.begin
+    while cursor < item.children.end {
+        let part = node(parsed, parsed.children[cursor as usize])
+        if part.kind.is(NodeKind.TypeBinders) { cursor += 1u32; continue }
+        if part.kind.is(NodeKind.TypeModifier) || part.kind.is(NodeKind.Modifier) {
+            let word = read bytes[part.span.begin as usize..part.span.end as usize]
+            if word == b"take" { descriptor.mode = ParameterMode.Take }
+            else if word == b"mut" { descriptor.mode = ParameterMode.Mut }
+            else if word == b"unsafe" { descriptor.unsafe_call = true }
+            else if word.len() > 6usize && read word[0usize..6usize] == b"extern" {
+                let quoted = read word[6usize..word.len()]
+                var abi = List<u8>()
+                for byte in quoted { if byte != 34u8 && byte != 32u8 { { let copied0 = byte; abi.push(copied0) } } }
+                descriptor.abi = take abi
+            } else if word == b"extern" { descriptor.abi = b"C".to_vec() }
+            cursor += 1u32
+            continue
+        }
+        break
+    }
+    if cursor + 2u32 > item.children.end { throw unsupported(item.span) }
+    let inputs = node(parsed, parsed.children[cursor as usize])
+    if !inputs.kind.is(NodeKind.TypeParameters) { throw unsupported(inputs.span) }
+    for position in inputs.children.begin..inputs.children.end {
+        let input = node(parsed, parsed.children[position as usize])
+        if input.kind.is(NodeKind.TypeVariadic) { descriptor.variadic = true; continue }
+        var mode = ParameterMode.Value
+        var written = input
+        if input.kind.is(NodeKind.TypeParameter) {
+            var inner = input.children.begin
+            while inner < input.children.end {
+                let piece = node(parsed, parsed.children[inner as usize])
+                if piece.kind.is(NodeKind.TypeModifier) || piece.kind.is(NodeKind.Modifier) {
+                    let word = read bytes[piece.span.begin as usize..piece.span.end as usize]
+                    mode = if word == b"take" { ParameterMode.Take } else if word == b"read" { ParameterMode.Read }
+                        else if word == b"mut" { ParameterMode.Mut } else { mode }
+                    inner += 1u32
+                    continue
+                }
+                if piece.kind.is(NodeKind.Name) { inner += 1u32; continue }
+                written = piece
+                break
+            }
+        }
+        let ty = try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, written)
+        descriptor.parameters.push(CallableParameter(ty, mode, List<u8>()))
+    }
+    let output = node(parsed, parsed.children[(cursor + 1u32) as usize])
+    descriptor.result = try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, output)
+    descriptor.abi_result = descriptor.result
+    if cursor + 2u32 < item.children.end {
+        let effect = node(parsed, parsed.children[(cursor + 2u32) as usize])
+        if effect.kind.is(NodeKind.TypeEffect) && effect.children.end > effect.children.begin {
+            descriptor.error = try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope,
+                node(parsed, child(parsed, effect, 0u32)))
+        }
+    }
+    registry.store.callable_type(take descriptor)
+}
+
+// Store identity of a native scalar.
+pub fn scalar_type(scalar: Scalar): TypeId {
+    if scalar.is(Scalar.Unit) { return TypeId.unit() }
+    if scalar.is(Scalar.Never) { return TypeId.never() }
+    builtin_type(scalar.spelling().as_bytes())
+}
+
+// Store identity of a resolved native type, for nominals already registered.
+pub fn pointee_type(read sources: List<SourceModule>, read declarations: List<Declarations>, read libraries: Map<List<u8>, usize>,
+    mut registry: TypeRegistry, value: Pointee): TypeId? {
+    match value {
+        Pointee.Scalar(scalar) => present(scalar_type(scalar)),
+        Pointee.Product(id) => registry.product_type(id),
+        Pointee.Enumeration(id) => registry.enumeration_type(id),
+        Pointee.Array(array) => {
+            let count = registry.store.constant(TypeId.usize(), array.count as i64)
+            present(registry.store.array_type(scalar_type(array.element), count))
+        },
+        Pointee.OptionalScalar(scalar) => present(optional_of(mut registry, scalar_type(scalar))),
+        Pointee.OptionalProduct(id) => {
+            let present(payload) = registry.product_type(id) else { return none }
+            present(optional_of(mut registry, payload))
+        },
+        Pointee.OptionalReadProduct(id) => {
+            let present(payload) = registry.product_type(id) else { return none }
+            let view = registry.store.view_type(payload, ParameterMode.Read)
+            present(optional_of(mut registry, view))
+        },
+        Pointee.OptionalEnumeration(id) => {
+            let present(payload) = registry.enumeration_type(id) else { return none }
+            present(optional_of(mut registry, payload))
+        },
+        Pointee.OptionalReadEnumeration(id) => {
+            let present(payload) = registry.enumeration_type(id) else { return none }
+            let view = registry.store.view_type(payload, ParameterMode.Read)
+            present(optional_of(mut registry, view))
+        },
+        Pointee.OptionalText => {
+            let present(text) = text_type(sources, declarations, libraries, registry) else { return none }
+            let view = registry.store.view_type(text, ParameterMode.Read)
+            present(optional_of(mut registry, view))
+        },
+        Pointee.OptionalCallable(_) => none
+    }
+}
+
+fn optional_of(mut registry: TypeRegistry, payload: TypeId): TypeId {
+    var components = List<TypeId>()
+    { let copied0 = payload; components.push(copied0) }
+    registry.store.structural(AggregateKind.Optional, take components)
+}
+
+fn text_type(read sources: List<SourceModule>, read declarations: List<Declarations>, read libraries: Map<List<u8>, usize>,
+    read registry: TypeRegistry): TypeId? {
+    let present(root) = libraries.get(b"core".to_vec()) else { return none }
+    let present(found_module) = declared_module(sources, *root, b"text".to_vec()) else { return none }
+    let present(found) = declarations[found_module.index].type_names.get(b"Text".to_vec()) else { return none }
+    let NominalType.Product(origin) = *found else { return none }
+    registry.product_type(origin)
+}
+
+pub fn identity_type(read sources: List<SourceModule>, read declarations: List<Declarations>, read libraries: Map<List<u8>, usize>,
+    mut registry: TypeRegistry, value: TypeIdentity): TypeId? {
+    match value {
+        TypeIdentity.Named(pointee) => pointee_type(sources, declarations, libraries, mut registry, pointee),
+        TypeIdentity.Text => {
+            let present(text) = text_type(sources, declarations, libraries, registry) else { return none }
+            present(registry.store.view_type(text, ParameterMode.Read))
+        },
+        TypeIdentity.Slice(pointee) => {
+            let present(element) = pointee_type(sources, declarations, libraries, mut registry, pointee) else { return none }
+            let slice = registry.store.slice_type(element)
+            present(registry.store.view_type(slice, ParameterMode.Read))
+        },
+        TypeIdentity.Optional(pointee) => {
+            let present(payload) = pointee_type(sources, declarations, libraries, mut registry, pointee) else { return none }
+            present(optional_of(mut registry, payload))
+        },
+        TypeIdentity.Pointer(access, pointee) => {
+            let present(payload) = pointee_type(sources, declarations, libraries, mut registry, pointee) else { return none }
+            let mode = match access { PointerAccess.Read => ParameterMode.Read, PointerAccess.Mut => ParameterMode.Mut }
+            present(registry.store.pointer_type(payload, mode))
+        },
+        TypeIdentity.Erased => none
+    }
+}
+
+// Names every interned generic application by the store instance of its origin. Applications may
+// take other applications as arguments, so linking repeats until no application advances.
+pub fn link_instances(read sources: List<SourceModule>, read declarations: List<Declarations>, read libraries: Map<List<u8>, usize>,
+    mut registry: TypeRegistry) {
+    loop {
+        var advanced = false
+        var waiting = false
+        for owner in 0usize..declarations.len() {
+            for index in 0usize..declarations[owner].products.len() {
+                if registry.products.contains_key((owner, index)) { continue }
+                let present(application) = declarations[owner].products[index].application.as_view() else { continue }
+                let present(origin) = registry.product_type(application.origin) else { waiting = true; continue }
+                var arguments = List<TypeId>()
+                var complete = true
+                for argument in application.arguments.as_slice() {
+                    match identity_type(sources, declarations, libraries, mut registry, argument) {
+                        present(ty) => { arguments.push(ty) },
+                        none => { complete = false; break }
+                    }
+                }
+                if !complete { waiting = true; continue }
+                let instance = registry.store.instantiate_product(origin, take arguments)
+                let _ = registry.products.insert((owner, index), instance)
+                advanced = true
+            }
+            for index in 0usize..declarations[owner].enumerations.len() {
+                if registry.enumerations.contains_key((owner, index)) { continue }
+                let present(application) = declarations[owner].enumerations[index].application.as_view() else { continue }
+                let present(origin) = registry.enumeration_type(application.origin) else { waiting = true; continue }
+                var arguments = List<TypeId>()
+                var complete = true
+                for argument in application.arguments.as_slice() {
+                    match identity_type(sources, declarations, libraries, mut registry, argument) {
+                        present(ty) => { arguments.push(ty) },
+                        none => { complete = false; break }
+                    }
+                }
+                if !complete { waiting = true; continue }
+                let instance = registry.store.instantiate_product(origin, take arguments)
+                let _ = registry.enumerations.insert((owner, index), instance)
+                advanced = true
+            }
+        }
+        if !advanced || !waiting { break }
+    }
+}
+
+// Tuple products are structural in the store (AggregateKind.Tuple over their element types), as the
+// seed interns them; resolved to a fixpoint since tuples may nest.
+pub fn link_tuples(read sources: List<SourceModule>, read declarations: List<Declarations>, read libraries: Map<List<u8>, usize>,
+    mut registry: TypeRegistry) {
+    var changed = true
+    while changed {
+        changed = false
+        for owner in 0usize..declarations.len() {
+            for index in 0usize..declarations[owner].products.len() {
+                let header = read declarations[owner].products[index]
+                if header.application.is_present() || registry.products.get((owner, index)).is_present() { continue }
+                let present(fields) = header.tuple_fields.as_view() else { continue }
+                var elements = List<TypeId>()
+                var complete = true
+                for field in fields.as_slice() {
+                    let element: TypeId? = match field.field_type {
+                        FieldType.Scalar(scalar) => present(scalar_type(scalar)),
+                        FieldType.Product(id) => registry.product_type(id),
+                        FieldType.Enumeration(id) => registry.enumeration_type(id),
+                        FieldType.ThinPointer(access, pointee) => {
+                            if let present(payload) = pointee_type(sources, declarations, libraries, mut registry, pointee) {
+                                let mode = if let PointerAccess.Mut = access { ParameterMode.Mut } else { ParameterMode.Read }
+                                present(registry.store.pointer_type(payload, mode))
+                            } else { none }
+                        },
+                        _ => present(TypeId.unknown())
+                    }
+                    if let present(ty) = element { elements.push(ty) } else { complete = false }
+                }
+                if !complete { continue }
+                let ty = registry.store.structural(AggregateKind.Tuple, take elements)
+                { let copied0 = ty; let _ = registry.products.insert((owner, index), copied0) }
+                changed = true
+            }
+        }
+    }
+}

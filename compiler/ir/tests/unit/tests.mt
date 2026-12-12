@@ -36,7 +36,7 @@ fn reject_forged_callable_targets(): Unit {
         }
         let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
         let contracts = alloc.vec.from_array([mettle_types.CallableSignature(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), Scalar.I32, none, none, false)])
-        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, take contracts, List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, take contracts, List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted a forged callable target")
         }
         let Violation.CallTarget = error.violation else { core.panic.panic("incorrect callable target diagnostic") }
@@ -69,7 +69,7 @@ fn reject_forged_indirect_arguments_and_effects(): Unit {
             CallableSignature(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), Scalar.I32, present(CopyPayload.Scalar(Scalar.I32)), none, false)
         ])
         let modules = alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())])
-        let failure(error) = capture verify(Program(take modules, none, take contracts, List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(take modules, none, take contracts, List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted a forged indirect call")
         }
         if (error.violation as u32) != (expected as u32) { core.panic.panic("incorrect indirect call diagnostic") }
@@ -110,7 +110,7 @@ fn reject_forged_stored_callable_operands(): Unit {
         let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
         let contracts = alloc.vec.from_array([CallableSignature(
             alloc.vec.from_array([mut_byte, DataType.ProductPlace(holder)]), Scalar.I32, none, none, false)])
-        let failure(error) = capture verify(Program(take modules, none, take contracts, List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(take modules, none, take contracts, List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted a forged stored callback operand")
         }
         if (error.violation as u32) != (expected as u32) { core.panic.panic("incorrect stored callback diagnostic") }
@@ -140,7 +140,7 @@ fn reject_invalid_scalar_storage_operands(): Unit {
         let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
         let statics = alloc.vec.from_array([StaticStorage(mettle_types.StaticInitializer.Scalar(Scalar.I32, 0u128), span)])
         let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none,
-            List<mettle_types.CallableSignature>(), List<StaticArray>(), take statics)) else {
+            List<mettle_types.CallableSignature>(), List<StaticArray>(), take statics, List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted invalid scalar storage operands")
         }
         let Violation.Operand = error.violation else { core.panic.panic("incorrect storage operand diagnostic") }
@@ -171,7 +171,7 @@ fn reject_forged_atomic_operands(): Unit {
         let modules = alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())])
         let statics = alloc.vec.from_array([StaticStorage(mettle_types.StaticInitializer.AtomicNull(Scalar.U8), span)])
         let failure(error) = capture verify(Program(take modules, none, List<CallableSignature>(),
-            List<StaticArray>(), take statics)) else { panic("verifier admitted invalid atomic storage operands") }
+            List<StaticArray>(), take statics, List<mettle_types.ErasedShape>())) else { panic("verifier admitted invalid atomic storage operands") }
         let Violation.Operand = error.violation else { panic("incorrect atomic storage operand diagnostic") }
     }
 }
@@ -201,7 +201,7 @@ fn construct_address_only_product_storage(): Unit {
         let functions = alloc.vec.from_array([Function(List<DataType>(), scalar, take blocks,
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
         let program = Program(alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())]),
-            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())
         if mode == 0u8 {
             let _ = (capture verify(take program)).or_panic()
         } else {
@@ -241,7 +241,7 @@ fn result_fields_must_be_initialized_on_every_path(): Unit {
         let functions = alloc.vec.from_array([Function(alloc.vec.from_array([DataType.Scalar(Scalar.Bool)]),
             DataType.ProductPlace(id), take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
         let program = Program(alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())]),
-            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())
         let failure(error) = capture verify(take program) else { panic("accepted a path that skipped initialization") }
         let Violation.UninitializedResult = error.violation else { panic("wrong uninitialized result diagnostic") }
         assert(error.span.begin == (if read_first { reading.begin } else { finishing.begin }),
@@ -262,7 +262,7 @@ fn constructed_storage_result_cannot_alias_parameter(): Unit {
     let functions = alloc.vec.from_array([Function(alloc.vec.from_array([place]), place, take blocks,
         span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
     let program = Program(alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())]),
-        none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())
+        none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())
     let failure(error) = capture verify(take program) else { panic("a constructed result aliases an input") }
     let Violation.Return = error.violation else { panic("wrong construction return diagnostic") }
     assert(error.span.begin == ending.begin, "expected the aliasing return to be rejected")
@@ -290,7 +290,7 @@ fn reject_whole_value_of_array_bearing_product_with_borrowed_storage(): Unit {
         let functions = alloc.vec.from_array([Function(alloc.vec.from_array([parameter]), scalar, take blocks,
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
         let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
-        let failure(error) = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted an array-bearing aggregate value")
         }
         let Violation.Product = error.violation else { core.panic.panic("incorrect array-bearing product diagnostic") }
@@ -327,7 +327,7 @@ fn reject_wrong_nominal_product_storage(): Unit {
         ])
         let failure(error) = capture verify(Program(alloc.vec.from_array([
             Module(take functions, take products, List<Enumeration?>())
-        ]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else { core.panic.panic("verifier admitted a different nominal product") }
+        ]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else { core.panic.panic("verifier admitted a different nominal product") }
         let Violation.Operand = error.violation else { core.panic.panic("incorrect product storage diagnostic") }
     }
 }
@@ -350,7 +350,7 @@ fn reject_write_through_read_projection(): Unit {
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
     ])
     let module_ir = Module(take functions, take products, List<Enumeration?>())
-    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
         core.panic.panic("verifier admitted a write through a read projection")
     }
     let Violation.Operand = error.violation else { core.panic.panic("incorrect storage operand diagnostic") }
@@ -366,7 +366,7 @@ fn reject_returned_scalar_storage(): Unit {
         Function(alloc.vec.from_array([place]), place, take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
     ])
     let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
-    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
         core.panic.panic("verifier admitted an escaping scalar place")
     }
     let Violation.Return = error.violation else { core.panic.panic("incorrect storage return diagnostic") }
@@ -384,7 +384,7 @@ fn reject_read_result_from_other_parameter(): Unit {
         Function(alloc.vec.from_array([place, place]), place, take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
     ])
     let module_ir = Module(take functions, take products, List<Enumeration?>())
-    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
         core.panic.panic("verifier admitted a read place from the wrong parameter")
     }
     let Violation.Return = error.violation else { core.panic.panic("incorrect storage return diagnostic") }
@@ -402,7 +402,7 @@ fn reject_forward_value(): Unit {
     functions.push(Function(List<DataType>(), DataType.Scalar(Scalar.I32), take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>()))
     var modules = List<Module>()
     modules.push(Module(take functions, List<Product?>(), List<Enumeration?>()))
-    let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+    let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
         core.panic.panic("verifier admitted an instruction using a future value")
     }
     let Violation.Operand = error.violation else { core.panic.panic("incorrect IR rejection reason") }
@@ -450,7 +450,7 @@ fn reject_forged_byte_tail_operations(): Unit {
                 if fault >= 3u32 { present(0usize) } else { none }, List<OwnedRoot>())
         ])
         let module_ir = Module(take functions, take products, List<Enumeration?>())
-        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted an invalid byte-tail operation")
         }
         let expected = match fault { 0u32 | 3u32 => Violation.Operand, 1u32 | 4u32 => Violation.Return, _ => Violation.Product }
@@ -492,7 +492,7 @@ fn reject_byte_tail_forwarded_from_another_receiver(): Unit {
                 span, InlineHint.Default, false, false, none, none, present(0usize), List<OwnedRoot>())
         ])
         let module_ir = Module(take functions, alloc.vec.from_array([present(Product(List<DataType>(), span, true, none, true, none))]), List<Enumeration?>())
-        let outcome = take capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>()))
+        let outcome = take capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>()))
         if fault == 0usize {
             let success(_) = take outcome else { core.panic.panic("verifier rejected a receiver-derived byte-tail view") }
         } else {
@@ -514,7 +514,7 @@ fn reject_cross_block_argument_type(): Unit {
     functions.push(Function(List<DataType>(), DataType.Scalar(Scalar.I32), take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>()))
     var modules = List<Module>()
     modules.push(Module(take functions, List<Product?>(), List<Enumeration?>()))
-    let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+    let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
         core.panic.panic("verifier admitted a bool on an i32 block parameter edge")
     }
     let Violation.EdgeArguments = error.violation else { core.panic.panic("incorrect edge diagnostic") }
@@ -537,7 +537,7 @@ fn reject_static_promotion_of_borrowed_subslice(): Unit {
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
     ])
     let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
-    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
         core.panic.panic("verifier promoted borrowed byte storage to static backing")
     }
     let Violation.EdgeArguments = error.violation else { core.panic.panic("incorrect borrowed byte escape diagnostic") }
@@ -566,7 +566,7 @@ fn reject_region_product_escape(): Unit {
                 span, false, present(0usize), true, none))
         ])
         let module_ir = Module(alloc.vec.from_array([take function]), take products, List<Enumeration?>())
-        let verdict = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>()))
+        let verdict = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>()))
         if operand == 0usize, let SliceBacking.Parameter(_) = backing {
             let _ = verdict.or_panic();
         } else {
@@ -611,7 +611,7 @@ fn reject_reusing_consumed_scoped_descriptor(): Unit {
         alloc.vec.from_array([Block(List<DataType>(), take operations, Terminator.Return(5usize), span)]),
         span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
     let module_ir = Module(alloc.vec.from_array([take caller, take build, take render]), take products, List<Enumeration?>())
-    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
         core.panic.panic("verifier admitted reuse after the consuming call")
     }
     let Violation.ArgumentType = error.violation else { core.panic.panic("incorrect array-backed descriptor diagnostic") }
@@ -640,7 +640,7 @@ fn reject_forged_or_reused_fixed_byte_view(): Unit {
             alloc.vec.from_array([Block(List<DataType>(), take code, Terminator.Return(5usize), span)]),
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
         let module_ir = Module(alloc.vec.from_array([take caller, take callee]), List<Product?>(), List<Enumeration?>())
-        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted a forged extent or reuse of a consumed byte view")
         }
         match (mode, error.violation) {
@@ -676,7 +676,7 @@ fn reject_forged_exclusive_byte_range_and_reuse(): Unit {
             ]), Terminator.Return(6usize), span)]),
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
         let module_ir = Module(alloc.vec.from_array([take caller, take callee]), List<Product?>(), List<Enumeration?>())
-        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted forged or reused exclusive byte range")
         }
         match (readonly, error.violation) {
@@ -714,7 +714,7 @@ fn reject_exclusive_byte_descriptor_with_wrong_nominal_type(): Unit {
         present(Product(alloc.vec.from_array([bytes]), span, false, present(0usize), false, none))
     ])
     let module_ir = Module(alloc.vec.from_array([take caller, take callee]), take products, List<Enumeration?>())
-    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
         core.panic.panic("verifier substituted a different exclusive descriptor")
     }
     let Violation.ArgumentType = error.violation else { core.panic.panic("incorrect exclusive descriptor diagnostic") }
@@ -743,7 +743,7 @@ fn reject_forged_mutable_receiver_result(): Unit {
             span, InlineHint.Default, false, false, none, none, source, List<OwnedRoot>())
         let item = Product(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), span, false, none, true, none)
         let module_ir = Module(alloc.vec.from_array([take function]), alloc.vec.from_array([present(take item)]), List<Enumeration?>())
-        match capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) {
+        match capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) {
             success(_) => assert(valid, "verifier admitted a forged mutable receiver result"),
             failure(error) => {
                 let Violation.Return = error.violation else { core.panic.panic("incorrect receiver result diagnostic") }
@@ -768,7 +768,7 @@ fn reject_forged_text_values(): Unit {
             Function(take parameters, DataType.StaticText, take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
         ])
         let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
-        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted invalid UTF-8 or borrowed Text as a static Text result")
         }
         match (invalid_literal, error.violation) {
@@ -796,7 +796,7 @@ fn reject_static_promotion_of_text_join(): Unit {
             alloc.vec.from_array([take entry, take borrowed, take join]), span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
     ])
     let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
-    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
         core.panic.panic("verifier returned borrowed Text after a join as static")
     }
     let Violation.Return = error.violation else { core.panic.panic("Text loan must shorten at the join and be rejected at return") }
@@ -824,7 +824,7 @@ fn reject_inconsistent_assembly_outputs(): Unit {
         let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(2usize), span)])
         let functions = alloc.vec.from_array([Function(List<DataType>(), DataType.Scalar(Scalar.I32),
             take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
-        let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted inconsistent assembly IR")
         }
         let Violation.Operand = error.violation else { core.panic.panic("wrong assembly diagnostic") }
@@ -855,7 +855,7 @@ fn reject_invalid_integer_representation(): Unit {
         ])
         let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(0), span)])
         let functions = alloc.vec.from_array([Function(List<DataType>(), DataType.Scalar(Scalar.U8), take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
-        let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted inconsistent integer IR")
         }
 
@@ -873,7 +873,7 @@ fn reject_missing_nominal_pointer_target(): Unit {
     let functions = alloc.vec.from_array([Function(alloc.vec.from_array([pointer]), pointer, take blocks,
         span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
     let modules = alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())])
-    let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+    let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
         core.panic.panic("verifier admitted a missing pointer pointee")
     }
     let Violation.Product = error.violation else { core.panic.panic("incorrect pointer pointee diagnostic") }
@@ -916,7 +916,7 @@ fn reject_forged_raw_witness_receivers(): Unit {
             present(Product(List<DataType>(), span, false, none, true, none))
         ])
         let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
-        let failure(error) = take capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = take capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted a forged raw witness call")
         }
         assert(error.violation as u32 == violation as u32, "unexpected raw witness call diagnostic")
@@ -942,7 +942,7 @@ fn reject_inconsistent_pointer_operands(): Unit {
         let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(0), span)])
         let functions = alloc.vec.from_array([Function(alloc.vec.from_array([pointer]), pointer, take blocks,
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
-        let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted inconsistent raw pointer IR")
         }
         let Violation.Operand = error.violation else { core.panic.panic("incorrect pointer operand diagnostic") }
@@ -965,7 +965,7 @@ fn reject_projection_from_same_shape_different_product(): Unit {
     ])
     let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(2usize), span)])
     let functions = alloc.vec.from_array([Function(List<DataType>(), DataType.Scalar(Scalar.I32), take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
-    let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+    let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
         core.panic.panic("verifier admitted projection from a different nominal product")
     }
     let Violation.Operand = error.violation else { core.panic.panic("wrong product projection diagnostic") }
@@ -997,7 +997,7 @@ fn reject_cross_module_product_signature_mismatch(): Unit {
             Module(alloc.vec.from_array([take caller]), alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, true, none))]), List<Enumeration?>()),
             Module(alloc.vec.from_array([take callee]), alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, true, none))]), List<Enumeration?>())
         ])
-        let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("different modules' product identities matched")
         }
 
@@ -1037,7 +1037,7 @@ fn reject_forged_enum_operations(): Unit {
         ])
         let result = if test { DataType.Scalar(Scalar.Bool) } else { DataType.Enumeration(if wrong_tag { declared } else { other }) }
         let functions = alloc.vec.from_array([Function(List<DataType>(), result, take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
-        let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, List<Product?>(), take enums)]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, List<Product?>(), take enums)]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted an invalid enum value")
         }
         match (test || wrong_tag, error.violation) {
@@ -1070,7 +1070,7 @@ fn reject_forged_variant_edges(): Unit {
             Block(take no_types, List<Instruction>(), Terminator.Abort, span)
         ])
         let functions = alloc.vec.from_array([Function(List<DataType>(), payload, take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
-        let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, List<Product?>(), take enums)]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(alloc.vec.from_array([Module(take functions, List<Product?>(), take enums)]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted a forged payload argument")
         }
         let Violation.EdgeArguments = error.violation else { core.panic.panic("incorrect variant-edge diagnostic") }
@@ -1087,7 +1087,7 @@ fn typed_failure_pointer_success(): Unit {
         let functions = alloc.vec.from_array([Function(alloc.vec.from_array([pointer]), pointer, take blocks,
             span, InlineHint.Default, false, false, none, present(error_type), none, List<OwnedRoot>())])
         let modules = alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())])
-        let result = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>()))
+        let result = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>()))
         if error_type.is(pointer) {
             let failure(error) = take result else { core.panic.panic("verifier admitted a pointer error") }
             let Violation.Effect = error.violation else { core.panic.panic("incorrect pointer error diagnostic") }
@@ -1131,7 +1131,7 @@ fn reject_forged_typed_failures(): Unit {
         ])
         let products = alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, true, none)), present(Product(List<DataType>(), span, false, none, true, none))])
         let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
-        let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted a forged typed failure operation")
         }
         match (fault, error.violation) {
@@ -1168,7 +1168,7 @@ fn reject_forged_outcome_payloads(): Unit {
         ])
         let products = alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, true, none)), present(Product(List<DataType>(), span, false, none, true, none))])
         let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
-        let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted an invalid Outcome payload")
         }
         match (wrong_constructor, error.violation) {
@@ -1208,7 +1208,7 @@ fn owned_outcome_switch_initializes_only_the_selected_destination(): Unit {
         ])
         let products = alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, false, none))])
         let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
-        let result = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>()))
+        let result = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>()))
         match take result {
             success(_) if mode == 0u8 => {},
             failure(error) if mode != 0u8 => match error.violation {
@@ -1250,7 +1250,7 @@ fn owned_invoke_requires_a_vacant_result_root(): Unit {
         ])
         let products = alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, false, none))])
         let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
-        let result = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>()))
+        let result = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>()))
         match take result {
             success(_) if mode == 0u8 => {},
             failure(error) if mode != 0u8 => match error.violation {
@@ -1283,7 +1283,7 @@ fn reject_slice_index_with_wrong_nominal_element(): Unit {
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
     ])
     let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
-    let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+    let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
         core.panic.panic("verifier admitted a different nominal slice element")
     }
     let Violation.Operand = error.violation else { core.panic.panic("incorrect slice element diagnostic") }
@@ -1319,7 +1319,7 @@ fn reject_forged_array_call_arguments(): Unit {
         let modules = alloc.vec.from_array([
             Module(alloc.vec.from_array([take caller, take callee]), take products, List<Enumeration?>())
         ])
-        let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted invalid call-scoped array storage")
         }
         match (oversized, error.violation) {
@@ -1349,7 +1349,7 @@ fn reject_forged_optional_payloads(): Unit {
             Function(List<DataType>(), integer, take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
         ])
         let modules = alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())])
-        let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted an invalid optional payload")
         }
 
@@ -1392,7 +1392,7 @@ fn optional_cell_requires_an_owned_replacement_and_exposes_only_a_read_payload()
         let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([scalar]), span, false, none, false, none))])
         let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
         let statics = alloc.vec.from_array([StaticStorage(mettle_types.StaticInitializer.EmptyOptionalCell(id), span)])
-        let result = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), take statics))
+        let result = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), take statics, List<mettle_types.ErasedShape>()))
         match take result {
             success(_) => { if mode != 0u32 { core.panic.panic("verifier admitted an invalid optional cell program") } },
             failure(error) => {
@@ -1434,7 +1434,7 @@ fn optional_cell_return_requires_the_declared_source_on_every_edge(): Unit throw
             false, false, none, none, present(0usize), List<OwnedRoot>())])
         let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([scalar]), span, false, none, false, none))])
         let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
-        let result = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>()))
+        let result = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>()))
         match take result {
             success(_) => { if source != 0usize { core.panic.panic("verifier accepted a cell payload borrowed from the wrong parameter") } },
             failure(error) => {
@@ -1466,7 +1466,7 @@ fn rejects_unchecked_unreachable_cell_return_edge(): Unit {
     let item = Product(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), span, false, none, false, none)
     let modules = alloc.vec.from_array([Module(alloc.vec.from_array([take function]),
         alloc.vec.from_array([present(take item)]), List<Enumeration?>())])
-    let failure(error) = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+    let failure(error) = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
         panic("verifier admitted an unchecked cell-result edge")
     }
     let Violation.UnreachableBlock = error.violation else { panic("incorrect unreachable-block diagnostic") }
@@ -1498,7 +1498,7 @@ fn owned_optional_only_initializes_present_payload(): Unit {
         ])
         let products = alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, false, none))])
         let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
-        let result = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>()))
+        let result = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>()))
         match take result {
             success(_) if !read_absent => {},
             failure(error) if read_absent => {
@@ -1526,7 +1526,7 @@ fn black_box_consumes_owned_operand(): Unit throws InvalidIr {
             false, false, none, none, none, List<OwnedRoot>())])
         let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([scalar]), span, false, none, false, none))])
         let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
-        let result = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>()))
+        let result = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>()))
         match take result {
             success(_) => { if returned == 1usize { core.panic.panic("black box allowed the moved operand to be returned") } },
             failure(error) => {
@@ -1547,7 +1547,7 @@ fn reject_recursive_optional_product_storage(): Unit {
         present(Product(alloc.vec.from_array([DataType.Product(first)]), span, false, none, true, none))
     ])
     let modules = alloc.vec.from_array([Module(List<Function>(), take products, List<Enumeration?>())])
-    let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+    let failure(error) = capture verify(Program(take modules, none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
         core.panic.panic("verifier admitted a cycle through an optional payload")
     }
     let Violation.Product = error.violation else { core.panic.panic("incorrect optional product cycle diagnostic") }
@@ -1575,7 +1575,7 @@ fn owned_join_requires_cleanup_and_definite_initialization(): Unit {
             InlineHint.Default, false, false, none, none, none, alloc.vec.from_array([OwnedRoot(DataType.Product(id), none)]))
         let products = alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, false, none))])
         let program = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take body]), take products,
-            List<Enumeration?>())]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())
+            List<Enumeration?>())]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())
         match take capture verify(take program) {
             success(_) => assert(mode == 0u8, "owned root accepted without definite initialization or cleanup"),
             failure(error) => {
@@ -1612,7 +1612,7 @@ fn reject_copies_into_temporary_arrays_and_stale_owned_views(): Unit {
         let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]),
             span, false, none, false, none))])
         let module_ir = Module(alloc.vec.from_array([take body]), take products, List<Enumeration?>())
-        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())) else {
+        let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())) else {
             core.panic.panic("verifier admitted an untracked owner or a stale borrow")
         }
         let Violation.Ownership = error.violation else { core.panic.panic("wrong ownership diagnostic") }
@@ -1653,7 +1653,7 @@ fn owned_variant_moves_nested_payload_and_rejects_reuse(): Unit {
             span, InlineHint.Default, false, false, none, none, none, alloc.vec.from_array([OwnedRoot(held, none)]))
         let products = alloc.vec.from_array([present(Product(List<DataType>(), span, false, none, false, none))])
         let program = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take function]), take products, take enums)]),
-            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())
         match take capture verify(take program) {
             success(_) => assert(mode == 0u8, "admitted repeated transfer or recursive payload layout"),
             failure(error) => {
@@ -1718,7 +1718,7 @@ fn read_variant_payload_cannot_outlive_its_root(): Unit {
         let function = Function(List<DataType>(), scalar, alloc.vec.from_array([take entry, take projected, take fallback, take arm]), span,
             InlineHint.Default, false, false, none, none, none, alloc.vec.from_array([OwnedRoot(DataType.Product(wrapper), none)]))
         let program = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take function]), take products, take enums)]),
-            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>())
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>())
         match take capture verify(take program) {
             success(_) => assert(!stale, "admitted payload access after dropping its root"),
             failure(error) => {

@@ -237,6 +237,19 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                     }
                     try require_no_values(values, span)
                 },
+                Operation.EraseView(_, place) => {
+                    try verify_owned_alias(aliases, state, generations, place, span)
+                    origin = aliases[place]
+                },
+                Operation.ErasedUpcast(subject, _) => { origin = aliases[subject] },
+                Operation.ErasedCall(subject, _, arguments) => {
+                    try verify_owned_alias(aliases, state, generations, subject, span)
+                    for operand in arguments.as_slice() {
+                        if consumed.contains(operand) { throw InvalidIr(Violation.Ownership, span) }
+                        if values.remove(operand) { let copied0 = operand; let _ = consumed.insert(copied0) }
+                        try verify_owned_alias(aliases, state, generations, operand, span)
+                    }
+                },
                 Operation.IndirectCall(_, _, arguments, _) => {
                     for index in 0usize..arguments.len() {
                         let operand = arguments[index]

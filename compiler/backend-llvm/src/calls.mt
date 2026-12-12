@@ -335,3 +335,62 @@ pub parent fn append_indirect_call(mut out: String, read program: Program, read 
     }
     out.push_str(")\n")
 }
+
+// Erased dispatch (port of bootstrap/lowering/erasure.cpp): load method `method` from the table half
+// of the erased view and call it with the data half as receiver.
+pub parent fn append_erased_call(mut out: String, read program: Program, read caller: Function, read block: Block, block_id: usize,
+    base: usize, subject: usize, shape: usize, method: usize, read arguments: List<usize>, index: usize): Unit {
+    let signature = read program.erased[shape].methods[method]
+    append_format(mut out, f"  %ecall.data.{index} = extractvalue {{ ptr, ptr }} ")
+    append_value(mut out, value_at(block, block_id, base, subject))
+    append_format(mut out, f", 0\n  %ecall.table.{index} = extractvalue {{ ptr, ptr }} ")
+    append_value(mut out, value_at(block, block_id, base, subject))
+    append_format(mut out, f", 1\n  %ecall.slot.{index} = getelementptr ptr, ptr %ecall.table.{index}, i64 {method}\n")
+    append_format(mut out, f"  %ecall.fn.{index} = load ptr, ptr %ecall.slot.{index}\n")
+    var deref_positions = List<u8>()
+    for position in 0usize..signature.parameters.len() {
+        let parameter = signature.parameters[position]
+        let slot = arguments[position]
+        if needs_place_deref(program, caller, block, parameter, slot) {
+            append_format(mut out, f"  %ecall.deref.{index}.{position} = load ")
+            append_data_type(mut out, program, parameter)
+            out.push_str(", ptr ")
+            append_value(mut out, value_at(block, block_id, base, slot))
+            out.push('\n')
+            deref_positions.push(1u8)
+        } else if needs_place_spill(program, caller, block, parameter, slot) {
+            if underlying_place_value(program, caller, block, block_id, base, slot).is_present() {
+                deref_positions.push(2u8)
+            } else {
+                let actual_ty = slot_data_type(program, caller, block, slot)
+                append_format(mut out, f"  %ecall.spill.{index}.{position} = alloca ")
+                append_data_type(mut out, program, actual_ty)
+                out.push_str("\n  store ")
+                append_data_type(mut out, program, actual_ty)
+                out.push_str(" ")
+                append_value(mut out, value_at(block, block_id, base, slot))
+                append_format(mut out, f", ptr %ecall.spill.{index}.{position}\n")
+                deref_positions.push(3u8)
+            }
+        } else { deref_positions.push(0u8) }
+    }
+    if signature.result.is_scalar(Scalar.Unit) { out.push_str("  ") } else { append_format(mut out, f"  %v{index} = ") }
+    out.push_str("call ")
+    append_result_type(mut out, program, signature.result, none)
+    append_format(mut out, f" %ecall.fn.{index}(ptr %ecall.data.{index}")
+    for position in 0usize..signature.parameters.len() {
+        let parameter = signature.parameters[position]
+        if parameter.is_scalar(Scalar.Unit) { continue }
+        out.push_str(", ")
+        append_data_type(mut out, program, parameter)
+        out.push_str(" ")
+        let slot = arguments[position]
+        if deref_positions[position] == 1u8 { append_format(mut out, f"%ecall.deref.{index}.{position}") }
+        else if deref_positions[position] == 2u8 {
+            append_value(mut out, underlying_place_value(program, caller, block, block_id, base, slot).or_panic())
+        }
+        else if deref_positions[position] == 3u8 { append_format(mut out, f"%ecall.spill.{index}.{position}") }
+        else { append_value(mut out, value_at(block, block_id, base, slot)) }
+    }
+    out.push_str(")\n")
+}

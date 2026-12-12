@@ -7,3 +7,4 @@ internal module statement_checks;
 internal module places;
 internal module arguments;
 internal module body_checking;
+internal module erasure;

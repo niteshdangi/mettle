@@ -16,6 +16,7 @@ import super.super.resolution.intrinsics.operator_span;
 import super.super.generics.obligations.nominal_bound;
 import super.places.{ checked_fact, checked_place, loan_place, optional_cell_source, product_field_index, ungroup };
 import super.body_checking.expression;
+import super.erasure.erased_argument;
 
 internal fn format_literal_choice(read parsed: Parsed, id: NodeId): bool {
     let item = node(parsed, id)
@@ -366,6 +367,9 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         child(parsed, node(parsed, argument), 1u32)
     } else { argument }
     let span = node(parsed, argument).span
+    if let DataType.Erased(shape) = parameter {
+        return try erased_argument(context, mut body, argument, reachable, shape)
+    }
     if let DataType.ReadOptionalCell(expected) = parameter {
         let (source, payload) = try optional_cell_argument(context, body, argument)
         if !payload.is(expected) { throw CheckError(CheckPhase.Type, span, "cell payload does not match the parameter type") }
