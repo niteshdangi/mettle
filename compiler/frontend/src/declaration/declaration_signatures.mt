@@ -1137,6 +1137,9 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                     present(DataType.ByteSlicePointer(PointerAccess.Read))
                 } else if let success(Pointee.Enumeration(id)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, inner) {
                     present(DataType.Enumeration(id))
+                } else if let success(Pointee.Scalar(scalar)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, inner),
+                    scalar.has_scalar_storage() {
+                    present(DataType.ReadScalarPlace(scalar))
                 } else {
                     let id = try receiver_borrow_product(sources, declarations, layouts, module_mounts, libraries,
                         module_index, present(product), inner)

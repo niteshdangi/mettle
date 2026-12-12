@@ -5084,6 +5084,11 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
     if k == 26u8 {
         let ptr_val = try builder.pop_value(span)
         let present(res_ty) = value_type(fact) else { throw LoweringError.Inconsistent(span) }
+        // A scalar view result: the pointer is the place.
+        if flags == 2u8, let DataType.ReadScalarPlace(_) | DataType.ScalarPlace(_) = res_ty {
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, res_ty, ptr_val.slot)), res_ty, span)
+            return
+        }
         if flags == 1u8, let DataType.Product(p) = res_ty {
             let pp = DataType.ProductPlace(p)
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, pp, ptr_val.slot)), pp, span)

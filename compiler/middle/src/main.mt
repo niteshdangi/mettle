@@ -125,6 +125,8 @@ copy enum Work {
     ClosureParameter(usize, Span),
     // Erase the value just lowered for an argument (see frontend ErasedArgument).
     Erase(NodeId, Span), EvaluateDirect(NodeId),
+    // After `*` on a scalar view (a call returning `read S from self`): load the viewed scalar.
+    LoadView(Span),
     Evaluate(NodeId), Binary(NodeId), Negate(Span), Complement(Span), Cast(NodeId), Call(NodeId, usize), Chain(NodeId, u32),
     CallWithArrays(NodeId, bool), StackSlice(NodeId, NodeId), FormatRecipe(NodeId), ByteArrayView(u32, bool, ProductId?, Span),
     ByteSliceReborrow(u32, usize, bool, ProductId?, Span),
@@ -1301,6 +1303,13 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
             },
             Work.EvaluateDirect(id) => { try evaluate(mut builder, sources, source, expressions, signature, checked, id) },
             Work.MoveLocal(slot) => builder.blocks[builder.current].locals.push(LocalEvent.Move(slot)),
+            Work.LoadView(at) => {
+                let value = try builder.pop_value(at)
+                if let DataType.ReadScalarPlace(_) | DataType.ScalarPlace(_) = value.value_type {
+                    let loaded = try builder.load(value, at)
+                    builder.values.push(loaded)
+                } else { builder.values.push(value) }
+            },
             Work.Erase(argument, at) => {
                 let value = try builder.pop_value(at)
                 let present(erasure) = expressions.erasure(argument) else { throw LoweringError.Inconsistent(at) }

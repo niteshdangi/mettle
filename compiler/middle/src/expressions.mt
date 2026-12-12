@@ -92,6 +92,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                         }
                     }
                 }
+                if sp == b"*" { builder.work.push(Work.LoadView(span)) }
                 builder.work.push(Work.Evaluate(inner))
                 return
             }
@@ -264,7 +265,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
         return
     }
     if let present(Binding.BorrowReceiver(operand)) = fact.binding {
-        let writable = if let present(DataType.ProductPlace(_)) = fact.view { true } else { false }
+        let writable = if let present(DataType.ProductPlace(_) | DataType.ScalarPlace(_)) = fact.view { true } else { false }
         let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, operand, writable)
         builder.values.push(place)
         return
@@ -1185,6 +1186,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                     return
                 }
                 else if spelling != b"take" && spelling != b"read" && spelling != b"mut" && spelling != b"*" { throw LoweringError.Inconsistent(span) }
+                if spelling == b"*" { builder.work.push(Work.LoadView(span)) }
                 builder.work.push(Work.Evaluate(inner))
             } else { throw LoweringError.Inconsistent(span) }
         },

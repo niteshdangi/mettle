@@ -429,6 +429,14 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
                 body.record(id, Fact(res, none, none))
                 return res
             }
+            // `read *p` as a scalar view result: the pointer itself is the place (no load).
+            if let present(ValueType.ScalarView(wanted, false)) = expected_value,
+                let present(ValueType.Pointer(pt)) = value, let Pointee.Scalar(pointee) = pt.pointee, pointee.is(wanted) {
+                let bind = present(Binding.Ext(26u8, 2u8, operand, NodeId(0u32), NodeId(0u32)))
+                body.record(input, Fact(expected_value, bind, none))
+                body.record(id, Fact(expected_value, bind, none))
+                return expected_value
+            }
             if let present(ValueType.Pointer(pt)) = value {
                 let res = if let present(ValueType.Pointer(_) | ValueType.ByteSlicePointer(_)) = expected_value,
                     let Pointee.Scalar(Scalar.U8) = pt.pointee {

@@ -1020,7 +1020,10 @@ copy enum ValueType {
     ExclusiveByteDescriptor(ProductId, SliceBacking), TrackedSlice(SliceElement, SliceBacking),
     AtomicPlace(Scalar), AtomicOrdering, VaList,
     // A view of an erased (`any I`) value: its erased shape (DataType.Erased).
-    Erased(usize)
+    Erased(usize),
+    // The expected result of a body whose declared result is a scalar view (`read S from self`,
+    // `mut S from self`): the result expression must yield the place, not a loaded copy.
+    ScalarView(Scalar, bool)
 }
 
 extend ValueType {
@@ -1028,8 +1031,16 @@ extend ValueType {
         match self {
             ValueType.ReadProduct(id) => present(ValueType.Product(id)),
             ValueType.ReadByteProduct(_) => present(self),
+            ValueType.ScalarView(scalar, _) => present(ValueType.Concrete(scalar)),
             _ => none
         }
+    }
+
+    // The value a body must produce for a declared result: scalar views keep their place.
+    static fn body_result(value: DataType): ValueType {
+        if let DataType.ReadScalarPlace(scalar) = value { return ValueType.ScalarView(scalar, false) }
+        if let DataType.ScalarPlace(scalar) = value { return ValueType.ScalarView(scalar, true) }
+        ValueType.from_result(value)
     }
 
     static fn from_result(value: DataType): ValueType {
@@ -1258,6 +1269,7 @@ extend IntegerTypes {
     mut fn known(value: ValueType): Scalar? {
         match value {
             ValueType.Concrete(scalar) => present(scalar),
+            ValueType.ScalarView(scalar, _) => present(scalar),
             ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.MutReceiverResult(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.ExclusiveByteDescriptor(_, _) => none,
             ValueType.RawBytePointer(_, _) | ValueType.Callable(_) | ValueType.Closure(_) => none,
             ValueType.Erased(_) => none,
@@ -1289,6 +1301,9 @@ extend IntegerTypes {
 
     mut fn unify(left: ValueType, right: ValueType): bool {
         match (left, right) {
+            (ValueType.ScalarView(a, left_mut), ValueType.ScalarView(b, right_mut)) => a.is(b) && left_mut == right_mut,
+            (ValueType.ScalarView(a, _), ValueType.Concrete(b)) | (ValueType.Concrete(b), ValueType.ScalarView(a, _)) => a.is(b),
+            (ValueType.ScalarView(scalar, _), ValueType.Integer(index)) | (ValueType.Integer(index), ValueType.ScalarView(scalar, _)) => self.constrain_integer(index, scalar),
             (ValueType.Concrete(a), ValueType.Concrete(b)) => a.is(b),
             (ValueType.Concrete(scalar), ValueType.Integer(index)) => self.constrain_integer(index, scalar),
             (ValueType.Integer(index), ValueType.Concrete(scalar)) => self.constrain_integer(index, scalar),
@@ -2230,7 +2245,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                 } else {
                     let expected = if node(context.source.syntax, function.declaration).kind.is(NodeKind.Constructor) {
                         ValueType.Concrete(Scalar.Unit)
-                    } else { ValueType.from_result(function.result) }
+                    } else { ValueType.body_result(function.result) }
                     (expected, false)
                 }
                 match take capture check_body_with_detail(context, function.body, expected, false, function.unsafe_call, asynchronous, mut detail) {

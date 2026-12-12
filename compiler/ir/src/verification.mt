@@ -2108,7 +2108,7 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
                 DataType.ReadProductPlace(id) => {
                     if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, function.span) }
                 },
-                DataType.BorrowedBytes | DataType.BorrowedText | DataType.NamedText(_) | DataType.TrackedSlice(_, _) | DataType.BorrowedProducts(_) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.Optional(_) | DataType.RegionProduct(_, _) => {},
+                DataType.BorrowedBytes | DataType.BorrowedText | DataType.NamedText(_) | DataType.TrackedSlice(_, _) | DataType.BorrowedProducts(_) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.Optional(_) | DataType.RegionProduct(_, _) | DataType.ReadScalarPlace(_) | DataType.ScalarPlace(_) => {},
                 _ => { throw InvalidIr(Violation.Return, function.span) }
             }
         }
@@ -2122,6 +2122,9 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
         if function.parameters.is_empty() { throw InvalidIr(Violation.Return, function.span) }
     } else if let DataType.RawBytePointer(_) = function.result {
         throw InvalidIr(Violation.Return, function.span)
+    } else if let DataType.ReadScalarPlace(_) | DataType.ScalarPlace(_) = function.result {
+        // A scalar view result (`read S from self`) derives from a parameter, like product views.
+        if function.parameters.is_empty() { throw InvalidIr(Violation.Return, function.span) }
     } else if function.result.stored_type().is_present() ||
         (function.result.is_byte_view() && !function.result.is(DataType.StaticBytes) && function.result.region_parameter().is_none()) {
         throw InvalidIr(Violation.Return, function.span)

@@ -1968,11 +1968,19 @@ pub parent fn lower_call(mut builder: Builder, read sources: List<SourceModule>,
             } else { none }
             let call_res = if sret_value.is_present() { present(callee_res) }
                 else if let DataType.Product(_) = callee_res { present(callee_res) }
+                else if let DataType.ReadScalarPlace(_) | DataType.ScalarPlace(_) = callee_res { present(callee_res) }
                 else { fact_res }
             if let present(result) = call_res {
                 let operation = if variadic.is_empty() { Operation.Call(id, take arguments) }
                     else { Operation.CallVariadic(id, take arguments, take variadic) }
                 builder.emit_value(take operation, result, item.span)
+                // A scalar view result read as a value is loaded at the call.
+                if let DataType.ReadScalarPlace(viewed) | DataType.ScalarPlace(viewed) = result,
+                    let present(DataType.Scalar(wanted)) = fact_res, wanted.is(viewed) {
+                    let place = try builder.pop_value(item.span)
+                    let loaded = try builder.load(place, item.span)
+                    builder.values.push(loaded)
+                }
                 if let present(prod_ty) = sret_value {
                     if owns_value(checked, prod_ty) {
                         try builder.protect(prod_ty, item.span)
