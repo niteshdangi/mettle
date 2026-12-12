@@ -416,6 +416,12 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
             _ => { throw unsupported(inner.span) }
         }
     }
+    if annotation.kind.is(NodeKind.TypeGroup) {
+        return try generic_call_argument(context, node(parsed, child(parsed, annotation, 0u32)))
+    }
+    if annotation.kind.is(NodeKind.TypeSources) || annotation.kind.is(NodeKind.TypeBorrow) {
+        return GenericArgument.Pointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8))
+    }
     if annotation.kind.is(NodeKind.TypeName) {
         if annotation.children.end - annotation.children.begin == 1u32,
             let present(scalar) = primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]) {
@@ -1581,8 +1587,42 @@ internal fn scalar_witness_method<region r>(read context: Context<region r>, sca
     if let present(base) = place.as_view(), let present(target) = try default_witness_method(context, base, member) {
         return present(target)
     }
-    try context.declarations[context.owner.module_index].interfaces.scalar_instance_method(
-        scalar, try name(context.source.bytes.as_slice(), context.source.syntax, member), member.span)
+    let method_name = try name(context.source.bytes.as_slice(), context.source.syntax, member)
+    if let present(found) = try context.declarations[context.owner.module_index].interfaces.scalar_instance_method(
+        scalar, method_name, member.span) {
+        return present(found)
+    }
+    for entry in context.declarations[context.owner.module_index].imports {
+        if let present(imported_mod) = entry.value.namespace {
+            if let present(found) = try context.declarations[imported_mod].interfaces.scalar_instance_method(
+                scalar, method_name, member.span) {
+                return present(found)
+            }
+        }
+        if let present(decl) = entry.value.nominal {
+            let mod_idx = match decl {
+                NominalType.Interface(id) => present(id.module_index),
+                _ => none
+            }
+            if let present(idx) = mod_idx {
+                if let present(found) = try context.declarations[idx].interfaces.scalar_instance_method(
+                    scalar, method_name, member.span) {
+                    return present(found)
+                }
+            }
+        }
+    }
+    for lib in context.libraries {
+        let lib_pkg = context.sources[lib.value].package_index
+        for module_index in 0usize..context.declarations.len() {
+            if context.sources[module_index].package_index != lib_pkg { continue }
+            if let present(found) = try context.declarations[module_index].interfaces.scalar_instance_method(
+                scalar, method_name, member.span) {
+                return present(found)
+            }
+        }
+    }
+    none
 }
 
 internal fn intern_specialization(take request: Specialization, read sources: List<SourceModule>,

@@ -729,9 +729,17 @@ Canonical `UnwindSafe` and `RefUnwindSafe` bounds on supported plain products
 derive from their fields; a nominal opt-out for either marker blocks that proof
 transitively without creating a witness. Unsupported structural shapes do not
 silently satisfy the bound.
-Raw-pointer parameters and results can substitute a sized type argument or a
-byte slice while preserving access and exact pointee identity. Optional pointees
-retain their tag and payload layout for pointer arithmetic, copies, and drops.
+Raw-pointer parameters and results can substitute a sized type argument, a
+fixed scalar array (`ptr<mut [T; N]>`), or a byte slice while preserving access
+and exact pointee identity. Optional pointees retain their tag and payload layout
+for pointer arithmetic, copies, and drops. Type aliases to `read` or `mut` views
+preserve their access mode, detect cycles and unbound region sources, and
+require a declared region source when stored in a product field. Region-qualified
+scalar and enumeration views (`read T from r`, `mut T from r`), `Never`, and
+standalone `Text` resolve in signatures and pointee positions, and unknown type
+names report `unresolved or inaccessible type '<name>'`. Trait objects
+(`any Interface`), `heap`/`shared`/`weak` owners, opaque `some Interface`
+returns, and C-variadic definitions remain unsupported.
 Borrowing an optional slice element checks the index before computing its
 address and retains the slice's borrow origin. A raw byte-slice
 pointer carries an address and length, not a language loan or the restricted
@@ -767,6 +775,12 @@ projections support declared bounds with scalar or `Self` signatures and no
 method-local binders or throwing effects. Static owner inference solely from
 value arguments and method-local generic binders on product-declared members
 remain unsupported.
+Generic bodies can also invoke module-qualified library helpers (including
+`core.intrinsics.fn_addr`, generic helpers like `core.hint.select_unpredictable`,
+and static methods on generic products like `NonZero<T>.new`) as well as
+interface-qualified UFCS and parameterized interface calls
+(`T.(Interface<R>).method(...)`). Scalar witness method lookup searches
+imported and library interface declarations in addition to the caller's module.
 Only concrete functions enter IR. Generic const functions cannot forward to
 runtime-only callees. Calls to unsafe generic free functions require an unsafe
 block or function in both the abstract body and its concrete instance; the

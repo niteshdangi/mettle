@@ -671,7 +671,14 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 if from_mut_indexed { present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Product(p)))) }
                 else { throw CheckError(CheckPhase.Ownership, inner_span, "from_mut requires a mutable place") },
             present(ValueType.Enumeration(e)) => present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Enumeration(e)))),
-            present(ValueType.Array(a)) => present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(a.element)))),
+            present(ValueType.Array(a)) => {
+                let pt = if let present(ValueType.Pointer(ep)) = expected, let Pointee.Scalar(_) = ep.pointee {
+                    Pointee.Scalar(a.element)
+                } else {
+                    Pointee.Array(a)
+                }
+                present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, pt)))
+            },
             present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)) =>
                 present(ValueType.ByteSlicePointer(PointerAccess.Mut)),
             present(ValueType.BorrowedBytes | ValueType.StaticBytes | ValueType.ByteSlicePointer(PointerAccess.Read)) =>
