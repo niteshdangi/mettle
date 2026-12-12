@@ -66,9 +66,9 @@ pub import checking.body_checking.{ literal_condition, loop_label };
 import declaration.declarations.{ check_foreign_symbols, collect, resolve_defaults };
 import generics.materialization.{ append_usize_decimal, encode_hash_type, has_generic_extension_member, materialize_binary_product,
     materialize_generic_apply_product, materialize_generic_member, materialize_ref_cell, materialize_tuple, materialize_tuple_expr,
-    materialize_unary_default, materialize_unary_enum_default };
+    materialize_multi_generic, materialize_unary_default, materialize_unary_enum_default };
 
-pub copy enum CheckPhase { Feature, Lex, Name, Type, Signature, Attribute, Macro, Constant, Parse, Limit, Unsafe, Ownership, Effects, Region }
+pub copy enum CheckPhase { CapturedFormat, Feature, Lex, Name, Type, Signature, Attribute, Macro, Constant, Parse, Limit, Unsafe, Ownership, Effects, Region }
 
 pub copy type CheckError {
     pub phase: CheckPhase
@@ -392,17 +392,27 @@ enum ProductDemand {
     TupleExpr(usize, NodeId, List<TupleComponent>, Span),
     GenericMethod(ProductId, List<u8>, Span), GenericConstructor(ProductId, Span),
     RegionalWitness(interfaces.InterfaceId, ProductId, Span),
-    GenericApplyProduct(usize, NodeId, Span), UnaryDefault(ProductId, GenericArgument, Span),
+    DefaultProduct(usize, ProductId, Span), GenericApplyProduct(usize, NodeId, Span), UnaryDefault(ProductId, GenericArgument, Span),
+    MultiGeneric(usize, ProductId, List<TypeIdentity>, Span),
     UnaryEnumDefault(EnumId, GenericArgument, Span)
 }
-copy type ClosureDemand { expression: NodeId; body: NodeId; result: DataType }
+copy type ClosureDemand { expression: NodeId; body: NodeId; result: DataType; contract: usize? }
+
+pub copy type ClosureCapture {
+    pub closure: NodeId
+    pub parameter: bool
+    pub source: usize
+    pub slot: usize
+    pub owned: bool
+}
 alias BinaryProductKey = (usize, (usize, usize, usize), (usize, usize, usize))
 enum CheckedDefinition { Body(BodyFacts, usize, List<Specialization>), Product(ProductDemand), Closure(ClosureDemand) }
 
 pub copy enum Binding {
+    Closure(bool, bool, usize?), ClosureCall(NodeId), OptionalCallableLocal(usize, usize), MutableAlias(usize),
     Function(FunctionId), ValueReceiverCall(FunctionId), ThrowingCall(FunctionId, DataType, bool),
     EnumComparison(FunctionId),
-    Parameter(usize), Local(usize), Loop(NodeId), Abort, BlackBox(NodeId), Constant(usize), DiscardPlace,
+    Parameter(usize), Local(usize), Loop(NodeId), Abort, BlackBox(NodeId), NumericCast(NodeId), Constant(usize), DiscardPlace,
     ConstantText(usize, Span), StaticScalar(usize), StaticAtomic(usize), AtomicOrder(mettle_types.AtomicOrdering),
     AtomicLoad(NodeId), AtomicCompareExchange(NodeId),
     ReadOptionalCell(CellSource, ProductId), OptionalCellArgument(CellSource, ProductId), OptionalCellParameter(usize, ProductId),
@@ -411,6 +421,8 @@ pub copy enum Binding {
     Construct(ProductId), ConstructRefCell(ProductId), Project(ProductId, usize), ProjectPlace(ProductId, usize), BorrowReceiver(NodeId), SliceLength(bool),
     PartitionPoint(NodeId, usize, ProductId?),
     SortSlice(NodeId, usize, Pointee, bool, bool),
+    RetainCollection(NodeId, usize, Pointee, bool, bool),
+    ResizeWith(NodeId, NodeId, ProductId, Pointee, FunctionId),
     ByteWindows(NodeId, NodeId),
     IteratorLoop(FunctionId, usize?),
     InitializeResultField(ProductId, usize), ReadResultField(ProductId, usize),
@@ -469,6 +481,7 @@ pub copy type Expression {
 }
 
 pub type BodyFacts {
+    pub captures: List<ClosureCapture>
     first: usize
     expressions: List<Expression?>
     mutable_arguments: Map<u32, MutArgument>
@@ -814,6 +827,7 @@ type Declarations {
 }
 
 copy enum ValueType {
+    Closure(NodeId),
     Concrete(Scalar), Integer(usize), Product(ProductId), ReadProduct(ProductId), MutReceiverResult(ProductId), Enumeration(EnumId),
     StaticBytes, BorrowedBytes, MutableBytes(SliceBacking), ByteArray(usize), ConstantArray(usize), Array(mettle_types.ScalarArray),
     BorrowedProducts(ProductId), Pointer(mettle_types.ThinPointer), DoublePointer(PointerAccess, mettle_types.ThinPointer), ByteSlicePointer(PointerAccess),
@@ -870,7 +884,7 @@ extend ValueType {
     fn is_non_scalar(): bool {
         match self {
             ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.MutReceiverResult(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.ExclusiveByteDescriptor(_, _) => true,
-            ValueType.RawBytePointer(_, _) | ValueType.Callable(_) => true,
+            ValueType.RawBytePointer(_, _) | ValueType.Callable(_) | ValueType.Closure(_) => true,
             ValueType.Enumeration(_) | ValueType.Outcome(_) | ValueType.Optional(_) => true,
             ValueType.ConstantArray(_) | ValueType.Array(_) => true,
             ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.BorrowedProducts(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => true,
@@ -959,6 +973,8 @@ copy type LoopScope {
 }
 
 type Body {
+    captures: List<ClosureCapture>
+    checking_closure: bool
     first: usize
     expressions: List<Fact?>
     integers: IntegerTypes
@@ -1001,7 +1017,7 @@ type CheckedPlace { path: PlacePath; target: Local; read_only: bool; borrowed_fi
 
 fn place_key(binding: Binding): PlaceRoot? {
     match binding {
-        Binding.Local(index) => present(PlaceRoot(false, index)),
+        Binding.Local(index) | Binding.MutableAlias(index) => present(PlaceRoot(false, index)),
         Binding.Parameter(index) => present(PlaceRoot(true, index)),
         _ => none
     }
@@ -1052,7 +1068,7 @@ extend IntegerTypes {
         match value {
             ValueType.Concrete(scalar) => present(scalar),
             ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.MutReceiverResult(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.ExclusiveByteDescriptor(_, _) => none,
-            ValueType.RawBytePointer(_, _) | ValueType.Callable(_) => none,
+            ValueType.RawBytePointer(_, _) | ValueType.Callable(_) | ValueType.Closure(_) => none,
             ValueType.Enumeration(_) | ValueType.Outcome(_) | ValueType.Optional(_) => none,
             ValueType.ConstantArray(_) | ValueType.Array(_) => none,
             ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.BorrowedProducts(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => none,
@@ -1110,6 +1126,8 @@ extend IntegerTypes {
             (ValueType.ConstantArray(_), _) | (_, ValueType.ConstantArray(_)) => false,
             (ValueType.Array(a), ValueType.Array(b)) => a.is(b),
             (ValueType.Array(_), _) | (_, ValueType.Array(_)) => false,
+            (ValueType.Closure(a), ValueType.Closure(b)) => a.index == b.index,
+            (ValueType.Closure(_), _) | (_, ValueType.Closure(_)) => false,
             (ValueType.Callable(a), ValueType.Callable(b)) => a == b,
             (ValueType.Callable(_), _) | (_, ValueType.Callable(_)) => false,
             (ValueType.Pointer(a), ValueType.Pointer(b)) => a.is(b),
@@ -1595,7 +1613,10 @@ extend Body {
 
 extend Body {
     mut fn expire_receiver_loan_at(end: u32): Unit {
-        let slot = self.exclusive_loans.mark() - 1usize
+        self.expire_loan_at(end, self.exclusive_loans.mark() - 1usize)
+    }
+
+    mut fn expire_loan_at(end: u32, slot: usize): Unit {
         let present(expiring) = self.receiver_loan_expirations.get_mut(end) else {
             let _ = self.receiver_loan_expirations.insert(end, alloc.vec.from_array([slot]))
             return
@@ -1747,7 +1768,7 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
             if header_index >= declarations[owner].function_headers.len() { continue }
             let header = read declarations[owner].function_headers[header_index]
             if header.body.index != function.body.index || header.result.index != header.body.index { continue }
-            if header.method_receiver.is_present() || !function.result.is_scalar(Scalar.Unit) { continue }
+            if !function.result.is_scalar(Scalar.Unit) { continue }
             let syntax = read source_file(sources, owner).syntax
             if !node(syntax, function.declaration).kind.is(NodeKind.Function) { continue }
             candidates.push(FunctionId(owner, index))
@@ -1834,8 +1855,13 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                     none => { break },
                     present(ProductDemand.UnaryDefault(origin, argument, span)) => {
                         try materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, origin, argument, span)
+                            mut applications, origin, present(argument), span, owner)
                         if dependent_product_instance(declarations, origin, argument).is_none() { throw unsupported(span) }
+                    },
+                    present(ProductDemand.MultiGeneric(scope, origin, args, span)) => {
+                        try materialize_multi_generic(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut applications, scope, origin, take args, span)
+                        if !declarations[scope].product_applications.contains_key(span.begin) { throw unsupported(span) }
                     },
                     present(ProductDemand.UnaryEnumDefault(origin, argument, span)) => {
                         try materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
@@ -1886,7 +1912,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
     var initializers = with_capacity<BodyFacts>(constant_items.len())
     for constant in constant_items.as_slice() {
         if constant.elements.is_present() || (if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct | ConstantType.Deferred(_) = constant.ty { true } else { false }) {
-            initializers.push(BodyFacts(0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
+            initializers.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
             continue
         }
         let owner = constant.module_index
@@ -1925,7 +1951,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         var owner_bodies = with_capacity<BodyFacts>(count)
         var owner_counts = with_capacity<usize>(count)
         for index in 0usize..count {
-            owner_bodies.push(BodyFacts(0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
+            owner_bodies.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
             owner_counts.push(0usize)
             if !is_lib {
                 let fn_decl = node(source_file(sources, owner).syntax, declarations[owner].functions[index].declaration)
@@ -1961,7 +1987,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
             } else { false }
             if function.is_c_import() || is_async_ctor {
                 CheckedDefinition.Body(
-                    BodyFacts(0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()),
+                    BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()),
                     0usize, List<Specialization>())
             } else {
                 let context = Context(source_file(sources, owner), read sources, id, read declarations,
@@ -2041,9 +2067,15 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                             }
                         }
                     },
+                    ProductDemand.DefaultProduct(scope, origin, span) =>
+                        capture materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut applications, origin, none, span, scope),
                     ProductDemand.UnaryDefault(origin, argument, span) =>
                         capture materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, origin, argument, span),
+                            mut applications, origin, present(argument), span, owner),
+                    ProductDemand.MultiGeneric(scope, origin, args, span) =>
+                        capture materialize_multi_generic(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut applications, scope, origin, take args, span),
                     ProductDemand.UnaryEnumDefault(origin, argument, span) =>
                         capture materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
                             mut applications, origin, argument, span)
@@ -2062,8 +2094,26 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                 let index = declarations[owner].functions.len()
                 let parameter_owner = declarations[owner].parameters.len()
                 declarations[owner].parameter_owners.push(parameter_owner)
-                declarations[owner].parameters.push(Map<List<u8>, usize>())
-                declarations[owner].functions.push(Function(request.expression, request.body, request.result, List<DataType>(),
+                var names = Map<List<u8>, usize>()
+                var inputs = List<DataType>()
+                if let present(contract) = request.contract {
+                    let src = source_file(sources, owner)
+                    let syntax = read src.syntax
+                    let closure = node(syntax, request.expression)
+                    let offset = node(syntax, child(syntax, closure, 0u32)).kind.is(NodeKind.Modifier) as u32
+                    let params = node(syntax, child(syntax, closure, offset))
+                    let expected = read declarations[0usize].callables[contract]
+                    for position in 0usize..expected.parameters.len() {
+                        let param = node(syntax, child(syntax, params, position as u32))
+                        let identifier = node(syntax, child(syntax, param, 0u32))
+                        let key = try name(src.bytes.as_slice(), syntax, identifier)
+                        let input = expected.parameters[position]
+                        let _ = names.insert(take key, position)
+                        inputs.push(input)
+                    }
+                }
+                declarations[owner].parameters.push(take names)
+                declarations[owner].functions.push(Function(request.expression, request.body, request.result, take inputs,
                     false, 0usize, InlineHint.Default, false, false, none, none, none, none, List<usize>()))
                 let key = (id.index, request.expression.index)
                 let _ = declarations[owner].closure_bodies.insert(key, FunctionId(owner, index))
@@ -2170,7 +2220,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
             }
         }
         while bodies[owner].len() <= id.index {
-            bodies[owner].push(BodyFacts(0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
+            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
             counts[owner].push(0usize)
         }
         bodies[owner][id.index] = take facts
@@ -2179,7 +2229,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
     for owner in 0usize..sources.len() {
         let total = declarations[owner].functions.len()
         while bodies[owner].len() < total {
-            bodies[owner].push(BodyFacts(0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
+            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
             counts[owner].push(0usize)
         }
     }

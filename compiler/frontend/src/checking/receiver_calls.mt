@@ -574,6 +574,72 @@ internal fn check_sort_call<region r>(read context: Context<region r>, mut body:
     res
 }
 
+fn check_retain_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
+    closure_arg: NodeId, elem_pt: Pointee, product: ProductId, is_mut: bool, is_deque: bool,
+    reachable: bool): ValueType? throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let closure = node(parsed, ungroup(parsed, closure_arg))
+    if !closure.kind.is(NodeKind.Closure) || closure.children.end - closure.children.begin != 3u32 {
+        let _ = try expression(context, mut body, closure_arg, reachable, false, false, none, false, false, true)
+        throw CheckError(CheckPhase.Type, closure.span, "retain predicate must be a closure")
+    }
+    let inputs = node(parsed, child(parsed, closure, 0u32))
+    if inputs.children.end - inputs.children.begin != 1u32 { throw unsupported(inputs.span) }
+    let p0 = node(parsed, child(parsed, inputs, 0u32))
+    if p0.children.begin == p0.children.end { throw unsupported(p0.span) }
+    let elem_vt = match elem_pt {
+        Pointee.Scalar(s) => ValueType.Concrete(s),
+        Pointee.Product(p) => if is_mut { ValueType.Product(p) } else { ValueType.ReadProduct(p) },
+        Pointee.Enumeration(e) => ValueType.Enumeration(e),
+        _ => throw unsupported(closure.span)
+    }
+    let closure_body = child(parsed, closure, 2u32)
+    let mark = body.shadows.len()
+    let slot_a = body.local_count
+    body.local_count += 1usize
+    let id0 = try name(bytes, parsed, node(parsed, child(parsed, p0, 0u32)))
+    body.bind_local(take id0, super.super.Local(present(elem_vt), Binding.Local(slot_a), is_mut))
+    let exp_bool = ValueType.Concrete(Scalar.Bool)
+    let res_b = try expression(context, mut body, closure_body, reachable, false, false, present(exp_bool))
+    try require_type(mut body, res_b, exp_bool, node(parsed, closure_body).span)
+    body.restore_scope(mark)
+    let res = present(ValueType.Concrete(Scalar.Unit))
+    body.record(id, Fact(res, present(Binding.RetainCollection(closure_body, slot_a, Pointee.Product(product), is_mut, is_deque)), none))
+    res
+}
+
+fn check_resize_with_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
+    callee_span: Span, n_arg: NodeId, closure_arg: NodeId, elem_pt: Pointee, product: ProductId,
+    reachable: bool): ValueType? throws CheckError {
+    let parsed = read context.source.syntax
+    let n_val = try expression(context, mut body, n_arg, reachable, false, false, present(ValueType.Concrete(Scalar.Usize)))
+    try require_type(mut body, n_val, ValueType.Concrete(Scalar.Usize), node(parsed, n_arg).span)
+    let closure = node(parsed, ungroup(parsed, closure_arg))
+    if !closure.kind.is(NodeKind.Closure) || closure.children.end - closure.children.begin != 3u32 {
+        let _ = try expression(context, mut body, closure_arg, reachable, false, false, none, false, false, true)
+        throw CheckError(CheckPhase.Type, closure.span, "resize_with generator must be a closure")
+    }
+    let inputs = node(parsed, child(parsed, closure, 0u32))
+    if inputs.children.begin != inputs.children.end { throw unsupported(inputs.span) }
+    let present(push_decl) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, b"push".to_vec())) else {
+        body.product_demand = present(ProductDemand.GenericMethod(product, b"push".to_vec(), callee_span))
+        throw unsupported(callee_span)
+    }
+    let present(push_idx) = context.declarations[push_decl.module_index].definition_ids[push_decl.index] else {
+        body.product_demand = present(ProductDemand.GenericMethod(product, b"push".to_vec(), callee_span))
+        throw unsupported(callee_span)
+    }
+    let push_fn = FunctionId(push_decl.module_index, push_idx)
+    let elem_vt = ValueType.from_data(elem_pt.value_type())
+    let closure_body = child(parsed, closure, 2u32)
+    let res_v = try expression(context, mut body, closure_body, reachable, false, false, present(elem_vt))
+    try require_type(mut body, res_v, elem_vt, node(parsed, closure_body).span)
+    let res = present(ValueType.Concrete(Scalar.Unit))
+    body.record(id, Fact(res, present(Binding.ResizeWith(n_arg, closure_body, product, elem_pt, push_fn)), none))
+    res
+}
+
 fn check_partition_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
     arguments: SyntaxNode, element: SliceElement, list: ProductId?, reachable: bool): ReceiverCall throws CheckError {
     let parsed = read context.source.syntax
@@ -607,6 +673,9 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
     let spelling = read bytes[member.span.begin as usize..member.span.end as usize]
+    if spelling == b"drop" && arguments.children.begin == arguments.children.end {
+        throw CheckError(CheckPhase.Ownership, callee.span, "cannot invoke a destructor directly")
+    }
     if spelling == b"partition_point",
         let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
         !application.arguments.is_empty(), let TypeIdentity.Named(pointee) = application.arguments[0usize],
@@ -639,6 +708,44 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         let sort_res = try check_sort_call(context, mut body, id, child(parsed, arguments, 0u32), present(pointee), present(product), spelling == b"sort_by_key", reachable)
         body.exclusive_loans.release_to(mark)
         return ReceiverCall.Checked(sort_res)
+    }
+    if (spelling == b"retain" || spelling == b"retain_mut") && arguments.children.end - arguments.children.begin == 1u32,
+        let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
+        !application.arguments.is_empty(), let TypeIdentity.Named(pointee) = application.arguments[0usize],
+        let present(alloc_root) = context.libraries.get(b"alloc".to_vec()),
+        let present(vec_mod) = declared_module(context.sources, *alloc_root, b"vec".to_vec()),
+        let present(deq_mod) = declared_module(context.sources, *alloc_root, b"vec_deque".to_vec()),
+        (vec_mod.index == application.origin.module_index &&
+            context.declarations[vec_mod.index].products[application.origin.index].name.as_slice() == b"List") ||
+        (deq_mod.index == application.origin.module_index &&
+            context.declarations[deq_mod.index].products[application.origin.index].name.as_slice() == b"Deque") {
+        let is_deque = deq_mod.index == application.origin.module_index
+        if let present(place) = placed.as_view() {
+            try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Exclusive)
+        } else {
+            let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
+        }
+        let ret_res = try check_retain_call(context, mut body, id, child(parsed, arguments, 0u32), pointee, product,
+            spelling == b"retain_mut", is_deque, reachable)
+        body.exclusive_loans.release_to(mark)
+        return ReceiverCall.Checked(ret_res)
+    }
+    if spelling == b"resize_with" && arguments.children.end - arguments.children.begin == 2u32,
+        let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
+        !application.arguments.is_empty(), let TypeIdentity.Named(pointee) = application.arguments[0usize],
+        let present(alloc_root) = context.libraries.get(b"alloc".to_vec()),
+        let present(vec_mod) = declared_module(context.sources, *alloc_root, b"vec".to_vec()),
+        vec_mod.index == application.origin.module_index,
+        context.declarations[vec_mod.index].products[application.origin.index].name.as_slice() == b"List" {
+        if let present(place) = placed.as_view() {
+            try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Exclusive)
+        } else {
+            let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
+        }
+        let rw_res = try check_resize_with_call(context, mut body, id, callee.span,
+            child(parsed, arguments, 0u32), child(parsed, arguments, 1u32), pointee, product, reachable)
+        body.exclusive_loans.release_to(mark)
+        return ReceiverCall.Checked(rw_res)
     }
     if spelling == b"as_mut_slice" && arguments.children.begin == arguments.children.end,
         let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
@@ -849,6 +956,17 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             body.record(id, Fact(value, none, none))
             return ReceiverCall.Checked(value)
         }
+        if spelling == b"drop" && context.declarations[product.module_index].products[product.index].destructor.is_present() {
+            throw CheckError(CheckPhase.Ownership, callee.span, "cannot invoke a destructor directly")
+        }
+        if arguments.children.begin == arguments.children.end &&
+            ref_cell_payload(context.declarations, context.layouts, product).is_present() {
+            if spelling == b"try_borrow_unguarded" {
+                try super.super.require_call_safety(true, body.unsafe_context, callee.span)
+            } else if spelling == b"get_mut", let present(place) = placed.as_view(), !place.target.writable {
+                throw CheckError(CheckPhase.Ownership, callee.span, "mut view requires a mutable place")
+            }
+        }
         if (spelling == b"borrow_mut" || spelling == b"borrow" || spelling == b"try_borrow_mut" || spelling == b"try_borrow") &&
             arguments.children.begin == arguments.children.end,
             let present(pt) = ref_cell_payload(context.declarations, context.layouts, product),
@@ -878,6 +996,49 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                     body.record(id, Fact(res, present(Binding.Ext(15u8, 4u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
                     return ReceiverCall.Checked(res)
                 }
+            }
+        }
+        if (spelling == b"get" && arguments.children.begin == arguments.children.end ||
+            (spelling == b"set" || spelling == b"replace") && arguments.children.end - arguments.children.begin == 1u32),
+            let present(app) = context.declarations[product.module_index].products[product.index].application.as_view(),
+            !app.arguments.is_empty(),
+            let present(core_root) = context.libraries.get(b"core".to_vec()),
+            let present(cell_mod) = declared_module(context.sources, *core_root, b"cell".to_vec()),
+            app.origin.module_index == cell_mod.index,
+            context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"Cell" {
+            let elem_vt_opt: ValueType? = match app.arguments[0usize] {
+                TypeIdentity.Named(Pointee.Scalar(s)) => present(ValueType.Concrete(s)),
+                TypeIdentity.Named(Pointee.Product(p)) =>
+                    if spelling != b"get" || context.declarations[p.module_index].products[p.index].copyable {
+                        present(ValueType.Product(p))
+                    } else { none },
+                TypeIdentity.Named(Pointee.Enumeration(e)) =>
+                    if spelling != b"get" || context.declarations[e.module_index].enumerations[e.index].copyable {
+                        present(ValueType.Enumeration(e))
+                    } else { none },
+                TypeIdentity.Optional(p) =>
+                    present(ValueType.Optional(try copy_payload_from_pointee(p, callee.span))),
+                TypeIdentity.Pointer(acc, p) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, p))),
+                _ => none
+            }
+            if let present(elem_vt) = elem_vt_opt {
+                if let present(place) = placed.as_view() {
+                    try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared)
+                    body.exclusive_loans.release_to(mark)
+                } else {
+                    let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
+                }
+                if spelling == b"get" {
+                    body.record(id, Fact(present(elem_vt), present(Binding.Ext(15u8, 7u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+                    return ReceiverCall.Checked(present(elem_vt))
+                }
+                let val_arg = child(parsed, arguments, 0u32)
+                let av = try consuming_operand(context, mut body, val_arg, reachable, present(elem_vt))
+                try require_type(mut body, av, elem_vt, node(parsed, val_arg).span)
+                let flag = if spelling == b"set" { 8u8 } else { 9u8 }
+                let res = if spelling == b"set" { present(ValueType.Concrete(Scalar.Unit)) } else { present(elem_vt) }
+                body.record(id, Fact(res, present(Binding.Ext(15u8, flag, receiver_id, val_arg, NodeId(0u32))), none))
+                return ReceiverCall.Checked(res)
             }
         }
         if (spelling == b"borrow_mut" || spelling == b"borrow" || spelling == b"try_borrow_mut" || spelling == b"try_borrow" ||

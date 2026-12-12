@@ -1286,7 +1286,7 @@ internal fn scalar_expression<region r>(read context: super.super.Context<region
     var visiting = List<bool>()
     visiting.resize(context.constants.len(), false)
     for _ in 0usize..context.constants.len() {
-        bodies.push(BodyFacts(0usize, List<super.super.Expression?>(), alloc.hash_map.Map<u32, super.super.MutArgument>(),
+        bodies.push(BodyFacts(List<super.super.ClosureCapture>(), 0usize, List<super.super.Expression?>(), alloc.hash_map.Map<u32, super.super.MutArgument>(),
             Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
         values.push(none)
         cache.push(none)

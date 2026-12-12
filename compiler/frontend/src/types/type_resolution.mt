@@ -672,10 +672,16 @@ fn callable_signature(read sources: List<SourceModule>, read declarations: List<
                     _ => { return none }
                 }
             } else if mode == b"mut" {
-                let Pointee.Product(id) = try product_pointee(sources, declarations, mounts, libraries, owner, none, annotation) else { return none }
-                let header = read declarations[id.module_index].products[id.index]
-                if header.c_layout { return none }
-                DataType.ProductPlace(id)
+                let pt = try product_pointee(sources, declarations, mounts, libraries, owner, none, annotation)
+                match pt {
+                    Pointee.Product(id) => {
+                        let header = read declarations[id.module_index].products[id.index]
+                        if header.c_layout { return none }
+                        DataType.ProductPlace(id)
+                    },
+                    Pointee.Scalar(scalar) => DataType.ScalarPlace(scalar),
+                    _ => { return none }
+                }
             } else { return none }
         } else if annotation.kind.is(NodeKind.TypePointer) {
             let FieldType.ThinPointer(access, pointee) =
@@ -719,6 +725,7 @@ fn append_callable_key(mut key: List<usize>, value: DataType): Unit {
         },
         DataType.BorrowedText => key.push(2usize),
         DataType.ProductPlace(id) => { key.push(3usize); key.push(id.module_index); key.push(id.index) },
+        DataType.ScalarPlace(scalar) => { key.push(11usize); key.push(scalar as usize) },
         DataType.ReadProductPlace(id) => { key.push(9usize); key.push(id.module_index); key.push(id.index) },
         DataType.ReadByteProduct(id) => { key.push(10usize); key.push(id.module_index); key.push(id.index) },
         DataType.Product(id) => { key.push(4usize); key.push(id.module_index); key.push(id.index) },

@@ -197,10 +197,17 @@ fn report_package_error(read error: PackageError): i32 throws io.Error {
     1
 }
 
+fn captured_format(phase: CheckPhase): bool {
+    match phase {
+        CheckPhase.CapturedFormat => true,
+        _ => false
+    }
+}
+
 fn check_phase_name(phase: CheckPhase): read Text from static {
     match phase {
         CheckPhase.Feature => "feature", CheckPhase.Lex => "lex", CheckPhase.Name => "name",
-        CheckPhase.Type => "type", CheckPhase.Signature => "signature", CheckPhase.Attribute => "attribute",
+        CheckPhase.Type | CheckPhase.CapturedFormat => "type", CheckPhase.Signature => "signature", CheckPhase.Attribute => "attribute",
         CheckPhase.Macro => "macro", CheckPhase.Effects => "effects",
         CheckPhase.Region => "region",
         CheckPhase.Constant => "constant", CheckPhase.Parse => "parse", CheckPhase.Limit => "limit",
@@ -217,6 +224,10 @@ fn report_check_error(read source: path.PathInput, read bytes: [u8], error: Chec
     let display = match read canonical {
         success(resolved) => resolved.as_path(),
         failure(_) => source.as_path()
+    }
+    if captured_format(error.phase) {
+        try write_mapped_issue(mut out, display, bytes, line_starts(bytes), origins, error.span.begin as usize,
+            phase, "a closure cannot capture a 'format' parameter")
     }
     let message = if detail.is_empty() { error.message } else { read detail }
     try write_mapped_issue(mut out, display, bytes, line_starts(bytes), origins, error.span.begin as usize, phase, message)

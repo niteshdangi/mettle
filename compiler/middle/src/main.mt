@@ -119,6 +119,7 @@ type PendingBlock {
 
 copy enum LocalEvent { Read(usize, Span), Move(usize), Initialize(usize) }
 copy enum Work {
+    ClosureParameter(usize, Span),
     Evaluate(NodeId), Binary(NodeId), Negate(Span), Complement(Span), Cast(NodeId), Call(NodeId, usize), Chain(NodeId, u32),
     CallWithArrays(NodeId, bool), StackSlice(NodeId, NodeId), FormatRecipe(NodeId), ByteArrayView(u32, bool, ProductId?, Span),
     ByteSliceReborrow(u32, usize, bool, ProductId?, Span),
@@ -134,6 +135,10 @@ copy enum Work {
     PartitionPoint(NodeId, usize, ProductId?, Span), PartitionStep(usize, usize, usize, usize, Span),
     SortSlice(NodeId, usize, Pointee, bool, bool, Span), SortKeyFirst(NodeId, usize, Pointee, usize, usize, usize, usize, Span),
     SortFinishCompare(Pointee, bool, usize, usize, usize, usize, Span),
+    RetainCollection(NodeId, usize, Pointee, bool, bool, Span),
+    RetainStep(Pointee, bool, usize, usize, usize, Span),
+    ResizeWith(NodeId, ProductId, Pointee, FunctionId, Span),
+    ResizeGrowStep(ProductId, FunctionId, usize, usize, usize, Span),
     StaticArrayIndex(NodeId, usize), StaticArrayView(usize, Span), ArrayLiteral(NodeId), ArrayIndex(NodeId, bool), Return(Span), LeaveScope(usize, Span), LeaveScopeKeep(usize),
     SliceRange(bool, bool, bool, bool, Span),
     BytePointer(NodeId),
@@ -1347,6 +1352,10 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 let ty = if let present(id) = descriptor { DataType.ExclusiveByteDescriptor(id, backing) } else { backing.byte_view(writable) }
                 builder.emit_value(Operation.ByteSliceReborrow(site, source.slot, writable, descriptor), ty, at)
             },
+            Work.ClosureParameter(slot, at) => {
+                let input = try builder.pop_value(at)
+                try builder.bind(expressions, slot, input, at)
+            },
             Work.Unit(at) => builder.emit(Operation.Unit, Scalar.Unit, at),
             Work.Boolean(value, at) => builder.emit(Operation.Boolean(value), Scalar.Bool, at),
             Work.Discard(at) => {
@@ -1542,6 +1551,8 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
             Work.PartitionPoint(_, _, _, _) | Work.PartitionStep(_, _, _, _, _) =>
                 try control_flow.lower_partition(mut builder, checked, task),
             Work.SortSlice(_, _, _, _, _, _) | Work.SortKeyFirst(_, _, _, _, _, _, _, _) | Work.SortFinishCompare(_, _, _, _, _, _, _) =>
+                try control_flow.lower_partition(mut builder, checked, task),
+            Work.RetainCollection(_, _, _, _, _, _) | Work.RetainStep(_, _, _, _, _, _) | Work.ResizeWith(_, _, _, _, _) | Work.ResizeGrowStep(_, _, _, _, _, _) =>
                 try control_flow.lower_partition(mut builder, checked, task),
             Work.StaticArrayIndex(_, _) | Work.StaticArrayView(_, _) =>
                 try lower_place_work(mut builder, task, source, parsed, expressions, checked, signature, arrays),

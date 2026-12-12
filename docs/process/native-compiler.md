@@ -161,8 +161,14 @@ to functions returning `Never` also terminate a CFG path without a value.
 Native generic functions can specialize a `fn(): T` bound to a safe named
 function or an explicitly result-typed, capture-free literal. The exact target
 is part of the specialization and lowers to a typed direct call, including for
-owned results. This does not introduce a closure environment or indirect
-calling convention.
+owned results. Local closure literals can capture borrowed places and take
+ownership of local values. Direct calls to these closures use the enclosing
+frame and bind the arguments for each invocation. Capture-free scalar closures
+can also use a matching thin function pointer signature. Capturing closures
+cannot coerce to thin pointers. Local closures can also be wrapped with `alloc.boxed.new`,
+and `List`/`Deque` support `retain`, `retain_mut`, and `List.resize_with` with
+capturing closures. General escaping environments, closure-valued
+generic fields and iterator adapter callbacks remain unsupported.
 Native checking supports same-module static scalar interface methods and
 read receiver methods on scalars and eligible Copy products with scalar inputs
 and results. Concrete scalar read methods can also borrow scalar arguments,
@@ -315,7 +321,22 @@ compiler registers its destructor once it has a concrete layout. A direct
 result or typed success transfers cleanup to the
 caller; failure does not initialize the success root. A `take` parameter may
 use the same unary application form and receives cleanup for the exact
-concrete owner. General constructor inference remains unsupported.
+concrete owner.
+
+A generated constructor can infer a single type parameter from a direct
+first field such as `Box(42)`, or multiple type parameters from direct
+field, pointer, and optional annotations. A matching expected product supplies
+its concrete arguments. Products with all-default parameters can resolve
+their default application before looking up an initializer or a method, and
+single-argument `String(text)` routes to `alloc.string.from_text`. Direct
+destructor calls (`value.drop()`) are rejected as ownership errors.
+
+A type-qualified call can supply an instance method's receiver as its
+first argument. This uses ordinary argument access rules, so a qualified
+mutable call takes its exclusive loan before checking later arguments.
+Product aliases and `Self` in inherent product methods resolve to the same
+nominal owner. Support for individual library methods still depends on
+their signatures, bodies and required intrinsics.
 
 Native `core.cell.RefCell<T>` construction for supported sized payloads
 uses a compiler-interned, non-Copy product with a private `isize` counter

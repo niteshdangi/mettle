@@ -103,6 +103,11 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
         builder.emit(Operation.Unit, Scalar.Unit, span)
         return
     }
+    if let present(Binding.NumericCast(operand)) = fact.binding {
+        builder.work.push(Work.Cast(id))
+        builder.work.push(Work.Evaluate(operand))
+        return
+    }
     if let present(Binding.BlackBox(operand)) = fact.binding {
         builder.work.push(Work.BlackBox(id))
         builder.work.push(Work.Evaluate(operand))
@@ -754,7 +759,78 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                 builder.work.push(Work.Evaluate(parsed.children[position as usize]))
             }
         },
+        NodeKind.Closure => {
+            for entry in expressions.captures.as_slice() {
+                if entry.closure.index != id.index { continue }
+                let source_slot = if entry.parameter { signature.local_count + entry.source } else { entry.source }
+                let value = if entry.owned {
+                    let consumed = try builder.consume_local(source_slot, span)
+                    let moved = try builder.take_value(consumed, span)
+                    if consumed.root.is_present() {
+                        let ty = moved.value_type
+                        builder.values.push(moved)
+                        try builder.protect(ty, span)
+                        try builder.pop_value(span)
+                    } else { moved }
+                } else if entry.parameter {
+                    let input = try parameter_value(mut builder, expressions, signature, entry.source, span)
+                    try builder.load(input, span)
+                } else {
+                    let pos = try builder.local_position(source_slot, span)
+                    try builder.load(builder.locals[pos].value, span)
+                }
+                try builder.bind(expressions, entry.slot, value, span)
+            }
+            builder.emit(Operation.Unit, Scalar.Unit, span)
+        },
         NodeKind.Call => {
+            if let present(Binding.Closure(_, _, _)) = fact.binding {
+                let args = parsed.nodes[child(parsed, item, 1usize).index as usize]
+                builder.work.push(Work.Evaluate(child(parsed, args, 0usize)))
+                return
+            }
+            if let present(Binding.RetainCollection(body_expr, slot_a, target_pt, is_mut, is_deque)) = fact.binding {
+                let callee = parsed.nodes[child(parsed, item, 0usize).index as usize]
+                let recv = child(parsed, callee, 0usize)
+                builder.work.push(Work.RetainCollection(body_expr, slot_a, target_pt, is_mut, is_deque, span))
+                if let present(borrowed) = expressions.mutable_argument(recv) {
+                    builder.work.push(Work.Borrow(borrowed, parsed.nodes[recv.index as usize].span, true))
+                } else {
+                    builder.work.push(Work.Evaluate(recv))
+                }
+                return
+            }
+            if let present(Binding.ResizeWith(n_arg, body_expr, prod, elem_pt, push_fn)) = fact.binding {
+                let callee = parsed.nodes[child(parsed, item, 0usize).index as usize]
+                let recv = child(parsed, callee, 0usize)
+                builder.work.push(Work.ResizeWith(body_expr, prod, elem_pt, FunctionId(push_fn.module_index, push_fn.index), span))
+                builder.work.push(Work.Evaluate(n_arg))
+                if let present(borrowed) = expressions.mutable_argument(recv) {
+                    builder.work.push(Work.Borrow(borrowed, parsed.nodes[recv.index as usize].span, true))
+                } else {
+                    builder.work.push(Work.Evaluate(recv))
+                }
+                return
+            }
+            if let present(Binding.ClosureCall(closure)) = fact.binding {
+                let syntax = parsed.nodes[closure.index as usize]
+                let offset = parsed.nodes[child(parsed, syntax, 0usize).index as usize].kind.is(NodeKind.Modifier) as usize
+                let parameters = parsed.nodes[child(parsed, syntax, offset).index as usize]
+                let args = parsed.nodes[child(parsed, item, 1usize).index as usize]
+                builder.work.push(Work.LeaveScope(builder.locals.len(), span))
+                builder.work.push(Work.Evaluate(parsed.children[(syntax.children.end - 1u32) as usize]))
+                var pos = (parameters.children.end - parameters.children.begin) as usize
+                while pos != 0usize {
+                    pos -= 1usize
+                    let param = child(parsed, parameters, pos)
+                    let present(Binding.Local(slot)) = expressions.expression(param).or_panic().binding else {
+                        throw LoweringError.Inconsistent(span)
+                    }
+                    builder.work.push(Work.ClosureParameter(slot, span))
+                    builder.work.push(Work.Evaluate(child(parsed, args, pos)))
+                }
+                return
+            }
             if let present(Binding.ByteWindows(base, width)) = fact.binding {
                 if let present(wf) = expressions.expression(width), let present(0u128) = wf.integer {
                     builder.emit_value(Operation.StaticView(b"window size must be nonzero".to_vec(), true), DataType.StaticText, span)

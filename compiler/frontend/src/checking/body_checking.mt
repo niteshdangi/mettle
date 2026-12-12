@@ -955,7 +955,7 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
     }
     let begin = first.index as usize
     let count = root.index as usize - begin + 1usize
-    var body = Body(begin, List<Fact?>(), IntegerTypes(List<IntegerType>()), List<Literal>(), List<NodeId>(),
+    var body = Body(List<super.super.ClosureCapture>(), false, begin, List<Fact?>(), IntegerTypes(List<IntegerType>()), List<Literal>(), List<NodeId>(),
         List<(Span, ValueType)>(), List<Specialization>(), none, none,
         none, Map<usize, usize>(),
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
@@ -995,7 +995,7 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
     }
     let begin = first.index as usize
     let count = root.index as usize - begin + 1usize
-    var body = Body(begin, List<Fact?>(), IntegerTypes(List<IntegerType>()), List<Literal>(), List<NodeId>(),
+    var body = Body(List<super.super.ClosureCapture>(), false, begin, List<Fact?>(), IntegerTypes(List<IntegerType>()), List<Literal>(), List<NodeId>(),
         List<(Span, ValueType)>(), List<Specialization>(), none, none,
         cell_return_match, Map<usize, usize>(),
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
@@ -1085,6 +1085,7 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
                         (none, none, present(DataType.ProductPlace(id)), none, none)
                     } else { (none, present(id), none, none, none) }
                 },
+                present(ValueType.Closure(_)) => (present(Scalar.Unit), none, none, none, none),
                 present(ValueType.Array(array)) => (none, none, present(DataType.Array(array)), none, none),
                 present(ValueType.RegionProduct(id, backing)) => (none, none, present(DataType.RegionProduct(id, backing)), none, none),
                 present(ValueType.ReadProduct(id)) => (none, none, present(DataType.ReadProductPlace(id)), none, none),
@@ -1160,7 +1161,7 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
         let bits = if negative && magnitude != 0u128 { scalar.integer_mask() - magnitude + 1u128 } else { magnitude }
         expressions[index] = present(Expression(present(scalar), fact.binding, present(bits), none, none, none, none, none, none, none))
     }
-    CheckedDefinition.Body(BodyFacts(begin, take expressions, take body.mutable_arguments, take body.addressed_locals, take body.addressed_parameters,
+    CheckedDefinition.Body(BodyFacts(take body.captures, begin, take expressions, take body.mutable_arguments, take body.addressed_locals, take body.addressed_parameters,
         take body.taken_places),
         locals, take body.specializations)
 }

@@ -132,6 +132,12 @@ pub parent fn schedule_ptr_intrinsic(mut builder: Builder, read parsed: Parsed, 
         builder.work.push(Work.PtrIntrinsic(id))
         return true
     }
+    if k == 15u8 && (flags == 7u8 || flags == 8u8 || flags == 9u8) {
+        builder.work.push(Work.PtrIntrinsic(id))
+        if flags == 8u8 || flags == 9u8 { builder.work.push(Work.Evaluate(b)) }
+        builder.work.push(Work.Evaluate(a))
+        return true
+    }
     if k == 15u8 && flags == 6u8 {
         builder.work.push(Work.PtrIntrinsic(id))
         var target_a = a
@@ -3741,6 +3747,39 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
         return
     }
     if k == 15u8 {
+        if flags == 7u8 || flags == 8u8 || flags == 9u8 {
+            let new_val = if flags == 8u8 || flags == 9u8 { present(try builder.pop_value(span)) } else { none }
+            let recv = try builder.pop_value(span)
+            let place = try builder.read_value(recv, span, flags != 7u8)
+            let DataType.Product(cell_prod) | DataType.ProductPlace(cell_prod) | DataType.ReadProductPlace(cell_prod) = place.value_type else {
+                throw LoweringError.Inconsistent(span)
+            }
+            let val_ty = try field_data_type(checked[cell_prod.module_index].products[cell_prod.index].fields[0usize].field_type, span)
+            if flags == 7u8 {
+                builder.emit_value(Operation.LoadField(cell_prod, 0usize, place.slot), val_ty, span)
+            } else {
+                var old_val: Value? = none
+                if flags == 9u8 || owns_value(checked, val_ty) {
+                    builder.emit_value(Operation.LoadField(cell_prod, 0usize, place.slot), val_ty, span)
+                    if owns_value(checked, val_ty) { try builder.protect(val_ty, span) }
+                    old_val = present(try builder.pop_value(span))
+                }
+                let nv = new_val.or_panic()
+                let raw_new = if nv.root.is_present() { try builder.take_value(nv, span) } else { nv }
+                let place_ty = val_ty.as_place().or_panic()
+                builder.emit_value(Operation.ProjectStorage(cell_prod, 0usize, place.slot), place_ty, span)
+                let fpl = try builder.pop_value(span)
+                builder.emit(Operation.StoreStorage(fpl.slot, raw_new.slot), Scalar.Unit, span)
+                if flags == 9u8 {
+                    let _ = try builder.pop_value(span)
+                    builder.values.push(old_val.or_panic())
+                } else if let present(dead) = old_val {
+                    builder.drop_value(dead, span)
+                }
+            }
+            if recv.root.is_present() { builder.drop_value(recv, span) }
+            return
+        }
         if flags == 6u8 {
             let present(val_ty) = value_type(fact) else { throw LoweringError.Inconsistent(span) }
             var target_a = a
