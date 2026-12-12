@@ -143,6 +143,59 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
         }
         return
     }
+    if k == 42u8 {
+        let DataType.Scalar(src_sc) = slot_data_type(program, function, block, op.a) else { throw EmitError.InvalidIr(span) }
+        let res_ty = op.decode_type()
+        let DataType.Optional(mettle_types.CopyPayload.Scalar(dst_sc)) = res_ty else { throw EmitError.InvalidIr(span) }
+        let src_w = src_sc.integer_width()
+        let dst_w = dst_sc.integer_width()
+        let ext_w = if src_w > dst_w { src_w + 1u32 } else { dst_w + 1u32 }
+        let src_ty = llvm_type(src_sc)
+        let dst_ty = llvm_type(dst_sc)
+        let ext_op = if src_sc.is_signed() { "sext" } else { "zext" }
+        append_format(mut out, f"  %cc.ext.{index} = {ext_op} {src_ty} ")
+        append_value(mut out, value_at(block, block_id, base, op.a))
+        append_format(mut out, f" to i{ext_w}\n")
+        if dst_sc.is_signed() {
+            if dst_w == 128u32 {
+                append_format(mut out, f"  %cc.lo.{index} = icmp sge i{ext_w} %cc.ext.{index}, -170141183460469231731687303715884105728\n")
+                append_format(mut out, f"  %cc.hi.{index} = icmp sle i{ext_w} %cc.ext.{index}, 170141183460469231731687303715884105727\n")
+            } else {
+                let half = 1u128 << (dst_w - 1u32)
+                let hi = half - 1u128
+                append_format(mut out, f"  %cc.lo.{index} = icmp sge i{ext_w} %cc.ext.{index}, -{half}\n")
+                append_format(mut out, f"  %cc.hi.{index} = icmp sle i{ext_w} %cc.ext.{index}, {hi}\n")
+            }
+        } else {
+            append_format(mut out, f"  %cc.lo.{index} = icmp sge i{ext_w} %cc.ext.{index}, 0\n")
+            if dst_w == 128u32 {
+                append_format(mut out, f"  %cc.hi.{index} = icmp sle i{ext_w} %cc.ext.{index}, 340282366920938463463374607431768211455\n")
+            } else {
+                let hi = (1u128 << dst_w) - 1u128
+                append_format(mut out, f"  %cc.hi.{index} = icmp sle i{ext_w} %cc.ext.{index}, {hi}\n")
+            }
+        }
+        append_format(mut out, f"  %cc.ok.{index} = and i1 %cc.lo.{index}, %cc.hi.{index}\n")
+        if src_w > dst_w {
+            append_format(mut out, f"  %cc.cast.{index} = trunc {src_ty} ")
+            append_value(mut out, value_at(block, block_id, base, op.a))
+            append_format(mut out, f" to {dst_ty}\n")
+        } else if src_w < dst_w {
+            append_format(mut out, f"  %cc.cast.{index} = {ext_op} {src_ty} ")
+            append_value(mut out, value_at(block, block_id, base, op.a))
+            append_format(mut out, f" to {dst_ty}\n")
+        } else {
+            append_format(mut out, f"  %cc.cast.{index} = select i1 true, {dst_ty} ")
+            append_value(mut out, value_at(block, block_id, base, op.a))
+            append_format(mut out, f", {dst_ty} ")
+            append_value(mut out, value_at(block, block_id, base, op.a))
+            out.push('\n')
+        }
+        append_format(mut out, f"  %cc.tag.{index} = select i1 %cc.ok.{index}, i32 1, i32 0\n")
+        append_format(mut out, f"  %cc.p.{index} = insertvalue {{ i32, {dst_ty} }} zeroinitializer, i32 %cc.tag.{index}, 0\n")
+        append_format(mut out, f"  %v{index} = insertvalue {{ i32, {dst_ty} }} %cc.p.{index}, {dst_ty} %cc.cast.{index}, 1\n")
+        return
+    }
     if k == 7u8 {
         let elem_ty = op.decode_type()
         if !elem_ty.is_scalar(Scalar.Unit) {

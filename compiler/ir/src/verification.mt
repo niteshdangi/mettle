@@ -562,6 +562,15 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         try verify_ext_decoded_type(program, result, span)
         return result
     }
+    if k == 42u8 {
+        let res_ty = ext.decode_type()
+        try verify_ext_decoded_type(program, res_ty, span)
+        let DataType.Optional(CopyPayload.Scalar(dst_sc)) = res_ty else { throw InvalidIr(Violation.Operand, span) }
+        if ext.a >= values.len() || dst_sc.integer_width() == 0u32 { throw InvalidIr(Violation.Operand, span) }
+        let present(src_sc) = values[ext.a].scalar() else { throw InvalidIr(Violation.Operand, span) }
+        if src_sc.integer_width() == 0u32 { throw InvalidIr(Violation.Operand, span) }
+        return res_ty
+    }
     if k == 1u8 {
         if ext.a >= values.len() || !is_pointer_like(program, values[ext.a]) { throw InvalidIr(Violation.Operand, span) }
         return DataType.Scalar(Scalar.Usize)

@@ -201,6 +201,38 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
         body.record(id, Fact(result, present(method), none))
         return result
     }
+    if !body.required_constant && callee.kind.is(NodeKind.GenericApply) && path.kind.is(NodeKind.Field),
+        let member_node = node(parsed, child(parsed, path, 1u32)),
+        read bytes[member_node.span.begin as usize..member_node.span.end as usize] == b"checked_cast" {
+        if arguments.children.begin != arguments.children.end {
+            throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+        }
+        let type_args = node(parsed, child(parsed, callee, 1u32))
+        if type_args.children.end - type_args.children.begin != 1u32 {
+            throw CheckError(CheckPhase.Type, type_args.span, "generic argument count does not match its type parameters")
+        }
+        let recv_id = child(parsed, path, 0u32)
+        let input = try expression(context, mut body, recv_id, reachable)
+        let target_ann = try generic_type_argument(parsed, child(parsed, type_args, 0u32))
+        let target_pt = try product_pointee(context.sources, context.declarations, context.mounts,
+            context.libraries, context.owner.module_index, none, target_ann)
+        let Pointee.Scalar(dst_sc) = target_pt else {
+            throw CheckError(CheckPhase.Type, target_ann.span, "checked_cast requires an integer target type")
+        }
+        if dst_sc.integer_width() == 0u32 {
+            throw CheckError(CheckPhase.Type, target_ann.span, "checked_cast requires an integer target type")
+        }
+        if let present(val) = input {
+            let src_sc = body.integers.known(val).or(Scalar.I32)
+            if val.is_non_scalar() || src_sc.integer_width() == 0u32 {
+                throw CheckError(CheckPhase.Type, node(parsed, recv_id).span, "unresolved method for this receiver type")
+            }
+            try require_type(mut body, input, ValueType.Concrete(src_sc), node(parsed, recv_id).span)
+        }
+        let res = if input.is_present() { present(ValueType.Optional(mettle_types.CopyPayload.Scalar(dst_sc))) } else { none }
+        body.record(id, Fact(res, present(Binding.Ext(42u8, 0u8, recv_id, NodeId(0u32), NodeId(0u32))), none))
+        return res
+    }
     let mark = body.exclusive_loans.mark()
     var instance: FunctionId? = none
     var value_receiver = false

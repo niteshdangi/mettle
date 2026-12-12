@@ -4930,6 +4930,12 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
         builder.emit(Operation.Unit, Scalar.Unit, span)
         return
     }
+    if k == 42u8 {
+        let operand = try builder.pop_value(span)
+        let present(res_ty) = value_type(fact) else { throw LoweringError.Inconsistent(span) }
+        builder.emit_value(Operation.Ext(ExtOp.make(42u8, res_ty, operand.slot)), res_ty, span)
+        return
+    }
     throw LoweringError.Inconsistent(span)
 }
 
