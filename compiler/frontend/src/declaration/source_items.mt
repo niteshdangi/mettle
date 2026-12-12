@@ -23,6 +23,12 @@ pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<S
             if !attribute.kind.is(NodeKind.Attribute) { break }
             let identifier = node(parsed, child(parsed, attribute, 0))
             let spelling = read bytes[identifier.span.begin as usize..identifier.span.end as usize]
+            if !known_attribute(spelling) { throw CheckError(CheckPhase.Attribute, attribute.span, "unknown attribute") }
+            if spelling == b"fast_math" && (item.kind.is(NodeKind.Function) || item.kind.is(NodeKind.ModuleDeclaration)) {
+                try fast_math_attribute(bytes, parsed, attribute)
+                offset += 1u32
+                continue
+            }
             if spelling == b"derive" {
                 offset += 1u32
                 continue
@@ -47,6 +53,10 @@ pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<S
                 continue
             }
             if (item.kind.is(NodeKind.Product) || item.kind.is(NodeKind.Enumeration)) && spelling == b"layout" {
+                offset += 1u32
+                continue
+            }
+            if item.kind.is(NodeKind.Foreign) && (spelling == b"export_name" || spelling == b"link_name" || spelling == b"naked") {
                 offset += 1u32
                 continue
             }
@@ -75,6 +85,53 @@ pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<S
         }
     }
     items
+}
+
+// The attribute names the seed's expansion accepts (bootstrap/expansion/cfg.cpp knownAttribute).
+fn known_attribute(read spelling: [u8]): bool {
+    let name = read spelling[..]
+    name == b"cfg" || name == b"derive" || name == b"layout" || name == b"align" || name == b"packed" ||
+    name == b"export_name" || name == b"link_name" || name == b"link" || name == b"link_section" || name == b"used" ||
+    name == b"target_feature" || name == b"naked" || name == b"fast_math" || name == b"pinned" ||
+    name == b"nonexhaustive" || name == b"inline" || name == b"cold" || name == b"deprecated" || name == b"must_use" ||
+    name == b"track_caller" || name == b"test" || name == b"ignore" || name == b"should_panic" ||
+    name == b"global_allocator" || name == b"panic_handler" || name == b"no_std" || name == b"no_main" ||
+    name == b"doc" || name == b"allow" || name == b"warn" || name == b"deny" || name == b"forbid" ||
+    name == b"expect" || name == b"bench" || name == b"fallback"
+}
+
+// @fast_math(relaxation, ...), checked as the seed's floatingPolicy does. Relaxations only permit
+// the optimizer to change results, so code generated without them stays correct.
+fn fast_math_attribute(read bytes: [u8], read parsed: Parsed, attribute: SyntaxNode): Unit throws CheckError {
+    var tokens = List<Span>()
+    if attribute.children.end - attribute.children.begin == 2u32 {
+        let arguments = node(parsed, child(parsed, attribute, 1u32))
+        for index in (arguments.tokens.begin + 1u32)..(arguments.tokens.end - 1u32) {
+            let token = parsed.tokens[index as usize]
+            if token.kind.is(Kind.Space) || token.kind.is(Kind.Comment) || token.kind.is(Kind.Newline) { continue }
+            tokens.push(token.span)
+        }
+    }
+    if tokens.is_empty() || tokens.len() % 2usize == 0usize {
+        throw CheckError(CheckPhase.Attribute, attribute.span, "fast_math requires a comma-separated list of relaxations")
+    }
+    var seen = List<List<u8>>()
+    for position in 0usize..tokens.len() {
+        let span = tokens[position]
+        let text = read bytes[span.begin as usize..span.end as usize]
+        if position % 2usize == 1usize {
+            if text != b"," { throw CheckError(CheckPhase.Attribute, span, "expected ',' between floating relaxations") }
+            continue
+        }
+        for previous in seen.as_slice() {
+            if previous.as_slice() == text { throw CheckError(CheckPhase.Attribute, span, "duplicate floating relaxation") }
+        }
+        seen.push(text.to_vec())
+        if text != b"reassociate" && text != b"contract" && text != b"no_nans" && text != b"no_infinities" &&
+            text != b"no_signed_zeros" && text != b"reciprocal" && text != b"approximate_functions" {
+            throw CheckError(CheckPhase.Attribute, span, "unknown floating relaxation")
+        }
+    }
 }
 
 fn test_attribute_text(read bytes: [u8], read parsed: Parsed, attribute: SyntaxNode,

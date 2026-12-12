@@ -14,6 +14,124 @@ import super.super.generics.generic_bodies.generic_signature;
 import super.super.resolution.intrinsics.operator_span;
 import super.super.checking.body_checking.expression;
 
+// @export_name / @link_name, as the seed's machine_declarations.cpp checks them: one constant
+// text argument naming a valid symbol, link_name only on imports and export_name only on definitions.
+internal fn symbol_attribute(read bytes: [u8], read parsed: Parsed, item: SyntaxNode, end: u32,
+    foreign_declaration: bool): List<u8>? throws CheckError {
+    var symbol: List<u8>? = none
+    var seen_export = false
+    var seen_link = false
+    for index in 0u32..end {
+        let attribute = node(parsed, child(parsed, item, index))
+        if !attribute.kind.is(NodeKind.Attribute) { break }
+        let identifier = node(parsed, child(parsed, attribute, 0u32))
+        let spelling = read bytes[identifier.span.begin as usize..identifier.span.end as usize]
+        let link = spelling == b"link_name"
+        if !link && spelling != b"export_name" { continue }
+        if (link && seen_link) || (!link && seen_export) {
+            throw CheckError(CheckPhase.Attribute, attribute.span,
+                if link { "duplicate singleton attribute 'link_name'" } else { "duplicate singleton attribute 'export_name'" })
+        }
+        if link { seen_link = true } else { seen_export = true }
+        var text: Span? = none
+        var valid = attribute.children.end - attribute.children.begin == 2u32
+        if valid {
+            let arguments = node(parsed, child(parsed, attribute, 1u32))
+            for token_index in arguments.tokens.begin + 1u32..arguments.tokens.end - 1u32 {
+                let token = parsed.tokens[token_index as usize]
+                if token.kind.is(Kind.Space) || token.kind.is(Kind.Comment) || token.kind.is(Kind.Newline) { continue }
+                if text.is_present() || !token.kind.is(Kind.Text) || token.span.end - token.span.begin < 2u32 { valid = false }
+                text = present(token.span)
+            }
+        }
+        let present(span) = text else {
+            throw CheckError(CheckPhase.Attribute, attribute.span, "symbol attributes require one constant text argument")
+        }
+        if !valid { throw CheckError(CheckPhase.Attribute, attribute.span, "symbol attributes require one constant text argument") }
+        let name = bytes[span.begin as usize + 1usize..span.end as usize - 1usize].to_vec()
+        var bad = name.is_empty()
+        for position in 0usize..name.len() { if name[position] == 92u8 || name[position] == 0u8 { bad = true } }
+        if bad { throw CheckError(CheckPhase.Attribute, attribute.span, "invalid external symbol name") }
+        if link != foreign_declaration {
+            throw CheckError(CheckPhase.Attribute, attribute.span, "link_name is for imports; export_name is for definitions")
+        }
+        symbol = present(take name)
+    }
+    symbol
+}
+
+fn naked_attribute(read bytes: [u8], read parsed: Parsed, item: SyntaxNode, end: u32): SyntaxNode? {
+    for index in 0u32..end {
+        let attribute = node(parsed, child(parsed, item, index))
+        if !attribute.kind.is(NodeKind.Attribute) { break }
+        let identifier = node(parsed, child(parsed, attribute, 0u32)).span
+        if read bytes[identifier.begin as usize..identifier.end as usize] == b"naked" { return present(attribute) }
+    }
+    none
+}
+
+// The span the seed reports for a function: from its `fn` keyword.
+internal fn function_keyword_span(read bytes: [u8], read parsed: Parsed, function: SyntaxNode): Span {
+    for index in function.tokens.begin..function.tokens.end {
+        let token = parsed.tokens[index as usize].span
+        if read bytes[token.begin as usize..token.end as usize] == b"fn" { return Span(function.span.source, token.begin, function.span.end) }
+    }
+    function.span
+}
+
+// @naked on a foreign-ABI definition, checked as the seed's target.cpp does. The native backend
+// cannot emit naked bodies yet, so a valid one is still reported as unsupported.
+fn check_naked(read bytes: [u8], read parsed: Parsed, attribute: SyntaxNode, abi: SyntaxNode, function: SyntaxNode,
+    unsafe_item: bool): Unit throws CheckError {
+    let abi_text = read bytes[abi.span.begin as usize..abi.span.end as usize]
+    if abi_text == b"\"C-unwind\"" {
+        throw CheckError(CheckPhase.Feature, attribute.span, "naked assembly has no supported unwind metadata form")
+    }
+    let marker = node(parsed, child(parsed, function, 0u32))
+    let unsafe_call = marker.kind.is(NodeKind.Modifier) &&
+        read bytes[marker.span.begin as usize..marker.span.end as usize] == b"unsafe"
+    let start = unsafe_call as u32
+    let count = function.children.end - function.children.begin
+    let generic = count > start + 1u32 && node(parsed, child(parsed, function, start + 1u32)).kind.is(NodeKind.GenericParameters)
+    if attribute.children.end - attribute.children.begin != 1u32 || !(unsafe_call || unsafe_item) || generic {
+        throw CheckError(CheckPhase.Attribute, attribute.span, "naked requires an unsafe non-generic physical ABI definition")
+    }
+    let formals = node(parsed, child(parsed, function, start + 1u32))
+    for index in formals.children.begin..formals.children.end {
+        let parameter = node(parsed, parsed.children[index as usize])
+        if parameter.kind.is(NodeKind.TypeVariadic) {
+            throw CheckError(CheckPhase.Attribute, attribute.span, "naked requires an unsafe non-generic physical ABI definition")
+        }
+        if parameter.children.end - parameter.children.begin > 2u32 {
+            throw CheckError(CheckPhase.Attribute, parameter.span, "naked entries cannot have defaults or parameter patterns")
+        }
+    }
+    var body = node(parsed, child(parsed, function, count - 1u32))
+    if body.kind.is(NodeKind.Block) && body.children.end - body.children.begin == 1u32 {
+        body = node(parsed, child(parsed, body, 0u32))
+    }
+    var assembly = false
+    if body.kind.is(NodeKind.MacroInvocation) && body.children.end > body.children.begin {
+        var head = node(parsed, child(parsed, body, 0u32))
+        if head.kind.is(NodeKind.Field) { head = node(parsed, child(parsed, head, 1u32)) }
+        assembly = read bytes[head.span.begin as usize..head.span.end as usize] == b"naked_asm"
+    }
+    if !assembly {
+        throw CheckError(CheckPhase.Attribute, function_keyword_span(bytes, parsed, function), "a naked function body must be exactly naked_asm")
+    }
+    throw unsupported(attribute.span)
+}
+
+// The seed rejects a second definition of one external symbol.
+fn conflicting_symbol(read headers: List<FunctionHeader>, read symbol: [u8], definition: bool): bool {
+    if !definition { return false }
+    for header in headers.as_slice() {
+        if let present(existing) = header.c_symbol.as_view(), existing.name.as_slice() == symbol,
+            header.body.index != header.declaration.index { return true }
+    }
+    false
+}
+
 internal fn function_attributes(read bytes: [u8], read parsed: Parsed, item: SyntaxNode, end: u32): (InlineHint, bool) throws CheckError {
     var hint: InlineHint? = none
     var tracking = false
@@ -528,6 +646,9 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
     if item.children.end - item.children.begin != offset + 2u32 { throw unsupported(item.span) }
     let abi = node(parsed, child(parsed, item, offset))
     let members = node(parsed, child(parsed, item, offset + 1u32))
+    if let present(attribute) = naked_attribute(bytes, parsed, item, declaration.offset) {
+        try check_naked(bytes, parsed, attribute, abi, members, unsafe_block)
+    }
     if !abi.kind.is(NodeKind.Text) || read bytes[abi.span.begin as usize..abi.span.end as usize] != b"\"C\"" {
         throw unsupported(item.span)
     }
@@ -547,7 +668,11 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
         if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported(members.span) }
         let (identifier, result, ids, locals) = try signature_syntax(bytes, parsed, members, start, extra)
         let name_span = node(parsed, child(parsed, members, start)).span
-        if !mettle_types.hosted_c_symbol(identifier.as_slice()) { throw unsupported(name_span) }
+        let symbol = (try symbol_attribute(bytes, parsed, item, declaration.offset, false)).or(identifier.as_slice().to_vec())
+        if !mettle_types.hosted_c_symbol(symbol.as_slice()) { throw unsupported(name_span) }
+        if conflicting_symbol(headers, symbol.as_slice(), true) {
+            throw CheckError(CheckPhase.Signature, function_keyword_span(bytes, parsed, members), "conflicting external symbol")
+        }
         for id in ids.as_slice() {
             let parameter = node(parsed, id)
             if parameter.operation.is_present() || parameter.children.end - parameter.children.begin != 2u32 {
@@ -570,7 +695,7 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
             throw CheckError(CheckPhase.Name, name_span, "duplicate function")
         }
         headers.push(FunctionHeader(declaration.id, body, result, take ids, visibility, hint, unsafe_block || unsafe_call,
-            false, present(CSymbol(take identifier, false)), none, none, none, region_binder, none, false))
+            false, present(CSymbol(take symbol, false)), none, none, none, region_binder, none, false))
         parameters.push(take locals)
         return
     }
@@ -581,17 +706,22 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
         let id = parsed.children[index as usize]
         let member = node(parsed, id)
         if !member.kind.is(NodeKind.Function) { throw unsupported(member.span) }
+        var lead = 0u32
         for position in 0u32..member.children.end - member.children.begin {
             let attribute = node(parsed, child(parsed, member, position))
             if !attribute.kind.is(NodeKind.Attribute) { break }
+            lead += 1u32
             let identifier = node(parsed, child(parsed, attribute, 0u32)).span
-            if read bytes[identifier.begin as usize..identifier.end as usize] == b"track_caller" {
+            let spelling = read bytes[identifier.begin as usize..identifier.end as usize]
+            if spelling == b"track_caller" {
                 throw tracking_requires_native(attribute.span)
             }
+            if spelling != b"link_name" && spelling != b"export_name" { throw unsupported(attribute.span) }
         }
-        let marker = node(parsed, child(parsed, member, 0u32))
+        let linked = try symbol_attribute(bytes, parsed, member, lead, true)
+        let marker = node(parsed, child(parsed, member, lead))
         let visibility = try item_visibility(bytes, parsed, marker, has_parent, member.span)
-        var start = marker.kind.is(NodeKind.Visibility) as u32
+        var start = lead + (marker.kind.is(NodeKind.Visibility) as u32)
         let modifier = node(parsed, child(parsed, member, start))
         let unsafe_call = modifier.kind.is(NodeKind.Modifier) &&
             read bytes[modifier.span.begin as usize..modifier.span.end as usize] == b"unsafe"
@@ -602,7 +732,8 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
             node(parsed, parsed.children[(formals.children.end - 1u32) as usize]).kind.is(NodeKind.TypeVariadic)
         let (identifier, result, ids, locals) = try signature_syntax(bytes, parsed, member, start, variadic: variadic)
         let name_span = node(parsed, child(parsed, member, start)).span
-        if !mettle_types.hosted_c_symbol(identifier.as_slice()) { throw unsupported(name_span) }
+        let symbol = linked.or(identifier.as_slice().to_vec())
+        if !mettle_types.hosted_c_symbol(symbol.as_slice()) { throw unsupported(name_span) }
         for id in ids.as_slice() {
             let parameter = node(parsed, id)
             if parameter.operation.is_present() || parameter_annotation(parsed, parameter) != 1u32 { throw unsupported(parameter.span) }
@@ -612,7 +743,7 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
             throw CheckError(CheckPhase.Name, name_span, "duplicate function")
         }
         headers.push(FunctionHeader(id, id, result, take ids, visibility, InlineHint.Default, unsafe_block || unsafe_call,
-            false, present(CSymbol(take identifier, variadic)), none, none, none, none, none, false))
+            false, present(CSymbol(take symbol, variadic)), none, none, none, none, none, false))
         parameters.push(take locals)
     }
 }
