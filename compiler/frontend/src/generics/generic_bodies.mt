@@ -1454,18 +1454,22 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
                     let arg = try generic_type_argument(parsed, parsed.children[offset as usize])
                     let arg_index = supplied_generics.len()
                     if let present(arg_slot) = try generic_parameter(bytes, parsed, arg, signature.names) {
-                        positional.push(arg_slot)
-                        supplied_generics.push(GenericType.Parameter(arg_slot))
+                        let pos_slot = arg_slot
+                        let sup_slot = arg_slot
+                        positional.push(pos_slot)
+                        supplied_generics.push(GenericType.Parameter(sup_slot))
                     } else {
                         let pt = try product_pointee(context.sources, context.declarations, context.mounts,
                             context.libraries, context.owner.module_index, none, arg)
-                        let _ = concrete_positional.insert(arg_index, pt)
-                        supplied_generics.push(match pt {
+                        let pt_copy = pt
+                        let _ = concrete_positional.insert(arg_index, pt_copy)
+                        let pt_val = match pt {
                             Pointee.Scalar(sc) => GenericType.Scalar(sc),
                             Pointee.Product(p) => GenericType.Product(p),
                             Pointee.Enumeration(e) => GenericType.Enumeration(e),
                             _ => { throw unsupported(arg.span) }
-                        })
+                        }
+                        supplied_generics.push(pt_val)
                     }
                 }
                 bound_id
