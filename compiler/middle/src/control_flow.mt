@@ -193,6 +193,200 @@ pub parent fn lower_partition(mut builder: Builder, read checked: List<CheckedMo
             let back_inner = builder.edge(inner_hdr)
             builder.close(Terminator.Jump(take back_inner))
         },
+        Work.RetainCollection(body_expr, slot_a, target_pt, is_mut, is_deque, span) => {
+            let input = try builder.pop_value(span)
+            let Pointee.Product(coll_prod) = target_pt else { throw LoweringError.Inconsistent(span) }
+            let place = try builder.read_value(input, span, true)
+            let ptr_dt = try field_data_type(checked[coll_prod.module_index].products[coll_prod.index].fields[0usize].field_type, span)
+            let DataType.Pointer(pointer) = ptr_dt else { throw LoweringError.Inconsistent(span) }
+            let elem_pt = pointer.pointee
+            builder.emit_value(Operation.LoadField(coll_prod, 0usize, place.slot), ptr_dt, span)
+            let dp = try builder.pop_value(span)
+            let (ln, cap, head) = if is_deque {
+                builder.emit_value(Operation.LoadField(coll_prod, 1usize, place.slot), DataType.Scalar(Scalar.Usize), span)
+                let c = try builder.pop_value(span)
+                builder.emit_value(Operation.LoadField(coll_prod, 2usize, place.slot), DataType.Scalar(Scalar.Usize), span)
+                let h = try builder.pop_value(span)
+                builder.emit_value(Operation.LoadField(coll_prod, 3usize, place.slot), DataType.Scalar(Scalar.Usize), span)
+                let l = try builder.pop_value(span)
+                (l, c, h)
+            } else {
+                builder.emit_value(Operation.LoadField(coll_prod, 1usize, place.slot), DataType.Scalar(Scalar.Usize), span)
+                let l = try builder.pop_value(span)
+                builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
+                let c = try builder.pop_value(span)
+                builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
+                let h = try builder.pop_value(span)
+                (l, c, h)
+            }
+            if input.root.is_present() { builder.drop_value(input, span) }
+            let base = builder.values.len()
+            let done = builder.continuation(none, span)
+            builder.work.push(Work.Unit(span))
+            builder.work.push(Work.Enter(done))
+            builder.values.push(place)
+            builder.values.push(dp)
+            builder.values.push(ln)
+            builder.values.push(cap)
+            builder.values.push(head)
+            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
+            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
+            let loop_hdr = builder.continuation(none, span)
+            let start_loop = builder.edge(loop_hdr)
+            builder.close(Terminator.Jump(take start_loop))
+            builder.enter(loop_hdr)
+            let cur_r = builder.values[base + 5usize]
+            let cur_len = builder.values[base + 2usize]
+            builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, cur_r.slot, cur_len.slot), Scalar.Bool, span)
+            let has_more = try builder.pop_value(span)
+            let loop_body = builder.continuation(none, span)
+            let finish_blk = builder.continuation(none, span)
+            let go_body = builder.edge(loop_body)
+            let go_finish = builder.edge(finish_blk)
+            builder.values.truncate(base + 7usize)
+            builder.close(Terminator.Branch(has_more.slot, take go_body, take go_finish))
+            builder.enter(finish_blk)
+            let len_field = if is_deque { 3usize } else { 1usize }
+            let final_w = builder.values[base + 6usize]
+            let pl = builder.values[base]
+            builder.emit_value(Operation.ProjectStorage(coll_prod, len_field, pl.slot), DataType.ScalarPlace(Scalar.Usize), span)
+            let len_pl = try builder.pop_value(span)
+            builder.emit(Operation.StoreStorage(len_pl.slot, final_w.slot), Scalar.Unit, span)
+            let _ = try builder.pop_value(span)
+            builder.values.truncate(base)
+            let go_done = builder.edge(done)
+            builder.close(Terminator.Jump(take go_done))
+            builder.enter(loop_body)
+            let dp_b = builder.values[base + 1usize]
+            let r_b = builder.values[base + 5usize]
+            let phys_r = if is_deque {
+                let cap_b = builder.values[base + 3usize]
+                let head_b = builder.values[base + 4usize]
+                builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, head_b.slot, r_b.slot), Scalar.Usize, span)
+                let sum = try builder.pop_value(span)
+                builder.emit(Operation.Arithmetic(Arithmetic.Remainder, Scalar.Usize, sum.slot, cap_b.slot), Scalar.Usize, span)
+                try builder.pop_value(span)
+            } else { r_b }
+            let arg = if is_mut {
+                let ep = try sort_elem_ptr(mut builder, dp_b, phys_r.slot, elem_pt, span)
+                match elem_pt {
+                    Pointee.Product(p) => {
+                        let pp = DataType.ProductPlace(p)
+                        builder.emit_value(Operation.Ext(ExtOp.make(3u8, pp, ep.slot)), pp, span)
+                        try builder.pop_value(span)
+                    },
+                    Pointee.Enumeration(e) => {
+                        let ep_ty = DataType.EnumPlace(e)
+                        builder.emit_value(Operation.Ext(ExtOp.make(3u8, ep_ty, ep.slot)), ep_ty, span)
+                        try builder.pop_value(span)
+                    },
+                    Pointee.Scalar(s) => {
+                        let sp = DataType.ScalarPlace(s)
+                        builder.emit_value(Operation.Ext(ExtOp.make(3u8, sp, ep.slot)), sp, span)
+                        try builder.pop_value(span)
+                    },
+                    _ => throw LoweringError.Inconsistent(span)
+                }
+            } else {
+                try sort_elem_arg(mut builder, checked, dp_b, phys_r.slot, elem_pt, span)
+            }
+            let locals = builder.locals.len()
+            try builder.bind_raw(slot_a, arg, span, false)
+            builder.values.truncate(base + 7usize)
+            builder.work.push(Work.RetainStep(elem_pt, is_deque, base, locals, loop_hdr, span))
+            builder.work.push(Work.Evaluate(body_expr))
+        },
+        Work.RetainStep(elem_pt, is_deque, base, locals, loop_hdr, span) => {
+            let keep_val = try builder.pop_value(span)
+            builder.leave_scope(locals, span, true)
+            let do_keep = builder.continuation(none, span)
+            let do_drop = builder.continuation(none, span)
+            let go_keep = builder.edge(do_keep)
+            let go_drop = builder.edge(do_drop)
+            let saved_r = builder.values[base + 5usize]
+            let saved_w = builder.values[base + 6usize]
+            builder.values.truncate(base + 7usize)
+            builder.close(Terminator.Branch(keep_val.slot, take go_keep, take go_drop))
+            builder.enter(do_keep)
+            let dp_k = builder.values[base + 1usize]
+            let r_k = builder.values[base + 5usize]
+            let w_k = builder.values[base + 6usize]
+            builder.emit(Operation.Compare(Comparison.NotEqual, Scalar.Usize, w_k.slot, r_k.slot), Scalar.Bool, span)
+            let need_move = try builder.pop_value(span)
+            let do_move = builder.continuation(none, span)
+            let skip_move = builder.continuation(none, span)
+            let go_move = builder.edge(do_move)
+            let go_skip = builder.edge(skip_move)
+            builder.values.truncate(base + 7usize)
+            builder.close(Terminator.Branch(need_move.slot, take go_move, take go_skip))
+            builder.enter(do_move)
+            let phys_r_k = if is_deque {
+                let cap_k = builder.values[base + 3usize]
+                let head_k = builder.values[base + 4usize]
+                builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, head_k.slot, r_k.slot), Scalar.Usize, span)
+                let sum = try builder.pop_value(span)
+                builder.emit(Operation.Arithmetic(Arithmetic.Remainder, Scalar.Usize, sum.slot, cap_k.slot), Scalar.Usize, span)
+                try builder.pop_value(span)
+            } else { r_k }
+            let phys_w_k = if is_deque {
+                let cap_k = builder.values[base + 3usize]
+                let head_k = builder.values[base + 4usize]
+                builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, head_k.slot, w_k.slot), Scalar.Usize, span)
+                let sum = try builder.pop_value(span)
+                builder.emit(Operation.Arithmetic(Arithmetic.Remainder, Scalar.Usize, sum.slot, cap_k.slot), Scalar.Usize, span)
+                try builder.pop_value(span)
+            } else { w_k }
+            let elem_ty = elem_pt.value_type()
+            let p_r = try sort_elem_ptr(mut builder, dp_k, phys_r_k.slot, elem_pt, span)
+            let p_w = try sort_elem_ptr(mut builder, dp_k, phys_w_k.slot, elem_pt, span)
+            builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem_ty, p_r.slot)), elem_ty, span)
+            let v_r = try builder.pop_value(span)
+            builder.emit(Operation.Ext(ExtOp.make(6u8, elem_ty, p_w.slot, v_r.slot)), Scalar.Unit, span)
+            let _ = try builder.pop_value(span)
+            builder.values.truncate(base + 7usize)
+            let go_skip2 = builder.edge(skip_move)
+            builder.close(Terminator.Jump(take go_skip2))
+            builder.enter(skip_move)
+            builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
+            let one_k = try builder.pop_value(span)
+            builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, w_k.slot, one_k.slot), Scalar.Usize, span)
+            builder.values[base + 6usize] = try builder.pop_value(span)
+            builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, r_k.slot, one_k.slot), Scalar.Usize, span)
+            builder.values[base + 5usize] = try builder.pop_value(span)
+            builder.values.truncate(base + 7usize)
+            let back_keep = builder.edge(loop_hdr)
+            builder.close(Terminator.Jump(take back_keep))
+            builder.enter(do_drop)
+            builder.values[base + 5usize] = saved_r
+            builder.values[base + 6usize] = saved_w
+            let dp_d = builder.values[base + 1usize]
+            let r_d = builder.values[base + 5usize]
+            let elem_ty_d = elem_pt.value_type()
+            if owns_value(checked, elem_ty_d) {
+                let phys_r_d = if is_deque {
+                    let cap_d = builder.values[base + 3usize]
+                    let head_d = builder.values[base + 4usize]
+                    builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, head_d.slot, r_d.slot), Scalar.Usize, span)
+                    let sum = try builder.pop_value(span)
+                    builder.emit(Operation.Arithmetic(Arithmetic.Remainder, Scalar.Usize, sum.slot, cap_d.slot), Scalar.Usize, span)
+                    try builder.pop_value(span)
+                } else { r_d }
+                let p_rd = try sort_elem_ptr(mut builder, dp_d, phys_r_d.slot, elem_pt, span)
+                builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem_ty_d, p_rd.slot)), elem_ty_d, span)
+                let dead_val = try builder.pop_value(span)
+                builder.values.push(dead_val)
+                try builder.protect(elem_ty_d, span)
+                let protected_dead = try builder.pop_value(span)
+                builder.drop_value(protected_dead, span)
+            }
+            builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
+            let one_d = try builder.pop_value(span)
+            builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, r_d.slot, one_d.slot), Scalar.Usize, span)
+            builder.values[base + 5usize] = try builder.pop_value(span)
+            builder.values.truncate(base + 7usize)
+            let back_drop = builder.edge(loop_hdr)
+            builder.close(Terminator.Jump(take back_drop))
+        },
         Work.PartitionPoint(predicate, slot, list, span) => {
             let input = try builder.pop_value(span)
             let slice = if let present(product) = list {

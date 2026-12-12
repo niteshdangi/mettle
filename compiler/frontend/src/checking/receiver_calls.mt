@@ -574,6 +574,41 @@ internal fn check_sort_call<region r>(read context: Context<region r>, mut body:
     res
 }
 
+fn check_retain_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
+    closure_arg: NodeId, elem_pt: Pointee, product: ProductId, is_mut: bool, is_deque: bool,
+    reachable: bool): ValueType? throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let closure = node(parsed, ungroup(parsed, closure_arg))
+    if !closure.kind.is(NodeKind.Closure) || closure.children.end - closure.children.begin != 3u32 {
+        let _ = try expression(context, mut body, closure_arg, reachable, false, false, none, false, false, true)
+        throw CheckError(CheckPhase.Type, closure.span, "retain predicate must be a closure")
+    }
+    let inputs = node(parsed, child(parsed, closure, 0u32))
+    if inputs.children.end - inputs.children.begin != 1u32 { throw unsupported(inputs.span) }
+    let p0 = node(parsed, child(parsed, inputs, 0u32))
+    if p0.children.begin == p0.children.end { throw unsupported(p0.span) }
+    let elem_vt = match elem_pt {
+        Pointee.Scalar(s) => ValueType.Concrete(s),
+        Pointee.Product(p) => if is_mut { ValueType.Product(p) } else { ValueType.ReadProduct(p) },
+        Pointee.Enumeration(e) => ValueType.Enumeration(e),
+        _ => throw unsupported(closure.span)
+    }
+    let closure_body = child(parsed, closure, 2u32)
+    let mark = body.shadows.len()
+    let slot_a = body.local_count
+    body.local_count += 1usize
+    let id0 = try name(bytes, parsed, node(parsed, child(parsed, p0, 0u32)))
+    body.bind_local(take id0, super.super.Local(present(elem_vt), Binding.Local(slot_a), is_mut))
+    let exp_bool = ValueType.Concrete(Scalar.Bool)
+    let res_b = try expression(context, mut body, closure_body, reachable, false, false, present(exp_bool))
+    try require_type(mut body, res_b, exp_bool, node(parsed, closure_body).span)
+    body.restore_scope(mark)
+    let res = present(ValueType.Concrete(Scalar.Unit))
+    body.record(id, Fact(res, present(Binding.RetainCollection(closure_body, slot_a, Pointee.Product(product), is_mut, is_deque)), none))
+    res
+}
+
 fn check_partition_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
     arguments: SyntaxNode, element: SliceElement, list: ProductId?, reachable: bool): ReceiverCall throws CheckError {
     let parsed = read context.source.syntax
@@ -639,6 +674,27 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         let sort_res = try check_sort_call(context, mut body, id, child(parsed, arguments, 0u32), present(pointee), present(product), spelling == b"sort_by_key", reachable)
         body.exclusive_loans.release_to(mark)
         return ReceiverCall.Checked(sort_res)
+    }
+    if (spelling == b"retain" || spelling == b"retain_mut") && arguments.children.end - arguments.children.begin == 1u32,
+        let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
+        !application.arguments.is_empty(), let TypeIdentity.Named(pointee) = application.arguments[0usize],
+        let present(alloc_root) = context.libraries.get(b"alloc".to_vec()),
+        let present(vec_mod) = declared_module(context.sources, *alloc_root, b"vec".to_vec()),
+        let present(deq_mod) = declared_module(context.sources, *alloc_root, b"vec_deque".to_vec()),
+        (vec_mod.index == application.origin.module_index &&
+            context.declarations[vec_mod.index].products[application.origin.index].name.as_slice() == b"List") ||
+        (deq_mod.index == application.origin.module_index &&
+            context.declarations[deq_mod.index].products[application.origin.index].name.as_slice() == b"Deque") {
+        let is_deque = deq_mod.index == application.origin.module_index
+        if let present(place) = placed.as_view() {
+            try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Exclusive)
+        } else {
+            let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
+        }
+        let ret_res = try check_retain_call(context, mut body, id, child(parsed, arguments, 0u32), pointee, product,
+            spelling == b"retain_mut", is_deque, reachable)
+        body.exclusive_loans.release_to(mark)
+        return ReceiverCall.Checked(ret_res)
     }
     if spelling == b"as_mut_slice" && arguments.children.begin == arguments.children.end,
         let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),

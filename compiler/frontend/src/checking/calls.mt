@@ -70,6 +70,22 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
         if capturing { throw unsupported(item.span) }
         return checked_fact(body, id).or_panic().scalar
     }
+    if !body.required_constant && arguments.children.end - arguments.children.begin == 1u32 &&
+        callee.kind.is(NodeKind.Field),
+        node(parsed, ungroup(parsed, child(parsed, arguments, 0u32))).kind.is(NodeKind.Closure),
+        let success(scope) = capture module_target(context, body, node(parsed, child(parsed, callee, 0u32)), callee.span),
+        let success(fn_name) = take capture name(bytes, parsed, node(parsed, child(parsed, callee, 1u32))),
+        fn_name.as_slice() == b"new",
+        let present(alloc_root) = context.libraries.get(b"alloc".to_vec()),
+        let present(boxed_mod) = declared_module(context.sources, *alloc_root, b"boxed".to_vec()),
+        scope == boxed_mod.index {
+        let actual = try expression(context, mut body, child(parsed, arguments, 0u32), reachable, false, false, none, false, false, true)
+        if let present(ValueType.Closure(closure)) = actual {
+            let cf = checked_fact(body, closure).or_panic()
+            body.record(id, Fact(actual, cf.binding, none))
+            return actual
+        }
+    }
     if !body.required_constant && callee.kind.is(NodeKind.Name),
         let present(found) = context.resolve(body, try name(bytes, parsed, callee)),
         let Binding.DirectCallbackParameter(target) = found.binding {

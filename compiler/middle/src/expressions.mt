@@ -779,6 +779,22 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             builder.emit(Operation.Unit, Scalar.Unit, span)
         },
         NodeKind.Call => {
+            if let present(Binding.Closure(_, _, _)) = fact.binding {
+                let args = parsed.nodes[child(parsed, item, 1usize).index as usize]
+                builder.work.push(Work.Evaluate(child(parsed, args, 0usize)))
+                return
+            }
+            if let present(Binding.RetainCollection(body_expr, slot_a, target_pt, is_mut, is_deque)) = fact.binding {
+                let callee = parsed.nodes[child(parsed, item, 0usize).index as usize]
+                let recv = child(parsed, callee, 0usize)
+                builder.work.push(Work.RetainCollection(body_expr, slot_a, target_pt, is_mut, is_deque, span))
+                if let present(borrowed) = expressions.mutable_argument(recv) {
+                    builder.work.push(Work.Borrow(borrowed, parsed.nodes[recv.index as usize].span, true))
+                } else {
+                    builder.work.push(Work.Evaluate(recv))
+                }
+                return
+            }
             if let present(Binding.ClosureCall(closure)) = fact.binding {
                 let syntax = parsed.nodes[closure.index as usize]
                 let offset = parsed.nodes[child(parsed, syntax, 0usize).index as usize].kind.is(NodeKind.Modifier) as usize

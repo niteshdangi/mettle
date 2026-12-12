@@ -420,6 +420,7 @@ pub copy enum Binding {
     Construct(ProductId), ConstructRefCell(ProductId), Project(ProductId, usize), ProjectPlace(ProductId, usize), BorrowReceiver(NodeId), SliceLength(bool),
     PartitionPoint(NodeId, usize, ProductId?),
     SortSlice(NodeId, usize, Pointee, bool, bool),
+    RetainCollection(NodeId, usize, Pointee, bool, bool),
     ByteWindows(NodeId, NodeId),
     IteratorLoop(FunctionId, usize?),
     InitializeResultField(ProductId, usize), ReadResultField(ProductId, usize),
