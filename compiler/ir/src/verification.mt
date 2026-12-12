@@ -562,6 +562,15 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         try verify_ext_decoded_type(program, result, span)
         return result
     }
+    if k == 42u8 {
+        let res_ty = ext.decode_type()
+        try verify_ext_decoded_type(program, res_ty, span)
+        let DataType.Optional(CopyPayload.Scalar(dst_sc)) = res_ty else { throw InvalidIr(Violation.Operand, span) }
+        if ext.a >= values.len() || dst_sc.integer_width() == 0u32 { throw InvalidIr(Violation.Operand, span) }
+        let present(src_sc) = values[ext.a].scalar() else { throw InvalidIr(Violation.Operand, span) }
+        if src_sc.integer_width() == 0u32 { throw InvalidIr(Violation.Operand, span) }
+        return res_ty
+    }
     if k == 1u8 {
         if ext.a >= values.len() || !is_pointer_like(program, values[ext.a]) { throw InvalidIr(Violation.Operand, span) }
         return DataType.Scalar(Scalar.Usize)
@@ -631,6 +640,19 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         return result
     }
     if k >= 9u8 && k <= 11u8 {
+        if ext.flags == 1u8 {
+            let res_ty = ext.decode_type()
+            try verify_ext_decoded_type(program, res_ty, span)
+            let DataType.Product(pid) = res_ty else { throw InvalidIr(Violation.Operand, span) }
+            let present(prod) = nominal_product(program, pid) else { throw InvalidIr(Violation.Operand, span) }
+            if prod.fields.len() != 2usize { throw InvalidIr(Violation.Operand, span) }
+            let DataType.Scalar(sc) = prod.fields[0usize] else { throw InvalidIr(Violation.Operand, span) }
+            if ext.a >= values.len() || ext.b >= values.len() || sc.integer_width() == 0u32 ||
+                !values[ext.a].is(DataType.Scalar(sc)) || !values[ext.b].is(DataType.Scalar(sc)) {
+                throw InvalidIr(Violation.Operand, span)
+            }
+            return res_ty
+        }
         if ext.a >= values.len() || ext.b >= values.len() || ext.scalar.integer_width() == 0u32 ||
             !values[ext.a].is(DataType.Scalar(ext.scalar)) || !values[ext.b].is(DataType.Scalar(ext.scalar)) {
             throw InvalidIr(Violation.Operand, span)
@@ -1206,7 +1228,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             Operation.StaticAddress(id) => {
                 if id.index >= program.statics.len() { throw InvalidIr(Violation.Operand, span) }
                 match program.statics[id.index].initializer {
-                    mettle_types.StaticInitializer.Scalar(scalar, _) => DataType.ReadScalarPlace(scalar),
+                    mettle_types.StaticInitializer.Scalar(scalar, _) | mettle_types.StaticInitializer.MutableScalar(scalar, _) => DataType.ReadScalarPlace(scalar),
                     mettle_types.StaticInitializer.AtomicNull(scalar) => DataType.ReadAtomicPointer(scalar),
                     mettle_types.StaticInitializer.EmptyOptionalCell(payload) => DataType.ReadOptionalCell(payload)
                 }
@@ -2073,7 +2095,7 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
 pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>): Unit throws InvalidIr {
     for item in program.statics.as_slice() {
         let valid = match item.initializer {
-            mettle_types.StaticInitializer.Scalar(scalar, bits) =>
+            mettle_types.StaticInitializer.Scalar(scalar, bits) | mettle_types.StaticInitializer.MutableScalar(scalar, bits) =>
                 if !scalar.has_scalar_storage() { false }
                 else if scalar.is(Scalar.Char) { valid_character(bits) }
                 else if scalar.is_float() { scalar.is(Scalar.F64) || bits <= 0xffffffffu128 }
@@ -2196,7 +2218,7 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
             if let present(symbol) = function.c_symbol.as_view() {
                 let name = symbol.name.as_slice()
                 if (function.blocks.is_empty() && !function.owned.is_empty()) || !mettle_types.hosted_c_symbol(name) ||
-                    (symbol.variadic && (!function.blocks.is_empty() || function.parameters.is_empty())) ||
+                    (symbol.variadic && function.parameters.is_empty()) ||
                     name == b"mettle_rt_cleanup" || name == b"mettle_rt_unwind_begin" || name == b"mettle_rt_unwind_end" ||
                     name == b"__gxx_personality_v0" ||
 

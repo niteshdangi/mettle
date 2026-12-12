@@ -165,6 +165,9 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
                 let Pointee.Product(owner) = thin.pointee else { throw unsupported(projection.span) }
                 owner
             },
+            present(ValueType.VaList) => {
+                throw CheckError(CheckPhase.Name, node(parsed, child(parsed, projection, 1u32)).span, "unknown field")
+            },
             _ => throw unsupported(projection.span)
         }
         let (index, value) = try product_field(context, owner, projection)
@@ -475,6 +478,7 @@ internal fn receiver_loan_initializer(read bytes: [u8], read parsed: Parsed, sta
         !node(parsed, child(parsed, statement, 0u32)).kind.is(NodeKind.Name) { return none }
     let operand = ungroup(parsed, child(parsed, statement, 1u32))
     let call = node(parsed, operand)
+    if call.kind.is(NodeKind.Closure) { return present(operand) }
     if call.kind.is(NodeKind.Unary) {
         let operator = try operator_span(parsed, call)
         if read bytes[operator.begin as usize..operator.end as usize] == b"mut" { return present(operand) }

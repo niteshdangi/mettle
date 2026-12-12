@@ -353,6 +353,14 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
     } else { none }
 }
 
+internal fn default_product<region r>(read context: Context<region r>, mut body: Body, origin: ProductId,
+    span: Span): ProductId throws CheckError {
+    let scope = context.owner.module_index
+    if let present(id) = context.declarations[scope].product_applications.get(span.begin) { return *id }
+    body.product_demand = present(ProductDemand.DefaultProduct(scope, origin, span))
+    throw unsupported(span)
+}
+
 internal fn static_method_path<region r>(read context: Context<region r>, mut body: Body, callee: SyntaxNode,
     expected: ValueType? = none): FunctionDeclaration? throws CheckError {
     if !callee.kind.is(NodeKind.Field) { return none }
@@ -385,7 +393,13 @@ internal fn static_method_path<region r>(read context: Context<region r>, mut bo
         }
     }
     if let present(origin) = product {
-        let actual = if !context.declarations[origin.module_index].products[origin.index].parameters.is_empty() {
+        let parameters = read context.declarations[origin.module_index].products[origin.index].parameters
+        let actual = if super.super.all_default_parameters(parameters) {
+            if let present(ValueType.Product(exp) | ValueType.RegionProduct(exp, _)) = expected,
+                let present(app) = context.declarations[exp.module_index].products[exp.index].application.as_view(),
+                app.origin.is(origin) { exp }
+            else { try default_product(context, mut body, origin, owner.span) }
+        } else if !parameters.is_empty() {
             (try generated_constructor(context, product, owner.span, expected)).or_panic()
         } else { origin }
         if let present(method) = try inherent_method_declaration(context, InherentOwner.Product(actual), member, false) {
@@ -396,6 +410,15 @@ internal fn static_method_path<region r>(read context: Context<region r>, mut bo
             context.package_mounts, context.libraries, actual, method_name, false) {
             body.product_demand = present(ProductDemand.GenericMethod(actual, take method_name, callee.span))
             throw unsupported(callee.span)
+        }
+    }
+    if scope == context.owner.module_index && spelling.as_slice() == b"Self" && product.is_none() &&
+        !body.required_constant && !context.declarations[scope].member_substitutions.contains_key(context.owner.index) {
+        let entry = context.declarations[scope].parameter_owners[context.owner.index]
+        if entry < context.declarations[scope].function_headers.len(),
+            context.declarations[scope].function_headers[entry].method_receiver.is_none() &&
+            context.declarations[scope].function_headers[entry].constructor.is_none() {
+            throw CheckError(CheckPhase.Name, callee.span, "'Self' is only available inside a type or extend body")
         }
     }
     try static_method_declaration(context, scope, spelling, owner.span, member)
@@ -427,7 +450,7 @@ internal fn visible_inherent_method(read sources: List<SourceModule>, read decla
     let key = (enumeration, index, try name(source.bytes.as_slice(), source.syntax, member))
     let present(method) = declarations[module_index].inherent_methods.get(key) else { return none }
     let header = read declarations[method.module_index].function_headers[method.index]
-    if header.method_receiver.is_present() != instance { return none }
+    if instance && header.method_receiver.is_none() { return none }
     if !visible_at(sources, method.module_index, from, header.visibility) {
         throw CheckError(CheckPhase.Name, member.span,
             if instance { "inherent instance method is private" } else { "inherent static method is private" })

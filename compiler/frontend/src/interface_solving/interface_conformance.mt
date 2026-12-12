@@ -97,6 +97,12 @@ internal fn interface_application(read sources: List<SourceModule>, read declara
             if argument.kind.is(NodeKind.TypeName) &&
                 read bytes[argument.span.begin as usize..argument.span.end as usize] == b"Never" {
                 supplied.push(Pointee.Scalar(Scalar.Never))
+            } else if argument.kind.is(NodeKind.TypeSources) || argument.kind.is(NodeKind.TypeBorrow) ||
+                argument.kind.is(NodeKind.TypeSlice) || argument.kind.is(NodeKind.TypeErased) {
+                supplied.push(Pointee.Scalar(Scalar.U8))
+            } else if argument.kind.is(NodeKind.TypeName),
+                let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, owner, argument) {
+                supplied.push(Pointee.Scalar(Scalar.U8))
             } else {
                 supplied.push(try product_pointee(sources, declarations, mounts, libraries, owner, none, argument))
             }

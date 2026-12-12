@@ -470,6 +470,16 @@ fn check_follow(read bytes: [u8], read nodes: List<MatcherNode>, begin: usize, e
     }
 }
 
+fn has_newline(read bytes: [u8], begin: u32, end: u32): bool {
+    var i = begin as usize
+    let limit = end as usize
+    while i < limit {
+        if bytes[i] == b'\n' { return true }
+        i += 1usize
+    }
+    false
+}
+
 fn parse_template(read bytes: [u8], read tokens: List<Token>, begin: usize, end: usize,
     read slots: Map<List<u8>, Slot>, read slot_depths: List<usize>, depth: usize, item: bool,
     mut nodes: List<Substitution>, mut used_slots: List<usize>,
@@ -479,7 +489,7 @@ fn parse_template(read bytes: [u8], read tokens: List<Token>, begin: usize, end:
     var previous = tokens[begin - 1usize].span.end
     while i < end {
         let token = tokens[i]
-        if item && previous < token.span.begin {
+        if previous < token.span.begin && (item || has_newline(bytes, previous, token.span.begin)) {
             items.push(Substitution.Trivia(Span(token.span.source, previous, token.span.begin)))
         }
         i += 1usize
@@ -520,7 +530,7 @@ fn parse_template(read bytes: [u8], read tokens: List<Token>, begin: usize, end:
         }
         previous = tokens[i - 1usize].span.end
     }
-    if item && previous < tokens[end].span.begin {
+    if previous < tokens[end].span.begin && (item || has_newline(bytes, previous, tokens[end].span.begin)) {
         items.push(Substitution.Trivia(Span(tokens[end].span.source, previous, tokens[end].span.begin)))
     }
     let out_begin = nodes.len()

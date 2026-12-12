@@ -85,6 +85,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
             }
         }
     }
+    var method_owners = Map<(usize, usize), ProductId>()
     var has_interfaces = false
     for scope in declarations.as_slice() {
         if scope.interfaces.has_interfaces() { has_interfaces = true; break }
@@ -236,8 +237,12 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 }
                 let key = (owner_kind, owner_index, take identifier)
                 let target = FunctionDeclaration(module_index, declarations[module_index].function_headers.len())
+                let method_index = target.index
                 if declarations[target_module].inherent_methods.insert(take key, target).is_present() {
                     throw CheckError(CheckPhase.Type, node(parsed, id).span, "overlapping inherent method declarations")
+                }
+                if let InherentOwner.Product(p) = owner {
+                    let _ = method_owners.insert((module_index, method_index), p)
                 }
                 var method_header = take header
                 if method_header.region_binder.is_none() { method_header.region_binder = region_binder }
@@ -524,6 +529,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
         var new_products = List<ProductHeader>()
         var new_coroutines = List<(usize, (FunctionId, EnumId, DataType))>()
         var new_async = List<(usize, AsyncKind)>()
+        var new_variadic = List<(usize, List<u8>)>()
         let base_enum_count = declarations[module_index].enumerations.len()
         let base_product_count = declarations[module_index].products.len()
         for index in 0usize..headers.len() {
@@ -533,6 +539,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 continue
             }
             definitions.push(present(functions.len()))
+            let method_index = index
             parameter_owners.push(index)
             let foreign = header.c_symbol.is_present()
             var region_source: usize? = none
@@ -892,9 +899,32 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                     } else if view.kind.is(NodeKind.TypeName),
                         let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, view) {
                         present(DataType.NamedText(source))
+                    } else if view.kind.is(NodeKind.TypeName),
+                        let present(NominalType.Alias(id)) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, view),
+                        let AliasState.ResolvedBorrow(access, pt) = declarations[id.module_index].aliases[id.index].state {
+                        present(match pt {
+                            Pointee.Scalar(s) => if let PointerAccess.Mut = access { DataType.ScalarPlace(s) } else { DataType.ReadScalarPlace(s) },
+                            Pointee.Product(p) => if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) } else if let PointerAccess.Mut = access { DataType.ProductPlace(p) } else { DataType.ReadProductPlace(p) },
+                            Pointee.Enumeration(e) => if let PointerAccess.Mut = access { DataType.Enumeration(e) } else { DataType.ReadEnumPlace(e) },
+                            _ => DataType.ByteSlicePointer(access)
+                        })
                     } else if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, view) {
                         present(if has_byte_tail(layouts[id.module_index][id.index]) { DataType.ReadByteProduct(id) } else { DataType.ReadProductPlace(id) })
                     } else { present(DataType.ByteSlicePointer(PointerAccess.Read)) }
+                } else if let present(binder) = header.region_binder, let present(source) = region_source,
+                    annotation.kind.is(NodeKind.TypeSources) && annotation.children.end - annotation.children.begin == 2u32,
+                    node(parsed, child(parsed, annotation, 0u32)).kind.is(NodeKind.TypeName),
+                    (try name(bytes, parsed, node(parsed, child(parsed, annotation, 1u32)))).as_slice() ==
+                        (try name(bytes, parsed, node(parsed, binder))).as_slice(),
+                    let present(NominalType.Alias(id)) = try annotation_nominal(sources, declarations, module_mounts,
+                        libraries, module_index, node(parsed, child(parsed, annotation, 0u32))),
+                    let AliasState.ResolvedBorrow(access, pt) = declarations[id.module_index].aliases[id.index].state {
+                    present(match pt {
+                        Pointee.Scalar(s) => if let PointerAccess.Mut = access { DataType.ScalarPlace(s) } else { DataType.ReadScalarPlace(s) },
+                        Pointee.Product(p) => if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) } else if let PointerAccess.Mut = access { DataType.ProductPlace(p) } else { DataType.ReadProductPlace(p) },
+                        Pointee.Enumeration(e) => if let PointerAccess.Mut = access { DataType.Enumeration(e) } else { DataType.ReadEnumPlace(e) },
+                        _ => DataType.ByteSlicePointer(access)
+                    })
                 } else {
                     try region_product_type(sources, declarations, layouts, module_mounts, libraries, module_index,
                         annotation, header.region_binder, region_source)
@@ -918,6 +948,9 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
             } else { none }
             let result = if let present(product) = header.constructor { DataType.ProductPlace(product) }
                 else if annotation.kind.is(NodeKind.Block) { DataType.Scalar(Scalar.Unit) }
+                else if annotation.kind.is(NodeKind.TypeName) &&
+                    read bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Self",
+                    let present(p) = method_owners.get((module_index, method_index)) { DataType.Product(*p) }
                 else if let present(result) = region_result { result }
                 else if let present(result) = named_borrow { result }
                 else if let present(result) = borrowed { result }
@@ -1003,6 +1036,9 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 new_async.push((poll_index, AsyncKind.Poll(poll_coro, poll_enum, error, take body_params, result)))
                 continue
             }
+            if let present(cursor_name) = header.variadic_cursor.as_view() {
+                let _ = new_variadic.push((functions.len(), cursor_name.as_slice().to_vec()))
+            }
             functions.push(Function(header.declaration, header.body, result, take parameters, header.visibility.exported(), 0usize,
                 header.inline_hint, header.unsafe_call, header.track_caller, take symbol, error, none, result_source, take format_parameters))
         }
@@ -1010,6 +1046,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
         for item in take new_products { declarations[module_index].products.push(take item) }
         for (key, value) in take new_coroutines { let _ = declarations[module_index].coroutines.insert(key, value) }
         for (key, value) in take new_async { let _ = declarations[module_index].async_functions.insert(key, take value) }
+        for (key, value) in take new_variadic { let _ = declarations[module_index].variadic_cursors.insert(key, take value) }
         let implementations = core.mem.replace(mut declarations[module_index].implementations, List<interfaces.Implementation>())
         var parameters = core.mem.replace(mut declarations[module_index].parameters, List<Map<List<u8>, usize>>())
         let first_implementation = parameters.len()
@@ -1137,6 +1174,14 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
         declarations[module_index].parameter_owners = take parameter_owners
         declarations[module_index].parameters = take parameters
         declarations[module_index].functions = take functions
+        for index in 0usize..declarations[module_index].definition_ids.len() {
+            if let present(p) = method_owners.get((module_index, index)),
+                let present(slot) = declarations[module_index].definition_ids[index] {
+                var substitutions = Map<List<u8>, TypeIdentity>()
+                let _ = substitutions.insert(b"Self".to_vec(), TypeIdentity.Named(Pointee.Product(*p)))
+                let _ = declarations[module_index].member_substitutions.insert(slot, take substitutions)
+            }
+        }
         for index in 0usize..declarations[module_index].products.len() {
             register_product_destructor(parsed, mut declarations, layouts, ProductId(module_index, index))
         }

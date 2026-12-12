@@ -955,7 +955,7 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
     }
     let begin = first.index as usize
     let count = root.index as usize - begin + 1usize
-    var body = Body(begin, List<Fact?>(), IntegerTypes(List<IntegerType>()), List<Literal>(), List<NodeId>(),
+    var body = Body(List<super.super.ClosureCapture>(), false, begin, List<Fact?>(), IntegerTypes(List<IntegerType>()), List<Literal>(), List<NodeId>(),
         List<(Span, ValueType)>(), List<Specialization>(), none, none,
         none, Map<usize, usize>(),
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
@@ -995,7 +995,7 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
     }
     let begin = first.index as usize
     let count = root.index as usize - begin + 1usize
-    var body = Body(begin, List<Fact?>(), IntegerTypes(List<IntegerType>()), List<Literal>(), List<NodeId>(),
+    var body = Body(List<super.super.ClosureCapture>(), false, begin, List<Fact?>(), IntegerTypes(List<IntegerType>()), List<Literal>(), List<NodeId>(),
         List<(Span, ValueType)>(), List<Specialization>(), none, none,
         cell_return_match, Map<usize, usize>(),
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
@@ -1004,6 +1004,12 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
         Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), none, false, none, asynchronous)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
+    if !required_constant, let present(cursor_name) = context.declarations[context.owner.module_index].variadic_cursors.get(context.owner.index) {
+        let slot = body.local_count
+        body.local_count += 1usize
+        let _ = body.addressed_locals.insert(slot + 0usize)
+        body.bind_local(cursor_name.as_slice().to_vec(), Local(present(ValueType.VaList), Binding.Local(slot), true))
+    }
     let result = match take capture expression(context, mut body, root, true, expected.is_byte_view(), false, present(expected)) {
         success(result) => result,
         failure(error) => {
@@ -1016,6 +1022,9 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
         }
     }
     let span = node(parsed, root).span
+    if let present(ValueType.VaList) = result {
+        throw CheckError(CheckPhase.Ownership, span, "a variadic cursor cannot escape its invocation")
+    }
     if required_constant || match expected {
         ValueType.RegionProduct(_, _) | ValueType.NamedText(_) | ValueType.StaticText | ValueType.TrackedSlice(_, _) => true,
         _ => false
@@ -1085,6 +1094,7 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
                         (none, none, present(DataType.ProductPlace(id)), none, none)
                     } else { (none, present(id), none, none, none) }
                 },
+                present(ValueType.Closure(_)) => (present(Scalar.Unit), none, none, none, none),
                 present(ValueType.Array(array)) => (none, none, present(DataType.Array(array)), none, none),
                 present(ValueType.RegionProduct(id, backing)) => (none, none, present(DataType.RegionProduct(id, backing)), none, none),
                 present(ValueType.ReadProduct(id)) => (none, none, present(DataType.ReadProductPlace(id)), none, none),
@@ -1160,7 +1170,7 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
         let bits = if negative && magnitude != 0u128 { scalar.integer_mask() - magnitude + 1u128 } else { magnitude }
         expressions[index] = present(Expression(present(scalar), fact.binding, present(bits), none, none, none, none, none, none, none))
     }
-    CheckedDefinition.Body(BodyFacts(begin, take expressions, take body.mutable_arguments, take body.addressed_locals, take body.addressed_parameters,
+    CheckedDefinition.Body(BodyFacts(take body.captures, begin, take expressions, take body.mutable_arguments, take body.addressed_locals, take body.addressed_parameters,
         take body.taken_places),
         locals, take body.specializations)
 }

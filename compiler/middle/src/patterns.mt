@@ -310,6 +310,12 @@ pub parent fn lower_pattern_work(mut builder: Builder, task: Work, read source: 
             let value = try builder.pop_value(at)
             let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
             match fact.binding {
+                present(Binding.OptionalCallableLocal(slot, contract)) => {
+                    let payload = CopyPayload.Callable(contract)
+                    builder.emit_value(Operation.ConstructOptional(payload, present(value.slot)), DataType.Optional(payload), at)
+                    let wrapped = try builder.pop_value(at)
+                    try builder.bind(expressions, slot, wrapped, at)
+                },
                 present(Binding.Local(slot)) => {
                     let addressable = value.root.is_none() && value.value_type.as_place().is_present()
                     let stored = if expressions.local_is_addressed(slot) && addressable {

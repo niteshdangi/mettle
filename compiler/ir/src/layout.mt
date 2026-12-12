@@ -6,7 +6,7 @@ import super.verification.{ exclusive_byte_descriptor, has_byte_tail, lookup, ve
 
 pub parent fn verify_thin_pointer(read program: Program, pointer: mettle_types.ThinPointer, span: Span): Unit throws InvalidIr {
     match pointer.pointee {
-        mettle_types.Pointee.Scalar(_) => {},
+        mettle_types.Pointee.Scalar(_) | mettle_types.Pointee.Array(_) => {},
         mettle_types.Pointee.Product(id) => {
             if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, span) }
         },

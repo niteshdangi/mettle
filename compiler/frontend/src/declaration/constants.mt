@@ -12,6 +12,7 @@ pub fn supports(kind: NodeKind): bool {
         NodeKind.Group | NodeKind.Cast | NodeKind.Unary | NodeKind.Binary | NodeKind.Index => true,
         NodeKind.Call | NodeKind.Tuple | NodeKind.Array | NodeKind.Repeat | NodeKind.If | NodeKind.Match => true,
         NodeKind.Block | NodeKind.Binding | NodeKind.Assign | NodeKind.Return | NodeKind.Present => true,
+        NodeKind.While | NodeKind.Loop => true,
         NodeKind.None | NodeKind.Unsafe | NodeKind.Condition | NodeKind.Conditions | NodeKind.DefaultValue => true,
         _ => false
     }
@@ -606,7 +607,7 @@ fn eval_constant(read sources: List<SourceModule>, read declarations: List<Const
         return clone_eval(cached)
     }
     if visiting[index] {
-        let message = if let ConstantType.StaticScalar(_, _) = declarations[index].ty {
+        let message = if declarations[index].is_static {
             "cycle in required static initialization"
         } else { "cycle in required constant" }
         throw CheckError(CheckPhase.Constant, at, message)
@@ -615,12 +616,20 @@ fn eval_constant(read sources: List<SourceModule>, read declarations: List<Const
     let declaration = declarations[index]
     let result = if let present(array) = declaration.elements {
         var elems = with_capacity<EvalValue>(array.count)
-        for pos in 0usize..array.count {
-            let elem_idx = array.start + pos
-            let src = source_file(sources, declarations[elem_idx].module_index)
-            let sp = node(src.syntax, declarations[elem_idx].initializer).span
-            elems.push(try eval_constant(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                elem_idx, sp, depth, mut steps))
+        if array.repeat {
+            let src = source_file(sources, declarations[array.start].module_index)
+            let sp = node(src.syntax, declarations[array.start].initializer).span
+            let elem = try eval_constant(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
+                array.start, sp, depth, mut steps)
+            for _ in 0usize..array.count { elems.push(clone_eval(read elem)) }
+        } else {
+            for pos in 0usize..array.count {
+                let elem_idx = array.start + pos
+                let src = source_file(sources, declarations[elem_idx].module_index)
+                let sp = node(src.syntax, declarations[elem_idx].initializer).span
+                elems.push(try eval_constant(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
+                    elem_idx, sp, depth, mut steps))
+            }
         }
         EvalValue.Array(take elems)
     } else {
@@ -649,7 +658,7 @@ fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>
     let bytes = source.bytes.as_slice()
     let item = node(parsed, id)
     if steps == 0usize {
-        throw CheckError(CheckPhase.Limit, item.span, "constant evaluation step limit exceeded")
+        throw CheckError(CheckPhase.Limit, item.span, "constant evaluation exceeded the step budget")
     }
     steps -= 1usize
     let fact_opt = if let present(ci) = const_index, ci < bodies.len() {
@@ -738,7 +747,7 @@ fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>
             let (_, count) = try eval_bits(read cnt_val, item.span)
             var elems = with_capacity<EvalValue>(count as usize)
             for _ in 0usize..(count as usize) {
-                if steps == 0usize { throw CheckError(CheckPhase.Limit, item.span, "constant evaluation step limit exceeded") }
+                if steps == 0usize { throw CheckError(CheckPhase.Limit, item.span, "constant evaluation exceeded the step budget") }
                 steps -= 1usize
                 elems.push(clone_eval(read elem))
             }
@@ -1040,6 +1049,29 @@ fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>
             returning.push(clone_eval(read val))
             val
         },
+        NodeKind.While => {
+            let cond_id = child(parsed, item, 0u32)
+            let body_id = child(parsed, item, 1u32)
+            loop {
+                let cond = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
+                    const_index, module_index, cond_id, mut env, mut returning, depth, mut steps)
+                let (_, bits) = try eval_bits(read cond, item.span)
+                if bits == 0u128 { break }
+                let _ = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
+                    const_index, module_index, body_id, mut env, mut returning, depth, mut steps)
+                if !returning.is_empty() { break }
+            }
+            EvalValue.Unit
+        },
+        NodeKind.Loop => {
+            let body_id = child(parsed, item, 0u32)
+            loop {
+                let _ = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
+                    const_index, module_index, body_id, mut env, mut returning, depth, mut steps)
+                if !returning.is_empty() { break }
+            }
+            EvalValue.Unit
+        },
         NodeKind.If => {
             let mark = env.len()
             let cond_id = child(parsed, item, 0u32)
@@ -1114,6 +1146,30 @@ fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>
         NodeKind.Call => {
             let callee = node(parsed, child(parsed, item, 0u32))
             let arguments = node(parsed, child(parsed, item, 1u32))
+            if let present(fact) = fact_opt, let present(Binding.Abort) = fact.binding {
+                throw CheckError(CheckPhase.Constant, item.span, "unreachable_unchecked reached during constant evaluation")
+            }
+            if callee.kind.is(NodeKind.Field) {
+                let m = node(parsed, child(parsed, callee, 1u32))
+                let msp = read bytes[m.span.begin as usize..m.span.end as usize]
+                let b0 = node(parsed, child(parsed, callee, 0u32))
+                if b0.kind.is(NodeKind.Field),
+                    read bytes[node(parsed, child(parsed, b0, 1u32)).span.begin as usize..node(parsed, child(parsed, b0, 1u32)).span.end as usize] == b"hint",
+                    read bytes[node(parsed, child(parsed, b0, 0u32)).span.begin as usize..node(parsed, child(parsed, b0, 0u32)).span.end as usize] == b"core" {
+                    if msp == b"assert_unchecked" && arguments.children.end - arguments.children.begin == 1u32 {
+                        let cond = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
+                            const_index, module_index, child(parsed, arguments, 0u32), mut env, mut returning, depth, mut steps)
+                        let (_, bits) = try eval_bits(read cond, item.span)
+                        if bits == 0u128 {
+                            throw CheckError(CheckPhase.Constant, item.span, "assert_unchecked precondition is false")
+                        }
+                        return EvalValue.Bits(Scalar.Unit, 0u128)
+                    }
+                    if msp == b"cold_path" {
+                        return EvalValue.Bits(Scalar.Unit, 0u128)
+                    }
+                }
+            }
             if let present(fact) = fact_opt, let present(Binding.IntegerMethod(method)) = fact.binding {
                 let recv_id = child(parsed, callee, 0u32)
                 let recv = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
@@ -1286,7 +1342,7 @@ internal fn scalar_expression<region r>(read context: super.super.Context<region
     var visiting = List<bool>()
     visiting.resize(context.constants.len(), false)
     for _ in 0usize..context.constants.len() {
-        bodies.push(BodyFacts(0usize, List<super.super.Expression?>(), alloc.hash_map.Map<u32, super.super.MutArgument>(),
+        bodies.push(BodyFacts(List<super.super.ClosureCapture>(), 0usize, List<super.super.Expression?>(), alloc.hash_map.Map<u32, super.super.MutArgument>(),
             Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
         values.push(none)
         cache.push(none)
