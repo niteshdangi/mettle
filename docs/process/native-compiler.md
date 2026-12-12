@@ -347,7 +347,9 @@ readonly view sourced from that parameter. Specialization preserves the
 source index, and IR verification traces each return back to that input.
 Guard acquisition and `from static` results are not supported by this path.
 
-Fixed-signature `extern "C"` definitions with supported scalar and pointer
+Fixed-signature and variadic `extern "C"` definitions with supported scalar,
+C-layout aggregate, and pointer types, including `VaList` (`arg`, `copy`, `end`)
+and cursor liveness checks.
 types go through ordinary body checking, lowering and IR verification. The
 backend exports the C symbol and applies ABI extension attributes to narrow
 integers on definitions and calls. Library builds can emit LLVM IR or an
@@ -362,6 +364,9 @@ IR verifies the destructor, the field and receiver types, the concrete
 callee's unsafe signature, and each argument. The raw pointer
 is passed directly to the witness; no general raw place or safe loan is created.
 The caller of the unsafe code must ensure the pointer has provenance for live,
+aligned storage; safe mutable views dereference for assignment without `unsafe`.
+Thin pointers support `read`, `write`, `ptr<mut T?>`, and sized `PanicHookInfo` pointees;
+float `to_int_unchecked<Int>` is checked in `unsafe` contexts.
 aligned, initialized storage of the exact pointee and exclusive access without
 conflicting aliases for the whole call. Neither checking nor LLVM lowering
 assumes those obligations are proved by the pointer's type.
@@ -682,7 +687,10 @@ optional from an owned root or enter a tag-checked match with a shared payload
 place. Replacement transfers the new value even if dropping the old payload
 unwinds. Matching does not move the payload, and native payload borrows stay
 within the arm. Unsafe callers must synchronize accesses and must not
-invalidate a live borrow. General mutable and aggregate statics remain unsupported.
+invalidate a live borrow. Mutable scalar statics, repeat-array statics,
+foreign static declarations, and deferred static types (tuples, pointers,
+Outcome, and views) are supported in frontend checking and lowering. General
+mutable aggregate statics remain unsupported.
 LLVM emits typed immutable storage and checks the index before computing the
 element address. Runtime scalar array literals and repeats use fixed-layout
 local storage; repeats evaluate their operand once and fill with a loop.

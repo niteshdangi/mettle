@@ -836,7 +836,7 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
             Operation.StaticAddress(id) => {
                 if id.index >= program.statics.len() { core.panic.panic("invalid static id in slot_data_type") }
                 return match program.statics[id.index].initializer {
-                    mettle_types.StaticInitializer.Scalar(scalar, _) => DataType.ReadScalarPlace(scalar),
+                    mettle_types.StaticInitializer.Scalar(scalar, _) | mettle_types.StaticInitializer.MutableScalar(scalar, _) => DataType.ReadScalarPlace(scalar),
                     mettle_types.StaticInitializer.AtomicNull(scalar) => DataType.ReadAtomicPointer(scalar),
                     mettle_types.StaticInitializer.EmptyOptionalCell(payload) => DataType.ReadOptionalCell(payload)
                 }
@@ -1154,7 +1154,7 @@ fn storage_type(read program: Program, read function: Function, read block: Bloc
         Operation.StaticAddress(id) => {
             if id.index >= program.statics.len() { core.panic.panic("out-of-range static in storage_type") }
             match program.statics[id.index].initializer {
-                mettle_types.StaticInitializer.Scalar(scalar, _) => DataType.Scalar(scalar),
+                mettle_types.StaticInitializer.Scalar(scalar, _) | mettle_types.StaticInitializer.MutableScalar(scalar, _) => DataType.Scalar(scalar),
                 mettle_types.StaticInitializer.EmptyOptionalCell(id) => DataType.Optional(mettle_types.CopyPayload.Product(id)),
                 mettle_types.StaticInitializer.AtomicNull(_) => core.panic.panic("atomic static in storage_type")
             }
@@ -1745,6 +1745,16 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
                     append_format(mut out, f"@mettle.static.{index} = private constant {ty} {bits}\n")
                 }
             },
+            mettle_types.StaticInitializer.MutableScalar(scalar, bits) => {
+                let ty = llvm_type(scalar)
+                if scalar.is_float() {
+                    append_format(mut out, f"@mettle.static.{index} = private global {ty} ")
+                    append_float_constant(mut out, scalar, bits)
+                    out.push('\n')
+                } else {
+                    append_format(mut out, f"@mettle.static.{index} = private global {ty} {bits}\n")
+                }
+            },
             mettle_types.StaticInitializer.AtomicNull(_) =>
                 append_format(mut out, f"@mettle.static.{index} = private global ptr null, align 8\n"),
             mettle_types.StaticInitializer.EmptyOptionalCell(id) => {
@@ -1932,6 +1942,7 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
         append_atomic_compare_exchange(mut out)
     }
     if can_abort { out.push_str("declare void @llvm.trap()\n\n") }
+    out.push_str("declare void @llvm.va_start.p0(ptr)\ndeclare void @llvm.va_copy.p0(ptr, ptr)\ndeclare void @llvm.va_end.p0(ptr)\n")
     if has_overflow || (can_panic && (if let OverflowChecks.On = checks { true } else { false })) {
         for scalar in [Scalar.I8, Scalar.I16, Scalar.I32, Scalar.I64, Scalar.I128, Scalar.U8, Scalar.U16, Scalar.U32, Scalar.U64, Scalar.U128] {
             let ty = llvm_type(scalar)

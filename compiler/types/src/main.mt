@@ -148,7 +148,7 @@ extend Scalar {
 pub copy enum PointerAccess { Read, Mut }
 
 pub copy enum AtomicOrdering { Relaxed, Release, Acquire, AcqRel, SeqCst }
-pub copy enum StaticInitializer { Scalar(Scalar, u128), AtomicNull(Scalar), EmptyOptionalCell(ProductId) }
+pub copy enum StaticInitializer { Scalar(Scalar, u128), MutableScalar(Scalar, u128), AtomicNull(Scalar), EmptyOptionalCell(ProductId) }
 
 pub copy type ProductId { pub module_index: usize; pub index: usize }
 

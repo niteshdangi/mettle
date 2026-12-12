@@ -118,6 +118,7 @@ type FunctionHeader {
     region_binder: NodeId?
     constructor: ProductId?
     asynchronous: bool
+    variadic_cursor: List<u8>?
 }
 
 pub enum AsyncKind {
@@ -738,9 +739,9 @@ copy type MacroId { module_index: usize; declaration: NodeId; exported: bool }
 copy type MacroLink { target: MacroId; exported: bool }
 
 copy type ImportItem { id: NodeId; offset: u32; exported: bool }
-copy type ConstantArrayElements { start: usize; count: usize; declaration: Span; static_storage: bool }
+copy type ConstantArrayElements { start: usize; count: usize; declaration: Span; static_storage: bool; repeat: bool }
 copy enum ConstantType { Scalar(Scalar), StaticText(NodeId), StaticScalar(Scalar, usize), StaticAtomic(Scalar, usize), StaticOptionalCell(NodeId, usize), StaticProduct, Deferred(NodeId) }
-copy type Constant { module_index: usize; initializer: NodeId; ty: ConstantType; visibility: ModuleVisibility; elements: ConstantArrayElements? }
+copy type Constant { module_index: usize; initializer: NodeId; ty: ConstantType; visibility: ModuleVisibility; elements: ConstantArrayElements?; is_static: bool; mutable: bool }
 
 extend ConstantType {
     fn value_type(): ValueType {
@@ -824,6 +825,8 @@ type Declarations {
     coroutines: Map<usize, (FunctionId, EnumId, DataType)>
     async_functions: Map<usize, AsyncKind>
     member_substitutions: Map<usize, Map<List<u8>, TypeIdentity>>
+    foreign_statics: List<(NodeId, List<u8>, bool, NodeId)>
+    variadic_cursors: Map<usize, List<u8>>
 }
 
 copy enum ValueType {
@@ -834,7 +837,7 @@ copy enum ValueType {
     Outcome(OutcomeType), Optional(mettle_types.CopyPayload), StaticText, BorrowedText, NamedText(usize), ReadByteProduct(ProductId),
     RawBytePointer(ProductId?, usize?), Callable(usize), RegionProduct(ProductId, SliceBacking),
     ExclusiveByteDescriptor(ProductId, SliceBacking), TrackedSlice(SliceElement, SliceBacking),
-    AtomicPlace(Scalar), AtomicOrdering
+    AtomicPlace(Scalar), AtomicOrdering, VaList
 }
 
 extend ValueType {
@@ -888,7 +891,7 @@ extend ValueType {
             ValueType.Enumeration(_) | ValueType.Outcome(_) | ValueType.Optional(_) => true,
             ValueType.ConstantArray(_) | ValueType.Array(_) => true,
             ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.BorrowedProducts(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => true,
-            ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) | ValueType.AtomicPlace(_) | ValueType.AtomicOrdering => true,
+            ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) | ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList => true,
             _ => false
         }
     }
@@ -1073,7 +1076,7 @@ extend IntegerTypes {
             ValueType.ConstantArray(_) | ValueType.Array(_) => none,
             ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.BorrowedProducts(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => none,
             ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) => none,
-            ValueType.AtomicPlace(_) | ValueType.AtomicOrdering => none,
+            ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList => none,
             ValueType.Integer(index) => {
                 let root = self.root_of(index)
                 self.entries[root].scalar
@@ -1135,7 +1138,8 @@ extend IntegerTypes {
             (ValueType.DoublePointer(aa, _), ValueType.Pointer(b)) | (ValueType.Pointer(b), ValueType.DoublePointer(aa, _)) => (aa as u32) == (b.access as u32),
             (ValueType.AtomicPlace(a), ValueType.AtomicPlace(b)) => a.is(b),
             (ValueType.AtomicOrdering, ValueType.AtomicOrdering) => true,
-            (ValueType.AtomicPlace(_) | ValueType.AtomicOrdering, _) | (_, ValueType.AtomicPlace(_) | ValueType.AtomicOrdering) => false,
+            (ValueType.VaList, ValueType.VaList) => true,
+            (ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList, _) | (_, ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList) => false,
             (ValueType.ByteSlicePointer(a), ValueType.ByteSlicePointer(b)) => a as u32 == b as u32,
             (ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_), _) | (_, ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_)) => false,
             (ValueType.StaticBytes, _) | (_, ValueType.StaticBytes) => false,
@@ -1538,6 +1542,7 @@ fn require_type(mut body: Body, value: ValueType?, expected: ValueType, span: Sp
     if let ValueType.Callable(_) = expected { throw CheckError(CheckPhase.Type, span, "value does not match the expected callable type") }
     if let ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) = expected { throw CheckError(CheckPhase.Type, span, "value does not match the expected raw pointer type") }
     if let ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) = actual { throw CheckError(CheckPhase.Type, span, "expected a scalar, found a raw pointer") }
+    if let ValueType.VaList = actual { throw CheckError(CheckPhase.Ownership, span, "a variadic cursor cannot escape its invocation") }
     let expected = if let present(scalar) = body.integers.known(expected) { scalar } else { Scalar.I32 }
     let found = if let present(scalar) = body.integers.known(actual) { scalar } else { Scalar.I32 }
     let message = match (expected, found) {
@@ -1929,8 +1934,9 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         let definition = match take checked {
             success(definition) => take definition,
             failure(error) => {
-                if let ConstantType.StaticScalar(_, _) = constant.ty, let CheckPhase.Feature = error.phase,
-                    error.message == "unsupported expression in native required constant" {
+                if constant.is_static &&
+                    ((if let CheckPhase.Feature = error.phase { error.message == "unsupported expression in native required constant" } else { false }) ||
+                     (if let CheckPhase.Constant = error.phase { error.message == "non-const function cannot be called in a constant expression" } else { false })) {
                     throw CheckError(CheckPhase.Constant, error.span, "static initializer requires a validated constant expression")
                 }
                 throw error
@@ -2242,7 +2248,12 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         if let ConstantType.StaticScalar(scalar, _) = constant.ty {
             let span = node(source_file(sources, constant.module_index).syntax, constant.initializer).span
             let present(constants.Value.Bits(bits)) = values[index] else { throw unsupported(span) }
-            statics.push((mettle_types.StaticInitializer.Scalar(scalar, bits), span))
+            let static_init = if constant.mutable {
+                mettle_types.StaticInitializer.MutableScalar(scalar, bits)
+            } else {
+                mettle_types.StaticInitializer.Scalar(scalar, bits)
+            }
+            statics.push((static_init, span))
         }
         if let ConstantType.StaticAtomic(scalar, _) = constant.ty {
             let owner = constant.module_index
@@ -2263,13 +2274,22 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         }
         if let present(array) = constant.elements {
             var elements = with_capacity<u128>(array.count)
-            for position in array.start..array.start + array.count {
-                let present(value) = values[position] else { panic("missing evaluated array element") }
+            if array.repeat {
+                let present(value) = values[array.start] else { panic("missing evaluated array element") }
                 let constants.Value.Bits(bits) = value else {
                     let syntax = read source_file(sources, constant.module_index).syntax
-                    throw unsupported(node(syntax, constant_items[position].initializer).span)
+                    throw unsupported(node(syntax, constant_items[array.start].initializer).span)
                 }
-                elements.push(bits)
+                for _ in 0usize..array.count { elements.push(bits + 0u128) }
+            } else {
+                for position in array.start..array.start + array.count {
+                    let present(value) = values[position] else { panic("missing evaluated array element") }
+                    let constants.Value.Bits(bits) = value else {
+                        let syntax = read source_file(sources, constant.module_index).syntax
+                        throw unsupported(node(syntax, constant_items[position].initializer).span)
+                    }
+                    elements.push(bits)
+                }
             }
             let span = node(source_file(sources, constant.module_index).syntax, constant.initializer).span
             constant_arrays.push(CheckedConstantArray(index, constant.ty.scalar(), take elements, span, array.static_storage))

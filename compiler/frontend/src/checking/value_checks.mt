@@ -905,6 +905,9 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                         let Pointee.Product(product) = thin.pointee else { throw unsupported(item.span) }
                         (product, true)
                     },
+                    ValueType.VaList => {
+                        throw CheckError(CheckPhase.Name, node(parsed, child(parsed, item, 1u32)).span, "unknown field")
+                    },
                     _ => throw unsupported(item.span)
                 }
                 let (field_index, value) = try product_field(context, product, item)
@@ -1009,6 +1012,9 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             found.scalar
         } else if let present(index) = try constant_target(context, scope, identifier, item.span) {
             let constant = context.constants[index]
+            if constant.mutable && !body.unsafe_context {
+                throw CheckError(CheckPhase.Unsafe, item.span, "operation requires an unsafe block or unsafe function")
+            }
             if let ConstantType.StaticAtomic(scalar, slot) = constant.ty {
                 if body.required_constant { throw unsupported(item.span) }
                 if !projecting { throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of static storage") }

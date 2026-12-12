@@ -96,8 +96,8 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
     if try raw_witness_call(context, mut body, id, callee, arguments, reachable, mark) {
         return ReceiverCall.Checked(checked_fact(body, id).or_panic().scalar)
     }
-    let member = node(parsed, child(parsed, callee, 1u32))
-    let base = child(parsed, callee, 0u32)
+    let member = node(parsed, child(parsed, path, 1u32))
+    let base = child(parsed, path, 0u32)
     let receiver_node = node(parsed, base)
     let spelling = read bytes[member.span.begin as usize..member.span.end as usize]
     if !body.required_constant && spelling == b"or_insert" && arguments.children.end - arguments.children.begin == 1u32 &&
@@ -234,13 +234,71 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                 found.scalar
             }
             else { try expression(context, mut body, receiver_id, reachable, false, false, none, false, false, true) }
+        if let present(ValueType.VaList) = input {
+            let arg_count = arguments.children.end - arguments.children.begin
+            if let present(place) = placed.as_view() {
+                try body.check_unloaned(place.path.root, place.path.fields.as_slice(), receiver_node.span, reachable, LoanMode.Exclusive)
+                if let Binding.Local(slot) = place.target.binding {
+                    if body.taken_places.contains((false, slot)) {
+                        throw CheckError(CheckPhase.Ownership, receiver_node.span, "value may have been moved")
+                    }
+                    if spelling == b"end" {
+                        if arg_count != 0u32 { throw CheckError(CheckPhase.Type, arguments.span, "invalid primitive operation or operand types") }
+                        let _ = body.taken_places.insert((false, slot))
+                        let unit = present(ValueType.Concrete(Scalar.Unit))
+                        body.record(id, Fact(unit, present(Binding.Ext(53u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+                        return ReceiverCall.Checked(unit)
+                    }
+                }
+            }
+            if spelling == b"copy" || spelling == b"clone" {
+                if arg_count != 0u32 { throw CheckError(CheckPhase.Type, arguments.span, "invalid primitive operation or operand types") }
+                let res = present(ValueType.VaList)
+                body.record(id, Fact(res, present(Binding.Ext(52u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+                return ReceiverCall.Checked(res)
+            }
+            if spelling == b"arg" || spelling == b"next_arg" {
+                if !body.unsafe_context {
+                    throw CheckError(CheckPhase.Unsafe, item.span, "operation requires an unsafe block or unsafe function")
+                }
+                if arg_count != 0u32 || !callee.kind.is(NodeKind.GenericApply) {
+                    throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
+                }
+                let gargs = node(parsed, child(parsed, callee, 1u32))
+                if gargs.children.end - gargs.children.begin != 1u32 {
+                    throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
+                }
+                let targ = try super.super.generic_type_argument(parsed, child(parsed, gargs, 0u32))
+                let dt_res = capture super.super.types.nominal_types.signature_type(context.sources, context.declarations, context.layouts,
+                    context.mounts, context.libraries, context.owner.module_index, targ, true, true, false, false)
+                let success(dt) = dt_res else {
+                    throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
+                }
+                let valid = match dt {
+                    DataType.Scalar(sc) => !sc.is(Scalar.F32) && !sc.is(Scalar.Bool) && !sc.is(Scalar.Char) &&
+                        !sc.is(Scalar.Unit) && !sc.is(Scalar.Never) &&
+                        (sc.integer_width() == 0u32 || sc.integer_width() >= 32u32),
+                    DataType.Pointer(_) => true,
+                    DataType.Product(p) => context.declarations[p.module_index].products[p.index].c_layout,
+                    _ => false
+                }
+                if !valid {
+                    throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
+                }
+                let res = present(ValueType.from_data(dt))
+                body.record(id, Fact(res, present(Binding.Ext(51u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+                return ReceiverCall.Checked(res)
+            }
+            throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
+        }
         if let present(result) = try check_intrinsic_receiver(context, mut body, id, base, operand, placed, mark,
             receiver_id, receiver_node.span, member.span, input, arguments, explicit, atomic_method, reachable) {
             return result
         }
         let is_ptr_builtin = spelling == b"add" || spelling == b"sub" || spelling == b"offset" ||
             spelling == b"cast" || spelling == b"cast_const" || spelling == b"cast_mut" ||
-            spelling == b"is_null" || spelling == b"addr" || spelling == b"read_unaligned"
+            spelling == b"is_null" || spelling == b"addr" || spelling == b"read_unaligned" ||
+            spelling == b"write" || spelling == b"read"
         let nominal_input = input
         let nominal = match take nominal_input {
             present(ValueType.Product(product)) => present((product, true)),
@@ -1780,6 +1838,29 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         }
     }
     if !body.required_constant, let present(ValueType.Pointer(pt)) = input {
+        if spelling == b"write" && arguments.children.end - arguments.children.begin == 1u32 {
+            if !body.unsafe_context {
+                throw CheckError(CheckPhase.Unsafe, member.span, "operation requires an unsafe block or unsafe function")
+            }
+            if let PointerAccess.Read = pt.access {
+                throw CheckError(CheckPhase.Type, receiver_node.span, "cannot write through a read pointer")
+            }
+            let val_id = child(parsed, arguments, 0u32)
+            let expected = ValueType.from_data(pt.pointee.value_type())
+            let actual = try expression(context, mut body, val_id, reachable, false, false, present(expected), false, false, true)
+            try require_type(mut body, actual, expected, node(parsed, val_id).span)
+            let res = if actual.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+            body.record(id, Fact(res, present(Binding.Ext(6u8, 0u8, receiver_id, val_id, NodeId(0u32))), none))
+            return ReceiverCall.Checked(res)
+        }
+        if spelling == b"read" && arguments.children.begin == arguments.children.end {
+            if !body.unsafe_context {
+                throw CheckError(CheckPhase.Unsafe, member.span, "operation requires an unsafe block or unsafe function")
+            }
+            let res = present(ValueType.from_data(pt.pointee.value_type()))
+            body.record(id, Fact(res, present(Binding.Ext(5u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+            return ReceiverCall.Checked(res)
+        }
         if (spelling == b"cast_const" || spelling == b"cast_mut") && arguments.children.begin == arguments.children.end {
             let acc = if spelling == b"cast_const" { PointerAccess.Read } else { PointerAccess.Mut }
             let res = present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt.pointee)))
@@ -1806,6 +1887,37 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             body.record(id, Fact(res, present(Binding.Ext(4u8, if is_sub { 1u8 } else { 0u8 }, receiver_id, off_id, NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
+    }
+    if spelling == b"to_int_unchecked" {
+        if !body.unsafe_context {
+            throw CheckError(CheckPhase.Unsafe, item.span, "operation requires an unsafe block or unsafe function")
+        }
+        if arguments.children.begin != arguments.children.end || !callee.kind.is(NodeKind.GenericApply) {
+            throw CheckError(CheckPhase.Type, callee.span, "invalid primitive operation or operand types")
+        }
+        let is_float = if let present(ValueType.Concrete(sc)) = input { sc.is_float() } else { false }
+        if !is_float {
+            throw CheckError(CheckPhase.Type, callee.span, "invalid primitive operation or operand types")
+        }
+        let gargs = node(parsed, child(parsed, callee, 1u32))
+        if gargs.children.end - gargs.children.begin != 1u32 {
+            throw CheckError(CheckPhase.Type, callee.span, "invalid primitive operation or operand types")
+        }
+        let targ = try super.super.generic_type_argument(parsed, child(parsed, gargs, 0u32))
+        let dt_res = capture super.super.types.nominal_types.signature_type(context.sources, context.declarations, context.layouts,
+            context.mounts, context.libraries, context.owner.module_index, targ, true, true, false, false)
+        let success(dt) = dt_res else {
+            throw CheckError(CheckPhase.Type, callee.span, "invalid primitive operation or operand types")
+        }
+        let DataType.Scalar(target_sc) = dt else {
+            throw CheckError(CheckPhase.Type, callee.span, "invalid primitive operation or operand types")
+        }
+        if target_sc.integer_width() == 0u32 {
+            throw CheckError(CheckPhase.Type, callee.span, "invalid primitive operation or operand types")
+        }
+        let res = present(ValueType.Concrete(target_sc))
+        body.record(id, Fact(res, none, none))
+        return ReceiverCall.Checked(res)
     }
     if !body.required_constant, let present(val) = input, !val.is_non_scalar(),
         let sc = body.integers.known(val).or(Scalar.I32), sc.integer_width() != 0u32 && integer_method.is_none() {

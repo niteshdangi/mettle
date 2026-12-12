@@ -1004,6 +1004,12 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
         Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), none, false, none, asynchronous)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
+    if !required_constant, let present(cursor_name) = context.declarations[context.owner.module_index].variadic_cursors.get(context.owner.index) {
+        let slot = body.local_count
+        body.local_count += 1usize
+        let _ = body.addressed_locals.insert(slot + 0usize)
+        body.bind_local(cursor_name.as_slice().to_vec(), Local(present(ValueType.VaList), Binding.Local(slot), true))
+    }
     let result = match take capture expression(context, mut body, root, true, expected.is_byte_view(), false, present(expected)) {
         success(result) => result,
         failure(error) => {
@@ -1016,6 +1022,9 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
         }
     }
     let span = node(parsed, root).span
+    if let present(ValueType.VaList) = result {
+        throw CheckError(CheckPhase.Ownership, span, "a variadic cursor cannot escape its invocation")
+    }
     if required_constant || match expected {
         ValueType.RegionProduct(_, _) | ValueType.NamedText(_) | ValueType.StaticText | ValueType.TrackedSlice(_, _) => true,
         _ => false

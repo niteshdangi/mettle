@@ -2,7 +2,7 @@ import alloc.vec.{ List, with_capacity }
 import mettle_foundation.{ Diagnostics, Span }
 import mettle_frontend.{ Binding, BodyFacts, CheckedModule, IntegerMethod, SourceFile, SourceModule, source_file }
 import mettle_frontend as frontend
-import mettle_ir.{ Arithmetic, ArrayArgument, Bitwise, Comparison, Edge, ExtOp, FunctionId, Instruction, Operation, Terminator }
+import mettle_ir.{ Arithmetic, ArrayArgument, Bitwise, Comparison, Edge, ExtOp, FunctionId, Instruction, Operation, StaticId, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed, text_literal }
 import mettle_types.{ CopyPayload, DataType, FieldType, Pointee, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
 import super.{ Builder, LocalEvent, LoweringError, Value, Work, binary, callee_param_names, child, coerce_call_arg, emit_zero_value, lower_bytes_eq, operator, owns_value, unwrap_byte_list_chain, value_type }
@@ -378,6 +378,10 @@ pub parent fn lower_assignment(mut builder: Builder, read source: SourceFile, re
         else if let present(index) = position { builder.locals[index].value }
         else if let present(Binding.Parameter(index)) = fact.binding {
             builder.emit_value(Operation.Parameter(index), signature.parameters[index], at)
+            try builder.pop_value(at)
+        } else if let present(Binding.StaticScalar(slot)) = fact.binding {
+            let scalar = try right.scalar(at)
+            builder.emit_value(Operation.StaticAddress(StaticId(slot)), DataType.ScalarPlace(scalar), at)
             try builder.pop_value(at)
         } else if let present(Binding.ProjectPlace(_, _) | Binding.Project(_, _)) = fact.binding {
             try storage_place(mut builder, source, parsed, checked, expressions, signature, child(parsed, item, 0usize), true)
