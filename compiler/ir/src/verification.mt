@@ -631,6 +631,19 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         return result
     }
     if k >= 9u8 && k <= 11u8 {
+        if ext.flags == 1u8 {
+            let res_ty = ext.decode_type()
+            try verify_ext_decoded_type(program, res_ty, span)
+            let DataType.Product(pid) = res_ty else { throw InvalidIr(Violation.Operand, span) }
+            let present(prod) = nominal_product(program, pid) else { throw InvalidIr(Violation.Operand, span) }
+            if prod.fields.len() != 2usize { throw InvalidIr(Violation.Operand, span) }
+            let DataType.Scalar(sc) = prod.fields[0usize] else { throw InvalidIr(Violation.Operand, span) }
+            if ext.a >= values.len() || ext.b >= values.len() || sc.integer_width() == 0u32 ||
+                !values[ext.a].is(DataType.Scalar(sc)) || !values[ext.b].is(DataType.Scalar(sc)) {
+                throw InvalidIr(Violation.Operand, span)
+            }
+            return res_ty
+        }
         if ext.a >= values.len() || ext.b >= values.len() || ext.scalar.integer_width() == 0u32 ||
             !values[ext.a].is(DataType.Scalar(ext.scalar)) || !values[ext.b].is(DataType.Scalar(ext.scalar)) {
             throw InvalidIr(Violation.Operand, span)

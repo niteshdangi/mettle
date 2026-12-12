@@ -3729,6 +3729,11 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
         let right = try builder.pop_value(span)
         let left = try builder.pop_value(span)
         let sc = try left.scalar(span)
+        if flags == 1u8 {
+            let present(res_ty) = value_type(fact) else { throw LoweringError.Inconsistent(span) }
+            builder.emit_value(Operation.Ext(ExtOp.make(k, res_ty, left.slot, right.slot, 0usize, 1u8)), res_ty, span)
+            return
+        }
         builder.emit_value(Operation.Ext(ExtOp.make(k, DataType.Scalar(sc), left.slot, right.slot)),
             DataType.Optional(CopyPayload.Scalar(sc)), span)
         return

@@ -180,6 +180,25 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
     let scalar = op.scalar
     let ty = llvm_type(scalar)
     if k >= 9u8 && k <= 11u8 {
+        if op.flags == 1u8 {
+            let res_ty = op.decode_type()
+            let DataType.Product(pid) = res_ty else { throw EmitError.InvalidIr(span) }
+            let present(prod) = mettle_ir.nominal_product(program, pid) else { throw EmitError.InvalidIr(span) }
+            let DataType.Scalar(ovf_sc) = prod.fields[0usize] else { throw EmitError.InvalidIr(span) }
+            let oty = llvm_type(ovf_sc)
+            let osign = if ovf_sc.is_signed() { "s" } else { "u" }
+            let oname = if k == 9u8 { "add" } else if k == 10u8 { "sub" } else { "mul" }
+            append_format(mut out, f"  %ovf.r.{index} = call {{ {oty}, i1 }} @llvm.{osign}{oname}.with.overflow.{oty}({oty} ")
+            append_value(mut out, value_at(block, block_id, base, op.a))
+            append_format(mut out, f", {oty} ")
+            append_value(mut out, value_at(block, block_id, base, op.b))
+            append_format(mut out, f")\n  %ovf.v.{index} = extractvalue {{ {oty}, i1 }} %ovf.r.{index}, 0\n  %ovf.o.{index} = extractvalue {{ {oty}, i1 }} %ovf.r.{index}, 1\n  %ovf.p.{index} = insertvalue ")
+            append_data_type(mut out, program, res_ty)
+            append_format(mut out, f" zeroinitializer, {oty} %ovf.v.{index}, 0\n  %v{index} = insertvalue ")
+            append_data_type(mut out, program, res_ty)
+            append_format(mut out, f" %ovf.p.{index}, i1 %ovf.o.{index}, 1\n")
+            return
+        }
         let sign = if scalar.is_signed() { "s" } else { "u" }
         let name = if k == 9u8 { "add" } else if k == 10u8 { "sub" } else { "mul" }
         append_format(mut out, f"  %chk.r.{index} = call {{ {ty}, i1 }} @llvm.{sign}{name}.with.overflow.{ty}({ty} ")

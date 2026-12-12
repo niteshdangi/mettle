@@ -1951,6 +1951,27 @@ fn check_scalar_receiver<region r>(read context: Context<region r>, mut body: Bo
         body.record(id, Fact(res, present(Binding.ScalarMethod(op, receiver_id, arg0, arg1)), none))
         return present(ReceiverCall.Checked(res))
     }
+    let ovf_1 = argc == 1u32 && (spelling == b"overflowing_add" || spelling == b"overflowing_sub" || spelling == b"overflowing_mul")
+    if ovf_1 {
+        let arg0 = child(parsed, arguments, 0u32)
+        let exp_arg = ValueType.Concrete(sc)
+        let av = try expression(context, mut body, arg0, reachable, false, false, present(exp_arg))
+        try require_type(mut body, av, exp_arg, node(parsed, arg0).span)
+        var key = List<(usize, usize, usize)>()
+        let c0 = TupleComponent.Scalar(sc)
+        let c1 = TupleComponent.Scalar(Scalar.Bool)
+        c0.append_key(mut key)
+        c1.append_key(mut key)
+        let present(tuple_id) = context.tuples.get(key) else {
+            body.product_demand = present(ProductDemand.TupleExpr(context.owner.module_index, id,
+                alloc.vec.from_array([c0, c1]), member))
+            throw unsupported(member)
+        }
+        let res = if av.is_present() { present(ValueType.Product(*tuple_id)) } else { none }
+        let kind: u8 = if spelling == b"overflowing_add" { 9u8 } else if spelling == b"overflowing_sub" { 10u8 } else { 11u8 }
+        body.record(id, Fact(res, present(Binding.Ext(kind, 1u8, receiver_id, arg0, NodeId(0u32))), none))
+        return present(ReceiverCall.Checked(res))
+    }
     let u32_0 = argc == 0u32 && (spelling == b"count_ones" || spelling == b"leading_zeros")
     let self_0 = argc == 0u32 && (spelling == b"reverse_bits" || spelling == b"swap_bytes" ||
         spelling == b"to_be" || spelling == b"to_le" || spelling == b"wrapping_neg" || spelling == b"clone")
