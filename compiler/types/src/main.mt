@@ -280,13 +280,15 @@ extend ScalarArray {
 
 pub copy enum DataType {
     Scalar(Scalar), Product(ProductId), RegionProduct(ProductId, SliceBacking), ExclusiveByteDescriptor(ProductId, SliceBacking), Enumeration(EnumId),
-    Array(ScalarArray), ArrayPlace(ScalarArray, PointerAccess),
+    Array(ScalarArray),
     MutableBytes(SliceBacking), TrackedSlice(SliceElement, SliceBacking),
     Pointer(ThinPointer), Callable(usize),
-    ScalarPlace(Scalar), ProductPlace(ProductId), ReadScalarPlace(Scalar), ReadProductPlace(ProductId), ReadEnumPlace(EnumId),
+    // A borrowed place of a scalar, product, enumeration or scalar array, read or mutable.
+    Place(Pointee, PointerAccess),
     Outcome(OutcomeType), Optional(CopyPayload), Text(SliceBacking), ReadByteProduct(ProductId),
     RawBytePointer(ProductId?), ByteSlicePointer(PointerAccess), ReadAtomicPointer(Scalar), AtomicOrdering,
-    ReadOptionalCell(ProductId), RawOptionalCell(ProductId),
+    // A `read T?` parameter place (Read) or the writable cell pointer derived from it (Mut).
+    OptionalCell(ProductId, PointerAccess),
     // A view of an erased (`any I`) value: its data pointer and the method table of an ErasedShape.
     Erased(usize),
     // A type represented directly in the compilation's TypeStore (strangler migration to TypeId).
@@ -308,9 +310,9 @@ extend CopyPayload {
         match self {
             CopyPayload.Scalar(scalar) => DataType.Scalar(scalar),
             CopyPayload.Product(id) => DataType.Product(id),
-            CopyPayload.ReadProduct(id) => DataType.ReadProductPlace(id),
+            CopyPayload.ReadProduct(id) => DataType.Place(Pointee.Product(id), PointerAccess.Read),
             CopyPayload.Enumeration(id) => DataType.Enumeration(id),
-            CopyPayload.ReadEnumeration(id) => DataType.ReadEnumPlace(id),
+            CopyPayload.ReadEnumeration(id) => DataType.Place(Pointee.Enumeration(id), PointerAccess.Read),
             CopyPayload.Callable(id) => DataType.Callable(id),
             CopyPayload.Text => DataType.Text(SliceBacking.Anonymous),
             CopyPayload.Erased(shape) => DataType.Erased(shape),
@@ -378,13 +380,8 @@ extend DataType {
     pub fn is(other: DataType): bool {
         match (self, other) {
             (DataType.Array(left), DataType.Array(right)) => left.is(right),
-            (DataType.ArrayPlace(left, a), DataType.ArrayPlace(right, b)) => left.is(right) && a as u32 == b as u32,
+            (DataType.Place(left, a), DataType.Place(right, b)) => ThinPointer(a, left).is(ThinPointer(b, right)),
             (DataType.Scalar(left), DataType.Scalar(right)) => left.is(right),
-            (DataType.ScalarPlace(left), DataType.ScalarPlace(right)) => left.is(right),
-            (DataType.ProductPlace(left), DataType.ProductPlace(right)) => left.is(right),
-            (DataType.ReadScalarPlace(left), DataType.ReadScalarPlace(right)) => left.is(right),
-            (DataType.ReadProductPlace(left), DataType.ReadProductPlace(right)) => left.is(right),
-            (DataType.ReadEnumPlace(left), DataType.ReadEnumPlace(right)) => left.is(right),
             (DataType.ReadByteProduct(left), DataType.ReadByteProduct(right)) => left.is(right),
             (DataType.RawBytePointer(left), DataType.RawBytePointer(right)) => match (left, right) {
                 (none, none) => true,
@@ -403,8 +400,7 @@ extend DataType {
             (DataType.Store(left), DataType.Store(right)) => left.same(right),
             (DataType.Pointer(left), DataType.Pointer(right)) => left.is(right),
             (DataType.ReadAtomicPointer(left), DataType.ReadAtomicPointer(right)) => left.is(right),
-            (DataType.ReadOptionalCell(left), DataType.ReadOptionalCell(right)) => left.is(right),
-            (DataType.RawOptionalCell(left), DataType.RawOptionalCell(right)) => left.is(right),
+            (DataType.OptionalCell(left, a), DataType.OptionalCell(right, b)) => left.is(right) && a as u32 == b as u32,
             (DataType.AtomicOrdering, DataType.AtomicOrdering) => true,
             (DataType.ByteSlicePointer(left), DataType.ByteSlicePointer(right)) => left as u32 == right as u32,
             (DataType.Outcome(left), DataType.Outcome(right)) => left.is(right),
@@ -515,9 +511,9 @@ extend DataType {
             DataType.Scalar(Scalar.Never) => none,
             DataType.Scalar(scalar) => present(CopyPayload.Scalar(scalar)),
             DataType.Product(id) | DataType.ReadByteProduct(id) => present(CopyPayload.Product(id)),
-            DataType.ReadProductPlace(id) => present(CopyPayload.ReadProduct(id)),
+            DataType.Place(Pointee.Product(id), PointerAccess.Read) => present(CopyPayload.ReadProduct(id)),
             DataType.Enumeration(id) => present(CopyPayload.Enumeration(id)),
-            DataType.ReadEnumPlace(id) => present(CopyPayload.ReadEnumeration(id)),
+            DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) => present(CopyPayload.ReadEnumeration(id)),
             DataType.Callable(id) => present(CopyPayload.Callable(id)),
             DataType.Text(_) => present(CopyPayload.Text),
             DataType.Erased(shape) => present(CopyPayload.Erased(shape)),
@@ -528,49 +524,49 @@ extend DataType {
 
     pub fn as_place(): DataType? {
         match self {
-            DataType.Array(array) => present(DataType.ArrayPlace(array, PointerAccess.Mut)),
-            DataType.Scalar(scalar) => if scalar.has_scalar_storage() { present(DataType.ScalarPlace(scalar)) } else { none },
-            DataType.Product(id) => present(DataType.ProductPlace(id)),
+            DataType.Array(array) => present(DataType.Place(Pointee.Array(array), PointerAccess.Mut)),
+            DataType.Scalar(scalar) => if scalar.has_scalar_storage() { present(DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut)) } else { none },
+            DataType.Product(id) => present(DataType.Place(Pointee.Product(id), PointerAccess.Mut)),
             _ => none
         }
     }
 
     pub fn stored_type(): DataType? {
         match self {
-            DataType.ArrayPlace(array, _) => present(DataType.Array(array)),
-            DataType.ScalarPlace(scalar) | DataType.ReadScalarPlace(scalar) => present(DataType.Scalar(scalar)),
-            DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => present(DataType.Product(id)),
-            DataType.ReadEnumPlace(id) => present(DataType.Enumeration(id)),
+            DataType.Place(Pointee.Array(array), _) => present(DataType.Array(array)),
+            DataType.Place(Pointee.Scalar(scalar), _) => present(DataType.Scalar(scalar)),
+            DataType.Place(Pointee.Product(id), _) => present(DataType.Product(id)),
+            DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) => present(DataType.Enumeration(id)),
             _ => none
         }
     }
 
     pub fn is_read_place(): bool {
         match self {
-            DataType.ReadScalarPlace(_) | DataType.ReadProductPlace(_) | DataType.ReadEnumPlace(_) | DataType.ArrayPlace(_, PointerAccess.Read) => true,
+            DataType.Place(Pointee.Scalar(_), PointerAccess.Read) | DataType.Place(Pointee.Product(_), PointerAccess.Read) | DataType.Place(Pointee.Enumeration(_), PointerAccess.Read) | DataType.Place(Pointee.Array(_), PointerAccess.Read) => true,
             _ => false
         }
     }
 
     pub fn is_receiver_borrow(): bool {
         match self {
-            DataType.ReadProductPlace(_) | DataType.ReadByteProduct(_) => true,
+            DataType.Place(Pointee.Product(_), PointerAccess.Read) | DataType.ReadByteProduct(_) => true,
             _ => false
         }
     }
 
     pub fn as_read_place(): DataType? {
         match self {
-            DataType.Array(array) => present(DataType.ArrayPlace(array, PointerAccess.Read)),
-            DataType.Scalar(scalar) => if scalar.has_scalar_storage() { present(DataType.ReadScalarPlace(scalar)) } else { none },
-            DataType.Product(id) => present(DataType.ReadProductPlace(id)),
-            DataType.Enumeration(id) => present(DataType.ReadEnumPlace(id)),
+            DataType.Array(array) => present(DataType.Place(Pointee.Array(array), PointerAccess.Read)),
+            DataType.Scalar(scalar) => if scalar.has_scalar_storage() { present(DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read)) } else { none },
+            DataType.Product(id) => present(DataType.Place(Pointee.Product(id), PointerAccess.Read)),
+            DataType.Enumeration(id) => present(DataType.Place(Pointee.Enumeration(id), PointerAccess.Read)),
             _ => none
         }
     }
 
     pub fn borrowed_field(): DataType {
-        if let DataType.Optional(CopyPayload.Product(id)) = self { return DataType.RawOptionalCell(id) }
+        if let DataType.Optional(CopyPayload.Product(id)) = self { return DataType.OptionalCell(id, PointerAccess.Mut) }
         if let present(place) = self.as_read_place() { place } else { self }
     }
 
@@ -683,8 +679,8 @@ extend TypeIdentity {
 }
 
 pub copy enum FieldType {
-    Scalar(Scalar), ThinPointer(PointerAccess, Pointee), ByteSlicePointer(PointerAccess), Product(ProductId), Enumeration(EnumId), StaticBytes,
-    Optional(CopyPayload), Outcome(OutcomeType), Text(SliceBacking), RegionText(usize), RegionSlice(Pointee, usize), RegionReadProduct(ProductId, usize), RegionMutProduct(ProductId, usize),
+    Scalar(Scalar), ThinPointer(PointerAccess, Pointee), ByteSlicePointer(PointerAccess), Product(ProductId), Enumeration(EnumId),
+    Optional(CopyPayload), Outcome(OutcomeType), Text(SliceBacking), Slice(Pointee, SliceBacking), RegionProduct(ProductId, usize, PointerAccess),
     ErasedMutWrite(ProductId, usize), MutableRegionBytes, ByteTail, Callable(usize), Array(ScalarArray),
     // `ptr<access any I>` in a generic owner (`Heap<any I>.p`): data pointer and method table, like DataType.Erased.
     ErasedPointer(PointerAccess, usize),

@@ -83,7 +83,8 @@ so the migration is incremental, not a parallel rewrite.
 - Step 4 slice/text/place families: `DataType.StaticText`/`BorrowedText`/`NamedText(i)` became
   `DataType.Text(SliceBacking)`; `StaticBytes`/`BorrowedBytes`/`BorrowedProducts(P)` became
   `TrackedSlice(Byte, Static)`/`TrackedSlice(Byte, Anonymous)`/`TrackedSlice(Product(P), Anonymous)`;
-  `ArrayPlace`/`ReadArrayPlace` became `ArrayPlace(ScalarArray, PointerAccess)`; `FieldType.StaticText`/
+  the place family (`ScalarPlace`, `ProductPlace`, `ReadScalarPlace`, `ReadProductPlace`, `ReadEnumPlace`,
+  `ArrayPlace`, `ReadArrayPlace`) became `DataType.Place(Pointee, PointerAccess)`; `FieldType.StaticText`/
   `BorrowedText` became `FieldType.Text(SliceBacking)`. Arms that previously did not see the old byte
   variants keep their behaviour through `DataType.is_static_bytes`/`is_borrowed_products`/`is_plain_view`
   (IR verifier, coercions, ownership). IR serialization tags are unchanged.
@@ -93,13 +94,15 @@ so the migration is incremental, not a parallel rewrite.
   arrays instead of panicking.
 - 3-stage fixed-point bootstrap (`tools/native/verify.sh`, `b == c`), all 6 focused machine
   owner tests, general `weak <expr>`, and `verify_store_datatype_and_ext_roundtrip` pass.
-- Still open (Step 4): the scalar/product/enum place family (`ScalarPlace`, `ProductPlace`,
-  `Read*Place`), `ReadOptionalCell`/`RawOptionalCell`, `FieldType.StaticBytes`/`Region*`, and the
-  frontend `ValueType` text/bytes variants, then moving what remains onto `DataType.Store(TypeId)`.
-- Still open (Step 5): `ptr<[T]>` generic arguments still bind `ptr<u8>`; slice arguments under local
-  application bindings still bind `[u8]`; remaining per-type materialization helpers in `generics/`
-  should become TypeId-based checking ported from bootstrap/semantics/generics.cpp and
-  bootstrap/instances/specialize.cpp.
+- Done (Step 4): frontend `ValueType` text/bytes now `Text(SliceBacking)` and `TrackedSlice`;
+  optional cells are `DataType.OptionalCell(ProductId, PointerAccess)` (Read = `read T?` place,
+  Mut = cell pointer); fields use `FieldType.Text(SliceBacking)`, `FieldType.Slice(Pointee, SliceBacking)`
+  and `FieldType.RegionProduct(ProductId, usize, PointerAccess)`.
+- Done (Step 5): `ptr<[T]>` arguments with non-byte elements bind the annotation's TypeStore id;
+  slice arguments under local bindings resolve their element against that application's substitutions.
+- Still open: moving the remaining closed families onto `DataType.Store(TypeId)` and replacing the
+  per-type materialization helpers in `generics/` with TypeId-based checking ported from
+  bootstrap/semantics/generics.cpp and bootstrap/instances/specialize.cpp.
 
 Focused fixtures live in `tests/source/run/machine`. Start with `native-heap-owner`,
 `native-heap-mut-scalar` and `native-heap-erased-owner-drop`. The latter checks size,

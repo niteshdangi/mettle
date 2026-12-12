@@ -4,7 +4,7 @@ import mettle_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile }
 import mettle_frontend as frontend
 import mettle_ir.{ Comparison, Edge, ExtOp, Operation, StaticId, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
-import mettle_types.{ CopyPayload, DataType, EnumId, Pointee, ProductId, Scalar, SliceBacking, SliceElement }
+import mettle_types.{ CopyPayload, DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
 import super.{ Builder, LocalValue, LoweringError, Value, Work, child, owns_value, value_type }
 import super.places.storage_place
 import super.patterns.{ collect_pattern_bindings, dispatch_pattern, field_data_type, lower_nested_pattern,
@@ -39,14 +39,14 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
     let (positive, negative) = match input.value_type {
         DataType.Outcome(outcome) => (outcome.ok.value_type(), present(outcome.err.value_type())),
         DataType.Optional(payload) => (payload.value_type(), none),
-        DataType.RawOptionalCell(payload) => {
+        DataType.OptionalCell(payload, PointerAccess.Mut) => {
             var scrut = child(parsed, item, 0usize)
             while parsed.nodes[scrut.index as usize].kind.is(NodeKind.Group) {
                 scrut = child(parsed, parsed.nodes[scrut.index as usize], 0usize)
             }
             let mut_cell = if let present(sf) = expressions.expression(scrut),
                 let present(CopyPayload.Product(_)) = sf.optional { true } else { false }
-            (if mut_cell { DataType.ProductPlace(payload) } else { DataType.ReadProductPlace(payload) }, none)
+            (if mut_cell { DataType.Place(Pointee.Product(payload), PointerAccess.Mut) } else { DataType.Place(Pointee.Product(payload), PointerAccess.Read) }, none)
         },
         DataType.ByteSlicePointer(_) => (DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), none),
         _ => throw LoweringError.Inconsistent(item.span)
@@ -70,7 +70,7 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
     if !simple_two {
         let mark = builder.locals.len()
         let borrowed = match input.value_type {
-            DataType.RawOptionalCell(_) | DataType.ByteSlicePointer(_) => true,
+            DataType.OptionalCell(_, PointerAccess.Mut) | DataType.ByteSlicePointer(_) => true,
             _ => false
         }
         let pos_root = if input.root.is_present() && owns_value(checked, positive) { builder.new_root(positive).root } else { none }
@@ -93,7 +93,7 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
                     builder.close(Terminator.SwitchOwnedOptional(payload, root, dest, take pos_edge, take neg_edge))
                 } else { builder.close(Terminator.SwitchOptional(payload, input.slot, take pos_edge, take neg_edge)) }
             },
-            DataType.RawOptionalCell(payload) => {
+            DataType.OptionalCell(payload, PointerAccess.Mut) => {
                 let pos_edge = builder.edge(pos_blk)
                 builder.close(Terminator.BranchOptionalCell(payload, input.slot, take pos_edge, take neg_edge))
             },
@@ -462,7 +462,7 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
         let present(Binding.TaggedPattern(alternate, binding_index)) = pattern.binding else { throw LoweringError.Inconsistent(arm.span) }
         let payload = if alternate { negative } else { present(positive) }
         let root = if input.root.is_present(), let present(ty) = payload, owns_value(checked, ty) { builder.new_root(ty).root } else { none }
-        let borrowed = !alternate && (match input.value_type { DataType.RawOptionalCell(_) | DataType.ByteSlicePointer(_) => true, _ => false })
+        let borrowed = !alternate && (match input.value_type { DataType.OptionalCell(_, PointerAccess.Mut) | DataType.ByteSlicePointer(_) => true, _ => false })
         let block = if borrowed { builder.continuation(none, arm.span, false, alloc.vec.from_array([positive])) }
             else { builder.continuation(if root.is_present() { none } else { payload }, arm.span) }
         if alternate { failed = present(builder.edge(block)); failure_root = root }
@@ -510,7 +510,7 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
                 builder.close(Terminator.SwitchOptional(payload, input.slot, take succeeded, take failed))
             }
         },
-        DataType.RawOptionalCell(payload) =>
+        DataType.OptionalCell(payload, PointerAccess.Mut) =>
             builder.close(Terminator.BranchOptionalCell(payload, input.slot, take succeeded, take failed)),
         DataType.ByteSlicePointer(access) => {
             let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
@@ -537,13 +537,13 @@ pub parent fn optional_cell_address(mut builder: Builder, source: frontend.CellS
         frontend.CellSource.Static(index) => Operation.StaticAddress(StaticId(index)),
         frontend.CellSource.Parameter(index) => Operation.Parameter(index)
     }
-    builder.emit_value(take address, DataType.ReadOptionalCell(payload), span)
+    builder.emit_value(take address, DataType.OptionalCell(payload, PointerAccess.Read), span)
 }
 
 pub parent fn optional_cell_pointer(mut builder: Builder, source: frontend.CellSource, payload: ProductId, span: Span): Value throws LoweringError {
     optional_cell_address(mut builder, source, payload, span)
     let address = try builder.pop_value(span)
-    builder.emit_value(Operation.ProjectOptionalCell(address.slot), DataType.RawOptionalCell(payload), span)
+    builder.emit_value(Operation.ProjectOptionalCell(address.slot), DataType.OptionalCell(payload, PointerAccess.Mut), span)
     try builder.pop_value(span)
 }
 
@@ -952,7 +952,7 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
             candidate
         } else { evaluated }
     } else { evaluated }
-    if let present(input) = input, let DataType.Outcome(_) | DataType.Optional(_) | DataType.RawOptionalCell(_) | DataType.ByteSlicePointer(_) = input.value_type {
+    if let present(input) = input, let DataType.Outcome(_) | DataType.Optional(_) | DataType.OptionalCell(_, PointerAccess.Mut) | DataType.ByteSlicePointer(_) = input.value_type {
         return try lower_tagged_match(mut builder, source, parsed, expressions, item, input, joined, checked, temporary)
     }
     if let present(input) = input, let DataType.Product(tuple_id) = input.value_type, input.root.is_none() {
@@ -960,7 +960,7 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
     }
     let is_scalar_or_seq = if let present(input) = input {
         match input.value_type {
-            DataType.Scalar(_) | DataType.Array(_) | DataType.ArrayPlace(_, _) => true,
+            DataType.Scalar(_) | DataType.Array(_) | DataType.Place(Pointee.Array(_), _) => true,
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.MutableBytes(_) => true,
             DataType.TrackedSlice(_, _) => true,
             _ => false
@@ -1190,7 +1190,7 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
             continue
         }
         let input = try builder.pop_value(arm.span)
-        if let DataType.ReadEnumPlace(_) = input.value_type {
+        if let DataType.Place(Pointee.Enumeration(_), PointerAccess.Read) = input.value_type {
             let alternatives = parsed.nodes[pattern.index as usize]
             let or_pattern = alternatives.kind.is(NodeKind.PatternOr)
             let last_rd = position + 1u32 == item.children.end
@@ -1340,7 +1340,7 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
                 if (guard_id.is_present() || has_nested_arm) && !last && !any_owned_field {
                     builder.emit_value(Operation.BorrowOwned(source_root, false), input.value_type, arm.span)
                     let bv = try builder.pop_value(arm.span)
-                    let rd_ty = DataType.ReadEnumPlace(owner)
+                    let rd_ty = DataType.Place(Pointee.Enumeration(owner), PointerAccess.Read)
                     builder.emit_value(Operation.Ext(ExtOp.make(3u8, rd_ty, bv.slot)), rd_ty, arm.span)
                     let rd_v = try builder.pop_value(arm.span)
                     builder.values.push(input)

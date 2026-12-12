@@ -4,7 +4,7 @@ import core.iter.Iterator;
 import core.text.Text;
 import mettle_foundation.Phase;
 import mettle_syntax.{ NodeId, NodeKind };
-import mettle_types.{ CallableSignature, DataType, EnumId, InlineHint, ProductId, Scalar, SliceBacking, SliceElement };
+import mettle_types.{ CallableSignature, DataType, EnumId, InlineHint, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement };
 import mettle_types.TypeIdentity;
 import mettle_types.store.records.TypeId;
 import super.source_items.module_declaration;
@@ -442,10 +442,10 @@ internal fn resolve_defaults(read sources: List<SourceModule>, mut declarations:
                     let required = parameter.children.end - parameter.children.begin != parameter_annotation(parsed, parameter) + 2u32
                     let supported = match data_type {
                         DataType.Text(SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.Text(SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => true,
-                        DataType.ReadProductPlace(_) | DataType.Optional(_) | DataType.Product(_) | DataType.Enumeration(_) => true,
+                        DataType.Place(Pointee.Product(_), PointerAccess.Read) | DataType.Optional(_) | DataType.Product(_) | DataType.Enumeration(_) => true,
                         DataType.Scalar(_) => parameter.operation.is_none(),
-                        DataType.ProductPlace(_) | DataType.Pointer(_) | DataType.ReadScalarPlace(_) => required,
-                        DataType.ScalarPlace(_) | DataType.Array(_) | DataType.ByteSlicePointer(_) => required,
+                        DataType.Place(Pointee.Product(_), PointerAccess.Mut) | DataType.Pointer(_) | DataType.Place(Pointee.Scalar(_), PointerAccess.Read) => required,
+                        DataType.Place(Pointee.Scalar(_), PointerAccess.Mut) | DataType.Array(_) | DataType.ByteSlicePointer(_) => required,
                         DataType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous) | DataType.ReadByteProduct(_) => required,
                         DataType.TrackedSlice(_, SliceBacking.Parameter(_)) => required,
                         _ => required
@@ -468,10 +468,10 @@ internal fn resolve_defaults(read sources: List<SourceModule>, mut declarations:
                             DataType.Product(id) =>
                                 if declarations[id.module_index].products[id.index].copyable { data_type }
                                 else if layouts[id.module_index][id.index].layout.is_none() { DataType.ReadByteProduct(id) }
-                                else { DataType.ReadProductPlace(id) },
+                                else { DataType.Place(Pointee.Product(id), PointerAccess.Read) },
                             DataType.Enumeration(id) =>
                                 if declarations[id.module_index].enumerations[id.index].copyable { data_type }
-                                else { DataType.ReadEnumPlace(id) },
+                                else { DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) },
                             DataType.Optional(mettle_types.CopyPayload.Product(id)) =>
                                 if declarations[id.module_index].products[id.index].copyable { data_type }
                                 else { DataType.Optional(mettle_types.CopyPayload.ReadProduct(id)) },
@@ -486,7 +486,7 @@ internal fn resolve_defaults(read sources: List<SourceModule>, mut declarations:
                     let result = match data_type {
                         DataType.Text(SliceBacking.Anonymous) => DataType.Text(SliceBacking.Static),
                         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
-                        DataType.ReadProductPlace(id) => DataType.Product(id),
+                        DataType.Place(Pointee.Product(id), PointerAccess.Read) => DataType.Product(id),
                         _ => data_type
                     }
                     helpers.push((Function(default_node, default_node, result,

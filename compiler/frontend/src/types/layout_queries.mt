@@ -3,7 +3,7 @@ import alloc.vec.{ List, with_capacity };
 import core.iter.Iterator;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeKind, SyntaxNode };
-import mettle_types.{ EffectPayload, FieldType, ObjectLayout, Pointee, ProductLayout };
+import mettle_types.{ EffectPayload, FieldType, ObjectLayout, Pointee, PointerAccess, ProductLayout, Scalar, SliceBacking };
 import mettle_types.TypeIdentity;
 import mettle_types.{ TypeId, TypeStore };
 import super.super.{ Body, CheckError, CheckPhase, Context, Declarations, GenericArgument, GenericLayouts, LayoutValue, NominalType,
@@ -546,11 +546,11 @@ internal fn field_layout(read layouts: List<List<ProductState>>, read declaratio
             }
         },
         FieldType.Callable(_) => ObjectLayout(8u64, 8u64),
-        FieldType.RegionMutProduct(_, _) => ObjectLayout(8u64, 8u64),
-        FieldType.RegionReadProduct(target, _) =>
+        FieldType.RegionProduct(_, _, PointerAccess.Mut) => ObjectLayout(8u64, 8u64),
+        FieldType.RegionProduct(target, _, PointerAccess.Read) =>
             if has_byte_tail(layouts[target.module_index][target.index]) { ObjectLayout(16u64, 8u64) }
             else { ObjectLayout(8u64, 8u64) },
-        FieldType.StaticBytes | FieldType.Text(_) | FieldType.RegionText(_) | FieldType.RegionSlice(_, _) | FieldType.MutableRegionBytes | FieldType.ByteSlicePointer(_) | FieldType.ErasedPointer(_, _) =>
+        FieldType.Text(_) | FieldType.Slice(_, _) | FieldType.MutableRegionBytes | FieldType.ByteSlicePointer(_) | FieldType.ErasedPointer(_, _) =>
             ObjectLayout(16u64, 8u64),
         FieldType.Enumeration(target) => {
             let item = read declarations[target.module_index].enumerations[target.index]

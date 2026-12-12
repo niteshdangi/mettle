@@ -3,7 +3,7 @@ import alloc.vec.{ List, with_capacity };
 import core.iter.Iterator;
 import mettle_foundation.Span;
 import mettle_syntax.{ IndexRange, Kind, NodeId, NodeKind, Parsed, SyntaxNode };
-import mettle_types.{ CSymbol, DataType, EnumRepresentation, InlineHint, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement };
+import mettle_types.{ CSymbol, DataType, EnumRepresentation, InlineHint, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement };
 import super.super.interface_solving.interfaces;
 import super.super.{ ActiveItem, CheckError, CheckPhase, Context, Declarations, EnumVariant, Enumeration, FunctionHeader, GenericArgument, GenericBounds,
     GenericSignature, GenericType, InherentOwner, MethodReceiver, ModuleVisibility, NominalType, ProductParameter, ProductState,
@@ -591,7 +591,7 @@ internal fn bare_signature(read sources: List<SourceModule>, read declarations: 
                             else if mode == b"read" { GenericType.ReadProduct(p) }
                             else { GenericType.Product(p) }
                     },
-                    success(DataType.ReadProductPlace(p)) => { parameters[index] = GenericType.ReadProduct(p) },
+                    success(DataType.Place(Pointee.Product(p), PointerAccess.Read)) => { parameters[index] = GenericType.ReadProduct(p) },
                     success(DataType.ReadByteProduct(p)) => { parameters[index] = GenericType.ReadByteProduct(p) },
                     success(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) => { parameters[index] = GenericType.Bytes },
                     success(DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Static)) => { parameters[index] = GenericType.StaticText },
@@ -609,7 +609,7 @@ internal fn bare_signature(read sources: List<SourceModule>, read declarations: 
         else {
             match capture signature_type(sources, declarations, layouts, mounts, libraries, owner, result_node, true, true, false, true) {
                 success(DataType.Product(p)) => GenericType.Product(p),
-                success(DataType.ReadProductPlace(p)) => GenericType.ReadProduct(p),
+                success(DataType.Place(Pointee.Product(p), PointerAccess.Read)) => GenericType.ReadProduct(p),
                 success(DataType.ReadByteProduct(p)) => GenericType.ReadByteProduct(p),
                 success(DataType.Enumeration(e)) => GenericType.Enumeration(e),
                 success(DataType.Optional(payload)) => GenericType.Optional(payload),

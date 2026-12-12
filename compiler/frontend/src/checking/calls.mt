@@ -501,7 +501,7 @@ fn check_direct_call<region r>(read context: Context<region r>, mut body: Body, 
             if base_sp == b"String" {
                 let arg_id = child(parsed, arguments, 0u32)
                 let arg = try expression(context, mut body, arg_id, reachable, true)
-                try require_value_type(context, mut body, arg, ValueType.BorrowedBytes, node(parsed, arg_id).span)
+                try require_value_type(context, mut body, arg, ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), node(parsed, arg_id).span)
                 if let present(alloc_root) = context.libraries.get(b"alloc".to_vec()),
                     let present(str_mod) = declared_module(context.sources, *alloc_root, b"string".to_vec()),
                     let present(fd) = context.declarations[str_mod.index].names.get(b"from_utf8_lossy".to_vec()),
@@ -570,7 +570,7 @@ fn check_direct_call<region r>(read context: Context<region r>, mut body: Body, 
                 let NominalType.Product(list_origin) = *found_list {
                 let elem_arg = match arg_val {
                     present(ValueType.Array(a)) => present(GenericArgument.Named(Pointee.Scalar(a.element))),
-                    present(ValueType.BorrowedProducts(p)) => present(GenericArgument.Named(Pointee.Product(p))),
+                    present(ValueType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous)) => present(GenericArgument.Named(Pointee.Product(p))),
                     present(ValueType.TrackedSlice(SliceElement.Enumeration(e), _)) => present(GenericArgument.Named(Pointee.Enumeration(e))),
                     present(ValueType.TrackedSlice(SliceElement.Scalar(s), _)) => present(GenericArgument.Named(Pointee.Scalar(s))),
                     present(ValueType.TrackedSlice(SliceElement.Product(p), _)) => present(GenericArgument.Named(Pointee.Product(p))),
@@ -582,7 +582,7 @@ fn check_direct_call<region r>(read context: Context<region r>, mut body: Body, 
                         mettle_types.CopyPayload.Store(id) => present(GenericArgument.Optional(Pointee.Store(id))),
                         mettle_types.CopyPayload.Text | mettle_types.CopyPayload.Callable(_) | mettle_types.CopyPayload.Erased(_) => none
                     },
-                    present(ValueType.StaticBytes) => present(GenericArgument.Named(Pointee.Scalar(Scalar.U8))),
+                    present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) => present(GenericArgument.Named(Pointee.Scalar(Scalar.U8))),
                     present(ValueType.Store(tid)) => if let present((elem_tid, _, _)) = store_index_info(context, tid) {
                         present(store_generic_arg(context, elem_tid))
                     } else { none },
@@ -666,11 +666,11 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             let fn_params = read context.declarations[scope].functions[context.owner.index].parameters
             if fn_params.is_empty() { throw unsupported(base.span) }
             match fn_params[0usize] {
-                DataType.Product(p) | DataType.ProductPlace(p) | DataType.ReadProductPlace(p) | DataType.ReadByteProduct(p) =>
+                DataType.Product(p) | DataType.Place(Pointee.Product(p), _) | DataType.ReadByteProduct(p) =>
                     interfaces.Target.Product(p),
-                DataType.Scalar(s) | DataType.ScalarPlace(s) | DataType.ReadScalarPlace(s) =>
+                DataType.Scalar(s) | DataType.Place(Pointee.Scalar(s), _) =>
                     interfaces.Target.Scalar(s),
-                DataType.Enumeration(e) | DataType.ReadEnumPlace(e) =>
+                DataType.Enumeration(e) | DataType.Place(Pointee.Enumeration(e), PointerAccess.Read) =>
                     interfaces.Target.Enumeration(e),
                 DataType.Store(tid) => {
                     let (inner, _, _) = store_unwrap_view(context, tid)
@@ -1349,7 +1349,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 if place.borrowed_field || !place.path.root.parameter || !place.path.fields.is_empty() { throw unsupported(span) }
                 let param_idx = place.path.root.index
                 let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[param_idx]
-                let DataType.ProductPlace(writer_prod) = parameter else { throw unsupported(span) }
+                let DataType.Place(Pointee.Product(writer_prod), PointerAccess.Mut) = parameter else { throw unsupported(span) }
                 try loan_place(mut body, place, argument, operand, span, reachable && completes, LoanMode.Exclusive)
                 let sink_scope = sink_id.module_index
                 let present(sw_decl_idx) = context.declarations[sink_scope].names.get(b"sink_write".to_vec()) else { throw unsupported(span) }
@@ -1367,9 +1367,9 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 backing = common
                 continue
             }
-            if let FieldType.RegionMutProduct(target, _) = field.field_type {
+            if let FieldType.RegionProduct(target, _, PointerAccess.Mut) = field.field_type {
                 completes = (try call_argument(context, mut body, argument, reachable && completes,
-                    DataType.ProductPlace(target))) && completes
+                    DataType.Place(Pointee.Product(target), PointerAccess.Mut))) && completes
                 var operand = ungroup(parsed, argument)
                 let outer = node(parsed, operand)
                 if outer.kind.is(NodeKind.Unary) { operand = ungroup(parsed, child(parsed, outer, 0u32)) }
@@ -1377,7 +1377,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 if place.borrowed_field { throw unsupported(span) }
                 let origin = if place.path.root.parameter {
                     let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[place.path.root.index]
-                    let DataType.ProductPlace(_) = parameter else { throw unsupported(span) }
+                    let DataType.Place(Pointee.Product(_), PointerAccess.Mut) = parameter else { throw unsupported(span) }
                     SliceBacking.Parameter(place.path.root.index)
                 } else {
                     SliceBacking.Anonymous
@@ -1386,9 +1386,9 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 backing = common
                 continue
             }
-            if let FieldType.RegionReadProduct(target, _) = field.field_type {
+            if let FieldType.RegionProduct(target, _, PointerAccess.Read) = field.field_type {
                 completes = (try call_argument(context, mut body, argument, reachable && completes,
-                    DataType.ReadProductPlace(target))) && completes
+                    DataType.Place(Pointee.Product(target), PointerAccess.Read))) && completes
                 if let present(source) = body.mutable_arguments.get(argument.index), let super.super.MutArgument.Temporary(_) = *source {
                     throw CheckError(CheckPhase.Region, span, "a stored read view requires a stable backing place")
                 }
@@ -1433,7 +1433,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                     try expression(context, mut body, argument, reachable && completes, expected.is_byte_view(),
                         false, present(expected))
                 }
-                if state.region_field.is_present(), let FieldType.RegionSlice(_, _) = field.field_type {
+                if state.region_field.is_present(), let FieldType.Slice(_, SliceBacking.Parameter(_)) = field.field_type {
                     if let present(value) = actual {
                         let present((element, _)) = expected.slice() else { throw unsupported(span) }
                         let present((found, origin)) = value.slice() else {
@@ -1447,12 +1447,12 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         }
                         backing = common
                     }
-                } else if let FieldType.RegionText(_) = field.field_type {
+                } else if let FieldType.Text(SliceBacking.Parameter(_)) = field.field_type {
                     if let present(value) = actual {
                         let origin = match value {
-                            ValueType.StaticText => SliceBacking.Static,
-                            ValueType.NamedText(source) => SliceBacking.Parameter(source),
-                            ValueType.BorrowedText => SliceBacking.Anonymous,
+                            ValueType.Text(SliceBacking.Static) => SliceBacking.Static,
+                            ValueType.Text(SliceBacking.Parameter(source)) => SliceBacking.Parameter(source),
+                            ValueType.Text(SliceBacking.Anonymous) => SliceBacking.Anonymous,
                             ValueType.Store(tid) => if store_is_text(context, tid) { SliceBacking.Anonymous }
                                 else { throw CheckError(CheckPhase.Type, span, "expected a readonly text view") },
                             _ => throw CheckError(CheckPhase.Type, span, "expected a readonly text view")
@@ -1599,7 +1599,7 @@ fn generic_arg_from_value<region r>(read context: Context<region r>, mut body: B
             _ => none
         },
         ValueType.Erased(shape) => present(GenericArgument.Erased(shape)),
-        ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) => present(GenericArgument.Text),
+        ValueType.Text(_) => present(GenericArgument.Text),
         ValueType.TrackedSlice(se, _) => match se {
             SliceElement.Byte => present(GenericArgument.Slice(Pointee.Scalar(Scalar.U8))),
             SliceElement.Scalar(s) => present(GenericArgument.Slice(Pointee.Scalar(s))),
@@ -1608,7 +1608,7 @@ fn generic_arg_from_value<region r>(read context: Context<region r>, mut body: B
             SliceElement.Store(id) => present(GenericArgument.Slice(Pointee.Store(id))),
             _ => none
         },
-        ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(_) =>
+        ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(_) =>
             present(GenericArgument.Slice(Pointee.Scalar(Scalar.U8))),
         ValueType.Store(tid) => present(store_generic_arg(context, tid)),
         _ => none
@@ -1628,8 +1628,8 @@ fn value_from_generic_arg<region r>(read context: Context<region r>, arg: Generi
         GenericArgument.Optional(Pointee.Enumeration(e)) => present(ValueType.Optional(mettle_types.CopyPayload.Enumeration(e))),
         GenericArgument.Optional(Pointee.Store(id)) => present(ValueType.Optional(mettle_types.CopyPayload.Store(id))),
         GenericArgument.Erased(shape) => present(ValueType.Erased(shape)),
-        GenericArgument.Text => present(ValueType.BorrowedText),
-        GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(ValueType.BorrowedBytes),
+        GenericArgument.Text => present(ValueType.Text(SliceBacking.Anonymous)),
+        GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
         GenericArgument.Slice(pt) => if let present(se) = SliceElement.from_pointee(pt) {
             present(ValueType.from_data(SliceBacking.Anonymous.view(se)))
         } else { none },
@@ -2199,8 +2199,8 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                 let concrete_opt = match parameter {
                     GenericType.Scalar(s) => present(DataType.Scalar(s)),
                     GenericType.Product(p) => present(DataType.Product(p)),
-                    GenericType.ReadProduct(p) => present(DataType.ReadProductPlace(p)),
-                    GenericType.MutProduct(p) => present(DataType.ProductPlace(p)),
+                    GenericType.ReadProduct(p) => present(DataType.Place(Pointee.Product(p), PointerAccess.Read)),
+                    GenericType.MutProduct(p) => present(DataType.Place(Pointee.Product(p), PointerAccess.Mut)),
                     GenericType.ReadByteProduct(p) => present(DataType.ReadByteProduct(p)),
                     GenericType.Enumeration(e) => present(DataType.Enumeration(e)),
                     GenericType.Optional(cp) => present(DataType.Optional(cp)),
@@ -2354,8 +2354,8 @@ fn layout_operand_type<region r>(read context: Context<region r>, annotation: Sy
                     GenericArgument.Pointer(acc, pt) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt))),
                     GenericArgument.Erased(shape) => present(ValueType.Erased(shape)),
                     GenericArgument.Store(id) => present(store_value_type(context, id)),
-                    GenericArgument.Text => present(ValueType.BorrowedText),
-                    GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(ValueType.BorrowedBytes),
+                    GenericArgument.Text => present(ValueType.Text(SliceBacking.Anonymous)),
+                    GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
                     GenericArgument.Slice(pt) => if let present(se) = SliceElement.from_pointee(pt) {
                         present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
                     } else { none },
@@ -2373,8 +2373,8 @@ fn layout_operand_type<region r>(read context: Context<region r>, annotation: Sy
                 TypeIdentity.Pointer(acc, pt) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt))),
                 TypeIdentity.ErasedView(shape) => present(ValueType.Erased(shape)),
                 TypeIdentity.Store(id) => present(ValueType.Store(id)),
-                TypeIdentity.Text => present(ValueType.BorrowedText),
-                TypeIdentity.Slice(Pointee.Scalar(Scalar.U8)) => present(ValueType.BorrowedBytes),
+                TypeIdentity.Text => present(ValueType.Text(SliceBacking.Anonymous)),
+                TypeIdentity.Slice(Pointee.Scalar(Scalar.U8)) => present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
                 TypeIdentity.Slice(pt) => if let present(se) = SliceElement.from_pointee(pt) {
                     present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
                 } else { none },
@@ -2383,7 +2383,7 @@ fn layout_operand_type<region r>(read context: Context<region r>, annotation: Sy
         }
     }
     if ann.kind.is(NodeKind.TypeSlice) && ann.children.end - ann.children.begin == 1u32 {
-        if byte_slice_annotation(bytes, parsed, ann) { return present(ValueType.BorrowedBytes) }
+        if byte_slice_annotation(bytes, parsed, ann) { return present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
         if let success(pt) = capture product_pointee(context.sources, context.declarations, context.mounts,
             context.libraries, context.owner.module_index, none, node(parsed, child(parsed, ann, 0u32))),
             let present(se) = SliceElement.from_pointee(pt) {
@@ -2400,9 +2400,9 @@ fn layout_operand_type<region r>(read context: Context<region r>, annotation: Sy
             FieldType.Array(a) => present(ValueType.Array(a)),
             FieldType.ThinPointer(acc, pt) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt))),
             FieldType.Optional(cp) => present(ValueType.Optional(cp)),
-            FieldType.Text(_) | FieldType.RegionText(_) => present(ValueType.BorrowedText),
-            FieldType.StaticBytes | FieldType.RegionSlice(Pointee.Scalar(Scalar.U8), _) => present(ValueType.BorrowedBytes),
-            FieldType.RegionSlice(pt, _) => if let present(se) = SliceElement.from_pointee(pt) {
+            FieldType.Text(_) => present(ValueType.Text(SliceBacking.Anonymous)),
+            FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) | FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Parameter(_)) => present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
+            FieldType.Slice(pt, SliceBacking.Parameter(_)) => if let present(se) = SliceElement.from_pointee(pt) {
                 present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
             } else { none },
             FieldType.ByteSlicePointer(acc) => present(ValueType.ByteSlicePointer(acc)),
@@ -2490,7 +2490,7 @@ fn generic_application_call<region r>(read context: Context<region r>, mut body:
                 if header.application.is_present() || (header.members.kind.is(NodeKind.TypeTuple) &&
                     !context.layouts[product.module_index][product.index].value_eligible) { throw unsupported(ty.span) }
             }
-            (ValueType.StaticText, Binding.TypeName(target))
+            (ValueType.Text(SliceBacking.Static), Binding.TypeName(target))
         }
         let result = present(value)
         body.record(id, Fact(result, present(binding), none))
@@ -2696,7 +2696,7 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let signature = read context.declarations[target.module_index].functions[target.index]
-    let mutable_result = if signature.result_source.is_present(), let DataType.ProductPlace(_) = signature.result {
+    let mutable_result = if signature.result_source.is_present(), let DataType.Place(Pointee.Product(_), PointerAccess.Mut) = signature.result {
         if let present(initializer) = body.receiver_loan_initializer, initializer.index == id.index {
             true
         } else {
@@ -2899,7 +2899,7 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
                 let DataType.RegionProduct(descriptor, _) = result_type else { throw unsupported(span) }
                 result_type = DataType.RegionProduct(descriptor, backing)
                 ValueType.TrackedSlice(SliceElement.Product(product), backing)
-            } else { ValueType.BorrowedProducts(product) }
+            } else { ValueType.TrackedSlice(SliceElement.Product(product), SliceBacking.Anonymous) }
             let result = if evaluated { present(tracked) } else { none }
             let binding = if scoped { Binding.ScopedArray(literal) } else { Binding.ArrayArgument(literal) }
             body.record(argument, Fact(result, present(binding), none))
@@ -3010,7 +3010,7 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
             let hdr_idx = target_scope.parameter_owners[target.index]
             hdr_idx < target_scope.function_headers.len() && target_scope.function_headers[hdr_idx].constructor.is_present()
         }
-        var res_val = if is_ctor, let DataType.ProductPlace(_) = result_type {
+        var res_val = if is_ctor, let DataType.Place(Pointee.Product(_), PointerAccess.Mut) = result_type {
             ValueType.from_data(result_type)
         } else { ValueType.from_result(result_type) }
         if let ValueType.Pointer(pt) = res_val, let Pointee.Scalar(Scalar.U8 | Scalar.Usize) = pt.pointee {

@@ -265,7 +265,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
         return
     }
     if let present(Binding.BorrowReceiver(operand)) = fact.binding {
-        let writable = if let present(DataType.ProductPlace(_) | DataType.ScalarPlace(_)) = fact.view { true } else { false }
+        let writable = if let present(DataType.Place(Pointee.Product(_), PointerAccess.Mut) | DataType.Place(Pointee.Scalar(_), PointerAccess.Mut)) = fact.view { true } else { false }
         let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, operand, writable)
         builder.values.push(place)
         return
@@ -335,7 +335,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
     }
     if let present(Binding.StaticScalar(index)) = fact.binding {
         let present(scalar) = fact.scalar else { throw LoweringError.Inconsistent(span) }
-        builder.emit_value(Operation.StaticAddress(StaticId(index)), DataType.ReadScalarPlace(scalar), span)
+        builder.emit_value(Operation.StaticAddress(StaticId(index)), DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read), span)
         let address = try builder.pop_value(span)
         builder.emit(Operation.LoadStorage(address.slot), scalar, span)
         return
@@ -1354,7 +1354,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                     if expressions.local_is_taken(id) { builder.blocks[builder.current].locals.push(LocalEvent.Read(id, span)) }
                     let position = try builder.local_position(id, span)
                     let value = builder.locals[position].value
-                    let loaded = if let present(DataType.ReadProductPlace(_) | DataType.ProductPlace(_)) = fact.view { value }
+                    let loaded = if let present(DataType.Place(Pointee.Product(_), _)) = fact.view { value }
                         else if let present(st) = value.value_type.stored_type(), owns_value(checked, st) { value }
                         else { try builder.load(value, span) }
                     builder.values.push(loaded)
@@ -1365,7 +1365,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
         NodeKind.Field => {
             if let present(Binding.ReadResultField(product, member)) = fact.binding {
                 let present(value) = value_type(fact) else { throw LoweringError.Inconsistent(span) }
-                let ty = if let DataType.Array(array) = value { DataType.ArrayPlace(array, PointerAccess.Read) } else { value }
+                let ty = if let DataType.Array(array) = value { DataType.Place(Pointee.Array(array), PointerAccess.Read) } else { value }
                 builder.emit_value(Operation.ReadResultField(product, member), ty, span)
                 return
             }
@@ -1428,7 +1428,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                     return
                 }
                 let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, id)
-                let loaded = if let present(DataType.ReadProductPlace(_) | DataType.ProductPlace(_)) = fact.view { place }
+                let loaded = if let present(DataType.Place(Pointee.Product(_), _)) = fact.view { place }
                     else if let present(st) = place.value_type.stored_type(), owns_value(checked, st) { place }
                     else { try builder.load(place, span) }
                 builder.values.push(loaded)

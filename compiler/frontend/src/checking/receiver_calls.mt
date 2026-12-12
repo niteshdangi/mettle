@@ -136,7 +136,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                         TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
                         TypeIdentity.Optional(p) => present(ValueType.Optional(try copy_payload_from_pointee(p, item.span))),
                         TypeIdentity.Pointer(acc, p) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, p))),
-                        TypeIdentity.Text => present(ValueType.StaticText),
+                        TypeIdentity.Text => present(ValueType.Text(SliceBacking.Static)),
                         TypeIdentity.Store(tid) => present(store_value_type(context, tid)),
                         _ => none
                     }
@@ -727,7 +727,7 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
             return present(ReceiverCall.Checked(result))
         }
         if spelling == b"or_panic" {
-            let result = present(ValueType.BorrowedBytes)
+            let result = present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))
             body.record(id, Fact(result, present(Binding.OptionalUnwrap(receiver_id)), none))
             return present(ReceiverCall.Checked(result))
         }
@@ -1054,8 +1054,8 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                         GenericArgument.Named(Pointee.Scalar(s)) => present(ValueType.Concrete(s)),
                         GenericArgument.Named(Pointee.Product(p)) => present(ValueType.Product(p)),
                         GenericArgument.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
-                        GenericArgument.Text => present(ValueType.StaticText),
-                        GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(ValueType.BorrowedBytes),
+                        GenericArgument.Text => present(ValueType.Text(SliceBacking.Static)),
+                        GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
                         GenericArgument.Store(tid) => present(store_value_type(context, tid)),
                         _ => none
                     }
@@ -1607,7 +1607,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             throw CheckError(CheckPhase.Type, item.span, "Text.as_bytes takes no arguments")
         }
         let result = if let ValueType.Store(_) = actual {
-            present(ValueType.BorrowedBytes)
+            present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))
         } else {
             let backing = actual.region_operand().or_panic().text_backing().or_panic()
             present(ValueType.from_data(backing.view(SliceElement.Byte)))
@@ -1823,18 +1823,18 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             return ReceiverCall.Checked(res)
         }
         if spelling == b"as_bytes" && arguments.children.begin == arguments.children.end {
-            let res = present(ValueType.BorrowedBytes)
+            let res = present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))
             body.record(id, Fact(res, present(Binding.Ext(3u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
         if spelling == b"as_slice" && arguments.children.begin == arguments.children.end {
             let res = match actual {
-                ValueType.ByteArray(_) => present(ValueType.StaticBytes),
-                ValueType.Array(a) => if a.element.is(Scalar.U8) { present(ValueType.StaticBytes) } else { present(actual) },
+                ValueType.ByteArray(_) => present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)),
+                ValueType.Array(a) => if a.element.is(Scalar.U8) { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) } else { present(actual) },
                 ValueType.Store(tid) => {
                     if let present((elem_tid, _)) = context.types.store.array_parts(store_unwrap_view(context, tid).0),
                         let present(Scalar.U8) = store_scalar(elem_tid) {
-                        present(ValueType.StaticBytes)
+                        present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static))
                     } else { present(actual) }
                 },
                 _ => present(actual)
@@ -1974,7 +1974,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         if spelling == b"copy_from_slice" && arguments.children.end - arguments.children.begin == 1u32 {
             let dest_elem: ValueType = match actual {
                 ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut) => ValueType.Concrete(Scalar.U8),
-                ValueType.BorrowedBytes => {
+                ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => {
                     let present(place) = placed.as_view() else {
                         throw CheckError(CheckPhase.Ownership, receiver_node.span, "copy_from_slice requires a mutable destination slice")
                     }
@@ -2049,7 +2049,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             let arg0 = child(parsed, arguments, 0u32)
             let av = try expression(context, mut body, arg0, reachable, false, false, present(ValueType.Concrete(Scalar.Char)))
             try require_value_type(context, mut body, av, ValueType.Concrete(Scalar.Char), node(parsed, arg0).span)
-            let res = if av.is_present() { present(ValueType.BorrowedText) } else { none }
+            let res = if av.is_present() { present(ValueType.Text(SliceBacking.Anonymous)) } else { none }
             body.record(id, Fact(res, present(Binding.Ext(38u8, 0u8, receiver_id, arg0, NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
@@ -2075,7 +2075,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         }
         if spelling == b"windows",
             (match actual {
-                ValueType.BorrowedBytes | ValueType.StaticBytes | ValueType.TrackedSlice(SliceElement.Byte, _) => true,
+                ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.TrackedSlice(SliceElement.Byte, _) => true,
                 ValueType.Store(tid) => store_is_bytes(context, store_unwrap_view(context, tid).0),
                 _ => false
             }) {
@@ -2086,7 +2086,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             let expected = ValueType.Concrete(Scalar.Usize)
             let found = try expression(context, mut body, width, reachable, false, false, present(expected))
             try require_value_type(context, mut body, found, expected, node(parsed, width).span)
-            let res = if found.is_present() { present(ValueType.BorrowedBytes) } else { none }
+            let res = if found.is_present() { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) } else { none }
             body.record(id, Fact(res, present(Binding.ByteWindows(receiver_id, width)), none))
             return ReceiverCall.Checked(res)
         }
@@ -2094,7 +2094,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             if arguments.children.begin != arguments.children.end {
                 throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
             }
-            let res = present(ValueType.BorrowedText)
+            let res = present(ValueType.Text(SliceBacking.Anonymous))
             body.record(id, Fact(res, none, none))
             return ReceiverCall.Checked(res)
         }
@@ -2110,15 +2110,15 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             }
             let mut_kind = if splitting { 0u8 } else if spelling == b"lines" { 2u8 } else { 1u8 }
             let arg = if splitting { child(parsed, arguments, 0u32) } else { NodeId(0u32) }
-            var backing = if let ValueType.StaticText = actual { SliceBacking.Static } else if let ValueType.NamedText(i) = actual { SliceBacking.Parameter(i) } else { SliceBacking.Anonymous }
+            var backing = if let ValueType.Text(SliceBacking.Static) = actual { SliceBacking.Static } else if let ValueType.Text(SliceBacking.Parameter(i)) = actual { SliceBacking.Parameter(i) } else { SliceBacking.Anonymous }
             if splitting {
                 let input = try expression(context, mut body, arg, reachable)
                 let present(value) = input else { return ReceiverCall.Checked(none) }
                 let val_is_txt = if let ValueType.Store(vtid) = value { store_is_text(context, store_unwrap_view(context, vtid).0) } else { value.is_text() }
                 let val_is_char = if let present(Scalar.Char) = value_scalar(context, mut body, value) { true } else { false }
                 if val_is_txt {
-                    let actual_backing = if let ValueType.StaticText = value { SliceBacking.Static }
-                        else if let ValueType.NamedText(i) = value { SliceBacking.Parameter(i) } else { SliceBacking.Anonymous }
+                    let actual_backing = if let ValueType.Text(SliceBacking.Static) = value { SliceBacking.Static }
+                        else if let ValueType.Text(SliceBacking.Parameter(i)) = value { SliceBacking.Parameter(i) } else { SliceBacking.Anonymous }
                     let present(common) = backing.common(actual_backing) else { throw unsupported(item.span) }
                     backing = common
                 } else if !val_is_char {

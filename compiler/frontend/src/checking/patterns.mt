@@ -452,7 +452,7 @@ internal fn collect_tuple_pattern<region r>(read context: Context<region r>, id:
             FieldType.ThinPointer(access, pointee) => TupleComponent.Pointer(access, pointee),
             FieldType.Text(SliceBacking.Static) => TupleComponent.StaticText,
             FieldType.Text(SliceBacking.Anonymous) => TupleComponent.BorrowedText,
-            FieldType.StaticBytes => TupleComponent.StaticBytes,
+            FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) => TupleComponent.StaticBytes,
             FieldType.ByteSlicePointer(PointerAccess.Mut) => TupleComponent.MutBytes,
             FieldType.ByteSlicePointer(PointerAccess.Read) => TupleComponent.StaticBytes,
             FieldType.Store(tid) => TupleComponent.Pointee(Pointee.Store(tid)),
@@ -584,7 +584,7 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
         return none
     }
     if tuple && subpattern.kind.is(NodeKind.PatternTuple) {
-        if let DataType.ReadProductPlace(_) = payload { throw unsupported(subpattern.span) }
+        if let DataType.Place(Pointee.Product(_), PointerAccess.Read) = payload { throw unsupported(subpattern.span) }
         if let DataType.Product(product) = payload {
             try bind_copy_tuple_pattern(context, mut body, id, product, register_bindings)
             return none
@@ -674,7 +674,7 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
         ValueType.ReadProduct(product)
     } else if writable {
         match payload {
-            DataType.ReadProductPlace(p) | DataType.ProductPlace(p) | DataType.Product(p) => ValueType.Product(p),
+            DataType.Place(Pointee.Product(p), _) | DataType.Product(p) => ValueType.Product(p),
             DataType.Store(tid) => store_value_type(context, tid),
             _ => ValueType.from_result(payload)
         }
@@ -895,7 +895,7 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
                     let present(Binding.Local(slot)) = fact.binding {
                     body.read_enum_bindings.contains(slot)
                 } else { false }
-            if escaping_read && (read_payload || if let DataType.ReadProductPlace(_) = positive { true } else { false }) {
+            if escaping_read && (read_payload || if let DataType.Place(Pointee.Product(_), PointerAccess.Read) = positive { true } else { false }) {
                 if let present(wanted) = expected, value_is_owned(context, present(wanted)) {
                     throw CheckError(CheckPhase.Ownership, node(parsed, branch).span, "a readonly match payload cannot escape its arm")
                 }
@@ -1137,7 +1137,7 @@ fn field_to_tuple_component(field: FieldType): TupleComponent? {
         FieldType.ThinPointer(acc, pt) => present(TupleComponent.Pointer(acc, pt)),
         FieldType.Text(SliceBacking.Static) => present(TupleComponent.StaticText),
         FieldType.Text(SliceBacking.Anonymous) => present(TupleComponent.BorrowedText),
-        FieldType.StaticBytes => present(TupleComponent.StaticBytes),
+        FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) => present(TupleComponent.StaticBytes),
         FieldType.ByteSlicePointer(PointerAccess.Mut) => present(TupleComponent.MutBytes),
         FieldType.ByteSlicePointer(PointerAccess.Read) => present(TupleComponent.StaticBytes),
         FieldType.Store(tid) => present(TupleComponent.Pointee(Pointee.Store(tid))),
@@ -1180,8 +1180,8 @@ internal fn join_tuple_products<region r>(read context: Context<region r>, left:
             (FieldType.Outcome(x), FieldType.Outcome(y)) => x.is(y),
             (FieldType.ThinPointer(ax, px), FieldType.ThinPointer(ay, py)) =>
                 mettle_types.ThinPointer(ax, px).is(mettle_types.ThinPointer(ay, py)),
-            (FieldType.Text(_), FieldType.Text(_)) => true,
-            (FieldType.StaticBytes, FieldType.StaticBytes) => true,
+            (FieldType.Text(x), FieldType.Text(y)) => (if let SliceBacking.Parameter(_) = x { false } else { true }) && (if let SliceBacking.Parameter(_) = y { false } else { true }),
+            (FieldType.Slice(_, _), FieldType.Slice(_, _)) => static_bytes_field(a) && static_bytes_field(b),
             (FieldType.ByteSlicePointer(ax), FieldType.ByteSlicePointer(ay)) => (ax as u32) == (ay as u32),
             (FieldType.Store(ax), FieldType.Store(ay)) => store_types_compatible(context.types.store, ax, ay),
             _ => false
@@ -1255,7 +1255,7 @@ internal fn join_view_types(left: ValueType, right: ValueType): ValueType? {
         let b = right.region_operand().or_panic()
         if a.accepts(b) { return present(left) }
         if b.accepts(a) { return present(right) }
-        return present(ValueType.BorrowedText)
+        return present(ValueType.Text(SliceBacking.Anonymous))
     }
     if left.is_bytes() && right.is_bytes() && (left.is_byte_view() || right.is_byte_view()) {
         if let present(a) = left.byte_backing(), let present(b) = right.byte_backing() {
@@ -1264,7 +1264,7 @@ internal fn join_view_types(left: ValueType, right: ValueType): ValueType? {
         }
         if let ValueType.ByteArray(_) = left { return present(right) }
         if let ValueType.ByteArray(_) = right { return present(left) }
-        return present(ValueType.BorrowedBytes)
+        return present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))
     }
     none
 }
@@ -1481,8 +1481,8 @@ internal fn check_scalar_pattern<region r>(read context: Context<region r>, mut 
 
 internal fn is_array_or_slice_value(ty: ValueType): bool {
     match ty {
-        ValueType.Array(_) | ValueType.BorrowedBytes | ValueType.StaticBytes | ValueType.ByteArray(_) => true,
-        ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.BorrowedProducts(_) => true,
+        ValueType.Array(_) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.ByteArray(_) => true,
+        ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) => true,
         _ => false
     }
 }
@@ -1503,15 +1503,15 @@ internal fn check_array_pattern<region r>(read context: Context<region r>, mut b
     if !pattern.kind.is(NodeKind.PatternArray) { throw unsupported(pattern.span) }
     let (elem_ty, slice_rest_ty, static_len) = match scrutinee {
         ValueType.Array(arr) => (ValueType.Concrete(arr.element), scrutinee, present(arr.count)),
-        ValueType.BorrowedBytes | ValueType.MutableBytes(_) => (ValueType.Concrete(Scalar.U8), ValueType.BorrowedBytes, none),
-        ValueType.StaticBytes | ValueType.ByteArray(_) => (ValueType.Concrete(Scalar.U8), ValueType.StaticBytes, none),
-        ValueType.TrackedSlice(se, backing) => (ValueType.from_data(se.value_type()), ValueType.TrackedSlice(se, backing), none),
-        ValueType.BorrowedProducts(p) => {
+        ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.MutableBytes(_) => (ValueType.Concrete(Scalar.U8), ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), none),
+        ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.ByteArray(_) => (ValueType.Concrete(Scalar.U8), ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static), none),
+        ValueType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous) => {
             let el = if context.declarations[p.module_index].products[p.index].copyable {
                 ValueType.Product(p)
             } else { ValueType.ReadProduct(p) }
-            (el, ValueType.BorrowedProducts(p), none)
+            (el, ValueType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous), none)
         },
+        ValueType.TrackedSlice(se, backing) => (ValueType.from_data(se.value_type()), ValueType.TrackedSlice(se, backing), none),
         ValueType.Store(tid) => {
             if let present((elem_tid, len_opt, _)) = store_index_info(context, tid) {
                 let slen = if let present(cnt) = len_opt { present(cnt as usize) } else { none }
@@ -1737,7 +1737,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             throw CheckError(CheckPhase.Region, item.span, "returned cell payload must come from the declared input source")
         }
         body.record(scrutinee, Fact(none, present(Binding.ReadOptionalCell(storage, payload)), none))
-        return try check_tagged_match(context, mut body, item, DataType.ReadProductPlace(payload), none, reachable, byte_view,
+        return try check_tagged_match(context, mut body, item, DataType.Place(Pointee.Product(payload), PointerAccess.Read), none, reachable, byte_view,
             expected, source, returning)
     }
     let loan_mark = body.exclusive_loans.mark()
@@ -2322,4 +2322,9 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
     }
     body.exclusive_loans.release_to(loan_mark)
     result
+}
+
+// `[u8] from static` fields: the only slice fields tuple components merge.
+fn static_bytes_field(field: FieldType): bool {
+    if let FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) = field { true } else { false }
 }

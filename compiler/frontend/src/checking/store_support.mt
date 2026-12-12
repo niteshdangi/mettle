@@ -1,6 +1,6 @@
 import alloc.vec.List
 import mettle_foundation.Span
-import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceElement }
+import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
 import mettle_types.store.records.{ ParameterMode, TypeId }
 import mettle_types.TypeStore
 import super.super.{ Body, CheckError, CheckPhase, Context, GenericArgument, ValueType, require_type }
@@ -460,8 +460,8 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
             let acc_mut = if let PointerAccess.Mut = acc { true } else { false }
             if store_is_expected { !mode_is_mut(vp.mode) || acc_mut } else { !acc_mut || mode_is_mut(vp.mode) }
         },
-        ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) => store_is_text(context, tid),
-        ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.ByteArray(_) => store_is_bytes(context, tid),
+        ValueType.Text(_) => store_is_text(context, tid),
+        ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.ByteArray(_) => store_is_bytes(context, tid),
         ValueType.MutableBytes(_) => {
             if !store_is_bytes(context, tid) { return false }
             if !store_is_expected && store.is_view(tid) && !mode_is_mut(store.view(tid).mode) { return false }
@@ -475,17 +475,6 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
                     store_unify(context, mut body, se_v, ValueType.Store(el_tid))
                 } else {
                     store_unify(context, mut body, ValueType.Store(el_tid), se_v)
-                }
-            }
-            false
-        },
-        ValueType.BorrowedProducts(p) => {
-            let (inner, _, _) = store_unwrap_view(context, tid)
-            if let present(el_tid) = store.slice_element(inner) {
-                return if store_is_expected {
-                    store_unify(context, mut body, ValueType.Product(p), ValueType.Store(el_tid))
-                } else {
-                    store_unify(context, mut body, ValueType.Store(el_tid), ValueType.Product(p))
                 }
             }
             false

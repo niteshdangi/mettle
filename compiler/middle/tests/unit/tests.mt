@@ -3,7 +3,7 @@ import alloc.vec.List
 import mettle_frontend.{ ModuleLink, SourceFile, SourceModule }
 import mettle_frontend as frontend
 import mettle_ir.{ Arithmetic, Instruction, Operation, Terminator, VerifiedProgram }
-import mettle_types.{ DataType, EffectPayload, Pointee, ProductId, Scalar, SliceBacking, SliceElement }
+import mettle_types.{ DataType, EffectPayload, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
 import super.{ LoweringError, lower }
 
 fn mounted_test_source(read bytes: [u8], index: usize): SourceModule {
@@ -135,13 +135,13 @@ fn lower_readonly_regional_product_fields(): Unit throws LoweringError {
         b"")
     let program = verified.program()
     let size = read program.modules[0usize].functions[0usize]
-    let DataType.ReadProductPlace(cursor) = size.parameters[0usize] else {
+    let DataType.Place(Pointee.Product(cursor), PointerAccess.Read) = size.parameters[0usize] else {
         core.panic.panic("regional owner must enter the function as a readonly place")
     }
     let DataType.Product(id) = mettle_ir.nominal_product(program, cursor).or_panic().fields[0usize] else {
         core.panic.panic("the nested storage must retain its product identity")
     }
-    assert(mettle_ir.nominal_product(program, cursor).or_panic().fields[2usize].is(DataType.ReadProductPlace(ProductId(0usize, 0usize))),
+    assert(mettle_ir.nominal_product(program, cursor).or_panic().fields[2usize].is(DataType.Place(Pointee.Product(ProductId(0usize, 0usize)), PointerAccess.Read)),
         "a stored readonly reference must retain its pointee identity")
     let fields = read mettle_ir.nominal_product(program, id).or_panic().fields
     let DataType.TrackedSlice(SliceElement.Product(entry), SliceBacking.Anonymous) = fields[1usize] else {
@@ -550,7 +550,7 @@ fn lower_destructor_raw_witness_call(): Unit throws LoweringError {
             match read instruction.operation {
                 Operation.RawWitnessCall(target, field, arguments) => {
                     let witness = read program.modules[target.module_index].functions[target.index]
-                    let DataType.ProductPlace(allocator) = witness.parameters[0usize] else {
+                    let DataType.Place(Pointee.Product(allocator), PointerAccess.Mut) = witness.parameters[0usize] else {
                         core.panic.panic("expected a mutable witness receiver")
                     }
                     assert(field == 2usize && arguments.len() == 3usize && witness.unsafe_call &&
@@ -613,7 +613,7 @@ fn readonly_enum_field_match_keeps_owned_payloads_borrowed(): Unit throws Loweri
     let function = read verified.program().modules[0usize].functions[1usize]
     for block in function.blocks.as_slice() {
         if let Terminator.BranchReadVariant(_, 2usize, _, yes, _) = block.terminator {
-            let DataType.ReadProductPlace(_) = function.blocks[yes.block].parameters[0usize] else {
+            let DataType.Place(Pointee.Product(_), PointerAccess.Read) = function.blocks[yes.block].parameters[0usize] else {
                 core.panic.panic("readonly match copied an owned payload")
             }
             return

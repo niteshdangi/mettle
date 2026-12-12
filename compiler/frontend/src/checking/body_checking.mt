@@ -214,8 +214,8 @@ fn tuple_expression<region r>(read context: Context<region r>, mut body: Body, i
                 ValueType.Optional(cp) => present(TupleComponent.Optional(cp)),
                 ValueType.Outcome(oc) => present(TupleComponent.Outcome(oc)),
                 ValueType.Pointer(pt) => present(TupleComponent.Pointer(pt.access, pt.pointee)),
-                ValueType.StaticText => present(TupleComponent.StaticText),
-                ValueType.BorrowedText | ValueType.NamedText(_) => present(TupleComponent.BorrowedText),
+                ValueType.Text(SliceBacking.Static) => present(TupleComponent.StaticText),
+                ValueType.Text(SliceBacking.Anonymous) | ValueType.Text(SliceBacking.Parameter(_)) => present(TupleComponent.BorrowedText),
                 ValueType.Store(tid) => present(TupleComponent.Pointee(Pointee.Store(tid))),
                 _ => none
             }
@@ -248,7 +248,7 @@ fn tuple_expression<region r>(read context: Context<region r>, mut body: Body, i
             try expression(context, mut body, operand, reachable && completes, expected.is_byte_view(),
                 false, present(expected))
         }
-        if !(if let ValueType.StaticText | ValueType.BorrowedText = expected, let present(act) = actual, act.is_text() { true } else { false }),
+        if !(if let ValueType.Text(SliceBacking.Static) | ValueType.Text(SliceBacking.Anonymous) = expected, let present(act) = actual, act.is_text() { true } else { false }),
             !coerce_placeholder_value(context, mut body, operand, actual, expected) {
             try require_value_type(context, mut body, actual, expected, span)
         }
@@ -349,7 +349,7 @@ internal fn expression<region r>(read context: Context<region r>, mut body: Body
 }
 
 internal fn finish_expression(mut body: Body, id: NodeId, scalar: ValueType?, binding: Binding?, byte_view: bool): ValueType? {
-    let scalar = if byte_view, let present(ValueType.ByteArray(_)) = scalar { present(ValueType.StaticBytes) } else { scalar }
+    let scalar = if byte_view, let present(ValueType.ByteArray(_)) = scalar { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) } else { scalar }
     body.record(id, Fact(scalar, binding, none))
     scalar
 }
@@ -422,9 +422,9 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                 let present(Binding.ByteWindows(_, _)) = fact.binding { true } else { false }
             match seq {
                 present(ValueType.Array(array)) => present(ValueType.Concrete(array.element)),
-                present(ValueType.BorrowedBytes) | present(ValueType.StaticBytes) | present(ValueType.MutableBytes(_)) =>
-                    present(if is_windows { ValueType.BorrowedBytes } else { ValueType.Concrete(Scalar.U8) }),
-                present(ValueType.BorrowedProducts(product)) =>
+                present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) | present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) | present(ValueType.MutableBytes(_)) =>
+                    present(if is_windows { ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) } else { ValueType.Concrete(Scalar.U8) }),
+                present(ValueType.TrackedSlice(SliceElement.Product(product), SliceBacking.Anonymous)) =>
                     present(if context.declarations[product.module_index].products[product.index].copyable { ValueType.Product(product) } else { ValueType.ReadProduct(product) }),
                 present(ValueType.TrackedSlice(element, _)) => match element {
                     mettle_types.SliceElement.Product(product) =>
@@ -432,7 +432,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                     _ => present(ValueType.from_data(element.value_type()))
                 },
                 present(ValueType.ByteSlicePointer(_)) => present(ValueType.Concrete(Scalar.U8)),
-                present(ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_)) => present(ValueType.Concrete(Scalar.Char)),
+                present(ValueType.Text(_)) => present(ValueType.Concrete(Scalar.Char)),
                 present(ValueType.Store(tid)) => {
                     if let present((elem_tid, _, _)) = store_index_info(context, tid) {
                         present(store_value_type(context, elem_tid))
@@ -450,7 +450,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                                 TypeIdentity.Named(other) => present(ValueType.from_data(other.value_type())),
                                 TypeIdentity.Optional(p) => present(ValueType.Optional(try copy_payload_from_pointee(p, source.span))),
                                 TypeIdentity.Pointer(acc, p) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, p))),
-                                TypeIdentity.Text => present(ValueType.StaticText),
+                                TypeIdentity.Text => present(ValueType.Text(SliceBacking.Static)),
                                 TypeIdentity.Store(id) => present(ValueType.Store(id)),
                                 TypeIdentity.Slice(_) | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => present(ValueType.Concrete(Scalar.U8))
                             }
@@ -469,7 +469,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                     }
                     let present(next) = table.witness_method(witness, b"next".to_vec()) else { throw unsupported(source.span) }
                     let method = read context.declarations[next.module_index].functions[next.index]
-                    if method.parameters.len() != 1usize || !method.parameters[0usize].is(DataType.ProductPlace(product)) ||
+                    if method.parameters.len() != 1usize || !method.parameters[0usize].is(DataType.Place(Pointee.Product(product), PointerAccess.Mut)) ||
                         method.error.is_present() || method.unsafe_call { throw unsupported(source.span) }
                     let DataType.Optional(payload) = method.result else { throw unsupported(source.span) }
                     let slot = try table.associated_index(contract.index, b"Item".to_vec(), source.span)
@@ -504,7 +504,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                             TypeIdentity.Named(other) => present(ValueType.from_data(other.value_type())),
                             TypeIdentity.Optional(p) => present(ValueType.Optional(try copy_payload_from_pointee(p, source.span))),
                             TypeIdentity.Pointer(acc, p) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, p))),
-                            TypeIdentity.Text => present(ValueType.StaticText),
+                            TypeIdentity.Text => present(ValueType.Text(SliceBacking.Static)),
                             TypeIdentity.Store(id) => present(ValueType.Store(id)),
                             TypeIdentity.Slice(_) | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => present(ValueType.Concrete(Scalar.U8))
                         }
@@ -512,21 +512,21 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                         present(ValueType.Concrete(Scalar.Char))
                     } else if header.name.as_slice() == b"Split" || header.name.as_slice() == b"SplitAsciiWhitespace" ||
                         header.name.as_slice() == b"Lines" {
-                        present(ValueType.BorrowedText)
+                        present(ValueType.Text(SliceBacking.Anonymous))
                     } else if header.name.as_slice() == b"Iter" {
                         if let present(std_root) = context.libraries.get(b"std".to_vec()),
                             let present(ffi_mod) = declared_module(context.sources, *std_root, b"ffi".to_vec()),
                             let present(found) = context.declarations[ffi_mod.index].type_names.get(b"OsStr".to_vec()),
                             let NominalType.Product(os_str) = *found {
                             present(ValueType.ReadByteProduct(os_str))
-                        } else { present(ValueType.BorrowedBytes) }
+                        } else { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
                     } else if header.name.as_slice() == b"SplitPaths" {
                         if let present(std_root) = context.libraries.get(b"std".to_vec()),
                             let present(path_mod) = declared_module(context.sources, *std_root, b"path".to_vec()),
                             let present(found) = context.declarations[path_mod.index].type_names.get(b"PathBuf".to_vec()),
                             let NominalType.Product(pb) = *found {
                             present(ValueType.Product(pb))
-                        } else { present(ValueType.BorrowedText) }
+                        } else { present(ValueType.Text(SliceBacking.Anonymous)) }
                     } else { throw unsupported(source.span) }
                 },
                 none => none,
@@ -692,7 +692,7 @@ fn control_expression<region r>(read context: Context<region r>, mut body: Body,
                         present(ValueType.Optional(payload)) =>
                             if cond_projecting, let mettle_types.CopyPayload.Product(p) = payload,
                                 !context.declarations[p.module_index].products[p.index].copyable {
-                                DataType.ReadProductPlace(p)
+                                DataType.Place(Pointee.Product(p), PointerAccess.Read)
                             } else { payload.value_type() },
                         present(ValueType.ByteSlicePointer(_)) => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
                         present(ValueType.Store(tid)) => {
@@ -728,7 +728,7 @@ fn control_expression<region r>(read context: Context<region r>, mut body: Body,
             if alternatives.kind.is(NodeKind.PatternOr), let present(ValueType.Optional(payload)) = input {
                 let or_payload_dt = if cond_projecting, let mettle_types.CopyPayload.Product(p) = payload,
                     !context.declarations[p.module_index].products[p.index].copyable {
-                    DataType.ReadProductPlace(p)
+                    DataType.Place(Pointee.Product(p), PointerAccess.Read)
                 } else { payload.value_type() }
                 for position in alternatives.children.begin..alternatives.children.end {
                     let sub = node(parsed, parsed.children[position as usize])
@@ -1193,10 +1193,10 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
     let parsed = read context.source.syntax
     let result_source = if required_constant { none }
         else { context.declarations[context.owner.module_index].functions[context.owner.index].result_source }
-    let slice_result = if let ValueType.BorrowedBytes = expected { true } else { false }
+    let slice_result = if let ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = expected { true } else { false }
     let byte_result = if let ValueType.ReadByteProduct(_) = expected { true } else { slice_result }
     let cell_result = if let present(source) = result_source {
-        if let DataType.ReadOptionalCell(_) = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[source] { true }
+        if let DataType.OptionalCell(_, PointerAccess.Read) = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[source] { true }
         else { false }
     } else { false }
     let cell_return_match = if cell_result { cell_result_match(parsed, root) } else { none }
@@ -1239,7 +1239,8 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
         throw CheckError(CheckPhase.Ownership, span, "a variadic cursor cannot escape its invocation")
     }
     if required_constant || match expected {
-        ValueType.RegionProduct(_, _) | ValueType.NamedText(_) | ValueType.StaticText | ValueType.TrackedSlice(_, _) => true,
+        ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous) => false,
+        ValueType.RegionProduct(_, _) | ValueType.Text(SliceBacking.Parameter(_)) | ValueType.Text(SliceBacking.Static) | ValueType.TrackedSlice(_, _) => true,
         _ => false
     } {
         if let failure(error) = capture require_value_type(context, mut body, result, expected, span) {
@@ -1247,7 +1248,14 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
             throw error
         }
     } else if let present(value) = result, !store_unify(context, mut body, value, expected) {
-        let compatible = match (value, expected) {
+        // Byte and text expectations are tested before the tuple match: the reference compiler cannot lower their nested patterns there.
+        let expects_bytes = if let ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = expected { true } else { false }
+        let expects_text = if let ValueType.Text(SliceBacking.Anonymous) | ValueType.Text(SliceBacking.Parameter(_)) = expected { true } else { false }
+        let compatible = if expects_bytes {
+            value.is_bytes() || (if let ValueType.Store(tid) = value { store_is_bytes(context, tid) } else { false })
+        } else if expects_text {
+            value.is_text() || (if let ValueType.Store(tid) = value { store_is_text(context, tid) } else { false })
+        } else { match (value, expected) {
             (ValueType.Optional(mettle_types.CopyPayload.Product(a)), ValueType.Optional(mettle_types.CopyPayload.ReadProduct(b))) => a.is(b),
             (ValueType.Optional(mettle_types.CopyPayload.ReadProduct(a)), ValueType.Optional(mettle_types.CopyPayload.Product(b))) => a.is(b),
             (ValueType.Optional(mettle_types.CopyPayload.Enumeration(a)), ValueType.Optional(mettle_types.CopyPayload.ReadEnumeration(b))) => a.is(b),
@@ -1256,14 +1264,12 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
             (ValueType.ReadProduct(a) | ValueType.ReadByteProduct(a) | ValueType.RegionProduct(a, _), ValueType.Product(b)) => a.module_index == b.module_index && a.index == b.index,
             (ValueType.ReadProduct(a), ValueType.ReadByteProduct(b)) => a.is(b),
             (ValueType.ReadByteProduct(a), ValueType.ReadProduct(b)) => a.is(b),
-            (_, ValueType.BorrowedBytes) => value.is_bytes() || (if let ValueType.Store(tid) = value { store_is_bytes(context, tid) } else { false }),
-            (_, ValueType.BorrowedText | ValueType.NamedText(_)) => value.is_text() || (if let ValueType.Store(tid) = value { store_is_text(context, tid) } else { false }),
             (_, ValueType.ByteSlicePointer(_)) => value.is_bytes() || value.is_text() || value.slice().is_present() || match value {
                 ValueType.Pointer(_) | ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.MutableBytes(_) | ValueType.Array(_) | ValueType.Optional(_) | ValueType.Store(_) => true,
                 _ => false
             },
             _ => false
-        }
+        } }
         if !compatible {
             if let present(payload) = expected.optional(), store_unify(context, mut body, value, ValueType.from_data(payload.value_type())) {
                 throw unsupported(span)
@@ -1272,10 +1278,8 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
                 store_unify(context, mut body, value, store_value_type(context, pay_tid)) {
                 throw unsupported(span)
             }
-            let borrowed_static_mismatch = match (value, expected) {
-                (ValueType.BorrowedBytes, ValueType.StaticBytes) => true,
-                _ => false
-            }
+            let borrowed_static_mismatch = (if let ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = value { true } else { false }) &&
+                (if let ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) = expected { true } else { false })
             if borrowed_static_mismatch {
                 if let failure(error) = capture require_value_type(context, mut body, result, expected, span) {
                     export_body_detail(context, mut body, error, mut detail)
@@ -1321,26 +1325,25 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
                 present(ValueType.Product(id)) => {
                     if !context.layouts[id.module_index][id.index].value_eligible &&
                         !context.owns_value(present(ValueType.Product(id))) {
-                        (none, none, present(DataType.ProductPlace(id)), none, none)
+                        (none, none, present(DataType.Place(Pointee.Product(id), PointerAccess.Mut)), none, none)
                     } else { (none, present(id), none, none, none) }
                 },
                 present(ValueType.Closure(_)) => (present(Scalar.Unit), none, none, none, none),
                 present(ValueType.Array(array)) => (none, none, present(DataType.Array(array)), none, none),
                 present(ValueType.RegionProduct(id, backing)) => (none, none, present(DataType.RegionProduct(id, backing)), none, none),
-                present(ValueType.ReadProduct(id)) => (none, none, present(DataType.ReadProductPlace(id)), none, none),
-                present(ValueType.MutReceiverResult(id)) => (none, none, present(DataType.ProductPlace(id)), none, none),
+                present(ValueType.ReadProduct(id)) => (none, none, present(DataType.Place(Pointee.Product(id), PointerAccess.Read)), none, none),
+                present(ValueType.MutReceiverResult(id)) => (none, none, present(DataType.Place(Pointee.Product(id), PointerAccess.Mut)), none, none),
                 present(ValueType.ReadByteProduct(id)) => (none, none, present(DataType.ReadByteProduct(id)), none, none),
                 present(ValueType.RawBytePointer(id, _)) => (none, none, present(DataType.RawBytePointer(id)), none, none),
                 present(ValueType.Enumeration(id)) => (none, none, none, none, present(id)),
-                present(ValueType.StaticBytes) | present(ValueType.ByteArray(_)) => (none, none, present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)), none, none),
-                present(ValueType.BorrowedBytes) => (none, none, present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)), none, none),
+                present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) | present(ValueType.ByteArray(_)) => (none, none, present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)), none, none),
+                present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) => (none, none, present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)), none, none),
                 present(ValueType.MutableBytes(backing)) => (none, none, present(DataType.MutableBytes(backing)), none, none),
                 present(ValueType.ExclusiveByteDescriptor(id, backing)) => (none, none, present(DataType.ExclusiveByteDescriptor(id, backing)), none, none),
                 present(ValueType.TrackedSlice(element, backing)) => (none, none, present(DataType.TrackedSlice(element, backing)), none, none),
-                present(ValueType.StaticText) => (none, none, present(DataType.Text(SliceBacking.Static)), none, none),
-                present(ValueType.BorrowedText) => (none, none, present(DataType.Text(SliceBacking.Anonymous)), none, none),
-                present(ValueType.NamedText(index)) => (none, none, present(DataType.Text(SliceBacking.Parameter(index))), none, none),
-                present(ValueType.BorrowedProducts(id)) => (none, none, present(DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous)), none, none),
+                present(ValueType.Text(SliceBacking.Static)) => (none, none, present(DataType.Text(SliceBacking.Static)), none, none),
+                present(ValueType.Text(SliceBacking.Anonymous)) => (none, none, present(DataType.Text(SliceBacking.Anonymous)), none, none),
+                present(ValueType.Text(SliceBacking.Parameter(index))) => (none, none, present(DataType.Text(SliceBacking.Parameter(index))), none, none),
                 present(ValueType.Pointer(pointer)) => (none, none, none, present(pointer), none),
                 present(ValueType.DoublePointer(access, _)) => (none, none, none, present(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))), none),
                 present(ValueType.AtomicPlace(scalar)) => (none, none, present(DataType.ReadAtomicPointer(scalar)), none, none),
@@ -1350,7 +1353,7 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
                     (present(sc), none, none, none, none)
                 } else { (none, none, present(DataType.Store(tid)), none, none) },
                 present(ValueType.ScalarView(scalar, mutable)) =>
-                    (none, none, present(if mutable { DataType.ScalarPlace(scalar) } else { DataType.ReadScalarPlace(scalar) }), none, none),
+                    (none, none, present(if mutable { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut) } else { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read) }), none, none),
                 present(ValueType.ByteSlicePointer(access)) => (none, none, present(DataType.ByteSlicePointer(access)), none, none),
                 present(ValueType.Outcome(_)) | present(ValueType.Optional(_)) | present(ValueType.Callable(_)) | present(ValueType.ConstantArray(_)) =>
                     (none, none, none, none, none),

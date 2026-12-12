@@ -3,7 +3,7 @@ import core.iter.Iterator
 import alloc.vec.List
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
-import mettle_types.{ DataType, EnumId, InlineHint, Pointee, ProductId, Scalar, SliceBacking }
+import mettle_types.{ DataType, EnumId, InlineHint, Pointee, PointerAccess, ProductId, Scalar, SliceBacking }
 import super.super.{ ActiveItem, CheckError, CheckPhase, Function, FunctionId, ModuleVisibility, child, explicit_receiver, item_visibility, name, node, receiver_borrow_payload,
     primitive_scalar, scalar_type, signature_syntax, ungroup, unsupported }
 
@@ -838,7 +838,7 @@ extend Table {
     pub fn instance_associated_read(interface_index: usize, instance: usize, read spelling: List<u8>): DataType? {
         let present(slot) = self.declarations[interface_index].associated.get(spelling) else { return none }
         if let present(AssociatedValue.ReadProduct(id)) = self.instances[instance].types[*slot] {
-            present(DataType.ReadProductPlace(id))
+            present(DataType.Place(Pointee.Product(id), PointerAccess.Read))
         } else { none }
     }
 
@@ -1484,7 +1484,7 @@ extend Table {
 
     pub fn associated_value_type(instance: usize, slot: usize): DataType {
         if let present(AssociatedValue.ReadProduct(id)) = self.instances[instance].types[slot] {
-            DataType.ReadProductPlace(id)
+            DataType.Place(Pointee.Product(id), PointerAccess.Read)
         } else if let present(AssociatedValue.BorrowedText) = self.instances[instance].types[slot] {
             DataType.Text(SliceBacking.Anonymous)
         } else { witness_value(self.associated_type(instance, slot)) }

@@ -198,11 +198,11 @@ fn format_value_type<region r>(read context: Context<region r>, mut body: Body, 
             out.push_str(">")
             true
         },
-        ValueType.BorrowedText => { out.push_str("read Text"); true },
-        ValueType.StaticText => { out.push_str("read Text"); true },
-        ValueType.NamedText(_) => { out.push_str("read Text"); true },
-        ValueType.BorrowedBytes => { out.push_str("read [u8]"); true },
-        ValueType.StaticBytes => { out.push_str("read [u8]"); true },
+        ValueType.Text(SliceBacking.Anonymous) => { out.push_str("read Text"); true },
+        ValueType.Text(SliceBacking.Static) => { out.push_str("read Text"); true },
+        ValueType.Text(SliceBacking.Parameter(_)) => { out.push_str("read Text"); true },
+        ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => { out.push_str("read [u8]"); true },
+        ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => { out.push_str("read [u8]"); true },
         ValueType.MutableBytes(_) => { out.push_str("mut [u8]"); true },
         ValueType.Pointer(thin) => {
             if let PointerAccess.Mut = thin.access { out.push_str("*mut ") } else { out.push_str("*const ") }
@@ -545,9 +545,9 @@ extend TupleComponent {
             TupleComponent.Optional(payload) => ValueType.Optional(payload),
             TupleComponent.Pointee(other) => ValueType.from_data(other.value_type()),
             TupleComponent.Pointer(access, pointee) => ValueType.Pointer(mettle_types.ThinPointer(access, pointee)),
-            TupleComponent.StaticText => ValueType.StaticText,
-            TupleComponent.BorrowedText => ValueType.BorrowedText,
-            TupleComponent.StaticBytes => ValueType.BorrowedBytes,
+            TupleComponent.StaticText => ValueType.Text(SliceBacking.Static),
+            TupleComponent.BorrowedText => ValueType.Text(SliceBacking.Anonymous),
+            TupleComponent.StaticBytes => ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
             TupleComponent.MutBytes => ValueType.ByteSlicePointer(PointerAccess.Mut)
         }
     }
@@ -919,7 +919,7 @@ extend ConstantType {
     fn value_type(): ValueType {
         match self {
             ConstantType.Scalar(scalar) | ConstantType.StaticScalar(scalar, _) => ValueType.Concrete(scalar),
-            ConstantType.StaticText(_) => ValueType.StaticText,
+            ConstantType.StaticText(_) => ValueType.Text(SliceBacking.Static),
             ConstantType.StaticAtomic(scalar, _) => ValueType.AtomicPlace(scalar),
             ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct(_, _) | ConstantType.Deferred(_) =>
                 panic("deferred constant is not a scalar constant value")
@@ -1011,9 +1011,9 @@ type Declarations {
 copy enum ValueType {
     Closure(NodeId),
     Concrete(Scalar), Integer(usize), Product(ProductId), ReadProduct(ProductId), MutReceiverResult(ProductId), Enumeration(EnumId),
-    StaticBytes, BorrowedBytes, MutableBytes(SliceBacking), ByteArray(usize), ConstantArray(usize), Array(mettle_types.ScalarArray),
-    BorrowedProducts(ProductId), Pointer(mettle_types.ThinPointer), DoublePointer(PointerAccess, mettle_types.ThinPointer), ByteSlicePointer(PointerAccess),
-    Outcome(OutcomeType), Optional(mettle_types.CopyPayload), StaticText, BorrowedText, NamedText(usize), ReadByteProduct(ProductId),
+    MutableBytes(SliceBacking), ByteArray(usize), ConstantArray(usize), Array(mettle_types.ScalarArray),
+    Pointer(mettle_types.ThinPointer), DoublePointer(PointerAccess, mettle_types.ThinPointer), ByteSlicePointer(PointerAccess),
+    Outcome(OutcomeType), Optional(mettle_types.CopyPayload), Text(SliceBacking), ReadByteProduct(ProductId),
     RawBytePointer(ProductId?, usize?), Callable(usize), RegionProduct(ProductId, SliceBacking),
     ExclusiveByteDescriptor(ProductId, SliceBacking), TrackedSlice(SliceElement, SliceBacking),
     AtomicPlace(Scalar), AtomicOrdering, VaList,
@@ -1038,36 +1038,37 @@ extend ValueType {
 
     // The value a body must produce for a declared result: scalar views keep their place.
     static fn body_result(value: DataType): ValueType {
-        if let DataType.ReadScalarPlace(scalar) = value { return ValueType.ScalarView(scalar, false) }
-        if let DataType.ScalarPlace(scalar) = value { return ValueType.ScalarView(scalar, true) }
+        if let DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read) = value { return ValueType.ScalarView(scalar, false) }
+        if let DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut) = value { return ValueType.ScalarView(scalar, true) }
         ValueType.from_result(value)
     }
 
     static fn from_result(value: DataType): ValueType {
-        if let DataType.ReadProductPlace(id) = value { return ValueType.ReadProduct(id) }
-        if let DataType.ProductPlace(id) = value { return ValueType.MutReceiverResult(id) }
+        if let DataType.Place(Pointee.Product(id), PointerAccess.Read) = value { return ValueType.ReadProduct(id) }
+        if let DataType.Place(Pointee.Product(id), PointerAccess.Mut) = value { return ValueType.MutReceiverResult(id) }
         ValueType.from_data(value)
     }
 
     static fn from_data(value: DataType): ValueType {
         match value {
-            DataType.Scalar(scalar) | DataType.ScalarPlace(scalar) | DataType.ReadScalarPlace(scalar) => ValueType.Concrete(scalar),
-            DataType.Array(array) | DataType.ArrayPlace(array, _) => ValueType.Array(array),
-            DataType.Product(id) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => ValueType.Product(id),
+            DataType.Scalar(scalar) | DataType.Place(Pointee.Scalar(scalar), _) => ValueType.Concrete(scalar),
+            DataType.Array(array) | DataType.Place(Pointee.Array(array), _) => ValueType.Array(array),
+            DataType.Product(id) | DataType.Place(Pointee.Product(id), _) => ValueType.Product(id),
             DataType.RegionProduct(id, backing) => ValueType.RegionProduct(id, backing),
             DataType.ExclusiveByteDescriptor(id, backing) => ValueType.ExclusiveByteDescriptor(id, backing),
             DataType.ReadByteProduct(id) => ValueType.ReadByteProduct(id),
             DataType.RawBytePointer(id) => ValueType.RawBytePointer(id, none),
-            DataType.Enumeration(id) | DataType.ReadEnumPlace(id) => ValueType.Enumeration(id),
-            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => ValueType.StaticBytes,
-            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => ValueType.BorrowedBytes,
+            DataType.Enumeration(id) | DataType.Place(Pointee.Enumeration(id), _) => ValueType.Enumeration(id),
+            DataType.Place(pointee, access) => ValueType.Pointer(mettle_types.ThinPointer(access, pointee)),
+            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
+            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
             DataType.MutableBytes(backing) => ValueType.MutableBytes(backing),
-            DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous) => ValueType.BorrowedProducts(id),
+            DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous) => ValueType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous),
             DataType.TrackedSlice(element, backing) => ValueType.TrackedSlice(element, backing),
-            DataType.Text(SliceBacking.Static) => ValueType.StaticText,
-            DataType.Text(SliceBacking.Anonymous) => ValueType.BorrowedText,
-            DataType.Text(SliceBacking.Parameter(index)) => ValueType.NamedText(index),
-            DataType.Text(SliceBacking.Temporary(_)) => ValueType.BorrowedText,
+            DataType.Text(SliceBacking.Static) => ValueType.Text(SliceBacking.Static),
+            DataType.Text(SliceBacking.Anonymous) => ValueType.Text(SliceBacking.Anonymous),
+            DataType.Text(SliceBacking.Parameter(index)) => ValueType.Text(SliceBacking.Parameter(index)),
+            DataType.Text(SliceBacking.Temporary(_)) => ValueType.Text(SliceBacking.Anonymous),
             DataType.Pointer(pointer) => ValueType.Pointer(pointer),
             DataType.ByteSlicePointer(access) => ValueType.ByteSlicePointer(access),
             DataType.Callable(id) => ValueType.Callable(id),
@@ -1075,7 +1076,7 @@ extend ValueType {
             DataType.Outcome(outcome) => ValueType.Outcome(outcome),
             DataType.Optional(payload) => ValueType.Optional(payload),
             DataType.ReadAtomicPointer(scalar) => ValueType.AtomicPlace(scalar),
-            DataType.ReadOptionalCell(_) | DataType.RawOptionalCell(_) => panic("owned optional cell is an internal storage operand"),
+            DataType.OptionalCell(_, _) => panic("owned optional cell is an internal storage operand"),
             DataType.AtomicOrdering => ValueType.AtomicOrdering,
             DataType.Store(id) => ValueType.Store(id)
         }
@@ -1088,8 +1089,17 @@ extend ValueType {
             ValueType.Erased(_) | ValueType.ErasedPointer(_, _) | ValueType.Store(_) => true,
             ValueType.Enumeration(_) | ValueType.Outcome(_) | ValueType.Optional(_) => true,
             ValueType.ConstantArray(_) | ValueType.Array(_) => true,
-            ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.BorrowedProducts(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => true,
-            ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) | ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList => true,
+            ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => true,
+            ValueType.Text(_) | ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList => true,
+            _ => false
+        }
+    }
+
+    // `[u8] from static`, `read [u8]` and `read [P]`: the views that had dedicated ValueType variants before slices moved onto TrackedSlice.
+    fn is_plain_view(): bool {
+        match self {
+            ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => true,
+            ValueType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous) => true,
             _ => false
         }
     }
@@ -1111,9 +1121,9 @@ extend ValueType {
 
     fn slice(): (SliceElement, SliceBacking)? {
         match self {
-            ValueType.StaticBytes => present((SliceElement.Byte, SliceBacking.Static)),
-            ValueType.BorrowedBytes => present((SliceElement.Byte, SliceBacking.Anonymous)),
-            ValueType.BorrowedProducts(id) => present((SliceElement.Product(id), SliceBacking.Anonymous)),
+            ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => present((SliceElement.Byte, SliceBacking.Static)),
+            ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => present((SliceElement.Byte, SliceBacking.Anonymous)),
+            ValueType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous) => present((SliceElement.Product(id), SliceBacking.Anonymous)),
             ValueType.TrackedSlice(element, backing) => present((element, backing)),
             _ => none
         }
@@ -1123,15 +1133,15 @@ extend ValueType {
         if let ValueType.RegionProduct(id, backing) = self { return present(DataType.RegionProduct(id, backing)) }
         if let present((element, backing)) = self.slice() { return present(backing.view(element)) }
         match self {
-            ValueType.StaticText => present(DataType.Text(SliceBacking.Static)),
-            ValueType.BorrowedText => present(DataType.Text(SliceBacking.Anonymous)),
-            ValueType.NamedText(index) => present(DataType.Text(SliceBacking.Parameter(index))),
+            ValueType.Text(SliceBacking.Static) => present(DataType.Text(SliceBacking.Static)),
+            ValueType.Text(SliceBacking.Anonymous) => present(DataType.Text(SliceBacking.Anonymous)),
+            ValueType.Text(SliceBacking.Parameter(index)) => present(DataType.Text(SliceBacking.Parameter(index))),
             _ => none
         }
     }
 
     fn is_text(): bool {
-        match self { ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) => true, _ => false }
+        match self { ValueType.Text(_) => true, _ => false }
     }
 
     fn slice_element(): ValueType? {
@@ -1277,8 +1287,8 @@ extend IntegerTypes {
             ValueType.Erased(_) | ValueType.ErasedPointer(_, _) | ValueType.Store(_) => none,
             ValueType.Enumeration(_) | ValueType.Outcome(_) | ValueType.Optional(_) => none,
             ValueType.ConstantArray(_) | ValueType.Array(_) => none,
-            ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.BorrowedProducts(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => none,
-            ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) => none,
+            ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => none,
+            ValueType.Text(_) => none,
             ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList => none,
             ValueType.Integer(index) => {
                 let root = self.root_of(index)
@@ -1328,14 +1338,10 @@ extend IntegerTypes {
             (ValueType.Optional(a), ValueType.Optional(b)) => a.value_type().is(b.value_type()),
             (ValueType.Optional(_), _) | (_, ValueType.Optional(_)) => false,
             (ValueType.Outcome(_), _) | (_, ValueType.Outcome(_)) => false,
-            (ValueType.StaticBytes, ValueType.StaticBytes) => true,
-            (ValueType.BorrowedBytes, ValueType.BorrowedBytes) => true,
             (ValueType.MutableBytes(a), ValueType.MutableBytes(b)) => a.is(b),
             (ValueType.MutableBytes(_), _) | (_, ValueType.MutableBytes(_)) => false,
-            (ValueType.StaticText, ValueType.StaticText) | (ValueType.BorrowedText, ValueType.BorrowedText) => true,
-            (ValueType.NamedText(left), ValueType.NamedText(right)) => left == right,
-            (ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_), _) | (_, ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_)) => false,
-            (ValueType.BorrowedProducts(a), ValueType.BorrowedProducts(b)) => a.is(b),
+            (ValueType.Text(left), ValueType.Text(right)) => left.is(right),
+            (ValueType.Text(_), _) | (_, ValueType.Text(_)) => false,
             (ValueType.ByteArray(a), ValueType.ByteArray(b)) => a == b,
             (ValueType.ConstantArray(a), ValueType.ConstantArray(b)) => a == b,
             (ValueType.ConstantArray(_), _) | (_, ValueType.ConstantArray(_)) => false,
@@ -1360,9 +1366,6 @@ extend IntegerTypes {
             (ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList, _) | (_, ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList) => false,
             (ValueType.ByteSlicePointer(a), ValueType.ByteSlicePointer(b)) => a as u32 == b as u32,
             (ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_), _) | (_, ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_)) => false,
-            (ValueType.StaticBytes, _) | (_, ValueType.StaticBytes) => false,
-            (ValueType.BorrowedBytes, _) | (_, ValueType.BorrowedBytes) => false,
-            (ValueType.BorrowedProducts(_), _) | (_, ValueType.BorrowedProducts(_)) => false,
             (ValueType.ByteArray(_), _) | (_, ValueType.ByteArray(_)) => false,
             (ValueType.Product(_), _) | (_, ValueType.Product(_)) => false,
             (ValueType.Enumeration(_), _) | (_, ValueType.Enumeration(_)) => false,
@@ -1487,7 +1490,7 @@ extend<region r> Context<region r> {
             if index >= parameters.len() { return none }
             parameters[index]
         }
-        if let DataType.ReadOptionalCell(payload) = parameter {
+        if let DataType.OptionalCell(payload, PointerAccess.Read) = parameter {
             return present(Local(none, Binding.OptionalCellParameter(index, payload), false))
         }
         let exclusive_descriptor = if let DataType.ExclusiveByteDescriptor(_, _) = parameter { true } else { false }
@@ -1687,27 +1690,27 @@ fn require_type(mut body: Body, value: ValueType?, expected: ValueType, span: Sp
     if expected.is_text() {
         if actual.is_text() {
             if expected.region_operand().or_panic().accepts(actual.region_operand().or_panic()) { return }
-            if let ValueType.StaticText = expected {
+            if let ValueType.Text(SliceBacking.Static) = expected {
                 throw CheckError(CheckPhase.Region, span, "borrowed Text does not have static backing storage")
             }
             throw CheckError(CheckPhase.Region, span, "Text borrows from a different source")
         }
         throw CheckError(CheckPhase.Type, span, "value does not match the expected Text type")
     }
-    if let ValueType.TrackedSlice(element, backing) = expected {
+    if let ValueType.TrackedSlice(element, backing) = expected, !expected.is_plain_view() {
         if let present((found, origin)) = actual.slice(), element.is(found) {
             if backing.accepts(origin) || origin.is(SliceBacking.Anonymous) { return }
             throw CheckError(CheckPhase.Region, span, "slice borrows from a different source")
         }
         throw CheckError(CheckPhase.Type, span, "value does not match the expected slice type")
     }
-    if let ValueType.StaticBytes = expected {
+    if let ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) = expected {
         if actual.is_byte_view() {
             throw CheckError(CheckPhase.Region, span, "borrowed byte slice does not have static backing storage")
         }
         throw CheckError(CheckPhase.Type, span, "expected a static read byte slice")
     }
-    if let ValueType.BorrowedBytes = expected {
+    if let ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = expected {
         if actual.is_bytes() { return }
         if let ValueType.MutableBytes(_) = actual { return }
         if let ValueType.Array(a) = actual, a.element.is(Scalar.U8) { return }
@@ -1804,19 +1807,20 @@ fn value_field_type(field: FieldType, span: Span): ValueType throws CheckError {
         FieldType.Array(array) => ValueType.Array(array),
         FieldType.Product(id) => ValueType.Product(id),
         FieldType.Enumeration(id) => ValueType.Enumeration(id),
-        FieldType.StaticBytes => ValueType.StaticBytes,
-        FieldType.Text(SliceBacking.Static) => ValueType.StaticText,
-        FieldType.Text(SliceBacking.Anonymous) => ValueType.BorrowedText,
-        FieldType.Text(_) => throw unsupported(span),
-        FieldType.RegionText(0usize) => ValueType.BorrowedText,
-        FieldType.RegionText(_) => throw unsupported(span),
-        FieldType.ByteTail => ValueType.BorrowedBytes,
-        FieldType.RegionSlice(pointee, _) => {
+        FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) => ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
+        FieldType.Text(SliceBacking.Static) => ValueType.Text(SliceBacking.Static),
+        FieldType.Text(SliceBacking.Anonymous) => ValueType.Text(SliceBacking.Anonymous),
+        FieldType.Text(SliceBacking.Parameter(0usize)) => ValueType.Text(SliceBacking.Anonymous),
+        FieldType.Text(SliceBacking.Parameter(_)) => throw unsupported(span),
+        FieldType.Text(SliceBacking.Temporary(_)) => throw unsupported(span),
+        FieldType.ByteTail => ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
+        FieldType.Slice(pointee, SliceBacking.Parameter(_)) => {
             let present(element) = SliceElement.from_pointee(pointee) else { throw unsupported(span) }
             ValueType.from_data(SliceBacking.Anonymous.view(element))
         },
-        FieldType.RegionReadProduct(target, _) => ValueType.ReadProduct(target),
-        FieldType.RegionMutProduct(target, _) => ValueType.Product(target),
+        FieldType.Slice(_, _) => throw unsupported(span),
+        FieldType.RegionProduct(target, _, PointerAccess.Read) => ValueType.ReadProduct(target),
+        FieldType.RegionProduct(target, _, PointerAccess.Mut) => ValueType.Product(target),
         FieldType.ErasedMutWrite(target, _) => ValueType.Product(target),
         FieldType.Optional(payload) => ValueType.Optional(payload),
         FieldType.Outcome(outcome) => ValueType.Outcome(outcome),
@@ -1966,8 +1970,8 @@ fn owned_product_value(read declarations: List<Declarations>, read layouts: List
         for member in state.fields.as_slice() {
             let supported = match member.field_type {
                 FieldType.Scalar(scalar) => !scalar.is(Scalar.Never),
-                FieldType.StaticBytes | FieldType.Text(_) | FieldType.RegionText(0usize) | FieldType.Callable(_) | FieldType.Optional(_) | FieldType.Array(_) | FieldType.ByteSlicePointer(_) | FieldType.Store(_) => true,
-                FieldType.ThinPointer(_, _) | FieldType.ErasedPointer(_, _) | FieldType.RegionMutProduct(_, 0usize) | FieldType.ErasedMutWrite(_, 0usize) => true,
+                FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) | FieldType.Text(SliceBacking.Static) | FieldType.Text(SliceBacking.Anonymous) | FieldType.Text(SliceBacking.Parameter(0usize)) | FieldType.Callable(_) | FieldType.Optional(_) | FieldType.Array(_) | FieldType.ByteSlicePointer(_) | FieldType.Store(_) => true,
+                FieldType.ThinPointer(_, _) | FieldType.ErasedPointer(_, _) | FieldType.RegionProduct(_, 0usize, PointerAccess.Mut) | FieldType.ErasedMutWrite(_, 0usize) => true,
                 FieldType.Product(target) => {
                     if layouts[target.module_index][target.index].value_eligible { true }
                     else {
@@ -2456,12 +2460,12 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                 }
             }
             let fn_sig = read declarations[owner].functions[id.index]
-            if let DataType.Product(p) | DataType.ProductPlace(p) | DataType.ReadProductPlace(p) = fn_sig.result,
+            if let DataType.Product(p) | DataType.Place(Pointee.Product(p), _) = fn_sig.result,
                 seen_prods.insert((p.module_index, p.index)) {
                 prod_queue.push(p)
             }
             for param_ty in fn_sig.parameters.as_slice() {
-                if let DataType.Product(p) | DataType.ProductPlace(p) | DataType.ReadProductPlace(p) = param_ty,
+                if let DataType.Product(p) | DataType.Place(Pointee.Product(p), _) = param_ty,
                     seen_prods.insert((p.module_index, p.index)) {
                     prod_queue.push(p)
                 }
@@ -2668,7 +2672,7 @@ fn check_opaque_results(read sources: List<SourceModule>, read declarations: Lis
             let present(NominalType.Interface(contract)) = try annotation_nominal(sources, declarations,
                 mounts[sources[owner].package_index], libraries, owner, bound) else { continue }
             let target = match declarations[owner].functions[index].result {
-                DataType.Product(id) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => interfaces.Target.Product(id),
+                DataType.Product(id) | DataType.Place(Pointee.Product(id), _) => interfaces.Target.Product(id),
                 DataType.Enumeration(id) => interfaces.Target.Enumeration(id),
                 DataType.Scalar(Scalar.Unit) => { continue },
                 DataType.Scalar(scalar) => interfaces.Target.Scalar(scalar),

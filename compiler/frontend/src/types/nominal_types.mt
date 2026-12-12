@@ -478,13 +478,13 @@ internal fn product_field_type(read sources: List<SourceModule>, read declaratio
         }
         let target = try product_pointee(sources, declarations, mounts, libraries, from, self_type, pointee)
         if let Pointee.Product(product) = target, header.regions.len() == 1usize && !header.c_layout {
-            return FieldType.RegionMutProduct(product, *binder)
+            return FieldType.RegionProduct(product, *binder, PointerAccess.Mut)
         }
         return FieldType.ThinPointer(PointerAccess.Mut, target)
     }
     if let present((pointee, origin)) = try sourced_borrow(bytes, parsed, annotation, b"read") {
         if read bytes[origin.span.begin as usize..origin.span.end as usize] == b"static" {
-            if byte_slice_annotation(bytes, parsed, pointee) { return FieldType.StaticBytes }
+            if byte_slice_annotation(bytes, parsed, pointee) { return FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) }
             if pointee.kind.is(NodeKind.TypeName),
                 let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, from, pointee) {
                 return FieldType.Text(SliceBacking.Static)
@@ -497,7 +497,7 @@ internal fn product_field_type(read sources: List<SourceModule>, read declaratio
             }
             if pointee.kind.is(NodeKind.TypeSlice) {
                 let element = node(parsed, child(parsed, pointee, 0u32))
-                return FieldType.RegionSlice(try product_pointee(sources, declarations, mounts, libraries, from, self_type, element), *binder)
+                return FieldType.Slice(try product_pointee(sources, declarations, mounts, libraries, from, self_type, element), SliceBacking.Parameter(*binder))
             }
             if pointee.kind.is(NodeKind.TypeErased) {
                 return FieldType.ByteSlicePointer(PointerAccess.Read)
@@ -507,10 +507,10 @@ internal fn product_field_type(read sources: List<SourceModule>, read declaratio
             }
             if pointee.kind.is(NodeKind.TypeName),
                 let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, from, pointee) {
-                return FieldType.RegionText(*binder)
+                return FieldType.Text(SliceBacking.Parameter(*binder))
             }
             let resolved = try product_pointee(sources, declarations, mounts, libraries, from, self_type, pointee)
-            if let Pointee.Product(target) = resolved { return FieldType.RegionReadProduct(target, *binder) }
+            if let Pointee.Product(target) = resolved { return FieldType.RegionProduct(target, *binder, PointerAccess.Read) }
             return FieldType.ThinPointer(PointerAccess.Read, resolved)
         }
     }
@@ -760,7 +760,7 @@ internal fn check_template_field(read sources: List<SourceModule>, read declarat
 }
 
 internal fn read_product_type(id: ProductId, read state: ProductState): DataType {
-    if has_byte_tail(state) { DataType.ReadByteProduct(id) } else { DataType.ReadProductPlace(id) }
+    if has_byte_tail(state) { DataType.ReadByteProduct(id) } else { DataType.Place(Pointee.Product(id), PointerAccess.Read) }
 }
 
 internal fn canonical_format_message(read sources: List<SourceModule>, read declarations: List<Declarations>,
@@ -858,10 +858,10 @@ internal fn signature_type(read sources: List<SourceModule>, read declarations: 
             return match inner {
                 DataType.Product(id) | DataType.ReadByteProduct(id) =>
                     DataType.Optional(mettle_types.CopyPayload.Product(id)),
-                DataType.ReadProductPlace(id) | DataType.ProductPlace(id) =>
+                DataType.Place(Pointee.Product(id), _) =>
                     DataType.Optional(mettle_types.CopyPayload.ReadProduct(id)),
                 DataType.Enumeration(id) => DataType.Optional(mettle_types.CopyPayload.Enumeration(id)),
-                DataType.ReadEnumPlace(id) =>
+                DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) =>
                     if declarations[id.module_index].enumerations[id.index].copyable { DataType.Optional(mettle_types.CopyPayload.Enumeration(id)) }
                     else { DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(id)) },
                 DataType.Scalar(s) => DataType.Optional(mettle_types.CopyPayload.Scalar(s)),
@@ -943,13 +943,13 @@ internal fn signature_type(read sources: List<SourceModule>, read declarations: 
             }
             if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, mounts, libraries, module_index, none, inner) {
                 if has_byte_tail(layouts[id.module_index][id.index]) { return DataType.ReadByteProduct(id) }
-                return if is_mut { DataType.ProductPlace(id) } else { DataType.ReadProductPlace(id) }
+                return if is_mut { DataType.Place(Pointee.Product(id), PointerAccess.Mut) } else { DataType.Place(Pointee.Product(id), PointerAccess.Read) }
             }
             if let success(Pointee.Scalar(s)) = capture product_pointee(sources, declarations, mounts, libraries, module_index, none, inner) {
-                return if is_mut { DataType.ScalarPlace(s) } else { DataType.ReadScalarPlace(s) }
+                return if is_mut { DataType.Place(Pointee.Scalar(s), PointerAccess.Mut) } else { DataType.Place(Pointee.Scalar(s), PointerAccess.Read) }
             }
             if let success(Pointee.Enumeration(e)) = capture product_pointee(sources, declarations, mounts, libraries, module_index, none, inner) {
-                return if is_mut { DataType.Enumeration(e) } else { DataType.ReadEnumPlace(e) }
+                return if is_mut { DataType.Enumeration(e) } else { DataType.Place(Pointee.Enumeration(e), PointerAccess.Read) }
             }
             return DataType.ByteSlicePointer(if is_mut { PointerAccess.Mut } else { PointerAccess.Read })
         }
@@ -994,7 +994,7 @@ internal fn signature_type(read sources: List<SourceModule>, read declarations: 
         }
         if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, mounts, libraries, module_index, none, inner) {
             if has_byte_tail(layouts[id.module_index][id.index]) { return DataType.ReadByteProduct(id) }
-            return if is_mut { DataType.ProductPlace(id) } else { DataType.ReadProductPlace(id) }
+            return if is_mut { DataType.Place(Pointee.Product(id), PointerAccess.Mut) } else { DataType.Place(Pointee.Product(id), PointerAccess.Read) }
         }
         return DataType.ByteSlicePointer(if is_mut { PointerAccess.Mut } else { PointerAccess.Read })
     }
@@ -1060,13 +1060,13 @@ internal fn signature_type(read sources: List<SourceModule>, read declarations: 
         let present(NominalType.Alias(id)) = try annotation_nominal(sources, declarations, mounts, libraries, module_index, annotation),
         let AliasState.ResolvedBorrow(access, pointee) = declarations[id.module_index].aliases[id.index].state {
         return match pointee {
-            Pointee.Scalar(s) => if let PointerAccess.Mut = access { DataType.ScalarPlace(s) } else { DataType.ReadScalarPlace(s) },
+            Pointee.Scalar(s) => if let PointerAccess.Mut = access { DataType.Place(Pointee.Scalar(s), PointerAccess.Mut) } else { DataType.Place(Pointee.Scalar(s), PointerAccess.Read) },
             Pointee.Product(p) => {
                 if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) }
-                else if let PointerAccess.Mut = access { DataType.ProductPlace(p) }
-                else { DataType.ReadProductPlace(p) }
+                else if let PointerAccess.Mut = access { DataType.Place(Pointee.Product(p), PointerAccess.Mut) }
+                else { DataType.Place(Pointee.Product(p), PointerAccess.Read) }
             },
-            Pointee.Enumeration(e) => if let PointerAccess.Mut = access { DataType.Enumeration(e) } else { DataType.ReadEnumPlace(e) },
+            Pointee.Enumeration(e) => if let PointerAccess.Mut = access { DataType.Enumeration(e) } else { DataType.Place(Pointee.Enumeration(e), PointerAccess.Read) },
             _ => { throw unsupported(annotation.span) }
         }
     }
@@ -1079,13 +1079,13 @@ internal fn signature_type(read sources: List<SourceModule>, read declarations: 
         }
         let target = try product_pointee(sources, declarations, mounts, libraries, module_index, none, inner)
         return match target {
-            Pointee.Scalar(s) => if let PointerAccess.Mut = access { DataType.ScalarPlace(s) } else { DataType.ReadScalarPlace(s) },
+            Pointee.Scalar(s) => if let PointerAccess.Mut = access { DataType.Place(Pointee.Scalar(s), PointerAccess.Mut) } else { DataType.Place(Pointee.Scalar(s), PointerAccess.Read) },
             Pointee.Product(p) => {
                 if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) }
-                else if let PointerAccess.Mut = access { DataType.ProductPlace(p) }
-                else { DataType.ReadProductPlace(p) }
+                else if let PointerAccess.Mut = access { DataType.Place(Pointee.Product(p), PointerAccess.Mut) }
+                else { DataType.Place(Pointee.Product(p), PointerAccess.Read) }
             },
-            Pointee.Enumeration(e) => if let PointerAccess.Mut = access { DataType.Enumeration(e) } else { DataType.ReadEnumPlace(e) },
+            Pointee.Enumeration(e) => if let PointerAccess.Mut = access { DataType.Enumeration(e) } else { DataType.Place(Pointee.Enumeration(e), PointerAccess.Read) },
             _ => { throw unsupported(annotation.span) }
         }
     }

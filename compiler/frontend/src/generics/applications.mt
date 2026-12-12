@@ -3,7 +3,7 @@ import alloc.vec.{ List, with_capacity };
 import core.iter.Iterator;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
-import mettle_types.{ DataType, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar };
+import mettle_types.{ DataType, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking };
 import mettle_types.TypeIdentity;
 import super.super.interface_solving.interface_signatures.consuming_result_origin;
 import super.super.types.type_resolution.{ TypeBindings, TypeWork, copy_payload_from_pointee, resolve_concrete_type };
@@ -324,7 +324,7 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                         substitutions, TypeWork.Target(owner, elem_node, TypeBindings.Outer, depth + 1usize, false)),
                         !(if let Pointee.Scalar(Scalar.U8) = elem_pt { true } else { false }),
                         mettle_types.SliceElement.from_pointee(elem_pt).is_present() {
-                        FieldType.RegionSlice(elem_pt, 1usize)
+                        FieldType.Slice(elem_pt, SliceBacking.Parameter(1usize))
                     } else {
                         FieldType.ByteSlicePointer(PointerAccess.Read)
                     }
@@ -363,7 +363,7 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                     TypeIdentity.ErasedView(shape) => FieldType.ErasedPointer(PointerAccess.Mut, shape),
                     TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased => FieldType.ByteSlicePointer(PointerAccess.Mut),
                     TypeIdentity.Named(Pointee.Product(product)) =>
-                        if let present(index) = binder { FieldType.RegionMutProduct(product, index) }
+                        if let present(index) = binder { FieldType.RegionProduct(product, index, PointerAccess.Mut) }
                         else { FieldType.ThinPointer(PointerAccess.Mut, Pointee.Product(product)) },
                     TypeIdentity.Pointer(_, _) => FieldType.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.Usize)),
                     TypeIdentity.Named(pt) | TypeIdentity.Optional(pt) => FieldType.ThinPointer(PointerAccess.Mut, pt),
@@ -372,7 +372,7 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
             } else if let success(pt) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
                 substitutions, TypeWork.Target(owner, pointee, TypeBindings.Outer, depth + 1usize, false)) {
                 if let Pointee.Product(product) = pt, let present(index) = binder {
-                    FieldType.RegionMutProduct(product, index)
+                    FieldType.RegionProduct(product, index, PointerAccess.Mut)
                 } else { FieldType.ThinPointer(PointerAccess.Mut, pt) }
             } else {
                 FieldType.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8))

@@ -6,7 +6,7 @@ import mettle_frontend.{ Binding, BodyFacts, CheckedModule }
 import mettle_frontend as frontend
 import mettle_ir.{ Block, Comparison, Edge, ExtOp, Function, FunctionId, Instruction, Operation, OwnedRoot, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed }
-import mettle_types.{ CopyPayload, DataType, EnumId, FieldType, ProductId, Scalar, SliceBacking, SliceElement }
+import mettle_types.{ CopyPayload, DataType, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
 import super.{ Builder, LocalEvent, LocalValue, LoopFrame, LoweringError, PendingBlock, Value, Work, emit_zero_value, owns_value, value_type }
 
 pub parent type CoroutinePlan {
@@ -254,7 +254,7 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
                                 if parsed.nodes[expr_id.index as usize].kind.is(NodeKind.Field),
                                     let CopyPayload.Product(p) = payload,
                                     !checked[p.module_index].products[p.index].copyable {
-                                    present(DataType.ReadProductPlace(p))
+                                    present(DataType.Place(Pointee.Product(p), PointerAccess.Read))
                                 } else { present(payload.value_type()) }
                             },
                             DataType.ByteSlicePointer(_) => present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
@@ -430,7 +430,7 @@ fn save_owned_to_coro(mut builder: Builder, coro_id: ProductId, field: usize, fi
 
 fn restore_owned_from_coro(mut builder: Builder, coro_id: ProductId, field: usize, field_ty: DataType,
     root: usize, val_ty: DataType, carry_ty: DataType?, carry_slot: usize, at: Span): usize throws LoweringError {
-    builder.emit_value(Operation.Parameter(0usize), DataType.ProductPlace(coro_id), at)
+    builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), at)
     let self_v = try builder.pop_value(at)
     if field_ty.is(val_ty) {
         builder.emit_value(Operation.LoadField(coro_id, field, self_v.slot), field_ty, at)
@@ -441,7 +441,7 @@ fn restore_owned_from_coro(mut builder: Builder, coro_id: ProductId, field: usiz
         return carry_slot
     }
     if let DataType.Optional(CopyPayload.Product(p)) = field_ty {
-        builder.emit_value(Operation.BorrowOptionalField(coro_id, field, self_v.slot), DataType.ProductPlace(p), at)
+        builder.emit_value(Operation.BorrowOptionalField(coro_id, field, self_v.slot), DataType.Place(Pointee.Product(p), PointerAccess.Mut), at)
         let place = try builder.pop_value(at)
         builder.emit_value(Operation.Ext(ExtOp.make(5u8, DataType.Product(p), place.slot)), DataType.Product(p), at)
         let loaded = try builder.pop_value(at)
@@ -543,11 +543,11 @@ pub parent fn init_async_entry(mut builder: Builder, read expressions: BodyFacts
         let _ = await_indices.insert(node_idx, k)
         resumes.push(builder.add_block(List<DataType>(), span))
     }
-    builder.emit_value(Operation.Parameter(0usize), DataType.ProductPlace(coro_id), span)
+    builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), span)
     let self_param = try builder.pop_value(span)
     builder.emit_value(Operation.LoadField(coro_id, 0usize, self_param.slot), DataType.Scalar(Scalar.I32), span)
     var current_state = (try builder.pop_value(span)).slot
-    builder.emit_value(Operation.ProjectStorage(coro_id, 0usize, self_param.slot), DataType.ScalarPlace(Scalar.I32), span)
+    builder.emit_value(Operation.ProjectStorage(coro_id, 0usize, self_param.slot), DataType.Place(Pointee.Scalar(Scalar.I32), PointerAccess.Mut), span)
     let state_ptr = try builder.pop_value(span)
     builder.emit(Operation.Integer(Scalar.I32, 0xffffffffu128), Scalar.I32, span)
     let running = try builder.pop_value(span)
@@ -580,7 +580,7 @@ pub parent fn init_async_entry(mut builder: Builder, read expressions: BodyFacts
             let _ = try restore_owned_from_coro(mut builder, coro_id, 1usize + p, fty, r, ty, none, 0usize, span)
             try builder.bind(expressions, signature.local_count + p, root_val, span, false)
         } else {
-            builder.emit_value(Operation.Parameter(0usize), DataType.ProductPlace(coro_id), span)
+            builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), span)
             let start_self = try builder.pop_value(span)
             builder.emit_value(Operation.LoadField(coro_id, 1usize + p, start_self.slot), ty, span)
             let val = try builder.pop_value(span)
@@ -624,7 +624,7 @@ pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expres
         var pending_vals = List<Value>()
         for pv in builder.values.as_slice() { pending_vals.push(pv) }
         builder.values.clear()
-        builder.emit_value(Operation.Parameter(0usize), DataType.ProductPlace(coro_id), at)
+        builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), at)
         let stack_self = try builder.pop_value(at)
         var sp_cursor = 0usize
         for pv in pending_vals.as_slice() {
@@ -672,7 +672,7 @@ pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expres
         }
     }
     let inner_raw = try builder.take_value(inner_val, at)
-    builder.emit_value(Operation.Parameter(0usize), DataType.ProductPlace(coro_id), at)
+    builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), at)
     let self_param = try builder.pop_value(at)
     builder.blocks[builder.current].instructions.push(Instruction(
         Operation.StoreOptionalField(coro_id, await_field, self_param.slot, present(inner_raw.slot)), at))
@@ -709,10 +709,10 @@ pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expres
     builder.close(Terminator.Jump(Edge(resume_block, List<usize>())))
     builder.current = resume_block
     builder.values.clear()
-    builder.emit_value(Operation.Parameter(0usize), DataType.ProductPlace(coro_id), at)
+    builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), at)
     let resume_self = try builder.pop_value(at)
     builder.emit_value(Operation.BorrowOptionalField(coro_id, await_field, resume_self.slot),
-        DataType.ProductPlace(child_fut), at)
+        DataType.Place(Pointee.Product(child_fut), PointerAccess.Mut), at)
     let inner_ptr = try builder.pop_value(at)
     let poll_ty = DataType.Enumeration(child_poll_enum)
     builder.emit_value(Operation.Call(FunctionId(child_poll.module_index, child_poll.index),
@@ -737,9 +737,9 @@ pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expres
         builder.current = pending_block
     }
     builder.values.clear()
-    builder.emit_value(Operation.Parameter(0usize), DataType.ProductPlace(coro_id), at)
+    builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), at)
     let pend_self = try builder.pop_value(at)
-    builder.emit_value(Operation.ProjectStorage(coro_id, 0usize, pend_self.slot), DataType.ScalarPlace(Scalar.I32), at)
+    builder.emit_value(Operation.ProjectStorage(coro_id, 0usize, pend_self.slot), DataType.Place(Pointee.Scalar(Scalar.I32), PointerAccess.Mut), at)
     let pend_state_ptr = try builder.pop_value(at)
     builder.emit(Operation.Integer(Scalar.I32, (await_k + 1usize) as u128), Scalar.I32, at)
     let next_state = try builder.pop_value(at)
@@ -752,7 +752,7 @@ pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expres
     builder.values.clear()
     var ready_slot = 0usize
     let carry_ty = if out_owned { none } else { present(output_ty) }
-    builder.emit_value(Operation.Parameter(0usize), DataType.ProductPlace(coro_id), at)
+    builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), at)
     let drop_self = try builder.pop_value(at)
     builder.blocks[builder.current].instructions.push(Instruction(
         Operation.DropOptionalField(coro_id, await_field, drop_self.slot), at))
@@ -764,7 +764,7 @@ pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expres
             ready_slot = try restore_owned_from_coro(mut builder, coro_id, sfield, plan_fields[sfield], sroot, sty, carry_ty, ready_slot, at)
         }
     }
-    builder.emit_value(Operation.Parameter(0usize), DataType.ProductPlace(coro_id), at)
+    builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), at)
     let ready_self = try builder.pop_value(at)
     for pos in 0usize..builder.locals.len() {
         let local_id = builder.locals[pos].id

@@ -1,7 +1,7 @@
 import alloc.hash_map.{ Map, Set }
 import alloc.vec.List
 import mettle_foundation.Span
-import mettle_types.{ CopyPayload, DataType, ProductId, Scalar, SliceBacking, SliceElement }
+import mettle_types.{ CopyPayload, DataType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
 import super.{ Block, Edge, Function, InvalidIr, InvokeTarget, Operation, Program, Terminator, Violation, enumeration, is_owned, read_variant_field }
 import super.ownership.product_holds_region_borrow
 import super.verification.{ cell_result_source, compatible_operand, lookup, owned_root, result_edge_payload, verify_call, verify_indirect, verify_outcome, verify_payload }
@@ -60,11 +60,11 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                 actual.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || actual.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) {
             } else if let DataType.TrackedSlice(SliceElement.Product(ep), SliceBacking.Parameter(_)) = function.result,
                 let DataType.TrackedSlice(SliceElement.Product(ap), SliceBacking.Anonymous) = actual, ep.is(ap) {
-            } else if let DataType.ProductPlace(ep) = function.result, let DataType.Product(ap) = actual, ep.is(ap) {
+            } else if let DataType.Place(Pointee.Product(ep), PointerAccess.Mut) = function.result, let DataType.Product(ap) = actual, ep.is(ap) {
             } else if function.unsafe_call && function.result.is_text() && actual.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) {
             } else if !compatible_operand(function.result, actual) { throw InvalidIr(Violation.Return, block.span) }
             let slice_result = function.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || function.result.slice().is_present()
-            if let DataType.ProductPlace(_) = function.result {
+            if let DataType.Place(Pointee.Product(_), PointerAccess.Mut) = function.result {
                 if value < block.parameters.len() { throw InvalidIr(Violation.Return, block.span) }
                 var place = value
                 loop {
@@ -300,7 +300,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
         },
         Terminator.BranchReadVariant(id, variant, value, yes, no) => {
             let present(item) = enumeration(program, id) else { throw InvalidIr(Violation.Enumeration, block.span) }
-            if variant >= item.variants.len() || value >= values.len() || !compatible_operand(DataType.ReadEnumPlace(id), values[value]) {
+            if variant >= item.variants.len() || value >= values.len() || !compatible_operand(DataType.Place(Pointee.Enumeration(id), PointerAccess.Read), values[value]) {
                 throw InvalidIr(Violation.Operand, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
@@ -310,14 +310,14 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
             try verify_edge(function, values, live, no, block.span)
         },
         Terminator.BranchOptionalCell(payload, pointer, yes, no) => {
-            if pointer >= values.len() || !values[pointer].is(DataType.RawOptionalCell(payload)) {
+            if pointer >= values.len() || !values[pointer].is(DataType.OptionalCell(payload, PointerAccess.Mut)) {
                 throw InvalidIr(Violation.Operand, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
             let cell_ty = if yes.block < function.blocks.len() && !function.blocks[yes.block].parameters.is_empty() &&
-                function.blocks[yes.block].parameters[0usize].is(DataType.ProductPlace(payload)) {
-                DataType.ProductPlace(payload)
-            } else { DataType.ReadProductPlace(payload) }
+                function.blocks[yes.block].parameters[0usize].is(DataType.Place(Pointee.Product(payload), PointerAccess.Mut)) {
+                DataType.Place(Pointee.Product(payload), PointerAccess.Mut)
+            } else { DataType.Place(Pointee.Product(payload), PointerAccess.Read) }
             try verify_edge_fields(function, values, live, yes, block.span, [cell_ty], true, true)
             try verify_edge(function, values, live, no, block.span)
         },

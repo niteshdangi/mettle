@@ -397,7 +397,7 @@ fn transparent_scalar_tuple_aliases(): Unit {
     let FieldType.Product(first) = holder.fields[0usize].field_type else { panic("expected scalar tuple field") }
     let FieldType.Product(swapped) = holder.fields[1usize].field_type else { panic("expected reordered tuple field") }
     let DataType.Product(result) = entry.functions[0usize].result else { panic("expected scalar tuple result") }
-    let DataType.ReadProductPlace(parameter) = entry.functions[1usize].parameters[0usize] else { panic("expected borrowed tuple") }
+    let DataType.Place(Pointee.Product(parameter), PointerAccess.Read) = entry.functions[1usize].parameters[0usize] else { panic("expected borrowed tuple") }
     assert(first.is(result) && first.is(parameter) && !first.is(swapped), "tuple identity must depend on ordered resolved types")
     let tuple = read checked[first.module_index].products[first.index]
     let reordered = read checked[swapped.module_index].products[swapped.index]
@@ -540,7 +540,7 @@ fn aliases_of_owned_tuple_layouts(): Unit {
     assert(layout.size == 32u64 && tuple.fields[3usize].offset == 24u64 &&
         !tuple.copyable && !tuple.value_eligible && tuple.read_eligible,
         "a readable tuple with owned fields must retain its non-Copy layout")
-    assert(checked.functions[1usize].parameters[0usize].is(DataType.ReadProductPlace(ProductId(0usize, 2usize))),
+    assert(checked.functions[1usize].parameters[0usize].is(DataType.Place(Pointee.Product(ProductId(0usize, 2usize)), PointerAccess.Read)),
         "borrowed tuple argument must retain the concrete tuple identity")
 }
 
@@ -558,7 +558,7 @@ fn mutable_product_places(): Unit {
     let replace = read checked.bodies[1usize]
     let main = read checked.bodies[2usize]
     assert(main.local_is_addressed(0usize), "product mutation must use addressable storage")
-    let DataType.ProductPlace(product) = checked.functions[1usize].parameters[0usize] else { panic("expected a product place parameter") }
+    let DataType.Place(Pointee.Product(product), PointerAccess.Mut) = checked.functions[1usize].parameters[0usize] else { panic("expected a product place parameter") }
     assert(product.index == 1usize, "mut parameter lost its nominal product")
     var projected = 0usize
     for position in replace.first..(replace.first + replace.expressions.len()) {
@@ -894,7 +894,7 @@ fn check_multiple_regional_slice_fields(): Unit {
     let (_, checked) = (capture check_test_source(source)).or_panic()
     let DataType.RegionProduct(result, mettle_types.SliceBacking.Parameter(0usize)) =
         checked.functions[0usize].result else { panic("construction lost its declared backing") }
-    let DataType.ReadProductPlace(parameter) =
+    let DataType.Place(Pointee.Product(parameter), PointerAccess.Read) =
         checked.functions[1usize].parameters[0usize] else { panic("readonly parameter lost place access") }
     assert(result.is(parameter) && checked.products[result.index].fields.len() == 2usize,
         "both slice fields must share the same regional product")
@@ -1084,7 +1084,7 @@ fn typed_unsafe_interface_contract(): Unit {
     valid.extend_from_slice(witness)
     let (_, checked) = (capture check_test_source(valid.as_slice())).or_panic()
     let grow = read checked.functions[1usize]
-    let DataType.ProductPlace(_) = grow.parameters[0usize] else { panic("lost the mutable receiver") }
+    let DataType.Place(Pointee.Product(_), PointerAccess.Mut) = grow.parameters[0usize] else { panic("lost the mutable receiver") }
     let DataType.Pointer(_) = grow.result else { panic("lost the raw pointer result") }
     assert(grow.error.is_present() && grow.unsafe_call, "lost the typed error or unsafe function contract")
     let cases = [
@@ -1210,7 +1210,7 @@ fn applied_product_annotation_identity(): Unit {
     let FieldType.Product(nested) = checked.products[wrapped.index].fields[0usize].field_type else {
         panic("expected substituted nested application")
     }
-    let DataType.ReadProductPlace(parameter) = checked.functions[0usize].parameters[0usize] else {
+    let DataType.Place(Pointee.Product(parameter), PointerAccess.Read) = checked.functions[0usize].parameters[0usize] else {
         panic("expected concrete parameter")
     }
     assert(first.is(same) && first.is(nested) && first.is(parameter) && !first.is(other),

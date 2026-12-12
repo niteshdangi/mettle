@@ -581,7 +581,15 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
         } else if actual.kind.is(NodeKind.TypePointer) {
             let acc = try thin_pointer_access(bytes, parsed, actual)
             let pt = node(parsed, child(parsed, actual, 0u32))
-            if pt.kind.is(NodeKind.TypeSlice) { TypeIdentity.Pointer(acc, Pointee.Scalar(Scalar.U8)) }
+            if pt.kind.is(NodeKind.TypeSlice) {
+                // `ptr<[T]>`: a byte-slice pointer for `[u8]`; other elements use the annotation's TypeStore id.
+                let elem = node(parsed, child(parsed, pt, 0u32))
+                let element = if let success(found) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
+                    outer_env, TypeWork.Target(scope, elem, mode, 0usize, false)) { present(found) } else { none }
+                let byte_element = if let present(Pointee.Scalar(Scalar.U8)) = element { true } else { false }
+                if !byte_element, let present(tid) = declarations[scope].typed_annotations.get(actual.span.begin) { TypeIdentity.Store(*tid) }
+                else { TypeIdentity.Pointer(acc, Pointee.Scalar(Scalar.U8)) }
+            }
             else { TypeIdentity.Pointer(acc, try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
                 outer_env, TypeWork.Target(scope, pt, mode, 0usize, false))) }
         } else if actual.kind.is(NodeKind.TypeSlice) {
@@ -632,18 +640,18 @@ fn identity_to_data(identity: TypeIdentity, read declarations: List<Declarations
     read layouts: List<List<ProductState>>, read access: [u8], span: Span): DataType throws CheckError {
     match identity {
         TypeIdentity.Named(Pointee.Scalar(s)) => {
-            if read access == b"read" && s.has_scalar_storage() { DataType.ReadScalarPlace(s) }
-            else if read access == b"mut" && s.has_scalar_storage() { DataType.ScalarPlace(s) }
+            if read access == b"read" && s.has_scalar_storage() { DataType.Place(Pointee.Scalar(s), PointerAccess.Read) }
+            else if read access == b"mut" && s.has_scalar_storage() { DataType.Place(Pointee.Scalar(s), PointerAccess.Mut) }
             else { DataType.Scalar(s) }
         },
         TypeIdentity.Named(Pointee.Product(p)) => {
             if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) }
-            else if read access == b"read" { DataType.ReadProductPlace(p) }
-            else if read access == b"mut" { DataType.ProductPlace(p) }
+            else if read access == b"read" { DataType.Place(Pointee.Product(p), PointerAccess.Read) }
+            else if read access == b"mut" { DataType.Place(Pointee.Product(p), PointerAccess.Mut) }
             else { DataType.Product(p) }
         },
         TypeIdentity.Named(Pointee.Enumeration(e)) =>
-            if read access == b"read" && !declarations[e.module_index].enumerations[e.index].copyable { DataType.ReadEnumPlace(e) }
+            if read access == b"read" && !declarations[e.module_index].enumerations[e.index].copyable { DataType.Place(Pointee.Enumeration(e), PointerAccess.Read) }
             else { DataType.Enumeration(e) },
         TypeIdentity.Named(other) => other.value_type(),
         TypeIdentity.Optional(p) => DataType.Optional(try copy_payload_from_pointee(p, span)),
@@ -695,9 +703,9 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
             return DataType.Optional(payload)
         }
         return match res {
-            DataType.ReadScalarPlace(s) | DataType.ScalarPlace(s) => DataType.Optional(mettle_types.CopyPayload.Scalar(s)),
-            DataType.ReadProductPlace(p) | DataType.ProductPlace(p) => DataType.Optional(mettle_types.CopyPayload.ReadProduct(p)),
-            DataType.ReadEnumPlace(e) =>
+            DataType.Place(Pointee.Scalar(s), _) => DataType.Optional(mettle_types.CopyPayload.Scalar(s)),
+            DataType.Place(Pointee.Product(p), _) => DataType.Optional(mettle_types.CopyPayload.ReadProduct(p)),
+            DataType.Place(Pointee.Enumeration(e), PointerAccess.Read) =>
                 if declarations[e.module_index].enumerations[e.index].copyable { DataType.Optional(mettle_types.CopyPayload.Enumeration(e)) }
                 else { DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(e)) },
             DataType.Text(_) => DataType.Optional(mettle_types.CopyPayload.Text),
@@ -830,11 +838,11 @@ internal fn encode_hash_type(vt: ValueType): List<u8>? {
             append_usize_decimal(mut out, e.index)
             present(take out)
         },
-        ValueType.BorrowedBytes | ValueType.StaticBytes | ValueType.MutableBytes(_) | ValueType.TrackedSlice(SliceElement.Byte, _) => {
+        ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.MutableBytes(_) | ValueType.TrackedSlice(SliceElement.Byte, _) => {
             out.push(b'b')
             present(take out)
         },
-        ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) => {
+        ValueType.Text(_) => {
             out.push(b't')
             present(take out)
         },
@@ -978,10 +986,10 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
     var params = with_capacity<DataType>(header.parameters.len() + (header.method_receiver.is_present() as usize))
     if let present(mr) = header.method_receiver {
         let recv = match mr.access {
-            interfaces.Receiver.Mut => DataType.ProductPlace(product),
+            interfaces.Receiver.Mut => DataType.Place(Pointee.Product(product), PointerAccess.Mut),
             interfaces.Receiver.Take => DataType.Product(product),
             _ => if has_byte_tail(layouts[product.module_index][product.index]) { DataType.ReadByteProduct(product) }
-                else { DataType.ReadProductPlace(product) }
+                else { DataType.Place(Pointee.Product(product), PointerAccess.Read) }
         }
         params.push(recv)
     }
@@ -1031,7 +1039,7 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
             ext_owner, product, substitutions, pann, acc, false)
         params.push(pty)
     }
-    let res_ty = if is_constructor { DataType.ProductPlace(product) }
+    let res_ty = if is_constructor { DataType.Place(Pointee.Product(product), PointerAccess.Mut) }
         else {
             try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, store, mut applications,
                 ext_owner, product, substitutions, node(parsed, header.result), b"", true)

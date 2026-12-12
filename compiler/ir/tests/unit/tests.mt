@@ -90,7 +90,7 @@ fn reject_forged_stored_callable_operands(): Unit {
         (Operation.IndirectCall(3usize, 0usize, alloc.vec.from_array([2usize, 0usize]), false), Violation.ArgumentType),
         (Operation.IndirectCall(3usize, 0usize, alloc.vec.from_array([4usize, 1usize]), false), Violation.ArgumentType)
     ]) {
-        let parameters = alloc.vec.from_array([DataType.ProductPlace(holder), DataType.ProductPlace(other), read_byte, mut_byte])
+        let parameters = alloc.vec.from_array([DataType.Place(Pointee.Product(holder), PointerAccess.Mut), DataType.Place(Pointee.Product(other), PointerAccess.Mut), read_byte, mut_byte])
         let instructions = alloc.vec.from_array([
             Instruction(Operation.Parameter(0usize), span),
             Instruction(Operation.Parameter(1usize), span),
@@ -109,7 +109,7 @@ fn reject_forged_stored_callable_operands(): Unit {
         ])
         let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
         let contracts = alloc.vec.from_array([CallableSignature(
-            alloc.vec.from_array([mut_byte, DataType.ProductPlace(holder)]), Scalar.I32, none, none, false)])
+            alloc.vec.from_array([mut_byte, DataType.Place(Pointee.Product(holder), PointerAccess.Mut)]), Scalar.I32, none, none, false)])
         let failure(error) = capture verify(Program(take modules, none, take contracts, List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), mettle_types.TypeStore.new())) else {
             core.panic.panic("verifier admitted a forged stored callback operand")
         }
@@ -239,7 +239,7 @@ fn result_fields_must_be_initialized_on_every_path(): Unit {
         let joined = Block(List<DataType>(), take ending, Terminator.Return(returned), span)
         let blocks = alloc.vec.from_array([take entry, take written, take joined])
         let functions = alloc.vec.from_array([Function(alloc.vec.from_array([DataType.Scalar(Scalar.Bool)]),
-            DataType.ProductPlace(id), take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
+            DataType.Place(Pointee.Product(id), PointerAccess.Mut), take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
         let program = Program(alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())]),
             none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), mettle_types.TypeStore.new())
         let failure(error) = capture verify(take program) else { panic("accepted a path that skipped initialization") }
@@ -254,7 +254,7 @@ fn constructed_storage_result_cannot_alias_parameter(): Unit {
     let span = Span(1, 0, 1)
     let ending = Span(1, 3, 5)
     let id = ProductId(0usize, 0usize)
-    let place = DataType.ProductPlace(id)
+    let place = DataType.Place(Pointee.Product(id), PointerAccess.Mut)
     let fields = alloc.vec.from_array([DataType.Array(ScalarArray(Scalar.U8, 2usize))])
     let products = alloc.vec.from_array([present(Product(take fields, span, false, none, true, none))])
     let instructions = alloc.vec.from_array([Instruction(Operation.Parameter(0usize), span)])
@@ -280,7 +280,7 @@ fn reject_whole_value_of_array_bearing_product_with_borrowed_storage(): Unit {
             present(Product(take fields, span, false, none, true, none)),
             present(Product(alloc.vec.from_array([DataType.Product(inner)]), span, false, none, true, none))
         ])
-        let parameter = if load { DataType.ReadProductPlace(outer) } else { DataType.Product(outer) }
+        let parameter = if load { DataType.Place(Pointee.Product(outer), PointerAccess.Read) } else { DataType.Product(outer) }
         var instructions = alloc.vec.from_array([
             Instruction(Operation.Integer(Scalar.I32, 0u128), span),
             Instruction(Operation.Parameter(0usize), span)
@@ -346,7 +346,7 @@ fn reject_write_through_read_projection(): Unit {
     ])
     let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(2usize), span)])
     let functions = alloc.vec.from_array([
-        Function(alloc.vec.from_array([DataType.ReadProductPlace(product)]), scalar, take blocks,
+        Function(alloc.vec.from_array([DataType.Place(Pointee.Product(product), PointerAccess.Read)]), scalar, take blocks,
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
     ])
     let module_ir = Module(take functions, take products, List<Enumeration?>())
@@ -359,7 +359,7 @@ fn reject_write_through_read_projection(): Unit {
 @test
 fn reject_returned_scalar_storage(): Unit {
     let span = Span(1, 2, 3)
-    let place = DataType.ScalarPlace(Scalar.I32)
+    let place = DataType.Place(Pointee.Scalar(Scalar.I32), PointerAccess.Mut)
     let instructions = alloc.vec.from_array([Instruction(Operation.Parameter(0usize), span)])
     let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(0usize), span)])
     let functions = alloc.vec.from_array([
@@ -376,7 +376,7 @@ fn reject_returned_scalar_storage(): Unit {
 fn reject_read_result_from_other_parameter(): Unit {
     let span = Span(1, 2, 3)
     let product = ProductId(0usize, 0usize)
-    let place = DataType.ReadProductPlace(product)
+    let place = DataType.Place(Pointee.Product(product), PointerAccess.Read)
     let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([DataType.Scalar(Scalar.I32)]), span, false, none, true, none))])
     let instructions = alloc.vec.from_array([Instruction(Operation.Parameter(1usize), span)])
     let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(0usize), span)])
@@ -636,7 +636,7 @@ fn reject_forged_or_reused_fixed_byte_view(): Unit {
             Instruction(Operation.Call(target, alloc.vec.from_array([if mode == 1u8 { 1usize } else { 3usize }])), span),
             Instruction(Operation.Call(target, alloc.vec.from_array([3usize])), span)
         ])
-        let caller = Function(alloc.vec.from_array([DataType.ArrayPlace(ScalarArray(Scalar.U8, 2usize), PointerAccess.Read)]), scalar,
+        let caller = Function(alloc.vec.from_array([DataType.Place(Pointee.Array(ScalarArray(Scalar.U8, 2usize)), PointerAccess.Read)]), scalar,
             alloc.vec.from_array([Block(List<DataType>(), take code, Terminator.Return(5usize), span)]),
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
         let module_ir = Module(alloc.vec.from_array([take caller, take callee]), List<Product?>(), List<Enumeration?>())
@@ -664,7 +664,7 @@ fn reject_forged_exclusive_byte_range_and_reuse(): Unit {
                 Instruction(Operation.Integer(Scalar.I32, 42u128), span)
             ]), Terminator.Return(0usize), span)]),
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
-        let caller = Function(alloc.vec.from_array([if readonly { DataType.ArrayPlace(array, PointerAccess.Read) } else { DataType.ArrayPlace(array, PointerAccess.Mut) }]),
+        let caller = Function(alloc.vec.from_array([if readonly { DataType.Place(Pointee.Array(array), PointerAccess.Read) } else { DataType.Place(Pointee.Array(array), PointerAccess.Mut) }]),
             scalar, alloc.vec.from_array([Block(List<DataType>(), alloc.vec.from_array([
                 Instruction(Operation.Parameter(0usize), span),
                 Instruction(Operation.ByteArrayView(7u32, 2usize, 0usize, true, none), if readonly { invalid } else { span }),
@@ -691,7 +691,7 @@ fn reject_forged_exclusive_byte_range_and_reuse(): Unit {
 fn reject_exclusive_byte_descriptor_with_wrong_nominal_type(): Unit {
     let span = Span(1, 2, 3)
     let wrong = Span(1, 4, 5)
-    let array = DataType.ArrayPlace(ScalarArray(Scalar.U8, 2usize), PointerAccess.Mut)
+    let array = DataType.Place(Pointee.Array(ScalarArray(Scalar.U8, 2usize)), PointerAccess.Mut)
     let integer = DataType.Scalar(Scalar.I32)
     let first = ProductId(0usize, 0usize)
     let second = ProductId(0usize, 1usize)
@@ -726,7 +726,7 @@ fn reject_forged_mutable_receiver_result(): Unit {
     let span = Span(1, 2, 3)
     let returned = Span(1, 4, 5)
     let receiver_type = ProductId(0usize, 0usize)
-    let place = DataType.ProductPlace(receiver_type)
+    let place = DataType.Place(Pointee.Product(receiver_type), PointerAccess.Mut)
     for (source, return_copy, valid) in [
         (present(0usize), false, true),
         (present(0usize), true, false),
@@ -902,10 +902,10 @@ fn reject_forged_raw_witness_receivers(): Unit {
             Instruction(Operation.RawWitnessCall(target, 0usize, alloc.vec.from_array([1usize])), span)
         ])
         let functions = alloc.vec.from_array([
-            Function(alloc.vec.from_array([DataType.ProductPlace(owner)]), unit,
+            Function(alloc.vec.from_array([DataType.Place(Pointee.Product(owner), PointerAccess.Mut)]), unit,
                 alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(2usize), span)]),
                 span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>()),
-            Function(alloc.vec.from_array([DataType.ProductPlace(allocator)]), unit,
+            Function(alloc.vec.from_array([DataType.Place(Pointee.Product(allocator), PointerAccess.Mut)]), unit,
                 alloc.vec.from_array([Block(List<DataType>(), alloc.vec.from_array([Instruction(Operation.Unit, span)]),
                     Terminator.Return(0usize), span)]), span, InlineHint.Default, false, unsafe_call, none, none, none, List<OwnedRoot>())
         ])
@@ -1375,7 +1375,7 @@ fn optional_cell_requires_an_owned_replacement_and_exposes_only_a_read_payload()
             Instruction(Operation.ReplaceOptionalCell(id, 1usize, 0usize), span)
         ])
         if mode == 1u32 { instructions.push(Instruction(Operation.ReplaceOptionalCell(id, 1usize, 0usize), span)) }
-        let address = if mode == 2u32 { DataType.ProductPlace(id) } else { DataType.ReadProductPlace(id) }
+        let address = if mode == 2u32 { DataType.Place(Pointee.Product(id), PointerAccess.Mut) } else { DataType.Place(Pointee.Product(id), PointerAccess.Read) }
         let blocks = alloc.vec.from_array([
             Block(List<DataType>(), take instructions,
                 Terminator.BranchOptionalCell(id, 1usize, Edge(1usize, List<usize>()), Edge(2usize, List<usize>())), span),
@@ -1409,8 +1409,8 @@ fn optional_cell_requires_an_owned_replacement_and_exposes_only_a_read_payload()
 fn optional_cell_return_requires_the_declared_source_on_every_edge(): Unit throws InvalidIr {
     let span = Span(1, 2, 3)
     let id = ProductId(0usize, 0usize)
-    let address = DataType.ReadOptionalCell(id)
-    let result_type = DataType.ReadProductPlace(id)
+    let address = DataType.OptionalCell(id, PointerAccess.Read)
+    let result_type = DataType.Place(Pointee.Product(id), PointerAccess.Read)
     let scalar = DataType.Scalar(Scalar.I32)
     for source in [0usize, 1usize] {
         let instructions = alloc.vec.from_array([
@@ -1449,8 +1449,8 @@ fn optional_cell_return_requires_the_declared_source_on_every_edge(): Unit throw
 fn rejects_unchecked_unreachable_cell_return_edge(): Unit {
     let span = Span(1, 2, 3)
     let id = ProductId(0usize, 0usize)
-    let cell = DataType.ReadOptionalCell(id)
-    let payload = DataType.ReadProductPlace(id)
+    let cell = DataType.OptionalCell(id, PointerAccess.Read)
+    let payload = DataType.Place(Pointee.Product(id), PointerAccess.Read)
     let entry = Block(List<DataType>(), alloc.vec.from_array([
         Instruction(Operation.Parameter(0usize), span),
         Instruction(Operation.ProjectOptionalCell(0usize), span)
@@ -1695,7 +1695,7 @@ fn read_variant_payload_cannot_outlive_its_root(): Unit {
             Instruction(Operation.ProjectStorage(wrapper, 0usize, 5usize), span),
         ]), Terminator.BranchReadVariant(id, 0usize, 6usize,
             Edge(1usize, List<usize>()), Edge(2usize, List<usize>())), span)
-        let loan = DataType.ReadProductPlace(leaf)
+        let loan = DataType.Place(Pointee.Product(leaf), PointerAccess.Read)
         let relay = if stale { alloc.vec.from_array([
             Instruction(Operation.DropOwned(0usize), span),
             Instruction(Operation.Integer(Scalar.I32, 0u128), span),
@@ -1711,7 +1711,7 @@ fn read_variant_payload_cannot_outlive_its_root(): Unit {
         let field = body.len()
         body.push(Instruction(Operation.LoadStorage(field), span))
         body.push(Instruction(Operation.DropOwned(0usize), span))
-        let arm = Block(alloc.vec.from_array([DataType.ReadProductPlace(leaf)]), take body, Terminator.Return(field + 1usize), span)
+        let arm = Block(alloc.vec.from_array([DataType.Place(Pointee.Product(leaf), PointerAccess.Read)]), take body, Terminator.Return(field + 1usize), span)
         let fallback = Block(List<DataType>(), alloc.vec.from_array([
             Instruction(Operation.DropOwned(0usize), span), Instruction(Operation.Integer(Scalar.I32, 0u128), span)
         ]), Terminator.Return(1usize), span)

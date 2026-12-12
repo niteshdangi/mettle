@@ -152,17 +152,17 @@ internal fn resolve_interface_contracts(read sources: List<SourceModule>, mut de
 fn pointee_interface_type(pointee: Pointee, read declarations: List<Declarations>, read layouts: List<List<ProductState>>, read access: [u8]): DataType {
     match pointee {
         Pointee.Scalar(scalar) => {
-            if read access == b"read" && scalar.has_scalar_storage() { DataType.ReadScalarPlace(scalar) }
-            else if read access == b"mut" && scalar.has_scalar_storage() { DataType.ScalarPlace(scalar) }
+            if read access == b"read" && scalar.has_scalar_storage() { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read) }
+            else if read access == b"mut" && scalar.has_scalar_storage() { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut) }
             else { DataType.Scalar(scalar) }
         },
         Pointee.Product(product) => {
             if has_byte_tail(layouts[product.module_index][product.index]) { DataType.ReadByteProduct(product) }
-            else if read access == b"read" { DataType.ReadProductPlace(product) }
-            else if read access == b"mut" { DataType.ProductPlace(product) }
+            else if read access == b"read" { DataType.Place(Pointee.Product(product), PointerAccess.Read) }
+            else if read access == b"mut" { DataType.Place(Pointee.Product(product), PointerAccess.Mut) }
             else { DataType.Product(product) }
         },
-        Pointee.Enumeration(id) if read access == b"read" && !declarations[id.module_index].enumerations[id.index].copyable => DataType.ReadEnumPlace(id),
+        Pointee.Enumeration(id) if read access == b"read" && !declarations[id.module_index].enumerations[id.index].copyable => DataType.Place(Pointee.Enumeration(id), PointerAccess.Read),
         _ => pointee.value_type()
     }
 }
@@ -253,13 +253,13 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
                     if !state.value_eligible && !owned_product_value(declarations, layouts, product) &&
                         state.layout.is_none() && !byte_tail { throw unsupported(node_syntax.span) }
                     if byte_tail { DataType.ReadByteProduct(product) }
-                    else if read access == b"read" { DataType.ReadProductPlace(product) }
-                    else if read access == b"mut" { DataType.ProductPlace(product) }
+                    else if read access == b"read" { DataType.Place(Pointee.Product(product), PointerAccess.Read) }
+                    else if read access == b"mut" { DataType.Place(Pointee.Product(product), PointerAccess.Mut) }
                     else { DataType.Product(product) }
                 },
                 interfaces.Target.Scalar(scalar) => {
-                    if read access == b"read" && scalar.has_scalar_storage() { DataType.ReadScalarPlace(scalar) }
-                    else if read access == b"mut" && scalar.has_scalar_storage() { DataType.ScalarPlace(scalar) }
+                    if read access == b"read" && scalar.has_scalar_storage() { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read) }
+                    else if read access == b"mut" && scalar.has_scalar_storage() { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut) }
                     else { DataType.Scalar(scalar) }
                 },
                 interfaces.Target.Enumeration(id) => pointee_interface_type(Pointee.Enumeration(id), declarations, layouts, access)
@@ -461,7 +461,7 @@ internal fn typed_interface_signature(read sources: List<SourceModule>, read dec
                 !declarations[concrete.module_index].products[concrete.index].copyable {
                 throw unsupported(receiver_type.span)
             }
-            let place = DataType.ProductPlace(concrete)
+            let place = DataType.Place(Pointee.Product(concrete), PointerAccess.Mut)
             return (alloc.vec.from_array([place]), place, none, present(0usize))
         }
     }
@@ -488,18 +488,18 @@ internal fn typed_interface_signature(read sources: List<SourceModule>, read dec
                             throw unsupported(annotation.span)
                         }
                         if byte_tail { DataType.ReadByteProduct(id) }
-                        else if shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 { DataType.ProductPlace(id) }
+                        else if shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 { DataType.Place(Pointee.Product(id), PointerAccess.Mut) }
                         else if shape.receiver_mode as u32 == interfaces.Receiver.Take as u32 { DataType.Product(id) }
-                        else { DataType.ReadProductPlace(id) }
+                        else { DataType.Place(Pointee.Product(id), PointerAccess.Read) }
                     },
                     interfaces.Target.Scalar(scalar) => {
                         if shape.receiver_mode as u32 == interfaces.Receiver.Take as u32 || !scalar.has_scalar_storage() { DataType.Scalar(scalar) }
-                        else if shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 { DataType.ScalarPlace(scalar) }
-                        else { DataType.ReadScalarPlace(scalar) }
+                        else if shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut) }
+                        else { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read) }
                     },
                     interfaces.Target.Enumeration(id) => {
                         if shape.receiver_mode as u32 == interfaces.Receiver.Read as u32 &&
-                            !declarations[id.module_index].enumerations[id.index].copyable { DataType.ReadEnumPlace(id) }
+                            !declarations[id.module_index].enumerations[id.index].copyable { DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) }
                         else { DataType.Enumeration(id) }
                     }
                 }
@@ -534,7 +534,7 @@ internal fn typed_interface_signature(read sources: List<SourceModule>, read dec
                 let state = read layouts[id.module_index][id.index]
                 if state.fields.len() != 1usize || state.region_field != present(0usize) ||
                     !declarations[id.module_index].products[id.index].copyable { throw unsupported(input.span) }
-                let FieldType.RegionSlice(Pointee.Scalar(Scalar.U8), 0usize) = state.fields[0usize].field_type else {
+                let FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Parameter(0usize)) = state.fields[0usize].field_type else {
                     throw unsupported(input.span)
                 }
             }

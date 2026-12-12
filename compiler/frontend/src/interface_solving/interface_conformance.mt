@@ -2,7 +2,7 @@ import alloc.hash_map.{ Map, Set }
 import alloc.vec.{ List, with_capacity }
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
-import mettle_types.{ DataType, FieldType, Pointee, ProductId, Scalar, TypeIdentity }
+import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, TypeIdentity }
 import mettle_types.TypeStore
 import super.super.{ ActiveItem, AssociatedEquality, AssociatedRequirement, CheckError, CheckPhase, Declarations, Enumeration, Function, FunctionId, NominalType, ProductState, SourceModule, annotation_nominal, atomic_scalar_field, child, declared_module, function_attributes, generic_type_argument, has_byte_tail, inside_module, name, node, nominal_bound, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, signature_type, source_file, unsupported }
 import super.interfaces
@@ -452,14 +452,14 @@ fn abstract_scalar_signature(read sources: List<SourceModule>, read declarations
     let subject_param = match target {
         interfaces.Target.Scalar(Scalar.Never) => DataType.Scalar(Scalar.Never),
         interfaces.Target.Scalar(scalar) => if contract.shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 {
-            DataType.ScalarPlace(scalar)
-        } else { DataType.ReadScalarPlace(scalar) },
+            DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut)
+        } else { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read) },
         interfaces.Target.Product(product) => if contract.shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 {
-            DataType.ProductPlace(product)
+            DataType.Place(Pointee.Product(product), PointerAccess.Mut)
         } else { read_product_type(product, layouts[product.module_index][product.index]) },
         interfaces.Target.Enumeration(id) => {
             if declarations[id.module_index].enumerations[id.index].copyable { DataType.Enumeration(id) }
-            else { DataType.ReadEnumPlace(id) }
+            else { DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) }
         }
     }
     let arguments = declarations[owner].interfaces.instance_arguments(instance)
@@ -470,9 +470,9 @@ fn abstract_scalar_signature(read sources: List<SourceModule>, read declarations
         let argument = if slot == arguments.len() { subject_pointee } else { arguments[slot] }
         let param = match argument {
             Pointee.Scalar(Scalar.Never) => DataType.Scalar(Scalar.Never),
-            Pointee.Scalar(scalar) => DataType.ReadScalarPlace(scalar),
+            Pointee.Scalar(scalar) => DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read),
             Pointee.Product(product) => read_product_type(product, layouts[product.module_index][product.index]),
-            Pointee.Enumeration(id) if !declarations[id.module_index].enumerations[id.index].copyable => DataType.ReadEnumPlace(id),
+            Pointee.Enumeration(id) if !declarations[id.module_index].enumerations[id.index].copyable => DataType.Place(Pointee.Enumeration(id), PointerAccess.Read),
             _ => argument.value_type()
         }
         parameters.push(param)
@@ -537,17 +537,17 @@ internal fn implement_abstract_scalar(read sources: List<SourceModule>, read dec
                 else { try signature_type(sources, declarations, layouts, module_mounts, libraries, owner, ty, true, false, true, true) }
             let place = if mode == b"take" {
                 match actual {
-                    DataType.Scalar(scalar) => if scalar.has_scalar_storage() { DataType.ReadScalarPlace(scalar) } else { DataType.Scalar(scalar) },
+                    DataType.Scalar(scalar) => if scalar.has_scalar_storage() { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read) } else { DataType.Scalar(scalar) },
                     DataType.Product(product) => read_product_type(product, layouts[product.module_index][product.index]),
                     other => other
                 }
             } else {
                 match actual {
                     DataType.Scalar(Scalar.Never) => DataType.Scalar(Scalar.Never),
-                    DataType.Scalar(scalar) => DataType.ReadScalarPlace(scalar),
+                    DataType.Scalar(scalar) => DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read),
                     DataType.Product(product) => read_product_type(product, layouts[product.module_index][product.index]),
                     DataType.ReadByteProduct(product) => DataType.ReadByteProduct(product),
-                    DataType.Enumeration(id) if !declarations[id.module_index].enumerations[id.index].copyable => DataType.ReadEnumPlace(id),
+                    DataType.Enumeration(id) if !declarations[id.module_index].enumerations[id.index].copyable => DataType.Place(Pointee.Enumeration(id), PointerAccess.Read),
                     DataType.Enumeration(id) => DataType.Enumeration(id),
                     _ => { throw mismatch }
                 }
@@ -621,12 +621,12 @@ internal fn implement_typed_interface(read sources: List<SourceModule>, read dec
             let parameter = match implementation.target {
                 interfaces.Target.Scalar(scalar) => {
                     if !scalar.has_scalar_storage() { throw unsupported(member.span) }
-                    DataType.ReadScalarPlace(scalar)
+                    DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read)
                 },
                 interfaces.Target.Product(product) => {
                     let state = read layouts[product.module_index][product.index]
                     if !state.value_eligible && !owned_product_value(declarations, layouts, product) { throw unsupported(member.span) }
-                    DataType.ReadProductPlace(product)
+                    DataType.Place(Pointee.Product(product), PointerAccess.Read)
                 },
                 interfaces.Target.Enumeration(id) => DataType.Enumeration(id)
             }
@@ -675,10 +675,10 @@ internal fn implement_typed_interface(read sources: List<SourceModule>, read dec
                 if !expected_args[index].is(arguments[index]) &&
                     !(if let DataType.ByteSlicePointer(_) = expected_args[index] { true } else { false }) &&
                     !(if let DataType.RegionProduct(a, _) = expected_args[index], let DataType.Product(b) = arguments[index] { a.is(b) } else { false }) &&
-                    !(if let DataType.RegionProduct(a, _) = expected_args[index], let DataType.ProductPlace(b) = arguments[index] { a.is(b) } else { false }) &&
-                    !(if let DataType.ProductPlace(a) = expected_args[index], let DataType.RegionProduct(b, _) = arguments[index] { a.is(b) } else { false }) &&
-                    !(if let DataType.ProductPlace(a) = expected_args[index], let DataType.Product(b) = arguments[index] { a.is(b) } else { false }) &&
-                    !(if let DataType.Product(a) = expected_args[index], let DataType.ProductPlace(b) = arguments[index] { a.is(b) } else { false }) { throw mismatch }
+                    !(if let DataType.RegionProduct(a, _) = expected_args[index], let DataType.Place(Pointee.Product(b), PointerAccess.Mut) = arguments[index] { a.is(b) } else { false }) &&
+                    !(if let DataType.Place(Pointee.Product(a), PointerAccess.Mut) = expected_args[index], let DataType.RegionProduct(b, _) = arguments[index] { a.is(b) } else { false }) &&
+                    !(if let DataType.Place(Pointee.Product(a), PointerAccess.Mut) = expected_args[index], let DataType.Product(b) = arguments[index] { a.is(b) } else { false }) &&
+                    !(if let DataType.Product(a) = expected_args[index], let DataType.Place(Pointee.Product(b), PointerAccess.Mut) = arguments[index] { a.is(b) } else { false }) { throw mismatch }
             }
             (take arguments, result, error, result_source)
         }
@@ -815,7 +815,7 @@ internal fn materialize_regional_witness(read sources: List<SourceModule>, mut d
     for index in start..functions.len() {
         declarations[owner].parameter_owners.push(first_scope + index - start)
         if let DataType.Optional(mettle_types.CopyPayload.ReadProduct(_)) = functions[index].result,
-            functions[index].parameters.len() == 1usize, functions[index].parameters[0usize].is(DataType.ProductPlace(product)) {
+            functions[index].parameters.len() == 1usize, functions[index].parameters[0usize].is(DataType.Place(Pointee.Product(product), PointerAccess.Mut)) {
             functions[index].result_source = present(0usize)
         }
     }

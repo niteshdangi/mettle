@@ -304,7 +304,7 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
                     let fn_params = read owner.functions[context.owner.index].parameters
                     if !fn_params.is_empty() {
                         self_ti = match fn_params[0usize] {
-                            DataType.Product(p) | DataType.ProductPlace(p) | DataType.ReadProductPlace(p) | DataType.ReadByteProduct(p) =>
+                            DataType.Product(p) | DataType.Place(Pointee.Product(p), _) | DataType.ReadByteProduct(p) =>
                                 present(TypeIdentity.Named(Pointee.Product(p))),
                             _ => none
                         }

@@ -250,7 +250,7 @@ internal fn caller_location<region r>(read context: Context<region r>, callee: S
     let Pointee.Product(id) = target else { throw invalid }
     let state = read context.layouts[id.module_index][id.index]
     if !state.value_eligible || state.fields.len() != 3usize { throw invalid }
-    let FieldType.StaticBytes = state.fields[0usize].field_type else { throw invalid }
+    let FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) = state.fields[0usize].field_type else { throw invalid }
     let FieldType.Scalar(Scalar.U64) = state.fields[1usize].field_type else { throw invalid }
     let FieldType.Scalar(Scalar.U64) = state.fields[2usize].field_type else { throw invalid }
     id
@@ -567,14 +567,14 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
                 let Pointee.Scalar(Scalar.U8) = pointer.pointee {
                 present(ValueType.MutableBytes(SliceBacking.Anonymous))
             }
-            else if byte_view { present(ValueType.BorrowedBytes) }
+            else if byte_view { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
             else if let present(ValueType.ByteSlicePointer(acc)) = expected { present(ValueType.ByteSlicePointer(acc)) }
-            else if let present(exp) = expected, exp.is_bytes() { present(ValueType.BorrowedBytes) }
+            else if let present(exp) = expected, exp.is_bytes() { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
             else if let present(exp) = expected, let present((se, _)) = exp.slice() {
                 present(ValueType.from_data(SliceBacking.Anonymous.view(se)))
             } else if let present(ValueType.Pointer(pt)) = p_val, let present(se) = SliceElement.from_pointee(pt.pointee) {
                 present(ValueType.from_data(SliceBacking.Anonymous.view(se)))
-            } else { present(ValueType.BorrowedBytes) }
+            } else { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
         body.record(id, Fact(res, present(Binding.Ext(8u8, 0u8, p_id, l_id, NodeId(0u32))), none))
         return true
     }
@@ -750,7 +750,6 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 ValueType.TrackedSlice(SliceElement.Scalar(s), _) => present(Pointee.Scalar(s)),
                 ValueType.TrackedSlice(SliceElement.Product(p), _) => present(Pointee.Product(p)),
                 ValueType.TrackedSlice(SliceElement.Enumeration(e), _) => present(Pointee.Enumeration(e)),
-                ValueType.BorrowedProducts(p) => present(Pointee.Product(p)),
                 _ => none
             }
             if let present(pointee) = pt {
@@ -849,7 +848,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             },
             present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)) =>
                 present(ValueType.ByteSlicePointer(PointerAccess.Mut)),
-            present(ValueType.BorrowedBytes | ValueType.StaticBytes | ValueType.ByteSlicePointer(PointerAccess.Read)) =>
+            present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.ByteSlicePointer(PointerAccess.Read)) =>
                 throw CheckError(CheckPhase.Ownership, inner_span, "from_mut cannot create a mutable slice pointer from a read-only view"),
             present(ValueType.ReadByteProduct(_)) =>
                 throw CheckError(CheckPhase.Ownership, inner_span, "from_mut requires a mutable place"),
@@ -899,16 +898,16 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                         throw CheckError(CheckPhase.Ownership, dest_span, "mem.replace requires a mutable place")
                     }
                 },
-                ValueType.ReadByteProduct(_) | ValueType.StaticBytes => {
+                ValueType.ReadByteProduct(_) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => {
                     throw CheckError(CheckPhase.Ownership, dest_span, "mem.replace requires a mutable place")
                 },
-                ValueType.BorrowedBytes | ValueType.StaticText | ValueType.BorrowedText => {
+                ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.Text(SliceBacking.Static) | ValueType.Text(SliceBacking.Anonymous) => {
                     throw CheckError(CheckPhase.Ownership, dest_span, "mem.replace requires a mutable place")
                 },
-                ValueType.NamedText(_) | ValueType.ByteArray(_) | ValueType.ConstantArray(_) => {
+                ValueType.Text(SliceBacking.Parameter(_)) | ValueType.ByteArray(_) | ValueType.ConstantArray(_) => {
                     throw CheckError(CheckPhase.Ownership, dest_span, "mem.replace requires a mutable place")
                 },
-                ValueType.BorrowedProducts(_) | ValueType.ByteSlicePointer(PointerAccess.Read) => {
+                ValueType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous) | ValueType.ByteSlicePointer(PointerAccess.Read) => {
                     throw CheckError(CheckPhase.Ownership, dest_span, "mem.replace requires a mutable place")
                 },
                 _ => {}
@@ -1057,9 +1056,9 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                             sc.hosted_layout().size
                         },
                         ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.Callable(_) => 8u64,
-                        ValueType.ByteSlicePointer(_) | ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) => 16u64,
-                        ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) => 16u64,
-                        ValueType.TrackedSlice(_, _) | ValueType.BorrowedProducts(_) => 16u64,
+                        ValueType.ByteSlicePointer(_) | ValueType.Text(_) => 16u64,
+                        ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.MutableBytes(_) => 16u64,
+                        ValueType.TrackedSlice(_, _) => 16u64,
                         ValueType.Array(a) => {
                             let present(lay) = a.hosted_layout() else { throw unsupported(node(parsed, operand).span) }
                             lay.size
@@ -1106,11 +1105,10 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             }
             let FieldType.Scalar(Scalar.Usize) = parts.fields[1usize].field_type else { throw unsupported(pointer.span) }
             let value = try expression(context, mut body, operand, reachable)
-            let valid = match (access, value) {
-                (_, none) => true,
-                (PointerAccess.Mut, present(ValueType.ByteSlicePointer(PointerAccess.Mut) | ValueType.MutableBytes(_))) => true,
-                (PointerAccess.Read, present(ValueType.RawBytePointer(none, _) | ValueType.ByteSlicePointer(_) | ValueType.MutableBytes(_) | ValueType.BorrowedBytes | ValueType.StaticBytes)) => true,
-                _ => false
+            // Chained tests: the reference compiler cannot lower these nested patterns inside a tuple match.
+            let valid = !value.is_present() || match access {
+                PointerAccess.Mut => if let present(ValueType.ByteSlicePointer(PointerAccess.Mut) | ValueType.MutableBytes(_)) = value { true } else { false },
+                PointerAccess.Read => if let present(ValueType.RawBytePointer(none, _) | ValueType.ByteSlicePointer(_) | ValueType.MutableBytes(_) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) = value { true } else { false }
             }
             if !valid { throw unsupported(node(parsed, operand).span) }
             let result = if value.is_present() { present(ValueType.Product(product)) } else { none }

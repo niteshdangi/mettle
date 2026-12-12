@@ -3,7 +3,7 @@ import mettle_backend_llvm.{ CallerSite, LinkError, OverflowChecks, emit_ir, lin
 import mettle_foundation.Span
 import mettle_ir.{ Arithmetic, Block, Comparison, Edge, Enumeration, Function, FunctionId, Instruction, Module, Product,
     Operation, Program, Terminator, verify }
-import mettle_types.{ DataType, InlineHint, ProductId, Scalar, ScalarArray }
+import mettle_types.{ DataType, InlineHint, Pointee, PointerAccess, ProductId, Scalar, ScalarArray }
 import std.env
 import std.ffi.os_str_from_text
 import std.io
@@ -91,7 +91,7 @@ fn product_storage(checks: OverflowChecks): i32 {
         ]), Terminator.Return(2usize), span)
     ])
     let make = Function(from_array([DataType.Scalar(Scalar.I32), DataType.Scalar(Scalar.I32)]),
-        DataType.ProductPlace(id), take make_blocks,
+        DataType.Place(Pointee.Product(id), PointerAccess.Mut), take make_blocks,
         span, InlineHint.Never, false, false, none, none, none, List<mettle_ir.OwnedRoot>())
     let instructions = from_array([
         Instruction(Operation.Integer(Scalar.I32, 19u128), span),

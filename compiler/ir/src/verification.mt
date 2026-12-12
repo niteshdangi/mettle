@@ -49,14 +49,14 @@ pub parent fn compatible_operand(expected: DataType, actual: DataType): bool {
             actual.is_byte_view() || actual.is_text() || actual.slice().is_present() || actual.is_receiver_borrow() || actual.stored_type().is_present() ||
             (if let DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) = actual { true } else { false }),
         DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) | DataType.MutableBytes(_) =>
-            (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) | DataType.ArrayPlace(_, PointerAccess.Mut) | DataType.ProductPlace(_) = actual { true } else { false }),
+            (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) | DataType.Place(Pointee.Array(_), PointerAccess.Mut) | DataType.Place(Pointee.Product(_), PointerAccess.Mut) = actual { true } else { false }),
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => false,
         DataType.TrackedSlice(SliceElement.Byte, _) =>
             actual.is_byte_view() || match actual {
                 DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.TrackedSlice(SliceElement.Scalar(Scalar.U8), _) => true,
                 DataType.Array(arr) => arr.element.is(Scalar.U8),
-                DataType.ArrayPlace(arr, PointerAccess.Mut) => arr.element.is(Scalar.U8),
-                DataType.ArrayPlace(arr, PointerAccess.Read) => arr.element.is(Scalar.U8),
+                DataType.Place(Pointee.Array(arr), PointerAccess.Mut) => arr.element.is(Scalar.U8),
+                DataType.Place(Pointee.Array(arr), PointerAccess.Read) => arr.element.is(Scalar.U8),
                 _ => false
             },
         DataType.TrackedSlice(SliceElement.Product(ep), SliceBacking.Anonymous) => match actual {
@@ -68,66 +68,66 @@ pub parent fn compatible_operand(expected: DataType, actual: DataType): bool {
             DataType.TrackedSlice(al, _) => el.is(al) || (el.value_type().is(al.value_type())),
             DataType.MutableBytes(_) => el.value_type().is_scalar(Scalar.U8),
             DataType.Array(arr) => el.value_type().is_scalar(arr.element),
-            DataType.ArrayPlace(arr, PointerAccess.Mut) => el.value_type().is_scalar(arr.element),
-            DataType.ArrayPlace(arr, PointerAccess.Read) => el.value_type().is_scalar(arr.element),
+            DataType.Place(Pointee.Array(arr), PointerAccess.Mut) => el.value_type().is_scalar(arr.element),
+            DataType.Place(Pointee.Array(arr), PointerAccess.Read) => el.value_type().is_scalar(arr.element),
             DataType.ByteSlicePointer(_) => true,
             _ => false
         },
         DataType.Pointer(_) =>
-            (if let DataType.Pointer(_) | DataType.ProductPlace(_) | DataType.ReadProductPlace(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ArrayPlace(_, _) | DataType.RawOptionalCell(_) | DataType.ReadOptionalCell(_) = actual { true } else { false }),
+            (if let DataType.Pointer(_) | DataType.Place(Pointee.Product(_), _) | DataType.Place(Pointee.Scalar(_), _) | DataType.Place(Pointee.Enumeration(_), PointerAccess.Read) | DataType.Place(Pointee.Array(_), _) | DataType.OptionalCell(_, _) = actual { true } else { false }),
         DataType.ReadByteProduct(ep) =>
-            (if let DataType.Product(ap) | DataType.ReadProductPlace(ap) | DataType.ProductPlace(ap) | DataType.RegionProduct(ap, _) = actual { ep.is(ap) } else { false }),
-        DataType.ProductPlace(ep) => match actual {
-            DataType.ReadProductPlace(ap) | DataType.ReadByteProduct(ap) => ep.is(ap),
+            (if let DataType.Product(ap) | DataType.Place(Pointee.Product(ap), _) | DataType.RegionProduct(ap, _) = actual { ep.is(ap) } else { false }),
+        DataType.Place(Pointee.Product(ep), PointerAccess.Mut) => match actual {
+            DataType.Place(Pointee.Product(ap), PointerAccess.Read) | DataType.ReadByteProduct(ap) => ep.is(ap),
             DataType.Pointer(pt) => if let mettle_types.Pointee.Product(ap) = pt.pointee { ep.is(ap) } else { false },
             _ => false
         },
-        DataType.ReadProductPlace(ep) => match actual {
-            DataType.ProductPlace(ap) | DataType.ReadByteProduct(ap) | DataType.Product(ap) | DataType.RegionProduct(ap, _) => ep.is(ap),
+        DataType.Place(Pointee.Product(ep), PointerAccess.Read) => match actual {
+            DataType.Place(Pointee.Product(ap), PointerAccess.Mut) | DataType.ReadByteProduct(ap) | DataType.Product(ap) | DataType.RegionProduct(ap, _) => ep.is(ap),
             DataType.Pointer(pt) => if let mettle_types.Pointee.Product(ap) = pt.pointee { ep.is(ap) } else { false },
             _ => false
         },
         DataType.Array(ea) => match actual {
-            DataType.ArrayPlace(aa, PointerAccess.Mut) => ea.is(aa),
-            DataType.ArrayPlace(aa, PointerAccess.Read) => ea.is(aa),
+            DataType.Place(Pointee.Array(aa), PointerAccess.Mut) => ea.is(aa),
+            DataType.Place(Pointee.Array(aa), PointerAccess.Read) => ea.is(aa),
             _ => false
         },
-        DataType.ArrayPlace(ea, PointerAccess.Mut) => match actual {
-            DataType.ArrayPlace(aa, PointerAccess.Read) => ea.is(aa),
+        DataType.Place(Pointee.Array(ea), PointerAccess.Mut) => match actual {
+            DataType.Place(Pointee.Array(aa), PointerAccess.Read) => ea.is(aa),
             _ => false
         },
-        DataType.ReadScalarPlace(es) => match actual {
-            DataType.ScalarPlace(as_) => es.is(as_),
+        DataType.Place(Pointee.Scalar(es), PointerAccess.Read) => match actual {
+            DataType.Place(Pointee.Scalar(as_), PointerAccess.Mut) => es.is(as_),
             DataType.Pointer(pt) => pt.is_scalar_pointee(es),
             _ => false
         },
-        DataType.ScalarPlace(es) => match actual {
-            DataType.ReadScalarPlace(as_) => es.is(as_),
+        DataType.Place(Pointee.Scalar(es), PointerAccess.Mut) => match actual {
+            DataType.Place(Pointee.Scalar(as_), PointerAccess.Read) => es.is(as_),
             DataType.Pointer(pt) => pt.is_scalar_pointee(es),
             _ => false
         },
-        DataType.ReadEnumPlace(ee) => match actual {
+        DataType.Place(Pointee.Enumeration(ee), PointerAccess.Read) => match actual {
             DataType.Enumeration(ae) => ee.is(ae),
             DataType.Pointer(pt) => if let mettle_types.Pointee.Enumeration(ae) = pt.pointee { ee.is(ae) } else { false },
             _ => false
         },
         DataType.Scalar(es) => match actual {
-            DataType.ScalarPlace(as_) | DataType.ReadScalarPlace(as_) => es.is(as_),
+            DataType.Place(Pointee.Scalar(as_), _) => es.is(as_),
             _ => false
         },
         DataType.Enumeration(ee) => match actual {
-            DataType.ReadEnumPlace(ae) => ee.is(ae),
+            DataType.Place(Pointee.Enumeration(ae), PointerAccess.Read) => ee.is(ae),
             _ => false
         },
         DataType.Product(ep) => match actual {
-            DataType.ProductPlace(ap) | DataType.ReadProductPlace(ap) | DataType.ReadByteProduct(ap) => ep.is(ap),
+            DataType.Place(Pointee.Product(ap), _) | DataType.ReadByteProduct(ap) => ep.is(ap),
             DataType.RegionProduct(ap, _) => ep.is(ap),
             _ => false
         },
         DataType.Optional(CopyPayload.Product(ep)) => match actual {
             DataType.Optional(CopyPayload.ReadProduct(ap)) => ep.is(ap),
-            DataType.RawOptionalCell(ap) => ep.is(ap),
-            DataType.ReadOptionalCell(ap) => ep.is(ap),
+            DataType.OptionalCell(ap, PointerAccess.Mut) => ep.is(ap),
+            DataType.OptionalCell(ap, PointerAccess.Read) => ep.is(ap),
             _ => false
         },
         DataType.Optional(CopyPayload.ReadProduct(ep)) =>
@@ -234,7 +234,7 @@ fn verify_integer_operands(read values: List<DataType>, scalar: Scalar, count: S
 
 fn is_destructor(read program: Program, id: FunctionId, read function: Function): bool {
     if function.parameters.is_empty() { return false }
-    let DataType.ProductPlace(owner) = function.parameters[0usize] else { return false }
+    let DataType.Place(Pointee.Product(owner), PointerAccess.Mut) = function.parameters[0usize] else { return false }
     let present(item) = product(program, owner) else { return false }
     let present(destructor) = item.destructor else { return false }
     destructor.module_index == id.module_index && destructor.index == id.index
@@ -249,7 +249,7 @@ fn read_backing(read program: Program, read block: Block, read values: List<Data
         match read block.instructions[cursor - parameters].operation {
             Operation.Parameter(index) => {
                 if values[cursor].is_receiver_borrow() { return SliceBacking.Parameter(index) }
-                if let DataType.ProductPlace(_) = values[cursor] { return SliceBacking.Parameter(index) }
+                if let DataType.Place(Pointee.Product(_), PointerAccess.Mut) = values[cursor] { return SliceBacking.Parameter(index) }
                 break
             },
             Operation.ProjectStorage(_, _, base) | Operation.ProjectOptionalField(_, _, _, base) | Operation.ProjectByteTail(_, base) | Operation.TextBytes(base) => {
@@ -330,7 +330,7 @@ pub parent fn verify_call(read program: Program, read block: Block, read values:
         if argument >= values.len() { throw InvalidIr(Violation.ArgumentType, span) }
         let actual = values[argument]
         if let present(field) = raw_receiver, index == 0usize {
-            let DataType.ProductPlace(product) = expected else { throw InvalidIr(Violation.ArgumentType, span) }
+            let DataType.Place(Pointee.Product(product), PointerAccess.Mut) = expected else { throw InvalidIr(Violation.ArgumentType, span) }
             let pointer = mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Product(product))
             if !field.is(DataType.Pointer(pointer)) || !actual.is(field) { throw InvalidIr(Violation.ArgumentType, span) }
             continue
@@ -374,7 +374,7 @@ pub parent fn verify_call(read program: Program, read block: Block, read values:
         if !compatible_operand(expected, actual) {
             throw InvalidIr(Violation.ArgumentType, span)
         }
-        if (expected.is_receiver_borrow() || (if let DataType.ProductPlace(_) = expected { true } else { false })) &&
+        if (expected.is_receiver_borrow() || (if let DataType.Place(Pointee.Product(_), PointerAccess.Mut) = expected { true } else { false })) &&
             result.region_parameter() == present(index) {
             let present(resolved) = result.with_backing(read_backing(program, block, values, argument)) else { throw InvalidIr(Violation.Return, span) }
             result = resolved
@@ -390,10 +390,10 @@ pub parent fn verify_callable(read program: Program, contract: usize, span: Span
     for parameter in signature.parameters.as_slice() {
         if is_owned(program, parameter) { throw InvalidIr(Violation.Ownership, span) }
         if let DataType.Optional(payload) = parameter { try verify_payload(program, payload, span) }
-        if let DataType.ReadEnumPlace(_) | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) = parameter {
+        if let DataType.Place(Pointee.Enumeration(_), PointerAccess.Read) | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) = parameter {
             throw InvalidIr(Violation.Parameter, span)
         }
-        if let DataType.ProductPlace(id) = parameter, product(program, id).is_none() {
+        if let DataType.Place(Pointee.Product(id), PointerAccess.Mut) = parameter, product(program, id).is_none() {
             throw InvalidIr(Violation.Product, span)
         }
     }
@@ -474,19 +474,19 @@ fn verify_assembly(read values: List<DataType>, read assembly: Assembly, span: S
 }
 
 pub parent fn cell_result_source(read function: Function): usize? {
-    let DataType.ReadProductPlace(result) = function.result else { return none }
+    let DataType.Place(Pointee.Product(result), PointerAccess.Read) = function.result else { return none }
     let present(source) = function.result_source else { return none }
     if source >= function.parameters.len() { return none }
-    let DataType.ReadOptionalCell(payload) = function.parameters[source] else { return none }
+    let DataType.OptionalCell(payload, PointerAccess.Read) = function.parameters[source] else { return none }
     if result.is(payload) { present(source) } else { none }
 }
 
 fn is_pointer_like(read program: Program, ty: DataType): bool {
     match ty {
-        DataType.Pointer(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => true,
-        DataType.ArrayPlace(_, _) | DataType.ReadEnumPlace(_) => true,
-        DataType.RawOptionalCell(_) | DataType.ReadOptionalCell(_) | DataType.ReadAtomicPointer(_) | DataType.Callable(_) => true,
-        DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => !has_byte_tail(program, id),
+        DataType.Pointer(_) | DataType.Place(Pointee.Scalar(_), _) => true,
+        DataType.Place(Pointee.Array(_), _) | DataType.Place(Pointee.Enumeration(_), PointerAccess.Read) => true,
+        DataType.OptionalCell(_, _) | DataType.ReadAtomicPointer(_) | DataType.Callable(_) => true,
+        DataType.Place(Pointee.Product(id), _) => !has_byte_tail(program, id),
         _ => false
     }
 }
@@ -506,7 +506,7 @@ fn is_fat_ptr_like(read program: Program, ty: DataType): bool {
         DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) => true,
         DataType.Text(_) => true,
         DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) => true,
-        DataType.Product(id) | DataType.RegionProduct(id, _) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => has_byte_tail(program, id),
+        DataType.Product(id) | DataType.RegionProduct(id, _) | DataType.Place(Pointee.Product(id), _) => has_byte_tail(program, id),
         _ => false
     }
 }
@@ -531,13 +531,13 @@ fn is_borrow_owned_slot(read block: Block, slot: usize): bool {
 
 fn verify_ext_decoded_type(read program: Program, ty: DataType, span: Span): Unit throws InvalidIr {
     match ty {
-        DataType.Product(id) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) | DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous) | DataType.RawOptionalCell(id) | DataType.ReadOptionalCell(id) | DataType.RegionProduct(id, _) | DataType.ExclusiveByteDescriptor(id, _) | DataType.ReadByteProduct(id) => {
+        DataType.Product(id) | DataType.Place(Pointee.Product(id), _) | DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous) | DataType.OptionalCell(id, _) | DataType.RegionProduct(id, _) | DataType.ExclusiveByteDescriptor(id, _) | DataType.ReadByteProduct(id) => {
             if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, span) }
         },
         DataType.RawBytePointer(present(id)) => {
             if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, span) }
         },
-        DataType.Enumeration(id) | DataType.ReadEnumPlace(id) => {
+        DataType.Enumeration(id) | DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) => {
             if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, span) }
         },
         DataType.Pointer(pointer) => try verify_thin_pointer(program, pointer, span),
@@ -631,7 +631,7 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         let width = if sc.is_float() { sc.float_width() } else { sc.integer_width() }
         if width == 0u32 || ext.flags > 1u8 || ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
         let arr = match values[ext.a] {
-            DataType.Array(a) | DataType.ArrayPlace(a, _) => a,
+            DataType.Array(a) | DataType.Place(Pointee.Array(a), _) => a,
             _ => { throw InvalidIr(Violation.Operand, span) }
         }
         if !arr.element.is(Scalar.U8) || arr.count != (width / 8u32) as usize {
@@ -770,7 +770,7 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
             (ext.flags as usize) >= owner_item.fields.len() {
             throw InvalidIr(Violation.Operand, span)
         }
-        return DataType.RawOptionalCell(payload)
+        return DataType.OptionalCell(payload, PointerAccess.Mut)
     }
     if k == 21u8 {
         let elem_prod = ProductId(ext.mod_idx, ext.type_idx)
@@ -781,8 +781,8 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         }
         let present(sc) = values[ext.b].scalar() else { throw InvalidIr(Violation.Operand, span) }
         if sc.integer_width() == 0u32 { throw InvalidIr(Violation.Operand, span) }
-        return if ext.flags == 1u8 { DataType.RawOptionalCell(elem_prod) }
-            else { DataType.ReadProductPlace(elem_prod) }
+        return if ext.flags == 1u8 { DataType.OptionalCell(elem_prod, PointerAccess.Mut) }
+            else { DataType.Place(Pointee.Product(elem_prod), PointerAccess.Read) }
     }
     if k == 22u8 {
         if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
@@ -814,7 +814,7 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
             throw InvalidIr(Violation.Operand, span)
         }
         let sc = match values[ext.a] {
-            DataType.ScalarPlace(s) | DataType.ReadScalarPlace(s) => s,
+            DataType.Place(Pointee.Scalar(s), _) => s,
             _ => throw InvalidIr(Violation.Operand, span)
         }
         if !sc.is(ext.scalar) || (!sc.is(Scalar.Bool) && sc.integer_width() == 0u32) {
@@ -857,7 +857,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
         try verify_value_storage(program, layouts, parameter, block.span)
         if let DataType.Callable(id) = parameter { try verify_callable(program, id, block.span) }
         match parameter {
-            DataType.Scalar(Scalar.Never) | DataType.RawBytePointer(_) | DataType.ReadOptionalCell(_) => {
+            DataType.Scalar(Scalar.Never) | DataType.RawBytePointer(_) | DataType.OptionalCell(_, PointerAccess.Read) => {
                 throw InvalidIr(Violation.Parameter, block.span)
             },
             DataType.Array(array) => {
@@ -867,10 +867,10 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             DataType.ReadAtomicPointer(scalar) => {
                 if !scalar.has_scalar_storage() { throw InvalidIr(Violation.Parameter, block.span) }
             },
-            DataType.ArrayPlace(array, _) => {
+            DataType.Place(Pointee.Array(array), _) => {
                 if array.hosted_layout().is_none() { throw InvalidIr(Violation.Parameter, block.span) }
             },
-            DataType.Product(id) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) | DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous) => {
+            DataType.Product(id) | DataType.Place(Pointee.Product(id), _) | DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous) => {
                 if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, block.span) }
             },
             DataType.ReadByteProduct(id) => {
@@ -887,12 +887,12 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, block.span) }
             },
             DataType.TrackedSlice(SliceElement.Optional(payload), _) => try verify_payload(program, payload, block.span, true),
-            DataType.Enumeration(id) | DataType.ReadEnumPlace(id) => {
+            DataType.Enumeration(id) | DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) => {
                 if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, block.span) }
             },
             DataType.Outcome(outcome) => try verify_outcome(program, outcome, block.span),
             DataType.Optional(payload) => try verify_payload(program, payload, block.span, true),
-            DataType.ScalarPlace(scalar) | DataType.ReadScalarPlace(scalar) => {
+            DataType.Place(Pointee.Scalar(scalar), _) => {
                 if !scalar.has_scalar_storage() { throw InvalidIr(Violation.Parameter, block.span) }
             },
             _ => {}
@@ -966,7 +966,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 let tag_ok = if item.variants.is_empty() { item.tags.contains(bits) }
                     else { item.tags.contains(bits) || bits < (item.variants.len() as u128) }
                 if operand >= values.len() || !tag_ok ||
-                    !(values[operand].is(DataType.ReadEnumPlace(id)) || compatible_operand(DataType.Enumeration(id), values[operand])) {
+                    !(values[operand].is(DataType.Place(Pointee.Enumeration(id), PointerAccess.Read)) || compatible_operand(DataType.Enumeration(id), values[operand])) {
                     throw InvalidIr(Violation.Operand, span)
                 }
                 DataType.Scalar(Scalar.Bool)
@@ -996,8 +996,8 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 }
                 let ok = values[operand].slice_element().is_present() || values[operand].is_text() ||
                     match values[operand] {
-                        DataType.ByteSlicePointer(_) | DataType.ReadByteProduct(_) | DataType.Array(_) | DataType.ArrayPlace(_, _) => true,
-                        DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => has_byte_tail(program, id),
+                        DataType.ByteSlicePointer(_) | DataType.ReadByteProduct(_) | DataType.Array(_) | DataType.Place(Pointee.Array(_), _) => true,
+                        DataType.Place(Pointee.Product(id), _) => has_byte_tail(program, id),
                         DataType.Pointer(pt) => if let mettle_types.Pointee.Product(id) = pt.pointee { has_byte_tail(program, id) } else { false },
                         _ => false
                     }
@@ -1040,7 +1040,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                     else {
                         match values[base] {
                             DataType.ByteSlicePointer(_) | DataType.ReadByteProduct(_) => DataType.Scalar(Scalar.U8),
-                            DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => {
+                            DataType.Place(Pointee.Product(id), _) => {
                                 if !has_byte_tail(program, id) { throw InvalidIr(Violation.Operand, span) }
                                 DataType.Scalar(Scalar.U8)
                             },
@@ -1049,8 +1049,8 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                                 else { throw InvalidIr(Violation.Operand, span) }
                             },
                             DataType.Array(arr) => DataType.Scalar(arr.element),
-                            DataType.ArrayPlace(arr, PointerAccess.Mut) => DataType.Scalar(arr.element),
-                            DataType.ArrayPlace(arr, PointerAccess.Read) => DataType.Scalar(arr.element),
+                            DataType.Place(Pointee.Array(arr), PointerAccess.Mut) => DataType.Scalar(arr.element),
+                            DataType.Place(Pointee.Array(arr), PointerAccess.Read) => DataType.Scalar(arr.element),
                             _ => { throw InvalidIr(Violation.Operand, span) }
                         }
                     }
@@ -1061,8 +1061,8 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                     throw InvalidIr(Violation.Ownership, span)
                 } else if writable {
                     match values[base] {
-                        DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) => DataType.ScalarPlace(Scalar.U8),
-                        DataType.ArrayPlace(arr, PointerAccess.Mut) => DataType.ScalarPlace(arr.element),
+                        DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) => DataType.Place(Pointee.Scalar(Scalar.U8), PointerAccess.Mut),
+                        DataType.Place(Pointee.Array(arr), PointerAccess.Mut) => DataType.Place(Pointee.Scalar(arr.element), PointerAccess.Mut),
                         _ => { throw InvalidIr(Violation.Operand, span) }
                     }
                 } else { expected }
@@ -1081,7 +1081,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                     else {
                         match values[base] {
                             DataType.ByteSlicePointer(_) | DataType.ReadByteProduct(_) => DataType.Scalar(Scalar.U8),
-                            DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => {
+                            DataType.Place(Pointee.Product(id), _) => {
                                 if !has_byte_tail(program, id) { throw InvalidIr(Violation.Operand, span) }
                                 arr_result = present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))
                                 DataType.Scalar(Scalar.U8)
@@ -1096,11 +1096,11 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                                 arr_result = present(if arr.element.is(Scalar.U8) { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) } else { DataType.TrackedSlice(SliceElement.Scalar(arr.element), SliceBacking.Anonymous) })
                                 DataType.Scalar(arr.element)
                             },
-                            DataType.ArrayPlace(arr, PointerAccess.Mut) => {
+                            DataType.Place(Pointee.Array(arr), PointerAccess.Mut) => {
                                 arr_result = present(if arr.element.is(Scalar.U8) { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) } else { DataType.TrackedSlice(SliceElement.Scalar(arr.element), SliceBacking.Anonymous) })
                                 DataType.Scalar(arr.element)
                             },
-                            DataType.ArrayPlace(arr, PointerAccess.Read) => {
+                            DataType.Place(Pointee.Array(arr), PointerAccess.Read) => {
                                 arr_result = present(if arr.element.is(Scalar.U8) { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) } else { DataType.TrackedSlice(SliceElement.Scalar(arr.element), SliceBacking.Anonymous) })
                                 DataType.Scalar(arr.element)
                             },
@@ -1145,7 +1145,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 if operand >= values.len() || !values[operand].is(ty) {
                     throw InvalidIr(Violation.Operand, span)
                 }
-                if let DataType.Scalar(Scalar.Never) | DataType.RawBytePointer(_) | DataType.ReadOptionalCell(_) | DataType.RawOptionalCell(_) = ty {
+                if let DataType.Scalar(Scalar.Never) | DataType.RawBytePointer(_) | DataType.OptionalCell(_, _) = ty {
                     throw InvalidIr(Violation.Operand, span)
                 }
                 if let present(site) = ty.temporary_site(), live.remove(site) != present(operand) {
@@ -1175,12 +1175,12 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 let ty = try owned_root(function, root, span)
                 let place = if writable {
                     if let present(p) = ty.as_place() { present(p) }
-                    else if let DataType.RegionProduct(id, _) = ty { present(DataType.ProductPlace(id)) }
+                    else if let DataType.RegionProduct(id, _) = ty { present(DataType.Place(Pointee.Product(id), PointerAccess.Mut)) }
                     else if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) | DataType.Pointer(_) | DataType.Optional(_) | DataType.Outcome(_) | DataType.Store(_) = ty { present(ty) }
                     else { none }
                 } else {
                     if let present(p) = ty.as_read_place() { present(p) }
-                    else if let DataType.RegionProduct(id, _) = ty { present(DataType.ReadProductPlace(id)) }
+                    else if let DataType.RegionProduct(id, _) = ty { present(DataType.Place(Pointee.Product(id), PointerAccess.Read)) }
                     else if ty.is_text() || ty.is_byte_view() || ty.slice().is_present() || ty.is_receiver_borrow() || (if let DataType.Optional(_) | DataType.Outcome(_) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.Store(_) = ty { true } else { false }) { present(ty) }
                     else { none }
                 }
@@ -1221,7 +1221,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             },
             Operation.StoreOptionalField(id, member, place, operand) => {
                 let present(item) = product(program, id) else { throw InvalidIr(Violation.Product, span) }
-                if place >= values.len() || member >= item.fields.len() || !values[place].is(DataType.ProductPlace(id)) {
+                if place >= values.len() || member >= item.fields.len() || !values[place].is(DataType.Place(Pointee.Product(id), PointerAccess.Mut)) {
                     throw InvalidIr(Violation.Operand, span)
                 }
                 let DataType.Optional(payload) = item.fields[member] else { throw InvalidIr(Violation.Operand, span) }
@@ -1234,17 +1234,17 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             },
             Operation.BorrowOptionalField(id, member, place) => {
                 let present(item) = product(program, id) else { throw InvalidIr(Violation.Product, span) }
-                if place >= values.len() || member >= item.fields.len() || !values[place].is(DataType.ProductPlace(id)) {
+                if place >= values.len() || member >= item.fields.len() || !values[place].is(DataType.Place(Pointee.Product(id), PointerAccess.Mut)) {
                     throw InvalidIr(Violation.Operand, span)
                 }
                 let DataType.Optional(CopyPayload.Product(target)) = item.fields[member] else {
                     throw InvalidIr(Violation.Operand, span)
                 }
-                DataType.ProductPlace(target)
+                DataType.Place(Pointee.Product(target), PointerAccess.Mut)
             },
             Operation.DropOptionalField(id, member, place) => {
                 let present(item) = product(program, id) else { throw InvalidIr(Violation.Product, span) }
-                if place >= values.len() || member >= item.fields.len() || !values[place].is(DataType.ProductPlace(id)) {
+                if place >= values.len() || member >= item.fields.len() || !values[place].is(DataType.Place(Pointee.Product(id), PointerAccess.Mut)) {
                     throw InvalidIr(Violation.Operand, span)
                 }
                 let DataType.Optional(_) = item.fields[member] else { throw InvalidIr(Violation.Operand, span) }
@@ -1287,7 +1287,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                     throw InvalidIr(Violation.Operand, span)
                 }
                 if !array.element.is(Scalar.U8) || array.count != count { throw InvalidIr(Violation.Operand, span) }
-                if writable && !values[operand].is(DataType.ArrayPlace(array, PointerAccess.Mut)) { throw InvalidIr(Violation.Operand, span) }
+                if writable && !values[operand].is(DataType.Place(Pointee.Array(array), PointerAccess.Mut)) { throw InvalidIr(Violation.Operand, span) }
                 try scoped_byte_view(program, descriptor, site, writable, span)
             },
             Operation.ByteSliceReborrow(site, operand, writable, descriptor) => {
@@ -1304,13 +1304,13 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                     throw InvalidIr(Violation.Operand, span)
                 }
                 match values[base] {
-                    DataType.ArrayPlace(found, PointerAccess.Mut) => {
+                    DataType.Place(Pointee.Array(found), PointerAccess.Mut) => {
                         if !array.is(found) { throw InvalidIr(Violation.Operand, span) }
-                        DataType.ScalarPlace(array.element)
+                        DataType.Place(Pointee.Scalar(array.element), PointerAccess.Mut)
                     },
-                    DataType.ArrayPlace(found, PointerAccess.Read) => {
+                    DataType.Place(Pointee.Array(found), PointerAccess.Read) => {
                         if !array.is(found) { throw InvalidIr(Violation.Operand, span) }
-                        DataType.ReadScalarPlace(array.element)
+                        DataType.Place(Pointee.Scalar(array.element), PointerAccess.Read)
                     },
                     _ => { throw InvalidIr(Violation.Operand, span) }
                 }
@@ -1318,18 +1318,18 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             Operation.StaticAddress(id) => {
                 if id.index >= program.statics.len() { throw InvalidIr(Violation.Operand, span) }
                 match program.statics[id.index].initializer {
-                    mettle_types.StaticInitializer.Scalar(scalar, _) | mettle_types.StaticInitializer.MutableScalar(scalar, _) => DataType.ReadScalarPlace(scalar),
+                    mettle_types.StaticInitializer.Scalar(scalar, _) | mettle_types.StaticInitializer.MutableScalar(scalar, _) => DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read),
                     mettle_types.StaticInitializer.AtomicNull(scalar) => DataType.ReadAtomicPointer(scalar),
-                    mettle_types.StaticInitializer.EmptyOptionalCell(payload) => DataType.ReadOptionalCell(payload)
+                    mettle_types.StaticInitializer.EmptyOptionalCell(payload) => DataType.OptionalCell(payload, PointerAccess.Read)
                 }
             },
             Operation.ProjectOptionalCell(place) => {
                 if place >= values.len() { throw InvalidIr(Violation.Operand, span) }
-                let DataType.ReadOptionalCell(payload) = values[place] else { throw InvalidIr(Violation.Operand, span) }
-                DataType.RawOptionalCell(payload)
+                let DataType.OptionalCell(payload, PointerAccess.Read) = values[place] else { throw InvalidIr(Violation.Operand, span) }
+                DataType.OptionalCell(payload, PointerAccess.Mut)
             },
             Operation.ReplaceOptionalCell(payload, pointer, source) => {
-                if pointer >= values.len() || !values[pointer].is(DataType.RawOptionalCell(payload)) {
+                if pointer >= values.len() || !values[pointer].is(DataType.OptionalCell(payload, PointerAccess.Mut)) {
                     throw InvalidIr(Violation.Operand, span)
                 }
                 let optional = DataType.Optional(CopyPayload.Product(payload))
@@ -1344,7 +1344,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 match values[address] {
                     DataType.ReadAtomicPointer(pointee) =>
                         DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(pointee))),
-                    DataType.ScalarPlace(sc) | DataType.ReadScalarPlace(sc) => {
+                    DataType.Place(Pointee.Scalar(sc), _) => {
                         if !sc.is(Scalar.Bool) && sc.integer_width() == 0u32 { throw InvalidIr(Violation.Operand, span) }
                         DataType.Scalar(sc)
                     },
@@ -1369,7 +1369,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                         let payload = EffectPayload.Pointer(pointer)
                         DataType.Outcome(OutcomeType(payload, payload))
                     },
-                    DataType.ScalarPlace(sc) | DataType.ReadScalarPlace(sc) => {
+                    DataType.Place(Pointee.Scalar(sc), _) => {
                         if (!sc.is(Scalar.Bool) && sc.integer_width() == 0u32) ||
                             !values[expected].is_scalar(sc) || !values[desired].is_scalar(sc) {
                             throw InvalidIr(Violation.Operand, span)
@@ -1399,7 +1399,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 }
                 let ok = values[operand].is(DataType.ReadByteProduct(id)) || values[operand].is_byte_view() || values[operand].is_text() ||
                     match values[operand] {
-                        DataType.Product(p) | DataType.ProductPlace(p) | DataType.ReadProductPlace(p) => p.is(id),
+                        DataType.Product(p) | DataType.Place(Pointee.Product(p), _) => p.is(id),
                         DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) => true,
                         _ => false
                     }
@@ -1465,13 +1465,13 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 let member_type = item.fields[member]
                 let result = if is_read {
                     if let present(place) = member_type.as_read_place() { present(place) }
-                    else if let DataType.RegionProduct(p, _) = member_type { present(DataType.ReadProductPlace(p)) }
-                    else if let DataType.Optional(CopyPayload.Product(p)) = member_type { present(DataType.RawOptionalCell(p)) }
+                    else if let DataType.RegionProduct(p, _) = member_type { present(DataType.Place(Pointee.Product(p), PointerAccess.Read)) }
+                    else if let DataType.Optional(CopyPayload.Product(p)) = member_type { present(DataType.OptionalCell(p, PointerAccess.Mut)) }
                     else { none }
                 } else {
                     if let present(place) = member_type.as_place() { present(place) }
-                    else if let DataType.RegionProduct(p, _) = member_type { present(DataType.ProductPlace(p)) }
-                    else if let DataType.Optional(CopyPayload.Product(p)) = member_type { present(DataType.RawOptionalCell(p)) }
+                    else if let DataType.RegionProduct(p, _) = member_type { present(DataType.Place(Pointee.Product(p), PointerAccess.Mut)) }
+                    else if let DataType.Optional(CopyPayload.Product(p)) = member_type { present(DataType.OptionalCell(p, PointerAccess.Mut)) }
                     else { none }
                 }
                 let present(place) = result else { throw InvalidIr(Violation.Operand, span) }
@@ -1483,7 +1483,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 if base >= values.len() || member >= owner_item.fields.len() || !is_pointer_like(program, values[base]) {
                     throw InvalidIr(Violation.Operand, span)
                 }
-                DataType.RawOptionalCell(payload_prod)
+                DataType.OptionalCell(payload_prod, PointerAccess.Mut)
             },
             Operation.LoadField(id, member, operand) => {
                 let present(item) = nominal_product(program, id) else { throw InvalidIr(Violation.Product, span) }
@@ -1497,11 +1497,11 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                     let present(inner) = nominal_product(program, nested), inner.region_field.is_present() {
                     throw InvalidIr(Violation.Product, span)
                 }
-                if item.region_field.is_present(), let DataType.ProductPlace(target) = field {
-                    if values[operand].is(DataType.ProductPlace(id)) { field }
-                    else { DataType.ReadProductPlace(target) }
+                if item.region_field.is_present(), let DataType.Place(Pointee.Product(target), PointerAccess.Mut) = field {
+                    if values[operand].is(DataType.Place(Pointee.Product(id), PointerAccess.Mut)) { field }
+                    else { DataType.Place(Pointee.Product(target), PointerAccess.Read) }
                 } else if is_owned(program, field) {
-                    if let DataType.Optional(CopyPayload.Product(p)) = field { DataType.RawOptionalCell(p) }
+                    if let DataType.Optional(CopyPayload.Product(p)) = field { DataType.OptionalCell(p, PointerAccess.Mut) }
                     else if let present(place) = field.as_place() { place }
                     else { field }
                 } else { field }
@@ -1543,7 +1543,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             Operation.Cast(source, target, operand) => {
                 let enum_id: EnumId? = if operand < values.len() {
                     match values[operand] {
-                        DataType.Enumeration(id) | DataType.ReadEnumPlace(id) => present(id),
+                        DataType.Enumeration(id) | DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) => present(id),
                         _ => none
                     }
                 } else { none }
@@ -1693,7 +1693,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             },
             Operation.RawWitnessCall(target, field, arguments) => {
                 if !is_destructor(program, id, function) { throw InvalidIr(Violation.Ownership, span) }
-                let DataType.ProductPlace(owner) = function.parameters[0usize] else { throw InvalidIr(Violation.Ownership, span) }
+                let DataType.Place(Pointee.Product(owner), PointerAccess.Mut) = function.parameters[0usize] else { throw InvalidIr(Violation.Ownership, span) }
                 let item = product(program, owner).or_panic()
                 if field >= item.fields.len() { throw InvalidIr(Violation.Operand, span) }
                 let (result, _) = try verify_call(program, block, values, mut live, target, arguments, span,
@@ -1789,7 +1789,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                         throw InvalidIr(Violation.ArgumentType, span)
                     }
                 }
-                DataType.ProductPlace(id)
+                DataType.Place(Pointee.Product(id), PointerAccess.Mut)
             },
             Operation.InitializeResultField(id, member, operand) => {
                 let field = try result_field(program, constructed, id, member, span)
@@ -1800,7 +1800,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             },
             Operation.ReadResultField(id, member) => {
                 let field = try result_field(program, constructed, id, member, span)
-                if let DataType.Array(array) = field { DataType.ArrayPlace(array, PointerAccess.Read) }
+                if let DataType.Array(array) = field { DataType.Place(Pointee.Array(array), PointerAccess.Read) }
                 else { field }
             },
             Operation.FinishResult => {
@@ -1812,7 +1812,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 if returned != values.len() || values.len() + 1usize != block.parameters.len() + block.instructions.len() {
                     throw InvalidIr(Violation.Return, span)
                 }
-                DataType.ProductPlace(result)
+                DataType.Place(Pointee.Product(result), PointerAccess.Mut)
             },
             Operation.Construct(id, arguments) => {
                 let present(item) = nominal_product(program, id) else { throw InvalidIr(Violation.Product, span) }
@@ -1831,12 +1831,12 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                     } else if item.regional_slice(index).is_present() {
                         let present(origin) = item.fields[index].call_backing(actual) else { throw InvalidIr(Violation.ArgumentType, span) }
                         present(origin)
-                    } else if item.region_field.is_present(), let DataType.ProductPlace(_) = item.fields[index] {
+                    } else if item.region_field.is_present(), let DataType.Place(Pointee.Product(_), PointerAccess.Mut) = item.fields[index] {
                         if !item.fields[index].is(actual) { throw InvalidIr(Violation.ArgumentType, span) }
                         let backing = read_backing(program, block, values, argument)
                         let SliceBacking.Parameter(_) = backing else { throw InvalidIr(Violation.ArgumentType, span) }
                         present(backing)
-                    } else if item.region_field.is_present(), let DataType.ReadProductPlace(_) = item.fields[index],
+                    } else if item.region_field.is_present(), let DataType.Place(Pointee.Product(_), PointerAccess.Read) = item.fields[index],
                         compatible_operand(item.fields[index], actual) {
                         present(read_backing(program, block, values, argument))
                     } else if let DataType.Product(nested) = item.fields[index],
@@ -1891,8 +1891,8 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                             text
                         } else if let present(element) = item.regional_slice(member) {
                             backing.view(element)
-                        } else if let DataType.ProductPlace(target) = item.fields[member] {
-                            DataType.ReadProductPlace(target)
+                        } else if let DataType.Place(Pointee.Product(target), PointerAccess.Mut) = item.fields[member] {
+                            DataType.Place(Pointee.Product(target), PointerAccess.Read)
                         } else { item.fields[member] }
                     } else if compatible_operand(DataType.Product(id), values[operand]) {
                         item.fields[member]
@@ -2004,7 +2004,7 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
     if function.blocks.is_empty() || !function.blocks[0usize].parameters.is_empty() {
         throw InvalidIr(Violation.Entry, function.span)
     }
-    if let DataType.Array(_) | DataType.ReadAtomicPointer(_) | DataType.ReadOptionalCell(_) | DataType.RawOptionalCell(_) = function.result {
+    if let DataType.Array(_) | DataType.ReadAtomicPointer(_) | DataType.OptionalCell(_, _) = function.result {
         throw InvalidIr(Violation.Return, function.span)
     }
     try verify_value_storage(program, layouts, function.result, function.span)
@@ -2031,19 +2031,19 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
                     throw InvalidIr(Violation.Parameter, function.span)
                 }
             },
-            DataType.ReadOptionalCell(_) => {
+            DataType.OptionalCell(_, PointerAccess.Read) => {
                 if function.c_symbol.is_present() { throw InvalidIr(Violation.Parameter, function.span) }
             },
-            DataType.RawBytePointer(_) | DataType.RawOptionalCell(_) | DataType.Array(_) => {
+            DataType.RawBytePointer(_) | DataType.OptionalCell(_, PointerAccess.Mut) | DataType.Array(_) => {
                 throw InvalidIr(Violation.Parameter, function.span)
             },
-            DataType.ReadEnumPlace(id) => {
+            DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) => {
                 if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, function.span) }
             },
-            DataType.ArrayPlace(array, _) => {
+            DataType.Place(Pointee.Array(array), _) => {
                 if array.hosted_layout().is_none() { throw InvalidIr(Violation.Parameter, function.span) }
             },
-            DataType.Product(id) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) | DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous) => {
+            DataType.Product(id) | DataType.Place(Pointee.Product(id), _) | DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous) => {
                 if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, function.span) }
             },
             DataType.ReadByteProduct(id) => {
@@ -2087,7 +2087,7 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
                     throw InvalidIr(Violation.Parameter, function.span)
                 }
             },
-            DataType.ScalarPlace(scalar) | DataType.ReadScalarPlace(scalar) => {
+            DataType.Place(Pointee.Scalar(scalar), _) => {
                 if !scalar.has_scalar_storage() { throw InvalidIr(Violation.Parameter, function.span) }
             },
             DataType.Outcome(outcome) => try verify_outcome(program, outcome, function.span),
@@ -2118,7 +2118,7 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
             SliceBacking.Parameter(source) => {
                 if region_parameter != present(source) && (source >= function.parameters.len() ||
                     (!function.parameters[source].is_receiver_borrow() &&
-                        (if let DataType.ProductPlace(_) = function.parameters[source] { false } else { true }))) {
+                        (if let DataType.Place(Pointee.Product(_), PointerAccess.Mut) = function.parameters[source] { false } else { true }))) {
                     throw InvalidIr(Violation.Return, function.span)
                 }
             }
@@ -2163,7 +2163,7 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
     if let DataType.Outcome(outcome) = function.result { try verify_outcome(program, outcome, function.span) }
     if let DataType.Optional(payload) = function.result { try verify_payload(program, payload, function.span, true) }
     let constructed = function.constructed_result()
-    if let DataType.ProductPlace(id) = function.result {
+    if let DataType.Place(Pointee.Product(id), PointerAccess.Mut) = function.result {
         let present(item) = nominal_product(program, id) else { throw InvalidIr(Violation.Product, function.span) }
         if function.c_symbol.is_present() || function.error.is_present() {
             throw InvalidIr(Violation.Return, function.span)
@@ -2192,15 +2192,15 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
                 DataType.ReadByteProduct(id) => {
                     if !has_byte_tail(program, id) { throw InvalidIr(Violation.Return, function.span) }
                 },
-                DataType.ReadProductPlace(id) => {
+                DataType.Place(Pointee.Product(id), PointerAccess.Read) => {
                     if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, function.span) }
                 },
                 DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => { throw InvalidIr(Violation.Return, function.span) },
-                DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.Optional(_) | DataType.RegionProduct(_, _) | DataType.ReadScalarPlace(_) | DataType.ScalarPlace(_) => {},
+                DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.Optional(_) | DataType.RegionProduct(_, _) | DataType.Place(Pointee.Scalar(_), _) => {},
                 _ => { throw InvalidIr(Violation.Return, function.span) }
             }
         }
-    } else if let DataType.ReadProductPlace(id) = function.result {
+    } else if let DataType.Place(Pointee.Product(id), PointerAccess.Read) = function.result {
         if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, function.span) }
     } else if let DataType.ReadByteProduct(id) = function.result {
         if !has_byte_tail(program, id) || function.parameters.is_empty() {
@@ -2210,7 +2210,7 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
         if function.parameters.is_empty() { throw InvalidIr(Violation.Return, function.span) }
     } else if let DataType.RawBytePointer(_) = function.result {
         throw InvalidIr(Violation.Return, function.span)
-    } else if let DataType.ReadScalarPlace(_) | DataType.ScalarPlace(_) = function.result {
+    } else if let DataType.Place(Pointee.Scalar(_), _) = function.result {
         // A scalar view result (`read S from self`) derives from a parameter, like product views.
         if function.parameters.is_empty() { throw InvalidIr(Violation.Return, function.span) }
     } else if function.result.stored_type().is_present() ||
@@ -2249,7 +2249,7 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
         let block = read function.blocks[index]
         try verify_block(program, layouts, id, function, block, constructed, mut array_sites)
         for parameter in block.parameters.as_slice() {
-            if let DataType.ReadEnumPlace(_) = parameter { enum_places = true; break }
+            if let DataType.Place(Pointee.Enumeration(_), PointerAccess.Read) = parameter { enum_places = true; break }
         }
         let (first, second) = successors(block.terminator)
         if let present(next) = second { pending.push(next) }
@@ -2297,7 +2297,7 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
         for parameter in signature.parameters.as_slice() {
             match parameter {
                 DataType.Scalar(Scalar.Never) => { throw InvalidIr(Violation.CallTarget, Span(0, 0, 0)) },
-                DataType.Scalar(_) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Static) | DataType.ProductPlace(_) | DataType.ReadProductPlace(_) | DataType.Product(_) | DataType.ReadByteProduct(_) | DataType.RegionProduct(_, _) | DataType.Enumeration(_) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.TrackedSlice(_, _) | DataType.Optional(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => {},
+                DataType.Scalar(_) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Static) | DataType.Place(Pointee.Product(_), _) | DataType.Product(_) | DataType.ReadByteProduct(_) | DataType.RegionProduct(_, _) | DataType.Enumeration(_) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.TrackedSlice(_, _) | DataType.Optional(_) | DataType.Place(Pointee.Scalar(_), _) => {},
                 DataType.Store(id) => {
                     if !program.types.contains(id) || mettle_types.store.layout.object_layout(program.types, id).is_none() {
                         throw InvalidIr(Violation.CallTarget, Span(0, 0, 0))
@@ -2331,7 +2331,7 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
                         if item.copyable && is_owned(program, field) { throw InvalidIr(Violation.Ownership, item.span) }
                         match field {
                             DataType.Scalar(Scalar.Never) => { throw InvalidIr(Violation.Enumeration, item.span) },
-                            DataType.Scalar(_) | DataType.Array(_) | DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => {},
+                            DataType.Scalar(_) | DataType.Array(_) | DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.Place(Pointee.Scalar(_), _) => {},
                             DataType.Store(id) => {
                                 if !program.types.contains(id) || mettle_types.store.layout.object_layout(program.types, id).is_none() {
                                     throw InvalidIr(Violation.Enumeration, item.span)
@@ -2340,7 +2340,7 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
                             DataType.ReadByteProduct(target) => {
                                 if !has_byte_tail(program, target) { throw InvalidIr(Violation.Product, item.span) }
                             },
-                            DataType.ReadProductPlace(target) | DataType.ProductPlace(target) | DataType.RegionProduct(target, _) => {
+                            DataType.Place(Pointee.Product(target), _) | DataType.RegionProduct(target, _) => {
                                 if nominal_product(program, target).is_none() { throw InvalidIr(Violation.Product, item.span) }
                             },
                             DataType.Pointer(pointer) => {
@@ -2352,7 +2352,7 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
                             DataType.Product(target) => {
                                 if nominal_product(program, target).is_none() { throw InvalidIr(Violation.Product, item.span) }
                             },
-                            DataType.Enumeration(target) | DataType.ReadEnumPlace(target) => {
+                            DataType.Enumeration(target) | DataType.Place(Pointee.Enumeration(target), PointerAccess.Read) => {
                                 if enumeration(program, target).is_none() { throw InvalidIr(Violation.Enumeration, item.span) }
                             },
                             _ => { throw InvalidIr(Violation.Enumeration, item.span) }
@@ -2368,7 +2368,7 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
     let layouts = try verify_layouts(program)
     for item in program.statics.as_slice() {
         if let mettle_types.StaticInitializer.EmptyOptionalCell(payload) = item.initializer, product(program, payload).is_present() {
-            try verify_value_storage(program, layouts, DataType.ReadOptionalCell(payload), item.span)
+            try verify_value_storage(program, layouts, DataType.OptionalCell(payload, PointerAccess.Read), item.span)
         }
     }
     if let present(entry) = program.entry {
@@ -2442,7 +2442,7 @@ fn verify_erased_subject(read program: Program, read values: List<DataType>, sub
 // A place an erased view may point at: the erased data pointer stands for the method receiver.
 fn erasable_place(value: DataType): bool {
     match value {
-        DataType.ReadProductPlace(_) | DataType.ProductPlace(_) | DataType.ReadScalarPlace(_) | DataType.ScalarPlace(_) | DataType.ReadEnumPlace(_) => true,
+        DataType.Place(Pointee.Product(_), _) | DataType.Place(Pointee.Scalar(_), _) | DataType.Place(Pointee.Enumeration(_), PointerAccess.Read) => true,
         _ => false
     }
 }

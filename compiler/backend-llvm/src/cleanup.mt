@@ -3,7 +3,7 @@ import alloc.string.String
 import alloc.vec.List
 import mettle_foundation.Span
 import mettle_ir.{ Function, FunctionId, Program, enumeration, product }
-import mettle_types.{ DataType, EnumId, ProductId, Scalar }
+import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar }
 import super.{ EmitError, append_data_type, append_definition, append_variant_type, append_format, append_function_result_type, append_native_parameters, append_product_type, append_store_type, is_never_type, is_unit_type, lookup_function }
 
 fn append_frame_type(mut out: String, id: FunctionId): Unit {
@@ -14,7 +14,7 @@ fn append_frame_type(mut out: String, id: FunctionId): Unit {
 
 pub parent fn append_drop_address(mut out: String, ty: DataType, guarded: bool): Unit {
     let (owner, index, family) = match ty {
-        DataType.Product(id) | DataType.ProductPlace(id) | DataType.RegionProduct(id, _) => (id.module_index, id.index, "product"),
+        DataType.Product(id) | DataType.Place(Pointee.Product(id), PointerAccess.Mut) | DataType.RegionProduct(id, _) => (id.module_index, id.index, "product"),
         DataType.Enumeration(id) => (id.module_index, id.index, "enum"),
         DataType.Store(id) => (0usize, id.index as usize, "store"),
         _ => core.panic.panic("missing verified owned aggregate"),

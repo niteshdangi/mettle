@@ -663,7 +663,7 @@ fn check_typed_plain_target<region r>(read context: Context<region r>, read sign
         DataType.Enumeration(id) => GenericType.Enumeration(id),
         DataType.Product(id) => GenericType.Product(id),
         DataType.Text(SliceBacking.Static) => GenericType.StaticText,
-        DataType.ReadProductPlace(id) => GenericType.ReadProduct(id),
+        DataType.Place(Pointee.Product(id), PointerAccess.Read) => GenericType.ReadProduct(id),
         DataType.ReadByteProduct(id) => GenericType.ReadByteProduct(id),
         _ => { return none }
     }
@@ -1031,7 +1031,7 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
         if contract.borrows_receiver() {
             let root = *slot
             let product = match result {
-                DataType.ReadProductPlace(id) => id,
+                DataType.Place(Pointee.Product(id), PointerAccess.Read) => id,
                 DataType.ReadByteProduct(id) => id,
                 _ => { throw unsupported(method.span) }
             }
@@ -1040,7 +1040,7 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
         }
         if projecting {
             match result {
-                DataType.ReadProductPlace(product) | DataType.ReadByteProduct(product) => { return GenericType.ReadProduct(product) },
+                DataType.Place(Pointee.Product(product), PointerAccess.Read) | DataType.ReadByteProduct(product) => { return GenericType.ReadProduct(product) },
                 _ => {}
             }
         }
@@ -1157,7 +1157,7 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
                 throw CheckError(CheckPhase.Effects, item.span, "throwing call requires try or capture")
             }
             if function.parameters.len() != 1usize ||
-                !function.parameters[0usize].is(DataType.ProductPlace(product)) {
+                !function.parameters[0usize].is(DataType.Place(Pointee.Product(product), PointerAccess.Mut)) {
                 throw CheckError(CheckPhase.Type, actual.span, "argument does not match the parameter type")
             }
             let DataType.Scalar(result) = function.result else { throw unsupported(item.span) }
@@ -1762,7 +1762,7 @@ fn check_generic_view_method<region r>(read context: Context<region r>, mut move
     let function = read declarations.functions[index]
     try require_call_safety(function.unsafe_call, moved.unsafe_context, member.span)
     if function.parameters.len() != 1usize || function.error.is_present() ||
-        (!function.parameters[0usize].is(DataType.ReadProductPlace(owner)) &&
+        (!function.parameters[0usize].is(DataType.Place(Pointee.Product(owner), PointerAccess.Read)) &&
             !function.parameters[0usize].is(DataType.ReadByteProduct(owner))) { throw unsupported(member.span) }
     if let DataType.Scalar(scalar) = function.result { return GenericType.Scalar(scalar) }
     let header = read declarations.function_headers[target.index]
@@ -1771,7 +1771,7 @@ fn check_generic_view_method<region r>(read context: Context<region r>, mut move
     if (try receiver_borrow_payload(source.bytes.as_slice(), source.syntax, result)).is_none() { throw unsupported(member.span) }
     let origin = if let GenericType.BorrowedProduct(_, origin) = value { origin } else { moved.borrow_origin(root) }
     match function.result {
-        DataType.ReadProductPlace(product) => GenericType.BorrowedProduct(product, origin),
+        DataType.Place(Pointee.Product(product), PointerAccess.Read) => GenericType.BorrowedProduct(product, origin),
         DataType.ReadByteProduct(product) => GenericType.BorrowedProduct(product, origin),
         DataType.Text(SliceBacking.Anonymous) => GenericType.BorrowedText(origin),
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => GenericType.BorrowedBytes(origin),
@@ -1808,7 +1808,7 @@ fn check_concrete_plain_method<region r>(read context: Context<region r>, read s
     if let DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.Text(SliceBacking.Anonymous) = function.result { return none }
     if function.error.is_present() { throw CheckError(CheckPhase.Effects, span, "throwing call requires try or capture") }
     let input = function.parameters[0usize]
-    let mutable = input.is(DataType.ProductPlace(owner))
+    let mutable = input.is(DataType.Place(Pointee.Product(owner), PointerAccess.Mut))
     let exclusive_root = if mutable {
         if !writable {
             throw CheckError(CheckPhase.Ownership, span, "mutable method requires a mutable place")
@@ -1820,10 +1820,10 @@ fn check_concrete_plain_method<region r>(read context: Context<region r>, read s
         try moved.require_exclusive_view(slot, span)
         slot
     } else {
-        if !input.is(DataType.ReadProductPlace(owner)) && !input.is(DataType.ReadByteProduct(owner)) { return none }
+        if !input.is(DataType.Place(Pointee.Product(owner), PointerAccess.Read)) && !input.is(DataType.ReadByteProduct(owner)) { return none }
         moved.slots.len()
     }
-    let output = if let DataType.ProductPlace(product) = function.result {
+    let output = if let DataType.Place(Pointee.Product(product), PointerAccess.Mut) = function.result {
         if !mutable { return none }
         let origin = moved.borrow_origin(exclusive_root)
         GenericType.BorrowedMutProduct(product, origin)
@@ -1887,10 +1887,10 @@ fn concrete_generic_type_data(value: DataType): GenericType? {
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => present(GenericType.Bytes),
         DataType.Text(_) => present(GenericType.StaticText),
         DataType.Product(id) => present(GenericType.Product(id)),
-        DataType.ProductPlace(id) => present(GenericType.MutProduct(id)),
-        DataType.ReadProductPlace(id) => present(GenericType.ReadProduct(id)),
+        DataType.Place(Pointee.Product(id), PointerAccess.Mut) => present(GenericType.MutProduct(id)),
+        DataType.Place(Pointee.Product(id), PointerAccess.Read) => present(GenericType.ReadProduct(id)),
         DataType.ReadByteProduct(id) => present(GenericType.ReadByteProduct(id)),
-        DataType.Enumeration(id) | DataType.ReadEnumPlace(id) => present(GenericType.Enumeration(id)),
+        DataType.Enumeration(id) | DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) => present(GenericType.Enumeration(id)),
         DataType.Optional(payload) => present(GenericType.Optional(payload)),
         DataType.Pointer(pt) => present(GenericType.Pointer(pt)),
         DataType.ByteSlicePointer(acc) => present(GenericType.ByteSlicePointer(acc)),
@@ -1937,7 +1937,7 @@ fn check_local_effect_method<region r>(read context: Context<region r>, mut move
         (inputs[0usize], output, error)
     }
     if output.is_receiver_borrow() { throw unsupported(method.span) }
-    if receiver_type.is(DataType.ProductPlace(owner)) {
+    if receiver_type.is(DataType.Place(Pointee.Product(owner), PointerAccess.Mut)) {
         if !moved.locals[index].writable {
             throw CheckError(CheckPhase.Ownership, span, "mutable method requires a mutable place")
         }
@@ -1946,7 +1946,7 @@ fn check_local_effect_method<region r>(read context: Context<region r>, mut move
         }
         let root = moved.slots.len() - moved.locals.len() + index
         try moved.require_exclusive_view(root, span)
-    } else if !receiver_type.is(DataType.ReadProductPlace(owner)) && !receiver_type.is(DataType.ReadByteProduct(owner)) {
+    } else if !receiver_type.is(DataType.Place(Pointee.Product(owner), PointerAccess.Read)) && !receiver_type.is(DataType.ReadByteProduct(owner)) {
         throw unsupported(method.span)
     }
     let present(error) = error else {
@@ -2233,7 +2233,7 @@ fn check_generic_field<region r>(read context: Context<region r>, read signature
             else { GenericType.ReadProduct(product) },
         ValueType.Optional(payload) => GenericType.Optional(payload),
         ValueType.Enumeration(id) => GenericType.Enumeration(id),
-        ValueType.StaticText => GenericType.StaticText,
+        ValueType.Text(SliceBacking.Static) => GenericType.StaticText,
         _ => { throw unsupported(item.span) }
     }
 }

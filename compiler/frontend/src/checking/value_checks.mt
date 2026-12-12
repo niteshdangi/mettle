@@ -46,7 +46,7 @@ fn deferred_constant_type<region r>(read context: Context<region r>, constant: C
     }
     if let present(pt) = try static_read_pointee(bytes, parsed, ann), pt.kind.is(NodeKind.TypeSlice) {
         if byte_slice_annotation(bytes, parsed, pt) {
-            return ValueType.StaticBytes
+            return ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)
         }
         let elem = node(parsed, child(parsed, pt, 0u32))
         let elem_dt = try signature_type(context.sources, context.declarations, context.layouts,
@@ -96,8 +96,8 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
         NodeKind.Boolean => present(ValueType.Concrete(Scalar.Bool)),
         NodeKind.Text => {
             if !parsed.tokens[item.tokens.begin as usize].kind.is(Kind.PrefixedText) {
-                body.record(id, Fact(present(ValueType.StaticText), none, none))
-                return present(ValueType.StaticText)
+                body.record(id, Fact(present(ValueType.Text(SliceBacking.Static)), none, none))
+                return present(ValueType.Text(SliceBacking.Static))
             }
             let span = item.span
             var diagnostics = Diagnostics()
@@ -116,7 +116,6 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
             var element = match expected_value {
                 present(ValueType.Array(array)) => present(ValueType.Concrete(array.element)),
                 present(ValueType.TrackedSlice(se, _)) => present(ValueType.from_data(se.value_type())),
-                present(ValueType.BorrowedProducts(p)) => present(ValueType.Product(p)),
                 present(ValueType.Store(tid)) => {
                     if let present((elem_tid, _, _)) = store_index_info(context, tid) {
                         present(store_value_type(context, elem_tid))
@@ -162,10 +161,10 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                         }
                     }
                     match ty {
-                        ValueType.Product(p) | ValueType.ReadProduct(p) => present(ValueType.BorrowedProducts(p)),
+                        ValueType.Product(p) | ValueType.ReadProduct(p) => present(ValueType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous)),
                         ValueType.Enumeration(e) => present(ValueType.TrackedSlice(SliceElement.Enumeration(e), SliceBacking.Anonymous)),
                         ValueType.Optional(cp) => present(ValueType.TrackedSlice(SliceElement.Optional(cp), SliceBacking.Anonymous)),
-                        ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) =>
+                        ValueType.Text(_) =>
                             present(ValueType.TrackedSlice(SliceElement.Text, SliceBacking.Static)),
                         ValueType.Store(tid) => present(ValueType.TrackedSlice(SliceElement.Store(tid), SliceBacking.Anonymous)),
                         _ => { throw unsupported(item.span) }
@@ -457,17 +456,17 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
             if let present(ValueType.ByteSlicePointer(_)) = value {
                 let result = if let present(ValueType.ByteSlicePointer(_)) = expected_value {
                     expected_value
-                } else if let present(ValueType.TrackedSlice(se, backing)) = expected_value {
+                } else if let present(ValueType.TrackedSlice(se, backing)) = expected_value, !ValueType.TrackedSlice(se, backing).is_plain_view() {
                     present(ValueType.TrackedSlice(se, backing))
                 } else if let present(exp) = expected_value, exp.is_text() {
                     present(exp)
-                } else { present(ValueType.BorrowedBytes) }
+                } else { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
                 body.record(input, Fact(result, none, none))
                 body.record(id, Fact(result, present(Binding.RawToByteSlice(operand)), none))
                 return result
             }
             if let present(v) = value, v.slice().is_present() || v.is_bytes() {
-                let res = if let present(ValueType.TrackedSlice(se, backing)) = expected_value,
+                let res = if let present(ValueType.TrackedSlice(se, backing)) = expected_value, !ValueType.TrackedSlice(se, backing).is_plain_view(),
                     let present((found, _)) = v.slice(), se.is(found) {
                     present(ValueType.TrackedSlice(se, backing))
                 } else { value }
@@ -519,7 +518,7 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
         if let present(place) = try checked_place(context, mut body, operand) {
             let function = read context.declarations[context.owner.module_index].functions[context.owner.index]
             if let present(source) = function.result_source,
-                let DataType.ReadOptionalCell(_) = function.parameters[source] {
+                let DataType.OptionalCell(_, PointerAccess.Read) = function.parameters[source] {
                 let root = place.path.root
                 let origin = if let present(index) = body.cell_arm_sources.get(root.index) { present(*index) } else { none }
                 if !place.read_only || root.parameter || !place.path.fields.is_empty() || origin != present(source) {
@@ -564,7 +563,7 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
             } else if let present(ValueType.TrackedSlice(SliceElement.Byte, backing)) = expected_value, arr.element.is(Scalar.U8) {
                 present(ValueType.TrackedSlice(SliceElement.Byte, backing))
             } else if let present(exp) = expected_value, exp.is_bytes() && arr.element.is(Scalar.U8) {
-                present(ValueType.BorrowedBytes)
+                present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))
             } else { present(ValueType.Array(arr)) }
         },
         present(other) => present(other),
@@ -697,7 +696,7 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
                     let present(value) = place.target.scalar, !value_is_non_scalar(context, value) {
                     if let Binding.Parameter(index) = place.target.binding {
                         let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[index]
-                        if let DataType.ReadScalarPlace(_) | DataType.ScalarPlace(_) = parameter {
+                        if let DataType.Place(Pointee.Scalar(_), _) = parameter {
                             throw CheckError(CheckPhase.Ownership, node(parsed, root).span,
                                 "cannot move out of a viewed place; a `take` argument consumes its value, so copy it into a binding first")
                         }
@@ -751,7 +750,7 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
                         }
                         let deref_ty = if let present(exp) = expected_value, exp.is_text() {
                             exp
-                        } else { ValueType.BorrowedBytes }
+                        } else { ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) }
                         (present(deref_ty), none)
                     },
                     present(ValueType.ReadProduct(p)) => (present(ValueType.Product(p)), none),
@@ -839,7 +838,7 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
         } else if let present(ValueType.Array(array)) = base {
             if !scalar_index {
                 let (bounds, _) = try check_slice_range(context, mut body, subscript_node, reachable, base)
-                let view = present(if array.element.is(Scalar.U8) { ValueType.BorrowedBytes }
+                let view = present(if array.element.is(Scalar.U8) { ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) }
                     else { ValueType.TrackedSlice(SliceElement.Scalar(array.element), SliceBacking.Anonymous) })
                 body.record(id, Fact(view, present(bounds), none))
                 return view
@@ -903,7 +902,7 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                             TypeIdentity.Named(other) => ValueType.from_data(other.value_type()),
                             TypeIdentity.Optional(p) => ValueType.Optional(try copy_payload_from_pointee(p, item.span)),
                             TypeIdentity.Pointer(acc, p) => ValueType.Pointer(mettle_types.ThinPointer(acc, p)),
-                            TypeIdentity.Text => ValueType.StaticText,
+                            TypeIdentity.Text => ValueType.Text(SliceBacking.Static),
                             TypeIdentity.Slice(pt) => {
                                 let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(item.span) }
                                 ValueType.from_data(SliceBacking.Anonymous.view(se))
@@ -923,7 +922,7 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                             TypeIdentity.Named(Pointee.Product(p)) => present(ValueType.Product(p)),
                             TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
                             TypeIdentity.Pointer(acc, p) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, p))),
-                            TypeIdentity.Text => present(ValueType.StaticText),
+                            TypeIdentity.Text => present(ValueType.Text(SliceBacking.Static)),
                             TypeIdentity.Store(id) => present(ValueType.Store(id)),
                             _ => none
                         }
@@ -937,7 +936,7 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                             TypeIdentity.Named(other) => ValueType.from_data(other.value_type()),
                             TypeIdentity.Optional(p) => ValueType.Optional(try copy_payload_from_pointee(p, item.span)),
                             TypeIdentity.Pointer(acc, p) => ValueType.Pointer(mettle_types.ThinPointer(acc, p)),
-                            TypeIdentity.Text => ValueType.StaticText,
+                            TypeIdentity.Text => ValueType.Text(SliceBacking.Static),
                             TypeIdentity.Slice(pt) => {
                                 let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(item.span) }
                                 ValueType.from_data(SliceBacking.Anonymous.view(se))
@@ -978,7 +977,7 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                         if scalar_index {
                             throw CheckError(CheckPhase.Type, subscript_node.span, "Text cannot be indexed by an integer")
                         }
-                        present(ValueType.BorrowedText)
+                        present(ValueType.Text(SliceBacking.Anonymous))
                     } else if !scalar_index {
                         throw CheckError(CheckPhase.Type, item.span, "range indexing requires an array, slice or a type implementing core.ops.IndexRange")
                     } else {
@@ -1097,10 +1096,10 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                 if actual.is_text() || (if let ValueType.Store(tid) = actual { store_is_text(context, tid) } else { false }) {
                     let member = node(parsed, child(parsed, item, 1u32)).span
                     if read bytes[member.begin as usize..member.end as usize] == b"bytes" {
-                        let result = if let ValueType.NamedText(source) = actual {
+                        let result = if let ValueType.Text(SliceBacking.Parameter(source)) = actual {
                             present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Parameter(source)))
-                        } else if let ValueType.StaticText = actual { present(ValueType.StaticBytes) }
-                        else { present(ValueType.BorrowedBytes) }
+                        } else if let ValueType.Text(SliceBacking.Static) = actual { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) }
+                        else { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
                         body.record(id, Fact(result, present(Binding.TextBytes(base)), none))
                         return result
                     }
@@ -1156,9 +1155,9 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                 if borrowed { try require_borrow_field(value, item.span) }
                 let field_type = context.layouts[product.module_index][product.index].fields[field_index].field_type
                 let value = if let ValueType.RegionProduct(_, backing) = actual {
-                    if let FieldType.RegionText(_) = field_type, let present(text) = backing.text_view() {
+                    if let FieldType.Text(SliceBacking.Parameter(_)) = field_type, let present(text) = backing.text_view() {
                         ValueType.from_data(text)
-                    } else if let FieldType.RegionSlice(_, _) = field_type, let present((element, _)) = value.slice() {
+                    } else if let FieldType.Slice(_, SliceBacking.Parameter(_)) = field_type, let present((element, _)) = value.slice() {
                         ValueType.from_data(backing.view(element))
                     } else { value }
                 } else { value }
@@ -1350,7 +1349,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                         present(ValueType.ConstantArray(index))
                     } else if sc.is(Scalar.U8) {
                         binding = present(Binding.StaticArrayView(index))
-                        present(ValueType.StaticBytes)
+                        present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static))
                     } else {
                         binding = present(Binding.StaticArrayView(index))
                         present(ValueType.TrackedSlice(SliceElement.Scalar(sc), SliceBacking.Static))

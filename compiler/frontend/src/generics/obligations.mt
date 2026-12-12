@@ -495,7 +495,7 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
             DataType.Scalar(scalar) => (GenericType.Scalar(scalar), present(scalar)),
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => (GenericType.Bytes, none),
             DataType.Text(SliceBacking.Anonymous) => (GenericType.StaticText, none),
-            DataType.ReadProductPlace(id) => (GenericType.ReadProduct(id), none),
+            DataType.Place(Pointee.Product(id), PointerAccess.Read) => (GenericType.ReadProduct(id), none),
             DataType.ReadByteProduct(id) => (GenericType.ReadByteProduct(id), none),
             _ => { throw unsupported(span) }
         }
@@ -808,10 +808,10 @@ fn thread_denied_product<region r>(read context: Context<region r>, product: Pro
                 mettle_types.FieldType.ByteSlicePointer(_) => { return true },
                 mettle_types.FieldType.Product(inner) => pending.push((inner, is_shared)),
                 mettle_types.FieldType.Optional(mettle_types.CopyPayload.Product(inner)) => pending.push((inner, is_shared)),
-                mettle_types.FieldType.RegionMutProduct(inner, _) => pending.push((inner, is_shared)),
-                mettle_types.FieldType.RegionReadProduct(inner, _) => pending.push((inner, true)),
+                mettle_types.FieldType.RegionProduct(inner, _, PointerAccess.Mut) => pending.push((inner, is_shared)),
+                mettle_types.FieldType.RegionProduct(inner, _, PointerAccess.Read) => pending.push((inner, true)),
                 mettle_types.FieldType.Optional(mettle_types.CopyPayload.ReadProduct(inner)) => pending.push((inner, true)),
-                mettle_types.FieldType.RegionSlice(Pointee.Product(inner), _) => pending.push((inner, true)),
+                mettle_types.FieldType.Slice(Pointee.Product(inner), SliceBacking.Parameter(_)) => pending.push((inner, true)),
                 _ => {}
             }
         }

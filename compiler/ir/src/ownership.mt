@@ -1,7 +1,7 @@
 import alloc.hash_map.{ Map, Set }
 import alloc.vec.{ List, with_capacity }
 import mettle_foundation.Span
-import mettle_types.{ CopyPayload, DataType, PointerAccess, ProductId, SliceBacking, SliceElement }
+import mettle_types.{ CopyPayload, DataType, Pointee, PointerAccess, ProductId, SliceBacking, SliceElement }
 import super.{ Edge, Function, InvalidIr, InvokeTarget, Operation, Program, Terminator, Violation, enumeration, is_owned, nominal_product }
 import super.verification.{ lookup, verify_outcome }
 
@@ -35,7 +35,7 @@ pub parent fn product_holds_region_borrow(read program: Program, id: ProductId):
     for field in item.fields.as_slice() {
         let is_borrow = match field {
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => false,
-            DataType.ReadByteProduct(_) | DataType.ReadProductPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ArrayPlace(_, PointerAccess.Read) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.RawBytePointer(_) | DataType.MutableBytes(_) | DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) => true,
+            DataType.ReadByteProduct(_) | DataType.Place(Pointee.Product(_), PointerAccess.Read) | DataType.Place(Pointee.Scalar(_), PointerAccess.Read) | DataType.Place(Pointee.Enumeration(_), PointerAccess.Read) | DataType.Place(Pointee.Array(_), PointerAccess.Read) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.RawBytePointer(_) | DataType.MutableBytes(_) | DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) => true,
             DataType.Store(tid) | DataType.Optional(CopyPayload.Store(tid)) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
             _ => false
         }
@@ -50,7 +50,7 @@ fn is_borrowed_view(read program: Program, ty: DataType): bool {
         DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) | DataType.Optional(CopyPayload.Text) | DataType.Optional(CopyPayload.Erased(_)) => true,
         DataType.Optional(CopyPayload.Store(tid)) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
         DataType.Optional(_) => false,
-        DataType.Erased(_) | DataType.RawOptionalCell(_) | DataType.ReadOptionalCell(_) | DataType.ByteSlicePointer(_) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) => true,
+        DataType.Erased(_) | DataType.OptionalCell(_, _) | DataType.ByteSlicePointer(_) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) => true,
         DataType.Store(tid) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
         _ => ty.is_read_place() || ty.stored_type().is_present() || ty.is_receiver_borrow() || ty.is_byte_view() || ty.is_text() || ty.slice().is_present()
     }
@@ -292,7 +292,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                 Operation.LoadField(id, field, base) => {
                     try verify_owned_alias(aliases, state, generations, base, span)
                     if let present(product) = nominal_product(program, id),
-                        product.region_field.is_present(), let DataType.ProductPlace(_) = product.fields[field],
+                        product.region_field.is_present(), let DataType.Place(Pointee.Product(_), PointerAccess.Mut) = product.fields[field],
                         let present(loan) = aliases[base] {
                         origin = present(OwnedAlias(loan.root, loan.generation, base, field))
                     }

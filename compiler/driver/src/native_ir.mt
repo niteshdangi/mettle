@@ -172,12 +172,12 @@ fn append_data_type(mut out: String, ty: DataType): Unit {
             let count = arr.count
             append_format(mut out, f"[{elem}; {count}]")
         },
-        DataType.ArrayPlace(arr, PointerAccess.Mut) => {
+        DataType.Place(Pointee.Array(arr), PointerAccess.Mut) => {
             let elem = arr.element.spelling()
             let count = arr.count
             append_format(mut out, f"mut [{elem}; {count}]")
         },
-        DataType.ArrayPlace(arr, PointerAccess.Read) => {
+        DataType.Place(Pointee.Array(arr), PointerAccess.Read) => {
             let elem = arr.element.spelling()
             let count = arr.count
             append_format(mut out, f"read [{elem}; {count}]")
@@ -206,26 +206,27 @@ fn append_data_type(mut out: String, ty: DataType): Unit {
             let index = id.index
             append_format(mut out, f"store#{index}")
         },
-        DataType.ScalarPlace(scalar) => {
+        DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut) => {
             out.push_str("mut ")
             out.push_str(scalar.spelling())
         },
-        DataType.ProductPlace(id) => {
+        DataType.Place(Pointee.Product(id), PointerAccess.Mut) => {
             out.push_str("mut ")
             append_product_id(mut out, id)
         },
-        DataType.ReadScalarPlace(scalar) => {
+        DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read) => {
             out.push_str("read ")
             out.push_str(scalar.spelling())
         },
-        DataType.ReadProductPlace(id) => {
+        DataType.Place(Pointee.Product(id), PointerAccess.Read) => {
             out.push_str("read ")
             append_product_id(mut out, id)
         },
-        DataType.ReadEnumPlace(id) => {
+        DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) => {
             out.push_str("read ")
             append_enum_id(mut out, id)
         },
+        DataType.Place(pointee, access) => append_pointer_type(mut out, mettle_types.ThinPointer(access, pointee)),
         DataType.Outcome(outcome) => append_outcome_type(mut out, outcome),
         DataType.Optional(payload) => {
             append_copy_payload(mut out, payload)
@@ -254,11 +255,11 @@ fn append_data_type(mut out: String, ty: DataType): Unit {
             out.push_str(scalar.spelling())
         },
         DataType.AtomicOrdering => out.push_str("AtomicOrdering"),
-        DataType.ReadOptionalCell(id) => {
+        DataType.OptionalCell(id, PointerAccess.Read) => {
             out.push_str("read cell ")
             append_product_id(mut out, id)
         },
-        DataType.RawOptionalCell(id) => {
+        DataType.OptionalCell(id, PointerAccess.Mut) => {
             out.push_str("cell ")
             append_product_id(mut out, id)
         }

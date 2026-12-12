@@ -42,12 +42,12 @@ fn lower_let_else(mut builder: Builder, read parsed: Parsed, read expressions: B
                 present(Binding.OptionalPattern(bi)) => (false, bi),
                 _ => (false, none)
             }
-            if let DataType.RawOptionalCell(prod) = value.value_type {
+            if let DataType.OptionalCell(prod, PointerAccess.Mut) = value.value_type {
                 let matched_block = if !alternate {
-                    builder.continuation(none, at, false, alloc.vec.from_array([DataType.ReadProductPlace(prod)]))
+                    builder.continuation(none, at, false, alloc.vec.from_array([DataType.Place(Pointee.Product(prod), PointerAccess.Read)]))
                 } else { builder.continuation(none, at) }
                 let else_target = if alternate {
-                    builder.continuation(none, else_node.span, false, alloc.vec.from_array([DataType.ReadProductPlace(prod)]))
+                    builder.continuation(none, else_node.span, false, alloc.vec.from_array([DataType.Place(Pointee.Product(prod), PointerAccess.Read)]))
                 } else { builder.continuation(none, else_node.span) }
                 let matched_edge = builder.edge(matched_block)
                 let else_edge = builder.edge(else_target)
@@ -411,8 +411,8 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
         let present(Binding.OptionalPattern(binding_index)) = cond_fact.binding {
         let joined = builder.continuation(present(DataType.Scalar(Scalar.Bool)), span)
         let missed = builder.continuation(none, span)
-        if let DataType.RawOptionalCell(prod) = input.value_type {
-            let matched = builder.continuation(none, span, false, alloc.vec.from_array([DataType.ReadProductPlace(prod)]))
+        if let DataType.OptionalCell(prod, PointerAccess.Mut) = input.value_type {
+            let matched = builder.continuation(none, span, false, alloc.vec.from_array([DataType.Place(Pointee.Product(prod), PointerAccess.Read)]))
             let taken = builder.edge(matched)
             let skipped = builder.edge(missed)
             builder.close(Terminator.BranchOptionalCell(prod, input.slot, take taken, take skipped))
@@ -507,11 +507,11 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
                     let sub_missed = builder.continuation(none, span)
                     let borrowed = match dest.value_type {
                         DataType.Enumeration(owner) => {
-                            builder.emit_value(Operation.BorrowOwned(dest_root, false), DataType.ReadEnumPlace(owner), span)
+                            builder.emit_value(Operation.BorrowOwned(dest_root, false), DataType.Place(Pointee.Enumeration(owner), PointerAccess.Read), span)
                             try builder.pop_value(span)
                         },
                         DataType.Product(prod) => {
-                            builder.emit_value(Operation.BorrowOwned(dest_root, false), DataType.ReadProductPlace(prod), span)
+                            builder.emit_value(Operation.BorrowOwned(dest_root, false), DataType.Place(Pointee.Product(prod), PointerAccess.Read), span)
                             try builder.pop_value(span)
                         },
                         _ => dest
@@ -584,7 +584,7 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
     if let present(src_root) = input.root {
         match input.value_type {
             DataType.Enumeration(owner) => {
-                builder.emit_value(Operation.BorrowOwned(src_root, false), DataType.ReadEnumPlace(owner), span)
+                builder.emit_value(Operation.BorrowOwned(src_root, false), DataType.Place(Pointee.Enumeration(owner), PointerAccess.Read), span)
                 let borrowed = try builder.pop_value(span)
                 let sub_missed = builder.continuation(none, span)
                 try lower_nested_pattern(mut builder, source, parsed, expressions, checked, pattern, borrowed, present(sub_missed), saved_mark, none)
@@ -599,7 +599,7 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
                 builder.close(Terminator.Jump(take miss_e))
             },
             DataType.Product(prod) => {
-                builder.emit_value(Operation.BorrowOwned(src_root, false), DataType.ReadProductPlace(prod), span)
+                builder.emit_value(Operation.BorrowOwned(src_root, false), DataType.Place(Pointee.Product(prod), PointerAccess.Read), span)
                 let borrowed = try builder.pop_value(span)
                 let sub_missed = builder.continuation(none, span)
                 try lower_nested_pattern(mut builder, source, parsed, expressions, checked, pattern, borrowed, present(sub_missed), saved_mark, none)
@@ -642,11 +642,11 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
                 builder.enter(opt_some)
                 let test_dest = match dest.value_type {
                     DataType.Enumeration(owner) => {
-                        builder.emit_value(Operation.BorrowOwned(dest_root, false), DataType.ReadEnumPlace(owner), span)
+                        builder.emit_value(Operation.BorrowOwned(dest_root, false), DataType.Place(Pointee.Enumeration(owner), PointerAccess.Read), span)
                         try builder.pop_value(span)
                     },
                     DataType.Product(prod) => {
-                        builder.emit_value(Operation.BorrowOwned(dest_root, false), DataType.ReadProductPlace(prod), span)
+                        builder.emit_value(Operation.BorrowOwned(dest_root, false), DataType.Place(Pointee.Product(prod), PointerAccess.Read), span)
                         try builder.pop_value(span)
                     },
                     _ => dest
@@ -706,16 +706,16 @@ pub parent fn field_data_type(field: FieldType, span: Span): DataType throws Low
         FieldType.Array(array) => DataType.Array(array),
         FieldType.Product(target) => DataType.Product(target),
         FieldType.Enumeration(target) => DataType.Enumeration(target),
-        FieldType.StaticBytes => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
+        FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
         FieldType.Text(SliceBacking.Static) => DataType.Text(SliceBacking.Static),
         FieldType.Text(SliceBacking.Anonymous) => DataType.Text(SliceBacking.Anonymous),
-        FieldType.RegionText(0usize) => DataType.Text(SliceBacking.Anonymous),
-        FieldType.RegionSlice(pointee, 0usize) | FieldType.RegionSlice(pointee, 1usize) => {
+        FieldType.Text(SliceBacking.Parameter(0usize)) => DataType.Text(SliceBacking.Anonymous),
+        FieldType.Slice(pointee, SliceBacking.Parameter(0usize)) | FieldType.Slice(pointee, SliceBacking.Parameter(1usize)) => {
             let present(element) = SliceElement.from_pointee(pointee) else { throw LoweringError.Inconsistent(span) }
             SliceBacking.Anonymous.view(element)
         },
-        FieldType.RegionReadProduct(target, 0usize) => DataType.ReadProductPlace(target),
-        FieldType.RegionMutProduct(target, 0usize) => DataType.ProductPlace(target),
+        FieldType.RegionProduct(target, 0usize, PointerAccess.Read) => DataType.Place(Pointee.Product(target), PointerAccess.Read),
+        FieldType.RegionProduct(target, 0usize, PointerAccess.Mut) => DataType.Place(Pointee.Product(target), PointerAccess.Mut),
         FieldType.ErasedMutWrite(target, 0usize) => DataType.Product(target),
         FieldType.Optional(payload) => DataType.Optional(payload),
         FieldType.Outcome(outcome) => DataType.Outcome(outcome),
@@ -738,12 +738,12 @@ pub parent fn split_owned_product(mut builder: Builder, read checked: List<Check
         let ty = try field_data_type(field.field_type, span)
         if !owns_value(checked, ty) {
             needs_borrow = true
-            if let DataType.ProductPlace(_) = ty { mutable_borrow = true }
+            if let DataType.Place(Pointee.Product(_), PointerAccess.Mut) = ty { mutable_borrow = true }
         }
         types.push(ty)
     }
     let borrowed = if needs_borrow {
-        let place_ty = if mutable_borrow { DataType.ProductPlace(product) } else { DataType.ReadProductPlace(product) }
+        let place_ty = if mutable_borrow { DataType.Place(Pointee.Product(product), PointerAccess.Mut) } else { DataType.Place(Pointee.Product(product), PointerAccess.Read) }
         builder.emit_value(Operation.BorrowOwned(source_root, mutable_borrow), place_ty, span)
         present((try builder.pop_value(span)).slot)
     } else { none }
@@ -1007,7 +1007,7 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
             return
         }
         let enum_owner: EnumId? = match expected_ty {
-            present(DataType.Enumeration(o)) | present(DataType.ReadEnumPlace(o)) => present(o),
+            present(DataType.Enumeration(o)) | present(DataType.Place(Pointee.Enumeration(o), PointerAccess.Read)) => present(o),
             _ => none
         }
         if let present(owner) = enum_owner, let present((ord, first)) = resolve_pattern_variant(source, parsed, checked, owner, pnode) {
@@ -1034,9 +1034,9 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
     }
     if pnode.kind.is(NodeKind.PatternArray) {
         let elem_ty: DataType? = match expected_ty {
-            present(DataType.Array(a) | DataType.ArrayPlace(a, _)) => present(DataType.Scalar(a.element)),
+            present(DataType.Array(a) | DataType.Place(Pointee.Array(a), _)) => present(DataType.Scalar(a.element)),
             present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.MutableBytes(_)) => present(DataType.Scalar(Scalar.U8)),
-            present(DataType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous)) => present(if checked[p.module_index].products[p.index].copyable { DataType.Product(p) } else { DataType.ReadProductPlace(p) }),
+            present(DataType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous)) => present(if checked[p.module_index].products[p.index].copyable { DataType.Product(p) } else { DataType.Place(Pointee.Product(p), PointerAccess.Read) }),
             present(DataType.TrackedSlice(se, _)) => present(se.value_type()),
             _ => none
         }
@@ -1049,7 +1049,7 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
                 parsed.nodes[child(parsed, cn, 1usize).index as usize].kind.is(NodeKind.PatternRest) {
                 let name_id = child(parsed, cn, 0usize)
                 let rest_ty: DataType? = match expected_ty {
-                    present(DataType.Array(a) | DataType.ArrayPlace(a, _)) =>
+                    present(DataType.Array(a) | DataType.Place(Pointee.Array(a), _)) =>
                         present(DataType.Array(ScalarArray(a.element, a.count - (total - 1usize)))),
                     _ => expected_ty
                 }
@@ -1183,7 +1183,7 @@ pub parent fn lower_array_pattern(mut builder: Builder, read source: SourceFile,
     let min_len = prefix_len + suffix_len
     let arr_opt: (ScalarArray, bool)? = match value.value_type {
         DataType.Array(a) => present((a, false)),
-        DataType.ArrayPlace(a, _) => present((a, true)),
+        DataType.Place(Pointee.Array(a), _) => present((a, true)),
         _ => none
     }
     if let present((arr, is_place)) = arr_opt {
@@ -1196,9 +1196,9 @@ pub parent fn lower_array_pattern(mut builder: Builder, read source: SourceFile,
             try builder.address(value, at)
             try builder.pop_value(at)
         }
-        let elem_place_ty = if let DataType.ArrayPlace(_, PointerAccess.Mut) = base_place.value_type {
-            DataType.ScalarPlace(arr.element)
-        } else { DataType.ReadScalarPlace(arr.element) }
+        let elem_place_ty = if let DataType.Place(Pointee.Array(_), PointerAccess.Mut) = base_place.value_type {
+            DataType.Place(Pointee.Scalar(arr.element), PointerAccess.Mut)
+        } else { DataType.Place(Pointee.Scalar(arr.element), PointerAccess.Read) }
         let saved_base = builder.values.len()
         builder.values.push(base_place)
         for ci in 0usize..total {
@@ -1298,10 +1298,10 @@ pub parent fn lower_array_pattern(mut builder: Builder, read source: SourceFile,
         }
         if let DataType.Product(prod) = elem_dt, owns_value(checked, DataType.Product(prod)) {
             builder.emit_value(Operation.Ext(ExtOp(21u8, 0u8, 1u8, Scalar.Unit,
-                prod.module_index, prod.index, cur_base.slot, idx_slot, 0usize)), DataType.ReadProductPlace(prod), at)
+                prod.module_index, prod.index, cur_base.slot, idx_slot, 0usize)), DataType.Place(Pointee.Product(prod), PointerAccess.Read), at)
         } else if let DataType.Optional(CopyPayload.Product(prod)) = elem_dt, owns_value(checked, DataType.Product(prod)) {
             builder.emit_value(Operation.Ext(ExtOp(21u8, 1u8, 1u8, Scalar.Unit,
-                prod.module_index, prod.index, cur_base.slot, idx_slot, 0usize)), DataType.RawOptionalCell(prod), at)
+                prod.module_index, prod.index, cur_base.slot, idx_slot, 0usize)), DataType.OptionalCell(prod, PointerAccess.Mut), at)
         } else if let DataType.Store(id) = elem_dt, owns_value(checked, elem_dt) {
             let ptr_ty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Store(id)))
             builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_ty, cur_base.slot)), ptr_ty, at)
@@ -1546,7 +1546,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
                     builder.enter(matched)
                     return
                 }
-                if let DataType.ReadEnumPlace(_) = value.value_type {
+                if let DataType.Place(Pointee.Enumeration(_), PointerAccess.Read) = value.value_type {
                     var field_types = with_capacity<DataType>((end - first) as usize)
                     for pos in first..end {
                         let fidx = (pos - first) as usize
@@ -1605,7 +1605,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
                         }
                     }
                     if any_borrowed {
-                        builder.emit_value(Operation.BorrowOwned(src_root, false), DataType.ReadEnumPlace(owner), at)
+                        builder.emit_value(Operation.BorrowOwned(src_root, false), DataType.Place(Pointee.Enumeration(owner), PointerAccess.Read), at)
                         let borrowed_enum = try builder.pop_value(at)
                         var field_types = with_capacity<DataType>((end - first) as usize)
                         for pos in first..end {
@@ -1770,7 +1770,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
         }
     }
     if pnode.kind.is(NodeKind.PatternRange) {
-        let scalar_v = if let DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) = value.value_type {
+        let scalar_v = if let DataType.Place(Pointee.Scalar(_), _) = value.value_type {
             try builder.load(value, at)
         } else { value }
         if let DataType.Scalar(sc) = scalar_v.value_type, pnode.children.end - pnode.children.begin == 2u32 {
@@ -1806,7 +1806,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
         }
     }
     if pnode.kind.is(NodeKind.Boolean) {
-        let scalar_v = if let DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) = value.value_type {
+        let scalar_v = if let DataType.Place(Pointee.Scalar(_), _) = value.value_type {
             try builder.load(value, at)
         } else { value }
         if let DataType.Scalar(Scalar.Bool) = scalar_v.value_type {
@@ -1824,7 +1824,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
         }
     }
     if pnode.kind.is(NodeKind.Integer) || pnode.kind.is(NodeKind.Character) || pnode.kind.is(NodeKind.Byte) || pnode.kind.is(NodeKind.PatternLiteral) || pnode.kind.is(NodeKind.Unary) {
-        let scalar_v = if let DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) = value.value_type {
+        let scalar_v = if let DataType.Place(Pointee.Scalar(_), _) = value.value_type {
             try builder.load(value, at)
         } else { value }
         if let DataType.Scalar(sc) = scalar_v.value_type,
@@ -1974,7 +1974,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
             return
         }
         let enum_owner: EnumId? = match value.value_type {
-            DataType.Enumeration(o) | DataType.ReadEnumPlace(o) => present(o),
+            DataType.Enumeration(o) | DataType.Place(Pointee.Enumeration(o), PointerAccess.Read) => present(o),
             _ => none
         }
         if let present(owner) = enum_owner, let present((ordinal, first)) = resolve_pattern_variant(source, parsed, checked, owner, pnode) {
@@ -1992,7 +1992,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
                 builder.enter(yes_blk)
                 return
             }
-            if let DataType.ReadEnumPlace(_) = value.value_type {
+            if let DataType.Place(Pointee.Enumeration(_), PointerAccess.Read) = value.value_type {
                 var field_types = with_capacity<DataType>(vtypes.len())
                 for fidx in 0usize..vtypes.len() {
                     let ft = vtypes[fidx]
@@ -2086,7 +2086,7 @@ pub parent fn lower_tuple_pattern(mut builder: Builder, read source: SourceFile,
     let item = parsed.nodes[id.index as usize]
     let (product, is_place) = match input.value_type {
         DataType.Product(p) => (p, false),
-        DataType.ReadProductPlace(p) | DataType.ProductPlace(p) => (p, true),
+        DataType.Place(Pointee.Product(p), _) => (p, true),
         _ => throw LoweringError.Inconsistent(item.span)
     }
     if let present(pattern) = expressions.expression(id) {

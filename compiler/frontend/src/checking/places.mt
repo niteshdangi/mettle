@@ -3,7 +3,7 @@ import alloc.vec.List;
 import core.iter.Iterator;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
-import mettle_types.{ DataType, FieldType, Pointee, ProductId, Scalar, TypeIdentity };
+import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity };
 import super.loans.{ LoanMode, PlacePath };
 import super.super.{ Binding, Body, CellSource, CheckError, CheckPhase, CheckedPlace, ConstantType, Context, Fact, Local, MutArgument,
     NominalType, SourceFile, ValueType, child, integer_magnitude, name, node, place_key, primitive_scalar, source_file, unsupported, value_field_type };
@@ -19,9 +19,9 @@ internal fn require_borrow_field(value: ValueType, span: Span): Unit throws Chec
         ValueType.Concrete(scalar) => { if !scalar.has_scalar_storage() { throw unsupported(span) } },
         ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) => {},
         ValueType.Enumeration(_) | ValueType.Optional(_) | ValueType.Outcome(_) | ValueType.Array(_) => {},
-        ValueType.Callable(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) | ValueType.StaticBytes => {},
-        ValueType.BorrowedBytes | ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) => {},
-        ValueType.BorrowedProducts(_) | ValueType.TrackedSlice(_, _) | ValueType.MutableBytes(_) => {},
+        ValueType.Callable(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => {},
+        ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.Text(_) => {},
+        ValueType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous) | ValueType.TrackedSlice(_, _) | ValueType.MutableBytes(_) => {},
         ValueType.Store(tid) => {
             if let present(scalar) = store_scalar(tid), !scalar.has_scalar_storage() { throw unsupported(span) }
         },
@@ -97,7 +97,7 @@ internal fn constructor_field<region r>(read context: Context<region r>, read bo
     if body.required_constant || !item.kind.is(NodeKind.Field) { return none }
     let signature = read context.declarations[context.owner.module_index].functions[context.owner.index]
     if signature.result_source.is_present() { return none }
-    let DataType.ProductPlace(product) = signature.result else { return none }
+    let DataType.Place(Pointee.Product(product), PointerAccess.Mut) = signature.result else { return none }
     let parsed = read context.source.syntax
     let base = node(parsed, ungroup(parsed, child(parsed, item, 0u32)))
     if !base.kind.is(NodeKind.Name) { return none }
@@ -134,7 +134,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
         let fn_params = read context.declarations[context.owner.module_index].functions[context.owner.index].parameters
         if root.index >= fn_params.len() { return none }
         let parameter = fn_params[root.index]
-        if let DataType.ProductPlace(_) = parameter { false }
+        if let DataType.Place(Pointee.Product(_), PointerAccess.Mut) = parameter { false }
         else { parameter.is_read_place() || parameter.is_receiver_borrow() || value_is_owned(context, found.scalar) ||
             (if let DataType.ReadAtomicPointer(_) = parameter { true } else { false }) }
     } else if let present(ValueType.Product(id)) = found.scalar,
@@ -166,7 +166,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
                 if ro_view { read_only = true }
                 let (index, value) = try product_field(context, owner, projection)
                 let field_type = context.layouts[owner.module_index][owner.index].fields[index].field_type
-                let mutable_field = if let FieldType.RegionMutProduct(_, _) = field_type { true } else { false }
+                let mutable_field = if let FieldType.RegionProduct(_, _, PointerAccess.Mut) = field_type { true } else { false }
                 borrowed_field = borrowed_field || mutable_field
                 if mutable_field && !target.writable { read_only = true }
                 if let ValueType.ReadProduct(_) = value { read_only = true }
@@ -200,7 +200,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
             present(ValueType.RegionProduct(owner, _)) => {
                 let member = try product_field_index(context, owner, projection)
                 let field = context.layouts[owner.module_index][owner.index].fields[member].field_type
-                if let FieldType.RegionSlice(_, _) | FieldType.RegionText(_) | FieldType.RegionReadProduct(_, _) = field { return none }
+                if let FieldType.Slice(_, SliceBacking.Parameter(_)) | FieldType.Text(SliceBacking.Parameter(_)) | FieldType.RegionProduct(_, _, PointerAccess.Read) = field { return none }
                 if let FieldType.Product(nested) = field,
                     context.layouts[nested.module_index][nested.index].region_field.is_present() { return none }
                 owner
@@ -233,13 +233,13 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
         }
         let (index, value) = try product_field(context, owner, projection)
         let field_type = context.layouts[owner.module_index][owner.index].fields[index].field_type
-        let mutable_field = if let FieldType.RegionMutProduct(_, _) = field_type { true } else { false }
+        let mutable_field = if let FieldType.RegionProduct(_, _, PointerAccess.Mut) = field_type { true } else { false }
         borrowed_field = borrowed_field || mutable_field
         if mutable_field && !target.writable { read_only = true }
         if let ValueType.ReadProduct(_) = value { read_only = true }
         let member = index
         path.fields.push(member)
-        let static_bytes = if let ValueType.StaticBytes = value { true } else { false }
+        let static_bytes = if let ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) = value { true } else { false }
         let place_eligible = match value {
             ValueType.Product(_) | ValueType.Array(_) | ValueType.Outcome(_) | ValueType.Store(_) => true,
             ValueType.Enumeration(id) => (enum_place && read_only) || !context.declarations[id.module_index].enumerations[id.index].copyable,
@@ -644,7 +644,7 @@ internal fn require_byte_result_source<region r>(read context: Context<region r>
     loop {
         let item = node(parsed, cursor)
         if let present(fact) = checked_fact(body, cursor) {
-            if let present(ValueType.StaticText | ValueType.StaticBytes) = fact.scalar { return }
+            if let present(ValueType.Text(SliceBacking.Static) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) = fact.scalar { return }
             match fact.binding {
                 present(Binding.ByteReborrow(_, _, source)) => {
                     if !from_self && source == present(expected) { return }

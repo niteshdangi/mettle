@@ -1,6 +1,6 @@
 import alloc.vec.{ List, with_capacity }
 import mettle_foundation.Span
-import mettle_types.{ DataType, EnumId, ObjectLayout, ProductId, ProductLayout, Scalar, SliceBacking }
+import mettle_types.{ DataType, EnumId, ObjectLayout, Pointee, PointerAccess, ProductId, ProductLayout, Scalar, SliceBacking }
 import super.{ InvalidIr, Program, Violation, enumeration, is_owned, nominal_product, product }
 import super.verification.{ exclusive_byte_descriptor, has_byte_tail, lookup, verify_callable, verify_outcome, verify_payload }
 
@@ -35,8 +35,8 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                 }
                 if root_item.regional_slice(index).is_none() && !root_item.regional_text(index) {
                     match root_item.fields[index] {
-                        DataType.ReadProductPlace(_) => {},
-                        DataType.ProductPlace(_) => {
+                        DataType.Place(Pointee.Product(_), PointerAccess.Read) => {},
+                        DataType.Place(Pointee.Product(_), PointerAccess.Mut) => {
                             if root_item.copyable { throw InvalidIr(Violation.Ownership, root_item.span) }
                         },
                         DataType.Product(nested) => {
@@ -63,13 +63,13 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                 let present(destructor_fn) = lookup(program, destructor) else { throw InvalidIr(Violation.Ownership, root_item.span) }
                 if root_item.copyable || destructor_fn.c_symbol.is_present() || destructor_fn.track_caller || destructor_fn.result_source.is_present() || destructor_fn.unsafe_call ||
                     destructor_fn.error.is_present() || !destructor_fn.result.is_scalar(Scalar.Unit) || destructor_fn.parameters.len() != 1usize ||
-                    !destructor_fn.parameters[0usize].is(DataType.ProductPlace(root)) {
+                    !destructor_fn.parameters[0usize].is(DataType.Place(Pointee.Product(root), PointerAccess.Mut)) {
                     throw InvalidIr(Violation.Ownership, root_item.span)
                 }
             }
             var mutable_regional = false
             for index in 0usize..root_item.fields.len() {
-                if let DataType.ProductPlace(id) = root_item.fields[index], root_item.region_field.is_present() {
+                if let DataType.Place(Pointee.Product(id), PointerAccess.Mut) = root_item.fields[index], root_item.region_field.is_present() {
                     if root_item.copyable || has_byte_tail(program, id) { throw InvalidIr(Violation.Ownership, root_item.span) }
                     mutable_regional = true
                 }
@@ -95,14 +95,14 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                             throw InvalidIr(Violation.Ownership, root_item.span)
                         }
                     },
-                    DataType.Scalar(_) | DataType.Array(_) | DataType.Text(SliceBacking.Static) | DataType.ByteSlicePointer(_) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => {},
+                    DataType.Scalar(_) | DataType.Array(_) | DataType.Text(SliceBacking.Static) | DataType.ByteSlicePointer(_) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.Place(Pointee.Scalar(_), _) => {},
                     DataType.Pointer(pointer) => {
                         if module_index == 0usize { try verify_thin_pointer(program, pointer, root_item.span) }
                     },
                     DataType.Callable(id) => try verify_callable(program, id, root_item.span),
                     DataType.Optional(payload) => try verify_payload(program, payload, root_item.span, !root_item.copyable),
                     DataType.Outcome(outcome) => try verify_outcome(program, outcome, root_item.span),
-                    DataType.Enumeration(id) | DataType.ReadEnumPlace(id) => {
+                    DataType.Enumeration(id) | DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) => {
                         if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, root_item.span) }
                     },
                     DataType.Product(target) => {
@@ -114,7 +114,7 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                         }
                         if root_item.copyable && !inner.copyable { throw InvalidIr(Violation.Ownership, root_item.span) }
                     },
-                    DataType.RegionProduct(target, _) | DataType.ProductPlace(target) | DataType.ReadProductPlace(target) => {
+                    DataType.RegionProduct(target, _) | DataType.Place(Pointee.Product(target), _) => {
                         if nominal_product(program, target).is_none() { throw InvalidIr(Violation.Product, root_item.span) }
                     },
                     DataType.ReadByteProduct(target) => {
@@ -154,9 +154,9 @@ pub parent copy type LayoutFacts {
 
 pub parent fn verify_value_storage(read program: Program, read layouts: List<List<LayoutFacts?>>,
     value: DataType, span: Span): Unit throws InvalidIr {
-    if let DataType.ReadOptionalCell(id) | DataType.RawOptionalCell(id) = value {
+    if let DataType.OptionalCell(id, _) = value {
         if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, span) }
-        if let DataType.ReadOptionalCell(_) = value, !is_owned(program, DataType.Product(id)) {
+        if let DataType.OptionalCell(_, PointerAccess.Read) = value, !is_owned(program, DataType.Product(id)) {
             throw InvalidIr(Violation.Ownership, span)
         }
         if has_byte_tail(program, id) { return }
@@ -201,8 +201,8 @@ fn field_object_layout(read program: Program, read layouts: List<List<LayoutFact
             }
             ObjectLayout(stored.size, stored.alignment)
         },
-        DataType.Pointer(_) | DataType.Callable(_) | DataType.ReadScalarPlace(_) | DataType.ScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ArrayPlace(_, _) => ObjectLayout(8u64, 8u64),
-        DataType.ReadProductPlace(id) | DataType.ProductPlace(id) =>
+        DataType.Pointer(_) | DataType.Callable(_) | DataType.Place(Pointee.Scalar(_), _) | DataType.Place(Pointee.Enumeration(_), PointerAccess.Read) | DataType.Place(Pointee.Array(_), _) => ObjectLayout(8u64, 8u64),
+        DataType.Place(Pointee.Product(id), _) =>
             if has_byte_tail(program, id) { ObjectLayout(16u64, 8u64) } else { ObjectLayout(8u64, 8u64) },
         DataType.Product(id) | DataType.RegionProduct(id, _) | DataType.ExclusiveByteDescriptor(id, _) => {
             if has_byte_tail(program, id) { ObjectLayout(16u64, 8u64) }

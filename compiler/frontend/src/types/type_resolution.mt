@@ -230,7 +230,7 @@ internal fn intern_tuple(read declarations: List<Declarations>, mut applications
             },
             TupleComponent.StaticBytes => {
                 name.extend_from_slice(b"[u8]")
-                FieldType.StaticBytes
+                FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static)
             },
             TupleComponent.MutBytes => {
                 name.extend_from_slice(b"mut[u8]")
@@ -565,15 +565,18 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                             if !parameters[frame.index].unsized {
                                 throw CheckError(CheckPhase.Type, actual.span, "generic type argument must be sized")
                             }
-                            // `[T]` binds its element; arguments under local bindings keep the byte view until they resolve on TypeIds.
+                            // `[T]` binds its element; names under local bindings resolve against that application's substitutions.
                             var element = Pointee.Scalar(Scalar.U8)
-                            let locally_bound = if let TypeBindings.Local(_) = frame.bindings { true } else { false }
-                            if actual.kind.is(NodeKind.TypeSlice), !locally_bound {
+                            if actual.kind.is(NodeKind.TypeSlice) {
                                 let elem = node(parsed, child(parsed, actual, 0u32))
-                                if let success(found) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
-                                    outer, TypeWork.Target(frame.scope, elem, frame.bindings, frame.depth, false)), SliceElement.from_pointee(found).is_present() {
-                                    element = found
+                                let resolved = if let TypeBindings.Local(index) = frame.bindings {
+                                    capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
+                                        environments[index].substitutions, TypeWork.Target(frame.scope, elem, TypeBindings.Outer, frame.depth, false))
+                                } else {
+                                    capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
+                                        outer, TypeWork.Target(frame.scope, elem, frame.bindings, frame.depth, false))
                                 }
+                                if let success(found) = resolved, SliceElement.from_pointee(found).is_present() { element = found }
                             }
                             work.push(TypeWork.Bind(frame, present(TypeIdentity.Slice(element))))
                         } else if actual.kind.is(NodeKind.TypeErased) {
@@ -735,7 +738,7 @@ fn callable_signature(read sources: List<SourceModule>, read declarations: List<
                     present(NominalType.Product(id)) => {
                         let header = read declarations[id.module_index].products[id.index]
                         if header.name.as_slice() == b"Path" || header.name.as_slice() == b"OsStr" { DataType.ReadByteProduct(id) }
-                        else { DataType.ReadProductPlace(id) }
+                        else { DataType.Place(Pointee.Product(id), PointerAccess.Read) }
                     },
                     _ => { return none }
                 }
@@ -745,9 +748,9 @@ fn callable_signature(read sources: List<SourceModule>, read declarations: List<
                     Pointee.Product(id) => {
                         let header = read declarations[id.module_index].products[id.index]
                         if header.c_layout { return none }
-                        DataType.ProductPlace(id)
+                        DataType.Place(Pointee.Product(id), PointerAccess.Mut)
                     },
-                    Pointee.Scalar(scalar) => DataType.ScalarPlace(scalar),
+                    Pointee.Scalar(scalar) => DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut),
                     _ => { return none }
                 }
             } else { return none }
@@ -792,9 +795,9 @@ fn append_callable_key(mut key: List<usize>, value: DataType): Unit {
             }
         },
         DataType.Text(SliceBacking.Anonymous) => key.push(2usize),
-        DataType.ProductPlace(id) => { key.push(3usize); key.push(id.module_index); key.push(id.index) },
-        DataType.ScalarPlace(scalar) => { key.push(11usize); key.push(scalar as usize) },
-        DataType.ReadProductPlace(id) => { key.push(9usize); key.push(id.module_index); key.push(id.index) },
+        DataType.Place(Pointee.Product(id), PointerAccess.Mut) => { key.push(3usize); key.push(id.module_index); key.push(id.index) },
+        DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut) => { key.push(11usize); key.push(scalar as usize) },
+        DataType.Place(Pointee.Product(id), PointerAccess.Read) => { key.push(9usize); key.push(id.module_index); key.push(id.index) },
         DataType.ReadByteProduct(id) => { key.push(10usize); key.push(id.module_index); key.push(id.index) },
         DataType.Product(id) => { key.push(4usize); key.push(id.module_index); key.push(id.index) },
         DataType.Enumeration(id) => { key.push(5usize); key.push(id.module_index); key.push(id.index) },

@@ -51,7 +51,7 @@ internal fn register_product_destructor(read parsed: Parsed, mut declarations: L
     declarations[owner].parameter_owners.push(parameter_owner)
     declarations[owner].parameters.push(take bindings)
     declarations[owner].functions.push(Function(destructor, body, DataType.Scalar(Scalar.Unit),
-        alloc.vec.from_array([DataType.ProductPlace(product)]), false, 0usize,
+        alloc.vec.from_array([DataType.Place(Pointee.Product(product), PointerAccess.Mut)]), false, 0usize,
         InlineHint.Default, false, false, none, none, none, none, List<usize>()))
     declarations[owner].products[product.index].destructor_function = present(FunctionId(owner, index))
 }
@@ -868,8 +868,8 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                         }
                         if byte_tail { DataType.ReadByteProduct(product) }
                         else if taking { DataType.Product(product) }
-                        else if writable { DataType.ProductPlace(product) }
-                        else { DataType.ReadProductPlace(product) }
+                        else if writable { DataType.Place(Pointee.Product(product), PointerAccess.Mut) }
+                        else { DataType.Place(Pointee.Product(product), PointerAccess.Read) }
                     },
                     InherentOwner.Enumeration(enumeration) => {
                         if let present(id) = method_receiver.annotation {
@@ -885,8 +885,8 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                     },
                     InherentOwner.Scalar(scalar) => {
                         if taking || !scalar.has_scalar_storage() { DataType.Scalar(scalar) }
-                        else if writable { DataType.ScalarPlace(scalar) }
-                        else { DataType.ReadScalarPlace(scalar) }
+                        else if writable { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut) }
+                        else { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read) }
                     },
                     InherentOwner.Text => DataType.Text(SliceBacking.Anonymous)
                 }
@@ -939,7 +939,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                     let DataType.Product(product) = try signature_type(sources, declarations, layouts, module_mounts,
                         libraries, module_index, annotation, true, false, false, true) else { throw unsupported(annotation.span) }
                     if declarations[product.module_index].products[product.index].copyable { throw unsupported(annotation.span) }
-                    parameters.push(DataType.ReadOptionalCell(product))
+                    parameters.push(DataType.OptionalCell(product, PointerAccess.Read))
                     continue
                 }
                 if borrowed_slice, let present(view) = byte_slice_parameter(bytes, parsed, annotation, access) {
@@ -948,7 +948,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 }
                 if !foreign && annotation.kind.is(NodeKind.TypeArray) && (access == b"read" || access == b"mut") {
                     let array = try scalar_array_annotation(bytes, parsed, annotation)
-                    parameters.push(if access == b"read" { DataType.ArrayPlace(array, PointerAccess.Read) } else { DataType.ArrayPlace(array, PointerAccess.Mut) })
+                    parameters.push(if access == b"read" { DataType.Place(Pointee.Array(array), PointerAccess.Read) } else { DataType.Place(Pointee.Array(array), PointerAccess.Mut) })
                     continue
                 }
                 if let present(binder_id) = header.region_binder, access == b"read" || access == b"" {
@@ -960,7 +960,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                         }
                         if access == b"read", let DataType.RegionProduct(product, _) = descriptor,
                             !declarations[product.module_index].products[product.index].copyable {
-                            parameters.push(DataType.ReadProductPlace(product))
+                            parameters.push(DataType.Place(Pointee.Product(product), PointerAccess.Read))
                         } else { parameters.push(descriptor) }
                         continue
                     }
@@ -1001,7 +1001,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                             let source = parameters.len()
                             if region_source.is_none() { region_source = present(source) }
                             if access == b"mut" {
-                                parameters.push(DataType.ProductPlace(id))
+                                parameters.push(DataType.Place(Pointee.Product(id), PointerAccess.Mut))
                             } else {
                                 parameters.push(read_product_type(id, layouts[id.module_index][id.index]))
                             }
@@ -1033,7 +1033,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                     }
                     if access == b"read", let present(NominalType.Product(id)) = nominal,
                         layouts[id.module_index][id.index].value_eligible || layouts[id.module_index][id.index].read_eligible {
-                        parameters.push(DataType.ReadProductPlace(id))
+                        parameters.push(DataType.Place(Pointee.Product(id), PointerAccess.Read))
                         continue
                     }
                     if access == b"read", annotation.kind.is(NodeKind.TypeApply),
@@ -1054,7 +1054,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                                 throw CheckError(CheckPhase.Region, argument.span, "unknown region or view source")
                             }
                         }
-                        parameters.push(DataType.ReadProductPlace(id))
+                        parameters.push(DataType.Place(Pointee.Product(id), PointerAccess.Read))
                         continue
                     }
                 }
@@ -1139,7 +1139,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                     present(DataType.Enumeration(id))
                 } else if let success(Pointee.Scalar(scalar)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, inner),
                     scalar.has_scalar_storage() {
-                    present(DataType.ReadScalarPlace(scalar))
+                    present(DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read))
                 } else {
                     let id = try receiver_borrow_product(sources, declarations, layouts, module_mounts, libraries,
                         module_index, present(product), inner)
@@ -1165,13 +1165,13 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                         throw CheckError(CheckPhase.Region, lifetime.span, "unknown return borrow source")
                     }
                     let inner = node(parsed, payload)
-                    if let DataType.ReadOptionalCell(product) = parameters[index] {
+                    if let DataType.OptionalCell(product, PointerAccess.Read) = parameters[index] {
                         let Pointee.Product(id) = try product_pointee(sources, declarations, module_mounts, libraries,
                             module_index, none, inner) else { throw unsupported(inner.span) }
                         if !id.is(product) {
                             throw CheckError(CheckPhase.Region, inner.span, "returned product must match the source cell payload")
                         }
-                        present(DataType.ReadProductPlace(id))
+                        present(DataType.Place(Pointee.Product(id), PointerAccess.Read))
                     } else if byte_slice_annotation(bytes, parsed, inner) {
                         present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))
                     } else if inner.kind.is(NodeKind.TypeSlice) && inner.children.end - inner.children.begin == 1u32 {
@@ -1187,7 +1187,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                         let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, inner) {
                         present(DataType.Text(SliceBacking.Anonymous))
                     } else if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, inner) {
-                        present(if has_byte_tail(layouts[id.module_index][id.index]) { DataType.ReadByteProduct(id) } else { DataType.ReadProductPlace(id) })
+                        present(if has_byte_tail(layouts[id.module_index][id.index]) { DataType.ReadByteProduct(id) } else { DataType.Place(Pointee.Product(id), PointerAccess.Read) })
                     } else {
                         present(DataType.ByteSlicePointer(PointerAccess.Read))
                     }
@@ -1213,13 +1213,13 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                         let present(NominalType.Alias(id)) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, view),
                         let AliasState.ResolvedBorrow(access, pt) = declarations[id.module_index].aliases[id.index].state {
                         present(match pt {
-                            Pointee.Scalar(s) => if let PointerAccess.Mut = access { DataType.ScalarPlace(s) } else { DataType.ReadScalarPlace(s) },
-                            Pointee.Product(p) => if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) } else if let PointerAccess.Mut = access { DataType.ProductPlace(p) } else { DataType.ReadProductPlace(p) },
-                            Pointee.Enumeration(e) => if let PointerAccess.Mut = access { DataType.Enumeration(e) } else { DataType.ReadEnumPlace(e) },
+                            Pointee.Scalar(s) => if let PointerAccess.Mut = access { DataType.Place(Pointee.Scalar(s), PointerAccess.Mut) } else { DataType.Place(Pointee.Scalar(s), PointerAccess.Read) },
+                            Pointee.Product(p) => if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) } else if let PointerAccess.Mut = access { DataType.Place(Pointee.Product(p), PointerAccess.Mut) } else { DataType.Place(Pointee.Product(p), PointerAccess.Read) },
+                            Pointee.Enumeration(e) => if let PointerAccess.Mut = access { DataType.Enumeration(e) } else { DataType.Place(Pointee.Enumeration(e), PointerAccess.Read) },
                             _ => DataType.ByteSlicePointer(access)
                         })
                     } else if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, view) {
-                        present(if has_byte_tail(layouts[id.module_index][id.index]) { DataType.ReadByteProduct(id) } else { DataType.ReadProductPlace(id) })
+                        present(if has_byte_tail(layouts[id.module_index][id.index]) { DataType.ReadByteProduct(id) } else { DataType.Place(Pointee.Product(id), PointerAccess.Read) })
                     } else { present(DataType.ByteSlicePointer(PointerAccess.Read)) }
                 } else if let present(binder) = header.region_binder, let present(source) = region_source,
                     annotation.kind.is(NodeKind.TypeSources) && annotation.children.end - annotation.children.begin == 2u32,
@@ -1230,9 +1230,9 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                         libraries, module_index, node(parsed, child(parsed, annotation, 0u32))),
                     let AliasState.ResolvedBorrow(access, pt) = declarations[id.module_index].aliases[id.index].state {
                     present(match pt {
-                        Pointee.Scalar(s) => if let PointerAccess.Mut = access { DataType.ScalarPlace(s) } else { DataType.ReadScalarPlace(s) },
-                        Pointee.Product(p) => if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) } else if let PointerAccess.Mut = access { DataType.ProductPlace(p) } else { DataType.ReadProductPlace(p) },
-                        Pointee.Enumeration(e) => if let PointerAccess.Mut = access { DataType.Enumeration(e) } else { DataType.ReadEnumPlace(e) },
+                        Pointee.Scalar(s) => if let PointerAccess.Mut = access { DataType.Place(Pointee.Scalar(s), PointerAccess.Mut) } else { DataType.Place(Pointee.Scalar(s), PointerAccess.Read) },
+                        Pointee.Product(p) => if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) } else if let PointerAccess.Mut = access { DataType.Place(Pointee.Product(p), PointerAccess.Mut) } else { DataType.Place(Pointee.Product(p), PointerAccess.Read) },
+                        Pointee.Enumeration(e) => if let PointerAccess.Mut = access { DataType.Enumeration(e) } else { DataType.Place(Pointee.Enumeration(e), PointerAccess.Read) },
                         _ => DataType.ByteSlicePointer(access)
                     })
                 } else {
@@ -1256,7 +1256,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 try region_product_type(sources, declarations, layouts, module_mounts, libraries, module_index,
                     annotation, binder, present(0usize), false, true)
             } else { none }
-            let result = if let present(product) = header.constructor { DataType.ProductPlace(product) }
+            let result = if let present(product) = header.constructor { DataType.Place(Pointee.Product(product), PointerAccess.Mut) }
                 else if annotation.kind.is(NodeKind.Block) { DataType.Scalar(Scalar.Unit) }
                 else if annotation.kind.is(NodeKind.TypeName) &&
                     read bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Self",
@@ -1335,7 +1335,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 let owner_index = parameter_owners[parameter_owners.len() - 1usize]
                 parameter_owners.push(owner_index)
                 functions.push(Function(header.declaration, header.body, DataType.Enumeration(poll_enum),
-                    alloc.vec.from_array([DataType.ProductPlace(coro_product)]), false, 0usize, InlineHint.Default,
+                    alloc.vec.from_array([DataType.Place(Pointee.Product(coro_product), PointerAccess.Mut)]), false, 0usize, InlineHint.Default,
                     header.unsafe_call, false, none, none, none, none, List<usize>()))
                 let poll_id = FunctionId(module_index, poll_index)
                 let coro_key = coro_product.index
@@ -1421,7 +1421,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
             let receiver_type = if let present(product) = receiver_product {
                 present(read_product_type(product, layouts[product.module_index][product.index]))
             } else if let interfaces.Target.Scalar(scalar) = implementation.target {
-                if scalar.has_scalar_storage() { present(DataType.ReadScalarPlace(scalar)) }
+                if scalar.has_scalar_storage() { present(DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read)) }
                 else if scalar.is(Scalar.Never) { present(DataType.Scalar(Scalar.Never)) }
                 else { none }
             } else if let interfaces.Target.Enumeration(id) = implementation.target {

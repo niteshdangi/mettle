@@ -176,7 +176,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                     DataType.Array(array) => FieldType.Array(array),
                     DataType.Outcome(outcome) => FieldType.Outcome(outcome),
                     DataType.Text(SliceBacking.Static) => FieldType.Text(SliceBacking.Static),
-                    DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => FieldType.StaticBytes,
+                    DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static),
                     DataType.Callable(id) => FieldType.Callable(id),
                     DataType.Store(id) => {
                         if item.copyable && !store.is_copy(id) {
@@ -232,7 +232,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 let present(_) = layout.append(ObjectLayout(if fat { 16u64 } else { 8u64 }, 8u64)) else {
                     throw CheckError(CheckPhase.Type, annotation.span, "enum size exceeds target address space")
                 }
-                types.push(if fat { DataType.ReadByteProduct(product) } else { DataType.ReadProductPlace(product) })
+                types.push(if fat { DataType.ReadByteProduct(product) } else { DataType.Place(Pointee.Product(product), PointerAccess.Read) })
                 continue
             }
             let ty = try product_field_type(sources, declarations, package_mounts, libraries, id.module_index, none, annotation, !item.copyable)
@@ -265,7 +265,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 },
                 FieldType.Text(SliceBacking.Static) => DataType.Text(SliceBacking.Static),
                 FieldType.Text(SliceBacking.Anonymous) => DataType.Text(SliceBacking.Anonymous),
-                FieldType.StaticBytes => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
+                FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
                 FieldType.ThinPointer(access, pointee) => DataType.Pointer(mettle_types.ThinPointer(access, pointee)),
                 FieldType.ByteSlicePointer(access) => DataType.ByteSlicePointer(access),
                 FieldType.ErasedPointer(_, shape) => DataType.Erased(shape),
@@ -359,8 +359,8 @@ fn prune_product_storage(mut states: List<List<ProductState>>, mut declarations:
             for field in state.fields.as_slice() {
                 let unsupported_reference = match field.field_type {
                     FieldType.ThinPointer(_, Pointee.Product(target)) => !thin_pointee(Pointee.Product(target), states),
-                    FieldType.RegionReadProduct(target, _) => !states[target.module_index][target.index].read_eligible,
-                    FieldType.RegionMutProduct(target, _) => !thin_pointee(Pointee.Product(target), states),
+                    FieldType.RegionProduct(target, _, PointerAccess.Read) => !states[target.module_index][target.index].read_eligible,
+                    FieldType.RegionProduct(target, _, PointerAccess.Mut) => !thin_pointee(Pointee.Product(target), states),
                     _ => false
                 }
                 if unsupported_reference {
@@ -383,9 +383,9 @@ fn prune_product_storage(mut states: List<List<ProductState>>, mut declarations:
                 match field.field_type {
                     FieldType.ThinPointer(_, Pointee.Product(target)) =>
                         add_storage_dependency(mut users, StorageGate.Thin(target), both, states, declarations),
-                    FieldType.RegionReadProduct(target, _) =>
+                    FieldType.RegionProduct(target, _, PointerAccess.Read) =>
                         add_storage_dependency(mut users, StorageGate.Read(target), both, states, declarations),
-                    FieldType.RegionMutProduct(target, _) =>
+                    FieldType.RegionProduct(target, _, PointerAccess.Mut) =>
                         add_storage_dependency(mut users, StorageGate.Thin(target), both, states, declarations),
                     FieldType.Optional(mettle_types.CopyPayload.Product(target)) =>
                         add_storage_dependency(mut users, StorageGate.Value(target), both, states, declarations),
@@ -491,10 +491,10 @@ internal fn layout_products(read sources: List<SourceModule>, mut declarations: 
             if regional {
                 for field in fields.as_slice() {
                     match field.field_type {
-                        FieldType.RegionMutProduct(_, 0usize) | FieldType.ErasedMutWrite(_, 0usize) => { exclusive = true },
-                        FieldType.RegionReadProduct(_, 0usize) => {},
-                        FieldType.RegionSlice(_, 0usize) | FieldType.RegionText(0usize) | FieldType.Product(_) | FieldType.Scalar(_) => {},
-                        FieldType.Enumeration(_) | FieldType.Array(_) | FieldType.StaticBytes | FieldType.Text(_) | FieldType.Optional(_) | FieldType.Store(_) => {},
+                        FieldType.RegionProduct(_, 0usize, PointerAccess.Mut) | FieldType.ErasedMutWrite(_, 0usize) => { exclusive = true },
+                        FieldType.RegionProduct(_, 0usize, PointerAccess.Read) => {},
+                        FieldType.Slice(_, SliceBacking.Parameter(0usize)) | FieldType.Text(SliceBacking.Parameter(0usize)) | FieldType.Product(_) | FieldType.Scalar(_) => {},
+                        FieldType.Enumeration(_) | FieldType.Array(_) | FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) | FieldType.Text(SliceBacking.Static) | FieldType.Text(SliceBacking.Anonymous) | FieldType.Optional(_) | FieldType.Store(_) => {},
                         _ => { regional = false; break }
                     }
                 }
@@ -527,7 +527,7 @@ internal fn layout_products(read sources: List<SourceModule>, mut declarations: 
             if states[owner][index].region_field.is_none() { continue }
             var valid = true
             for field in states[owner][index].fields.as_slice() {
-                if let FieldType.RegionSlice(Pointee.Product(element), _) = field.field_type,
+                if let FieldType.Slice(Pointee.Product(element), SliceBacking.Parameter(_)) = field.field_type,
                     !states[element.module_index][element.index].read_eligible {
                     valid = false
                     break
@@ -781,18 +781,18 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                         FieldType.Scalar(scalar) => !scalar.is(Scalar.Never),
                         FieldType.Enumeration(target) => declarations[target.module_index].enumerations[target.index].value_eligible &&
                             !declarations[id.module_index].products[id.index].destructor.is_present(),
-                        FieldType.StaticBytes | FieldType.Text(_) | FieldType.Optional(_) | FieldType.Callable(_) | FieldType.ByteSlicePointer(_) | FieldType.Array(_) | FieldType.Store(_) => true,
+                        FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) | FieldType.Text(SliceBacking.Static) | FieldType.Text(SliceBacking.Anonymous) | FieldType.Optional(_) | FieldType.Callable(_) | FieldType.ByteSlicePointer(_) | FieldType.Array(_) | FieldType.Store(_) => true,
                         FieldType.ThinPointer(_, _) | FieldType.ErasedPointer(_, _) => true,
                         FieldType.Outcome(outcome) =>
                             effect_payload_value_eligible(outcome.ok, states, declarations) &&
                             effect_payload_value_eligible(outcome.err, states, declarations),
-                        FieldType.RegionText(0usize) => {
+                        FieldType.Text(SliceBacking.Parameter(0usize)) => {
                             if states[id.module_index][id.index].region_field.is_none() {
                                 states[id.module_index][id.index].region_field = present(next)
                             }
                             true
                         },
-                        FieldType.RegionSlice(pointee, 0usize) => {
+                        FieldType.Slice(pointee, SliceBacking.Parameter(0usize)) => {
                             if SliceElement.from_pointee(pointee).is_none() { false }
                             else {
                                 if states[id.module_index][id.index].region_field.is_none() {
@@ -801,8 +801,8 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                                 true
                             }
                         },
-                        FieldType.RegionSlice(pointee, 1usize) => SliceElement.from_pointee(pointee).is_present(),
-                        FieldType.RegionReadProduct(_, 0usize) | FieldType.RegionMutProduct(_, 0usize) => {
+                        FieldType.Slice(pointee, SliceBacking.Parameter(1usize)) => SliceElement.from_pointee(pointee).is_present(),
+                        FieldType.RegionProduct(_, 0usize, _) => {
                             if states[id.module_index][id.index].region_field.is_none() {
                                 states[id.module_index][id.index].region_field = present(next)
                             }
@@ -822,19 +822,19 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                     throw CheckError(CheckPhase.Type, span, "product size exceeds target address space")
                 }
                 if !eligible { states[id.module_index][id.index].value_eligible = false }
-                let readable = if let FieldType.RegionSlice(_, 0usize) | FieldType.RegionSlice(_, 1usize) | FieldType.RegionText(0usize) = field_type {
+                let readable = if let FieldType.Slice(_, SliceBacking.Parameter(0usize)) | FieldType.Slice(_, SliceBacking.Parameter(1usize)) | FieldType.Text(SliceBacking.Parameter(0usize)) = field_type {
                     eligible
-                } else if let FieldType.RegionReadProduct(_, 0usize) | FieldType.RegionMutProduct(_, 0usize) = field_type {
+                } else if let FieldType.RegionProduct(_, 0usize, _) = field_type {
                     true
                 } else if let present(target) = dependency {
                     states[target.module_index][target.index].read_eligible
                 } else if declarations[id.module_index].products[id.index].destructor.is_present() {
-                    eligible && if let FieldType.RegionSlice(_, _) | FieldType.RegionText(_) = field_type { false } else { true }
+                    eligible && if let FieldType.Slice(_, SliceBacking.Parameter(_)) | FieldType.Text(SliceBacking.Parameter(_)) = field_type { false } else { true }
                 } else if let FieldType.Outcome(outcome) = field_type {
                         effect_payload_read_eligible(outcome.ok, states, declarations) &&
                         effect_payload_read_eligible(outcome.err, states, declarations)
                     }
-                    else if let FieldType.RegionSlice(_, _) | FieldType.RegionText(_) = field_type { false }
+                    else if let FieldType.Slice(_, SliceBacking.Parameter(_)) | FieldType.Text(SliceBacking.Parameter(_)) = field_type { false }
                     else if let FieldType.Array(_) = field_type { true }
                     else { eligible }
                 if !readable { states[id.module_index][id.index].read_eligible = false }
