@@ -516,7 +516,8 @@ internal fn bare_signature(read sources: List<SourceModule>, read declarations: 
 
 internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem, has_parent: bool,
     mut headers: List<FunctionHeader>, mut parameters: List<Map<List<u8>, usize>>,
-    mut names: Map<List<u8>, usize>, read constant_names: Map<List<u8>, usize>): Unit throws CheckError {
+    mut names: Map<List<u8>, usize>, read constant_names: Map<List<u8>, usize>,
+    mut foreign_statics: List<(NodeId, List<u8>, bool, NodeId)>): Unit throws CheckError {
     let item = node(parsed, declaration.id)
     let first = node(parsed, child(parsed, item, declaration.offset))
     let visibility = try item_visibility(bytes, parsed, first, has_parent, item.span)
@@ -580,6 +581,44 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
     for index in members.children.begin..members.children.end {
         let id = parsed.children[index as usize]
         let member = node(parsed, id)
+        if member.kind.is(NodeKind.Static) {
+            var pos = 0u32
+            let end = member.children.end - member.children.begin
+            var ext_name: List<u8>? = none
+            while pos < end {
+                let attr = node(parsed, child(parsed, member, pos))
+                if !attr.kind.is(NodeKind.Attribute) { break }
+                let attr_name = node(parsed, child(parsed, attr, 0u32)).span
+                let attr_spelling = read bytes[attr_name.begin as usize..attr_name.end as usize]
+                if attr_spelling == b"link_name" && attr.children.end - attr.children.begin == 2u32 {
+                    let arg = node(parsed, child(parsed, attr, 1u32))
+                    if arg.kind.is(NodeKind.Text) && arg.span.end - arg.span.begin >= 2u32 {
+                        ext_name = present(bytes[arg.span.begin as usize + 1usize..arg.span.end as usize - 1usize].to_vec())
+                    }
+                } else if attr_spelling != b"link" {
+                    throw unsupported(attr.span)
+                }
+                pos += 1u32
+            }
+            if pos >= end { throw unsupported(member.span) }
+            let marker = node(parsed, child(parsed, member, pos))
+            let _ = try item_visibility(bytes, parsed, marker, has_parent, member.span)
+            var start = pos + (marker.kind.is(NodeKind.Visibility) as u32)
+            let mut_node = node(parsed, child(parsed, member, start))
+            let mutable_static = mut_node.kind.is(NodeKind.Modifier) &&
+                read bytes[mut_node.span.begin as usize..mut_node.span.end as usize] == b"mut"
+            if mutable_static { start += 1u32 }
+            if end != start + 2u32 { throw unsupported(member.span) }
+            let name_node = node(parsed, child(parsed, member, start))
+            let identifier = try name(bytes, parsed, name_node)
+            if constant_names.contains_key(identifier) || names.contains_key(identifier) {
+                throw CheckError(CheckPhase.Name, member.span, "duplicate value")
+            }
+            let sym_name = if let present(en) = take ext_name { take en } else { take identifier }
+            let ann_id = child(parsed, member, start + 1u32)
+            foreign_statics.push((id, take sym_name, mutable_static, ann_id))
+            continue
+        }
         if !member.kind.is(NodeKind.Function) { throw unsupported(member.span) }
         for position in 0u32..member.children.end - member.children.begin {
             let attribute = node(parsed, child(parsed, member, position))

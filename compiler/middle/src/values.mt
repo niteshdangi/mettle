@@ -379,6 +379,10 @@ pub parent fn lower_assignment(mut builder: Builder, read source: SourceFile, re
         else if let present(Binding.Parameter(index)) = fact.binding {
             builder.emit_value(Operation.Parameter(index), signature.parameters[index], at)
             try builder.pop_value(at)
+        } else if let present(Binding.StaticScalar(slot)) = fact.binding {
+            let scalar = try right.scalar(at)
+            builder.emit_value(Operation.StaticAddress(StaticId(slot)), DataType.ScalarPlace(scalar), at)
+            try builder.pop_value(at)
         } else if let present(Binding.ProjectPlace(_, _) | Binding.Project(_, _)) = fact.binding {
             try storage_place(mut builder, source, parsed, checked, expressions, signature, child(parsed, item, 0usize), true)
         } else if parsed.nodes[child(parsed, item, 0usize).index as usize].kind.is(NodeKind.Field) {

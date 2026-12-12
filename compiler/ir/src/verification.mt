@@ -1206,7 +1206,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             Operation.StaticAddress(id) => {
                 if id.index >= program.statics.len() { throw InvalidIr(Violation.Operand, span) }
                 match program.statics[id.index].initializer {
-                    mettle_types.StaticInitializer.Scalar(scalar, _) => DataType.ReadScalarPlace(scalar),
+                    mettle_types.StaticInitializer.Scalar(scalar, _) | mettle_types.StaticInitializer.MutableScalar(scalar, _) => DataType.ReadScalarPlace(scalar),
                     mettle_types.StaticInitializer.AtomicNull(scalar) => DataType.ReadAtomicPointer(scalar),
                     mettle_types.StaticInitializer.EmptyOptionalCell(payload) => DataType.ReadOptionalCell(payload)
                 }
@@ -2073,7 +2073,7 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
 pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>): Unit throws InvalidIr {
     for item in program.statics.as_slice() {
         let valid = match item.initializer {
-            mettle_types.StaticInitializer.Scalar(scalar, bits) =>
+            mettle_types.StaticInitializer.Scalar(scalar, bits) | mettle_types.StaticInitializer.MutableScalar(scalar, bits) =>
                 if !scalar.has_scalar_storage() { false }
                 else if scalar.is(Scalar.Char) { valid_character(bits) }
                 else if scalar.is_float() { scalar.is(Scalar.F64) || bits <= 0xffffffffu128 }

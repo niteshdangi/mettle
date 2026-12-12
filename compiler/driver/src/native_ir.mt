@@ -919,7 +919,7 @@ pub parent fn format_native_ir(read verified: VerifiedProgram): String {
     for index in 0usize..program.statics.len() {
         append_format(mut out, f"static @static{index}: ")
         match program.statics[index].initializer {
-            StaticInitializer.Scalar(sc, val) => {
+            StaticInitializer.Scalar(sc, val) | StaticInitializer.MutableScalar(sc, val) => {
                 let s = sc.spelling()
                 append_format(mut out, f"{s} = {val}")
             },

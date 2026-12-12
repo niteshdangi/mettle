@@ -673,12 +673,31 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                 body.record(id, Fact(res, none, none))
                 return res
             }
-            let _ = try expression(context, mut body, rhs, reachable)
             if target.kind.is(NodeKind.Name) {
                 if let present(index) = try constant_target(context, context.owner.module_index,
-                    try name(bytes, parsed, target), target.span),
-                    let ConstantType.StaticScalar(_, _) | ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) = context.constants[index].ty {
-                    throw CheckError(CheckPhase.Ownership, target.span, "cannot write to immutable static storage")
+                    try name(bytes, parsed, target), target.span) {
+                    let constant = context.constants[index]
+                    if let ConstantType.StaticScalar(scalar, slot) = constant.ty {
+                        if !constant.mutable {
+                            throw CheckError(CheckPhase.Ownership, target.span, "cannot write to immutable static storage")
+                        }
+                        if !body.unsafe_context {
+                            throw CheckError(CheckPhase.Unsafe, target.span, "operation requires an unsafe block or unsafe function")
+                        }
+                        let expected = ValueType.Concrete(scalar)
+                        let actual = try expression(context, mut body, rhs, reachable, false, false,
+                            if simple { present(expected) } else { none })
+                        try require_type(mut body, actual, expected, item.span)
+                        if !simple && scalar.integer_width() == 0u32 {
+                            throw CheckError(CheckPhase.Type, item.span, "operator is not available for this scalar type")
+                        }
+                        let res = if actual.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+                        body.record(id, Fact(res, present(Binding.StaticScalar(slot)), none))
+                        return res
+                    }
+                    if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) = constant.ty {
+                        throw CheckError(CheckPhase.Ownership, target.span, "cannot write to immutable static storage")
+                    }
                 }
                 throw CheckError(CheckPhase.Name, target.span, "unresolved value")
             }

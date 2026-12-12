@@ -661,7 +661,10 @@ optional from an owned root or enter a tag-checked match with a shared payload
 place. Replacement transfers the new value even if dropping the old payload
 unwinds. Matching does not move the payload, and native payload borrows stay
 within the arm. Unsafe callers must synchronize accesses and must not
-invalidate a live borrow. General mutable and aggregate statics remain unsupported.
+invalidate a live borrow. Mutable scalar statics, repeat-array statics,
+foreign static declarations, and deferred static types (tuples, pointers,
+Outcome, and views) are supported in frontend checking and lowering. General
+mutable aggregate statics remain unsupported.
 LLVM emits typed immutable storage and checks the index before computing the
 element address. Runtime scalar array literals and repeats use fixed-layout
 local storage; repeats evaluate their operand once and fill with a loop.

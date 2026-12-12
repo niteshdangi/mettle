@@ -725,9 +725,9 @@ copy type MacroId { module_index: usize; declaration: NodeId; exported: bool }
 copy type MacroLink { target: MacroId; exported: bool }
 
 copy type ImportItem { id: NodeId; offset: u32; exported: bool }
-copy type ConstantArrayElements { start: usize; count: usize; declaration: Span; static_storage: bool }
+copy type ConstantArrayElements { start: usize; count: usize; declaration: Span; static_storage: bool; repeat: bool }
 copy enum ConstantType { Scalar(Scalar), StaticText(NodeId), StaticScalar(Scalar, usize), StaticAtomic(Scalar, usize), StaticOptionalCell(NodeId, usize), StaticProduct, Deferred(NodeId) }
-copy type Constant { module_index: usize; initializer: NodeId; ty: ConstantType; visibility: ModuleVisibility; elements: ConstantArrayElements? }
+copy type Constant { module_index: usize; initializer: NodeId; ty: ConstantType; visibility: ModuleVisibility; elements: ConstantArrayElements?; is_static: bool; mutable: bool }
 
 extend ConstantType {
     fn value_type(): ValueType {
@@ -811,6 +811,7 @@ type Declarations {
     coroutines: Map<usize, (FunctionId, EnumId, DataType)>
     async_functions: Map<usize, AsyncKind>
     member_substitutions: Map<usize, Map<List<u8>, TypeIdentity>>
+    foreign_statics: List<(NodeId, List<u8>, bool, NodeId)>
 }
 
 copy enum ValueType {
@@ -1903,8 +1904,9 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         let definition = match take checked {
             success(definition) => take definition,
             failure(error) => {
-                if let ConstantType.StaticScalar(_, _) = constant.ty, let CheckPhase.Feature = error.phase,
-                    error.message == "unsupported expression in native required constant" {
+                if constant.is_static &&
+                    ((if let CheckPhase.Feature = error.phase { error.message == "unsupported expression in native required constant" } else { false }) ||
+                     (if let CheckPhase.Constant = error.phase { error.message == "non-const function cannot be called in a constant expression" } else { false })) {
                     throw CheckError(CheckPhase.Constant, error.span, "static initializer requires a validated constant expression")
                 }
                 throw error
@@ -2192,7 +2194,12 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         if let ConstantType.StaticScalar(scalar, _) = constant.ty {
             let span = node(source_file(sources, constant.module_index).syntax, constant.initializer).span
             let present(constants.Value.Bits(bits)) = values[index] else { throw unsupported(span) }
-            statics.push((mettle_types.StaticInitializer.Scalar(scalar, bits), span))
+            let init = if constant.mutable {
+                mettle_types.StaticInitializer.MutableScalar(scalar, bits)
+            } else {
+                mettle_types.StaticInitializer.Scalar(scalar, bits)
+            }
+            statics.push((init, span))
         }
         if let ConstantType.StaticAtomic(scalar, _) = constant.ty {
             let owner = constant.module_index
@@ -2213,13 +2220,22 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         }
         if let present(array) = constant.elements {
             var elements = with_capacity<u128>(array.count)
-            for position in array.start..array.start + array.count {
-                let present(value) = values[position] else { panic("missing evaluated array element") }
+            if array.repeat {
+                let present(value) = values[array.start] else { panic("missing evaluated array element") }
                 let constants.Value.Bits(bits) = value else {
                     let syntax = read source_file(sources, constant.module_index).syntax
-                    throw unsupported(node(syntax, constant_items[position].initializer).span)
+                    throw unsupported(node(syntax, constant_items[array.start].initializer).span)
                 }
-                elements.push(bits)
+                for _ in 0usize..array.count { elements.push(bits) }
+            } else {
+                for position in array.start..array.start + array.count {
+                    let present(value) = values[position] else { panic("missing evaluated array element") }
+                    let constants.Value.Bits(bits) = value else {
+                        let syntax = read source_file(sources, constant.module_index).syntax
+                        throw unsupported(node(syntax, constant_items[position].initializer).span)
+                    }
+                    elements.push(bits)
+                }
             }
             let span = node(source_file(sources, constant.module_index).syntax, constant.initializer).span
             constant_arrays.push(CheckedConstantArray(index, constant.ty.scalar(), take elements, span, array.static_storage))
