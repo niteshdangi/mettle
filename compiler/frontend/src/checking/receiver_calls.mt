@@ -998,6 +998,49 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 }
             }
         }
+        if (spelling == b"get" && arguments.children.begin == arguments.children.end ||
+            (spelling == b"set" || spelling == b"replace") && arguments.children.end - arguments.children.begin == 1u32),
+            let present(app) = context.declarations[product.module_index].products[product.index].application.as_view(),
+            !app.arguments.is_empty(),
+            let present(core_root) = context.libraries.get(b"core".to_vec()),
+            let present(cell_mod) = declared_module(context.sources, *core_root, b"cell".to_vec()),
+            app.origin.module_index == cell_mod.index,
+            context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"Cell" {
+            let elem_vt_opt: ValueType? = match app.arguments[0usize] {
+                TypeIdentity.Named(Pointee.Scalar(s)) => present(ValueType.Concrete(s)),
+                TypeIdentity.Named(Pointee.Product(p)) =>
+                    if spelling != b"get" || context.declarations[p.module_index].products[p.index].copyable {
+                        present(ValueType.Product(p))
+                    } else { none },
+                TypeIdentity.Named(Pointee.Enumeration(e)) =>
+                    if spelling != b"get" || context.declarations[e.module_index].enumerations[e.index].copyable {
+                        present(ValueType.Enumeration(e))
+                    } else { none },
+                TypeIdentity.Optional(p) =>
+                    present(ValueType.Optional(try copy_payload_from_pointee(p, callee.span))),
+                TypeIdentity.Pointer(acc, p) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, p))),
+                _ => none
+            }
+            if let present(elem_vt) = elem_vt_opt {
+                if let present(place) = placed.as_view() {
+                    try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared)
+                    body.exclusive_loans.release_to(mark)
+                } else {
+                    let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
+                }
+                if spelling == b"get" {
+                    body.record(id, Fact(present(elem_vt), present(Binding.Ext(15u8, 7u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+                    return ReceiverCall.Checked(present(elem_vt))
+                }
+                let val_arg = child(parsed, arguments, 0u32)
+                let av = try consuming_operand(context, mut body, val_arg, reachable, present(elem_vt))
+                try require_type(mut body, av, elem_vt, node(parsed, val_arg).span)
+                let flag = if spelling == b"set" { 8u8 } else { 9u8 }
+                let res = if spelling == b"set" { present(ValueType.Concrete(Scalar.Unit)) } else { present(elem_vt) }
+                body.record(id, Fact(res, present(Binding.Ext(15u8, flag, receiver_id, val_arg, NodeId(0u32))), none))
+                return ReceiverCall.Checked(res)
+            }
+        }
         if (spelling == b"borrow_mut" || spelling == b"borrow" || spelling == b"try_borrow_mut" || spelling == b"try_borrow" ||
             spelling == b"get_mut" || spelling == b"get_ref") &&
             arguments.children.begin == arguments.children.end,
