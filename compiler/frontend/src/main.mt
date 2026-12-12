@@ -664,7 +664,7 @@ fn library_root(read spelling: [u8]): LibraryRoot? {
 }
 
 copy type AliasId { module_index: usize; index: usize }
-copy enum AliasState { Unseen, Visiting, Resolved(Pointee) }
+copy enum AliasState { Unseen, Visiting, Resolved(Pointee), ResolvedBorrow(PointerAccess, Pointee) }
 copy type TypeAlias { declaration: NodeId; target: NodeId; visibility: ModuleVisibility; state: AliasState }
 
 copy enum NominalType { Product(ProductId), Enumeration(EnumId), Interface(interfaces.InterfaceId), Alias(AliasId), Text }

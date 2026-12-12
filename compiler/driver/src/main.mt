@@ -258,6 +258,18 @@ fn report_module_error(read loaded: PackageSources, index: usize, error: CheckEr
     let path = read loaded.paths[file]
     let origins = path.expansion.origins.as_slice()
     let original = if origins.is_empty() { source_file(loaded.sources, file).bytes.as_slice() } else { path.expansion.bytes.as_slice() }
+    if detail.is_empty() && error.message == "unresolved or inaccessible type" {
+        let unit_bytes = source_file(loaded.sources, index).bytes.as_slice()
+        let begin = error.span.begin as usize
+        let end = error.span.end as usize
+        if begin < end && end <= unit_bytes.len() {
+            var buf = b"unresolved or inaccessible type '".to_vec()
+            buf.extend_from_slice(read unit_bytes[begin..end])
+            buf.push(b'\'')
+            let formatted = String.from_utf8_lossy(buf.as_slice())
+            return try report_check_error(path.source.as_path(), original, error, origins, formatted.as_text())
+        }
+    }
     try report_check_error(path.source.as_path(), original, error, origins, detail)
 }
 

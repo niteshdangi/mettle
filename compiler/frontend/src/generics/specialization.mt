@@ -416,6 +416,12 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
             _ => { throw unsupported(inner.span) }
         }
     }
+    if annotation.kind.is(NodeKind.TypeGroup) {
+        return try generic_call_argument(context, node(parsed, child(parsed, annotation, 0u32)))
+    }
+    if annotation.kind.is(NodeKind.TypeSources) || annotation.kind.is(NodeKind.TypeBorrow) {
+        return GenericArgument.Pointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8))
+    }
     if annotation.kind.is(NodeKind.TypeName) {
         if annotation.children.end - annotation.children.begin == 1u32,
             let present(scalar) = primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]) {

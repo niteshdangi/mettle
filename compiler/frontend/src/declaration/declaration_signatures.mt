@@ -892,9 +892,32 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                     } else if view.kind.is(NodeKind.TypeName),
                         let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, view) {
                         present(DataType.NamedText(source))
+                    } else if view.kind.is(NodeKind.TypeName),
+                        let present(NominalType.Alias(id)) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, view),
+                        let AliasState.ResolvedBorrow(access, pt) = declarations[id.module_index].aliases[id.index].state {
+                        present(match pt {
+                            Pointee.Scalar(s) => if let PointerAccess.Mut = access { DataType.ScalarPlace(s) } else { DataType.ReadScalarPlace(s) },
+                            Pointee.Product(p) => if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) } else if let PointerAccess.Mut = access { DataType.ProductPlace(p) } else { DataType.ReadProductPlace(p) },
+                            Pointee.Enumeration(e) => if let PointerAccess.Mut = access { DataType.Enumeration(e) } else { DataType.ReadEnumPlace(e) },
+                            _ => DataType.ByteSlicePointer(access)
+                        })
                     } else if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, view) {
                         present(if has_byte_tail(layouts[id.module_index][id.index]) { DataType.ReadByteProduct(id) } else { DataType.ReadProductPlace(id) })
                     } else { present(DataType.ByteSlicePointer(PointerAccess.Read)) }
+                } else if let present(binder) = header.region_binder, let present(source) = region_source,
+                    annotation.kind.is(NodeKind.TypeSources) && annotation.children.end - annotation.children.begin == 2u32,
+                    node(parsed, child(parsed, annotation, 0u32)).kind.is(NodeKind.TypeName),
+                    (try name(bytes, parsed, node(parsed, child(parsed, annotation, 1u32)))).as_slice() ==
+                        (try name(bytes, parsed, node(parsed, binder))).as_slice(),
+                    let present(NominalType.Alias(id)) = try annotation_nominal(sources, declarations, module_mounts,
+                        libraries, module_index, node(parsed, child(parsed, annotation, 0u32))),
+                    let AliasState.ResolvedBorrow(access, pt) = declarations[id.module_index].aliases[id.index].state {
+                    present(match pt {
+                        Pointee.Scalar(s) => if let PointerAccess.Mut = access { DataType.ScalarPlace(s) } else { DataType.ReadScalarPlace(s) },
+                        Pointee.Product(p) => if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) } else if let PointerAccess.Mut = access { DataType.ProductPlace(p) } else { DataType.ReadProductPlace(p) },
+                        Pointee.Enumeration(e) => if let PointerAccess.Mut = access { DataType.Enumeration(e) } else { DataType.ReadEnumPlace(e) },
+                        _ => DataType.ByteSlicePointer(access)
+                    })
                 } else {
                     try region_product_type(sources, declarations, layouts, module_mounts, libraries, module_index,
                         annotation, header.region_binder, region_source)
