@@ -1060,7 +1060,7 @@ extend IntegerTypes {
             ValueType.ConstantArray(_) | ValueType.Array(_) => none,
             ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.BorrowedProducts(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => none,
             ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) => none,
-            ValueType.AtomicPlace(_) | ValueType.AtomicOrdering => none,
+            ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList => none,
             ValueType.Integer(index) => {
                 let root = self.root_of(index)
                 self.entries[root].scalar
@@ -1120,7 +1120,8 @@ extend IntegerTypes {
             (ValueType.DoublePointer(aa, _), ValueType.Pointer(b)) | (ValueType.Pointer(b), ValueType.DoublePointer(aa, _)) => (aa as u32) == (b.access as u32),
             (ValueType.AtomicPlace(a), ValueType.AtomicPlace(b)) => a.is(b),
             (ValueType.AtomicOrdering, ValueType.AtomicOrdering) => true,
-            (ValueType.AtomicPlace(_) | ValueType.AtomicOrdering, _) | (_, ValueType.AtomicPlace(_) | ValueType.AtomicOrdering) => false,
+            (ValueType.VaList, ValueType.VaList) => true,
+            (ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList, _) | (_, ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList) => false,
             (ValueType.ByteSlicePointer(a), ValueType.ByteSlicePointer(b)) => a as u32 == b as u32,
             (ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_), _) | (_, ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_)) => false,
             (ValueType.StaticBytes, _) | (_, ValueType.StaticBytes) => false,

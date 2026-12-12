@@ -302,10 +302,13 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
                     }
                     continue
                 }
+                if annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypeApply) {
+                    constants.push(Constant(index, initializer, ConstantType.StaticProduct, visibility, none, true, mutable_static))
+                    continue
+                }
                 if annotation.kind.is(NodeKind.TypeTuple) || annotation.kind.is(NodeKind.TypeOptional) ||
                     annotation.kind.is(NodeKind.TypeOutcome) || annotation.kind.is(NodeKind.TypePointer) ||
-                    annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypeBorrow) ||
-                    annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypeApply) {
+                    annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypeBorrow) {
                     constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none, true, mutable_static))
                     continue
                 }

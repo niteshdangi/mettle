@@ -165,6 +165,9 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
                 let Pointee.Product(owner) = thin.pointee else { throw unsupported(projection.span) }
                 owner
             },
+            present(ValueType.VaList) => {
+                throw CheckError(CheckPhase.Name, node(parsed, child(parsed, projection, 1u32)).span, "unknown field")
+            },
             _ => throw unsupported(projection.span)
         }
         let (index, value) = try product_field(context, owner, projection)

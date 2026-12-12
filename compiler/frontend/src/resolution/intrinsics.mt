@@ -666,9 +666,18 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
         let slice_id = child(parsed, arguments, 0u32)
         let slice_val = try expression(context, mut body, slice_id, reachable, true, false, none, false, false, true)
         if let present(actual) = slice_val {
+            if actual.is_byte_view() || (if let ValueType.ByteArray(_) = actual { true } else { false }) {
+                let origin = try byte_input_source(bytes, parsed, body, slice_id)
+                let res = present(ValueType.RawBytePointer(none, origin))
+                body.record(id, Fact(res, present(Binding.ByteFromRef(slice_id)), none))
+                return true
+            }
+            if let ValueType.MutableBytes(_) = actual {
+                let res = present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8))))
+                body.record(id, Fact(res, present(Binding.Ext(18u8, 0u8, slice_id, NodeId(0u32), NodeId(0u32))), none))
+                return true
+            }
             let pt = match actual {
-                ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.ByteArray(_) => present(Pointee.Scalar(Scalar.U8)),
-                ValueType.MutableBytes(_) => present(Pointee.Scalar(Scalar.U8)),
                 ValueType.TrackedSlice(SliceElement.Scalar(s), _) => present(Pointee.Scalar(s)),
                 ValueType.TrackedSlice(SliceElement.Product(p), _) => present(Pointee.Product(p)),
                 ValueType.TrackedSlice(SliceElement.Enumeration(e), _) => present(Pointee.Enumeration(e)),
@@ -676,8 +685,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 _ => none
             }
             if let present(pointee) = pt {
-                let acc = if let ValueType.MutableBytes(_) = actual { PointerAccess.Mut } else { PointerAccess.Read }
-                let res = present(ValueType.Pointer(mettle_types.ThinPointer(acc, pointee)))
+                let res = present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Read, pointee)))
                 body.record(id, Fact(res, present(Binding.Ext(18u8, 0u8, slice_id, NodeId(0u32), NodeId(0u32))), none))
                 return true
             }

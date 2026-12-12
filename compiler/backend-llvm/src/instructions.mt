@@ -12,25 +12,31 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
     let parameters = read function.parameters
     if k == 3u8 || k == 23u8 || k == 24u8 { return }
     if k == 50u8 {
-        let ptr = value_name(base, op.a)
-        append_format(mut out, f"  call void @llvm.va_start.p0(ptr {ptr})\n")
+        out.push_str("  call void @llvm.va_start.p0(ptr ")
+        append_value(mut out, value_at(block, block_id, base, op.a))
+        out.push_str(")\n")
         return
     }
     if k == 51u8 {
-        let ptr = value_name(base, op.a)
-        let ty = llvm_data_type(program, op.decode_type())
-        append_format(mut out, f"  %v{index} = va_arg ptr {ptr}, {ty}\n")
+        append_format(mut out, f"  %v{index} = va_arg ptr ")
+        append_value(mut out, value_at(block, block_id, base, op.a))
+        out.push_str(", ")
+        append_data_type(mut out, program, op.decode_type())
+        out.push('\n')
         return
     }
     if k == 52u8 {
-        let dst = value_name(base, op.a)
-        let src = value_name(base, op.b)
-        append_format(mut out, f"  call void @llvm.va_copy.p0(ptr {dst}, ptr {src})\n")
+        out.push_str("  call void @llvm.va_copy.p0(ptr ")
+        append_value(mut out, value_at(block, block_id, base, op.a))
+        out.push_str(", ptr ")
+        append_value(mut out, value_at(block, block_id, base, op.b))
+        out.push_str(")\n")
         return
     }
     if k == 53u8 {
-        let ptr = value_name(base, op.a)
-        append_format(mut out, f"  call void @llvm.va_end.p0(ptr {ptr})\n")
+        out.push_str("  call void @llvm.va_end.p0(ptr ")
+        append_value(mut out, value_at(block, block_id, base, op.a))
+        out.push_str(")\n")
         return
     }
     if k == 26u8 {

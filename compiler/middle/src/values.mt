@@ -2,7 +2,7 @@ import alloc.vec.{ List, with_capacity }
 import mettle_foundation.{ Diagnostics, Span }
 import mettle_frontend.{ Binding, BodyFacts, CheckedModule, IntegerMethod, SourceFile, SourceModule, source_file }
 import mettle_frontend as frontend
-import mettle_ir.{ Arithmetic, ArrayArgument, Bitwise, Comparison, Edge, ExtOp, FunctionId, Instruction, Operation, Terminator }
+import mettle_ir.{ Arithmetic, ArrayArgument, Bitwise, Comparison, Edge, ExtOp, FunctionId, Instruction, Operation, StaticId, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed, text_literal }
 import mettle_types.{ CopyPayload, DataType, FieldType, Pointee, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
 import super.{ Builder, LocalEvent, LoweringError, Value, Work, binary, callee_param_names, child, coerce_call_arg, emit_zero_value, lower_bytes_eq, operator, owns_value, unwrap_byte_list_chain, value_type }

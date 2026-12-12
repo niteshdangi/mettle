@@ -4926,11 +4926,13 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
         return
     }
     if k == 51u8 {
+        let present(res_ty) = value_type(fact) else { throw LoweringError.Inconsistent(span) }
         let cursor = try builder.pop_value(span)
         builder.emit_value(Operation.Ext(ExtOp.make(51u8, res_ty, cursor.slot)), res_ty, span)
         return
     }
     if k == 52u8 {
+        let present(res_ty) = value_type(fact) else { throw LoweringError.Inconsistent(span) }
         let src = try builder.pop_value(span)
         builder.emit_value(Operation.Ext(ExtOp.make(52u8, res_ty, src.slot, src.slot)), res_ty, span)
         return

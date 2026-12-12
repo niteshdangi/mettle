@@ -204,7 +204,13 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
     let mark = body.exclusive_loans.mark()
     var instance: FunctionId? = none
     var value_receiver = false
-    if callee.kind.is(NodeKind.Field) {
+    if callee.kind.is(NodeKind.Field) ||
+        (callee.kind.is(NodeKind.GenericApply) && path.kind.is(NodeKind.Field) &&
+         {
+             let mname = node(parsed, child(parsed, path, 1u32)).span
+             let msp = read bytes[mname.begin as usize..mname.end as usize]
+             msp == b"arg" || msp == b"next_arg" || msp == b"to_int_unchecked"
+         }) {
         match try check_receiver_call(context, mut body, item, id, callee, path, arguments, reachable,
             mark, capturing, byte_view, expected_value) {
             ReceiverCall.Checked(result) => { return result },
