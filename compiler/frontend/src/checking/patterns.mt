@@ -1125,7 +1125,7 @@ internal fn check_scalar_pattern<region r>(read context: Context<region r>, mut 
     if !pattern.kind.is(NodeKind.PatternLiteral) && !pattern.kind.is(NodeKind.Integer) &&
         !pattern.kind.is(NodeKind.Character) && !pattern.kind.is(NodeKind.Byte) &&
         !pattern.kind.is(NodeKind.Boolean) && !pattern.kind.is(NodeKind.Unary) {
-        throw unsupported(pattern.span)
+        throw CheckError(CheckPhase.Type, pattern.span, "incompatible aggregate shape")
     }
     let token = parsed.tokens[(pattern.tokens.end - 1u32) as usize]
     let spelling = read context.source.bytes.as_slice()[token.span.begin as usize..token.span.end as usize]

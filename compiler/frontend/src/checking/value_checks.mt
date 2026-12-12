@@ -4,7 +4,7 @@ import core.text.Text
 import mettle_foundation.{ Diagnostics, Span }
 import mettle_syntax.{ Kind, NodeId, NodeKind, SyntaxNode, byte_string_length, character_value }
 import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement, TypeIdentity }
-import super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, Constant, ConstantType, Context, Fact, FunctionId, GenericArgument, Literal, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType, atomic_path, byte_slice_annotation, check_slice_range, checked_place, child, const_array_count, constant_target, constructor_field, enumeration, expression, field_value_base, finish_expression, floating_literal, function_target, generic_call_argument, generic_type_argument, has_generic_extension_member, integer, module_target, name, node, operator_span, owned_product_field_place, place_is_borrowed, place_key, primitive_scalar, product_field, require_borrow_field, require_type, scalar_array_annotation, scalar_type, signature_type, source_file, substitute, take_owned_place, thin_pointer_access, ungroup, unsupported }
+import super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, Constant, ConstantType, Context, Fact, FunctionId, GenericArgument, Literal, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType, atomic_path, byte_slice_annotation, check_slice_range, checked_place, child, const_array_count, constant_target, constructor_field, enumeration, expression, field_value_base, finish_expression, floating_literal, function_target, generic_call_argument, generic_type_argument, has_generic_extension_member, integer, module_target, name, node, operator_span, owned_product_field_place, place_is_borrowed, place_key, primitive_scalar, product_field, product_pointee, require_borrow_field, require_type, scalar_array_annotation, scalar_type, signature_type, source_file, substitute, take_owned_place, thin_pointer_access, ungroup, unsupported }
 import super.patterns.{ enum_owner, enum_type }
 import super.loans.LoanMode
 import super.places.{ indexed_loan_base, loan_place }
@@ -124,7 +124,13 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                 let operand = parsed.children[position as usize]
                 let value = try expression(context, mut body, operand, reachable && completes, false, false, element)
                 completes = completes && value.is_present()
-                if let present(ty) = element { try require_type(mut body, value, ty, node(parsed, operand).span) }
+                if let present(ty) = element {
+                    if let ValueType.Optional(cp) = ty, let present(av) = value, av.optional().is_none() {
+                        try require_type(mut body, value, ValueType.from_data(cp.value_type()), node(parsed, operand).span)
+                    } else {
+                        try require_type(mut body, value, ty, node(parsed, operand).span)
+                    }
+                }
                 else if value.is_present() { element = value }
             }
             if !completes { none } else {
@@ -164,46 +170,113 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
         NodeKind.Cast => {
             let operand = child(parsed, item, 0u32)
             let annotation = node(parsed, child(parsed, item, 1u32))
-            if annotation.kind.is(NodeKind.TypePointer) &&
-                byte_slice_annotation(bytes, parsed, node(parsed, child(parsed, annotation, 0u32)))
-            {
+            if annotation.kind.is(NodeKind.TypePointer) {
+                let pointee_node = node(parsed, child(parsed, annotation, 0u32))
+                if byte_slice_annotation(bytes, parsed, pointee_node) {
+                    if body.required_constant { throw unsupported(item.span) }
+                    let access = try thin_pointer_access(bytes, parsed, annotation)
+                    let outer = node(parsed, ungroup(parsed, operand))
+                    let exclusive = if outer.kind.is(NodeKind.Unary) {
+                        let op = try operator_span(parsed, outer)
+                        read bytes[op.begin as usize..op.end as usize] == b"mut"
+                    } else { false }
+                    let input = if exclusive { child(parsed, outer, 0u32) } else { operand }
+                    let source = try expression(context, mut body, input, reachable, false, false, none, false, false, exclusive)
+                    if let present(actual) = source {
+                        let allowed = match actual {
+                            ValueType.MutableBytes(_) => exclusive,
+                            _ => !exclusive && access as u32 == PointerAccess.Read as u32 && actual.is_byte_view()
+                        }
+                        if !allowed { throw unsupported(item.span) }
+                        let result = present(ValueType.ByteSlicePointer(access))
+                        body.record(id, Fact(result, present(Binding.ByteSliceToRaw(input, access)), none))
+                        return result
+                    }
+                    body.record(id, Fact(none, none, none))
+                    return none
+                }
                 if body.required_constant { throw unsupported(item.span) }
                 let access = try thin_pointer_access(bytes, parsed, annotation)
+                let pointee = if let success(sc) = capture scalar_type(bytes, pointee_node) {
+                    Pointee.Scalar(sc)
+                } else {
+                    try product_pointee(context.sources, context.declarations, context.mounts,
+                        context.libraries, context.owner.module_index, none, pointee_node)
+                }
                 let outer = node(parsed, ungroup(parsed, operand))
-                let exclusive = if outer.kind.is(NodeKind.Unary) {
+                let (borrow_op, is_mut) = if outer.kind.is(NodeKind.Unary) {
                     let op = try operator_span(parsed, outer)
-                    read bytes[op.begin as usize..op.end as usize] == b"mut"
-                } else { false }
-                let input = if exclusive { child(parsed, outer, 0u32) } else { operand }
-                let source = try expression(context, mut body, input, reachable, false, false, none, false, false, exclusive)
-                if let present(actual) = source {
-                    let allowed = match actual {
-                        ValueType.MutableBytes(_) => exclusive,
-                        _ => !exclusive && access as u32 == PointerAccess.Read as u32 && actual.is_byte_view()
+                    let sp = read bytes[op.begin as usize..op.end as usize]
+                    if sp == b"mut" { (true, true) }
+                    else if sp == b"read" { (true, false) }
+                    else { (false, false) }
+                } else { (false, false) }
+                if borrow_op {
+                    let inner = child(parsed, outer, 0u32)
+                    if let present(place) = try checked_place(context, mut body, inner) {
+                        if is_mut {
+                            if place.read_only {
+                                throw CheckError(CheckPhase.Ownership, node(parsed, inner).span, "cannot write through a read parameter")
+                            }
+                            if !place.target.writable {
+                                throw CheckError(CheckPhase.Ownership, node(parsed, inner).span, "cannot borrow immutable binding as mut")
+                            }
+                        }
+                        if let Binding.Local(idx) = place.target.binding {
+                            let _ = body.addressed_locals.insert(idx)
+                        }
                     }
-                    if !allowed { throw unsupported(item.span) }
-                    let result = present(ValueType.ByteSlicePointer(access))
-                    body.record(id, Fact(result, present(Binding.ByteSliceToRaw(input, access)), none))
+                    let source = try expression(context, mut body, inner, reachable, false, false, none, false, false, true)
+                    if source.is_none() {
+                        body.record(id, Fact(none, none, none))
+                        return none
+                    }
+                    let result = present(ValueType.Pointer(mettle_types.ThinPointer(access, pointee)))
+                    body.record(id, Fact(result, present(Binding.Ext(18u8, if is_mut { 1u8 } else { 0u8 }, inner, NodeId(0u32), NodeId(0u32))), none))
                     return result
                 }
-                body.record(id, Fact(none, none, none))
-                return none
+                let source = try expression(context, mut body, operand, reachable)
+                let present(actual) = source else {
+                    body.record(id, Fact(none, none, none))
+                    return none
+                }
+                let result = present(ValueType.Pointer(mettle_types.ThinPointer(access, pointee)))
+                match actual {
+                    ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.RawBytePointer(_, _) => {
+                        body.record(id, Fact(result, present(Binding.Ext(3u8, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
+                        return result
+                    },
+                    _ => {
+                        if !actual.is_non_scalar() {
+                            try require_type(mut body, source, ValueType.Concrete(Scalar.Usize), node(parsed, operand).span)
+                            body.record(id, Fact(result, present(Binding.Ext(0u8, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
+                            return result
+                        }
+                        throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion")
+                    }
+                }
+            }
+            if annotation.kind.is(NodeKind.TypeApply) || annotation.kind.is(NodeKind.TypeTuple) ||
+                annotation.kind.is(NodeKind.TypeOptional) || annotation.kind.is(NodeKind.TypeArray) {
+                throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion")
             }
             let source = try expression(context, mut body, operand, reachable)
             let target = try context.declarations[context.owner.module_index].interfaces.scalar_annotation(
                 bytes, parsed, annotation)
-            if target.integer_width() == 0u32 && !target.is(Scalar.Char) && !target.is_float() { throw unsupported(item.span) }
+            if target.integer_width() == 0u32 && !target.is(Scalar.Char) && !target.is_float() && !target.is(Scalar.Bool) {
+                throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion")
+            }
             if let present(ValueType.Enumeration(enum_id)) = source {
                 let item_enum = read context.declarations[enum_id.module_index].enumerations[enum_id.index]
                 if item_enum.has_payloads || target.integer_width() == 0u32 { throw unsupported(item.span) }
                 binding = present(Binding.EnumCast(enum_id))
                 present(ValueType.Concrete(target))
             } else if let present(value) = source {
-                if value.is_non_scalar() { throw unsupported(item.span) }
+                if value.is_non_scalar() { throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion") }
                 let scalar = body.integers.known(value).or(Scalar.I32)
                 if !scalar.casts_to(target) {
                     if target.is(Scalar.Char) { throw CheckError(CheckPhase.Type, item.span, "only u8 can be cast to char") }
-                    throw unsupported(item.span)
+                    throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion")
                 }
                 present(ValueType.Concrete(target))
             } else { none }
@@ -783,16 +856,25 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                             let present(NominalType.Product(os_id)) = imp.nominal { present(ValueType.ReadProduct(os_id)) }
                         else { throw unsupported(item.span) }
                     } else {
+                        if !scalar_index {
+                            throw CheckError(CheckPhase.Type, item.span, "range indexing requires an array, slice or a type implementing core.ops.IndexRange")
+                        }
                         if value.is_text() && scalar_index {
                             throw CheckError(CheckPhase.Type, subscript_node.span, "Text cannot be indexed by an integer")
                         }
                         throw unsupported(item.span)
                     }
                 } else {
-                    if value.is_text() && scalar_index {
-                        throw CheckError(CheckPhase.Type, subscript_node.span, "Text cannot be indexed by an integer")
+                    if value.is_text() {
+                        if scalar_index {
+                            throw CheckError(CheckPhase.Type, subscript_node.span, "Text cannot be indexed by an integer")
+                        }
+                        present(ValueType.BorrowedText)
+                    } else if !scalar_index {
+                        throw CheckError(CheckPhase.Type, item.span, "range indexing requires an array, slice or a type implementing core.ops.IndexRange")
+                    } else {
+                        throw unsupported(item.span)
                     }
-                    throw unsupported(item.span)
                 }
             }
         } else { none }
@@ -917,6 +999,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                 let (product, borrowed) = match actual {
                     ValueType.Product(product) => (product, false),
                     ValueType.RegionProduct(product, _) => (product, false),
+                    ValueType.MutReceiverResult(product) => (product, false),
                     ValueType.ReadProduct(product) => (product, true),
                     ValueType.ReadByteProduct(product) => (product, false),
                     ValueType.Pointer(thin) => {
@@ -1085,6 +1168,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             } else if let ConstantType.StaticOptionalCell(_, _) = constant.ty {
                 throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of static storage")
             } else if let ConstantType.StaticProduct = constant.ty {
+                if !projecting { throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of static storage") }
                 throw unsupported(item.span)
             } else if let ConstantType.Deferred(_) = constant.ty {
                 let deferred_vt = try deferred_constant_type(context, constant, item.span)
@@ -1148,9 +1232,29 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             }
             let target = FunctionId(declaration.module_index, index)
             let signature = read context.declarations[target.module_index].functions[target.index]
-            if signature.unsafe_call || signature.track_caller || signature.is_c_import() ||
-                signature.defaults.is_present() { throw unsupported(item.span) }
+            if !signature.format_parameters.is_empty() {
+                throw CheckError(CheckPhase.Type, item.span, "a function with a 'format' parameter cannot be used as a value")
+            }
             let expected = read context.declarations[0usize].callables[contract]
+            if signature.unsafe_call && !expected.unsafe_call {
+                throw CheckError(CheckPhase.Type, item.span, "expected fn, found unsafe fn")
+            }
+            let fsrc = source_file(context.sources, declaration.module_index)
+            let fdecl = node(fsrc.syntax, context.declarations[declaration.module_index].function_headers[declaration.index].declaration)
+            var fi = 0u32
+            let fc = fdecl.children.end - fdecl.children.begin
+            while fi < fc {
+                let fattr = node(fsrc.syntax, child(fsrc.syntax, fdecl, fi))
+                if !fattr.kind.is(NodeKind.Attribute) { break }
+                let fid = node(fsrc.syntax, child(fsrc.syntax, fattr, 0u32))
+                let fsp = try name(fsrc.bytes.as_slice(), fsrc.syntax, fid)
+                if fsp.as_slice() == b"target_feature" {
+                    throw CheckError(CheckPhase.Type, item.span, "expected unsafe fn without target_feature, found unsafe fn")
+                }
+                fi += 1u32
+            }
+            if signature.track_caller || signature.is_c_import() ||
+                signature.defaults.is_present() { throw unsupported(item.span) }
             let effect_matches = match (signature.error, expected.error) {
                 (none, none) => true,
                 (present(actual), present(error)) => actual.is(error.value_type()),
@@ -1180,6 +1284,11 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
         } else if body.required_constant && context.declarations[scope].names.contains_key(identifier) {
             throw CheckError(CheckPhase.Feature, item.span, "unsupported expression in native required constant")
         } else if context.declarations[scope].names.contains_key(identifier) {
+            if let success(declaration) = capture function_target(context, scope, identifier, item.span),
+                let present(index) = context.declarations[declaration.module_index].definition_ids[declaration.index],
+                !context.declarations[declaration.module_index].functions[index].format_parameters.is_empty() {
+                throw CheckError(CheckPhase.Type, item.span, "a function with a 'format' parameter cannot be used as a value")
+            }
             throw unsupported(item.span)
         } else {
             throw CheckError(CheckPhase.Name, item.span, "unresolved value")

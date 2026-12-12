@@ -568,7 +568,59 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         let DataType.Optional(CopyPayload.Scalar(dst_sc)) = res_ty else { throw InvalidIr(Violation.Operand, span) }
         if ext.a >= values.len() || dst_sc.integer_width() == 0u32 { throw InvalidIr(Violation.Operand, span) }
         let present(src_sc) = values[ext.a].scalar() else { throw InvalidIr(Violation.Operand, span) }
-        if src_sc.integer_width() == 0u32 { throw InvalidIr(Violation.Operand, span) }
+        if src_sc.integer_width() == 0u32 && !src_sc.is_float() { throw InvalidIr(Violation.Operand, span) }
+        return res_ty
+    }
+    if k == 43u8 {
+        let res_ty = ext.decode_type()
+        let DataType.Scalar(sc) = res_ty else { throw InvalidIr(Violation.Operand, span) }
+        if !sc.is_float() || ext.a >= values.len() || ext.b >= values.len() || ext.c >= values.len() {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        if !values[ext.a].is_scalar(sc) || !values[ext.b].is_scalar(sc) || !values[ext.c].is_scalar(sc) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        return res_ty
+    }
+    if k == 44u8 {
+        let res_ty = ext.decode_type()
+        if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        let DataType.Scalar(sc) = values[ext.a] else { throw InvalidIr(Violation.Operand, span) }
+        if !sc.is_float() { throw InvalidIr(Violation.Operand, span) }
+        if ext.flags <= 6u8 {
+            if !res_ty.is_scalar(Scalar.Bool) { throw InvalidIr(Violation.Operand, span) }
+            return res_ty
+        }
+        if !res_ty.is_scalar(sc) { throw InvalidIr(Violation.Operand, span) }
+        if ext.flags <= 40u8 { return res_ty }
+        if ext.flags <= 50u8 {
+            if ext.b >= values.len() || !values[ext.b].is_scalar(sc) { throw InvalidIr(Violation.Operand, span) }
+            return res_ty
+        }
+        if ext.flags == 51u8 {
+            if ext.b >= values.len() || !values[ext.b].is_scalar(Scalar.I32) { throw InvalidIr(Violation.Operand, span) }
+            return res_ty
+        }
+        if ext.flags == 52u8 {
+            if ext.b >= values.len() || ext.c >= values.len() || !values[ext.b].is_scalar(sc) || !values[ext.c].is_scalar(sc) {
+                throw InvalidIr(Violation.Operand, span)
+            }
+            return res_ty
+        }
+        throw InvalidIr(Violation.Operand, span)
+    }
+    if k == 45u8 {
+        let res_ty = ext.decode_type()
+        let DataType.Scalar(sc) = res_ty else { throw InvalidIr(Violation.Operand, span) }
+        let width = if sc.is_float() { sc.float_width() } else { sc.integer_width() }
+        if width == 0u32 || ext.flags > 1u8 || ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        let arr = match values[ext.a] {
+            DataType.Array(a) | DataType.ArrayPlace(a) | DataType.ReadArrayPlace(a) => a,
+            _ => { throw InvalidIr(Violation.Operand, span) }
+        }
+        if !arr.element.is(Scalar.U8) || arr.count != (width / 8u32) as usize {
+            throw InvalidIr(Violation.Operand, span)
+        }
         return res_ty
     }
     if k == 1u8 {
@@ -604,7 +656,7 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         return result
     }
     if k == 6u8 {
-        if ext.a >= values.len() || ext.b >= values.len() ||
+        if ext.flags > 1u8 || ext.a >= values.len() || ext.b >= values.len() ||
             !(is_pointer_like(program, values[ext.a]) || is_enum_place_value(values[ext.a])) {
             throw InvalidIr(Violation.Operand, span)
         }

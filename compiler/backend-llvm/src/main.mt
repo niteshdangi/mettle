@@ -776,7 +776,7 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                 } else if ext.kind == 4u8 {
                     if ext.a >= slot { core.panic.panic("non-decreasing Ext(4) base in slot_data_type") }
                     slot = ext.a
-                } else if ext.kind == 5u8 || ext.kind == 8u8 || ext.kind == 0u8 || ext.kind == 25u8 {
+                } else if ext.kind == 5u8 || ext.kind == 8u8 || ext.kind == 0u8 || ext.kind == 25u8 || ext.kind == 42u8 || ext.kind == 43u8 || ext.kind == 44u8 || ext.kind == 45u8 {
                     return ext.decode_type()
                 } else if ext.kind == 1u8 {
                     return DataType.Scalar(Scalar.Usize)
@@ -785,6 +785,7 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                 } else if ext.kind == 6u8 || ext.kind == 7u8 || ext.kind == 17u8 || ext.kind == 19u8 || ext.kind == 24u8 {
                     return DataType.Scalar(Scalar.Unit)
                 } else if ext.kind >= 9u8 && ext.kind <= 11u8 {
+                    if ext.flags == 1u8 { return ext.decode_type() }
                     return DataType.Optional(mettle_types.CopyPayload.Scalar(ext.scalar))
                 } else if (ext.kind >= 12u8 && ext.kind <= 14u8) || ext.kind == 16u8 || ext.kind == 22u8 {
                     return DataType.Scalar(ext.scalar)
@@ -1394,6 +1395,115 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                             let (err_t, err_a, err_b) = outcome.err.identity_key()
                             if outcome_drop_keys.insert((ok_t, ok_a, ok_b, err_t, err_a, err_b)) {
                                 outcome_drops.push(outcome)
+                            }
+                        }
+                    } else if ext.kind == 42u8 {
+                        if let DataType.Scalar(src_sc) = slot_data_type(program, function, block, ext.a),
+                            src_sc.is_float(),
+                            let DataType.Optional(mettle_types.CopyPayload.Scalar(dst_sc)) = ext.decode_type() {
+                            let from = llvm_type(src_sc)
+                            let src = llvm_float_name(src_sc)
+                            let trunc_key = if src_sc.is(Scalar.F32) { 30001u32 } else { 30002u32 }
+                            if rotate_widths.insert(trunc_key) {
+                                append_format(mut out, f"declare {from} @llvm.trunc.{src}({from})\n")
+                            }
+                            let key = (src_sc as u32, dst_sc.integer_width() * 2u32 + (dst_sc.is_signed() as u32))
+                            if float_casts.insert(key) {
+                                let to = llvm_type(dst_sc)
+                                let kind = if dst_sc.is_signed() { "si" } else { "ui" }
+                                append_format(mut out, f"declare {to} @llvm.fpto{kind}.sat.{to}.{src}({from})\n")
+                            }
+                        }
+                    } else if ext.kind == 43u8 {
+                        let key = if ext.scalar.is(Scalar.F32) { 30003u32 } else { 30004u32 }
+                        if rotate_widths.insert(key) {
+                            let ty = llvm_type(ext.scalar)
+                            let name = llvm_float_name(ext.scalar)
+                            append_format(mut out, f"declare {ty} @llvm.fma.{name}({ty}, {ty}, {ty})\n")
+                        }
+                    } else if ext.kind == 44u8 {
+                        if let DataType.Scalar(sc) = slot_data_type(program, function, block, ext.a), sc.is_float() {
+                            let is_f32 = sc.is(Scalar.F32)
+                            let ty = llvm_type(sc)
+                            let fname = llvm_float_name(sc)
+                            let sfx = if is_f32 { "f" } else { "" }
+                            let fbit: u32 = if is_f32 { 0u32 } else { 1u32 }
+                            let f = ext.flags
+                            if f == 11u8 || f == 34u8 || f == 48u8 {
+                                let tkey = if is_f32 { 30001u32 } else { 30002u32 }
+                                if rotate_widths.insert(tkey) {
+                                    append_format(mut out, f"declare {ty} @llvm.trunc.{fname}({ty})\n")
+                                }
+                            } else if f == 7u8 || f == 49u8 || (f == 50u8 && !is_f32) {
+                                if rotate_widths.insert(40000u32 + fbit) {
+                                    append_format(mut out, f"declare {ty} @llvm.fabs.{fname}({ty})\n")
+                                }
+                            } else if f == 36u8 || f == 41u8 {
+                                if rotate_widths.insert(40082u32 + fbit) {
+                                    append_format(mut out, f"declare {ty} @llvm.copysign.{fname}({ty}, {ty})\n")
+                                }
+                            } else if f == 18u8 || f == 43u8 {
+                                if rotate_widths.insert(40020u32 + fbit) {
+                                    append_format(mut out, f"declare {ty} @llvm.log.{fname}({ty})\n")
+                                }
+                            } else if f >= 8u8 && f <= 20u8 {
+                                let (id, iname) = match f {
+                                    8u8 => (1u32, "sqrt"),
+                                    9u8 => (2u32, "floor"),
+                                    10u8 => (3u32, "ceil"),
+                                    12u8 => (4u32, "round"),
+                                    13u8 => (5u32, "roundeven"),
+                                    14u8 => (6u32, "sin"),
+                                    15u8 => (7u32, "cos"),
+                                    16u8 => (8u32, "exp"),
+                                    17u8 => (9u32, "exp2"),
+                                    19u8 => (11u32, "log2"),
+                                    _ => (12u32, "log10")
+                                }
+                                if rotate_widths.insert(40000u32 + id * 2u32 + fbit) {
+                                    append_format(mut out, f"declare {ty} @llvm.{iname}.{fname}({ty})\n")
+                                }
+                            } else if f >= 21u8 && f <= 33u8 {
+                                let cname = match f {
+                                    21u8 => "tan",
+                                    22u8 => "asin",
+                                    23u8 => "acos",
+                                    24u8 => "atan",
+                                    25u8 => "sinh",
+                                    26u8 => "cosh",
+                                    27u8 => "tanh",
+                                    28u8 => "asinh",
+                                    29u8 => "acosh",
+                                    30u8 => "atanh",
+                                    31u8 => "expm1",
+                                    32u8 => "log1p",
+                                    _ => "cbrt"
+                                }
+                                if rotate_widths.insert(40000u32 + (f as u32) * 2u32 + fbit) {
+                                    append_format(mut out, f"declare {ty} @{cname}{sfx}({ty})\n")
+                                }
+                            } else if f == 42u8 || f == 46u8 || f == 47u8 {
+                                let iname = if f == 42u8 { "pow" } else if f == 46u8 { "minnum" } else { "maxnum" }
+                                if rotate_widths.insert(40000u32 + (f as u32) * 2u32 + fbit) {
+                                    append_format(mut out, f"declare {ty} @llvm.{iname}.{fname}({ty}, {ty})\n")
+                                }
+                            } else if f == 44u8 || f == 45u8 {
+                                let cname = if f == 44u8 { "atan2" } else { "hypot" }
+                                if rotate_widths.insert(40000u32 + (f as u32) * 2u32 + fbit) {
+                                    append_format(mut out, f"declare {ty} @{cname}{sfx}({ty}, {ty})\n")
+                                }
+                            } else if f == 51u8 {
+                                if rotate_widths.insert(40102u32 + fbit) {
+                                    append_format(mut out, f"declare {ty} @llvm.powi.{fname}.i32({ty}, i32)\n")
+                                }
+                            }
+                        }
+                    } else if ext.kind == 45u8 {
+                        if ext.flags == 0u8, let DataType.Scalar(sc) = ext.decode_type() {
+                            let width = if sc.is_float() { sc.float_width() } else { sc.integer_width() }
+                            if width > 8u32 && rotate_widths.insert(4000u32 + width) {
+                                let ity = if width == 16u32 { "i16" } else if width == 32u32 { "i32" } else if width == 64u32 { "i64" } else { "i128" }
+                                append_format(mut out, f"declare {ity} @llvm.bswap.{ity}({ity})\n")
                             }
                         }
                     }

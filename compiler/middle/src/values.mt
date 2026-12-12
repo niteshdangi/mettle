@@ -155,7 +155,13 @@ pub parent fn lower_aggregate_work(mut builder: Builder, task: Work, read source
             } else if let present(vty) = value_type(fact), let present((se, _)) = vty.slice() {
                 if item.kind.is(NodeKind.Repeat) {
                     let raw_elem = try builder.pop_value(item.span)
-                    let elem_v = if raw_elem.root.is_present() { try builder.take_value(raw_elem, item.span) } else { raw_elem }
+                    var elem_v = if raw_elem.root.is_present() { try builder.take_value(raw_elem, item.span) } else { raw_elem }
+                    if let SliceElement.Optional(cp) = se {
+                        if let DataType.Optional(_) = elem_v.value_type {} else {
+                            builder.emit_value(Operation.ConstructOptional(cp, present(elem_v.slot)), DataType.Optional(cp), item.span)
+                            elem_v = try builder.pop_value(item.span)
+                        }
+                    }
                     var repeat_count = 0usize
                     if item.children.end - item.children.begin >= 2u32 {
                         let cnt_id = child(parsed, item, 1usize)
@@ -179,13 +185,20 @@ pub parent fn lower_aggregate_work(mut builder: Builder, task: Work, read source
                     var moved_slots = List<usize>()
                     for _ in 0usize..count {
                         let raw_el = try builder.pop_value(item.span)
-                        let el_slot = if raw_el.root.is_present() {
+                        var el_slot = if raw_el.root.is_present() {
                             let t = try builder.take_value(raw_el, item.span)
                             let ts1 = t.slot
                             let ts2 = ts1
                             moved_slots.push(ts1)
                             ts2
                         } else { raw_el.slot }
+                        if let SliceElement.Optional(cp) = se {
+                            if let DataType.Optional(_) = raw_el.value_type {} else {
+                                builder.emit_value(Operation.ConstructOptional(cp, present(el_slot)), DataType.Optional(cp), item.span)
+                                let opt_v = try builder.pop_value(item.span)
+                                el_slot = opt_v.slot
+                            }
+                        }
                         elements.push(el_slot)
                     }
                     elements.reverse()

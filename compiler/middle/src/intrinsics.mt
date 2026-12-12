@@ -82,13 +82,11 @@ pub parent fn schedule_ptr_intrinsic(mut builder: Builder, read parsed: Parsed, 
             builder.work.push(Work.PtrIntrinsic(id))
             return true
         },
-        Binding.ScalarMethod(op, recv, arg0, arg1) => {
+        Binding.ScalarMethod(_, recv, arg0, arg1) => {
             builder.work.push(Work.PtrIntrinsic(id))
-            if op <= 50u8 {
-                if op == 50u8 { builder.work.push(Work.Evaluate(arg1)) }
-                if op >= 22u8 { builder.work.push(Work.Evaluate(arg0)) }
-                builder.work.push(Work.Evaluate(recv))
-            }
+            if arg1.index != 0u32 { builder.work.push(Work.Evaluate(arg1)) }
+            if arg0.index != 0u32 { builder.work.push(Work.Evaluate(arg0)) }
+            builder.work.push(Work.Evaluate(recv))
             return true
         },
         Binding.TextSplit(kind, recv, arg) => {
@@ -201,13 +199,13 @@ pub parent fn schedule_ptr_intrinsic(mut builder: Builder, read parsed: Parsed, 
         builder.work.push(Work.Evaluate(a))
         return true
     }
-    if k == 7u8 {
+    if k == 7u8 || k == 43u8 || (k == 44u8 && c.index != 0u32) {
         builder.work.push(Work.Evaluate(c))
         builder.work.push(Work.Evaluate(b))
         builder.work.push(Work.Evaluate(a))
     } else if k == 33u8 && flags == 2u8 {
         builder.work.push(Work.Evaluate(b))
-    } else if k == 4u8 || k == 6u8 || k == 8u8 || (k >= 9u8 && k <= 14u8) || k == 16u8 || k == 23u8 || k == 24u8 || k == 30u8 || k == 33u8 || k == 34u8 || k == 37u8 || k == 38u8 || k == 40u8 {
+    } else if k == 4u8 || k == 6u8 || k == 8u8 || (k >= 9u8 && k <= 14u8) || k == 16u8 || k == 23u8 || k == 24u8 || k == 30u8 || k == 33u8 || k == 34u8 || k == 37u8 || k == 38u8 || k == 40u8 || (k == 44u8 && b.index != 0u32) {
         builder.work.push(Work.Evaluate(b))
         builder.work.push(Work.Evaluate(a))
     } else {
@@ -1042,11 +1040,12 @@ fn emit_ilog_base(mut builder: Builder, sc: Scalar, x: Value, base_v: Value, che
     builder.emit(Operation.Compare(Comparison.GreaterEqual, sc, c_x.slot, c_b.slot), Scalar.Bool, at)
     let keep_going = try builder.pop_value(at)
     let step_blk = builder.continuation(none, at)
-    let fin_blk = builder.continuation(none, at)
     let go_step = builder.edge(step_blk)
     builder.values.truncate(base_vals)
     builder.values.push(c_cnt)
+    let fin_blk = builder.continuation(none, at)
     let go_fin = builder.edge(fin_blk)
+    builder.values.truncate(base_vals)
     builder.close(Terminator.Branch(keep_going.slot, take go_step, take go_fin))
     builder.enter(step_blk)
     let s_x = builder.values[base_vals]
@@ -1088,16 +1087,21 @@ fn emit_pow(mut builder: Builder, sc: Scalar, base_in: Value, exp_in: Value, mod
     let acc0 = try builder.pop_value(at)
     let base_vals = builder.values.len()
     let done = builder.continuation(present(res_ty), at)
-    let hit_blk = builder.continuation(none, at)
+    let hit_blk = builder.continuation(present(DataType.Scalar(sc)), at)
+    let base_in_slot = base_in.slot
+    let exp_u32_slot = exp_u32.slot
+    if mode == 2u8 {
+        builder.values.push(Value(base_in_slot, DataType.Scalar(sc), none))
+        builder.values.push(Value(exp_u32_slot, DataType.Scalar(Scalar.U32), none))
+    }
     let ovf_blk = builder.continuation(none, at)
-    let base_in2 = base_in
-    let exp_u32_2 = exp_u32
+    builder.values.truncate(base_vals)
     builder.values.push(acc0)
     builder.values.push(base_in)
     builder.values.push(exp_u32)
     if mode == 2u8 {
-        builder.values.push(base_in2)
-        builder.values.push(exp_u32_2)
+        builder.values.push(Value(base_in_slot, DataType.Scalar(sc), none))
+        builder.values.push(Value(exp_u32_slot, DataType.Scalar(Scalar.U32), none))
     }
     let hdr = builder.continuation(none, at)
     let go_hdr = builder.edge(hdr)
@@ -1319,29 +1323,32 @@ fn emit_div_or_rem(mut builder: Builder, sc: Scalar, recv: Value, arg0: Value, i
         let j_dz = builder.edge(done)
         builder.close(Terminator.Jump(take j_dz))
     } else {
-        builder.emit_value(Operation.StaticView(b"attempt to divide by zero".to_vec(), true), DataType.StaticText, at)
-        let msg = try builder.pop_value(at)
-        builder.close(Terminator.Panic(msg.slot))
+        try emit_arithmetic_trap(mut builder, at)
     }
 
     builder.enter(non_zero_blk)
     let nz_arg = try builder.pop_value(at)
     let nz_recv = try builder.pop_value(at)
+    let nz_recv_slot = nz_recv.slot
+    let nz_arg_slot = nz_arg.slot
+    builder.values.push(Value(nz_recv_slot, DataType.Scalar(sc), none))
+    builder.values.push(Value(nz_arg_slot, DataType.Scalar(sc), none))
     let compute_blk = builder.continuation(none, at)
+    builder.values.truncate(base_vals)
     if signed {
         builder.emit(Operation.Integer(sc, scalar_min_bits(sc)), sc, at)
         let min_v = try builder.pop_value(at)
         builder.emit(Operation.Integer(sc, sc.integer_mask()), sc, at)
         let neg_one = try builder.pop_value(at)
-        builder.emit(Operation.Compare(Comparison.Equal, sc, nz_recv.slot, min_v.slot), Scalar.Bool, at)
+        builder.emit(Operation.Compare(Comparison.Equal, sc, nz_recv_slot, min_v.slot), Scalar.Bool, at)
         let eq_min = try builder.pop_value(at)
-        builder.emit(Operation.Compare(Comparison.Equal, sc, nz_arg.slot, neg_one.slot), Scalar.Bool, at)
+        builder.emit(Operation.Compare(Comparison.Equal, sc, nz_arg_slot, neg_one.slot), Scalar.Bool, at)
         let eq_neg1 = try builder.pop_value(at)
         builder.emit(Operation.Bitwise(Bitwise.And, Scalar.Bool, eq_min.slot, eq_neg1.slot), Scalar.Bool, at)
         let is_min_neg1 = try builder.pop_value(at)
         let min_neg1_blk = builder.continuation(none, at)
-        builder.values.push(nz_recv)
-        builder.values.push(nz_arg)
+        builder.values.push(Value(nz_recv_slot, DataType.Scalar(sc), none))
+        builder.values.push(Value(nz_arg_slot, DataType.Scalar(sc), none))
         let go_cmp = builder.edge(compute_blk)
         builder.values.truncate(base_vals)
         let go_ovf = builder.edge(min_neg1_blk)
@@ -1353,9 +1360,7 @@ fn emit_div_or_rem(mut builder: Builder, sc: Scalar, recv: Value, arg0: Value, i
             let j_o = builder.edge(done)
             builder.close(Terminator.Jump(take j_o))
         } else if mode == 3u8 {
-            builder.emit_value(Operation.StaticView(b"attempt to divide with overflow".to_vec(), true), DataType.StaticText, at)
-            let msg = try builder.pop_value(at)
-            builder.close(Terminator.Panic(msg.slot))
+            try emit_arithmetic_trap(mut builder, at)
         } else {
             let bits = if is_rem { 0u128 } else if mode == 1u8 { scalar_max_bits(sc) } else { scalar_min_bits(sc) }
             builder.emit(Operation.Integer(sc, bits), sc, at)
@@ -1363,8 +1368,8 @@ fn emit_div_or_rem(mut builder: Builder, sc: Scalar, recv: Value, arg0: Value, i
             builder.close(Terminator.Jump(take j_w))
         }
     } else {
-        builder.values.push(nz_recv)
-        builder.values.push(nz_arg)
+        builder.values.push(Value(nz_recv_slot, DataType.Scalar(sc), none))
+        builder.values.push(Value(nz_arg_slot, DataType.Scalar(sc), none))
         let go_cmp = builder.edge(compute_blk)
         builder.values.truncate(base_vals)
         builder.close(Terminator.Jump(take go_cmp))
@@ -1394,14 +1399,14 @@ fn emit_div_or_rem(mut builder: Builder, sc: Scalar, recv: Value, arg0: Value, i
     builder.emit(Operation.Compare(Comparison.Less, sc, rem_v.slot, z_e.slot), Scalar.Bool, at)
     let rem_neg = try builder.pop_value(at)
     if is_rem {
-        let adj_blk = builder.continuation(none, at)
-        let keep_blk = builder.continuation(none, at)
         let rem_v2 = rem_v
         builder.values.push(rem_v)
         builder.values.push(c_arg)
+        let adj_blk = builder.continuation(none, at)
         let go_adj = builder.edge(adj_blk)
         builder.values.truncate(base_vals)
         builder.values.push(rem_v2)
+        let keep_blk = builder.continuation(none, at)
         let go_keep = builder.edge(keep_blk)
         builder.values.truncate(base_vals)
         builder.close(Terminator.Branch(rem_neg.slot, take go_adj, take go_keep))
@@ -1412,10 +1417,10 @@ fn emit_div_or_rem(mut builder: Builder, sc: Scalar, recv: Value, arg0: Value, i
         let z_a = try builder.pop_value(at)
         builder.emit(Operation.Compare(Comparison.Greater, sc, a_arg.slot, z_a.slot), Scalar.Bool, at)
         let arg_pos = try builder.pop_value(at)
-        let pos_b = builder.continuation(none, at)
-        let neg_b = builder.continuation(none, at)
         builder.values.push(a_rem)
         builder.values.push(a_arg)
+        let pos_b = builder.continuation(none, at)
+        let neg_b = builder.continuation(none, at)
         let gp = builder.edge(pos_b)
         let gn = builder.edge(neg_b)
         builder.values.truncate(base_vals)
@@ -1449,14 +1454,14 @@ fn emit_div_or_rem(mut builder: Builder, sc: Scalar, recv: Value, arg0: Value, i
     }
     builder.emit(Operation.Arithmetic(Arithmetic.Divide, sc, c_recv.slot, c_arg.slot), sc, at)
     let q_v = try builder.pop_value(at)
-    let adj_q_blk = builder.continuation(none, at)
-    let keep_q_blk = builder.continuation(none, at)
     let q_v2 = q_v
     builder.values.push(q_v)
     builder.values.push(c_arg)
+    let adj_q_blk = builder.continuation(none, at)
     let go_aq = builder.edge(adj_q_blk)
     builder.values.truncate(base_vals)
     builder.values.push(q_v2)
+    let keep_q_blk = builder.continuation(none, at)
     let go_kq = builder.edge(keep_q_blk)
     builder.values.truncate(base_vals)
     builder.close(Terminator.Branch(rem_neg.slot, take go_aq, take go_kq))
@@ -1467,9 +1472,9 @@ fn emit_div_or_rem(mut builder: Builder, sc: Scalar, recv: Value, arg0: Value, i
     let z_aq = try builder.pop_value(at)
     builder.emit(Operation.Compare(Comparison.Greater, sc, aq_arg.slot, z_aq.slot), Scalar.Bool, at)
     let aq_pos = try builder.pop_value(at)
+    builder.values.push(aq_q)
     let qp_b = builder.continuation(none, at)
     let qn_b = builder.continuation(none, at)
-    builder.values.push(aq_q)
     let gqp = builder.edge(qp_b)
     let gqn = builder.edge(qn_b)
     builder.values.truncate(base_vals)
@@ -1503,8 +1508,88 @@ fn emit_div_or_rem(mut builder: Builder, sc: Scalar, recv: Value, arg0: Value, i
     builder.enter(done)
 }
 
-fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Value?, arg1_opt: Value?, at: Span): Unit throws LoweringError {
+fn emit_arithmetic_trap(mut builder: Builder, at: Span): Unit throws LoweringError {
+    builder.emit(Operation.Integer(Scalar.U8, 0u128), Scalar.U8, at)
+    let z = try builder.pop_value(at)
+    builder.emit(Operation.Arithmetic(Arithmetic.Divide, Scalar.U8, z.slot, z.slot), Scalar.U8, at)
+    let _ = try builder.pop_value(at)
+    builder.close(Terminator.Abort)
+}
+
+fn unwrap_scalar_or_panic(mut builder: Builder, sc: Scalar, opt: Value, at: Span): Unit throws LoweringError {
+    let matched = builder.continuation(present(DataType.Scalar(sc)), at)
+    let missed = builder.continuation(none, at)
+    let taken = builder.edge(matched)
+    let skipped = builder.edge(missed)
+    builder.close(Terminator.SwitchOptional(CopyPayload.Scalar(sc), opt.slot, take taken, take skipped))
+    builder.enter(missed)
+    try emit_arithmetic_trap(mut builder, at)
+    builder.enter(matched)
+}
+
+fn emit_u8_in_range(mut builder: Builder, v: Value, lo: u128, hi: u128, at: Span): Value throws LoweringError {
+    builder.emit(Operation.Integer(Scalar.U8, lo), Scalar.U8, at)
+    let vlo = try builder.pop_value(at)
+    builder.emit(Operation.Compare(Comparison.GreaterEqual, Scalar.U8, v.slot, vlo.slot), Scalar.Bool, at)
+    let ge = try builder.pop_value(at)
+    builder.emit(Operation.Integer(Scalar.U8, hi), Scalar.U8, at)
+    let vhi = try builder.pop_value(at)
+    builder.emit(Operation.Compare(Comparison.LessEqual, Scalar.U8, v.slot, vhi.slot), Scalar.Bool, at)
+    let le = try builder.pop_value(at)
+    builder.emit(Operation.Bitwise(mettle_ir.Bitwise.And, Scalar.Bool, ge.slot, le.slot), Scalar.Bool, at)
+    try builder.pop_value(at)
+}
+
+fn emit_u8_to_ascii_case(mut builder: Builder, v: Value, to_upper: bool, at: Span): Value throws LoweringError {
+    let lo: u128 = if to_upper { 97u128 } else { 65u128 }
+    let hi: u128 = if to_upper { 122u128 } else { 90u128 }
+    let v_slot = v.slot
+    let cond = try emit_u8_in_range(mut builder, Value(v_slot, DataType.Scalar(Scalar.U8), none), lo, hi, at)
+    let base_vals = builder.values.len()
+    let done = builder.continuation(present(DataType.Scalar(Scalar.U8)), at)
+    builder.values.push(Value(v_slot, DataType.Scalar(Scalar.U8), none))
+    let conv_blk = builder.continuation(none, at)
+    let go_conv = builder.edge(conv_blk)
+    builder.values.truncate(base_vals)
+    builder.values.push(Value(v_slot, DataType.Scalar(Scalar.U8), none))
+    let keep_blk = builder.continuation(none, at)
+    let go_keep = builder.edge(keep_blk)
+    builder.values.truncate(base_vals)
+    builder.close(Terminator.Branch(cond.slot, take go_conv, take go_keep))
+    builder.enter(conv_blk)
+    let cv = try builder.pop_value(at)
+    builder.emit(Operation.Integer(Scalar.U8, 32u128), Scalar.U8, at)
+    let d32 = try builder.pop_value(at)
+    if to_upper { builder.emit(Operation.WrappingSub(Scalar.U8, cv.slot, d32.slot), Scalar.U8, at) }
+    else { builder.emit(Operation.WrappingAdd(Scalar.U8, cv.slot, d32.slot), Scalar.U8, at) }
+    let j1 = builder.edge(done)
+    builder.close(Terminator.Jump(take j1))
+    builder.enter(keep_blk)
+    let j2 = builder.edge(done)
+    builder.close(Terminator.Jump(take j2))
+    builder.enter(done)
+    try builder.pop_value(at)
+}
+
+fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Value?, arg1_opt: Value?, result_ty: DataType?, at: Span): Unit throws LoweringError {
     let sc = try recv.scalar(at)
+    if op == 112u8 || op == 113u8 {
+        let int_sc: Scalar = if sc.is(Scalar.F32) { Scalar.U32 } else if sc.is(Scalar.F64) { Scalar.U64 } else { sc }
+        let width = int_sc.integer_width()
+        let byte_len = (width / 8u32) as usize
+        let arr_ty = DataType.Array(mettle_types.ScalarArray(Scalar.U8, byte_len))
+        var bits = recv
+        if sc.is_float() {
+            builder.emit(Operation.Ext(ExtOp.make(22u8, DataType.Scalar(int_sc), recv.slot)), int_sc, at)
+            bits = try builder.pop_value(at)
+        }
+        if op == 113u8 && width > 8u32 {
+            builder.emit(Operation.Ext(ExtOp.make(15u8, DataType.Scalar(int_sc), bits.slot, 0usize, 0usize, 2u8)), int_sc, at)
+            bits = try builder.pop_value(at)
+        }
+        builder.emit_value(Operation.IntegerBigEndianBytes(int_sc, bits.slot), arr_ty, at)
+        return
+    }
     if op == 50u8 {
         let present(min_v) = arg0_opt else { throw LoweringError.Inconsistent(at) }
         let present(max_v) = arg1_opt else { throw LoweringError.Inconsistent(at) }
@@ -1513,13 +1598,13 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
         let base_vals = builder.values.len()
         let done = builder.continuation(present(DataType.Scalar(sc)), at)
         let bad_blk = builder.continuation(none, at)
-        let ok_blk = builder.continuation(none, at)
+        let go_bad = builder.edge(bad_blk)
         builder.values.push(recv)
         builder.values.push(min_v)
         builder.values.push(max_v)
+        let ok_blk = builder.continuation(none, at)
         let go_ok = builder.edge(ok_blk)
         builder.values.truncate(base_vals)
-        let go_bad = builder.edge(bad_blk)
         builder.close(Terminator.Branch(bad_bounds.slot, take go_bad, take go_ok))
         builder.enter(bad_blk)
         builder.emit_value(Operation.StaticView(b"min > max in clamp".to_vec(), true), DataType.StaticText, at)
@@ -1531,13 +1616,13 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
         let c_recv = try builder.pop_value(at)
         builder.emit(Operation.Compare(Comparison.Less, sc, c_recv.slot, c_min.slot), Scalar.Bool, at)
         let lt_min = try builder.pop_value(at)
-        let ret_min = builder.continuation(none, at)
-        let chk_max = builder.continuation(none, at)
         builder.values.push(c_min)
+        let ret_min = builder.continuation(none, at)
         let gm = builder.edge(ret_min)
         builder.values.truncate(base_vals)
         builder.values.push(c_recv)
         builder.values.push(c_max)
+        let chk_max = builder.continuation(none, at)
         let gcm = builder.edge(chk_max)
         builder.values.truncate(base_vals)
         builder.close(Terminator.Branch(lt_min.slot, take gm, take gcm))
@@ -1549,12 +1634,12 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
         let m_recv = try builder.pop_value(at)
         builder.emit(Operation.Compare(Comparison.Greater, sc, m_recv.slot, m_max.slot), Scalar.Bool, at)
         let gt_max = try builder.pop_value(at)
-        let ret_max = builder.continuation(none, at)
-        let ret_self = builder.continuation(none, at)
         builder.values.push(m_max)
+        let ret_max = builder.continuation(none, at)
         let gx = builder.edge(ret_max)
         builder.values.truncate(base_vals)
         builder.values.push(m_recv)
+        let ret_self = builder.continuation(none, at)
         let gs = builder.edge(ret_self)
         builder.values.truncate(base_vals)
         builder.close(Terminator.Branch(gt_max.slot, take gx, take gs))
@@ -1570,6 +1655,9 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
     let width = sc.integer_width()
     if width == 0u32 { throw LoweringError.Inconsistent(at) }
     let signed = sc.is_signed()
+    let full_mask = sc.integer_mask()
+    let sign_bit = 1u128 << (width - 1u32)
+    let signed_max = sign_bit - 1u128
     if op == 0u8 {
         builder.emit(Operation.Ext(ExtOp.make(15u8, DataType.Scalar(sc), recv.slot, 0usize, 0usize, 0u8)), Scalar.U32, at)
         let ones = try builder.pop_value(at)
@@ -1640,9 +1728,9 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
         let base_vals = builder.values.len()
         let done = builder.continuation(present(DataType.Scalar(sc)), at)
         let pos_b = builder.continuation(none, at)
-        let non_pos_b = builder.continuation(none, at)
         let gp = builder.edge(pos_b)
         builder.values.push(recv)
+        let non_pos_b = builder.continuation(none, at)
         let gnp = builder.edge(non_pos_b)
         builder.values.truncate(base_vals)
         builder.close(Terminator.Branch(is_pos.slot, take gp, take gnp))
@@ -1696,9 +1784,9 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
         let out_sc = if op == 14u8 { unsigned_counterpart(sc) } else { sc }
         let base_vals = builder.values.len()
         let done = builder.continuation(present(DataType.Scalar(out_sc)), at)
+        builder.values.push(recv)
         let neg_b = builder.continuation(none, at)
         let pos_b = builder.continuation(none, at)
-        builder.values.push(recv)
         let gn = builder.edge(neg_b)
         let gp = builder.edge(pos_b)
         builder.values.truncate(base_vals)
@@ -1715,9 +1803,9 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
             builder.emit(Operation.Compare(Comparison.Equal, sc, nr.slot, min_v.slot), Scalar.Bool, at)
             let is_min = try builder.pop_value(at)
             let sat_b = builder.continuation(none, at)
-            let sub_b = builder.continuation(none, at)
             let gs = builder.edge(sat_b)
             builder.values.push(nr)
+            let sub_b = builder.continuation(none, at)
             let gsub = builder.edge(sub_b)
             builder.values.truncate(base_vals)
             builder.close(Terminator.Branch(is_min.slot, take gs, take gsub))
@@ -1765,9 +1853,9 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
         let base_vals = builder.values.len()
         let done = builder.continuation(present(DataType.Scalar(sc)), at)
         let sat_b = builder.continuation(none, at)
-        let sub_b = builder.continuation(none, at)
         let gs = builder.edge(sat_b)
         builder.values.push(recv)
+        let sub_b = builder.continuation(none, at)
         let gsub = builder.edge(sub_b)
         builder.values.truncate(base_vals)
         builder.close(Terminator.Branch(is_min.slot, take gs, take gsub))
@@ -1795,9 +1883,9 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
         let base_vals = builder.values.len()
         let done = builder.continuation(present(res_ty), at)
         let one_blk = builder.continuation(none, at)
-        let gt_blk = builder.continuation(none, at)
         let go_one = builder.edge(one_blk)
         builder.values.push(recv)
+        let gt_blk = builder.continuation(none, at)
         let go_gt = builder.edge(gt_blk)
         builder.values.truncate(base_vals)
         builder.close(Terminator.Branch(le_one.slot, take go_one, take go_gt))
@@ -1821,9 +1909,9 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
         builder.emit(Operation.Compare(Comparison.Equal, Scalar.U32, lz.slot, z32.slot), Scalar.Bool, at)
         let ovf = try builder.pop_value(at)
         let ovf_blk = builder.continuation(none, at)
-        let ok_blk = builder.continuation(none, at)
         let go_ovf = builder.edge(ovf_blk)
         builder.values.push(lz)
+        let ok_blk = builder.continuation(none, at)
         let go_ok = builder.edge(ok_blk)
         builder.values.truncate(base_vals)
         builder.close(Terminator.Branch(ovf.slot, take go_ovf, take go_ok))
@@ -1870,9 +1958,9 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
         let base_vals = builder.values.len()
         let done = builder.continuation(present(DataType.Scalar(sc)), at)
         let z_blk = builder.continuation(none, at)
-        let nz_blk = builder.continuation(none, at)
         let gz = builder.edge(z_blk)
         builder.values.push(recv)
+        let nz_blk = builder.continuation(none, at)
         let gnz = builder.edge(nz_blk)
         builder.values.truncate(base_vals)
         builder.close(Terminator.Branch(is_z.slot, take gz, take gnz))
@@ -1933,9 +2021,9 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
         let base_vals = builder.values.len()
         let done = builder.continuation(present(res_ty), at)
         let bad_b = builder.continuation(none, at)
-        let ok_b = builder.continuation(none, at)
         let go_bad = builder.edge(bad_b)
         builder.values.push(recv)
+        let ok_b = builder.continuation(none, at)
         let go_ok = builder.edge(ok_b)
         builder.values.truncate(base_vals)
         builder.close(Terminator.Branch(is_min.slot, take go_bad, take go_ok))
@@ -1958,9 +2046,9 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
             let z_a = try builder.pop_value(at)
             builder.emit(Operation.Compare(Comparison.Less, sc, ok_r.slot, z_a.slot), Scalar.Bool, at)
             let r_neg = try builder.pop_value(at)
+            builder.values.push(ok_r)
             let neg_b = builder.continuation(none, at)
             let pos_b = builder.continuation(none, at)
-            builder.values.push(ok_r)
             let gn = builder.edge(neg_b)
             let gp = builder.edge(pos_b)
             builder.values.truncate(base_vals)
@@ -1981,6 +2069,283 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
             builder.close(Terminator.Jump(take jp))
         }
         builder.enter(done)
+        return
+    }
+    if op == 51u8 {
+        builder.emit(Operation.Cast(sc, unsigned_counterpart(sc), recv.slot), unsigned_counterpart(sc), at)
+        return
+    }
+    if op == 52u8 {
+        builder.emit(Operation.Cast(sc, signed_counterpart(sc), recv.slot), signed_counterpart(sc), at)
+        return
+    }
+    if op == 65u8 {
+        try lower_scalar_method(mut builder, 17u8, recv, none, none, none, at)
+        let opt = try builder.pop_value(at)
+        try unwrap_scalar_or_panic(mut builder, sc, opt, at)
+        return
+    }
+    if op == 66u8 {
+        try lower_scalar_method(mut builder, 18u8, recv, none, none, none, at)
+        let opt = try builder.pop_value(at)
+        try unwrap_scalar_or_panic(mut builder, sc, opt, at)
+        return
+    }
+    if op == 79u8 || op == 80u8 {
+        let is_opt = op == 80u8
+        let res_ty = if is_opt { DataType.Optional(CopyPayload.Scalar(sc)) } else { DataType.Scalar(sc) }
+        let u_sc = unsigned_counterpart(sc)
+        let base_vals = builder.values.len()
+        let done = builder.continuation(present(res_ty), at)
+        var non_neg_val = recv
+        if sc.is_signed() {
+            builder.emit(Operation.Integer(sc, 0u128), sc, at)
+            let z = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.Less, sc, recv.slot, z.slot), Scalar.Bool, at)
+            let is_neg = try builder.pop_value(at)
+            let neg_b = builder.continuation(none, at)
+            let go_neg = builder.edge(neg_b)
+            builder.values.push(recv)
+            let pos_b = builder.continuation(none, at)
+            let go_pos = builder.edge(pos_b)
+            builder.values.truncate(base_vals)
+            builder.close(Terminator.Branch(is_neg.slot, take go_neg, take go_pos))
+            builder.enter(neg_b)
+            if is_opt {
+                builder.emit_value(Operation.ConstructOptional(CopyPayload.Scalar(sc), none), res_ty, at)
+                let jn = builder.edge(done)
+                builder.close(Terminator.Jump(take jn))
+            } else {
+                builder.emit_value(Operation.StaticView(b"argument of integer square root cannot be negative".to_vec(), true), DataType.StaticText, at)
+                let msg = try builder.pop_value(at)
+                builder.close(Terminator.Panic(msg.slot))
+            }
+            builder.enter(pos_b)
+            non_neg_val = try builder.pop_value(at)
+        }
+        let u_val = if sc.is_signed() {
+            builder.emit(Operation.Cast(sc, u_sc, non_neg_val.slot), u_sc, at)
+            try builder.pop_value(at)
+        } else { non_neg_val }
+        let u_val_slot = u_val.slot
+        builder.emit(Operation.Integer(u_sc, 1u128), u_sc, at)
+        let one_u = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.LessEqual, u_sc, u_val_slot, one_u.slot), Scalar.Bool, at)
+        let small = try builder.pop_value(at)
+        builder.values.push(Value(u_val_slot, DataType.Scalar(u_sc), none))
+        let small_b = builder.continuation(none, at)
+        let go_sm = builder.edge(small_b)
+        builder.values.truncate(base_vals)
+        builder.values.push(Value(u_val_slot, DataType.Scalar(u_sc), none))
+        let big_b = builder.continuation(none, at)
+        let go_bg = builder.edge(big_b)
+        builder.values.truncate(base_vals)
+        builder.close(Terminator.Branch(small.slot, take go_sm, take go_bg))
+        builder.enter(small_b)
+        let su = try builder.pop_value(at)
+        let s_ans = if sc.is_signed() {
+            builder.emit(Operation.Cast(u_sc, sc, su.slot), sc, at)
+            try builder.pop_value(at)
+        } else { su }
+        if is_opt { builder.emit_value(Operation.ConstructOptional(CopyPayload.Scalar(sc), present(s_ans.slot)), res_ty, at) }
+        else { builder.values.push(s_ans) }
+        let js = builder.edge(done)
+        builder.close(Terminator.Jump(take js))
+        builder.enter(big_b)
+        let bu = try builder.pop_value(at)
+        builder.emit(Operation.Ext(ExtOp.make(15u8, DataType.Scalar(u_sc), bu.slot, 0usize, 0usize, 1u8)), Scalar.U32, at)
+        let lz = try builder.pop_value(at)
+        builder.emit(Operation.Integer(Scalar.U32, (width + 1u32) as u128), Scalar.U32, at)
+        let wp1 = try builder.pop_value(at)
+        builder.emit(Operation.WrappingSub(Scalar.U32, wp1.slot, lz.slot), Scalar.U32, at)
+        let bp1 = try builder.pop_value(at)
+        builder.emit(Operation.Integer(Scalar.U32, 1u128), Scalar.U32, at)
+        let sh1 = try builder.pop_value(at)
+        builder.emit(Operation.Shift(Shift.Right, Scalar.U32, Scalar.U32, bp1.slot, sh1.slot), Scalar.U32, at)
+        let init_sh = try builder.pop_value(at)
+        builder.emit(Operation.Integer(u_sc, 1u128), u_sc, at)
+        let u1 = try builder.pop_value(at)
+        builder.emit(Operation.Shift(Shift.Left, u_sc, Scalar.U32, u1.slot, init_sh.slot), u_sc, at)
+        let x0 = try builder.pop_value(at)
+        builder.values.push(bu)
+        builder.values.push(x0)
+        let loop_hdr = builder.continuation(none, at)
+        let enter_lp = builder.edge(loop_hdr)
+        builder.values.truncate(base_vals)
+        builder.close(Terminator.Jump(take enter_lp))
+        builder.enter(loop_hdr)
+        let cur_x = try builder.pop_value(at)
+        let cur_u = try builder.pop_value(at)
+        builder.emit(Operation.Arithmetic(Arithmetic.Divide, u_sc, cur_u.slot, cur_x.slot), u_sc, at)
+        let q = try builder.pop_value(at)
+        builder.emit(Operation.WrappingAdd(u_sc, cur_x.slot, q.slot), u_sc, at)
+        let sum_xq = try builder.pop_value(at)
+        builder.emit(Operation.Integer(Scalar.U32, 1u128), Scalar.U32, at)
+        let shr1 = try builder.pop_value(at)
+        builder.emit(Operation.Shift(Shift.Right, u_sc, Scalar.U32, sum_xq.slot, shr1.slot), u_sc, at)
+        let nxt = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Less, u_sc, nxt.slot, cur_x.slot), Scalar.Bool, at)
+        let cont = try builder.pop_value(at)
+        builder.values.push(cur_u)
+        builder.values.push(nxt)
+        let step_e = builder.edge(loop_hdr)
+        builder.values.truncate(base_vals)
+        builder.values.push(cur_x)
+        let fin_b = builder.continuation(none, at)
+        let fin_e = builder.edge(fin_b)
+        builder.values.truncate(base_vals)
+        builder.close(Terminator.Branch(cont.slot, take step_e, take fin_e))
+        builder.enter(fin_b)
+        let fx = try builder.pop_value(at)
+        let f_ans = if sc.is_signed() {
+            builder.emit(Operation.Cast(u_sc, sc, fx.slot), sc, at)
+            try builder.pop_value(at)
+        } else { fx }
+        if is_opt { builder.emit_value(Operation.ConstructOptional(CopyPayload.Scalar(sc), present(f_ans.slot)), res_ty, at) }
+        else { builder.values.push(f_ans) }
+        let jf = builder.edge(done)
+        builder.close(Terminator.Jump(take jf))
+        builder.enter(done)
+        return
+    }
+    if op >= 81u8 && op <= 93u8 {
+        if op == 81u8 {
+            builder.emit(Operation.Integer(Scalar.U8, 127u128), Scalar.U8, at)
+            let mx = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.LessEqual, Scalar.U8, recv.slot, mx.slot), Scalar.Bool, at)
+            return
+        }
+        if op == 82u8 {
+            builder.emit(Operation.Integer(Scalar.U8, 9u128), Scalar.U8, at)
+            let c9 = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.Equal, Scalar.U8, recv.slot, c9.slot), Scalar.Bool, at)
+            let r0 = try builder.pop_value(at)
+            builder.emit(Operation.Integer(Scalar.U8, 10u128), Scalar.U8, at)
+            let c10 = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.Equal, Scalar.U8, recv.slot, c10.slot), Scalar.Bool, at)
+            let r1 = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Or, Scalar.Bool, r0.slot, r1.slot), Scalar.Bool, at)
+            let a01 = try builder.pop_value(at)
+            builder.emit(Operation.Integer(Scalar.U8, 12u128), Scalar.U8, at)
+            let c12 = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.Equal, Scalar.U8, recv.slot, c12.slot), Scalar.Bool, at)
+            let r2 = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Or, Scalar.Bool, a01.slot, r2.slot), Scalar.Bool, at)
+            let a02 = try builder.pop_value(at)
+            builder.emit(Operation.Integer(Scalar.U8, 13u128), Scalar.U8, at)
+            let c13 = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.Equal, Scalar.U8, recv.slot, c13.slot), Scalar.Bool, at)
+            let r3 = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Or, Scalar.Bool, a02.slot, r3.slot), Scalar.Bool, at)
+            let a03 = try builder.pop_value(at)
+            builder.emit(Operation.Integer(Scalar.U8, 32u128), Scalar.U8, at)
+            let c32 = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.Equal, Scalar.U8, recv.slot, c32.slot), Scalar.Bool, at)
+            let r4 = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Or, Scalar.Bool, a03.slot, r4.slot), Scalar.Bool, at)
+            return
+        }
+        if op == 83u8 {
+            let up = try emit_u8_in_range(mut builder, recv, 65u128, 90u128, at)
+            let lo = try emit_u8_in_range(mut builder, recv, 97u128, 122u128, at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Or, Scalar.Bool, up.slot, lo.slot), Scalar.Bool, at)
+            return
+        }
+        if op == 84u8 {
+            let r = try emit_u8_in_range(mut builder, recv, 65u128, 90u128, at)
+            builder.values.push(r)
+            return
+        }
+        if op == 85u8 {
+            let r = try emit_u8_in_range(mut builder, recv, 97u128, 122u128, at)
+            builder.values.push(r)
+            return
+        }
+        if op == 86u8 {
+            let r = try emit_u8_in_range(mut builder, recv, 48u128, 57u128, at)
+            builder.values.push(r)
+            return
+        }
+        if op == 87u8 {
+            let d = try emit_u8_in_range(mut builder, recv, 48u128, 57u128, at)
+            let up = try emit_u8_in_range(mut builder, recv, 65u128, 90u128, at)
+            let lo = try emit_u8_in_range(mut builder, recv, 97u128, 122u128, at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Or, Scalar.Bool, d.slot, up.slot), Scalar.Bool, at)
+            let du = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Or, Scalar.Bool, du.slot, lo.slot), Scalar.Bool, at)
+            return
+        }
+        if op == 88u8 {
+            let d = try emit_u8_in_range(mut builder, recv, 48u128, 57u128, at)
+            let up = try emit_u8_in_range(mut builder, recv, 65u128, 70u128, at)
+            let lo = try emit_u8_in_range(mut builder, recv, 97u128, 102u128, at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Or, Scalar.Bool, d.slot, up.slot), Scalar.Bool, at)
+            let du = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Or, Scalar.Bool, du.slot, lo.slot), Scalar.Bool, at)
+            return
+        }
+        if op == 89u8 {
+            builder.emit(Operation.Integer(Scalar.U8, 31u128), Scalar.U8, at)
+            let c31 = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.LessEqual, Scalar.U8, recv.slot, c31.slot), Scalar.Bool, at)
+            let low = try builder.pop_value(at)
+            builder.emit(Operation.Integer(Scalar.U8, 127u128), Scalar.U8, at)
+            let c127 = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.Equal, Scalar.U8, recv.slot, c127.slot), Scalar.Bool, at)
+            let del = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Or, Scalar.Bool, low.slot, del.slot), Scalar.Bool, at)
+            return
+        }
+        if op == 90u8 {
+            let r = try emit_u8_in_range(mut builder, recv, 33u128, 126u128, at)
+            builder.values.push(r)
+            return
+        }
+        if op == 91u8 {
+            let r0 = try emit_u8_in_range(mut builder, recv, 33u128, 47u128, at)
+            let r1 = try emit_u8_in_range(mut builder, recv, 58u128, 64u128, at)
+            let r2 = try emit_u8_in_range(mut builder, recv, 91u128, 96u128, at)
+            let r3 = try emit_u8_in_range(mut builder, recv, 123u128, 126u128, at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Or, Scalar.Bool, r0.slot, r1.slot), Scalar.Bool, at)
+            let a = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Or, Scalar.Bool, r2.slot, r3.slot), Scalar.Bool, at)
+            let b = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Or, Scalar.Bool, a.slot, b.slot), Scalar.Bool, at)
+            return
+        }
+        if op == 92u8 || op == 93u8 {
+            let r = try emit_u8_to_ascii_case(mut builder, recv, op == 92u8, at)
+            builder.values.push(r)
+            return
+        }
+    }
+    if op == 100u8 || op == 101u8 {
+        let present(DataType.Product(tuple_id)) = result_ty else { throw LoweringError.Inconsistent(at) }
+        let tup_ty = DataType.Product(tuple_id)
+        if op == 100u8 {
+            builder.emit(Operation.Integer(sc, 0u128), sc, at)
+            let z = try builder.pop_value(at)
+            builder.emit(Operation.WrappingSub(sc, z.slot, recv.slot), sc, at)
+            let neg_v = try builder.pop_value(at)
+            let ovf = if sc.is_signed() {
+                builder.emit(Operation.Integer(sc, sign_bit), sc, at)
+                let mn = try builder.pop_value(at)
+                builder.emit(Operation.Compare(Comparison.Equal, sc, recv.slot, mn.slot), Scalar.Bool, at)
+                try builder.pop_value(at)
+            } else {
+                builder.emit(Operation.Compare(Comparison.NotEqual, sc, recv.slot, z.slot), Scalar.Bool, at)
+                try builder.pop_value(at)
+            }
+            builder.emit_value(Operation.Construct(tuple_id, alloc.vec.from_array([neg_v.slot, ovf.slot])), tup_ty, at)
+            return
+        }
+        try lower_scalar_method(mut builder, 11u8, recv, none, none, none, at)
+        let wabs = try builder.pop_value(at)
+        builder.emit(Operation.Integer(sc, sign_bit), sc, at)
+        let mn = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Equal, sc, recv.slot, mn.slot), Scalar.Bool, at)
+        let ovf = try builder.pop_value(at)
+        builder.emit_value(Operation.Construct(tuple_id, alloc.vec.from_array([wabs.slot, ovf.slot])), tup_ty, at)
         return
     }
     let present(arg0) = arg0_opt else { throw LoweringError.Inconsistent(at) }
@@ -2023,10 +2388,10 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
         let ge = try builder.pop_value(at)
         let base_vals = builder.values.len()
         let done = builder.continuation(present(DataType.Scalar(u_sc)), at)
-        let a_blk = builder.continuation(none, at)
-        let b_blk = builder.continuation(none, at)
         builder.values.push(u_lhs)
         builder.values.push(u_rhs)
+        let a_blk = builder.continuation(none, at)
+        let b_blk = builder.continuation(none, at)
         let ga = builder.edge(a_blk)
         let gb = builder.edge(b_blk)
         builder.values.truncate(base_vals)
@@ -2065,10 +2430,10 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
         let is_neg = try builder.pop_value(at)
         let base_vals = builder.values.len()
         let done = builder.continuation(present(res_ty), at)
-        let neg_b = builder.continuation(none, at)
-        let pos_b = builder.continuation(none, at)
         builder.values.push(recv)
         builder.values.push(arg0)
+        let neg_b = builder.continuation(none, at)
+        let pos_b = builder.continuation(none, at)
         let gn = builder.edge(neg_b)
         let gp = builder.edge(pos_b)
         builder.values.truncate(base_vals)
@@ -2119,10 +2484,10 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
         let base_vals = builder.values.len()
         let done = builder.continuation(present(res_ty), at)
         let ovf_b = builder.continuation(none, at)
-        let ok_b = builder.continuation(none, at)
         let go_ovf = builder.edge(ovf_b)
         builder.values.push(recv_u)
         builder.values.push(arg0)
+        let ok_b = builder.continuation(none, at)
         let go_ok = builder.edge(ok_b)
         builder.values.truncate(base_vals)
         builder.close(Terminator.Branch(ovf.slot, take go_ovf, take go_ok))
@@ -2165,10 +2530,10 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
         let base_vals = builder.values.len()
         let done = builder.continuation(present(res_ty), at)
         let ovf_b = builder.continuation(none, at)
-        let ok_b = builder.continuation(none, at)
         let go_ovf = builder.edge(ovf_b)
         builder.values.push(recv_u)
         builder.values.push(arg0)
+        let ok_b = builder.continuation(none, at)
         let go_ok = builder.edge(ok_b)
         builder.values.truncate(base_vals)
         builder.close(Terminator.Branch(ovf.slot, take go_ovf, take go_ok))
@@ -2199,10 +2564,10 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
         let base_vals = builder.values.len()
         let done = builder.continuation(present(res_ty), at)
         let ovf_b = builder.continuation(none, at)
-        let ok_b = builder.continuation(none, at)
         let go_ovf = builder.edge(ovf_b)
         builder.values.push(recv)
         builder.values.push(arg0)
+        let ok_b = builder.continuation(none, at)
         let go_ok = builder.edge(ok_b)
         builder.values.truncate(base_vals)
         builder.close(Terminator.Branch(ovf.slot, take go_ovf, take go_ok))
@@ -2225,6 +2590,629 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
     if op == 49u8 {
         try emit_ilog_base(mut builder, sc, recv, arg0, true, at)
         return
+    }
+    if op == 53u8 || op == 71u8 {
+        try lower_scalar_method(mut builder, 47u8, recv, present(arg0), none, none, at)
+        let opt = try builder.pop_value(at)
+        try unwrap_scalar_or_panic(mut builder, sc, opt, at)
+        return
+    }
+    if op == 54u8 || op == 72u8 {
+        try lower_scalar_method(mut builder, 48u8, recv, present(arg0), none, none, at)
+        let opt = try builder.pop_value(at)
+        try unwrap_scalar_or_panic(mut builder, sc, opt, at)
+        return
+    }
+    if op == 55u8 {
+        let u_sc = unsigned_counterpart(sc)
+        builder.emit(Operation.Cast(sc, u_sc, recv.slot), u_sc, at)
+        let ru = try builder.pop_value(at)
+        builder.emit(Operation.WrappingSub(u_sc, ru.slot, arg0.slot), u_sc, at)
+        let diff_u = try builder.pop_value(at)
+        builder.emit(Operation.Cast(u_sc, sc, diff_u.slot), sc, at)
+        return
+    }
+    if op == 56u8 {
+        let u_sc = unsigned_counterpart(sc)
+        builder.emit(Operation.Cast(sc, u_sc, recv.slot), u_sc, at)
+        let ru = try builder.pop_value(at)
+        builder.emit(Operation.Integer(u_sc, sign_bit), u_sc, at)
+        let min_u = try builder.pop_value(at)
+        builder.emit(Operation.WrappingSub(u_sc, ru.slot, min_u.slot), u_sc, at)
+        let dist = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Greater, u_sc, arg0.slot, dist.slot), Scalar.Bool, at)
+        let ovf = try builder.pop_value(at)
+        let base_vals = builder.values.len()
+        let done = builder.continuation(present(DataType.Scalar(sc)), at)
+        let sat_b = builder.continuation(none, at)
+        let go_sat = builder.edge(sat_b)
+        builder.values.push(ru)
+        builder.values.push(arg0)
+        let ok_b = builder.continuation(none, at)
+        let go_ok = builder.edge(ok_b)
+        builder.values.truncate(base_vals)
+        builder.close(Terminator.Branch(ovf.slot, take go_sat, take go_ok))
+        builder.enter(sat_b)
+        builder.emit(Operation.Integer(sc, sign_bit), sc, at)
+        let j1 = builder.edge(done)
+        builder.close(Terminator.Jump(take j1))
+        builder.enter(ok_b)
+        let ok_a = try builder.pop_value(at)
+        let ok_ru = try builder.pop_value(at)
+        builder.emit(Operation.WrappingSub(u_sc, ok_ru.slot, ok_a.slot), u_sc, at)
+        let diff_u = try builder.pop_value(at)
+        builder.emit(Operation.Cast(u_sc, sc, diff_u.slot), sc, at)
+        let j2 = builder.edge(done)
+        builder.close(Terminator.Jump(take j2))
+        builder.enter(done)
+        return
+    }
+    if op == 57u8 || op == 70u8 {
+        try lower_scalar_method(mut builder, 46u8, recv, present(arg0), none, none, at)
+        let opt = try builder.pop_value(at)
+        try unwrap_scalar_or_panic(mut builder, sc, opt, at)
+        return
+    }
+    if op >= 58u8 && op <= 60u8 {
+        let ext_k: u8 = if op == 58u8 { 9u8 } else if op == 59u8 { 10u8 } else { 11u8 }
+        let opt_ty = DataType.Optional(CopyPayload.Scalar(sc))
+        builder.emit_value(Operation.Ext(ExtOp.make(ext_k, opt_ty, recv.slot, arg0.slot, 0usize, 0u8)), opt_ty, at)
+        let opt = try builder.pop_value(at)
+        try unwrap_scalar_or_panic(mut builder, sc, opt, at)
+        return
+    }
+    if op >= 61u8 && op <= 64u8 {
+        let is_rem = op == 62u8 || op == 64u8
+        let is_euclid = op == 63u8 || op == 64u8
+        try emit_div_or_rem(mut builder, sc, recv, arg0, is_rem, is_euclid, 3u8, at)
+        return
+    }
+    if op == 67u8 || op == 68u8 {
+        let chk_op: u8 = if op == 67u8 { 43u8 } else { 44u8 }
+        try lower_scalar_method(mut builder, chk_op, recv, present(arg0), none, none, at)
+        let opt = try builder.pop_value(at)
+        try unwrap_scalar_or_panic(mut builder, sc, opt, at)
+        return
+    }
+    if op == 69u8 {
+        try emit_pow(mut builder, sc, recv, arg0, 3u8, at)
+        let opt = try builder.pop_value(at)
+        try unwrap_scalar_or_panic(mut builder, sc, opt, at)
+        return
+    }
+    if op == 73u8 {
+        try emit_ilog_base(mut builder, sc, recv, arg0, false, at)
+        return
+    }
+    if op == 74u8 {
+        builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Xor, sc, recv.slot, arg0.slot), sc, at)
+        let x = try builder.pop_value(at)
+        builder.emit(Operation.Bitwise(mettle_ir.Bitwise.And, sc, recv.slot, arg0.slot), sc, at)
+        let a_and_b = try builder.pop_value(at)
+        builder.emit(Operation.Integer(Scalar.U32, 1u128), Scalar.U32, at)
+        let one_sh = try builder.pop_value(at)
+        builder.emit(Operation.Shift(Shift.Right, sc, Scalar.U32, x.slot, one_sh.slot), sc, at)
+        let half_x = try builder.pop_value(at)
+        builder.emit(Operation.WrappingAdd(sc, half_x.slot, a_and_b.slot), sc, at)
+        if !sc.is_signed() { return }
+        let u = try builder.pop_value(at)
+        builder.emit(Operation.Integer(sc, 0u128), sc, at)
+        let z = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Less, sc, u.slot, z.slot), Scalar.Bool, at)
+        let u_neg = try builder.pop_value(at)
+        builder.emit(Operation.Integer(sc, 1u128), sc, at)
+        let one_sc = try builder.pop_value(at)
+        builder.emit(Operation.Bitwise(mettle_ir.Bitwise.And, sc, x.slot, one_sc.slot), sc, at)
+        let x_lsb = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.NotEqual, sc, x_lsb.slot, z.slot), Scalar.Bool, at)
+        let x_odd = try builder.pop_value(at)
+        builder.emit(Operation.Bitwise(mettle_ir.Bitwise.And, Scalar.Bool, u_neg.slot, x_odd.slot), Scalar.Bool, at)
+        let adj = try builder.pop_value(at)
+        let base_vals = builder.values.len()
+        let done = builder.continuation(present(DataType.Scalar(sc)), at)
+        let u_slot = u.slot
+        builder.values.push(Value(u_slot, DataType.Scalar(sc), none))
+        let inc_b = builder.continuation(none, at)
+        let go_inc = builder.edge(inc_b)
+        builder.values.truncate(base_vals)
+        builder.values.push(Value(u_slot, DataType.Scalar(sc), none))
+        let keep_b = builder.continuation(none, at)
+        let go_keep = builder.edge(keep_b)
+        builder.values.truncate(base_vals)
+        builder.close(Terminator.Branch(adj.slot, take go_inc, take go_keep))
+        builder.enter(inc_b)
+        let iu = try builder.pop_value(at)
+        builder.emit(Operation.Integer(sc, 1u128), sc, at)
+        let one2 = try builder.pop_value(at)
+        builder.emit(Operation.WrappingAdd(sc, iu.slot, one2.slot), sc, at)
+        let j1 = builder.edge(done)
+        builder.close(Terminator.Jump(take j1))
+        builder.enter(keep_b)
+        let j2 = builder.edge(done)
+        builder.close(Terminator.Jump(take j2))
+        builder.enter(done)
+        return
+    }
+    if op == 75u8 {
+        builder.emit(Operation.Integer(sc, 0u128), sc, at)
+        let z = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Equal, sc, arg0.slot, z.slot), Scalar.Bool, at)
+        let is_z = try builder.pop_value(at)
+        let base_vals = builder.values.len()
+        let done = builder.continuation(present(DataType.Scalar(sc)), at)
+        let bad_b = builder.continuation(none, at)
+        let go_bad = builder.edge(bad_b)
+        builder.values.push(recv)
+        builder.values.push(arg0)
+        let ok_b = builder.continuation(none, at)
+        let go_ok = builder.edge(ok_b)
+        builder.values.truncate(base_vals)
+        builder.close(Terminator.Branch(is_z.slot, take go_bad, take go_ok))
+        builder.enter(bad_b)
+        builder.emit_value(Operation.StaticView(b"division by zero".to_vec(), true), DataType.StaticText, at)
+        let msg = try builder.pop_value(at)
+        builder.close(Terminator.Panic(msg.slot))
+        builder.enter(ok_b)
+        let ob = try builder.pop_value(at)
+        let oa = try builder.pop_value(at)
+        builder.emit(Operation.Arithmetic(Arithmetic.Divide, sc, oa.slot, ob.slot), sc, at)
+        let q = try builder.pop_value(at)
+        builder.emit(Operation.Arithmetic(Arithmetic.Remainder, sc, oa.slot, ob.slot), sc, at)
+        let r = try builder.pop_value(at)
+        builder.emit(Operation.Integer(sc, 0u128), sc, at)
+        let z2 = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.NotEqual, sc, r.slot, z2.slot), Scalar.Bool, at)
+        let has_r = try builder.pop_value(at)
+        let q_slot = q.slot
+        builder.values.push(Value(q_slot, DataType.Scalar(sc), none))
+        let add1 = builder.continuation(none, at)
+        let ga1 = builder.edge(add1)
+        builder.values.truncate(base_vals)
+        builder.values.push(Value(q_slot, DataType.Scalar(sc), none))
+        let keep = builder.continuation(none, at)
+        let gk = builder.edge(keep)
+        builder.values.truncate(base_vals)
+        builder.close(Terminator.Branch(has_r.slot, take ga1, take gk))
+        builder.enter(add1)
+        let aq = try builder.pop_value(at)
+        builder.emit(Operation.Integer(sc, 1u128), sc, at)
+        let o1 = try builder.pop_value(at)
+        builder.emit(Operation.WrappingAdd(sc, aq.slot, o1.slot), sc, at)
+        let j1 = builder.edge(done)
+        builder.close(Terminator.Jump(take j1))
+        builder.enter(keep)
+        let j2 = builder.edge(done)
+        builder.close(Terminator.Jump(take j2))
+        builder.enter(done)
+        return
+    }
+    if op == 76u8 {
+        builder.emit(Operation.Integer(sc, 0u128), sc, at)
+        let z = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Equal, sc, arg0.slot, z.slot), Scalar.Bool, at)
+        let is_z = try builder.pop_value(at)
+        let base_vals = builder.values.len()
+        let done = builder.continuation(present(DataType.Scalar(Scalar.Bool)), at)
+        let recv_slot = recv.slot
+        builder.values.push(Value(recv_slot, DataType.Scalar(sc), none))
+        let z_blk = builder.continuation(none, at)
+        let go_z = builder.edge(z_blk)
+        builder.values.truncate(base_vals)
+        builder.values.push(Value(recv_slot, DataType.Scalar(sc), none))
+        builder.values.push(arg0)
+        let nz_blk = builder.continuation(none, at)
+        let go_nz = builder.edge(nz_blk)
+        builder.values.truncate(base_vals)
+        builder.close(Terminator.Branch(is_z.slot, take go_z, take go_nz))
+        builder.enter(z_blk)
+        let za = try builder.pop_value(at)
+        builder.emit(Operation.Integer(sc, 0u128), sc, at)
+        let z0 = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Equal, sc, za.slot, z0.slot), Scalar.Bool, at)
+        let j1 = builder.edge(done)
+        builder.close(Terminator.Jump(take j1))
+        builder.enter(nz_blk)
+        let nb = try builder.pop_value(at)
+        let na = try builder.pop_value(at)
+        builder.emit(Operation.Arithmetic(Arithmetic.Remainder, sc, na.slot, nb.slot), sc, at)
+        let r = try builder.pop_value(at)
+        builder.emit(Operation.Integer(sc, 0u128), sc, at)
+        let z1 = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Equal, sc, r.slot, z1.slot), Scalar.Bool, at)
+        let j2 = builder.edge(done)
+        builder.close(Terminator.Jump(take j2))
+        builder.enter(done)
+        return
+    }
+    if op == 77u8 {
+        builder.emit(Operation.Integer(sc, 0u128), sc, at)
+        let z = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Equal, sc, arg0.slot, z.slot), Scalar.Bool, at)
+        let is_z = try builder.pop_value(at)
+        let base_vals = builder.values.len()
+        let done = builder.continuation(present(DataType.Scalar(sc)), at)
+        let z_b = builder.continuation(none, at)
+        let go_z = builder.edge(z_b)
+        builder.values.push(recv)
+        builder.values.push(arg0)
+        let nz_b = builder.continuation(none, at)
+        let go_nz = builder.edge(nz_b)
+        builder.values.truncate(base_vals)
+        builder.close(Terminator.Branch(is_z.slot, take go_z, take go_nz))
+        builder.enter(z_b)
+        try emit_arithmetic_trap(mut builder, at)
+        builder.enter(nz_b)
+        let nb = try builder.pop_value(at)
+        let na = try builder.pop_value(at)
+        builder.emit(Operation.Arithmetic(Arithmetic.Remainder, sc, na.slot, nb.slot), sc, at)
+        let r = try builder.pop_value(at)
+        builder.emit(Operation.Integer(sc, 0u128), sc, at)
+        let z2 = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Equal, sc, r.slot, z2.slot), Scalar.Bool, at)
+        let exact = try builder.pop_value(at)
+        let na_slot = na.slot
+        builder.values.push(Value(na_slot, DataType.Scalar(sc), none))
+        let exact_b = builder.continuation(none, at)
+        let go_ex = builder.edge(exact_b)
+        builder.values.truncate(base_vals)
+        builder.values.push(Value(na_slot, DataType.Scalar(sc), none))
+        builder.values.push(nb)
+        builder.values.push(r)
+        let round_b = builder.continuation(none, at)
+        let go_rd = builder.edge(round_b)
+        builder.values.truncate(base_vals)
+        builder.close(Terminator.Branch(exact.slot, take go_ex, take go_rd))
+        builder.enter(exact_b)
+        let jex = builder.edge(done)
+        builder.close(Terminator.Jump(take jex))
+        builder.enter(round_b)
+        let rr = try builder.pop_value(at)
+        let rb = try builder.pop_value(at)
+        let ra = try builder.pop_value(at)
+        builder.emit(Operation.WrappingSub(sc, rb.slot, rr.slot), sc, at)
+        let inc = try builder.pop_value(at)
+        builder.emit(Operation.Arithmetic(Arithmetic.Add, sc, ra.slot, inc.slot), sc, at)
+        let jrd = builder.edge(done)
+        builder.close(Terminator.Jump(take jrd))
+        builder.enter(done)
+        return
+    }
+    if op == 78u8 {
+        let res_ty = DataType.Optional(CopyPayload.Scalar(sc))
+        builder.emit(Operation.Integer(sc, 0u128), sc, at)
+        let z = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Equal, sc, arg0.slot, z.slot), Scalar.Bool, at)
+        let is_z = try builder.pop_value(at)
+        let base_vals = builder.values.len()
+        let done = builder.continuation(present(res_ty), at)
+        let none_b = builder.continuation(none, at)
+        let go_none = builder.edge(none_b)
+        builder.values.push(recv)
+        builder.values.push(arg0)
+        let nz_b = builder.continuation(none, at)
+        let go_nz = builder.edge(nz_b)
+        builder.values.truncate(base_vals)
+        builder.close(Terminator.Branch(is_z.slot, take go_none, take go_nz))
+        builder.enter(none_b)
+        builder.emit_value(Operation.ConstructOptional(CopyPayload.Scalar(sc), none), res_ty, at)
+        let jn = builder.edge(done)
+        builder.close(Terminator.Jump(take jn))
+        builder.enter(nz_b)
+        let nb = try builder.pop_value(at)
+        let na = try builder.pop_value(at)
+        builder.emit(Operation.Arithmetic(Arithmetic.Remainder, sc, na.slot, nb.slot), sc, at)
+        let r = try builder.pop_value(at)
+        builder.emit(Operation.Integer(sc, 0u128), sc, at)
+        let z2 = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Equal, sc, r.slot, z2.slot), Scalar.Bool, at)
+        let exact = try builder.pop_value(at)
+        let na_slot = na.slot
+        builder.values.push(Value(na_slot, DataType.Scalar(sc), none))
+        let exact_b = builder.continuation(none, at)
+        let go_ex = builder.edge(exact_b)
+        builder.values.truncate(base_vals)
+        builder.values.push(Value(na_slot, DataType.Scalar(sc), none))
+        builder.values.push(nb)
+        builder.values.push(r)
+        let round_b = builder.continuation(none, at)
+        let go_rd = builder.edge(round_b)
+        builder.values.truncate(base_vals)
+        builder.close(Terminator.Branch(exact.slot, take go_ex, take go_rd))
+        builder.enter(exact_b)
+        let ea = try builder.pop_value(at)
+        builder.emit_value(Operation.ConstructOptional(CopyPayload.Scalar(sc), present(ea.slot)), res_ty, at)
+        let je = builder.edge(done)
+        builder.close(Terminator.Jump(take je))
+        builder.enter(round_b)
+        let rr = try builder.pop_value(at)
+        let rb = try builder.pop_value(at)
+        let ra = try builder.pop_value(at)
+        builder.emit(Operation.WrappingSub(sc, rb.slot, rr.slot), sc, at)
+        let addend = try builder.pop_value(at)
+        builder.emit(Operation.Integer(sc, full_mask), sc, at)
+        let max_v = try builder.pop_value(at)
+        builder.emit(Operation.WrappingSub(sc, max_v.slot, ra.slot), sc, at)
+        let room = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Greater, sc, addend.slot, room.slot), Scalar.Bool, at)
+        let ovf = try builder.pop_value(at)
+        let ovf_b = builder.continuation(none, at)
+        let go_ovf = builder.edge(ovf_b)
+        builder.values.push(ra)
+        builder.values.push(addend)
+        let ok_b = builder.continuation(none, at)
+        let go_ok = builder.edge(ok_b)
+        builder.values.truncate(base_vals)
+        builder.close(Terminator.Branch(ovf.slot, take go_ovf, take go_ok))
+        builder.enter(ovf_b)
+        builder.emit_value(Operation.ConstructOptional(CopyPayload.Scalar(sc), none), res_ty, at)
+        let jo = builder.edge(done)
+        builder.close(Terminator.Jump(take jo))
+        builder.enter(ok_b)
+        let oadd = try builder.pop_value(at)
+        let oa = try builder.pop_value(at)
+        builder.emit(Operation.WrappingAdd(sc, oa.slot, oadd.slot), sc, at)
+        let ans = try builder.pop_value(at)
+        builder.emit_value(Operation.ConstructOptional(CopyPayload.Scalar(sc), present(ans.slot)), res_ty, at)
+        let jok = builder.edge(done)
+        builder.close(Terminator.Jump(take jok))
+        builder.enter(done)
+        return
+    }
+    if op == 94u8 {
+        let la = try emit_u8_to_ascii_case(mut builder, recv, false, at)
+        let lb = try emit_u8_to_ascii_case(mut builder, arg0, false, at)
+        builder.emit(Operation.Compare(Comparison.Equal, Scalar.U8, la.slot, lb.slot), Scalar.Bool, at)
+        return
+    }
+    if op >= 102u8 && op <= 111u8 {
+        let present(DataType.Product(tuple_id)) = result_ty else { throw LoweringError.Inconsistent(at) }
+        let tup_ty = DataType.Product(tuple_id)
+        if op >= 102u8 && op <= 105u8 {
+            let is_rem = op == 103u8 || op == 105u8
+            let is_euclid = op == 104u8 || op == 105u8
+            let ovf = if sc.is_signed() {
+                builder.emit(Operation.Integer(sc, sign_bit), sc, at)
+                let mn = try builder.pop_value(at)
+                builder.emit(Operation.Compare(Comparison.Equal, sc, recv.slot, mn.slot), Scalar.Bool, at)
+                let is_mn = try builder.pop_value(at)
+                builder.emit(Operation.Integer(sc, full_mask), sc, at)
+                let m1 = try builder.pop_value(at)
+                builder.emit(Operation.Compare(Comparison.Equal, sc, arg0.slot, m1.slot), Scalar.Bool, at)
+                let is_m1 = try builder.pop_value(at)
+                builder.emit(Operation.Bitwise(mettle_ir.Bitwise.And, Scalar.Bool, is_mn.slot, is_m1.slot), Scalar.Bool, at)
+                try builder.pop_value(at)
+            } else {
+                builder.emit(Operation.Boolean(false), Scalar.Bool, at)
+                try builder.pop_value(at)
+            }
+            builder.values.push(ovf)
+            try emit_div_or_rem(mut builder, sc, recv, arg0, is_rem, is_euclid, 0u8, at)
+            let val = try builder.pop_value(at)
+            let ovf_after = try builder.pop_value(at)
+            builder.emit_value(Operation.Construct(tuple_id, alloc.vec.from_array([val.slot, ovf_after.slot])), tup_ty, at)
+            return
+        }
+        if op == 106u8 || op == 107u8 {
+            let amt_sc = try arg0.scalar(at)
+            builder.emit(Operation.Integer(amt_sc, width as u128), amt_sc, at)
+            let w_amt = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.GreaterEqual, amt_sc, arg0.slot, w_amt.slot), Scalar.Bool, at)
+            let ovf = try builder.pop_value(at)
+            builder.emit(Operation.Integer(amt_sc, (width - 1u32) as u128), amt_sc, at)
+            let mask_amt = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.And, amt_sc, arg0.slot, mask_amt.slot), amt_sc, at)
+            let m_amt = try builder.pop_value(at)
+            let dir = if op == 106u8 { Shift.Left } else { Shift.Right }
+            builder.emit(Operation.Shift(dir, sc, amt_sc, recv.slot, m_amt.slot), sc, at)
+            let shifted = try builder.pop_value(at)
+            builder.emit_value(Operation.Construct(tuple_id, alloc.vec.from_array([shifted.slot, ovf.slot])), tup_ty, at)
+            return
+        }
+        if op == 108u8 {
+            let exp_sc = try arg0.scalar(at)
+            let base_vals = builder.values.len()
+            builder.emit(Operation.Integer(sc, 1u128), sc, at)
+            let init_acc = try builder.pop_value(at)
+            builder.emit(Operation.Boolean(false), Scalar.Bool, at)
+            let init_ovf = try builder.pop_value(at)
+            builder.values.push(init_acc)
+            builder.values.push(recv)
+            builder.values.push(arg0)
+            builder.values.push(init_ovf)
+            let hdr = builder.continuation(none, at)
+            let enter_h = builder.edge(hdr)
+            builder.values.truncate(base_vals)
+            builder.close(Terminator.Jump(take enter_h))
+            builder.enter(hdr)
+            let c_ovf = try builder.pop_value(at)
+            let c_exp = try builder.pop_value(at)
+            let c_base = try builder.pop_value(at)
+            let c_acc = try builder.pop_value(at)
+            builder.emit(Operation.Integer(exp_sc, 0u128), exp_sc, at)
+            let ze = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.NotEqual, exp_sc, c_exp.slot, ze.slot), Scalar.Bool, at)
+            let more = try builder.pop_value(at)
+            let c_acc_s = c_acc.slot
+            let c_ovf_s = c_ovf.slot
+            builder.values.push(Value(c_acc_s, DataType.Scalar(sc), none))
+            builder.values.push(c_base)
+            builder.values.push(c_exp)
+            builder.values.push(Value(c_ovf_s, DataType.Scalar(Scalar.Bool), none))
+            let body_b = builder.continuation(none, at)
+            let go_body = builder.edge(body_b)
+            builder.values.truncate(base_vals)
+            builder.values.push(Value(c_acc_s, DataType.Scalar(sc), none))
+            builder.values.push(Value(c_ovf_s, DataType.Scalar(Scalar.Bool), none))
+            let exit_b = builder.continuation(none, at)
+            let go_exit = builder.edge(exit_b)
+            builder.values.truncate(base_vals)
+            builder.close(Terminator.Branch(more.slot, take go_body, take go_exit))
+            builder.enter(body_b)
+            let b_ovf = try builder.pop_value(at)
+            let b_exp = try builder.pop_value(at)
+            let b_base = try builder.pop_value(at)
+            let b_acc = try builder.pop_value(at)
+            builder.emit(Operation.Integer(exp_sc, 1u128), exp_sc, at)
+            let e1 = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.And, exp_sc, b_exp.slot, e1.slot), exp_sc, at)
+            let odd_bit = try builder.pop_value(at)
+            builder.emit(Operation.Integer(exp_sc, 0u128), exp_sc, at)
+            let ez = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.NotEqual, exp_sc, odd_bit.slot, ez.slot), Scalar.Bool, at)
+            let is_odd = try builder.pop_value(at)
+            let b_acc_s = b_acc.slot
+            let b_base_s = b_base.slot
+            let b_exp_s = b_exp.slot
+            let b_ovf_s = b_ovf.slot
+            builder.values.push(Value(b_acc_s, DataType.Scalar(sc), none))
+            builder.values.push(Value(b_base_s, DataType.Scalar(sc), none))
+            builder.values.push(Value(b_exp_s, DataType.Scalar(exp_sc), none))
+            builder.values.push(Value(b_ovf_s, DataType.Scalar(Scalar.Bool), none))
+            let mul_b = builder.continuation(none, at)
+            let go_mul = builder.edge(mul_b)
+            builder.values.truncate(base_vals)
+            builder.values.push(Value(b_acc_s, DataType.Scalar(sc), none))
+            builder.values.push(Value(b_base_s, DataType.Scalar(sc), none))
+            builder.values.push(Value(b_exp_s, DataType.Scalar(exp_sc), none))
+            builder.values.push(Value(b_ovf_s, DataType.Scalar(Scalar.Bool), none))
+            let after_m = builder.continuation(none, at)
+            let skip_mul = builder.edge(after_m)
+            builder.values.truncate(base_vals)
+            builder.close(Terminator.Branch(is_odd.slot, take go_mul, take skip_mul))
+            builder.enter(mul_b)
+            let m_ovf = try builder.pop_value(at)
+            let m_exp = try builder.pop_value(at)
+            let m_base = try builder.pop_value(at)
+            let m_acc = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(11u8, tup_ty, m_acc.slot, m_base.slot, 0usize, 1u8)), tup_ty, at)
+            let mt = try builder.pop_value(at)
+            builder.emit(Operation.Project(tuple_id, 0usize, mt.slot), sc, at)
+            let new_acc = try builder.pop_value(at)
+            builder.emit(Operation.Project(tuple_id, 1usize, mt.slot), Scalar.Bool, at)
+            let mul_ovf = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Or, Scalar.Bool, m_ovf.slot, mul_ovf.slot), Scalar.Bool, at)
+            let acc_ovf = try builder.pop_value(at)
+            builder.values.push(new_acc)
+            builder.values.push(m_base)
+            builder.values.push(m_exp)
+            builder.values.push(acc_ovf)
+            let jm = builder.edge(after_m)
+            builder.values.truncate(base_vals)
+            builder.close(Terminator.Jump(take jm))
+            builder.enter(after_m)
+            let a_ovf = try builder.pop_value(at)
+            let a_exp = try builder.pop_value(at)
+            let a_base = try builder.pop_value(at)
+            let a_acc = try builder.pop_value(at)
+            builder.emit(Operation.Integer(exp_sc, 1u128), exp_sc, at)
+            let sh1 = try builder.pop_value(at)
+            builder.emit(Operation.Shift(Shift.Right, exp_sc, exp_sc, a_exp.slot, sh1.slot), exp_sc, at)
+            let n_exp = try builder.pop_value(at)
+            builder.emit(Operation.Integer(exp_sc, 0u128), exp_sc, at)
+            let ez2 = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.NotEqual, exp_sc, n_exp.slot, ez2.slot), Scalar.Bool, at)
+            let need_sq = try builder.pop_value(at)
+            let a_acc_s = a_acc.slot
+            let a_ovf_s = a_ovf.slot
+            builder.values.push(Value(a_acc_s, DataType.Scalar(sc), none))
+            builder.values.push(a_base)
+            builder.values.push(n_exp)
+            builder.values.push(Value(a_ovf_s, DataType.Scalar(Scalar.Bool), none))
+            let sq_b = builder.continuation(none, at)
+            let go_sq = builder.edge(sq_b)
+            builder.values.truncate(base_vals)
+            builder.values.push(Value(a_acc_s, DataType.Scalar(sc), none))
+            builder.values.push(Value(a_ovf_s, DataType.Scalar(Scalar.Bool), none))
+            let done_e = builder.edge(exit_b)
+            builder.values.truncate(base_vals)
+            builder.close(Terminator.Branch(need_sq.slot, take go_sq, take done_e))
+            builder.enter(sq_b)
+            let s_ovf = try builder.pop_value(at)
+            let s_exp = try builder.pop_value(at)
+            let s_base = try builder.pop_value(at)
+            let s_acc = try builder.pop_value(at)
+            builder.emit_value(Operation.Ext(ExtOp.make(11u8, tup_ty, s_base.slot, s_base.slot, 0usize, 1u8)), tup_ty, at)
+            let st = try builder.pop_value(at)
+            builder.emit(Operation.Project(tuple_id, 0usize, st.slot), sc, at)
+            let n_base = try builder.pop_value(at)
+            builder.emit(Operation.Project(tuple_id, 1usize, st.slot), Scalar.Bool, at)
+            let sq_ovf = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Or, Scalar.Bool, s_ovf.slot, sq_ovf.slot), Scalar.Bool, at)
+            let n_ovf = try builder.pop_value(at)
+            builder.values.push(s_acc)
+            builder.values.push(n_base)
+            builder.values.push(s_exp)
+            builder.values.push(n_ovf)
+            let back = builder.edge(hdr)
+            builder.values.truncate(base_vals)
+            builder.close(Terminator.Jump(take back))
+            builder.enter(exit_b)
+            let fin_ovf = try builder.pop_value(at)
+            let fin_acc = try builder.pop_value(at)
+            builder.emit_value(Operation.Construct(tuple_id, alloc.vec.from_array([fin_acc.slot, fin_ovf.slot])), tup_ty, at)
+            return
+        }
+        if op == 109u8 {
+            let s_sc = signed_counterpart(sc)
+            builder.emit(Operation.Cast(s_sc, sc, arg0.slot), sc, at)
+            let rhs_u = try builder.pop_value(at)
+            builder.emit(Operation.WrappingAdd(sc, recv.slot, rhs_u.slot), sc, at)
+            let sum = try builder.pop_value(at)
+            builder.emit(Operation.Integer(s_sc, 0u128), s_sc, at)
+            let zs = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.Less, s_sc, arg0.slot, zs.slot), Scalar.Bool, at)
+            let neg = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.Greater, sc, sum.slot, recv.slot), Scalar.Bool, at)
+            let gt = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.Less, sc, sum.slot, recv.slot), Scalar.Bool, at)
+            let lt = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.And, Scalar.Bool, neg.slot, gt.slot), Scalar.Bool, at)
+            let ovf_n = try builder.pop_value(at)
+            builder.emit(Operation.Boolean(true), Scalar.Bool, at)
+            let t_b = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Xor, Scalar.Bool, neg.slot, t_b.slot), Scalar.Bool, at)
+            let pos = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.And, Scalar.Bool, pos.slot, lt.slot), Scalar.Bool, at)
+            let ovf_p = try builder.pop_value(at)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Or, Scalar.Bool, ovf_n.slot, ovf_p.slot), Scalar.Bool, at)
+            let ovf = try builder.pop_value(at)
+            builder.emit_value(Operation.Construct(tuple_id, alloc.vec.from_array([sum.slot, ovf.slot])), tup_ty, at)
+            return
+        }
+        if op == 110u8 {
+            let u_sc = unsigned_counterpart(sc)
+            builder.emit(Operation.Cast(sc, u_sc, recv.slot), u_sc, at)
+            let ru = try builder.pop_value(at)
+            builder.emit(Operation.WrappingAdd(u_sc, ru.slot, arg0.slot), u_sc, at)
+            let sum_u = try builder.pop_value(at)
+            builder.emit(Operation.Cast(u_sc, sc, sum_u.slot), sc, at)
+            let val = try builder.pop_value(at)
+            builder.emit(Operation.Integer(u_sc, signed_max), u_sc, at)
+            let max_u = try builder.pop_value(at)
+            builder.emit(Operation.WrappingSub(u_sc, max_u.slot, ru.slot), u_sc, at)
+            let room = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.Greater, u_sc, arg0.slot, room.slot), Scalar.Bool, at)
+            let ovf = try builder.pop_value(at)
+            builder.emit_value(Operation.Construct(tuple_id, alloc.vec.from_array([val.slot, ovf.slot])), tup_ty, at)
+            return
+        }
+        if op == 111u8 {
+            let u_sc = unsigned_counterpart(sc)
+            builder.emit(Operation.Cast(sc, u_sc, recv.slot), u_sc, at)
+            let ru = try builder.pop_value(at)
+            builder.emit(Operation.WrappingSub(u_sc, ru.slot, arg0.slot), u_sc, at)
+            let diff_u = try builder.pop_value(at)
+            builder.emit(Operation.Cast(u_sc, sc, diff_u.slot), sc, at)
+            let val = try builder.pop_value(at)
+            builder.emit(Operation.Integer(u_sc, sign_bit), u_sc, at)
+            let min_u = try builder.pop_value(at)
+            builder.emit(Operation.WrappingSub(u_sc, ru.slot, min_u.slot), u_sc, at)
+            let dist = try builder.pop_value(at)
+            builder.emit(Operation.Compare(Comparison.Greater, u_sc, arg0.slot, dist.slot), Scalar.Bool, at)
+            let ovf = try builder.pop_value(at)
+            builder.emit_value(Operation.Construct(tuple_id, alloc.vec.from_array([val.slot, ovf.slot])), tup_ty, at)
+            return
+        }
     }
     throw LoweringError.Inconsistent(at)
 }
@@ -3467,12 +4455,11 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
             builder.emit(Operation.Integer(sc, bits), sc, span)
             return
         },
-        Binding.ScalarMethod(op, _, _, _) => {
-            if op > 50u8 { throw LoweringError.Inconsistent(span) }
-            let arg1 = if op == 50u8 { present(try builder.pop_value(span)) } else { none }
-            let arg0 = if op >= 22u8 { present(try builder.pop_value(span)) } else { none }
+        Binding.ScalarMethod(op, _, arg0_node, arg1_node) => {
+            let arg1 = if arg1_node.index != 0u32 { present(try builder.pop_value(span)) } else { none }
+            let arg0 = if arg0_node.index != 0u32 { present(try builder.pop_value(span)) } else { none }
             let recv = try builder.pop_value(span)
-            try lower_scalar_method(mut builder, op, recv, arg0, arg1, span)
+            try lower_scalar_method(mut builder, op, recv, arg0, arg1, value_type(fact), span)
             return
         },
         Binding.TextSplit(kind, _, _) => {
@@ -4973,6 +5960,254 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
         let operand = try builder.pop_value(span)
         let present(res_ty) = value_type(fact) else { throw LoweringError.Inconsistent(span) }
         builder.emit_value(Operation.Ext(ExtOp.make(42u8, res_ty, operand.slot)), res_ty, span)
+        return
+    }
+    if k == 43u8 {
+        let vc = try builder.pop_value(span)
+        let vb = try builder.pop_value(span)
+        let va = try builder.pop_value(span)
+        let present(res_ty) = value_type(fact) else { throw LoweringError.Inconsistent(span) }
+        builder.emit_value(Operation.Ext(ExtOp.make(43u8, res_ty, va.slot, vb.slot, vc.slot)), res_ty, span)
+        return
+    }
+    if k == 44u8 {
+        let vc = if c.index != 0u32 { present(try builder.pop_value(span)) } else { none }
+        let vb = if b.index != 0u32 { present(try builder.pop_value(span)) } else { none }
+        let va = try builder.pop_value(span)
+        let present(res_ty) = value_type(fact) else { throw LoweringError.Inconsistent(span) }
+        if flags == 56u8 {
+            builder.values.push(va)
+            return
+        }
+        if flags == 53u8 {
+            let DataType.Enumeration(cat_id) = res_ty else { throw LoweringError.Inconsistent(span) }
+            let cat_enum = read checked[cat_id.module_index].enumerations[cat_id.index]
+            let present(nan_i) = cat_enum.variant_indices.get(b"Nan".to_vec()) else { throw LoweringError.Inconsistent(span) }
+            let present(inf_i) = cat_enum.variant_indices.get(b"Infinite".to_vec()) else { throw LoweringError.Inconsistent(span) }
+            let present(zero_i) = cat_enum.variant_indices.get(b"Zero".to_vec()) else { throw LoweringError.Inconsistent(span) }
+            let present(sub_i) = cat_enum.variant_indices.get(b"Subnormal".to_vec()) else { throw LoweringError.Inconsistent(span) }
+            let present(norm_i) = cat_enum.variant_indices.get(b"Normal".to_vec()) else { throw LoweringError.Inconsistent(span) }
+            let nan_b = cat_enum.variants[*nan_i].discriminant_bits
+            let inf_b = cat_enum.variants[*inf_i].discriminant_bits
+            let zero_b = cat_enum.variants[*zero_i].discriminant_bits
+            let sub_b = cat_enum.variants[*sub_i].discriminant_bits
+            let norm_b = cat_enum.variants[*norm_i].discriminant_bits
+            let f_sc = try va.scalar(span)
+            let is_f32 = f_sc.is(Scalar.F32)
+            let u_sc = if is_f32 { Scalar.U32 } else { Scalar.U64 }
+            let exp_mask: u128 = if is_f32 { 0x7f800000u128 } else { 0x7ff0000000000000u128 }
+            let frac_mask: u128 = if is_f32 { 0x007fffffu128 } else { 0x000fffffffffffffu128 }
+            builder.emit(Operation.Ext(ExtOp.make(22u8, DataType.Scalar(u_sc), va.slot)), u_sc, span)
+            let bits = try builder.pop_value(span)
+            builder.emit(Operation.Integer(u_sc, exp_mask), u_sc, span)
+            let em = try builder.pop_value(span)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.And, u_sc, bits.slot, em.slot), u_sc, span)
+            let exp = try builder.pop_value(span)
+            builder.emit(Operation.Integer(u_sc, frac_mask), u_sc, span)
+            let fm = try builder.pop_value(span)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.And, u_sc, bits.slot, fm.slot), u_sc, span)
+            let frac = try builder.pop_value(span)
+            builder.emit(Operation.Integer(u_sc, 0u128), u_sc, span)
+            let uz = try builder.pop_value(span)
+            builder.emit(Operation.Compare(Comparison.Equal, u_sc, exp.slot, uz.slot), Scalar.Bool, span)
+            let exp_z = try builder.pop_value(span)
+            builder.emit(Operation.Compare(Comparison.Equal, u_sc, exp.slot, em.slot), Scalar.Bool, span)
+            let exp_max = try builder.pop_value(span)
+            builder.emit(Operation.Compare(Comparison.Equal, u_sc, frac.slot, uz.slot), Scalar.Bool, span)
+            let frac_z = try builder.pop_value(span)
+            let frac_z_slot = frac_z.slot
+            let base_vals = builder.values.len()
+            let done = builder.continuation(present(res_ty), span)
+            builder.values.push(Value(frac_z_slot, DataType.Scalar(Scalar.Bool), none))
+            let ez_b = builder.continuation(none, span)
+            let go_ez = builder.edge(ez_b)
+            builder.values.truncate(base_vals)
+            builder.values.push(exp_max)
+            builder.values.push(Value(frac_z_slot, DataType.Scalar(Scalar.Bool), none))
+            let enz_b = builder.continuation(none, span)
+            let go_enz = builder.edge(enz_b)
+            builder.values.truncate(base_vals)
+            builder.close(Terminator.Branch(exp_z.slot, take go_ez, take go_enz))
+            builder.enter(ez_b)
+            let fz0 = try builder.pop_value(span)
+            let z_blk = builder.continuation(none, span)
+            let sub_blk = builder.continuation(none, span)
+            let gz = builder.edge(z_blk)
+            let gsub = builder.edge(sub_blk)
+            builder.close(Terminator.Branch(fz0.slot, take gz, take gsub))
+            builder.enter(z_blk)
+            builder.emit_value(Operation.EnumVariant(cat_id, zero_b), res_ty, span)
+            let jz = builder.edge(done)
+            builder.close(Terminator.Jump(take jz))
+            builder.enter(sub_blk)
+            builder.emit_value(Operation.EnumVariant(cat_id, sub_b), res_ty, span)
+            let js = builder.edge(done)
+            builder.close(Terminator.Jump(take js))
+            builder.enter(enz_b)
+            let fz1 = try builder.pop_value(span)
+            let emx = try builder.pop_value(span)
+            builder.values.push(fz1)
+            let sp_blk = builder.continuation(none, span)
+            let go_sp = builder.edge(sp_blk)
+            builder.values.truncate(base_vals)
+            let nm_blk = builder.continuation(none, span)
+            let go_nm = builder.edge(nm_blk)
+            builder.close(Terminator.Branch(emx.slot, take go_sp, take go_nm))
+            builder.enter(nm_blk)
+            builder.emit_value(Operation.EnumVariant(cat_id, norm_b), res_ty, span)
+            let jn = builder.edge(done)
+            builder.close(Terminator.Jump(take jn))
+            builder.enter(sp_blk)
+            let fz2 = try builder.pop_value(span)
+            let inf_blk = builder.continuation(none, span)
+            let nan_blk = builder.continuation(none, span)
+            let gi = builder.edge(inf_blk)
+            let gn = builder.edge(nan_blk)
+            builder.close(Terminator.Branch(fz2.slot, take gi, take gn))
+            builder.enter(inf_blk)
+            builder.emit_value(Operation.EnumVariant(cat_id, inf_b), res_ty, span)
+            let ji = builder.edge(done)
+            builder.close(Terminator.Jump(take ji))
+            builder.enter(nan_blk)
+            builder.emit_value(Operation.EnumVariant(cat_id, nan_b), res_ty, span)
+            let jna = builder.edge(done)
+            builder.close(Terminator.Jump(take jna))
+            builder.enter(done)
+            return
+        }
+        if flags == 54u8 {
+            let present(rb) = vb else { throw LoweringError.Inconsistent(span) }
+            let DataType.Enumeration(ord_id) = res_ty else { throw LoweringError.Inconsistent(span) }
+            let ord_enum = read checked[ord_id.module_index].enumerations[ord_id.index]
+            let present(less_i) = ord_enum.variant_indices.get(b"Less".to_vec()) else { throw LoweringError.Inconsistent(span) }
+            let present(eq_i) = ord_enum.variant_indices.get(b"Equal".to_vec()) else { throw LoweringError.Inconsistent(span) }
+            let present(gt_i) = ord_enum.variant_indices.get(b"Greater".to_vec()) else { throw LoweringError.Inconsistent(span) }
+            let less_b = ord_enum.variants[*less_i].discriminant_bits
+            let eq_b = ord_enum.variants[*eq_i].discriminant_bits
+            let gt_b = ord_enum.variants[*gt_i].discriminant_bits
+            let f_sc = try va.scalar(span)
+            let is_f32 = f_sc.is(Scalar.F32)
+            let u_sc = if is_f32 { Scalar.U32 } else { Scalar.U64 }
+            let i_sc = if is_f32 { Scalar.I32 } else { Scalar.I64 }
+            let sh_top: u128 = if is_f32 { 31u128 } else { 63u128 }
+            builder.emit(Operation.Ext(ExtOp.make(22u8, DataType.Scalar(u_sc), va.slot)), u_sc, span)
+            let au = try builder.pop_value(span)
+            builder.emit(Operation.Cast(u_sc, i_sc, au.slot), i_sc, span)
+            let ai = try builder.pop_value(span)
+            builder.emit(Operation.Integer(Scalar.U32, sh_top), Scalar.U32, span)
+            let sht = try builder.pop_value(span)
+            builder.emit(Operation.Integer(Scalar.U32, 1u128), Scalar.U32, span)
+            let sh1 = try builder.pop_value(span)
+            builder.emit(Operation.Shift(Shift.Right, i_sc, Scalar.U32, ai.slot, sht.slot), i_sc, span)
+            let am0 = try builder.pop_value(span)
+            builder.emit(Operation.Cast(i_sc, u_sc, am0.slot), u_sc, span)
+            let am1 = try builder.pop_value(span)
+            builder.emit(Operation.Shift(Shift.Right, u_sc, Scalar.U32, am1.slot, sh1.slot), u_sc, span)
+            let am2 = try builder.pop_value(span)
+            builder.emit(Operation.Cast(u_sc, i_sc, am2.slot), i_sc, span)
+            let am3 = try builder.pop_value(span)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Xor, i_sc, ai.slot, am3.slot), i_sc, span)
+            let ka = try builder.pop_value(span)
+            builder.emit(Operation.Ext(ExtOp.make(22u8, DataType.Scalar(u_sc), rb.slot)), u_sc, span)
+            let bu = try builder.pop_value(span)
+            builder.emit(Operation.Cast(u_sc, i_sc, bu.slot), i_sc, span)
+            let bi = try builder.pop_value(span)
+            builder.emit(Operation.Shift(Shift.Right, i_sc, Scalar.U32, bi.slot, sht.slot), i_sc, span)
+            let bm0 = try builder.pop_value(span)
+            builder.emit(Operation.Cast(i_sc, u_sc, bm0.slot), u_sc, span)
+            let bm1 = try builder.pop_value(span)
+            builder.emit(Operation.Shift(Shift.Right, u_sc, Scalar.U32, bm1.slot, sh1.slot), u_sc, span)
+            let bm2 = try builder.pop_value(span)
+            builder.emit(Operation.Cast(u_sc, i_sc, bm2.slot), i_sc, span)
+            let bm3 = try builder.pop_value(span)
+            builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Xor, i_sc, bi.slot, bm3.slot), i_sc, span)
+            let kb = try builder.pop_value(span)
+            builder.emit(Operation.Compare(Comparison.Less, i_sc, ka.slot, kb.slot), Scalar.Bool, span)
+            let is_lt = try builder.pop_value(span)
+            builder.emit(Operation.Compare(Comparison.Equal, i_sc, ka.slot, kb.slot), Scalar.Bool, span)
+            let is_eq = try builder.pop_value(span)
+            let base_vals = builder.values.len()
+            let done = builder.continuation(present(res_ty), span)
+            let lt_blk = builder.continuation(none, span)
+            let go_lt = builder.edge(lt_blk)
+            builder.values.push(is_eq)
+            let ge_blk = builder.continuation(none, span)
+            let go_ge = builder.edge(ge_blk)
+            builder.values.truncate(base_vals)
+            builder.close(Terminator.Branch(is_lt.slot, take go_lt, take go_ge))
+            builder.enter(lt_blk)
+            builder.emit_value(Operation.EnumVariant(ord_id, less_b), res_ty, span)
+            let jl = builder.edge(done)
+            builder.close(Terminator.Jump(take jl))
+            builder.enter(ge_blk)
+            let eq_v = try builder.pop_value(span)
+            let eq_blk = builder.continuation(none, span)
+            let gt_blk = builder.continuation(none, span)
+            let geq = builder.edge(eq_blk)
+            let ggt = builder.edge(gt_blk)
+            builder.close(Terminator.Branch(eq_v.slot, take geq, take ggt))
+            builder.enter(eq_blk)
+            builder.emit_value(Operation.EnumVariant(ord_id, eq_b), res_ty, span)
+            let jeq = builder.edge(done)
+            builder.close(Terminator.Jump(take jeq))
+            builder.enter(gt_blk)
+            builder.emit_value(Operation.EnumVariant(ord_id, gt_b), res_ty, span)
+            let jgt = builder.edge(done)
+            builder.close(Terminator.Jump(take jgt))
+            builder.enter(done)
+            return
+        }
+        if flags == 55u8 {
+            let DataType.Product(tuple_id) = res_ty else { throw LoweringError.Inconsistent(span) }
+            let f_sc = try va.scalar(span)
+            let f_ty = DataType.Scalar(f_sc)
+            builder.emit_value(Operation.Ext(ExtOp.make(44u8, f_ty, va.slot, 0usize, 0usize, 14u8)), f_ty, span)
+            let sv = try builder.pop_value(span)
+            builder.emit_value(Operation.Ext(ExtOp.make(44u8, f_ty, va.slot, 0usize, 0usize, 15u8)), f_ty, span)
+            let cv = try builder.pop_value(span)
+            builder.emit_value(Operation.Construct(tuple_id, alloc.vec.from_array([sv.slot, cv.slot])), res_ty, span)
+            return
+        }
+        if flags == 52u8 {
+            let present(vmin) = vb else { throw LoweringError.Inconsistent(span) }
+            let present(vmax) = vc else { throw LoweringError.Inconsistent(span) }
+            let f_sc = try va.scalar(span)
+            builder.emit(Operation.Compare(Comparison.LessEqual, f_sc, vmin.slot, vmax.slot), Scalar.Bool, span)
+            let bounds_ok = try builder.pop_value(span)
+            let base_vals = builder.values.len()
+            let done = builder.continuation(present(res_ty), span)
+            builder.values.push(va)
+            builder.values.push(vmin)
+            builder.values.push(vmax)
+            let ok_b = builder.continuation(none, span)
+            let go_ok = builder.edge(ok_b)
+            builder.values.truncate(base_vals)
+            let bad_b = builder.continuation(none, span)
+            let go_bad = builder.edge(bad_b)
+            builder.close(Terminator.Branch(bounds_ok.slot, take go_ok, take go_bad))
+            builder.enter(bad_b)
+            builder.emit_value(Operation.StaticView(b"clamp bounds require non-NaN min <= max".to_vec(), true), DataType.StaticText, span)
+            let msg = try builder.pop_value(span)
+            builder.close(Terminator.Panic(msg.slot))
+            builder.enter(ok_b)
+            let cmax = try builder.pop_value(span)
+            let cmin = try builder.pop_value(span)
+            let cx = try builder.pop_value(span)
+            builder.emit_value(Operation.Ext(ExtOp.make(44u8, res_ty, cx.slot, cmin.slot, cmax.slot, 52u8)), res_ty, span)
+            let jok = builder.edge(done)
+            builder.close(Terminator.Jump(take jok))
+            builder.enter(done)
+            return
+        }
+        let b_slot = if let present(v) = vb { v.slot } else { 0usize }
+        let c_slot = if let present(v) = vc { v.slot } else { 0usize }
+        builder.emit_value(Operation.Ext(ExtOp.make(44u8, res_ty, va.slot, b_slot, c_slot, flags)), res_ty, span)
+        return
+    }
+    if k == 45u8 {
+        let va = try builder.pop_value(span)
+        let present(res_ty) = value_type(fact) else { throw LoweringError.Inconsistent(span) }
+        builder.emit_value(Operation.Ext(ExtOp.make(45u8, res_ty, va.slot, 0usize, 0usize, flags)), res_ty, span)
         return
     }
     if k == 51u8 {

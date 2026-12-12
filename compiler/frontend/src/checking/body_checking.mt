@@ -300,7 +300,9 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
     var tuple_elem_types = List<ValueType>()
     var iterator: FunctionId? = none
     let element = if source.kind.is(NodeKind.Range) {
-        if source.children.end - source.children.begin != 2u32 { throw unsupported(source.span) }
+        if source.children.end - source.children.begin != 2u32 {
+            throw CheckError(CheckPhase.Type, item.span, "for requires a concrete range or array")
+        }
         let lower = try expression(context, mut body, child(parsed, source, 0), reachable)
         let upper = try expression(context, mut body, child(parsed, source, 1), reachable && lower.is_present())
         if let present(first) = lower, let present(last) = upper {
@@ -429,7 +431,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                     } else { throw unsupported(source.span) }
                 },
                 none => none,
-                _ => { throw unsupported(source.span) }
+                _ => { throw CheckError(CheckPhase.Type, item.span, "for requires a concrete range or array") }
             }
         }
     }

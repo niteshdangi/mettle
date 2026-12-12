@@ -2,7 +2,7 @@ import alloc.hash_map.Set
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, EffectPayload, OutcomeType, PointerAccess, Scalar, SliceBacking, SliceElement }
-import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, IndirectEffect, Local, SpecializedEffect, ValueType, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, expression, finish_expression, function_target, module_target, name, node, operator_span, optional_cell_deref, receiver_loan_initializer, receiver_loan_uses, require_byte_result_source, require_cell_result_source, require_type, scalar_array_annotation, signature_type, tagged_expression, ungroup, unsupported }
+import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, IndirectEffect, Local, SpecializedEffect, ValueType, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, expression, finish_expression, function_target, module_target, name, node, operator_span, optional_cell_deref, receiver_loan_initializer, receiver_loan_uses, require_byte_result_source, require_cell_result_source, require_type, scalar_array_annotation, signature_type, source_file, tagged_expression, ungroup, unsupported }
 import super.patterns.{ bind_copy_tuple_pattern, bind_variant_payload, coerce_placeholder_value, is_mut_borrow_expr, optional_pattern, pattern_variant }
 import super.loans.PlaceRoot
 import super.super.assembly
@@ -423,6 +423,40 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
         }
         let wildcard = pattern.kind.is(NodeKind.PatternWildcard)
         let tuple = pattern.kind.is(NodeKind.PatternTuple)
+        if pattern.kind.is(NodeKind.PatternVariant) || pattern.kind.is(NodeKind.PatternLiteral) ||
+            pattern.kind.is(NodeKind.PatternRange) {
+            throw CheckError(CheckPhase.Type, pattern.span, "refutable pattern requires 'else' branch")
+        }
+        if pattern.kind.is(NodeKind.PatternArray) {
+            for pos in pattern.children.begin..pattern.children.end {
+                let elem = node(parsed, parsed.children[pos as usize])
+                let bind_opt = if elem.kind.is(NodeKind.Name) {
+                    present(elem)
+                } else if elem.kind.is(NodeKind.PatternAt) && elem.children.end > elem.children.begin {
+                    let head = node(parsed, child(parsed, elem, 0u32))
+                    if head.kind.is(NodeKind.Name) { present(head) } else { none }
+                } else { none }
+                if let present(bnode) = bind_opt {
+                    let bname = try name(bytes, parsed, bnode)
+                    for prev_pos in pattern.children.begin..pos {
+                        let pelem = node(parsed, parsed.children[prev_pos as usize])
+                        let pbind_opt = if pelem.kind.is(NodeKind.Name) {
+                            present(pelem)
+                        } else if pelem.kind.is(NodeKind.PatternAt) && pelem.children.end > pelem.children.begin {
+                            let phead = node(parsed, child(parsed, pelem, 0u32))
+                            if phead.kind.is(NodeKind.Name) { present(phead) } else { none }
+                        } else { none }
+                        if let present(pnode) = pbind_opt {
+                            let pname = try name(bytes, parsed, pnode)
+                            if pname.as_slice() == bname.as_slice() {
+                                throw CheckError(CheckPhase.Name, bnode.span, "duplicate pattern binding")
+                            }
+                        }
+                    }
+                }
+            }
+            throw unsupported(pattern.span)
+        }
         if !wildcard && !tuple && !pattern.kind.is(NodeKind.Name) { throw unsupported(pattern.span) }
         if tuple && writable { throw unsupported(pattern.span) }
         if count < 2u32 || count > 3u32 { throw unsupported(item.span) }
@@ -430,14 +464,16 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
         let annotation = if count == 3u32 {
             let syntax = node(parsed, child(parsed, item, 1u32))
             if syntax.kind.is(NodeKind.TypeArray) {
-                if let success(arr) = capture scalar_array_annotation(bytes, parsed, syntax) {
-                    present(ValueType.Array(arr))
-                } else {
-                    let elem = node(parsed, child(parsed, syntax, 0u32))
-                    let resolved = try signature_type(context.sources, context.declarations, context.layouts, context.mounts,
-                        context.libraries, context.owner.module_index, elem, true, false, false, true)
-                    let present(se) = SliceElement.from_data(resolved) else { throw unsupported(syntax.span) }
-                    present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
+                match capture scalar_array_annotation(bytes, parsed, syntax) {
+                    success(arr) => present(ValueType.Array(arr)),
+                    failure(err) => {
+                        if let CheckPhase.Limit = err.phase { throw err }
+                        let elem = node(parsed, child(parsed, syntax, 0u32))
+                        let resolved = try signature_type(context.sources, context.declarations, context.layouts, context.mounts,
+                            context.libraries, context.owner.module_index, elem, true, false, false, true)
+                        let present(se) = SliceElement.from_data(resolved) else { throw unsupported(syntax.span) }
+                        present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
+                    }
                 }
             } else {
                 let value = try signature_type(context.sources, context.declarations, context.layouts, context.mounts,
@@ -474,7 +510,38 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
         let actual = if discard_place, let present(place) = take ignored {
             binding = present(Binding.DiscardPlace)
             place.target.scalar
-        } else { try expression(context, mut body, initializer, reachable, view, false, annotation) }
+        } else {
+            if let present(ValueType.Callable(contract)) = annotation {
+                let init_node = node(parsed, ungroup(parsed, initializer))
+                if init_node.kind.is(NodeKind.Name) {
+                    let ident = try name(bytes, parsed, init_node)
+                    if context.declarations[context.owner.module_index].names.contains_key(ident),
+                        let success(decl) = capture function_target(context, context.owner.module_index, ident, init_node.span),
+                        let present(fidx) = context.declarations[decl.module_index].definition_ids[decl.index] {
+                        let fsig = read context.declarations[decl.module_index].functions[fidx]
+                        let exp_sig = read context.declarations[0usize].callables[contract]
+                        if fsig.unsafe_call && !exp_sig.unsafe_call {
+                            throw CheckError(CheckPhase.Type, item.span, "expected fn, found unsafe fn")
+                        }
+                        let fsrc = source_file(context.sources, decl.module_index)
+                        let fdecl = node(fsrc.syntax, context.declarations[decl.module_index].function_headers[decl.index].declaration)
+                        var fi = 0u32
+                        let fc = fdecl.children.end - fdecl.children.begin
+                        while fi < fc {
+                            let fattr = node(fsrc.syntax, child(fsrc.syntax, fdecl, fi))
+                            if !fattr.kind.is(NodeKind.Attribute) { break }
+                            let fid = node(fsrc.syntax, child(fsrc.syntax, fattr, 0u32))
+                            let fsp = try name(fsrc.bytes.as_slice(), fsrc.syntax, fid)
+                            if fsp.as_slice() == b"target_feature" {
+                                throw CheckError(CheckPhase.Type, item.span, "expected unsafe fn without target_feature, found unsafe fn")
+                            }
+                            fi += 1u32
+                        }
+                    }
+                }
+            }
+            try expression(context, mut body, initializer, reachable, view, false, annotation)
+        }
         if let present(ValueType.Closure(_)) = actual {
             if let present(ValueType.Callable(_)) = annotation {
                 throw CheckError(CheckPhase.Type, item.span, "expected fn(), found capturing closure")
@@ -638,7 +705,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                     match p_actual {
                         ValueType.Pointer(pt) => {
                             if let PointerAccess.Read = pt.access {
-                                throw CheckError(CheckPhase.Type, node(parsed, ptr_id).span, "cannot write through a read pointer")
+                                throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter")
                             }
                             present(ValueType.from_data(pt.pointee.value_type()))
                         },

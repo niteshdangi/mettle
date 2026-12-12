@@ -6,7 +6,7 @@ import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
 import mettle_types.{ DataType, FieldType, Pointee, ProductId, Scalar, TypeIdentity };
 import super.loans.{ LoanMode, PlacePath };
 import super.super.{ Binding, Body, CellSource, CheckError, CheckPhase, CheckedPlace, ConstantType, Context, Fact, Local, MutArgument,
-    NominalType, SourceFile, ValueType, child, integer_magnitude, name, node, place_key, source_file, unsupported, value_field_type };
+    NominalType, SourceFile, ValueType, child, integer_magnitude, name, node, place_key, primitive_scalar, source_file, unsupported, value_field_type };
 import super.super.types.nominal_types.signature_type;
 import super.super.generics.generic_bodies.require_call_safety;
 import super.super.resolution.name_lookup.{ constant_target, inside_module, module_target, visible_nominal };
@@ -229,6 +229,7 @@ internal fn field_value_base<region r>(read context: Context<region r>, read bod
     if !root.kind.is(NodeKind.Name) { return true }
     let spelling = try name(context.source.bytes.as_slice(), parsed, root)
     if context.resolve(body, spelling).is_present() { return true }
+    if base.kind.is(NodeKind.Field) && primitive_scalar(spelling.as_slice()).is_present() { return true }
     (try constant_target(context, context.owner.module_index, spelling, root.span)).is_present()
 }
 

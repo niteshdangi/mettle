@@ -3,7 +3,7 @@ import alloc.hash_map.{ Map, Set }
 import mettle_foundation.Span
 import mettle_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile }
 import mettle_frontend as frontend
-import mettle_ir.{ Assembly, Comparison, ExtOp, Instruction, Operation, Terminator }
+import mettle_ir.{ Arithmetic, Assembly, Bitwise, Comparison, ExtOp, Instruction, Operation, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed }
 import mettle_types.{ AssemblyRegister, DataType, FieldType, Pointee, Scalar, SliceBacking, SliceElement }
 import super.{ Builder, LocalEvent, LoweringError, Value, Work, child, eval_simple_index, owns_value, parameter_value, value_type }
@@ -727,6 +727,158 @@ pub parent fn lower_place_work(mut builder: Builder, task: Work, read source: So
             if !has_lower { builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span) }
             let lower = try builder.pop_value(span)
             var base = if let present(value) = trailing_base { value } else { try builder.pop_value(span) }
+            let is_text_base = match base.value_type {
+                DataType.StaticText | DataType.BorrowedText | DataType.NamedText(_) => true,
+                _ => false
+            }
+            if is_text_base {
+                builder.emit_value(Operation.TextBytes(base.slot), DataType.BorrowedBytes, span)
+                var bytes_v = try builder.pop_value(span)
+                builder.emit(Operation.SliceLength(bytes_v.slot), Scalar.Usize, span)
+                var len_v = try builder.pop_value(span)
+                var lo_v = lower
+                let end_v = if let present(up_slot) = upper {
+                    if inclusive {
+                        builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, up_slot, len_v.slot), Scalar.Bool, span)
+                        let in_b = try builder.pop_value(span)
+                        let base_vals = builder.values.len()
+                        builder.values.push(bytes_v)
+                        builder.values.push(len_v)
+                        builder.values.push(lo_v)
+                        builder.values.push(Value(up_slot, DataType.Scalar(Scalar.Usize), none))
+                        let ok_b = builder.continuation(none, span)
+                        let bad_b = builder.continuation(none, span)
+                        let j_ok = builder.edge(ok_b)
+                        let j_bad = builder.edge(bad_b)
+                        builder.close(Terminator.Branch(in_b.slot, take j_ok, take j_bad))
+                        builder.enter(bad_b)
+                        builder.emit_value(Operation.StaticView(b"range index out of bounds".to_vec(), true), DataType.StaticText, span)
+                        let msg = try builder.pop_value(span)
+                        builder.close(Terminator.Panic(msg.slot))
+                        builder.enter(ok_b)
+                        bytes_v = Value(builder.values[base_vals].slot, DataType.BorrowedBytes, none)
+                        len_v = Value(builder.values[base_vals + 1usize].slot, DataType.Scalar(Scalar.Usize), none)
+                        lo_v = Value(builder.values[base_vals + 2usize].slot, DataType.Scalar(Scalar.Usize), none)
+                        let s_up_slot = builder.values[base_vals + 3usize].slot
+                        builder.values.truncate(base_vals)
+                        builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
+                        let one_v = try builder.pop_value(span)
+                        builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, s_up_slot, one_v.slot), Scalar.Usize, span)
+                        try builder.pop_value(span)
+                    } else {
+                        Value(up_slot, DataType.Scalar(Scalar.Usize), none)
+                    }
+                } else {
+                    Value(len_v.slot, DataType.Scalar(Scalar.Usize), none)
+                }
+                builder.emit(Operation.Compare(Comparison.Greater, Scalar.Usize, end_v.slot, len_v.slot), Scalar.Bool, span)
+                let hi_bad = try builder.pop_value(span)
+                builder.emit(Operation.Compare(Comparison.Greater, Scalar.Usize, lo_v.slot, end_v.slot), Scalar.Bool, span)
+                let lo_bad = try builder.pop_value(span)
+                builder.emit(Operation.Bitwise(Bitwise.Or, Scalar.Bool, hi_bad.slot, lo_bad.slot), Scalar.Bool, span)
+                let oob = try builder.pop_value(span)
+                let base_v1 = builder.values.len()
+                builder.values.push(bytes_v)
+                builder.values.push(len_v)
+                builder.values.push(lo_v)
+                builder.values.push(end_v)
+                let b_bad1 = builder.continuation(none, span)
+                let b_ok1 = builder.continuation(none, span)
+                let j_b1 = builder.edge(b_bad1)
+                let j_o1 = builder.edge(b_ok1)
+                builder.close(Terminator.Branch(oob.slot, take j_b1, take j_o1))
+                builder.enter(b_bad1)
+                builder.emit_value(Operation.StaticView(b"range index out of bounds".to_vec(), true), DataType.StaticText, span)
+                let msg1 = try builder.pop_value(span)
+                builder.close(Terminator.Panic(msg1.slot))
+                builder.enter(b_ok1)
+                let sb1 = Value(builder.values[base_v1].slot, DataType.BorrowedBytes, none)
+                let sl1 = Value(builder.values[base_v1 + 1usize].slot, DataType.Scalar(Scalar.Usize), none)
+                let slo1 = Value(builder.values[base_v1 + 2usize].slot, DataType.Scalar(Scalar.Usize), none)
+                let send1 = Value(builder.values[base_v1 + 3usize].slot, DataType.Scalar(Scalar.Usize), none)
+                builder.values.truncate(base_v1)
+                builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, slo1.slot, sl1.slot), Scalar.Bool, span)
+                let lo_lt = try builder.pop_value(span)
+                let base_v2 = builder.values.len()
+                builder.values.push(sb1)
+                builder.values.push(sl1)
+                builder.values.push(slo1)
+                builder.values.push(send1)
+                let chk_lo = builder.continuation(none, span)
+                let after_lo = builder.continuation(none, span)
+                let j_cl = builder.edge(chk_lo)
+                let j_al = builder.edge(after_lo)
+                builder.close(Terminator.Branch(lo_lt.slot, take j_cl, take j_al))
+                builder.enter(chk_lo)
+                let cb_lo_s = builder.values[base_v2].slot
+                let clo_lo_s = builder.values[base_v2 + 2usize].slot
+                builder.emit_value(Operation.SliceIndex(cb_lo_s, clo_lo_s, Scalar.Usize, DataType.Scalar(Scalar.U8), false), DataType.Scalar(Scalar.U8), span)
+                let b_lo = try builder.pop_value(span)
+                builder.emit(Operation.Integer(Scalar.U8, 0xC0u128), Scalar.U8, span)
+                let m_lo = try builder.pop_value(span)
+                builder.emit(Operation.Bitwise(Bitwise.And, Scalar.U8, b_lo.slot, m_lo.slot), Scalar.U8, span)
+                let r_lo = try builder.pop_value(span)
+                builder.emit(Operation.Integer(Scalar.U8, 0x80u128), Scalar.U8, span)
+                let c_lo = try builder.pop_value(span)
+                builder.emit(Operation.Compare(Comparison.Equal, Scalar.U8, r_lo.slot, c_lo.slot), Scalar.Bool, span)
+                let is_cont_lo = try builder.pop_value(span)
+                let bad_lo = builder.continuation(none, span)
+                let j_bad_lo = builder.edge(bad_lo)
+                let j_ok_lo = builder.edge(after_lo)
+                builder.close(Terminator.Branch(is_cont_lo.slot, take j_bad_lo, take j_ok_lo))
+                builder.enter(bad_lo)
+                builder.emit_value(Operation.StaticView(b"byte index is not a char boundary".to_vec(), true), DataType.StaticText, span)
+                let msg2 = try builder.pop_value(span)
+                builder.close(Terminator.Panic(msg2.slot))
+                builder.enter(after_lo)
+                let sb2 = Value(builder.values[base_v2].slot, DataType.BorrowedBytes, none)
+                let sl2 = Value(builder.values[base_v2 + 1usize].slot, DataType.Scalar(Scalar.Usize), none)
+                let slo2 = Value(builder.values[base_v2 + 2usize].slot, DataType.Scalar(Scalar.Usize), none)
+                let send2 = Value(builder.values[base_v2 + 3usize].slot, DataType.Scalar(Scalar.Usize), none)
+                builder.values.truncate(base_v2)
+                builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, send2.slot, sl2.slot), Scalar.Bool, span)
+                let end_lt = try builder.pop_value(span)
+                let base_v3 = builder.values.len()
+                builder.values.push(sb2)
+                builder.values.push(sl2)
+                builder.values.push(slo2)
+                builder.values.push(send2)
+                let chk_hi = builder.continuation(none, span)
+                let after_hi = builder.continuation(none, span)
+                let j_ch = builder.edge(chk_hi)
+                let j_ah = builder.edge(after_hi)
+                builder.close(Terminator.Branch(end_lt.slot, take j_ch, take j_ah))
+                builder.enter(chk_hi)
+                let cb_hi_s = builder.values[base_v3].slot
+                let chi_hi_s = builder.values[base_v3 + 3usize].slot
+                builder.emit_value(Operation.SliceIndex(cb_hi_s, chi_hi_s, Scalar.Usize, DataType.Scalar(Scalar.U8), false), DataType.Scalar(Scalar.U8), span)
+                let b_hi = try builder.pop_value(span)
+                builder.emit(Operation.Integer(Scalar.U8, 0xC0u128), Scalar.U8, span)
+                let m_hi = try builder.pop_value(span)
+                builder.emit(Operation.Bitwise(Bitwise.And, Scalar.U8, b_hi.slot, m_hi.slot), Scalar.U8, span)
+                let r_hi = try builder.pop_value(span)
+                builder.emit(Operation.Integer(Scalar.U8, 0x80u128), Scalar.U8, span)
+                let c_hi = try builder.pop_value(span)
+                builder.emit(Operation.Compare(Comparison.Equal, Scalar.U8, r_hi.slot, c_hi.slot), Scalar.Bool, span)
+                let is_cont_hi = try builder.pop_value(span)
+                let bad_hi = builder.continuation(none, span)
+                let j_bad_hi = builder.edge(bad_hi)
+                let j_ok_hi = builder.edge(after_hi)
+                builder.close(Terminator.Branch(is_cont_hi.slot, take j_bad_hi, take j_ok_hi))
+                builder.enter(bad_hi)
+                builder.emit_value(Operation.StaticView(b"byte index is not a char boundary".to_vec(), true), DataType.StaticText, span)
+                let msg3 = try builder.pop_value(span)
+                builder.close(Terminator.Panic(msg3.slot))
+                builder.enter(after_hi)
+                let sb3_s = builder.values[base_v3].slot
+                let slo3_s = builder.values[base_v3 + 2usize].slot
+                let send3_s = builder.values[base_v3 + 3usize].slot
+                builder.values.truncate(base_v3)
+                builder.emit_value(Operation.SliceRange(sb3_s, slo3_s, present(send3_s), false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, span)
+                let sub_bytes = try builder.pop_value(span)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedText, sub_bytes.slot)), DataType.BorrowedText, span)
+                return
+            }
             if base.value_type.slice_element().is_none() {
                 let array_opt = match base.value_type {
                     DataType.Array(arr) => present((arr, false, false)),

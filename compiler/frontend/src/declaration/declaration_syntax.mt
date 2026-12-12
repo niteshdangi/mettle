@@ -946,12 +946,34 @@ internal fn const_array_count<region r>(read context: Context<region r>, module_
     throw unsupported(item.span)
 }
 
+internal fn array_annotation_bytes(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode): u64 throws CheckError {
+    let elem = node(parsed, child(parsed, annotation, 0u32))
+    let count = try literal_array_count(bytes, node(parsed, child(parsed, annotation, 1u32)))
+    let elem_size: u64 = if elem.kind.is(NodeKind.TypeArray) {
+        try array_annotation_bytes(bytes, parsed, elem)
+    } else {
+        let sc = try scalar_type(bytes, elem)
+        sc.hosted_layout().size
+    }
+    let count_u64 = count as u64
+    let max_bytes = 0x7fff_ffff_ffff_ffffu64
+    if elem_size > 0u64 && count_u64 > max_bytes / elem_size {
+        throw CheckError(CheckPhase.Limit, annotation.span, "array size exceeds target address space")
+    }
+    elem_size * count_u64
+}
+
 internal fn scalar_array_annotation(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode): mettle_types.ScalarArray throws CheckError {
-    let element = try scalar_type(bytes, node(parsed, child(parsed, annotation, 0u32)))
+    let elem = node(parsed, child(parsed, annotation, 0u32))
+    if elem.kind.is(NodeKind.TypeArray) {
+        let _ = try array_annotation_bytes(bytes, parsed, annotation)
+        throw unsupported(annotation.span)
+    }
+    let element = try scalar_type(bytes, elem)
     let count = try literal_array_count(bytes, node(parsed, child(parsed, annotation, 1u32)))
     let array = mettle_types.ScalarArray(element, count)
     if array.hosted_layout().is_none() {
-        throw CheckError(CheckPhase.Type, annotation.span, "array size exceeds target address space")
+        throw CheckError(CheckPhase.Limit, annotation.span, "array size exceeds target address space")
     }
     array
 }

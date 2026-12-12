@@ -43,6 +43,7 @@ fn ref_cell_constructor<region r>(read context: Context<region r>, mut body: Bod
         ValueType.Product(product) => Pointee.Product(product),
         ValueType.Enumeration(enumeration) => Pointee.Enumeration(enumeration),
         ValueType.Concrete(scalar) => Pointee.Scalar(scalar),
+        ValueType.Optional(opt) => Pointee.from_optional(opt),
         ValueType.Integer(_) => {
             let scalar = body.integers.known(value).or(Scalar.I32)
             try require_type(mut body, actual, ValueType.Concrete(scalar), span)
@@ -287,7 +288,12 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
                     (!scalar.is_float() && (method == b"to_int_unchecked" || scalar.integer_width() == 0u32)) {
                     throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
                 }
-                if method == b"checked_cast" { throw unsupported(item.span) }
+                if method == b"checked_cast" {
+                    try require_type(mut body, source, ValueType.Concrete(scalar), node(parsed, operand).span)
+                    let result = present(ValueType.Optional(mettle_types.CopyPayload.Scalar(target)))
+                    body.record(id, Fact(result, present(Binding.Ext(42u8, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
+                    return result
+                }
                 try require_call_safety(true, body.unsafe_context, item.span)
                 let result = present(ValueType.Concrete(target))
                 body.record(id, Fact(result, present(Binding.NumericCast(operand)), none))
@@ -301,38 +307,6 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
         let result = try check_pointer_method(context, mut body, method, callee, path, arguments, input, reachable)
         body.record(id, Fact(result, present(method), none))
         return result
-    }
-    if !body.required_constant && callee.kind.is(NodeKind.GenericApply) && path.kind.is(NodeKind.Field),
-        let member_node = node(parsed, child(parsed, path, 1u32)),
-        read bytes[member_node.span.begin as usize..member_node.span.end as usize] == b"checked_cast" {
-        if arguments.children.begin != arguments.children.end {
-            throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
-        }
-        let type_args = node(parsed, child(parsed, callee, 1u32))
-        if type_args.children.end - type_args.children.begin != 1u32 {
-            throw CheckError(CheckPhase.Type, type_args.span, "generic argument count does not match its type parameters")
-        }
-        let recv_id = child(parsed, path, 0u32)
-        let input = try expression(context, mut body, recv_id, reachable)
-        let target_ann = try generic_type_argument(parsed, child(parsed, type_args, 0u32))
-        let target_pt = try product_pointee(context.sources, context.declarations, context.mounts,
-            context.libraries, context.owner.module_index, none, target_ann)
-        let Pointee.Scalar(dst_sc) = target_pt else {
-            throw CheckError(CheckPhase.Type, target_ann.span, "checked_cast requires an integer target type")
-        }
-        if dst_sc.integer_width() == 0u32 {
-            throw CheckError(CheckPhase.Type, target_ann.span, "checked_cast requires an integer target type")
-        }
-        if let present(val) = input {
-            let src_sc = body.integers.known(val).or(Scalar.I32)
-            if val.is_non_scalar() || src_sc.integer_width() == 0u32 {
-                throw CheckError(CheckPhase.Type, node(parsed, recv_id).span, "unresolved method for this receiver type")
-            }
-            try require_type(mut body, input, ValueType.Concrete(src_sc), node(parsed, recv_id).span)
-        }
-        let res = if input.is_present() { present(ValueType.Optional(mettle_types.CopyPayload.Scalar(dst_sc))) } else { none }
-        body.record(id, Fact(res, present(Binding.Ext(42u8, 0u8, recv_id, NodeId(0u32), NodeId(0u32))), none))
-        return res
     }
     let mark = body.exclusive_loans.mark()
     var instance: FunctionId? = none
@@ -450,6 +424,22 @@ fn check_direct_call<region r>(read context: Context<region r>, mut body: Body, 
                     present(ValueType.Concrete(if base_sp == b"f32" { Scalar.F32 } else { Scalar.F64 }))
                 } else { none }
                 body.record(id, Fact(res, present(Binding.Ext(29u8, 0u8, arg_id, NodeId(0u32), NodeId(0u32))), none))
+                return res
+            }
+        }
+        if base_node.kind.is(NodeKind.Name) &&
+            (member_sp == b"from_be_bytes" || member_sp == b"from_le_bytes" || member_sp == b"from_ne_bytes") &&
+            arguments.children.end - arguments.children.begin == 1u32 {
+            let base_sp = read bytes[base_node.span.begin as usize..base_node.span.end as usize]
+            if let present(sc) = primitive_scalar(base_sp), sc.integer_width() != 0u32 || sc.is_float() {
+                let byte_len = (if sc.is_float() { sc.float_width() } else { sc.integer_width() } / 8u32) as usize
+                let expected_arr = ValueType.Array(mettle_types.ScalarArray(Scalar.U8, byte_len))
+                let arg_id = child(parsed, arguments, 0u32)
+                let arg = try expression(context, mut body, arg_id, reachable, false, false, present(expected_arr))
+                try require_type(mut body, arg, expected_arr, node(parsed, arg_id).span)
+                let res = if arg.is_present() { present(ValueType.Concrete(sc)) } else { none }
+                let endian_flag: u8 = if member_sp == b"from_be_bytes" { 0u8 } else { 1u8 }
+                body.record(id, Fact(res, present(Binding.Ext(45u8, endian_flag, arg_id, NodeId(0u32), NodeId(0u32))), none))
                 return res
             }
         }
@@ -688,9 +678,13 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             }
         } else if let present(scalar) = primitive_scalar(base_bytes) {
             interfaces.Target.Scalar(scalar)
-        } else if let present(NominalType.Product(product)) = try visible_nominal(context, scope,
+        } else if let present(nominal) = try visible_nominal(context, scope,
             try name(bytes, parsed, base), base.span) {
-            interfaces.Target.Product(product)
+            match nominal {
+                NominalType.Product(product) => interfaces.Target.Product(product),
+                NominalType.Enumeration(enumeration) => interfaces.Target.Enumeration(enumeration),
+                _ => throw unsupported(base.span)
+            }
         } else { throw unsupported(base.span) }
         }
         let annotation = node(parsed, child(parsed, callee, 1u32))
@@ -1135,10 +1129,15 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 let outer = node(parsed, operand)
                 if outer.kind.is(NodeKind.Unary) { operand = ungroup(parsed, child(parsed, outer, 0u32)) }
                 let present(place) = try checked_place(context, mut body, operand) else { throw unsupported(span) }
-                if place.borrowed_field || !place.path.root.parameter { throw unsupported(span) }
-                let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[place.path.root.index]
-                let DataType.ProductPlace(_) = parameter else { throw unsupported(span) }
-                let present(common) = backing.common(SliceBacking.Parameter(place.path.root.index)) else { throw unsupported(span) }
+                if place.borrowed_field { throw unsupported(span) }
+                let origin = if place.path.root.parameter {
+                    let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[place.path.root.index]
+                    let DataType.ProductPlace(_) = parameter else { throw unsupported(span) }
+                    SliceBacking.Parameter(place.path.root.index)
+                } else {
+                    SliceBacking.Anonymous
+                }
+                let present(common) = backing.common(origin) else { throw unsupported(span) }
                 backing = common
                 continue
             }
@@ -1632,7 +1631,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                 let actual = try place_argument(context, mut body, argument, reachable && completes, false)
                 if let present(value) = actual {
                     let product = match value {
-                        ValueType.Product(p) | ValueType.ReadProduct(p) => p,
+                        ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.RegionProduct(p, _) | ValueType.MutReceiverResult(p) => p,
                         _ => { throw unsupported(span) }
                     }
                     let identity = GenericArgument.Named(Pointee.Product(product))
@@ -1732,6 +1731,44 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                     } else {
                         try require_concrete_bounds(context, signature.bounds[slot], identity, span)
                         inferred[slot] = present(identity)
+                    }
+                }
+                completes = completes && actual.is_present()
+            },
+            GenericType.OptionalParameter(slot) => {
+                let hint_vt: ValueType? = if let present(GenericArgument.Named(pt)) = inferred[slot] {
+                    match pt {
+                        Pointee.Scalar(s) => present(ValueType.Optional(mettle_types.CopyPayload.Scalar(s))),
+                        Pointee.Product(p) => present(ValueType.Optional(mettle_types.CopyPayload.Product(p))),
+                        Pointee.Enumeration(e) => present(ValueType.Optional(mettle_types.CopyPayload.Enumeration(e))),
+                        _ => none
+                    }
+                } else if let present(GenericArgument.Named(pt)) = hints[slot] {
+                    match pt {
+                        Pointee.Scalar(s) => present(ValueType.Optional(mettle_types.CopyPayload.Scalar(s))),
+                        Pointee.Product(p) => present(ValueType.Optional(mettle_types.CopyPayload.Product(p))),
+                        Pointee.Enumeration(e) => present(ValueType.Optional(mettle_types.CopyPayload.Enumeration(e))),
+                        _ => none
+                    }
+                } else { none }
+                let actual = try expression(context, mut body, argument, reachable && completes, false, false, hint_vt)
+                if let present(ValueType.Optional(cp)) = actual {
+                    let identity_opt: GenericArgument? = match cp {
+                        mettle_types.CopyPayload.Scalar(s) => present(GenericArgument.Named(Pointee.Scalar(s))),
+                        mettle_types.CopyPayload.Product(p) => present(GenericArgument.Named(Pointee.Product(p))),
+                        mettle_types.CopyPayload.Enumeration(e) => present(GenericArgument.Named(Pointee.Enumeration(e))),
+                        mettle_types.CopyPayload.Text => present(GenericArgument.Text),
+                        _ => none
+                    }
+                    if let present(identity) = identity_opt {
+                        if let present(previous) = inferred[slot] {
+                            if previous.key() != identity.key() {
+                                throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                            }
+                        } else {
+                            try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                            inferred[slot] = present(identity)
+                        }
                     }
                 }
                 completes = completes && actual.is_present()

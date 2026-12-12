@@ -2,7 +2,7 @@ import alloc.string.{ String, new }
 import mettle_foundation.Span
 import mettle_ir.{ Arithmetic, Bitwise, Block, Comparison, ExtOp, Function, FunctionId, Operation, Program, Shift, enumeration, product }
 import mettle_types.{ DataType, EnumId, ProductId, Scalar, ScalarArray }
-import super.{ CallerArguments, EmitError, OverflowChecks, Value, append_arithmetic, append_array_copy, append_assembly, append_assembly_type, append_compare, append_data_type, append_enum_type, append_format, append_guard, append_variant_type, append_identity_symbol, append_operands, append_product_to_fat_ptr, append_product_type, append_result_type, append_shift, append_value, array_byte_size, check_product_to_fat_ptr, is_llvm_fat_ptr_slot, is_llvm_fat_ptr_type, is_llvm_ptr_slot, is_llvm_ptr_type, llvm_float_name, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_field_type, product_to_fat_ptr_kind, require_product_field_type, returns_construction, slot_data_type, slot_is_i32, storage_type, underlying_place_value, value_at }
+import super.{ CallerArguments, EmitError, OverflowChecks, Value, append_arithmetic, append_array_copy, append_assembly, append_assembly_type, append_compare, append_data_type, append_enum_type, append_format, append_guard, append_hex_u64, append_variant_type, append_identity_symbol, append_operands, append_product_to_fat_ptr, append_product_type, append_result_type, append_shift, append_value, array_byte_size, check_product_to_fat_ptr, is_llvm_fat_ptr_slot, is_llvm_fat_ptr_type, is_llvm_ptr_slot, is_llvm_ptr_type, llvm_float_name, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_field_type, product_to_fat_ptr_kind, require_product_field_type, returns_construction, slot_data_type, slot_is_i32, storage_type, underlying_place_value, value_at }
 import super.calls.{ append_array_stores, append_call, append_indirect_call }
 import super.cleanup.{ append_drop_address, append_root_drop }
 
@@ -136,6 +136,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
     }
     if k == 6u8 {
         let ty = op.decode_type()
+        let vol = if op.flags != 0u8 { " volatile" } else { "" }
         if !ty.is_scalar(Scalar.Unit) {
             if ty.is_scalar(Scalar.Bool) {
                 let deref = needs_place_deref(program, function, block, ty, op.b)
@@ -147,7 +148,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
                 append_format(mut out, f"  %pwrite{index} = zext i1 ")
                 if deref { append_format(mut out, f"%pw.deref.{index}") }
                 else { append_value(mut out, value_at(block, block_id, base, op.b)) }
-                append_format(mut out, f" to i8\n  store i8 %pwrite{index}, ptr ")
+                append_format(mut out, f" to i8\n  store{vol} i8 %pwrite{index}, ptr ")
                 append_value(mut out, value_at(block, block_id, base, op.a))
                 out.push('\n')
             } else {
@@ -159,7 +160,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
                     append_value(mut out, value_at(block, block_id, base, op.b))
                     out.push('\n')
                 }
-                out.push_str("  store ")
+                append_format(mut out, f"  store{vol} ")
                 append_data_type(mut out, program, ty)
                 out.push_str(" ")
                 if deref { append_format(mut out, f"%pw.deref.{index}") }
@@ -175,11 +176,41 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
         let DataType.Scalar(src_sc) = slot_data_type(program, function, block, op.a) else { throw EmitError.InvalidIr(span) }
         let res_ty = op.decode_type()
         let DataType.Optional(mettle_types.CopyPayload.Scalar(dst_sc)) = res_ty else { throw EmitError.InvalidIr(span) }
-        let src_w = src_sc.integer_width()
         let dst_w = dst_sc.integer_width()
-        let ext_w = if src_w > dst_w { src_w + 1u32 } else { dst_w + 1u32 }
         let src_ty = llvm_type(src_sc)
         let dst_ty = llvm_type(dst_sc)
+        if src_sc.is_float() {
+            let src_name = llvm_float_name(src_sc)
+            let kind = if dst_sc.is_signed() { "si" } else { "ui" }
+            append_format(mut out, f"  %cc.tr.{index} = call {src_ty} @llvm.trunc.{src_name}({src_ty} ")
+            append_value(mut out, value_at(block, block_id, base, op.a))
+            out.push_str(")\n")
+            let lo_bits = if dst_sc.is_signed() {
+                (1u64 << 63u64) | ((1023u64 + (dst_w - 1u32) as u64) << 52u64)
+            } else { 0u64 }
+            let hi_exp = if dst_sc.is_signed() { dst_w - 1u32 } else { dst_w }
+            let hi_bits = if src_sc.is(Scalar.F32) && hi_exp >= 128u32 {
+                0x7ff0000000000000u64
+            } else {
+                (1023u64 + hi_exp as u64) << 52u64
+            }
+            append_format(mut out, f"  %cc.lo.{index} = fcmp oge {src_ty} %cc.tr.{index}, ")
+            append_hex_u64(mut out, lo_bits)
+            out.push('\n')
+            append_format(mut out, f"  %cc.hi.{index} = fcmp olt {src_ty} %cc.tr.{index}, ")
+            append_hex_u64(mut out, hi_bits)
+            out.push('\n')
+            append_format(mut out, f"  %cc.ok.{index} = and i1 %cc.lo.{index}, %cc.hi.{index}\n")
+            append_format(mut out, f"  %cc.cast.{index} = call {dst_ty} @llvm.fpto{kind}.sat.{dst_ty}.{src_name}({src_ty} ")
+            append_value(mut out, value_at(block, block_id, base, op.a))
+            out.push_str(")\n")
+            append_format(mut out, f"  %cc.tag.{index} = select i1 %cc.ok.{index}, i32 1, i32 0\n")
+            append_format(mut out, f"  %cc.p.{index} = insertvalue {{ i32, {dst_ty} }} zeroinitializer, i32 %cc.tag.{index}, 0\n")
+            append_format(mut out, f"  %v{index} = insertvalue {{ i32, {dst_ty} }} %cc.p.{index}, {dst_ty} %cc.cast.{index}, 1\n")
+            return
+        }
+        let src_w = src_sc.integer_width()
+        let ext_w = if src_w > dst_w { src_w + 1u32 } else { dst_w + 1u32 }
         let ext_op = if src_sc.is_signed() { "sext" } else { "zext" }
         append_format(mut out, f"  %cc.ext.{index} = {ext_op} {src_ty} ")
         append_value(mut out, value_at(block, block_id, base, op.a))
@@ -222,6 +253,330 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
         append_format(mut out, f"  %cc.tag.{index} = select i1 %cc.ok.{index}, i32 1, i32 0\n")
         append_format(mut out, f"  %cc.p.{index} = insertvalue {{ i32, {dst_ty} }} zeroinitializer, i32 %cc.tag.{index}, 0\n")
         append_format(mut out, f"  %v{index} = insertvalue {{ i32, {dst_ty} }} %cc.p.{index}, {dst_ty} %cc.cast.{index}, 1\n")
+        return
+    }
+    if k == 43u8 {
+        let DataType.Scalar(sc) = op.decode_type() else { throw EmitError.InvalidIr(span) }
+        let ty = llvm_type(sc)
+        let name = llvm_float_name(sc)
+        append_format(mut out, f"  %v{index} = call {ty} @llvm.fma.{name}({ty} ")
+        append_value(mut out, value_at(block, block_id, base, op.a))
+        append_format(mut out, f", {ty} ")
+        append_value(mut out, value_at(block, block_id, base, op.b))
+        append_format(mut out, f", {ty} ")
+        append_value(mut out, value_at(block, block_id, base, op.c))
+        out.push_str(")\n")
+        return
+    }
+    if k == 44u8 {
+        let DataType.Scalar(sc) = slot_data_type(program, function, block, op.a) else { throw EmitError.InvalidIr(span) }
+        let is_f32 = sc.is(Scalar.F32)
+        let ty = llvm_type(sc)
+        let fn_suffix = llvm_float_name(sc)
+        let ity = if is_f32 { "i32" } else { "i64" }
+        let f = op.flags
+        let va = value_at(block, block_id, base, op.a)
+        if f <= 6u8 {
+            let exp_mask: u64 = if is_f32 { 2139095040u64 } else { 9218868437227405312u64 }
+            let frac_mask: u64 = if is_f32 { 8388607u64 } else { 4503599627370495u64 }
+            let sign_mask: u64 = if is_f32 { 2147483648u64 } else { 9223372036854775808u64 }
+            append_format(mut out, f"  %fp.b.{index} = bitcast {ty} ")
+            append_value(mut out, va)
+            append_format(mut out, f" to {ity}\n")
+            if f == 5u8 || f == 6u8 {
+                append_format(mut out, f"  %fp.s.{index} = and {ity} %fp.b.{index}, {sign_mask}\n")
+                let pred = if f == 5u8 { "ne" } else { "eq" }
+                append_format(mut out, f"  %v{index} = icmp {pred} {ity} %fp.s.{index}, 0\n")
+                return
+            }
+            append_format(mut out, f"  %fp.e.{index} = and {ity} %fp.b.{index}, {exp_mask}\n")
+            append_format(mut out, f"  %fp.sp.{index} = icmp eq {ity} %fp.e.{index}, {exp_mask}\n")
+            if f == 2u8 {
+                append_format(mut out, f"  %v{index} = xor i1 %fp.sp.{index}, true\n")
+                return
+            }
+            if f == 0u8 || f == 1u8 {
+                append_format(mut out, f"  %fp.f.{index} = and {ity} %fp.b.{index}, {frac_mask}\n")
+                let pred = if f == 0u8 { "ne" } else { "eq" }
+                append_format(mut out, f"  %fp.fc.{index} = icmp {pred} {ity} %fp.f.{index}, 0\n")
+                append_format(mut out, f"  %v{index} = and i1 %fp.sp.{index}, %fp.fc.{index}\n")
+                return
+            }
+            if f == 3u8 {
+                append_format(mut out, f"  %fp.ez.{index} = icmp eq {ity} %fp.e.{index}, 0\n")
+                append_format(mut out, f"  %fp.f.{index} = and {ity} %fp.b.{index}, {frac_mask}\n")
+                append_format(mut out, f"  %fp.fnz.{index} = icmp ne {ity} %fp.f.{index}, 0\n")
+                append_format(mut out, f"  %v{index} = and i1 %fp.ez.{index}, %fp.fnz.{index}\n")
+                return
+            }
+            append_format(mut out, f"  %fp.enz.{index} = icmp ne {ity} %fp.e.{index}, 0\n")
+            append_format(mut out, f"  %fp.nsp.{index} = xor i1 %fp.sp.{index}, true\n")
+            append_format(mut out, f"  %v{index} = and i1 %fp.enz.{index}, %fp.nsp.{index}\n")
+            return
+        }
+        if f >= 7u8 && f <= 20u8 {
+            let iname = match f {
+                7u8 => "fabs",
+                8u8 => "sqrt",
+                9u8 => "floor",
+                10u8 => "ceil",
+                11u8 => "trunc",
+                12u8 => "round",
+                13u8 => "roundeven",
+                14u8 => "sin",
+                15u8 => "cos",
+                16u8 => "exp",
+                17u8 => "exp2",
+                18u8 => "log",
+                19u8 => "log2",
+                _ => "log10"
+            }
+            append_format(mut out, f"  %v{index} = call {ty} @llvm.{iname}.{fn_suffix}({ty} ")
+            append_value(mut out, va)
+            out.push_str(")\n")
+            return
+        }
+        if f >= 21u8 && f <= 33u8 {
+            let cname = match f {
+                21u8 => "tan",
+                22u8 => "asin",
+                23u8 => "acos",
+                24u8 => "atan",
+                25u8 => "sinh",
+                26u8 => "cosh",
+                27u8 => "tanh",
+                28u8 => "asinh",
+                29u8 => "acosh",
+                30u8 => "atanh",
+                31u8 => "expm1",
+                32u8 => "log1p",
+                _ => "cbrt"
+            }
+            let sfx = if is_f32 { "f" } else { "" }
+            append_format(mut out, f"  %v{index} = call {ty} @{cname}{sfx}({ty} ")
+            append_value(mut out, va)
+            out.push_str(")\n")
+            return
+        }
+        if f == 34u8 {
+            append_format(mut out, f"  %fp.tr.{index} = call {ty} @llvm.trunc.{fn_suffix}({ty} ")
+            append_value(mut out, va)
+            append_format(mut out, f")\n  %v{index} = fsub {ty} ")
+            append_value(mut out, va)
+            append_format(mut out, f", %fp.tr.{index}\n")
+            return
+        }
+        if f == 35u8 {
+            append_format(mut out, f"  %v{index} = fdiv {ty} 1.0, ")
+            append_value(mut out, va)
+            out.push('\n')
+            return
+        }
+        if f == 36u8 {
+            append_format(mut out, f"  %fp.nan.{index} = fcmp uno {ty} ")
+            append_value(mut out, va)
+            out.push_str(", ")
+            append_value(mut out, va)
+            append_format(mut out, f"\n  %fp.cs.{index} = call {ty} @llvm.copysign.{fn_suffix}({ty} 1.0, {ty} ")
+            append_value(mut out, va)
+            append_format(mut out, f")\n  %v{index} = select i1 %fp.nan.{index}, {ty} ")
+            append_value(mut out, va)
+            append_format(mut out, f", {ty} %fp.cs.{index}\n")
+            return
+        }
+        if f == 37u8 || f == 38u8 {
+            if is_f32 {
+                let bits: u64 = if f == 37u8 { 0x42652ee1u64 } else { 0x3c8efa35u64 }
+                append_format(mut out, f"  %fp.fac.{index} = bitcast i32 {bits} to float\n")
+            } else {
+                let bits: u64 = if f == 37u8 { 0x404ca5dc1a63c1f8u64 } else { 0x3f91df46a2529d39u64 }
+                append_format(mut out, f"  %fp.fac.{index} = bitcast i64 {bits} to double\n")
+            }
+            append_format(mut out, f"  %v{index} = fmul {ty} ")
+            append_value(mut out, va)
+            append_format(mut out, f", %fp.fac.{index}\n")
+            return
+        }
+        if f == 39u8 || f == 40u8 {
+            let up = f == 39u8
+            let sign_mask: u64 = if is_f32 { 2147483648u64 } else { 9223372036854775808u64 }
+            let exp_mask: u64 = if is_f32 { 2139095040u64 } else { 9218868437227405312u64 }
+            let zero_bits: u64 = if up { 1u64 } else { sign_mask | 1u64 }
+            append_format(mut out, f"  %nu.b.{index} = bitcast {ty} ")
+            append_value(mut out, va)
+            append_format(mut out, f" to {ity}\n  %nu.sm.{index} = and {ity} %nu.b.{index}, {sign_mask}\n")
+            append_format(mut out, f"  %nu.neg.{index} = icmp ne {ity} %nu.sm.{index}, 0\n")
+            append_format(mut out, f"  %nu.pos.{index} = xor i1 %nu.neg.{index}, true\n")
+            append_format(mut out, f"  %nu.z.{index} = fcmp oeq {ty} ")
+            append_value(mut out, va)
+            append_format(mut out, f", 0.0\n  %nu.em.{index} = and {ity} %nu.b.{index}, {exp_mask}\n")
+            append_format(mut out, f"  %nu.sp.{index} = icmp eq {ity} %nu.em.{index}, {exp_mask}\n")
+            append_format(mut out, f"  %nu.nan.{index} = fcmp uno {ty} ")
+            append_value(mut out, va)
+            out.push_str(", ")
+            append_value(mut out, va)
+            let inf_dir = if up { "pos" } else { "neg" }
+            let dec_dir = if up { "neg" } else { "pos" }
+            append_format(mut out, f"\n  %nu.inf.{index} = and i1 %nu.sp.{index}, %nu.{inf_dir}.{index}\n")
+            append_format(mut out, f"  %nu.unch.{index} = or i1 %nu.nan.{index}, %nu.inf.{index}\n")
+            append_format(mut out, f"  %nu.dec.{index} = sub {ity} %nu.b.{index}, 1\n")
+            append_format(mut out, f"  %nu.inc.{index} = add {ity} %nu.b.{index}, 1\n")
+            append_format(mut out, f"  %nu.step.{index} = select i1 %nu.{dec_dir}.{index}, {ity} %nu.dec.{index}, {ity} %nu.inc.{index}\n")
+            append_format(mut out, f"  %nu.zsel.{index} = select i1 %nu.z.{index}, {ity} {zero_bits}, {ity} %nu.step.{index}\n")
+            append_format(mut out, f"  %nu.res.{index} = select i1 %nu.unch.{index}, {ity} %nu.b.{index}, {ity} %nu.zsel.{index}\n")
+            append_format(mut out, f"  %v{index} = bitcast {ity} %nu.res.{index} to {ty}\n")
+            return
+        }
+        let vb = value_at(block, block_id, base, op.b)
+        if f == 41u8 || f == 42u8 || f == 46u8 || f == 47u8 {
+            let iname = if f == 41u8 { "copysign" } else if f == 42u8 { "pow" } else if f == 46u8 { "minnum" } else { "maxnum" }
+            append_format(mut out, f"  %v{index} = call {ty} @llvm.{iname}.{fn_suffix}({ty} ")
+            append_value(mut out, va)
+            append_format(mut out, f", {ty} ")
+            append_value(mut out, vb)
+            out.push_str(")\n")
+            return
+        }
+        if f == 43u8 {
+            append_format(mut out, f"  %lg.n.{index} = call {ty} @llvm.log.{fn_suffix}({ty} ")
+            append_value(mut out, va)
+            append_format(mut out, f")\n  %lg.d.{index} = call {ty} @llvm.log.{fn_suffix}({ty} ")
+            append_value(mut out, vb)
+            append_format(mut out, f")\n  %v{index} = fdiv {ty} %lg.n.{index}, %lg.d.{index}\n")
+            return
+        }
+        if f == 44u8 || f == 45u8 {
+            let cname = if f == 44u8 { "atan2" } else { "hypot" }
+            let sfx = if is_f32 { "f" } else { "" }
+            append_format(mut out, f"  %v{index} = call {ty} @{cname}{sfx}({ty} ")
+            append_value(mut out, va)
+            append_format(mut out, f", {ty} ")
+            append_value(mut out, vb)
+            out.push_str(")\n")
+            return
+        }
+        if f == 48u8 || f == 49u8 {
+            append_format(mut out, f"  %eu.r.{index} = frem {ty} ")
+            append_value(mut out, va)
+            out.push_str(", ")
+            append_value(mut out, vb)
+            append_format(mut out, f"\n  %eu.neg.{index} = fcmp olt {ty} %eu.r.{index}, 0.0\n")
+            if f == 48u8 {
+                append_format(mut out, f"  %eu.div.{index} = fdiv {ty} ")
+                append_value(mut out, va)
+                out.push_str(", ")
+                append_value(mut out, vb)
+                append_format(mut out, f"\n  %eu.q.{index} = call {ty} @llvm.trunc.{fn_suffix}({ty} %eu.div.{index})\n")
+                append_format(mut out, f"  %eu.bp.{index} = fcmp ogt {ty} ")
+                append_value(mut out, vb)
+                append_format(mut out, f", 0.0\n  %eu.qm.{index} = fsub {ty} %eu.q.{index}, 1.0\n")
+                append_format(mut out, f"  %eu.qp.{index} = fadd {ty} %eu.q.{index}, 1.0\n")
+                append_format(mut out, f"  %eu.adj.{index} = select i1 %eu.bp.{index}, {ty} %eu.qm.{index}, {ty} %eu.qp.{index}\n")
+                append_format(mut out, f"  %v{index} = select i1 %eu.neg.{index}, {ty} %eu.adj.{index}, {ty} %eu.q.{index}\n")
+                return
+            }
+            append_format(mut out, f"  %eu.mag.{index} = call {ty} @llvm.fabs.{fn_suffix}({ty} ")
+            append_value(mut out, vb)
+            append_format(mut out, f")\n  %eu.adj.{index} = fadd {ty} %eu.r.{index}, %eu.mag.{index}\n")
+            append_format(mut out, f"  %eu.r1.{index} = select i1 %eu.neg.{index}, {ty} %eu.adj.{index}, {ty} %eu.r.{index}\n")
+            append_format(mut out, f"  %eu.ge.{index} = fcmp oge {ty} %eu.r1.{index}, %eu.mag.{index}\n")
+            append_format(mut out, f"  %eu.r2.{index} = select i1 %eu.ge.{index}, {ty} 0.0, {ty} %eu.r1.{index}\n")
+            append_format(mut out, f"  %eu.ez.{index} = fcmp oeq {ty} %eu.r2.{index}, 0.0\n")
+            append_format(mut out, f"  %v{index} = select i1 %eu.ez.{index}, {ty} 0.0, {ty} %eu.r2.{index}\n")
+            return
+        }
+        if f == 50u8 {
+            if is_f32 {
+                append_format(mut out, f"  %mp.a.{index} = fpext float ")
+                append_value(mut out, va)
+                append_format(mut out, f" to double\n  %mp.b.{index} = fpext float ")
+                append_value(mut out, vb)
+                append_format(mut out, f" to double\n  %mp.s.{index} = fadd double %mp.a.{index}, %mp.b.{index}\n")
+                append_format(mut out, f"  %mp.h.{index} = fdiv double %mp.s.{index}, 2.0\n")
+                append_format(mut out, f"  %v{index} = fptrunc double %mp.h.{index} to float\n")
+                return
+            }
+            append_format(mut out, f"  %mp.lo.{index} = bitcast i64 9007199254740992 to double\n")
+            append_format(mut out, f"  %mp.hi.{index} = bitcast i64 9214364837600034815 to double\n")
+            append_format(mut out, f"  %mp.aa.{index} = call double @llvm.fabs.f64(double ")
+            append_value(mut out, va)
+            append_format(mut out, f")\n  %mp.ab.{index} = call double @llvm.fabs.f64(double ")
+            append_value(mut out, vb)
+            append_format(mut out, f")\n  %mp.ha.{index} = fdiv double ")
+            append_value(mut out, va)
+            append_format(mut out, f", 2.0\n  %mp.hb.{index} = fdiv double ")
+            append_value(mut out, vb)
+            append_format(mut out, f", 2.0\n  %mp.sa.{index} = fcmp ole double %mp.aa.{index}, %mp.hi.{index}\n")
+            append_format(mut out, f"  %mp.sb.{index} = fcmp ole double %mp.ab.{index}, %mp.hi.{index}\n")
+            append_format(mut out, f"  %mp.sm.{index} = and i1 %mp.sa.{index}, %mp.sb.{index}\n")
+            append_format(mut out, f"  %mp.r0.{index} = fadd double %mp.ha.{index}, %mp.hb.{index}\n")
+            append_format(mut out, f"  %mp.bl.{index} = fcmp olt double %mp.ab.{index}, %mp.lo.{index}\n")
+            append_format(mut out, f"  %mp.r1a.{index} = fadd double %mp.ha.{index}, ")
+            append_value(mut out, vb)
+            append_format(mut out, f"\n  %mp.r1.{index} = select i1 %mp.bl.{index}, double %mp.r1a.{index}, double %mp.r0.{index}\n")
+            append_format(mut out, f"  %mp.al.{index} = fcmp olt double %mp.aa.{index}, %mp.lo.{index}\n")
+            append_format(mut out, f"  %mp.r2a.{index} = fadd double ")
+            append_value(mut out, va)
+            append_format(mut out, f", %mp.hb.{index}\n  %mp.r2.{index} = select i1 %mp.al.{index}, double %mp.r2a.{index}, double %mp.r1.{index}\n")
+            append_format(mut out, f"  %mp.sum.{index} = fadd double ")
+            append_value(mut out, va)
+            out.push_str(", ")
+            append_value(mut out, vb)
+            append_format(mut out, f"\n  %mp.dir.{index} = fdiv double %mp.sum.{index}, 2.0\n")
+            append_format(mut out, f"  %v{index} = select i1 %mp.sm.{index}, double %mp.dir.{index}, double %mp.r2.{index}\n")
+            return
+        }
+        if f == 51u8 {
+            append_format(mut out, f"  %v{index} = call {ty} @llvm.powi.{fn_suffix}.i32({ty} ")
+            append_value(mut out, va)
+            out.push_str(", i32 ")
+            append_value(mut out, vb)
+            out.push_str(")\n")
+            return
+        }
+        let vc = value_at(block, block_id, base, op.c)
+        append_format(mut out, f"  %cl.lt.{index} = fcmp olt {ty} ")
+        append_value(mut out, va)
+        out.push_str(", ")
+        append_value(mut out, vb)
+        append_format(mut out, f"\n  %cl.lo.{index} = select i1 %cl.lt.{index}, {ty} ")
+        append_value(mut out, vb)
+        append_format(mut out, f", {ty} ")
+        append_value(mut out, va)
+        append_format(mut out, f"\n  %cl.gt.{index} = fcmp ogt {ty} %cl.lo.{index}, ")
+        append_value(mut out, vc)
+        append_format(mut out, f"\n  %v{index} = select i1 %cl.gt.{index}, {ty} ")
+        append_value(mut out, vc)
+        append_format(mut out, f", {ty} %cl.lo.{index}\n")
+        return
+    }
+    if k == 45u8 {
+        let DataType.Scalar(sc) = op.decode_type() else { throw EmitError.InvalidIr(span) }
+        let is_float = sc.is_float()
+        let width = if is_float { sc.float_width() } else { sc.integer_width() }
+        let ity = if width == 8u32 { "i8" } else if width == 16u32 { "i16" } else if width == 32u32 { "i32" } else if width == 64u32 { "i64" } else { "i128" }
+        let swap = op.flags == 0u8 && width > 8u32
+        let arr_val = value_at(block, block_id, base, op.a)
+        if !swap && !is_float {
+            append_format(mut out, f"  %v{index} = load {ity}, ptr ")
+            append_value(mut out, arr_val)
+            out.push_str(", align 1\n")
+            return
+        }
+        append_format(mut out, f"  %fb.raw.{index} = load {ity}, ptr ")
+        append_value(mut out, arr_val)
+        out.push_str(", align 1\n")
+        if swap && !is_float {
+            append_format(mut out, f"  %v{index} = call {ity} @llvm.bswap.{ity}({ity} %fb.raw.{index})\n")
+            return
+        }
+        let fty = llvm_type(sc)
+        if swap {
+            append_format(mut out, f"  %fb.sw.{index} = call {ity} @llvm.bswap.{ity}({ity} %fb.raw.{index})\n")
+            append_format(mut out, f"  %v{index} = bitcast {ity} %fb.sw.{index} to {fty}\n")
+            return
+        }
+        append_format(mut out, f"  %v{index} = bitcast {ity} %fb.raw.{index} to {fty}\n")
         return
     }
     if k == 7u8 {

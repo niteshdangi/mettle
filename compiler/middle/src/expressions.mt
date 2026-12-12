@@ -1351,7 +1351,8 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             }
             if let present(bits) = fact.integer {
                 let present(scalar) = fact.scalar else { throw LoweringError.Inconsistent(span) }
-                builder.emit(Operation.Integer(scalar, bits), scalar, span)
+                if scalar.is_float() { builder.emit(Operation.Float(scalar, bits as u64), scalar, span) }
+                else { builder.emit(Operation.Integer(scalar, bits), scalar, span) }
                 return
             }
             let base_id = child(parsed, item, 0usize)

@@ -779,6 +779,9 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                     !foreign && parameter.operation.is_none(), !foreign) {
                     success(ty) => ty,
                     failure(error) => {
+                        if let CheckPhase.Limit = error.phase {
+                            throw CheckError(CheckPhase.Limit, parameter.span, error.message)
+                        }
                         throw error
                     }
                 }

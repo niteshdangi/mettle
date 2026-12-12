@@ -977,13 +977,15 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             let w1 = try context.declarations[product.module_index].interfaces.safe_instance_method(
                 product, mname.as_slice().to_vec(), member.span, !returned_view)
             if w1.is_present() { w1 }
-            else if (spelling == b"cmp" || spelling == b"partial_cmp" || spelling == b"eq" || spelling == b"ne"),
+            else if (spelling == b"cmp" || spelling == b"partial_cmp" || spelling == b"eq" || spelling == b"ne" ||
+                spelling == b"lt" || spelling == b"le" || spelling == b"gt" || spelling == b"ge"),
                 let present(core_root) = context.libraries.get(b"core".to_vec()),
                 let present(cmp_mod) = declared_module(context.sources, *core_root, b"cmp".to_vec()) {
                 try context.declarations[cmp_mod.index].interfaces.safe_instance_method(
                     product, mname.as_slice().to_vec(), member.span, !returned_view)
             } else { none }
-        } else if (spelling == b"cmp" || spelling == b"partial_cmp" || spelling == b"eq" || spelling == b"ne"),
+        } else if (spelling == b"cmp" || spelling == b"partial_cmp" || spelling == b"eq" || spelling == b"ne" ||
+            spelling == b"lt" || spelling == b"le" || spelling == b"gt" || spelling == b"ge"),
             let present(core_root) = context.libraries.get(b"core".to_vec()),
             let present(cmp_mod) = declared_module(context.sources, *core_root, b"cmp".to_vec()) {
             try context.declarations[cmp_mod.index].interfaces.safe_instance_method(
@@ -1222,6 +1224,10 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         if (spelling == b"drop" || spelling == b"`drop`") &&
             context.declarations[product.module_index].products[product.index].destructor.is_present() {
             throw CheckError(CheckPhase.Ownership, callee.span, "cannot invoke a destructor directly")
+        }
+        if let present(decl) = try inherent_method_declaration(context, InherentOwner.Product(product), member, false),
+            context.declarations[decl.module_index].function_headers[decl.index].method_receiver.is_none() {
+            throw CheckError(CheckPhase.Type, callee.span, "static associated function requires a type-qualified call")
         }
         throw unsupported(callee.span)
     }
@@ -1783,7 +1789,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         if spelling == b"partition_point", let present((element, _)) = actual.slice() {
             return try check_partition_call(context, mut body, id, arguments, element, none, reachable)
         }
-        if (spelling == b"sort_unstable_by" || spelling == b"sort_by_key") && arguments.children.end - arguments.children.begin == 1u32 {
+        if (spelling == b"sort_by" || spelling == b"sort_unstable_by" || spelling == b"sort_by_key") && arguments.children.end - arguments.children.begin == 1u32 {
             let known_elem: Pointee? = if let present((se, _)) = actual.slice() {
                 match se {
                     SliceElement.Byte => present(Pointee.Scalar(Scalar.U8)),
@@ -1882,6 +1888,33 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             body.record(id, Fact(res, present(Binding.Ext(6u8, 0u8, receiver_id, val_id, NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
+        if ptr_sp == b"write_volatile" && arguments.children.end - arguments.children.begin == 1u32 {
+            try require_call_safety(true, body.unsafe_context, callee.span)
+            let expected = try pointer_pointee(ValueType.Pointer(pt), true, receiver_node.span)
+            let val_id = child(parsed, arguments, 0u32)
+            let actual = try expression(context, mut body, val_id, reachable, false, false, present(expected), false, false, true)
+            try require_pointer_value_type(mut body, actual, expected, node(parsed, val_id).span)
+            let res = if actual.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+            body.record(id, Fact(res, present(Binding.Ext(6u8, 1u8, receiver_id, val_id, NodeId(0u32))), none))
+            return ReceiverCall.Checked(res)
+        }
+        if (ptr_sp == b"as_ref_unchecked" || ptr_sp == b"as_mut_unchecked") && arguments.children.begin == arguments.children.end {
+            if !body.unsafe_context {
+                throw CheckError(CheckPhase.Unsafe, item.span, "operation requires an unsafe block or unsafe function")
+            }
+            let is_mut = ptr_sp == b"as_mut_unchecked"
+            if is_mut, let PointerAccess.Read = pt.access {
+                throw CheckError(CheckPhase.Type, receiver_node.span, "pointer operation requires a mutable pointer")
+            }
+            let res: ValueType? = match pt.pointee {
+                Pointee.Scalar(s) => present(ValueType.Concrete(s)),
+                Pointee.Product(p) => present(if is_mut { ValueType.Product(p) } else { ValueType.ReadProduct(p) }),
+                Pointee.Enumeration(e) => present(ValueType.Enumeration(e)),
+                other => present(ValueType.from_data(other.value_type()))
+            }
+            body.record(id, Fact(res, present(Binding.Ext(5u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+            return ReceiverCall.Checked(res)
+        }
         if ptr_sp == b"read" && arguments.children.begin == arguments.children.end {
             if !body.unsafe_context {
                 throw CheckError(CheckPhase.Unsafe, member.span, "operation requires an unsafe block or unsafe function")
@@ -1906,10 +1939,13 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             body.record(id, Fact(res, present(Binding.Ext(1u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
-        if (ptr_sp == b"sub" || ptr_sp == b"offset") && arguments.children.end - arguments.children.begin == 1u32 {
+        if (ptr_sp == b"sub" || ptr_sp == b"offset" || ptr_sp == b"wrapping_add" ||
+            ptr_sp == b"wrapping_sub" || ptr_sp == b"wrapping_offset") &&
+            arguments.children.end - arguments.children.begin == 1u32 {
             let off_id = child(parsed, arguments, 0u32)
-            let is_sub = ptr_sp == b"sub"
-            let expected_off = ValueType.Concrete(if is_sub { Scalar.Usize } else { Scalar.Isize })
+            let is_sub = ptr_sp == b"sub" || ptr_sp == b"wrapping_sub"
+            let is_unsigned = ptr_sp == b"sub" || ptr_sp == b"wrapping_sub" || ptr_sp == b"wrapping_add"
+            let expected_off = ValueType.Concrete(if is_unsigned { Scalar.Usize } else { Scalar.Isize })
             let off_val = try expression(context, mut body, off_id, reachable, false, false, present(expected_off))
             try require_type(mut body, off_val, expected_off, node(parsed, off_id).span)
             let res = if off_val.is_present() { input } else { none }
@@ -2017,7 +2053,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             throw CheckError(CheckPhase.Type, callee.span, "invalid primitive operation or operand types")
         }
         let res = present(ValueType.Concrete(target_sc))
-        body.record(id, Fact(res, none, none))
+        body.record(id, Fact(res, present(Binding.NumericCast(receiver_id)), none))
         return ReceiverCall.Checked(res)
     }
     if !body.required_constant, let present(val) = input, !val.is_non_scalar(),
@@ -2026,11 +2062,10 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             return result
         }
     }
-    if !body.required_constant && spelling == b"to_bits" && arguments.children.begin == arguments.children.end,
-        let present(ValueType.Concrete(sc)) = input, sc.is_float() {
-        let res = present(ValueType.Concrete(if sc.is(Scalar.F32) { Scalar.U32 } else { Scalar.U64 }))
-        body.record(id, Fact(res, present(Binding.Ext(29u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
-        return ReceiverCall.Checked(res)
+    if !body.required_constant, let present(ValueType.Concrete(sc)) = input, sc.is_float() {
+        if let present(result) = try check_float_receiver(context, mut body, id, receiver_id, arguments, member.span, sc, reachable) {
+            return result
+        }
     }
     if integer_bytes {
         if arguments.children.begin != arguments.children.end {
@@ -2173,6 +2208,219 @@ fn scalar_method_opcode(read spelling: [u8]): (u8, u32)? {
     if spelling == b"checked_sub_unsigned" { return present((48u8, 1u32)) }
     if spelling == b"checked_ilog" { return present((49u8, 1u32)) }
     if spelling == b"clamp" { return present((50u8, 2u32)) }
+    if spelling == b"cast_unsigned" { return present((51u8, 0u32)) }
+    if spelling == b"cast_signed" { return present((52u8, 0u32)) }
+    if spelling == b"add_unsigned" { return present((53u8, 1u32)) }
+    if spelling == b"sub_unsigned" { return present((54u8, 1u32)) }
+    if spelling == b"wrapping_sub_unsigned" { return present((55u8, 1u32)) }
+    if spelling == b"saturating_sub_unsigned" { return present((56u8, 1u32)) }
+    if spelling == b"add_signed" { return present((57u8, 1u32)) }
+    if spelling == b"strict_add" { return present((58u8, 1u32)) }
+    if spelling == b"strict_sub" { return present((59u8, 1u32)) }
+    if spelling == b"strict_mul" { return present((60u8, 1u32)) }
+    if spelling == b"strict_div" { return present((61u8, 1u32)) }
+    if spelling == b"strict_rem" { return present((62u8, 1u32)) }
+    if spelling == b"strict_div_euclid" { return present((63u8, 1u32)) }
+    if spelling == b"strict_rem_euclid" { return present((64u8, 1u32)) }
+    if spelling == b"strict_neg" { return present((65u8, 0u32)) }
+    if spelling == b"strict_abs" { return present((66u8, 0u32)) }
+    if spelling == b"strict_shl" { return present((67u8, 1u32)) }
+    if spelling == b"strict_shr" { return present((68u8, 1u32)) }
+    if spelling == b"strict_pow" { return present((69u8, 1u32)) }
+    if spelling == b"strict_add_signed" { return present((70u8, 1u32)) }
+    if spelling == b"strict_add_unsigned" { return present((71u8, 1u32)) }
+    if spelling == b"strict_sub_unsigned" { return present((72u8, 1u32)) }
+    if spelling == b"ilog" { return present((73u8, 1u32)) }
+    if spelling == b"midpoint" { return present((74u8, 1u32)) }
+    if spelling == b"div_ceil" { return present((75u8, 1u32)) }
+    if spelling == b"is_multiple_of" { return present((76u8, 1u32)) }
+    if spelling == b"next_multiple_of" { return present((77u8, 1u32)) }
+    if spelling == b"checked_next_multiple_of" { return present((78u8, 1u32)) }
+    if spelling == b"isqrt" { return present((79u8, 0u32)) }
+    if spelling == b"checked_isqrt" { return present((80u8, 0u32)) }
+    if spelling == b"is_ascii" { return present((81u8, 0u32)) }
+    if spelling == b"is_ascii_whitespace" { return present((82u8, 0u32)) }
+    if spelling == b"is_ascii_alphabetic" { return present((83u8, 0u32)) }
+    if spelling == b"is_ascii_uppercase" { return present((84u8, 0u32)) }
+    if spelling == b"is_ascii_lowercase" { return present((85u8, 0u32)) }
+    if spelling == b"is_ascii_digit" { return present((86u8, 0u32)) }
+    if spelling == b"is_ascii_alphanumeric" { return present((87u8, 0u32)) }
+    if spelling == b"is_ascii_hexdigit" { return present((88u8, 0u32)) }
+    if spelling == b"is_ascii_control" { return present((89u8, 0u32)) }
+    if spelling == b"is_ascii_graphic" { return present((90u8, 0u32)) }
+    if spelling == b"is_ascii_punctuation" { return present((91u8, 0u32)) }
+    if spelling == b"to_ascii_uppercase" { return present((92u8, 0u32)) }
+    if spelling == b"to_ascii_lowercase" { return present((93u8, 0u32)) }
+    if spelling == b"eq_ignore_ascii_case" { return present((94u8, 1u32)) }
+    none
+}
+
+fn scalar_overflowing_opcode(read spelling: [u8]): (u8, u32)? {
+    let spelling = read spelling[..]
+    if spelling == b"overflowing_neg" { return present((100u8, 0u32)) }
+    if spelling == b"overflowing_abs" { return present((101u8, 0u32)) }
+    if spelling == b"overflowing_div" { return present((102u8, 1u32)) }
+    if spelling == b"overflowing_rem" { return present((103u8, 1u32)) }
+    if spelling == b"overflowing_div_euclid" { return present((104u8, 1u32)) }
+    if spelling == b"overflowing_rem_euclid" { return present((105u8, 1u32)) }
+    if spelling == b"overflowing_shl" { return present((106u8, 1u32)) }
+    if spelling == b"overflowing_shr" { return present((107u8, 1u32)) }
+    if spelling == b"overflowing_pow" { return present((108u8, 1u32)) }
+    if spelling == b"overflowing_add_signed" { return present((109u8, 1u32)) }
+    if spelling == b"overflowing_add_unsigned" { return present((110u8, 1u32)) }
+    if spelling == b"overflowing_sub_unsigned" { return present((111u8, 1u32)) }
+    none
+}
+
+fn float_method_opcode(read spelling: [u8]): (u8, u32)? {
+    let spelling = read spelling[..]
+    if spelling == b"is_nan" { return present((0u8, 0u32)) }
+    if spelling == b"is_infinite" { return present((1u8, 0u32)) }
+    if spelling == b"is_finite" { return present((2u8, 0u32)) }
+    if spelling == b"is_subnormal" { return present((3u8, 0u32)) }
+    if spelling == b"is_normal" { return present((4u8, 0u32)) }
+    if spelling == b"is_sign_negative" { return present((5u8, 0u32)) }
+    if spelling == b"is_sign_positive" { return present((6u8, 0u32)) }
+    if spelling == b"abs" { return present((7u8, 0u32)) }
+    if spelling == b"sqrt" { return present((8u8, 0u32)) }
+    if spelling == b"floor" { return present((9u8, 0u32)) }
+    if spelling == b"ceil" { return present((10u8, 0u32)) }
+    if spelling == b"trunc" { return present((11u8, 0u32)) }
+    if spelling == b"round" { return present((12u8, 0u32)) }
+    if spelling == b"round_ties_even" { return present((13u8, 0u32)) }
+    if spelling == b"sin" { return present((14u8, 0u32)) }
+    if spelling == b"cos" { return present((15u8, 0u32)) }
+    if spelling == b"exp" { return present((16u8, 0u32)) }
+    if spelling == b"exp2" { return present((17u8, 0u32)) }
+    if spelling == b"ln" { return present((18u8, 0u32)) }
+    if spelling == b"log2" { return present((19u8, 0u32)) }
+    if spelling == b"log10" { return present((20u8, 0u32)) }
+    if spelling == b"tan" { return present((21u8, 0u32)) }
+    if spelling == b"asin" { return present((22u8, 0u32)) }
+    if spelling == b"acos" { return present((23u8, 0u32)) }
+    if spelling == b"atan" { return present((24u8, 0u32)) }
+    if spelling == b"sinh" { return present((25u8, 0u32)) }
+    if spelling == b"cosh" { return present((26u8, 0u32)) }
+    if spelling == b"tanh" { return present((27u8, 0u32)) }
+    if spelling == b"asinh" { return present((28u8, 0u32)) }
+    if spelling == b"acosh" { return present((29u8, 0u32)) }
+    if spelling == b"atanh" { return present((30u8, 0u32)) }
+    if spelling == b"exp_m1" { return present((31u8, 0u32)) }
+    if spelling == b"ln_1p" { return present((32u8, 0u32)) }
+    if spelling == b"cbrt" { return present((33u8, 0u32)) }
+    if spelling == b"fract" { return present((34u8, 0u32)) }
+    if spelling == b"recip" { return present((35u8, 0u32)) }
+    if spelling == b"signum" { return present((36u8, 0u32)) }
+    if spelling == b"to_degrees" { return present((37u8, 0u32)) }
+    if spelling == b"to_radians" { return present((38u8, 0u32)) }
+    if spelling == b"next_up" { return present((39u8, 0u32)) }
+    if spelling == b"next_down" { return present((40u8, 0u32)) }
+    if spelling == b"copysign" { return present((41u8, 1u32)) }
+    if spelling == b"powf" { return present((42u8, 1u32)) }
+    if spelling == b"log" { return present((43u8, 1u32)) }
+    if spelling == b"atan2" { return present((44u8, 1u32)) }
+    if spelling == b"hypot" { return present((45u8, 1u32)) }
+    if spelling == b"min" { return present((46u8, 1u32)) }
+    if spelling == b"max" { return present((47u8, 1u32)) }
+    if spelling == b"div_euclid" { return present((48u8, 1u32)) }
+    if spelling == b"rem_euclid" { return present((49u8, 1u32)) }
+    if spelling == b"midpoint" { return present((50u8, 1u32)) }
+    if spelling == b"powi" { return present((51u8, 1u32)) }
+    if spelling == b"clamp" { return present((52u8, 2u32)) }
+    if spelling == b"clone" { return present((56u8, 0u32)) }
+    none
+}
+
+fn check_float_receiver<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
+    receiver_id: NodeId, arguments: SyntaxNode, member: mettle_foundation.Span, sc: Scalar,
+    reachable: bool): ReceiverCall? throws CheckError {
+    let bytes = context.source.bytes.as_slice()
+    let parsed = read context.source.syntax
+    let spelling = read bytes[member.begin as usize..member.end as usize]
+    let argc = arguments.children.end - arguments.children.begin
+    if spelling == b"to_bits" && argc == 0u32 {
+        let res = present(ValueType.Concrete(if sc.is(Scalar.F32) { Scalar.U32 } else { Scalar.U64 }))
+        body.record(id, Fact(res, present(Binding.Ext(29u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+        return present(ReceiverCall.Checked(res))
+    }
+    if spelling == b"mul_add" && argc == 2u32 {
+        let a_id = child(parsed, arguments, 0u32)
+        let b_id = child(parsed, arguments, 1u32)
+        let exp = present(ValueType.Concrete(sc))
+        let av = try expression(context, mut body, a_id, reachable, false, false, exp)
+        if av.is_present() { try require_type(mut body, av, ValueType.Concrete(sc), node(parsed, a_id).span) }
+        let bv = try expression(context, mut body, b_id, reachable && av.is_present(), false, false, exp)
+        if bv.is_present() { try require_type(mut body, bv, ValueType.Concrete(sc), node(parsed, b_id).span) }
+        let res = if av.is_present() && bv.is_present() { exp } else { none }
+        body.record(id, Fact(res, present(Binding.Ext(43u8, 0u8, receiver_id, a_id, b_id)), none))
+        return present(ReceiverCall.Checked(res))
+    }
+    if (spelling == b"to_be_bytes" || spelling == b"to_le_bytes" || spelling == b"to_ne_bytes") && argc == 0u32 {
+        let byte_len = (sc.float_width() / 8u32) as usize
+        let res = present(ValueType.Array(mettle_types.ScalarArray(Scalar.U8, byte_len)))
+        let op: u8 = if spelling == b"to_be_bytes" { 112u8 } else { 113u8 }
+        body.record(id, Fact(res, present(Binding.ScalarMethod(op, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+        return present(ReceiverCall.Checked(res))
+    }
+    if spelling == b"classify" && argc == 0u32 {
+        if let present(core_root) = context.libraries.get(b"core".to_vec()),
+            let present(float_mod) = declared_module(context.sources, *core_root, b"float".to_vec()),
+            let present(found) = context.declarations[float_mod.index].type_names.get(b"FpCategory".to_vec()),
+            let NominalType.Enumeration(cat_id) = *found {
+            let res = present(ValueType.Enumeration(cat_id))
+            body.record(id, Fact(res, present(Binding.Ext(44u8, 53u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+            return present(ReceiverCall.Checked(res))
+        }
+    }
+    if spelling == b"total_cmp" && argc == 1u32 {
+        let arg0 = child(parsed, arguments, 0u32)
+        let av = try expression(context, mut body, arg0, reachable, false, false, present(ValueType.Concrete(sc)))
+        try require_type(mut body, av, ValueType.Concrete(sc), node(parsed, arg0).span)
+        if let present(core_root) = context.libraries.get(b"core".to_vec()),
+            let present(cmp_mod) = declared_module(context.sources, *core_root, b"cmp".to_vec()),
+            let present(found) = context.declarations[cmp_mod.index].type_names.get(b"Ordering".to_vec()),
+            let NominalType.Enumeration(ord_id) = *found {
+            let res = if av.is_present() { present(ValueType.Enumeration(ord_id)) } else { none }
+            body.record(id, Fact(res, present(Binding.Ext(44u8, 54u8, receiver_id, arg0, NodeId(0u32))), none))
+            return present(ReceiverCall.Checked(res))
+        }
+    }
+    if spelling == b"sin_cos" && argc == 0u32 {
+        var key = List<(usize, usize, usize)>()
+        let c0 = TupleComponent.Pointee(Pointee.Scalar(sc))
+        let c1 = TupleComponent.Pointee(Pointee.Scalar(sc))
+        c0.append_key(mut key)
+        c1.append_key(mut key)
+        let present(tuple_id) = context.tuples.get(key) else {
+            body.product_demand = present(ProductDemand.TupleExpr(context.owner.module_index, id,
+                alloc.vec.from_array([c0, c1]), member))
+            throw unsupported(member)
+        }
+        let res = present(ValueType.Product(*tuple_id))
+        body.record(id, Fact(res, present(Binding.Ext(44u8, 55u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+        return present(ReceiverCall.Checked(res))
+    }
+    if let present((op, expected_argc)) = float_method_opcode(spelling) {
+        if argc != expected_argc {
+            throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+        }
+        let exp_arg_sc = if op == 51u8 { Scalar.I32 } else { sc }
+        let exp_arg = ValueType.Concrete(exp_arg_sc)
+        var completes = true
+        for ai in arguments.children.begin..arguments.children.end {
+            let arg_node = parsed.children[ai as usize]
+            let av = try expression(context, mut body, arg_node, reachable && completes, false, false, present(exp_arg))
+            try require_type(mut body, av, exp_arg, node(parsed, arg_node).span)
+            completes = completes && av.is_present()
+        }
+        let res: ValueType? = if !completes { none }
+            else if op <= 6u8 { present(ValueType.Concrete(Scalar.Bool)) }
+            else { present(ValueType.Concrete(sc)) }
+        let arg0 = if expected_argc >= 1u32 { child(parsed, arguments, 0u32) } else { NodeId(0u32) }
+        let arg1 = if expected_argc >= 2u32 { child(parsed, arguments, 1u32) } else { NodeId(0u32) }
+        body.record(id, Fact(res, present(Binding.Ext(44u8, op, receiver_id, arg0, arg1)), none))
+        return present(ReceiverCall.Checked(res))
+    }
     none
 }
 
@@ -2183,14 +2431,29 @@ fn check_scalar_receiver<region r>(read context: Context<region r>, mut body: Bo
     let parsed = read context.source.syntax
     let spelling = read bytes[member.begin as usize..member.end as usize]
     let argc = arguments.children.end - arguments.children.begin
+    if (spelling == b"to_le_bytes" || spelling == b"to_ne_bytes") && argc == 0u32 {
+        let res = present(ValueType.Array(mettle_types.ScalarArray(Scalar.U8, (sc.integer_width() / 8u32) as usize)))
+        body.record(id, Fact(res, present(Binding.ScalarMethod(113u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+        return present(ReceiverCall.Checked(res))
+    }
     if let present((op, expected_argc)) = scalar_method_opcode(spelling) {
+        if op >= 81u8 && op <= 94u8 && !sc.is(Scalar.U8) {
+            throw CheckError(CheckPhase.Type, member, "unresolved method for this receiver type")
+        }
+        if (op == 51u8 || (op >= 53u8 && op <= 56u8) || op == 66u8 || op == 71u8 || op == 72u8) && !sc.is_signed() {
+            throw CheckError(CheckPhase.Type, member, "unresolved method for this receiver type")
+        }
+        if (op == 52u8 || op == 57u8 || op == 70u8 || (op >= 75u8 && op <= 78u8)) && sc.is_signed() {
+            throw CheckError(CheckPhase.Type, member, "unresolved method for this receiver type")
+        }
         if argc != expected_argc {
             throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
         }
         let exp_arg_sc: Scalar = if op == 22u8 || op == 23u8 || op == 24u8 || op == 25u8 || op == 26u8 ||
-            op == 43u8 || op == 44u8 || op == 45u8 { Scalar.U32 }
-            else if op == 35u8 || op == 37u8 || op == 46u8 { signed_counterpart(sc) }
-            else if op == 36u8 || op == 38u8 || op == 47u8 || op == 48u8 { unsigned_counterpart(sc) }
+            op == 43u8 || op == 44u8 || op == 45u8 || op == 67u8 || op == 68u8 || op == 69u8 { Scalar.U32 }
+            else if op == 35u8 || op == 37u8 || op == 46u8 || op == 57u8 || op == 70u8 { signed_counterpart(sc) }
+            else if op == 36u8 || op == 38u8 || op == 47u8 || op == 48u8 ||
+                (op >= 53u8 && op <= 56u8) || op == 71u8 || op == 72u8 { unsigned_counterpart(sc) }
             else { sc }
         let exp_arg = ValueType.Concrete(exp_arg_sc)
         var completes = true
@@ -2201,15 +2464,57 @@ fn check_scalar_receiver<region r>(read context: Context<region r>, mut body: Bo
             completes = completes && av.is_present()
         }
         let res: ValueType? = if !completes { none }
-            else if op <= 4u8 { present(ValueType.Concrete(Scalar.U32)) }
-            else if op >= 5u8 && op <= 7u8 { present(ValueType.Concrete(Scalar.Bool)) }
-            else if op == 14u8 || op == 32u8 { present(ValueType.Concrete(unsigned_counterpart(sc))) }
+            else if op <= 4u8 || op == 73u8 { present(ValueType.Concrete(Scalar.U32)) }
+            else if (op >= 5u8 && op <= 7u8) || op == 76u8 || (op >= 81u8 && op <= 91u8) || op == 94u8 {
+                present(ValueType.Concrete(Scalar.Bool))
+            }
+            else if op == 14u8 || op == 32u8 || op == 51u8 { present(ValueType.Concrete(unsigned_counterpart(sc))) }
+            else if op == 52u8 { present(ValueType.Concrete(signed_counterpart(sc))) }
             else if op == 20u8 || op == 21u8 || op == 49u8 { present(ValueType.Optional(mettle_types.CopyPayload.Scalar(Scalar.U32))) }
-            else if (op >= 17u8 && op <= 19u8) || (op >= 39u8 && op <= 48u8) { present(ValueType.Optional(mettle_types.CopyPayload.Scalar(sc))) }
+            else if (op >= 17u8 && op <= 19u8) || (op >= 39u8 && op <= 48u8) || op == 78u8 || op == 80u8 {
+                present(ValueType.Optional(mettle_types.CopyPayload.Scalar(sc)))
+            }
             else { present(ValueType.Concrete(sc)) }
         let arg0 = if expected_argc >= 1u32 { child(parsed, arguments, 0u32) } else { NodeId(0u32) }
         let arg1 = if expected_argc >= 2u32 { child(parsed, arguments, 1u32) } else { NodeId(0u32) }
         body.record(id, Fact(res, present(Binding.ScalarMethod(op, receiver_id, arg0, arg1)), none))
+        return present(ReceiverCall.Checked(res))
+    }
+    if let present((op, expected_argc)) = scalar_overflowing_opcode(spelling) {
+        if (op == 101u8 || op == 110u8 || op == 111u8) && !sc.is_signed() {
+            throw CheckError(CheckPhase.Type, member, "unresolved method for this receiver type")
+        }
+        if op == 109u8 && sc.is_signed() {
+            throw CheckError(CheckPhase.Type, member, "unresolved method for this receiver type")
+        }
+        if argc != expected_argc {
+            throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+        }
+        let exp_arg_sc: Scalar = if op == 106u8 || op == 107u8 || op == 108u8 { Scalar.U32 }
+            else if op == 109u8 { signed_counterpart(sc) }
+            else if op == 110u8 || op == 111u8 { unsigned_counterpart(sc) }
+            else { sc }
+        var completes = true
+        if expected_argc == 1u32 {
+            let arg0 = child(parsed, arguments, 0u32)
+            let exp_arg = ValueType.Concrete(exp_arg_sc)
+            let av = try expression(context, mut body, arg0, reachable, false, false, present(exp_arg))
+            try require_type(mut body, av, exp_arg, node(parsed, arg0).span)
+            completes = av.is_present()
+        }
+        var key = List<(usize, usize, usize)>()
+        let c0 = TupleComponent.Pointee(Pointee.Scalar(sc))
+        let c1 = TupleComponent.Pointee(Pointee.Scalar(Scalar.Bool))
+        c0.append_key(mut key)
+        c1.append_key(mut key)
+        let present(tuple_id) = context.tuples.get(key) else {
+            body.product_demand = present(ProductDemand.TupleExpr(context.owner.module_index, id,
+                alloc.vec.from_array([c0, c1]), member))
+            throw unsupported(member)
+        }
+        let res = if completes { present(ValueType.Product(*tuple_id)) } else { none }
+        let arg0 = if expected_argc >= 1u32 { child(parsed, arguments, 0u32) } else { NodeId(0u32) }
+        body.record(id, Fact(res, present(Binding.ScalarMethod(op, receiver_id, arg0, NodeId(0u32))), none))
         return present(ReceiverCall.Checked(res))
     }
     let ovf_1 = argc == 1u32 && (spelling == b"overflowing_add" || spelling == b"overflowing_sub" || spelling == b"overflowing_mul")

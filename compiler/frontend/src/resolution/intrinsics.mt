@@ -289,6 +289,10 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
                 if !casts && !adds { throw unsupported(path.span) }
                 mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
             },
+            ValueType.RawBytePointer(_, _) => {
+                if !casts && !adds { throw unsupported(path.span) }
+                mettle_types.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8))
+            },
             _ => { throw unsupported(path.span) }
         }
         if !casts && !adds {
@@ -1071,13 +1075,40 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             body.record(id, Fact(result, present(Binding.Ext(3u8, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
             return true
         }
-        if acc_sp != b"read" { throw unsupported(access) }
+        if acc_sp != b"read" && acc_sp != b"mut" { throw unsupported(access) }
+        let acc = if acc_sp == b"mut" { PointerAccess.Mut } else { PointerAccess.Read }
+        if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32 {
+            let leaf = node(parsed, child(parsed, inner, 0u32))
+            if leaf.kind.is(NodeKind.Name) {
+                let leaf_sp = read bytes[leaf.span.begin as usize..leaf.span.end as usize]
+                if let present(sc) = super.super.primitive_scalar(leaf_sp) {
+                    let value = try expression(context, mut body, operand, reachable)
+                    let result = if value.is_present() {
+                        present(ValueType.Pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(sc))))
+                    } else { none }
+                    let kind: u8 = if let present(ValueType.Concrete(src_sc)) = value, src_sc.integer_width() != 0u32 { 0u8 } else { 3u8 }
+                    body.record(id, Fact(result, present(Binding.Ext(kind, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
+                    return true
+                }
+            }
+        }
         let Pointee.Product(product) = try product_pointee(context.sources, context.declarations, context.mounts,
             context.libraries, context.owner.module_index, none, inner) else { throw unsupported(inner.span) }
-        if !has_byte_tail(context.layouts[product.module_index][product.index]) { throw unsupported(inner.span) }
+        if !has_byte_tail(context.layouts[product.module_index][product.index]) {
+            let value = try expression(context, mut body, operand, reachable)
+            let result = if value.is_present() {
+                present(ValueType.Pointer(mettle_types.ThinPointer(acc, Pointee.Product(product))))
+            } else { none }
+            let kind: u8 = if let present(ValueType.Concrete(src_sc)) = value, src_sc.integer_width() != 0u32 { 0u8 } else { 3u8 }
+            body.record(id, Fact(result, present(Binding.Ext(kind, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
+            return true
+        }
         let value = try expression(context, mut body, operand, reachable)
         let result = match value {
             present(ValueType.RawBytePointer(none, origin)) => present(ValueType.RawBytePointer(present(product), origin)),
+            present(ValueType.ByteSlicePointer(PointerAccess.Mut)) =>
+                if let PointerAccess.Mut = acc { present(ValueType.RawBytePointer(present(product), none)) }
+                else { present(ValueType.RawBytePointer(present(product), none)) },
             present(ValueType.Pointer(_)) => {
                 throw CheckError(CheckPhase.Type, pointer.span, "thin pointer cannot supply byte-tail metadata")
             },
