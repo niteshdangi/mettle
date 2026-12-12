@@ -914,7 +914,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 while field_pos < header.members.children.end && fi < argc {
                     let field = node(source.syntax, source.syntax.children[field_pos as usize])
                     field_pos += 1u32
-                    if !field.kind.is(NodeKind.Field) { continue }
+                    if !field.kind.is(NodeKind.FieldDeclaration) { continue }
                     let (_, ann, _) = try product_member(source.bytes.as_slice(), source.syntax, field)
                     var matched_slot: usize? = none
                     var match_kind = 0u8
