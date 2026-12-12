@@ -393,6 +393,24 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 other => FieldType.Optional(other.optional_payload().or_panic())
             }
         }
+        // A direct type parameter makes Copy conditional on its concrete field type.
+        if applications.pending[owner][slot].copyable && annotation.kind.is(NodeKind.TypeName) &&
+            substitutions.contains_key(definition.bytes.as_slice()[annotation.span.begin as usize..annotation.span.end as usize].to_vec()) {
+            let field_copy = match ty {
+                FieldType.Product(p) => {
+                    let base = declarations[p.module_index].products.len()
+                    if p.index < base { declarations[p.module_index].products[p.index].copyable }
+                    else { applications.pending[p.module_index][p.index - base].copyable }
+                },
+                FieldType.Enumeration(e) => {
+                    let base = declarations[e.module_index].enumerations.len()
+                    if e.index < base { declarations[e.module_index].enumerations[e.index].copyable }
+                    else { applications.enum_pending[e.module_index][e.index - base].copyable }
+                },
+                _ => true
+            }
+            if !field_copy { applications.pending[owner][slot].copyable = false }
+        }
         fields.push(ProductField(take spelling, ty, 0u64, exported, field_id))
     }
     let application = core.mem.replace(mut applications.pending[owner][slot].application, none).or_panic()

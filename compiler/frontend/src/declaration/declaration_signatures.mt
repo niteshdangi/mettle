@@ -85,6 +85,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
             }
         }
     }
+    var method_owners = Map<(usize, usize), ProductId>()
     var has_interfaces = false
     for scope in declarations.as_slice() {
         if scope.interfaces.has_interfaces() { has_interfaces = true; break }
@@ -238,6 +239,9 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 let target = FunctionDeclaration(module_index, declarations[module_index].function_headers.len())
                 if declarations[target_module].inherent_methods.insert(take key, target).is_present() {
                     throw CheckError(CheckPhase.Type, node(parsed, id).span, "overlapping inherent method declarations")
+                }
+                if let InherentOwner.Product(p) = owner {
+                    let _ = method_owners.insert((module_index, target.index), p)
                 }
                 var method_header = take header
                 if method_header.region_binder.is_none() { method_header.region_binder = region_binder }
@@ -918,6 +922,9 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
             } else { none }
             let result = if let present(product) = header.constructor { DataType.ProductPlace(product) }
                 else if annotation.kind.is(NodeKind.Block) { DataType.Scalar(Scalar.Unit) }
+                else if annotation.kind.is(NodeKind.TypeName) &&
+                    read bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Self",
+                    let present(p) = method_owners.get((module_index, index)) { DataType.Product(*p) }
                 else if let present(result) = region_result { result }
                 else if let present(result) = named_borrow { result }
                 else if let present(result) = borrowed { result }
@@ -1137,6 +1144,14 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
         declarations[module_index].parameter_owners = take parameter_owners
         declarations[module_index].parameters = take parameters
         declarations[module_index].functions = take functions
+        for index in 0usize..declarations[module_index].definition_ids.len() {
+            if let present(p) = method_owners.get((module_index, index)),
+                let present(slot) = declarations[module_index].definition_ids[index] {
+                var substitutions = Map<List<u8>, TypeIdentity>()
+                let _ = substitutions.insert(b"Self".to_vec(), TypeIdentity.Named(Pointee.Product(*p)))
+                let _ = declarations[module_index].member_substitutions.insert(slot, take substitutions)
+            }
+        }
         for index in 0usize..declarations[module_index].products.len() {
             register_product_destructor(parsed, mut declarations, layouts, ProductId(module_index, index))
         }

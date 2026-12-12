@@ -1400,7 +1400,8 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                 },
                 Operation.Cast(source, target, _) => {
                     if source.is_float() && !target.is_float() {
-                        let key = (source as u32, target as u32)
+                        // Pointer-sized integers share an LLVM intrinsic with the corresponding fixed width.
+                        let key = (source as u32, target.integer_width() * 2u32 + (target.is_signed() as u32))
                         if float_casts.insert(key) {
                             let from = llvm_type(source)
                             let to = llvm_type(target)

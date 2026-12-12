@@ -392,7 +392,7 @@ enum ProductDemand {
     TupleExpr(usize, NodeId, List<TupleComponent>, Span),
     GenericMethod(ProductId, List<u8>, Span), GenericConstructor(ProductId, Span),
     RegionalWitness(interfaces.InterfaceId, ProductId, Span),
-    GenericApplyProduct(usize, NodeId, Span), UnaryDefault(ProductId, GenericArgument, Span),
+    DefaultProduct(usize, ProductId, Span), GenericApplyProduct(usize, NodeId, Span), UnaryDefault(ProductId, GenericArgument, Span),
     UnaryEnumDefault(EnumId, GenericArgument, Span)
 }
 copy type ClosureDemand { expression: NodeId; body: NodeId; result: DataType }
@@ -402,7 +402,7 @@ enum CheckedDefinition { Body(BodyFacts, usize, List<Specialization>), Product(P
 pub copy enum Binding {
     Function(FunctionId), ValueReceiverCall(FunctionId), ThrowingCall(FunctionId, DataType, bool),
     EnumComparison(FunctionId),
-    Parameter(usize), Local(usize), Loop(NodeId), Abort, BlackBox(NodeId), Constant(usize), DiscardPlace,
+    Parameter(usize), Local(usize), Loop(NodeId), Abort, BlackBox(NodeId), NumericCast(NodeId), Constant(usize), DiscardPlace,
     ConstantText(usize, Span), StaticScalar(usize), StaticAtomic(usize), AtomicOrder(mettle_types.AtomicOrdering),
     AtomicLoad(NodeId), AtomicCompareExchange(NodeId),
     ReadOptionalCell(CellSource, ProductId), OptionalCellArgument(CellSource, ProductId), OptionalCellParameter(usize, ProductId),
@@ -1747,7 +1747,7 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
             if header_index >= declarations[owner].function_headers.len() { continue }
             let header = read declarations[owner].function_headers[header_index]
             if header.body.index != function.body.index || header.result.index != header.body.index { continue }
-            if header.method_receiver.is_present() || !function.result.is_scalar(Scalar.Unit) { continue }
+            if !function.result.is_scalar(Scalar.Unit) { continue }
             let syntax = read source_file(sources, owner).syntax
             if !node(syntax, function.declaration).kind.is(NodeKind.Function) { continue }
             candidates.push(FunctionId(owner, index))
@@ -1834,7 +1834,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                     none => { break },
                     present(ProductDemand.UnaryDefault(origin, argument, span)) => {
                         try materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, origin, argument, span)
+                            mut applications, origin, present(argument), span, owner)
                         if dependent_product_instance(declarations, origin, argument).is_none() { throw unsupported(span) }
                     },
                     present(ProductDemand.UnaryEnumDefault(origin, argument, span)) => {
@@ -2041,9 +2041,12 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                             }
                         }
                     },
+                    ProductDemand.DefaultProduct(scope, origin, span) =>
+                        capture materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut applications, origin, none, span, scope),
                     ProductDemand.UnaryDefault(origin, argument, span) =>
                         capture materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, origin, argument, span),
+                            mut applications, origin, present(argument), span, owner),
                     ProductDemand.UnaryEnumDefault(origin, argument, span) =>
                         capture materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
                             mut applications, origin, argument, span)

@@ -849,6 +849,17 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             body.record(id, Fact(value, none, none))
             return ReceiverCall.Checked(value)
         }
+        if spelling == b"drop" && context.declarations[product.module_index].products[product.index].destructor.is_present() {
+            throw CheckError(CheckPhase.Ownership, callee.span, "cannot invoke a destructor directly")
+        }
+        if arguments.children.begin == arguments.children.end &&
+            ref_cell_payload(context.declarations, context.layouts, product).is_present() {
+            if spelling == b"try_borrow_unguarded" {
+                try super.super.require_call_safety(true, body.unsafe_context, callee.span)
+            } else if spelling == b"get_mut", let present(place) = placed.as_view(), !place.target.writable {
+                throw CheckError(CheckPhase.Ownership, callee.span, "mut view requires a mutable place")
+            }
+        }
         if (spelling == b"borrow_mut" || spelling == b"borrow" || spelling == b"try_borrow_mut" || spelling == b"try_borrow") &&
             arguments.children.begin == arguments.children.end,
             let present(pt) = ref_cell_payload(context.declarations, context.layouts, product),
