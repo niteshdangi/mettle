@@ -52,7 +52,13 @@ pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<S
                 offset += 1u32
                 continue
             }
-            if (item.kind.is(NodeKind.Product) || item.kind.is(NodeKind.Enumeration)) && spelling == b"layout" {
+            if (item.kind.is(NodeKind.Product) || item.kind.is(NodeKind.Enumeration)) &&
+                (spelling == b"layout" || spelling == b"align" || spelling == b"packed" || spelling == b"nonexhaustive") {
+                offset += 1u32
+                continue
+            }
+            if spelling == b"doc" || spelling == b"allow" || spelling == b"warn" || spelling == b"deny" ||
+                spelling == b"forbid" || spelling == b"expect" || spelling == b"deprecated" || spelling == b"must_use" {
                 offset += 1u32
                 continue
             }

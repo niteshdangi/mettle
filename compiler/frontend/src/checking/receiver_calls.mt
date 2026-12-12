@@ -4,7 +4,8 @@ import core.text.Text
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, EffectPayload, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
-import super.super.{ Binding, CheckError, CheckPhase, CheckedPlace, ConstantType, Context, Body, Fact, FunctionId, GenericArgument, InherentOwner, IntegerMethod, MutArgument, NominalType, ProductDemand, TupleComponent, ValueType, append_usize_decimal, bound_instance_method, check_pointer_method, checked_fact, checked_place, child, constant_target, consuming_operand, copy_payload_from_pointee, declared_module, default_witness_method, dependent_product_instance, encode_hash_type, enumeration, expression, field_value_base, finish_expression, has_generic_extension_member, inherent_instance_target, inherent_method_declaration, loan_place, module_target, name, node, operator_span, place_argument, pointer_method, raw_witness_call, record_read_wrappers, ref_cell_payload, require_type, scalar_witness_method, specialize_consuming_method, specialize_read_call, take_owned_place, ungroup, unsupported }
+import super.super.{ Binding, CheckError, CheckPhase, CheckedPlace, ConstantType, Context, Body, Fact, FunctionId, GenericArgument, InherentOwner, IntegerMethod, MutArgument, NominalType, ProductDemand, TupleComponent, ValueType, append_usize_decimal, bound_instance_method, check_pointer_method, checked_fact, checked_place, child, constant_target, consuming_operand, copy_payload_from_pointee, declared_module, default_witness_method, dependent_product_instance, encode_hash_type, enumeration, expression, field_value_base, finish_expression, has_generic_extension_member, inherent_instance_target, inherent_method_declaration, loan_place, module_target, name, node, operator_span, place_argument, pointer_method, raw_witness_call, record_read_wrappers, ref_cell_payload, require_call_safety, require_type, scalar_witness_method, specialize_consuming_method, specialize_read_call, take_owned_place, ungroup, unsupported }
+import super.super.resolution.intrinsics.{ pointer_pointee, require_pointer_value_type }
 import super.patterns.{ coerce_placeholder_value, enum_owner }
 import super.loans.LoanMode
 import super.places.indexed_loan_base
@@ -240,7 +241,11 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
         }
         let is_ptr_builtin = spelling == b"add" || spelling == b"sub" || spelling == b"offset" ||
             spelling == b"cast" || spelling == b"cast_const" || spelling == b"cast_mut" ||
-            spelling == b"is_null" || spelling == b"addr" || spelling == b"read_unaligned"
+            spelling == b"is_null" || spelling == b"addr" || spelling == b"read_unaligned" ||
+            spelling == b"read" || spelling == b"`read`" || spelling == b"read_volatile" ||
+            spelling == b"write" || spelling == b"`write`" || spelling == b"replace" ||
+            spelling == b"drop_in_place" || spelling == b"write_bytes" ||
+            spelling == b"copy_to" || spelling == b"copy_to_nonoverlapping" || spelling == b"swap"
         let nominal_input = input
         let nominal = match take nominal_input {
             present(ValueType.Product(product)) => present((product, true)),
@@ -1590,25 +1595,27 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         return ReceiverCall.Checked(result)
     }
     if !body.required_constant, let present(ValueType.DoublePointer(dp_acc, inner_pt)) = input {
-        if (spelling == b"cast_const" || spelling == b"cast_mut") && arguments.children.begin == arguments.children.end {
-            let acc = if spelling == b"cast_const" { PointerAccess.Read } else { PointerAccess.Mut }
+        let ptr_name = try name(bytes, parsed, member)
+        let ptr_sp = ptr_name.as_slice()
+        if (ptr_sp == b"cast_const" || ptr_sp == b"cast_mut") && arguments.children.begin == arguments.children.end {
+            let acc = if ptr_sp == b"cast_const" { PointerAccess.Read } else { PointerAccess.Mut }
             let res = present(ValueType.DoublePointer(acc, inner_pt))
             body.record(id, Fact(res, present(Binding.Ext(3u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
-        if spelling == b"is_null" && arguments.children.begin == arguments.children.end {
+        if ptr_sp == b"is_null" && arguments.children.begin == arguments.children.end {
             let res = present(ValueType.Concrete(Scalar.Bool))
             body.record(id, Fact(res, present(Binding.Ext(2u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
-        if spelling == b"addr" && arguments.children.begin == arguments.children.end {
+        if ptr_sp == b"addr" && arguments.children.begin == arguments.children.end {
             let res = present(ValueType.Concrete(Scalar.Usize))
             body.record(id, Fact(res, present(Binding.Ext(1u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
-        if (spelling == b"sub" || spelling == b"offset") && arguments.children.end - arguments.children.begin == 1u32 {
+        if (ptr_sp == b"sub" || ptr_sp == b"offset") && arguments.children.end - arguments.children.begin == 1u32 {
             let off_id = child(parsed, arguments, 0u32)
-            let is_sub = spelling == b"sub"
+            let is_sub = ptr_sp == b"sub"
             let expected_off = ValueType.Concrete(if is_sub { Scalar.Usize } else { Scalar.Isize })
             let off_val = try expression(context, mut body, off_id, reachable, false, false, present(expected_off))
             try require_type(mut body, off_val, expected_off, node(parsed, off_id).span)
@@ -1617,32 +1624,134 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             body.record(id, Fact(res, present(Binding.Ext(4u8, if is_sub { 1u8 } else { 0u8 }, receiver_id, off_id, NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
+        if (ptr_sp == b"read" || ptr_sp == b"read_volatile") && arguments.children.begin == arguments.children.end {
+            try require_call_safety(true, body.unsafe_context, callee.span)
+            let res = present(ValueType.Pointer(inner_pt))
+            let read_flag: u8 = if ptr_sp == b"read_volatile" { 1u8 } else { 0u8 }
+            body.record(id, Fact(res, present(Binding.Ext(5u8, read_flag, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+            return ReceiverCall.Checked(res)
+        }
+        if ptr_sp == b"write" && arguments.children.end - arguments.children.begin == 1u32 {
+            try require_call_safety(true, body.unsafe_context, callee.span)
+            let exp_val = try pointer_pointee(ValueType.DoublePointer(dp_acc, inner_pt), true, receiver_node.span)
+            let v_id = child(parsed, arguments, 0u32)
+            let vv = try expression(context, mut body, v_id, reachable, false, false, present(exp_val), false, false, true)
+            try require_pointer_value_type(mut body, vv, exp_val, node(parsed, v_id).span)
+            let res = if vv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+            body.record(id, Fact(res, present(Binding.Ext(6u8, 0u8, receiver_id, v_id, NodeId(0u32))), none))
+            return ReceiverCall.Checked(res)
+        }
     }
     if !body.required_constant, let present(ValueType.Pointer(pt)) = input {
-        if (spelling == b"cast_const" || spelling == b"cast_mut") && arguments.children.begin == arguments.children.end {
-            let acc = if spelling == b"cast_const" { PointerAccess.Read } else { PointerAccess.Mut }
+        let ptr_name = try name(bytes, parsed, member)
+        let ptr_sp = ptr_name.as_slice()
+        if (ptr_sp == b"cast_const" || ptr_sp == b"cast_mut") && arguments.children.begin == arguments.children.end {
+            let acc = if ptr_sp == b"cast_const" { PointerAccess.Read } else { PointerAccess.Mut }
             let res = present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt.pointee)))
             body.record(id, Fact(res, present(Binding.Ext(3u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
-        if spelling == b"is_null" && arguments.children.begin == arguments.children.end {
+        if ptr_sp == b"is_null" && arguments.children.begin == arguments.children.end {
             let res = present(ValueType.Concrete(Scalar.Bool))
             body.record(id, Fact(res, present(Binding.Ext(2u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
-        if spelling == b"addr" && arguments.children.begin == arguments.children.end {
+        if ptr_sp == b"addr" && arguments.children.begin == arguments.children.end {
             let res = present(ValueType.Concrete(Scalar.Usize))
             body.record(id, Fact(res, present(Binding.Ext(1u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
-        if (spelling == b"sub" || spelling == b"offset") && arguments.children.end - arguments.children.begin == 1u32 {
+        if (ptr_sp == b"sub" || ptr_sp == b"offset") && arguments.children.end - arguments.children.begin == 1u32 {
             let off_id = child(parsed, arguments, 0u32)
-            let is_sub = spelling == b"sub"
+            let is_sub = ptr_sp == b"sub"
             let expected_off = ValueType.Concrete(if is_sub { Scalar.Usize } else { Scalar.Isize })
             let off_val = try expression(context, mut body, off_id, reachable, false, false, present(expected_off))
             try require_type(mut body, off_val, expected_off, node(parsed, off_id).span)
             let res = if off_val.is_present() { input } else { none }
             body.record(id, Fact(res, present(Binding.Ext(4u8, if is_sub { 1u8 } else { 0u8 }, receiver_id, off_id, NodeId(0u32))), none))
+            return ReceiverCall.Checked(res)
+        }
+        if (ptr_sp == b"read" || ptr_sp == b"read_volatile") && arguments.children.begin == arguments.children.end {
+            try require_call_safety(true, body.unsafe_context, callee.span)
+            let _ = try pointer_pointee(ValueType.Pointer(pt), false, receiver_node.span)
+            let res = present(match pt.pointee {
+                Pointee.Scalar(s) => ValueType.Concrete(s),
+                Pointee.Product(p) => ValueType.Product(p),
+                Pointee.Enumeration(e) => ValueType.Enumeration(e),
+                other => ValueType.from_data(other.value_type())
+            })
+            let read_flag: u8 = if ptr_sp == b"read_volatile" { 1u8 } else { 0u8 }
+            body.record(id, Fact(res, present(Binding.Ext(5u8, read_flag, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+            return ReceiverCall.Checked(res)
+        }
+        if ptr_sp == b"write" && arguments.children.end - arguments.children.begin == 1u32 {
+            try require_call_safety(true, body.unsafe_context, callee.span)
+            let exp_val = try pointer_pointee(ValueType.Pointer(pt), true, receiver_node.span)
+            let v_id = child(parsed, arguments, 0u32)
+            let vv = try expression(context, mut body, v_id, reachable, false, false, present(exp_val), false, false, true)
+            try require_pointer_value_type(mut body, vv, exp_val, node(parsed, v_id).span)
+            let res = if vv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+            body.record(id, Fact(res, present(Binding.Ext(6u8, 0u8, receiver_id, v_id, NodeId(0u32))), none))
+            return ReceiverCall.Checked(res)
+        }
+        if ptr_sp == b"replace" && arguments.children.end - arguments.children.begin == 1u32 {
+            try require_call_safety(true, body.unsafe_context, callee.span)
+            let exp_val = try pointer_pointee(ValueType.Pointer(pt), true, receiver_node.span)
+            let v_id = child(parsed, arguments, 0u32)
+            let vv = try expression(context, mut body, v_id, reachable, false, false, present(exp_val), false, false, true)
+            try require_pointer_value_type(mut body, vv, exp_val, node(parsed, v_id).span)
+            let res = if vv.is_present() { present(exp_val) } else { none }
+            body.record(id, Fact(res, present(Binding.Ext(30u8, 0u8, receiver_id, v_id, NodeId(0u32))), none))
+            return ReceiverCall.Checked(res)
+        }
+        if ptr_sp == b"drop_in_place" && arguments.children.begin == arguments.children.end {
+            try require_call_safety(true, body.unsafe_context, callee.span)
+            let _ = try pointer_pointee(ValueType.Pointer(pt), true, receiver_node.span)
+            let res = present(ValueType.Concrete(Scalar.Unit))
+            body.record(id, Fact(res, present(Binding.Ext(19u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+            return ReceiverCall.Checked(res)
+        }
+        if ptr_sp == b"write_bytes" && arguments.children.end - arguments.children.begin == 2u32 {
+            try require_call_safety(true, body.unsafe_context, callee.span)
+            let _ = try pointer_pointee(ValueType.Pointer(pt), true, receiver_node.span)
+            let v_id = child(parsed, arguments, 0u32)
+            let c_id = child(parsed, arguments, 1u32)
+            let vv = try expression(context, mut body, v_id, reachable, false, false, present(ValueType.Concrete(Scalar.U8)))
+            try require_type(mut body, vv, ValueType.Concrete(Scalar.U8), node(parsed, v_id).span)
+            let cv = try expression(context, mut body, c_id, reachable && vv.is_present(), false, false, present(ValueType.Concrete(Scalar.Usize)))
+            try require_type(mut body, cv, ValueType.Concrete(Scalar.Usize), node(parsed, c_id).span)
+            let res = if cv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+            body.record(id, Fact(res, present(Binding.Ext(7u8, 2u8, receiver_id, v_id, c_id)), none))
+            return ReceiverCall.Checked(res)
+        }
+        if (ptr_sp == b"copy_to" || ptr_sp == b"copy_to_nonoverlapping") && arguments.children.end - arguments.children.begin == 2u32 {
+            try require_call_safety(true, body.unsafe_context, callee.span)
+            let src_elem = try pointer_pointee(ValueType.Pointer(pt), false, receiver_node.span)
+            let d_id = child(parsed, arguments, 0u32)
+            let c_id = child(parsed, arguments, 1u32)
+            let dv = try expression(context, mut body, d_id, reachable, false, false, none, false, false, true)
+            if let present(da) = dv {
+                let dst_elem = try pointer_pointee(da, true, node(parsed, d_id).span)
+                try require_type(mut body, present(src_elem), dst_elem, node(parsed, d_id).span)
+            }
+            let cv = try expression(context, mut body, c_id, reachable && dv.is_present(), false, false, present(ValueType.Concrete(Scalar.Usize)))
+            try require_type(mut body, cv, ValueType.Concrete(Scalar.Usize), node(parsed, c_id).span)
+            let res = if cv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+            let ov_flag: u8 = if ptr_sp == b"copy_to" { 1u8 } else { 0u8 }
+            body.record(id, Fact(res, present(Binding.Ext(7u8, ov_flag, receiver_id, d_id, c_id)), none))
+            return ReceiverCall.Checked(res)
+        }
+        if ptr_sp == b"swap" && arguments.children.end - arguments.children.begin == 1u32 {
+            try require_call_safety(true, body.unsafe_context, callee.span)
+            let a_elem = try pointer_pointee(ValueType.Pointer(pt), true, receiver_node.span)
+            let b_id = child(parsed, arguments, 0u32)
+            let bv = try expression(context, mut body, b_id, reachable, false, false, input, false, false, true)
+            if let present(ba) = bv {
+                let b_elem = try pointer_pointee(ba, true, node(parsed, b_id).span)
+                try require_type(mut body, present(b_elem), a_elem, node(parsed, b_id).span)
+            }
+            let res = if bv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+            body.record(id, Fact(res, present(Binding.Ext(40u8, 0u8, receiver_id, b_id, NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
     }

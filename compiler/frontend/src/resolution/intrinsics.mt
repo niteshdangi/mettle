@@ -356,7 +356,7 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
     else { present(ValueType.Concrete(pointer.scalar().or_panic())) }
 }
 
-fn pointer_pointee(value: ValueType, require_mut: bool, span: Span): ValueType throws CheckError {
+internal fn pointer_pointee(value: ValueType, require_mut: bool, span: Span): ValueType throws CheckError {
     match value {
         ValueType.Pointer(pt) => {
             if require_mut, let PointerAccess.Read = pt.access {
@@ -380,7 +380,7 @@ fn pointer_pointee(value: ValueType, require_mut: bool, span: Span): ValueType t
     }
 }
 
-fn require_pointer_value_type(mut body: Body, actual: ValueType?, expected: ValueType, span: Span): Unit throws CheckError {
+internal fn require_pointer_value_type(mut body: Body, actual: ValueType?, expected: ValueType, span: Span): Unit throws CheckError {
     if let ValueType.Concrete(Scalar.Usize) = expected, let present(act) = actual {
         match act {
             ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.Callable(_) => { return },
@@ -406,6 +406,12 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
     let is_ptr_drop = try intrinsic_path(context, body, path, b"drop_in_place", scope, b"ptr")
     let is_mem_forget = try intrinsic_path(context, body, path, b"forget", scope, b"mem")
     let is_mem_drop = try intrinsic_path(context, body, path, b"drop", scope, b"mem")
+    let is_hint_unreachable = try intrinsic_path(context, body, path, b"unreachable_unchecked", scope, b"hint")
+    if is_hint_unreachable && arguments.children.begin == arguments.children.end {
+        try require_call_safety(true, body.unsafe_context, path.span)
+        body.record(id, Fact(none, present(Binding.Abort), none))
+        return true
+    }
     let member = node(parsed, child(parsed, path, 1u32)).span
     let spelling = read bytes[member.begin as usize..member.end as usize]
     let writable_slice = spelling == b"from_raw_parts_mut"
