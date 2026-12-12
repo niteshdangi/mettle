@@ -2230,7 +2230,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                     let syntax = read source_file(sources, constant.module_index).syntax
                     throw unsupported(node(syntax, constant_items[array.start].initializer).span)
                 }
-                for _ in 0usize..array.count { elements.push(bits) }
+                for _ in 0usize..array.count { elements.push(bits + 0u128) }
             } else {
                 for position in array.start..array.start + array.count {
                     let present(value) = values[position] else { panic("missing evaluated array element") }

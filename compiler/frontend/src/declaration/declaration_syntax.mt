@@ -627,7 +627,7 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
             if constant_names.contains_key(identifier) || names.contains_key(identifier) {
                 throw CheckError(CheckPhase.Name, member.span, "duplicate value")
             }
-            let sym_name = if let present(en) = take ext_name { take en } else { take identifier }
+            let sym_name = if let present(en) = ext_name.as_view() { en.as_slice().to_vec() } else { take identifier }
             let ann_id = child(parsed, member, start + 1u32)
             foreign_statics.push((id, take sym_name, mutable_static, ann_id))
             continue

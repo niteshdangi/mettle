@@ -1007,7 +1007,7 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
     if !required_constant, let present(cursor_name) = context.declarations[context.owner.module_index].variadic_cursors.get(context.owner.index) {
         let slot = body.local_count
         body.local_count += 1usize
-        let _ = body.addressed_locals.insert(slot)
+        let _ = body.addressed_locals.insert(slot + 0usize)
         body.bind_local(cursor_name.as_slice().to_vec(), Local(present(ValueType.VaList), Binding.Local(slot), true))
     }
     let result = match take capture expression(context, mut body, root, true, expected.is_byte_view(), false, present(expected)) {
