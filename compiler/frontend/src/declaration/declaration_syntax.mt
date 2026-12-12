@@ -451,7 +451,7 @@ internal fn signature_header(read bytes: [u8], read parsed: Parsed,
         }
     } else { none }
     (take identifier, FunctionHeader(declaration.id, body, result, take parameters, visibility, hint, unsafe_call,
-        tracking, none, take generics, error, method_receiver, region_binder, none, asynchronous), take locals)
+        tracking, none, take generics, error, method_receiver, region_binder, none, asynchronous, none), take locals)
 }
 
 internal fn constructor_header(read bytes: [u8], read parsed: Parsed, id: NodeId, has_parent: bool,
@@ -473,7 +473,7 @@ internal fn constructor_header(read bytes: [u8], read parsed: Parsed, id: NodeId
         }
     }
     (FunctionHeader(id, body, body, take parameters, visibility, InlineHint.Default, false,
-        false, none, none, none, none, none, present(product), false), take locals)
+        false, none, none, none, none, none, present(product), false, none), take locals)
 }
 
 fn generic_annotation(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode,
@@ -634,7 +634,8 @@ internal fn bare_signature(read sources: List<SourceModule>, read declarations: 
 
 internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem, has_parent: bool,
     mut headers: List<FunctionHeader>, mut parameters: List<Map<List<u8>, usize>>,
-    mut names: Map<List<u8>, usize>, read constant_names: Map<List<u8>, usize>): Unit throws CheckError {
+    mut names: Map<List<u8>, usize>, read constant_names: Map<List<u8>, usize>,
+    mut foreign_statics: List<(NodeId, List<u8>, bool, NodeId)>): Unit throws CheckError {
     let item = node(parsed, declaration.id)
     let first = node(parsed, child(parsed, item, declaration.offset))
     let visibility = try item_visibility(bytes, parsed, first, has_parent, item.span)
@@ -663,10 +664,23 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
         let count = members.children.end - members.children.begin
         let generic = count > start + 1u32 && node(parsed, child(parsed, members, start + 1u32)).kind.is(NodeKind.GenericParameters)
         let extra = generic as u32
-        if count != start + 4u32 + extra { throw unsupported(members.span) }
-        let body = child(parsed, members, start + 3u32 + extra)
+        let has_result = count == start + 4u32 + extra
+        if !has_result && count != start + 3u32 + extra { throw unsupported(members.span) }
+        let body = child(parsed, members, start + (if has_result { 3u32 } else { 2u32 }) + extra)
         if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported(members.span) }
-        let (identifier, result, ids, locals) = try signature_syntax(bytes, parsed, members, start, extra)
+        let formals = node(parsed, child(parsed, members, start + 1u32 + extra))
+        var variadic_cursor: List<u8>? = none
+        var variadic = false
+        if formals.children.end != formals.children.begin {
+            let last_param = node(parsed, parsed.children[(formals.children.end - 1u32) as usize])
+            if last_param.kind.is(NodeKind.Parameter) && last_param.children.end - last_param.children.begin == 2u32 &&
+                node(parsed, child(parsed, last_param, 1u32)).kind.is(NodeKind.TypeVariadic) {
+                variadic = true
+                variadic_cursor = present(try name(bytes, parsed, node(parsed, child(parsed, last_param, 0u32))))
+            }
+        }
+        let (identifier, parsed_result, ids, locals) = try signature_syntax(bytes, parsed, members, start, extra, variadic: variadic)
+        let result = if has_result { parsed_result } else { body }
         let name_span = node(parsed, child(parsed, members, start)).span
         let symbol = (try symbol_attribute(bytes, parsed, item, declaration.offset, false)).or(identifier.as_slice().to_vec())
         if !mettle_types.hosted_c_symbol(symbol.as_slice()) { throw unsupported(name_span) }
@@ -695,7 +709,7 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
             throw CheckError(CheckPhase.Name, name_span, "duplicate function")
         }
         headers.push(FunctionHeader(declaration.id, body, result, take ids, visibility, hint, unsafe_block || unsafe_call,
-            false, present(CSymbol(take symbol, false)), none, none, none, region_binder, none, false))
+            false, present(CSymbol(take symbol, variadic)), none, none, none, region_binder, none, false, take variadic_cursor))
         parameters.push(take locals)
         return
     }
@@ -705,6 +719,44 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
     for index in members.children.begin..members.children.end {
         let id = parsed.children[index as usize]
         let member = node(parsed, id)
+        if member.kind.is(NodeKind.Static) {
+            var pos = 0u32
+            let end = member.children.end - member.children.begin
+            var ext_name: List<u8>? = none
+            while pos < end {
+                let attr = node(parsed, child(parsed, member, pos))
+                if !attr.kind.is(NodeKind.Attribute) { break }
+                let attr_name = node(parsed, child(parsed, attr, 0u32)).span
+                let attr_spelling = read bytes[attr_name.begin as usize..attr_name.end as usize]
+                if attr_spelling == b"link_name" && attr.children.end - attr.children.begin == 2u32 {
+                    let arg = node(parsed, child(parsed, attr, 1u32))
+                    if arg.kind.is(NodeKind.Text) && arg.span.end - arg.span.begin >= 2u32 {
+                        ext_name = present(bytes[arg.span.begin as usize + 1usize..arg.span.end as usize - 1usize].to_vec())
+                    }
+                } else if attr_spelling != b"link" {
+                    throw unsupported(attr.span)
+                }
+                pos += 1u32
+            }
+            if pos >= end { throw unsupported(member.span) }
+            let marker = node(parsed, child(parsed, member, pos))
+            let _ = try item_visibility(bytes, parsed, marker, has_parent, member.span)
+            var start = pos + (marker.kind.is(NodeKind.Visibility) as u32)
+            let mut_node = node(parsed, child(parsed, member, start))
+            let mutable_static = mut_node.kind.is(NodeKind.Modifier) &&
+                read bytes[mut_node.span.begin as usize..mut_node.span.end as usize] == b"mut"
+            if mutable_static { start += 1u32 }
+            if end != start + 2u32 { throw unsupported(member.span) }
+            let name_node = node(parsed, child(parsed, member, start))
+            let identifier = try name(bytes, parsed, name_node)
+            if constant_names.contains_key(identifier) || names.contains_key(identifier) {
+                throw CheckError(CheckPhase.Name, member.span, "duplicate value")
+            }
+            let sym_name = if let present(en) = ext_name.as_view() { en.as_slice().to_vec() } else { take identifier }
+            let ann_id = child(parsed, member, start + 1u32)
+            foreign_statics.push((id, take sym_name, mutable_static, ann_id))
+            continue
+        }
         if !member.kind.is(NodeKind.Function) { throw unsupported(member.span) }
         var lead = 0u32
         for position in 0u32..member.children.end - member.children.begin {
@@ -743,7 +795,7 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
             throw CheckError(CheckPhase.Name, name_span, "duplicate function")
         }
         headers.push(FunctionHeader(id, id, result, take ids, visibility, InlineHint.Default, unsafe_block || unsafe_call,
-            false, present(CSymbol(take symbol, variadic)), none, none, none, none, none, false))
+            false, present(CSymbol(take symbol, variadic)), none, none, none, none, none, false, none))
         parameters.push(take locals)
     }
 }

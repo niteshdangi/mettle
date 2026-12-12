@@ -197,10 +197,17 @@ fn report_package_error(read error: PackageError): i32 throws io.Error {
     1
 }
 
+fn captured_format(phase: CheckPhase): bool {
+    match phase {
+        CheckPhase.CapturedFormat => true,
+        _ => false
+    }
+}
+
 fn check_phase_name(phase: CheckPhase): read Text from static {
     match phase {
         CheckPhase.Feature => "feature", CheckPhase.Lex => "lex", CheckPhase.Name => "name",
-        CheckPhase.Type => "type", CheckPhase.Signature => "signature", CheckPhase.Attribute => "attribute",
+        CheckPhase.Type | CheckPhase.CapturedFormat => "type", CheckPhase.Signature => "signature", CheckPhase.Attribute => "attribute",
         CheckPhase.Macro => "macro", CheckPhase.Effects => "effects",
         CheckPhase.Region => "region",
         CheckPhase.Constant => "constant", CheckPhase.Parse => "parse", CheckPhase.Limit => "limit",
@@ -217,6 +224,10 @@ fn report_check_error(read source: path.PathInput, read bytes: [u8], error: Chec
     let display = match read canonical {
         success(resolved) => resolved.as_path(),
         failure(_) => source.as_path()
+    }
+    if captured_format(error.phase) {
+        try write_mapped_issue(mut out, display, bytes, line_starts(bytes), origins, error.span.begin as usize,
+            phase, "a closure cannot capture a 'format' parameter")
     }
     let message = if detail.is_empty() { error.message } else { read detail }
     try write_mapped_issue(mut out, display, bytes, line_starts(bytes), origins, error.span.begin as usize, phase, message)
@@ -258,6 +269,18 @@ fn report_module_error(read loaded: PackageSources, index: usize, error: CheckEr
     let path = read loaded.paths[file]
     let origins = path.expansion.origins.as_slice()
     let original = if origins.is_empty() { source_file(loaded.sources, file).bytes.as_slice() } else { path.expansion.bytes.as_slice() }
+    if detail.is_empty() && error.message == "unresolved or inaccessible type" {
+        let unit_bytes = source_file(loaded.sources, index).bytes.as_slice()
+        let begin = error.span.begin as usize
+        let end = error.span.end as usize
+        if begin < end && end <= unit_bytes.len() {
+            var buf = b"unresolved or inaccessible type '".to_vec()
+            buf.extend_from_slice(read unit_bytes[begin..end])
+            buf.push(b'\'')
+            let formatted = String.from_utf8_lossy(buf.as_slice())
+            return try report_check_error(path.source.as_path(), original, error, origins, formatted.as_text())
+        }
+    }
     try report_check_error(path.source.as_path(), original, error, origins, detail)
 }
 

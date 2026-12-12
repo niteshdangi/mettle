@@ -836,8 +836,7 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
             Operation.StaticAddress(id) => {
                 if id.index >= program.statics.len() { core.panic.panic("invalid static id in slot_data_type") }
                 return match program.statics[id.index].initializer {
-                    mettle_types.StaticInitializer.Scalar(scalar, _) => DataType.ReadScalarPlace(scalar),
-                    mettle_types.StaticInitializer.MutableScalar(scalar, _) => DataType.ScalarPlace(scalar),
+                    mettle_types.StaticInitializer.Scalar(scalar, _) | mettle_types.StaticInitializer.MutableScalar(scalar, _) => DataType.ReadScalarPlace(scalar),
                     mettle_types.StaticInitializer.AtomicNull(scalar) => DataType.ReadAtomicPointer(scalar),
                     mettle_types.StaticInitializer.EmptyOptionalCell(payload) => DataType.ReadOptionalCell(payload)
                 }
@@ -1401,7 +1400,8 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                 },
                 Operation.Cast(source, target, _) => {
                     if source.is_float() && !target.is_float() {
-                        let key = (source as u32, target as u32)
+                        // Pointer-sized integers share an LLVM intrinsic with the corresponding fixed width.
+                        let key = (source as u32, target.integer_width() * 2u32 + (target.is_signed() as u32))
                         if float_casts.insert(key) {
                             let from = llvm_type(source)
                             let to = llvm_type(target)
@@ -1942,6 +1942,7 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
         append_atomic_compare_exchange(mut out)
     }
     if can_abort { out.push_str("declare void @llvm.trap()\n\n") }
+    out.push_str("declare void @llvm.va_start.p0(ptr)\ndeclare void @llvm.va_copy.p0(ptr, ptr)\ndeclare void @llvm.va_end.p0(ptr)\n")
     if has_overflow || (can_panic && (if let OverflowChecks.On = checks { true } else { false })) {
         for scalar in [Scalar.I8, Scalar.I16, Scalar.I32, Scalar.I64, Scalar.I128, Scalar.U8, Scalar.U16, Scalar.U32, Scalar.U64, Scalar.U128] {
             let ty = llvm_type(scalar)

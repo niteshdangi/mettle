@@ -628,6 +628,32 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                 let id = frame.id
                 let next = frame.next
                 if next == states[id.module_index][id.index].fields.len() {
+                    let header = read declarations[id.module_index].products[id.index]
+                    if let present(app) = header.application.as_view() {
+                        let source = source_file(sources, id.module_index)
+                        let parsed = read source.syntax
+                        let item = node(parsed, header.declaration)
+                        var count = 0u32
+                        while count < item.children.end - item.children.begin &&
+                            node(parsed, child(parsed, item, count)).kind.is(NodeKind.Attribute) { count += 1u32 }
+                        if count != 0u32, let present(rep) = try super.nominal_types.layout_representation(
+                            source.bytes.as_slice(), parsed, item, count),
+                            read source.bytes.as_slice()[rep.begin as usize..rep.end as usize] == b"transparent" {
+                            var relevant = false
+                            for index in 0usize..next {
+                                let ty = states[id.module_index][id.index].fields[index].field_type
+                                let layout = try field_layout(states, declarations, ty, app.span)
+                                if layout.size != 0u64 || layout.alignment != 1u64 {
+                                    if relevant {
+                                        throw CheckError(CheckPhase.Attribute, app.span,
+                                            "object layout cannot be established for this representation")
+                                    }
+                                    relevant = true
+                                }
+                                states[id.module_index][id.index].fields[index].offset = 0u64
+                            }
+                        }
+                    }
                     states[id.module_index][id.index].layout = present(frame.layout.finish())
                     if !states[id.module_index][id.index].value_eligible &&
                         !states[id.module_index][id.index].read_eligible {

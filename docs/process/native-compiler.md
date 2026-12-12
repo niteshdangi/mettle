@@ -161,8 +161,14 @@ to functions returning `Never` also terminate a CFG path without a value.
 Native generic functions can specialize a `fn(): T` bound to a safe named
 function or an explicitly result-typed, capture-free literal. The exact target
 is part of the specialization and lowers to a typed direct call, including for
-owned results. This does not introduce a closure environment or indirect
-calling convention.
+owned results. Local closure literals can capture borrowed places and take
+ownership of local values. Direct calls to these closures use the enclosing
+frame and bind the arguments for each invocation. Capture-free scalar closures
+can also use a matching thin function pointer signature. Capturing closures
+cannot coerce to thin pointers. Local closures can also be wrapped with `alloc.boxed.new`,
+and `List`/`Deque` support `retain`, `retain_mut`, and `List.resize_with` with
+capturing closures. General escaping environments, closure-valued
+generic fields and iterator adapter callbacks remain unsupported.
 Native checking supports same-module static scalar interface methods and
 read receiver methods on scalars and eligible Copy products with scalar inputs
 and results. Concrete scalar read methods can also borrow scalar arguments,
@@ -315,7 +321,22 @@ compiler registers its destructor once it has a concrete layout. A direct
 result or typed success transfers cleanup to the
 caller; failure does not initialize the success root. A `take` parameter may
 use the same unary application form and receives cleanup for the exact
-concrete owner. General constructor inference remains unsupported.
+concrete owner.
+
+A generated constructor can infer a single type parameter from a direct
+first field such as `Box(42)`, or multiple type parameters from direct
+field, pointer, and optional annotations. A matching expected product supplies
+its concrete arguments. Products with all-default parameters can resolve
+their default application before looking up an initializer or a method, and
+single-argument `String(text)` routes to `alloc.string.from_text`. Direct
+destructor calls (`value.drop()`) are rejected as ownership errors.
+
+A type-qualified call can supply an instance method's receiver as its
+first argument. This uses ordinary argument access rules, so a qualified
+mutable call takes its exclusive loan before checking later arguments.
+Product aliases and `Self` in inherent product methods resolve to the same
+nominal owner. Support for individual library methods still depends on
+their signatures, bodies and required intrinsics.
 
 Native `core.cell.RefCell<T>` construction for supported sized payloads
 uses a compiler-interned, non-Copy product with a private `isize` counter
@@ -326,7 +347,9 @@ readonly view sourced from that parameter. Specialization preserves the
 source index, and IR verification traces each return back to that input.
 Guard acquisition and `from static` results are not supported by this path.
 
-Fixed-signature `extern "C"` definitions with supported scalar and pointer
+Fixed-signature and variadic `extern "C"` definitions with supported scalar,
+C-layout aggregate, and pointer types, including `VaList` (`arg`, `copy`, `end`)
+and cursor liveness checks.
 types go through ordinary body checking, lowering and IR verification. The
 backend exports the C symbol and applies ABI extension attributes to narrow
 integers on definitions and calls. Library builds can emit LLVM IR or an
@@ -341,6 +364,9 @@ IR verifies the destructor, the field and receiver types, the concrete
 callee's unsafe signature, and each argument. The raw pointer
 is passed directly to the witness; no general raw place or safe loan is created.
 The caller of the unsafe code must ensure the pointer has provenance for live,
+aligned storage; safe mutable views dereference for assignment without `unsafe`.
+Thin pointers support `read`, `write`, `ptr<mut T?>`, and sized `PanicHookInfo` pointees;
+float `to_int_unchecked<Int>` is checked in `unsafe` contexts.
 aligned, initialized storage of the exact pointee and exclusive access without
 conflicting aliases for the whole call. Neither checking nor LLVM lowering
 assumes those obligations are proved by the pointer's type.
@@ -661,9 +687,10 @@ optional from an owned root or enter a tag-checked match with a shared payload
 place. Replacement transfers the new value even if dropping the old payload
 unwinds. Matching does not move the payload, and native payload borrows stay
 within the arm. Unsafe callers must synchronize accesses and must not
-invalidate a live borrow. Mutable scalar statics (`static mut`) are supported
-with `unsafe` read, write, and mutable borrow checks and lower to writable
-LLVM global storage; general aggregate mutable statics remain unsupported.
+invalidate a live borrow. Mutable scalar statics, repeat-array statics,
+foreign static declarations, and deferred static types (tuples, pointers,
+Outcome, and views) are supported in frontend checking and lowering. General
+mutable aggregate statics remain unsupported.
 LLVM emits typed immutable storage and checks the index before computing the
 element address. Runtime scalar array literals and repeats use fixed-layout
 local storage; repeats evaluate their operand once and fill with a loop.
@@ -731,9 +758,17 @@ Canonical `UnwindSafe` and `RefUnwindSafe` bounds on supported plain products
 derive from their fields; a nominal opt-out for either marker blocks that proof
 transitively without creating a witness. Unsupported structural shapes do not
 silently satisfy the bound.
-Raw-pointer parameters and results can substitute a sized type argument or a
-byte slice while preserving access and exact pointee identity. Optional pointees
-retain their tag and payload layout for pointer arithmetic, copies, and drops.
+Raw-pointer parameters and results can substitute a sized type argument, a
+fixed scalar array (`ptr<mut [T; N]>`), or a byte slice while preserving access
+and exact pointee identity. Optional pointees retain their tag and payload layout
+for pointer arithmetic, copies, and drops. Type aliases to `read` or `mut` views
+preserve their access mode, detect cycles and unbound region sources, and
+require a declared region source when stored in a product field. Region-qualified
+scalar and enumeration views (`read T from r`, `mut T from r`), `Never`, and
+standalone `Text` resolve in signatures and pointee positions, and unknown type
+names report `unresolved or inaccessible type '<name>'`. Trait objects
+(`any Interface`), `heap`/`shared`/`weak` owners, opaque `some Interface`
+returns, and C-variadic definitions remain unsupported.
 Borrowing an optional slice element checks the index before computing its
 address and retains the slice's borrow origin. A raw byte-slice
 pointer carries an address and length, not a language loan or the restricted
@@ -769,6 +804,12 @@ projections support declared bounds with scalar or `Self` signatures and no
 method-local binders or throwing effects. Static owner inference solely from
 value arguments and method-local generic binders on product-declared members
 remain unsupported.
+Generic bodies can also invoke module-qualified library helpers (including
+`core.intrinsics.fn_addr`, generic helpers like `core.hint.select_unpredictable`,
+and static methods on generic products like `NonZero<T>.new`) as well as
+interface-qualified UFCS and parameterized interface calls
+(`T.(Interface<R>).method(...)`). Scalar witness method lookup searches
+imported and library interface declarations in addition to the caller's module.
 Only concrete functions enter IR. Generic const functions cannot forward to
 runtime-only callees. Calls to unsafe generic free functions require an unsafe
 block or function in both the abstract body and its concrete instance; the

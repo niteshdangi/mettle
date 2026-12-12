@@ -66,9 +66,9 @@ pub import checking.body_checking.{ literal_condition, loop_label };
 import declaration.declarations.{ check_foreign_symbols, collect, resolve_defaults };
 import generics.materialization.{ append_usize_decimal, encode_hash_type, has_generic_extension_member, materialize_binary_product,
     materialize_generic_apply_product, materialize_generic_member, materialize_ref_cell, materialize_tuple, materialize_tuple_expr,
-    materialize_unary_default, materialize_unary_enum_default };
+    materialize_multi_generic, materialize_unary_default, materialize_unary_enum_default };
 
-pub copy enum CheckPhase { Feature, Lex, Name, Type, Signature, Attribute, Macro, Constant, Parse, Limit, Unsafe, Ownership, Effects, Region }
+pub copy enum CheckPhase { CapturedFormat, Feature, Lex, Name, Type, Signature, Attribute, Macro, Constant, Parse, Limit, Unsafe, Ownership, Effects, Region }
 
 pub copy type CheckError {
     pub phase: CheckPhase
@@ -118,6 +118,7 @@ type FunctionHeader {
     region_binder: NodeId?
     constructor: ProductId?
     asynchronous: bool
+    variadic_cursor: List<u8>?
 }
 
 pub enum AsyncKind {
@@ -392,17 +393,27 @@ enum ProductDemand {
     TupleExpr(usize, NodeId, List<TupleComponent>, Span),
     GenericMethod(ProductId, List<u8>, Span), GenericConstructor(ProductId, Span),
     RegionalWitness(interfaces.InterfaceId, ProductId, Span),
-    GenericApplyProduct(usize, NodeId, Span), UnaryDefault(ProductId, GenericArgument, Span),
+    DefaultProduct(usize, ProductId, Span), GenericApplyProduct(usize, NodeId, Span), UnaryDefault(ProductId, GenericArgument, Span),
+    MultiGeneric(usize, ProductId, List<TypeIdentity>, Span),
     UnaryEnumDefault(EnumId, GenericArgument, Span)
 }
-copy type ClosureDemand { expression: NodeId; body: NodeId; result: DataType }
+copy type ClosureDemand { expression: NodeId; body: NodeId; result: DataType; contract: usize? }
+
+pub copy type ClosureCapture {
+    pub closure: NodeId
+    pub parameter: bool
+    pub source: usize
+    pub slot: usize
+    pub owned: bool
+}
 alias BinaryProductKey = (usize, (usize, usize, usize), (usize, usize, usize))
 enum CheckedDefinition { Body(BodyFacts, usize, List<Specialization>), Product(ProductDemand), Closure(ClosureDemand) }
 
 pub copy enum Binding {
+    Closure(bool, bool, usize?), ClosureCall(NodeId), OptionalCallableLocal(usize, usize), MutableAlias(usize),
     Function(FunctionId), ValueReceiverCall(FunctionId), ThrowingCall(FunctionId, DataType, bool),
     EnumComparison(FunctionId),
-    Parameter(usize), Local(usize), Loop(NodeId), Abort, BlackBox(NodeId), Constant(usize), DiscardPlace,
+    Parameter(usize), Local(usize), Loop(NodeId), Abort, BlackBox(NodeId), NumericCast(NodeId), Constant(usize), DiscardPlace,
     ConstantText(usize, Span), StaticScalar(usize), StaticAtomic(usize), AtomicOrder(mettle_types.AtomicOrdering),
     AtomicLoad(NodeId), AtomicCompareExchange(NodeId),
     ReadOptionalCell(CellSource, ProductId), OptionalCellArgument(CellSource, ProductId), OptionalCellParameter(usize, ProductId),
@@ -411,6 +422,8 @@ pub copy enum Binding {
     Construct(ProductId), ConstructRefCell(ProductId), Project(ProductId, usize), ProjectPlace(ProductId, usize), BorrowReceiver(NodeId), SliceLength(bool),
     PartitionPoint(NodeId, usize, ProductId?),
     SortSlice(NodeId, usize, Pointee, bool, bool),
+    RetainCollection(NodeId, usize, Pointee, bool, bool),
+    ResizeWith(NodeId, NodeId, ProductId, Pointee, FunctionId),
     ByteWindows(NodeId, NodeId),
     IteratorLoop(FunctionId, usize?),
     InitializeResultField(ProductId, usize), ReadResultField(ProductId, usize),
@@ -469,6 +482,7 @@ pub copy type Expression {
 }
 
 pub type BodyFacts {
+    pub captures: List<ClosureCapture>
     first: usize
     expressions: List<Expression?>
     mutable_arguments: Map<u32, MutArgument>
@@ -664,7 +678,7 @@ fn library_root(read spelling: [u8]): LibraryRoot? {
 }
 
 copy type AliasId { module_index: usize; index: usize }
-copy enum AliasState { Unseen, Visiting, Resolved(Pointee) }
+copy enum AliasState { Unseen, Visiting, Resolved(Pointee), ResolvedBorrow(PointerAccess, Pointee) }
 copy type TypeAlias { declaration: NodeId; target: NodeId; visibility: ModuleVisibility; state: AliasState }
 
 copy enum NominalType { Product(ProductId), Enumeration(EnumId), Interface(interfaces.InterfaceId), Alias(AliasId), Text }
@@ -725,9 +739,9 @@ copy type MacroId { module_index: usize; declaration: NodeId; exported: bool }
 copy type MacroLink { target: MacroId; exported: bool }
 
 copy type ImportItem { id: NodeId; offset: u32; exported: bool }
-copy type ConstantArrayElements { start: usize; count: usize; declaration: Span; static_storage: bool }
+copy type ConstantArrayElements { start: usize; count: usize; declaration: Span; static_storage: bool; repeat: bool }
 copy enum ConstantType { Scalar(Scalar), StaticText(NodeId), StaticScalar(Scalar, usize), StaticAtomic(Scalar, usize), StaticOptionalCell(NodeId, usize), StaticProduct, Deferred(NodeId) }
-copy type Constant { module_index: usize; initializer: NodeId; ty: ConstantType; visibility: ModuleVisibility; elements: ConstantArrayElements?; mutable: bool }
+copy type Constant { module_index: usize; initializer: NodeId; ty: ConstantType; visibility: ModuleVisibility; elements: ConstantArrayElements?; is_static: bool; mutable: bool }
 
 extend ConstantType {
     fn value_type(): ValueType {
@@ -811,16 +825,19 @@ type Declarations {
     coroutines: Map<usize, (FunctionId, EnumId, DataType)>
     async_functions: Map<usize, AsyncKind>
     member_substitutions: Map<usize, Map<List<u8>, TypeIdentity>>
+    foreign_statics: List<(NodeId, List<u8>, bool, NodeId)>
+    variadic_cursors: Map<usize, List<u8>>
 }
 
 copy enum ValueType {
+    Closure(NodeId),
     Concrete(Scalar), Integer(usize), Product(ProductId), ReadProduct(ProductId), MutReceiverResult(ProductId), Enumeration(EnumId),
     StaticBytes, BorrowedBytes, MutableBytes(SliceBacking), ByteArray(usize), ConstantArray(usize), Array(mettle_types.ScalarArray),
     BorrowedProducts(ProductId), Pointer(mettle_types.ThinPointer), DoublePointer(PointerAccess, mettle_types.ThinPointer), ByteSlicePointer(PointerAccess),
     Outcome(OutcomeType), Optional(mettle_types.CopyPayload), StaticText, BorrowedText, NamedText(usize), ReadByteProduct(ProductId),
     RawBytePointer(ProductId?, usize?), Callable(usize), RegionProduct(ProductId, SliceBacking),
     ExclusiveByteDescriptor(ProductId, SliceBacking), TrackedSlice(SliceElement, SliceBacking),
-    AtomicPlace(Scalar), AtomicOrdering
+    AtomicPlace(Scalar), AtomicOrdering, VaList
 }
 
 extend ValueType {
@@ -870,11 +887,11 @@ extend ValueType {
     fn is_non_scalar(): bool {
         match self {
             ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.MutReceiverResult(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.ExclusiveByteDescriptor(_, _) => true,
-            ValueType.RawBytePointer(_, _) | ValueType.Callable(_) => true,
+            ValueType.RawBytePointer(_, _) | ValueType.Callable(_) | ValueType.Closure(_) => true,
             ValueType.Enumeration(_) | ValueType.Outcome(_) | ValueType.Optional(_) => true,
             ValueType.ConstantArray(_) | ValueType.Array(_) => true,
             ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.BorrowedProducts(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => true,
-            ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) | ValueType.AtomicPlace(_) | ValueType.AtomicOrdering => true,
+            ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) | ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList => true,
             _ => false
         }
     }
@@ -959,6 +976,8 @@ copy type LoopScope {
 }
 
 type Body {
+    captures: List<ClosureCapture>
+    checking_closure: bool
     first: usize
     expressions: List<Fact?>
     integers: IntegerTypes
@@ -1001,7 +1020,7 @@ type CheckedPlace { path: PlacePath; target: Local; read_only: bool; borrowed_fi
 
 fn place_key(binding: Binding): PlaceRoot? {
     match binding {
-        Binding.Local(index) => present(PlaceRoot(false, index)),
+        Binding.Local(index) | Binding.MutableAlias(index) => present(PlaceRoot(false, index)),
         Binding.Parameter(index) => present(PlaceRoot(true, index)),
         _ => none
     }
@@ -1052,12 +1071,12 @@ extend IntegerTypes {
         match value {
             ValueType.Concrete(scalar) => present(scalar),
             ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.MutReceiverResult(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.ExclusiveByteDescriptor(_, _) => none,
-            ValueType.RawBytePointer(_, _) | ValueType.Callable(_) => none,
+            ValueType.RawBytePointer(_, _) | ValueType.Callable(_) | ValueType.Closure(_) => none,
             ValueType.Enumeration(_) | ValueType.Outcome(_) | ValueType.Optional(_) => none,
             ValueType.ConstantArray(_) | ValueType.Array(_) => none,
             ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.BorrowedProducts(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => none,
             ValueType.StaticText | ValueType.BorrowedText | ValueType.NamedText(_) => none,
-            ValueType.AtomicPlace(_) | ValueType.AtomicOrdering => none,
+            ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList => none,
             ValueType.Integer(index) => {
                 let root = self.root_of(index)
                 self.entries[root].scalar
@@ -1110,6 +1129,8 @@ extend IntegerTypes {
             (ValueType.ConstantArray(_), _) | (_, ValueType.ConstantArray(_)) => false,
             (ValueType.Array(a), ValueType.Array(b)) => a.is(b),
             (ValueType.Array(_), _) | (_, ValueType.Array(_)) => false,
+            (ValueType.Closure(a), ValueType.Closure(b)) => a.index == b.index,
+            (ValueType.Closure(_), _) | (_, ValueType.Closure(_)) => false,
             (ValueType.Callable(a), ValueType.Callable(b)) => a == b,
             (ValueType.Callable(_), _) | (_, ValueType.Callable(_)) => false,
             (ValueType.Pointer(a), ValueType.Pointer(b)) => a.is(b),
@@ -1117,7 +1138,8 @@ extend IntegerTypes {
             (ValueType.DoublePointer(aa, _), ValueType.Pointer(b)) | (ValueType.Pointer(b), ValueType.DoublePointer(aa, _)) => (aa as u32) == (b.access as u32),
             (ValueType.AtomicPlace(a), ValueType.AtomicPlace(b)) => a.is(b),
             (ValueType.AtomicOrdering, ValueType.AtomicOrdering) => true,
-            (ValueType.AtomicPlace(_) | ValueType.AtomicOrdering, _) | (_, ValueType.AtomicPlace(_) | ValueType.AtomicOrdering) => false,
+            (ValueType.VaList, ValueType.VaList) => true,
+            (ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList, _) | (_, ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList) => false,
             (ValueType.ByteSlicePointer(a), ValueType.ByteSlicePointer(b)) => a as u32 == b as u32,
             (ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_), _) | (_, ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_)) => false,
             (ValueType.StaticBytes, _) | (_, ValueType.StaticBytes) => false,
@@ -1520,6 +1542,7 @@ fn require_type(mut body: Body, value: ValueType?, expected: ValueType, span: Sp
     if let ValueType.Callable(_) = expected { throw CheckError(CheckPhase.Type, span, "value does not match the expected callable type") }
     if let ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) = expected { throw CheckError(CheckPhase.Type, span, "value does not match the expected raw pointer type") }
     if let ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) = actual { throw CheckError(CheckPhase.Type, span, "expected a scalar, found a raw pointer") }
+    if let ValueType.VaList = actual { throw CheckError(CheckPhase.Ownership, span, "a variadic cursor cannot escape its invocation") }
     let expected = if let present(scalar) = body.integers.known(expected) { scalar } else { Scalar.I32 }
     let found = if let present(scalar) = body.integers.known(actual) { scalar } else { Scalar.I32 }
     let message = match (expected, found) {
@@ -1595,7 +1618,10 @@ extend Body {
 
 extend Body {
     mut fn expire_receiver_loan_at(end: u32): Unit {
-        let slot = self.exclusive_loans.mark() - 1usize
+        self.expire_loan_at(end, self.exclusive_loans.mark() - 1usize)
+    }
+
+    mut fn expire_loan_at(end: u32, slot: usize): Unit {
         let present(expiring) = self.receiver_loan_expirations.get_mut(end) else {
             let _ = self.receiver_loan_expirations.insert(end, alloc.vec.from_array([slot]))
             return
@@ -1747,7 +1773,7 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
             if header_index >= declarations[owner].function_headers.len() { continue }
             let header = read declarations[owner].function_headers[header_index]
             if header.body.index != function.body.index || header.result.index != header.body.index { continue }
-            if header.method_receiver.is_present() || !function.result.is_scalar(Scalar.Unit) { continue }
+            if !function.result.is_scalar(Scalar.Unit) { continue }
             let syntax = read source_file(sources, owner).syntax
             if !node(syntax, function.declaration).kind.is(NodeKind.Function) { continue }
             candidates.push(FunctionId(owner, index))
@@ -1834,8 +1860,13 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                     none => { break },
                     present(ProductDemand.UnaryDefault(origin, argument, span)) => {
                         try materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, origin, argument, span)
+                            mut applications, origin, present(argument), span, owner)
                         if dependent_product_instance(declarations, origin, argument).is_none() { throw unsupported(span) }
+                    },
+                    present(ProductDemand.MultiGeneric(scope, origin, args, span)) => {
+                        try materialize_multi_generic(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut applications, scope, origin, take args, span)
+                        if !declarations[scope].product_applications.contains_key(span.begin) { throw unsupported(span) }
                     },
                     present(ProductDemand.UnaryEnumDefault(origin, argument, span)) => {
                         try materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
@@ -1886,7 +1917,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
     var initializers = with_capacity<BodyFacts>(constant_items.len())
     for constant in constant_items.as_slice() {
         if constant.elements.is_present() || (if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct | ConstantType.Deferred(_) = constant.ty { true } else { false }) {
-            initializers.push(BodyFacts(0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
+            initializers.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
             continue
         }
         let owner = constant.module_index
@@ -1903,8 +1934,9 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         let definition = match take checked {
             success(definition) => take definition,
             failure(error) => {
-                if let ConstantType.StaticScalar(_, _) = constant.ty, let CheckPhase.Feature = error.phase,
-                    error.message == "unsupported expression in native required constant" {
+                if constant.is_static &&
+                    ((if let CheckPhase.Feature = error.phase { error.message == "unsupported expression in native required constant" } else { false }) ||
+                     (if let CheckPhase.Constant = error.phase { error.message == "non-const function cannot be called in a constant expression" } else { false })) {
                     throw CheckError(CheckPhase.Constant, error.span, "static initializer requires a validated constant expression")
                 }
                 throw error
@@ -1925,7 +1957,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         var owner_bodies = with_capacity<BodyFacts>(count)
         var owner_counts = with_capacity<usize>(count)
         for index in 0usize..count {
-            owner_bodies.push(BodyFacts(0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
+            owner_bodies.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
             owner_counts.push(0usize)
             if !is_lib {
                 let fn_decl = node(source_file(sources, owner).syntax, declarations[owner].functions[index].declaration)
@@ -1961,7 +1993,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
             } else { false }
             if function.is_c_import() || is_async_ctor {
                 CheckedDefinition.Body(
-                    BodyFacts(0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()),
+                    BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()),
                     0usize, List<Specialization>())
             } else {
                 let context = Context(source_file(sources, owner), read sources, id, read declarations,
@@ -2041,9 +2073,15 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                             }
                         }
                     },
+                    ProductDemand.DefaultProduct(scope, origin, span) =>
+                        capture materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut applications, origin, none, span, scope),
                     ProductDemand.UnaryDefault(origin, argument, span) =>
                         capture materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            mut applications, origin, argument, span),
+                            mut applications, origin, present(argument), span, owner),
+                    ProductDemand.MultiGeneric(scope, origin, args, span) =>
+                        capture materialize_multi_generic(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut applications, scope, origin, take args, span),
                     ProductDemand.UnaryEnumDefault(origin, argument, span) =>
                         capture materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
                             mut applications, origin, argument, span)
@@ -2062,8 +2100,26 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                 let index = declarations[owner].functions.len()
                 let parameter_owner = declarations[owner].parameters.len()
                 declarations[owner].parameter_owners.push(parameter_owner)
-                declarations[owner].parameters.push(Map<List<u8>, usize>())
-                declarations[owner].functions.push(Function(request.expression, request.body, request.result, List<DataType>(),
+                var names = Map<List<u8>, usize>()
+                var inputs = List<DataType>()
+                if let present(contract) = request.contract {
+                    let src = source_file(sources, owner)
+                    let syntax = read src.syntax
+                    let closure = node(syntax, request.expression)
+                    let offset = node(syntax, child(syntax, closure, 0u32)).kind.is(NodeKind.Modifier) as u32
+                    let params = node(syntax, child(syntax, closure, offset))
+                    let expected = read declarations[0usize].callables[contract]
+                    for position in 0usize..expected.parameters.len() {
+                        let param = node(syntax, child(syntax, params, position as u32))
+                        let identifier = node(syntax, child(syntax, param, 0u32))
+                        let key = try name(src.bytes.as_slice(), syntax, identifier)
+                        let input = expected.parameters[position]
+                        let _ = names.insert(take key, position)
+                        inputs.push(input)
+                    }
+                }
+                declarations[owner].parameters.push(take names)
+                declarations[owner].functions.push(Function(request.expression, request.body, request.result, take inputs,
                     false, 0usize, InlineHint.Default, false, false, none, none, none, none, List<usize>()))
                 let key = (id.index, request.expression.index)
                 let _ = declarations[owner].closure_bodies.insert(key, FunctionId(owner, index))
@@ -2170,7 +2226,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
             }
         }
         while bodies[owner].len() <= id.index {
-            bodies[owner].push(BodyFacts(0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
+            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
             counts[owner].push(0usize)
         }
         bodies[owner][id.index] = take facts
@@ -2179,7 +2235,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
     for owner in 0usize..sources.len() {
         let total = declarations[owner].functions.len()
         while bodies[owner].len() < total {
-            bodies[owner].push(BodyFacts(0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
+            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
             counts[owner].push(0usize)
         }
     }
@@ -2192,12 +2248,12 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         if let ConstantType.StaticScalar(scalar, _) = constant.ty {
             let span = node(source_file(sources, constant.module_index).syntax, constant.initializer).span
             let present(constants.Value.Bits(bits)) = values[index] else { throw unsupported(span) }
-            let init_kind = if constant.mutable {
+            let static_init = if constant.mutable {
                 mettle_types.StaticInitializer.MutableScalar(scalar, bits)
             } else {
                 mettle_types.StaticInitializer.Scalar(scalar, bits)
             }
-            statics.push((init_kind, span))
+            statics.push((static_init, span))
         }
         if let ConstantType.StaticAtomic(scalar, _) = constant.ty {
             let owner = constant.module_index
@@ -2218,13 +2274,22 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         }
         if let present(array) = constant.elements {
             var elements = with_capacity<u128>(array.count)
-            for position in array.start..array.start + array.count {
-                let present(value) = values[position] else { panic("missing evaluated array element") }
+            if array.repeat {
+                let present(value) = values[array.start] else { panic("missing evaluated array element") }
                 let constants.Value.Bits(bits) = value else {
                     let syntax = read source_file(sources, constant.module_index).syntax
-                    throw unsupported(node(syntax, constant_items[position].initializer).span)
+                    throw unsupported(node(syntax, constant_items[array.start].initializer).span)
                 }
-                elements.push(bits)
+                for _ in 0usize..array.count { elements.push(bits + 0u128) }
+            } else {
+                for position in array.start..array.start + array.count {
+                    let present(value) = values[position] else { panic("missing evaluated array element") }
+                    let constants.Value.Bits(bits) = value else {
+                        let syntax = read source_file(sources, constant.module_index).syntax
+                        throw unsupported(node(syntax, constant_items[position].initializer).span)
+                    }
+                    elements.push(bits)
+                }
             }
             let span = node(source_file(sources, constant.module_index).syntax, constant.initializer).span
             constant_arrays.push(CheckedConstantArray(index, constant.ty.scalar(), take elements, span, array.static_storage))

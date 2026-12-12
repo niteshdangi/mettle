@@ -1228,8 +1228,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             Operation.StaticAddress(id) => {
                 if id.index >= program.statics.len() { throw InvalidIr(Violation.Operand, span) }
                 match program.statics[id.index].initializer {
-                    mettle_types.StaticInitializer.Scalar(scalar, _) => DataType.ReadScalarPlace(scalar),
-                    mettle_types.StaticInitializer.MutableScalar(scalar, _) => DataType.ScalarPlace(scalar),
+                    mettle_types.StaticInitializer.Scalar(scalar, _) | mettle_types.StaticInitializer.MutableScalar(scalar, _) => DataType.ReadScalarPlace(scalar),
                     mettle_types.StaticInitializer.AtomicNull(scalar) => DataType.ReadAtomicPointer(scalar),
                     mettle_types.StaticInitializer.EmptyOptionalCell(payload) => DataType.ReadOptionalCell(payload)
                 }
@@ -2219,7 +2218,7 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
             if let present(symbol) = function.c_symbol.as_view() {
                 let name = symbol.name.as_slice()
                 if (function.blocks.is_empty() && !function.owned.is_empty()) || !mettle_types.hosted_c_symbol(name) ||
-                    (symbol.variadic && (!function.blocks.is_empty() || function.parameters.is_empty())) ||
+                    (symbol.variadic && function.parameters.is_empty()) ||
                     name == b"mettle_rt_cleanup" || name == b"mettle_rt_unwind_begin" || name == b"mettle_rt_unwind_end" ||
                     name == b"__gxx_personality_v0" ||
 

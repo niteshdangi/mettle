@@ -607,7 +607,7 @@ fn eval_constant(read sources: List<SourceModule>, read declarations: List<Const
         return clone_eval(cached)
     }
     if visiting[index] {
-        let message = if let ConstantType.StaticScalar(_, _) = declarations[index].ty {
+        let message = if declarations[index].is_static {
             "cycle in required static initialization"
         } else { "cycle in required constant" }
         throw CheckError(CheckPhase.Constant, at, message)
@@ -616,12 +616,20 @@ fn eval_constant(read sources: List<SourceModule>, read declarations: List<Const
     let declaration = declarations[index]
     let result = if let present(array) = declaration.elements {
         var elems = with_capacity<EvalValue>(array.count)
-        for pos in 0usize..array.count {
-            let elem_idx = array.start + pos
-            let src = source_file(sources, declarations[elem_idx].module_index)
-            let sp = node(src.syntax, declarations[elem_idx].initializer).span
-            elems.push(try eval_constant(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                elem_idx, sp, depth, mut steps))
+        if array.repeat {
+            let src = source_file(sources, declarations[array.start].module_index)
+            let sp = node(src.syntax, declarations[array.start].initializer).span
+            let elem = try eval_constant(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
+                array.start, sp, depth, mut steps)
+            for _ in 0usize..array.count { elems.push(clone_eval(read elem)) }
+        } else {
+            for pos in 0usize..array.count {
+                let elem_idx = array.start + pos
+                let src = source_file(sources, declarations[elem_idx].module_index)
+                let sp = node(src.syntax, declarations[elem_idx].initializer).span
+                elems.push(try eval_constant(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
+                    elem_idx, sp, depth, mut steps))
+            }
         }
         EvalValue.Array(take elems)
     } else {
@@ -1334,7 +1342,7 @@ internal fn scalar_expression<region r>(read context: super.super.Context<region
     var visiting = List<bool>()
     visiting.resize(context.constants.len(), false)
     for _ in 0usize..context.constants.len() {
-        bodies.push(BodyFacts(0usize, List<super.super.Expression?>(), alloc.hash_map.Map<u32, super.super.MutArgument>(),
+        bodies.push(BodyFacts(List<super.super.ClosureCapture>(), 0usize, List<super.super.Expression?>(), alloc.hash_map.Map<u32, super.super.MutArgument>(),
             Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
         values.push(none)
         cache.push(none)

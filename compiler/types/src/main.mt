@@ -621,7 +621,7 @@ extend EnumRepresentation {
 }
 
 pub copy enum Pointee {
-    Scalar(Scalar), Product(ProductId), Enumeration(EnumId),
+    Scalar(Scalar), Product(ProductId), Enumeration(EnumId), Array(ScalarArray),
     OptionalScalar(Scalar), OptionalProduct(ProductId), OptionalReadProduct(ProductId),
     OptionalEnumeration(EnumId), OptionalReadEnumeration(EnumId), OptionalCallable(usize), OptionalText
 }
@@ -656,6 +656,7 @@ extend Pointee {
             Pointee.Scalar(scalar) => DataType.Scalar(scalar),
             Pointee.Product(id) => DataType.Product(id),
             Pointee.Enumeration(id) => DataType.Enumeration(id),
+            Pointee.Array(array) => DataType.Array(array),
             _ => DataType.Optional(self.optional_payload().or_panic())
         }
     }
@@ -666,6 +667,7 @@ extend Pointee {
             Pointee.Scalar(scalar) => (tag, scalar as usize, 0usize),
             Pointee.Product(id) => (tag + 1usize, id.module_index, id.index),
             Pointee.Enumeration(id) => (tag + 2usize, id.module_index, id.index),
+            Pointee.Array(array) => (100usize + tag, array.element as usize, array.count),
             Pointee.OptionalScalar(scalar) => (optional, scalar as usize, 0usize),
             Pointee.OptionalProduct(id) => (optional + 1usize, id.module_index, id.index),
             Pointee.OptionalEnumeration(id) => (optional + 2usize, id.module_index, id.index),

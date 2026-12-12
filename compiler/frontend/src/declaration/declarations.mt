@@ -3,7 +3,7 @@ import alloc.vec.{ List, with_capacity };
 import core.iter.Iterator;
 import core.text.Text;
 import mettle_foundation.Phase;
-import mettle_syntax.NodeKind;
+import mettle_syntax.{ NodeId, NodeKind };
 import mettle_types.{ CallableSignature, DataType, EnumId, InlineHint, ProductId, Scalar, SliceBacking };
 import mettle_types.TypeIdentity;
 import super.source_items.module_declaration;
@@ -40,6 +40,7 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
     var interface_table = interfaces.Table.new()
     var extensions = List<ActiveItem>()
     var values = List<ActiveItem>()
+    var foreign_statics = List<(NodeId, List<u8>, bool, NodeId)>()
     for declaration in scope.items.as_slice() {
         let item = node(parsed, declaration.id)
         if item.kind.is(NodeKind.MacroDefinition) {
@@ -247,20 +248,27 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
         let item = node(parsed, declaration.id)
         if item.kind.is(NodeKind.Foreign) {
             try foreign_functions(bytes, parsed, declaration, has_parent,
-                mut headers, mut parameters, mut names, constant_names)
+                mut headers, mut parameters, mut names, constant_names, mut foreign_statics)
             continue
         }
         if item.kind.is(NodeKind.Constant) || item.kind.is(NodeKind.Static) {
             let static_storage = item.kind.is(NodeKind.Static)
             let first = node(parsed, child(parsed, item, declaration.offset))
             let visibility = try item_visibility(bytes, parsed, first, has_parent, item.span)
-            let vis_offset = declaration.offset + (first.kind.is(NodeKind.Visibility) as u32)
-            let first_after_vis = node(parsed, child(parsed, item, vis_offset))
-            let mutable_static = static_storage && first_after_vis.kind.is(NodeKind.Modifier)
-            let offset = vis_offset + (mutable_static as u32)
-            let binding = node(parsed, child(parsed, item, offset))
-            if static_storage && (binding.kind.is(NodeKind.Modifier) || item.children.end - item.children.begin != offset + 3u32 ||
-                declaration.offset != 0u32) { throw unsupported(item.span) }
+            var offset = declaration.offset + (first.kind.is(NodeKind.Visibility) as u32)
+            var binding = node(parsed, child(parsed, item, offset))
+            var mutable_static = false
+            if static_storage && binding.kind.is(NodeKind.Modifier) {
+                if read bytes[binding.span.begin as usize..binding.span.end as usize] != b"mut" {
+                    throw unsupported(item.span)
+                }
+                mutable_static = true
+                offset += 1u32
+                binding = node(parsed, child(parsed, item, offset))
+            }
+            if static_storage && item.children.end - item.children.begin != offset + 3u32 {
+                throw unsupported(item.span)
+            }
             let identifier = try name(bytes, parsed, binding)
             if names.contains_key(identifier) || constant_names.insert(take identifier, constants.len()).is_present() {
                 throw CheckError(CheckPhase.Name, item.span, "duplicate value")
@@ -269,24 +277,39 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
             let initializer = child(parsed, item, offset + 2u32)
             if static_storage && !annotation.kind.is(NodeKind.TypeArray) {
                 if let present(payload) = try optional_cell_annotation(sources, mounts, libraries, index, annotation) {
-                    constants.push(Constant(index, initializer, ConstantType.StaticOptionalCell(payload, static_count), visibility, none, mutable_static))
+                    constants.push(Constant(index, initializer, ConstantType.StaticOptionalCell(payload, static_count), visibility, none, true, mutable_static))
                     static_count += 1usize
                     continue
                 }
                 if let present(scalar) = try atomic_annotation(sources, mounts, libraries, index, annotation) {
-                    constants.push(Constant(index, initializer, ConstantType.StaticAtomic(scalar, static_count), visibility, none, mutable_static))
+                    constants.push(Constant(index, initializer, ConstantType.StaticAtomic(scalar, static_count), visibility, none, true, mutable_static))
                     static_count += 1usize
                     continue
                 }
                 if let present(scalar) = primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]),
                     annotation.kind.is(NodeKind.TypeName) {
                     if !scalar.has_scalar_storage() { throw unsupported(annotation.span) }
-                    constants.push(Constant(index, initializer, ConstantType.StaticScalar(scalar, static_count), visibility, none, mutable_static))
+                    constants.push(Constant(index, initializer, ConstantType.StaticScalar(scalar, static_count), visibility, none, true, mutable_static))
                     static_count += 1usize
                     continue
                 }
+                if let present(pointee) = try static_read_pointee(bytes, parsed, annotation) {
+                    if pointee.kind.is(NodeKind.TypeName) &&
+                        read bytes[pointee.span.begin as usize..pointee.span.end as usize] == b"Text" {
+                        constants.push(Constant(index, initializer, ConstantType.StaticText(child(parsed, item, offset + 1u32)), visibility, none, true, mutable_static))
+                    } else {
+                        constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none, true, mutable_static))
+                    }
+                    continue
+                }
                 if annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypeApply) {
-                    constants.push(Constant(index, initializer, ConstantType.StaticProduct, visibility, none, mutable_static))
+                    constants.push(Constant(index, initializer, ConstantType.StaticProduct, visibility, none, true, mutable_static))
+                    continue
+                }
+                if annotation.kind.is(NodeKind.TypeTuple) || annotation.kind.is(NodeKind.TypeOptional) ||
+                    annotation.kind.is(NodeKind.TypeOutcome) || annotation.kind.is(NodeKind.TypePointer) ||
+                    annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypeBorrow) {
+                    constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none, true, mutable_static))
                     continue
                 }
                 throw unsupported(annotation.span)
@@ -295,89 +318,67 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
                 let element = node(parsed, child(parsed, annotation, 0u32))
                 let extent = node(parsed, child(parsed, annotation, 1u32))
                 let array = node(parsed, initializer)
-                if !static_storage {
-                    if extent.kind.is(NodeKind.Integer) && array.kind.is(NodeKind.Array),
-                        let success(scalar) = capture scalar_type(bytes, element),
-                        scalar.has_scalar_storage() {
+                if extent.kind.is(NodeKind.Integer) && array.kind.is(NodeKind.Array),
+                    let success(scalar) = capture scalar_type(bytes, element),
+                    scalar.has_scalar_storage() {
+                    let (suffix, length) = try integer(read bytes[extent.span.begin as usize..extent.span.end as usize], extent.span)
+                    if let present(kind) = suffix {
+                        let limit = kind.integer_mask() >> (kind.is_signed() as u32)
+                        if length > limit { throw CheckError(CheckPhase.Type, extent.span, "integer literal is outside its type") }
+                    }
+                    let count = (array.children.end - array.children.begin) as usize
+                    if length != count as u128 {
+                        throw CheckError(CheckPhase.Constant, array.span, "constant aggregate length does not match")
+                    }
+                    constants.push(Constant(index, initializer, ConstantType.Scalar(scalar), visibility,
+                        present(ConstantArrayElements(constants.len() + 1usize, count, item.span, static_storage, false)), static_storage, mutable_static))
+                    for position in array.children.begin..array.children.end {
+                        constants.push(Constant(index, parsed.children[position as usize], ConstantType.Scalar(scalar), ModuleVisibility.Private, none, false, false))
+                    }
+                    continue
+                }
+                if extent.kind.is(NodeKind.Integer) && array.kind.is(NodeKind.Repeat),
+                    let success(scalar) = capture scalar_type(bytes, element),
+                    scalar.has_scalar_storage() {
+                    let repeat_len_node = node(parsed, child(parsed, array, 1u32))
+                    if repeat_len_node.kind.is(NodeKind.Integer) {
                         let (suffix, length) = try integer(read bytes[extent.span.begin as usize..extent.span.end as usize], extent.span)
                         if let present(kind) = suffix {
                             let limit = kind.integer_mask() >> (kind.is_signed() as u32)
                             if length > limit { throw CheckError(CheckPhase.Type, extent.span, "integer literal is outside its type") }
                         }
-                        let count = (array.children.end - array.children.begin) as usize
-                        if length != count as u128 {
+                        let (_, rlen) = try integer(read bytes[repeat_len_node.span.begin as usize..repeat_len_node.span.end as usize], repeat_len_node.span)
+                        if length != rlen {
                             throw CheckError(CheckPhase.Constant, array.span, "constant aggregate length does not match")
                         }
                         constants.push(Constant(index, initializer, ConstantType.Scalar(scalar), visibility,
-                            present(ConstantArrayElements(constants.len() + 1usize, count, item.span, static_storage)), false))
-                        for position in array.children.begin..array.children.end {
-                            constants.push(Constant(index, parsed.children[position as usize], ConstantType.Scalar(scalar), ModuleVisibility.Private, none, false))
-                        }
+                            present(ConstantArrayElements(constants.len() + 1usize, length as usize, item.span, static_storage, true)), static_storage, mutable_static))
+                        constants.push(Constant(index, child(parsed, array, 0u32), ConstantType.Scalar(scalar), ModuleVisibility.Private, none, false, false))
                         continue
                     }
-                    constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none, false))
-                    continue
                 }
-                if !extent.kind.is(NodeKind.Integer) || (!array.kind.is(NodeKind.Array) && !array.kind.is(NodeKind.Repeat)) {
-                    throw unsupported(annotation.span)
-                }
-                let scalar = try scalar_type(bytes, element)
-                if !scalar.has_scalar_storage() { throw unsupported(element.span) }
-                let (suffix, length) = try integer(read bytes[extent.span.begin as usize..extent.span.end as usize], extent.span)
-                if let present(kind) = suffix {
-                    let limit = kind.integer_mask() >> (kind.is_signed() as u32)
-                    if length > limit { throw CheckError(CheckPhase.Type, extent.span, "integer literal is outside its type") }
-                }
-                if array.kind.is(NodeKind.Repeat) {
-                    let rep_elem = child(parsed, array, 0u32)
-                    let rep_cnt = node(parsed, child(parsed, array, 1u32))
-                    if !rep_cnt.kind.is(NodeKind.Integer) { throw unsupported(rep_cnt.span) }
-                    let (rsuf, rlen) = try integer(read bytes[rep_cnt.span.begin as usize..rep_cnt.span.end as usize], rep_cnt.span)
-                    if let present(kind) = rsuf {
-                        let limit = kind.integer_mask() >> (kind.is_signed() as u32)
-                        if rlen > limit { throw CheckError(CheckPhase.Type, rep_cnt.span, "integer literal is outside its type") }
-                    }
-                    if rlen != length {
-                        throw CheckError(CheckPhase.Constant, array.span, "constant aggregate length does not match")
-                    }
-                    let count = length as usize
-                    constants.push(Constant(index, initializer, ConstantType.Scalar(scalar), visibility,
-                        present(ConstantArrayElements(constants.len() + 1usize, count, item.span, static_storage)), mutable_static))
-                    for _ in 0usize..count {
-                        constants.push(Constant(index, rep_elem, ConstantType.Scalar(scalar), ModuleVisibility.Private, none, false))
-                    }
-                    continue
-                }
-                let count = (array.children.end - array.children.begin) as usize
-                if length != count as u128 {
-                    throw CheckError(CheckPhase.Constant, array.span, "constant aggregate length does not match")
-                }
-                constants.push(Constant(index, initializer, ConstantType.Scalar(scalar), visibility,
-                    present(ConstantArrayElements(constants.len() + 1usize, count, item.span, static_storage)), mutable_static))
-                for position in array.children.begin..array.children.end {
-                    constants.push(Constant(index, parsed.children[position as usize], ConstantType.Scalar(scalar), ModuleVisibility.Private, none, false))
-                }
+                constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none, static_storage, mutable_static))
                 continue
             }
             if let present(pointee) = try static_read_pointee(bytes, parsed, annotation) {
                 if pointee.kind.is(NodeKind.TypeName) &&
                     read bytes[pointee.span.begin as usize..pointee.span.end as usize] == b"Text" {
-                    constants.push(Constant(index, initializer, ConstantType.StaticText(child(parsed, item, offset + 1u32)), visibility, none, mutable_static))
+                    constants.push(Constant(index, initializer, ConstantType.StaticText(child(parsed, item, offset + 1u32)), visibility, none, false, false))
                 } else {
-                    constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none, mutable_static))
+                    constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none, false, false))
                 }
                 continue
             }
             if annotation.kind.is(NodeKind.TypeTuple) || annotation.kind.is(NodeKind.TypeOptional) ||
-                annotation.kind.is(NodeKind.TypePointer) || annotation.kind.is(NodeKind.TypeSlice) ||
-                annotation.kind.is(NodeKind.TypeBorrow) ||
+                annotation.kind.is(NodeKind.TypeOutcome) || annotation.kind.is(NodeKind.TypePointer) ||
+                annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypeBorrow) ||
                 (annotation.kind.is(NodeKind.TypeName) && primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]).is_none()) ||
                 annotation.kind.is(NodeKind.TypeApply) {
-                constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none, mutable_static))
+                constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none, false, false))
                 continue
             }
             let scalar = try scalar_type(bytes, annotation)
-            constants.push(Constant(index, initializer, ConstantType.Scalar(scalar), visibility, none, mutable_static))
+            constants.push(Constant(index, initializer, ConstantType.Scalar(scalar), visibility, none, false, false))
             continue
         }
         if item.kind.is(NodeKind.MacroInvocation),
@@ -415,7 +416,7 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
         take nominal_implementations, take inherent_extensions, take generic_extensions, Map<(u8, usize, List<u8>), FunctionDeclaration>(),
         Map<usize, FunctionDeclaration>(), Map<usize, (interfaces.InterfaceId, usize)>(),
         Map<usize, (FunctionId, EnumId, DataType)>(), Map<usize, AsyncKind>(),
-        Map<usize, Map<List<u8>, TypeIdentity>>())
+        Map<usize, Map<List<u8>, TypeIdentity>>(), take foreign_statics, Map<usize, List<u8>>())
 }
 
 internal fn resolve_defaults(read sources: List<SourceModule>, mut declarations: List<Declarations>,
@@ -519,6 +520,23 @@ internal fn check_foreign_symbols(read sources: List<SourceModule>, read declara
                 if !earlier.is_c_import() { throw CheckError(CheckPhase.Name, span, "duplicate external C definition") }
             }
             let _ = symbols.insert(symbol.name.as_slice().to_vec(), FunctionId(module_index, index))
+        }
+    }
+    var static_symbols = Map<List<u8>, (usize, bool)>()
+    for module_index in 0usize..declarations.len() {
+        let fstatics = read declarations[module_index].foreign_statics
+        for fstat in fstatics.as_slice() {
+            let span = node(source_file(sources, module_index).syntax, fstat.0).span
+            if symbols.contains_key(fstat.1) {
+                throw CheckError(CheckPhase.Signature, span, "conflicting external static storage contract")
+            }
+            if let present(prev) = static_symbols.get(fstat.1) {
+                if prev.1 != fstat.2 {
+                    throw CheckError(CheckPhase.Signature, span, "conflicting external static storage contract")
+                }
+            } else {
+                let _ = static_symbols.insert(fstat.1.as_slice().to_vec(), (module_index, fstat.2))
+            }
         }
     }
 }

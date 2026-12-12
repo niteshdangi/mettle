@@ -406,22 +406,6 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
     let is_ptr_drop = try intrinsic_path(context, body, path, b"drop_in_place", scope, b"ptr")
     let is_mem_forget = try intrinsic_path(context, body, path, b"forget", scope, b"mem")
     let is_mem_drop = try intrinsic_path(context, body, path, b"drop", scope, b"mem")
-    let is_hint_unreachable = try intrinsic_path(context, body, path, b"unreachable_unchecked", scope, b"hint")
-    if is_hint_unreachable && arguments.children.begin == arguments.children.end {
-        try require_call_safety(true, body.unsafe_context, path.span)
-        body.record(id, Fact(none, present(Binding.Abort), none))
-        return true
-    }
-    let is_hint_assert = try intrinsic_path(context, body, path, b"assert_unchecked", scope, b"hint")
-    if is_hint_assert && arguments.children.end - arguments.children.begin == 1u32 {
-        try require_call_safety(true, body.unsafe_context, path.span)
-        let c_id = child(parsed, arguments, 0u32)
-        let cv = try expression(context, mut body, c_id, reachable, false, false, present(ValueType.Concrete(Scalar.Bool)))
-        try require_type(mut body, cv, ValueType.Concrete(Scalar.Bool), node(parsed, c_id).span)
-        let res = if cv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
-        body.record(id, Fact(res, none, none))
-        return true
-    }
     let is_hint_cold = try intrinsic_path(context, body, path, b"cold_path", scope, b"hint")
     if is_hint_cold && arguments.children.begin == arguments.children.end {
         let res = present(ValueType.Concrete(Scalar.Unit))
@@ -628,7 +612,9 @@ internal fn byte_pointer_intrinsic<region r>(read context: Context<region r>, mu
             spelling != b"read" && spelling != b"read_volatile" && spelling != b"swap" && spelling != b"copy" &&
             spelling != b"copy_nonoverlapping" && spelling != b"write_bytes" && spelling != b"drop_in_place" &&
             spelling != b"forget" && spelling != b"drop" && spelling != b"from_raw_parts" &&
-            spelling != b"from_raw_parts_mut" { return false }
+            spelling != b"from_raw_parts_mut" && spelling != b"assert_unchecked" &&
+            spelling != b"unreachable_unchecked" && spelling != b"transmute_copy" &&
+            spelling != b"data" { return false }
     } else if !callee.kind.is(NodeKind.Name) ||
         (spelling != b"min" && spelling != b"max" && spelling != b"slice_ptr" && spelling != b"slice_ptr_mut") {
         return false
@@ -646,6 +632,108 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
     let from_mut = callee.kind.is(NodeKind.Field) && (try intrinsic_path(context, body, path, b"from_mut", scope, b"ptr"))
     let mem_replace = callee.kind.is(NodeKind.Field) && (try intrinsic_path(context, body, path, b"replace", scope, b"mem"))
     let transmute = callee.kind.is(NodeKind.GenericApply) && (try intrinsic_path(context, body, path, b"transmute", scope, b"mem"))
+    if callee.kind.is(NodeKind.Field) && (try intrinsic_path(context, body, path, b"unreachable_unchecked", scope, b"hint")) {
+        if !body.unsafe_context {
+            throw CheckError(CheckPhase.Unsafe, path.span, "operation requires an unsafe block or unsafe function")
+        }
+        if arguments.children.begin != arguments.children.end {
+            throw CheckError(CheckPhase.Type, arguments.span, "unreachable_unchecked takes no arguments")
+        }
+        if body.required_constant {
+            throw CheckError(CheckPhase.Constant, path.span, "undefined behavior in constant expression")
+        }
+        body.record(id, Fact(none, none, none))
+        return true
+    }
+    if callee.kind.is(NodeKind.Field) && (try intrinsic_path(context, body, path, b"assert_unchecked", scope, b"hint")) {
+        if !body.unsafe_context {
+            throw CheckError(CheckPhase.Unsafe, path.span, "operation requires an unsafe block or unsafe function")
+        }
+        if arguments.children.end - arguments.children.begin != 1u32 {
+            throw CheckError(CheckPhase.Type, arguments.span, "primitive operation requires exactly one operand")
+        }
+        let cond_id = child(parsed, arguments, 0u32)
+        let cond = try expression(context, mut body, cond_id, reachable, false, false, present(ValueType.Concrete(Scalar.Bool)))
+        try require_type(mut body, cond, ValueType.Concrete(Scalar.Bool), node(parsed, cond_id).span)
+        if body.required_constant {
+            let inner = node(parsed, ungroup(parsed, cond_id))
+            if inner.kind.is(NodeKind.Boolean) && bytes[inner.span.begin as usize] == b'f' {
+                throw CheckError(CheckPhase.Constant, path.span, "undefined behavior in constant expression")
+            }
+        }
+        let res = if cond.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+        body.record(id, Fact(res, none, none))
+        return true
+    }
+    if callee.kind.is(NodeKind.Field) && (try intrinsic_path(context, body, path, b"data", scope, b"slice")) {
+        // A raw `ptr<read u8>` result goes through the library function, as it did before this intrinsic.
+        if let present(ValueType.Pointer(expected_pointer)) = expected,
+            let Pointee.Scalar(Scalar.U8) = expected_pointer.pointee, let PointerAccess.Read = expected_pointer.access {
+            return false
+        }
+        if arguments.children.end - arguments.children.begin != 1u32 {
+            throw CheckError(CheckPhase.Type, arguments.span, "primitive operation requires exactly one operand")
+        }
+        let slice_id = child(parsed, arguments, 0u32)
+        let slice_val = try expression(context, mut body, slice_id, reachable, true, false, none, false, false, true)
+        if let present(actual) = slice_val {
+            if actual.is_byte_view() || (if let ValueType.ByteArray(_) = actual { true } else { false }) {
+                let origin = try byte_input_source(bytes, parsed, body, slice_id)
+                let res = present(ValueType.RawBytePointer(none, origin))
+                body.record(id, Fact(res, present(Binding.ByteFromRef(slice_id)), none))
+                return true
+            }
+            if let ValueType.MutableBytes(_) = actual {
+                let res = present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8))))
+                body.record(id, Fact(res, present(Binding.Ext(18u8, 0u8, slice_id, NodeId(0u32), NodeId(0u32))), none))
+                return true
+            }
+            let pt = match actual {
+                ValueType.TrackedSlice(SliceElement.Scalar(s), _) => present(Pointee.Scalar(s)),
+                ValueType.TrackedSlice(SliceElement.Product(p), _) => present(Pointee.Product(p)),
+                ValueType.TrackedSlice(SliceElement.Enumeration(e), _) => present(Pointee.Enumeration(e)),
+                ValueType.BorrowedProducts(p) => present(Pointee.Product(p)),
+                _ => none
+            }
+            if let present(pointee) = pt {
+                let res = present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Read, pointee)))
+                body.record(id, Fact(res, present(Binding.Ext(18u8, 0u8, slice_id, NodeId(0u32), NodeId(0u32))), none))
+                return true
+            }
+        }
+        throw unsupported(node(parsed, slice_id).span)
+    }
+    if callee.kind.is(NodeKind.GenericApply) && (try intrinsic_path(context, body, path, b"transmute_copy", scope, b"mem")) {
+        if !body.unsafe_context {
+            throw CheckError(CheckPhase.Unsafe, path.span, "operation requires an unsafe block or unsafe function")
+        }
+        if arguments.children.end - arguments.children.begin != 1u32 {
+            throw CheckError(CheckPhase.Type, arguments.span, "primitive operation requires exactly one operand")
+        }
+        let types = node(parsed, child(parsed, callee, 1u32))
+        if types.children.end - types.children.begin != 1u32 { throw unsupported(types.span) }
+        let target_node = try generic_type_argument(parsed, child(parsed, types, 0u32))
+        let target_dt = try super.super.types.nominal_types.signature_type(context.sources, context.declarations, context.layouts,
+            context.mounts, context.libraries, context.owner.module_index, target_node, true, true, false, false)
+        let operand = child(parsed, arguments, 0u32)
+        let value = try expression(context, mut body, operand, reachable, false, false, none, false, false, true)
+        if let present(src_vt) = value, let DataType.Scalar(target_sc) = target_dt {
+            let target_size = target_sc.hosted_layout().size
+            let src_size: u64 = match src_vt {
+                ValueType.Concrete(sc) => sc.hosted_layout().size,
+                ValueType.Integer(_) => 4u64,
+                ValueType.Product(p) | ValueType.ReadProduct(p) =>
+                    if let present(lo) = context.layouts[p.module_index][p.index].layout.as_view() { lo.size } else { target_size },
+                _ => target_size
+            }
+            if target_size > src_size {
+                throw CheckError(CheckPhase.Type, node(parsed, operand).span, "transmute_copy destination type is larger than source")
+            }
+        }
+        let res = if value.is_present() { present(ValueType.from_data(target_dt)) } else { none }
+        body.record(id, Fact(res, none, none))
+        return true
+    }
     if from_mut {
         if arguments.children.end - arguments.children.begin != 1u32 {
             throw CheckError(CheckPhase.Type, arguments.span, "primitive operation requires exactly one operand")
@@ -693,7 +781,14 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 if from_mut_indexed { present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Product(p)))) }
                 else { throw CheckError(CheckPhase.Ownership, inner_span, "from_mut requires a mutable place") },
             present(ValueType.Enumeration(e)) => present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Enumeration(e)))),
-            present(ValueType.Array(a)) => present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(a.element)))),
+            present(ValueType.Array(a)) => {
+                let pt = if let present(ValueType.Pointer(ep)) = expected, let Pointee.Scalar(_) = ep.pointee {
+                    Pointee.Scalar(a.element)
+                } else {
+                    Pointee.Array(a)
+                }
+                present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, pt)))
+            },
             present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)) =>
                 present(ValueType.ByteSlicePointer(PointerAccess.Mut)),
             present(ValueType.BorrowedBytes | ValueType.StaticBytes | ValueType.ByteSlicePointer(PointerAccess.Read)) =>
@@ -869,6 +964,10 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                     ValueType.Integer(_) => present(Pointee.Scalar(body.integers.known(actual).or(Scalar.I32))),
                     ValueType.Product(p) | ValueType.ReadProduct(p) => present(Pointee.Product(p)),
                     ValueType.Enumeration(e) => present(Pointee.Enumeration(e)),
+                    ValueType.Array(arr) => present(Pointee.Scalar(arr.element)),
+                    ValueType.TrackedSlice(SliceElement.Scalar(s), _) => present(Pointee.Scalar(s)),
+                    ValueType.TrackedSlice(SliceElement.Product(p), _) => present(Pointee.Product(p)),
+                    ValueType.TrackedSlice(SliceElement.Enumeration(e), _) => present(Pointee.Enumeration(e)),
                     _ => none
                 }
                 if let present(pointee) = pt {

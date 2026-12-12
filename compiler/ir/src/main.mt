@@ -43,6 +43,7 @@ extend ExtOp {
                     mettle_types.Pointee.Scalar(s) => (3u8 + acc, s, 0usize, 0usize),
                     mettle_types.Pointee.Product(p) => (4u8 + acc, Scalar.Unit, p.module_index, p.index),
                     mettle_types.Pointee.Enumeration(e) => (5u8 + acc, Scalar.Unit, e.module_index, e.index),
+                    mettle_types.Pointee.Array(a) => (66u8 + acc, a.element, 0usize, a.count),
                     other => {
                         let payload = other.optional_payload().or_panic()
                         let base = if acc == 0u8 { 50u8 } else { 56u8 }
@@ -179,6 +180,8 @@ extend ExtOp {
             47u8 => DataType.StaticText,
             48u8 => DataType.Optional(CopyPayload.Callable(self.type_idx)),
             49u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Callable(self.type_idx)), SliceBacking.Anonymous),
+            66u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Array(ScalarArray(self.scalar, self.type_idx)))),
+            76u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Array(ScalarArray(self.scalar, self.type_idx)))),
             _ => DataType.Scalar(Scalar.Unit)
         }
     }
