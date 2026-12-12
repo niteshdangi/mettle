@@ -11,14 +11,14 @@ import super.super.interface_solving.interface_signatures.typed_interface_signat
 import super.super.{ CallbackBound, CallbackOutput, CheckError, CheckPhase, ConstantType, Context, FunctionDeclaration, FunctionHeader, FunctionId, GenericArgument, GenericBounds, GenericCapture, InherentOwner, NominalType,
     ConstParameter, GenericLocal, GenericLoop, GenericMoves, GenericObligations, GenericPayload, GenericSignature, GenericType, TupleComponent, ValueType, child,
     has_byte_tail, integer, merge_generic_slots, name, node, owned_product_value, primitive_scalar, ProductDemand, scalar_type, source_file, unsupported };
-import super.super.types.nominal_types.{ byte_slice_annotation, inherited_read_contract, product_field_type, product_member, receiver_borrow_payload, single_read_payload,
+import super.super.types.nominal_types.{ byte_slice_annotation, inherited_read_contract, product_field_type, product_member, product_pointee, receiver_borrow_payload, single_read_payload,
     thin_pointee };
 import super.super.declaration.declaration_syntax.{ const_array_count, contains_generic_parameter, dependent_pointer, enumeration, generic_parameter, parameter_annotation,
     required_parameter_count, thin_pointer_access };
 import super.super.resolution.name_lookup.{ constant_target, constructor_target, declared_module, function_target, generated_constructor, inherent_instance_target, inherent_method_declaration, inside_module, module_path_target, ref_cell_new_root,
     static_method_declaration, visible_nominal };
 import super.super.resolution.intrinsics.{ intrinsic_root, macro_reference_scope, operator_span, type_query, unshadowed_core_module };
-import super.obligations.{ check_generic_format_argument, check_generic_mut_method, dependent_product_instance, generic_obligations, has_resolved_obligations, require_abstract_interface,
+import super.obligations.{ check_generic_format_argument, check_generic_mut_method, dependent_product_instance, generic_obligations, has_resolved_obligations, nominal_bound, require_abstract_interface,
     require_concrete_bounds };
 import super.specialization.{ checked_type_identity, concrete_generic_type, generic_call_argument, generic_tuple_component,
     require_generic_bounds, type_query_annotation };
@@ -1440,18 +1440,53 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
         if moved.find_local(spelling.as_slice()).is_none() && !parameters.contains_key(spelling),
             let present(slot) = try generic_parameter(bytes, parsed, base, signature.names) {
             let annotation = node(parsed, child(parsed, application, 1u32))
-            let (contract, supplied) = try interface_application(context.sources, context.declarations, context.mounts,
-                context.libraries, context.owner.module_index, annotation)
+            var positional = List<usize>()
+            var concrete_positional = Map<usize, Pointee>()
+            var supplied_generics = List<GenericType>()
+            let contract = if annotation.kind.is(NodeKind.TypeApply) {
+                let head = node(parsed, child(parsed, annotation, 0u32))
+                let bound_id = try nominal_bound(context.sources, context.declarations, context.mounts,
+                    context.libraries, context.owner.module_index, head)
+                let arguments_node = node(parsed, child(parsed, annotation, 1u32))
+                for offset in arguments_node.children.begin..arguments_node.children.end {
+                    let raw = node(parsed, parsed.children[offset as usize])
+                    if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+                    let arg = try generic_type_argument(parsed, parsed.children[offset as usize])
+                    let arg_index = supplied_generics.len()
+                    if let present(arg_slot) = try generic_parameter(bytes, parsed, arg, signature.names) {
+                        positional.push(arg_slot)
+                        supplied_generics.push(GenericType.Parameter(arg_slot))
+                    } else {
+                        let pt = try product_pointee(context.sources, context.declarations, context.mounts,
+                            context.libraries, context.owner.module_index, none, arg)
+                        let _ = concrete_positional.insert(arg_index, pt)
+                        supplied_generics.push(match pt {
+                            Pointee.Scalar(sc) => GenericType.Scalar(sc),
+                            Pointee.Product(p) => GenericType.Product(p),
+                            Pointee.Enumeration(e) => GenericType.Enumeration(e),
+                            _ => { throw unsupported(arg.span) }
+                        })
+                    }
+                }
+                bound_id
+            } else {
+                let (bound_id, supplied) = try interface_application(context.sources, context.declarations, context.mounts,
+                    context.libraries, context.owner.module_index, annotation)
+                for s in 0usize..supplied.len() {
+                    let k = s
+                    let v = supplied[s]
+                    let _ = concrete_positional.insert(k, v)
+                    supplied_generics.push(match v {
+                        Pointee.Scalar(sc) => GenericType.Scalar(sc),
+                        Pointee.Product(p) => GenericType.Product(p),
+                        Pointee.Enumeration(e) => GenericType.Enumeration(e),
+                        _ => { throw unsupported(annotation.span) }
+                    })
+                }
+                bound_id
+            }
             let regions = List<usize>()
             var equalities = Map<usize, Pointee>()
-            var positional = List<usize>()
-            for s in 0usize..supplied.len() { positional.push(s) }
-            var concrete_positional = Map<usize, Pointee>()
-            for s in 0usize..supplied.len() {
-                let k = s
-                let v = supplied[s]
-                let _ = concrete_positional.insert(k, v)
-            }
             try require_abstract_interface(signature.bounds[slot],
                 super.super.InterfaceRequirement(slot, contract, take positional, take concrete_positional,
                     take equalities, Map<usize, super.super.RegionalEquality>()), regions.as_slice(), annotation.span)
@@ -1489,6 +1524,10 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
                 let formal_ann = node(source.syntax, child(source.syntax, formal, parameter_annotation(source.syntax, formal)))
                 let required = if read source.bytes[formal_ann.span.begin as usize..formal_ann.span.end as usize] == b"Self" {
                     GenericType.Parameter(slot)
+                } else if formal_ann.kind.is(NodeKind.TypeName) && formal_ann.children.end - formal_ann.children.begin == 1u32,
+                    let present(param_slot) = table.parameter_slot(contract.index, try name(source.bytes.as_slice(), source.syntax, formal_ann)),
+                    param_slot < supplied_generics.len() {
+                    supplied_generics[param_slot]
                 } else if formal_ann.kind.is(NodeKind.TypeName),
                     let present(sc) = primitive_scalar(read source.bytes[formal_ann.span.begin as usize..formal_ann.span.end as usize]) {
                     GenericType.Scalar(sc)
@@ -1508,7 +1547,22 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
             if read source.bytes[result.span.begin as usize..result.span.end as usize] == b"Self" {
                 return GenericType.Parameter(slot)
             }
-            return GenericType.Scalar(try scalar_type(source.bytes.as_slice(), result))
+            if result.kind.is(NodeKind.TypeName) && result.children.end - result.children.begin == 1u32,
+                let present(param_slot) = table.parameter_slot(contract.index, try name(source.bytes.as_slice(), source.syntax, result)),
+                param_slot < supplied_generics.len() {
+                return supplied_generics[param_slot]
+            }
+            if result.kind.is(NodeKind.TypeName),
+                let present(sc) = primitive_scalar(read source.bytes[result.span.begin as usize..result.span.end as usize]) {
+                return GenericType.Scalar(sc)
+            }
+            return match try product_pointee(context.sources, context.declarations, context.mounts,
+                context.libraries, contract.module_index, none, result) {
+                Pointee.Scalar(sc) => GenericType.Scalar(sc),
+                Pointee.Product(id) => GenericType.Product(id),
+                Pointee.Enumeration(id) => GenericType.Enumeration(id),
+                _ => { throw unsupported(result.span) }
+            }
         }
     }
     let present((scope, identifier)) = try generic_nominal_scope(context, signature, parameters, moved, base) else {

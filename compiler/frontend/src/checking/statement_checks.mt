@@ -582,10 +582,17 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
         if target.kind.is(NodeKind.Unary) {
             let u_op = try operator_span(parsed, target)
             if read bytes[u_op.begin as usize..u_op.end as usize] == b"*" {
+                let ptr_id = child(parsed, target, 0u32)
                 if !body.unsafe_context {
+                    let unwrapped = node(parsed, ungroup(parsed, ptr_id))
+                    if unwrapped.kind.is(NodeKind.Name),
+                        let success(sp) = take capture name(bytes, parsed, unwrapped),
+                        let present(resolved) = context.resolve(body, sp),
+                        let present(ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_)) = resolved.scalar {
+                        throw CheckError(CheckPhase.Ownership, u_op, "cannot write through a read view")
+                    }
                     throw CheckError(CheckPhase.Unsafe, u_op, "operation requires an unsafe block or unsafe function")
                 }
-                let ptr_id = child(parsed, target, 0u32)
                 let pv = try expression(context, mut body, ptr_id, reachable, false, false, none, false, false, true)
                 let expected_rhs: ValueType? = if let present(p_actual) = pv {
                     match p_actual {
