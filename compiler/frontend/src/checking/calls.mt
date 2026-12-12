@@ -2640,3 +2640,45 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
     } else { none }
     (result, binding)
 }
+
+// Owner construction (`heap x`, `shared x`, `local shared x`, `pinned heap x`): the seed parser
+// desugars it to a call of the alloc constructor (bootstrap/syntax/parser/expressions.cpp), so it
+// is checked as that generic call. The node is shaped [owner keywords, Arguments(operand)].
+internal fn owner_expression<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
+    reachable: bool, expected_value: ValueType?): ValueType? throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let keywords = node(parsed, child(parsed, item, 0u32))
+    let arguments = node(parsed, child(parsed, item, 1u32))
+    let words = read bytes[keywords.span.begin as usize..keywords.span.end as usize]
+    if owner_word(words, b"weak") { throw unsupported(keywords.span) }
+    let module_name = if owner_word(words, b"heap") { b"boxed".to_vec() }
+        else if owner_word(words, b"local") { b"rc".to_vec() } else { b"arc".to_vec() }
+    let function_name = if owner_word(words, b"pinned") { b"pin".to_vec() } else { b"new".to_vec() }
+    let present(root) = context.libraries.get(b"alloc".to_vec()) else {
+        throw CheckError(CheckPhase.Name, keywords.span, "owner types require the alloc library")
+    }
+    let present(found_module) = declared_module(context.sources, *root, take module_name) else {
+        throw CheckError(CheckPhase.Name, keywords.span, "owner types require the alloc library")
+    }
+    let declaration = try function_target(context, found_module.index, function_name, keywords.span)
+    let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
+    let present(signature) = header.generics.as_view() else { throw unsupported(item.span) }
+    let mark = body.exclusive_loans.mark()
+    let value = try infer_generic_call(context, mut body, id, declaration, signature, arguments, reachable, mark,
+        false, false, expected_value)
+    body.record(id, Fact(value, none, none))
+    value
+}
+
+fn owner_word(read words: [u8], read word: [u8]): bool {
+    if words.len() < word.len() { return false }
+    for start in 0usize..words.len() - word.len() + 1usize {
+        if read words[start..start + word.len()] != word { continue }
+        let before = start == 0usize || words[start - 1usize] == b' ' || words[start - 1usize] == b'\t' || words[start - 1usize] == b'\n'
+        let end = start + word.len()
+        let after = end == words.len() || words[end] == b' ' || words[end] == b'\t' || words[end] == b'\n'
+        if before && after { return true }
+    }
+    false
+}

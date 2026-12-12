@@ -6,7 +6,7 @@ import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
 import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar };
 import mettle_types.TypeIdentity;
 import super.super.types.type_resolution.copy_payload_from_pointee;
-import super.calls.call_expression;
+import super.calls.{ call_expression, owner_expression };
 import super.erasure.erased_argument;
 import super.value_checks.{ check_index, check_name_or_field, value_expression };
 import super.statement_checks.{ check_binding, check_block, statement_expression };
@@ -232,6 +232,7 @@ internal fn expression<region r>(read context: Context<region r>, mut body: Body
         return if try erased_argument(context, mut body, id, reachable, shape) { present(ValueType.Erased(shape)) } else { none }
     }
     match item.kind {
+        NodeKind.Owner => try owner_expression(context, mut body, item, id, reachable, expected_value),
         NodeKind.Call => try call_expression(context, mut body, item, id, reachable, byte_view,
             expected_value, capturing, projecting, scoped_argument),
         NodeKind.Tuple => try tuple_expression(context, mut body, item, id, reachable, expected_value),

@@ -172,7 +172,8 @@ extend<region r> Projector<region r> {
             },
             NodeKind.Owner => {
                 work.push(ExpressionWork.FinishOwner(node))
-                work.push(ExpressionWork.Visit(self.child(node, count(node) - 1usize)))
+                // Owner construction is shaped like a call: [owner keywords, Arguments(operand)].
+                work.push(ExpressionWork.Visit(self.child(self.child(node, 1usize), 0usize)))
                 return
             },
             NodeKind.Interpolation => {
@@ -338,11 +339,16 @@ extend<region r> Projector<region r> {
         id
     }
     mut fn finish_owner(node: SyntaxNode, operand: usize): usize {
-        let first_mod = self.spelling(self.operation(self.child(node, 0usize)))
+        // child 0 is one Modifier node over the owner keywords (`pinned`? then `heap`, `shared`, `weak`, or `local shared`).
+        let keywords = self.child(node, 0usize)
+        let first_mod = self.spelling(self.operation(keywords))
         let is_pinned = first_mod == "pinned".as_bytes()
-        let op_node = self.child(node, if is_pinned { 1usize } else { 0usize })
-        let op_span = self.operation(op_node)
-        let kind_bytes = self.spelling(op_span)
+        let op_span = self.tree.tokens[(keywords.tokens.end - 1u32) as usize].span
+        var local_owner = false
+        for index in keywords.tokens.begin..keywords.tokens.end {
+            if self.spelling(self.tree.tokens[index as usize].span) == "local".as_bytes() { local_owner = true }
+        }
+        let kind_bytes = if local_owner { "local".as_bytes().to_vec() } else { self.spelling(op_span) }
         let operand_end = self.result.nodes[operand].span.end
         let call_span = Span(op_span.source, op_span.begin, if op_span.end > operand_end { op_span.end } else { operand_end })
         let empty = "".as_bytes()

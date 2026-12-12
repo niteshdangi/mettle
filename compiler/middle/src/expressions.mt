@@ -784,7 +784,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             }
             builder.emit(Operation.Unit, Scalar.Unit, span)
         },
-        NodeKind.Call => {
+        NodeKind.Call | NodeKind.Owner => {
             if let present(Binding.Closure(_, _, _)) = fact.binding {
                 let args = parsed.nodes[child(parsed, item, 1usize).index as usize]
                 builder.work.push(Work.Evaluate(child(parsed, args, 0usize)))

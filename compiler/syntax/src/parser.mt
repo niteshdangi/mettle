@@ -1094,14 +1094,22 @@ extend<region r> Parser<region r> {
             try self.expression(if form.is(NodeKind.Throw) { 1usize } else { 13usize })
             try self.finish(form, start, mark, present(operation))
         } else if self.at("heap") || self.at("shared") || self.at("local") || self.at("weak") || self.at("pinned") {
+            // Shaped like a call (bootstrap/syntax/parser/expressions.cpp desugars it to one): the owner
+            // keywords form one Modifier node standing for the constructor, the operand its one argument.
+            let keywords = self.anchor()
+            let keyword_mark = self.pending.len()
             if self.at("pinned") {
-                try self.declaration_modifier()
+                self.advance()
                 if !self.at("heap") && !self.at("shared") && !self.at("local") { try self.fail("pinned construction requires an owner constructor", Phase.Parse) }
             }
-            if self.at("local") { try self.declaration_modifier(); try self.expect("shared", "expected 'shared'") }
-            else if self.at("heap") || self.at("shared") || self.at("weak") { try self.declaration_modifier() }
+            if self.at("local") { self.advance(); try self.expect("shared", "expected 'shared'") }
+            else if self.at("heap") || self.at("shared") || self.at("weak") { self.advance() }
+            try self.finish(NodeKind.Modifier, keywords, keyword_mark, present(operation))
             self.newlines()
+            let arguments = self.anchor()
+            let argument_mark = self.pending.len()
             try self.expression(13usize)
+            try self.finish(NodeKind.Arguments, arguments, argument_mark, none)
             try self.finish(NodeKind.Owner, start, mark, present(operation))
         } else if self.at("-") || self.at("!") || self.at("*") || self.at("read") || self.at("mut") || self.at("take") {
             self.advance()
