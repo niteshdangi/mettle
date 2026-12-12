@@ -7,13 +7,14 @@ import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar };
 import mettle_types.TypeIdentity;
 import super.super.types.type_resolution.copy_payload_from_pointee;
 import super.calls.call_expression;
+import super.erasure.erased_argument;
 import super.value_checks.{ check_index, check_name_or_field, value_expression };
 import super.statement_checks.{ check_binding, check_block, statement_expression };
 import super.patterns.{ bind_copy_tuple_pattern, bind_variant_payload, check_array_pattern, check_match, check_scalar_pattern, check_subpattern, coerce_placeholder_value, is_array_or_slice_value, join_tuple_or_demand,
     join_tuple_products, join_view_types, pattern_enum, pattern_variant, rewrite_branch_result, tuple_has_placeholder };
 import super.loans.{ LoanIndex, LoanMode };
 import super.super.declaration.constants;
-import super.super.{ ArrayOperand, Binding, Body, BodyFacts, CheckError, CheckPhase, CheckedDefinition, Context, Expression, Fact,
+import super.super.{ ArrayOperand, Binding, Body, BodyFacts, CheckError, CheckPhase, CheckedDefinition, Context, ErasedArgument, Expression, Fact,
     IntegerType, IntegerTypes, Literal, Local, LoopScope, MutArgument, NominalType, ProductDemand, Shadow, SourceFile, Specialization,
     TupleComponent, ValueType, child, integer, name, node, owned_product_value, ref_cell_payload, require_type, unsupported,
     value_field_type };
@@ -224,6 +225,12 @@ internal fn expression<region r>(read context: Context<region r>, mut body: Body
     }
     if body.default_argument && (item.kind.is(NodeKind.Unsafe) || item.kind.is(NodeKind.Throw) ||
         item.kind.is(NodeKind.Try) || item.kind.is(NodeKind.Capture)) { throw unsupported(item.span) }
+    // An erased view expected of a leaf expression: coerce it (structural forms pass the expectation on).
+    if let present(ValueType.Erased(shape)) = expected_value, !(item.kind.is(NodeKind.Block) || item.kind.is(NodeKind.If) ||
+        item.kind.is(NodeKind.Match) || item.kind.is(NodeKind.Group) || item.kind.is(NodeKind.Unsafe) ||
+        item.kind.is(NodeKind.Return) || item.kind.is(NodeKind.Throw) || item.kind.is(NodeKind.Loop)) {
+        return if try erased_argument(context, mut body, id, reachable, shape) { present(ValueType.Erased(shape)) } else { none }
+    }
     match item.kind {
         NodeKind.Call => try call_expression(context, mut body, item, id, reachable, byte_view,
             expected_value, capturing, projecting, scoped_argument),
@@ -960,7 +967,7 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
         none, Map<usize, usize>(),
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
         List<LoopScope>(), none, 0usize, false, unsafe_context, false,
-        LoanIndex.new(), none, Set<usize>(), none, Map<u32, List<usize>>(), Map<u32, MutArgument>(),
+        LoanIndex.new(), none, Set<usize>(), none, Map<u32, List<usize>>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(),
         Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), none, false, none, false)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
@@ -1000,7 +1007,7 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
         cell_return_match, Map<usize, usize>(),
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
         List<LoopScope>(), none, 0usize, required_constant, unsafe_context, node(parsed, root).kind.is(NodeKind.DefaultValue),
-        LoanIndex.new(), none, Set<usize>(), none, Map<u32, List<usize>>(), Map<u32, MutArgument>(),
+        LoanIndex.new(), none, Set<usize>(), none, Map<u32, List<usize>>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(),
         Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), none, false, none, asynchronous)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
@@ -1115,6 +1122,7 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
                 present(ValueType.DoublePointer(access, _)) => (none, none, none, present(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))), none),
                 present(ValueType.AtomicPlace(scalar)) => (none, none, present(DataType.ReadAtomicPointer(scalar)), none, none),
                 present(ValueType.AtomicOrdering) => (none, none, present(DataType.AtomicOrdering), none, none),
+                present(ValueType.Erased(shape)) => (none, none, present(DataType.Erased(shape)), none, none),
                 present(ValueType.ByteSlicePointer(access)) => (none, none, present(DataType.ByteSlicePointer(access)), none, none),
                 present(ValueType.Outcome(_)) | present(ValueType.Optional(_)) | present(ValueType.Callable(_)) | present(ValueType.ConstantArray(_)) =>
                     (none, none, none, none, none),
@@ -1170,7 +1178,7 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
         let bits = if negative && magnitude != 0u128 { scalar.integer_mask() - magnitude + 1u128 } else { magnitude }
         expressions[index] = present(Expression(present(scalar), fact.binding, present(bits), none, none, none, none, none, none, none))
     }
-    CheckedDefinition.Body(BodyFacts(take body.captures, begin, take expressions, take body.mutable_arguments, take body.addressed_locals, take body.addressed_parameters,
+    CheckedDefinition.Body(BodyFacts(take body.captures, begin, take expressions, take body.mutable_arguments, take body.erasures, take body.addressed_locals, take body.addressed_parameters,
         take body.taken_places),
         locals, take body.specializations)
 }

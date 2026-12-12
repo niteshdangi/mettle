@@ -1342,7 +1342,7 @@ internal fn scalar_expression<region r>(read context: super.super.Context<region
     var visiting = List<bool>()
     visiting.resize(context.constants.len(), false)
     for _ in 0usize..context.constants.len() {
-        bodies.push(BodyFacts(List<super.super.ClosureCapture>(), 0usize, List<super.super.Expression?>(), alloc.hash_map.Map<u32, super.super.MutArgument>(),
+        bodies.push(BodyFacts(List<super.super.ClosureCapture>(), 0usize, List<super.super.Expression?>(), alloc.hash_map.Map<u32, super.super.MutArgument>(), alloc.hash_map.Map<u32, super.super.ErasedArgument>(),
             Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
         values.push(none)
         cache.push(none)
@@ -1370,7 +1370,7 @@ internal fn scalar_expression<region r>(read context: super.super.Context<region
             let definition = super.super.Context(source_file(context.sources, owner), context.sources,
                 super.super.FunctionId(owner, 0usize), context.declarations, context.layouts, context.constants,
                 read context.package_mounts[context.sources[owner].package_index], context.package_mounts,
-                context.libraries, empty.as_slice(), context.tuples)
+                context.libraries, empty.as_slice(), context.tuples, context.types)
             let dependency = take try super.super.checking.body_checking.check_body(definition, declaration.initializer,
                 ValueType.Concrete(expected), true, false)
             let super.super.CheckedDefinition.Body(checked_facts, _, _) = take dependency else {

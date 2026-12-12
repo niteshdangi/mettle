@@ -1,4 +1,5 @@
 import alloc.hash_map.Map
+import core.iter.Iterator
 import alloc.vec.List
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
@@ -446,6 +447,15 @@ extend Table {
     pub mut fn set_nominal_results(take results: List<DataType>): Unit { self.nominal_results = take results }
 
     pub fn declaration_count(): usize { self.declarations.len() }
+
+    // The written name of an interface declaration.
+    pub fn declaration_name(index: usize): List<u8> {
+        var keys = self.names.keys()
+        while let present(key) = keys.next() {
+            if let present(found) = self.names.get(key.as_slice().to_vec()), *found == index { return key.as_slice().to_vec() }
+        }
+        List<u8>()
+    }
 
     pub fn static_bound(index: usize): bool { self.declarations[index].static_bound }
 
@@ -1360,6 +1370,26 @@ extend Table {
         }
         throw CheckError(CheckPhase.Type, span, "interface witness does not satisfy the required associated type equality")
     }
+
+    // Erasure (port of bootstrap/types/erasure.cpp): the instance a concrete target erases through.
+    pub fn erasure_instance(interface_index: usize, target: Target, span: Span): usize throws CheckError {
+        let definition = read self.declarations[interface_index]
+        var arguments = List<Pointee>()
+        try definition.complete_arguments(target, mut arguments, span)
+        let key = target.key(arguments.as_slice())
+        try definition.selected(key, span)
+    }
+
+    // Any instance of the interface: erased method signatures are read off its witnesses.
+    pub fn some_instance(interface_index: usize): usize? {
+        var values = self.declarations[interface_index].ordinary.values()
+        while let present(index) = values.next() { return present(*index) }
+        var fallbacks = self.declarations[interface_index].fallbacks.values()
+        while let present(index) = fallbacks.next() { return present(*index) }
+        none
+    }
+
+    pub fn instance_methods(instance: usize): read Map<List<u8>, FunctionId> from self { read self.instances[instance].methods }
 
     pub fn read_method(instance: usize, read method: List<u8>): FunctionId {
         *self.instances[instance].methods.get(method).or_panic()

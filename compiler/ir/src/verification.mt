@@ -1523,6 +1523,34 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 }
                 DataType.Callable(contract)
             },
+            Operation.EraseView(table, place) => {
+                if place >= values.len() || !erasable_place(values[place]) { throw InvalidIr(Violation.Operand, span) }
+                try verify_erased_table(program, table, span)
+                DataType.Erased(table.shape)
+            },
+            Operation.ErasedCall(subject, method, arguments) => {
+                if subject >= values.len() { throw InvalidIr(Violation.CallTarget, span) }
+                let DataType.Erased(shape) = values[subject] else { throw InvalidIr(Violation.CallTarget, span) }
+                if shape >= program.erased.len() || method >= program.erased[shape].methods.len() {
+                    throw InvalidIr(Violation.CallTarget, span)
+                }
+                let signature = read program.erased[shape].methods[method]
+                if arguments.len() != signature.parameters.len() { throw InvalidIr(Violation.ArgumentCount, span) }
+                for index in 0usize..arguments.len() {
+                    if arguments[index] >= values.len() || !signature.parameters[index].accepts(values[arguments[index]]) {
+                        throw InvalidIr(Violation.ArgumentType, span)
+                    }
+                }
+                signature.result
+            },
+            Operation.ErasedUpcast(subject, parent) => {
+                if subject >= values.len() { throw InvalidIr(Violation.Operand, span) }
+                let DataType.Erased(shape) = values[subject] else { throw InvalidIr(Violation.Operand, span) }
+                if shape >= program.erased.len() || parent >= program.erased[shape].parents.len() {
+                    throw InvalidIr(Violation.Operand, span)
+                }
+                DataType.Erased(program.erased[shape].parents[parent])
+            },
             Operation.IndirectCall(target, contract, arguments, capturing) => {
                 let (result, effect) = try verify_indirect(program, values, target, contract, arguments, span)
                 if capturing, let present(error) = effect {
@@ -2250,4 +2278,40 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
         }
     }
     if !issues.is_empty() { throw issues[0usize] }
+}
+
+// A place an erased view may point at: the erased data pointer stands for the method receiver.
+fn erasable_place(value: DataType): bool {
+    match value {
+        DataType.ReadProductPlace(_) | DataType.ProductPlace(_) | DataType.ReadScalarPlace(_) | DataType.ScalarPlace(_) | DataType.ReadEnumPlace(_) => true,
+        _ => false
+    }
+}
+
+// Each table function takes the receiver place first, then the shape method's parameters, and
+// returns its result; parent tables follow the shape's parents.
+fn verify_erased_table(read program: Program, read table: mettle_types.ErasedTable, span: Span): Unit throws InvalidIr {
+    if table.shape >= program.erased.len() { throw InvalidIr(Violation.CallTarget, span) }
+    let shape = read program.erased[table.shape]
+    if table.functions.len() != shape.methods.len() || table.parents.len() != shape.parents.len() {
+        throw InvalidIr(Violation.CallTarget, span)
+    }
+    for index in 0usize..table.functions.len() {
+        let reference = table.functions[index]
+        let present(callee) = lookup(program, FunctionId(reference.module_index, reference.index)) else {
+            throw InvalidIr(Violation.CallTarget, span)
+        }
+        let method = read shape.methods[index]
+        if callee.c_symbol.is_present() || callee.error.is_present() || callee.parameters.len() != method.parameters.len() + 1usize ||
+            !erasable_place(callee.parameters[0usize]) || !callee.result.is(method.result) {
+            throw InvalidIr(Violation.CallTarget, span)
+        }
+        for position in 0usize..method.parameters.len() {
+            if !callee.parameters[position + 1usize].is(method.parameters[position]) { throw InvalidIr(Violation.CallTarget, span) }
+        }
+    }
+    for index in 0usize..table.parents.len() {
+        if table.parents[index].shape != shape.parents[index] { throw InvalidIr(Violation.CallTarget, span) }
+        try verify_erased_table(program, table.parents[index], span)
+    }
 }

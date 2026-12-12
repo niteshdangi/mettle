@@ -6,6 +6,7 @@ import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, Contex
 import super.patterns.{ bind_copy_tuple_pattern, bind_variant_payload, coerce_placeholder_value, is_mut_borrow_expr, optional_pattern, pattern_variant }
 import super.loans.PlaceRoot
 import super.super.assembly
+import super.erasure.erased_argument
 
 fn assembly_accepts_value(mut body: Body, class: assembly.RegisterClass, value: ValueType, span: Span): Unit throws CheckError {
     match value {
@@ -474,6 +475,8 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
         let actual = if discard_place, let present(place) = take ignored {
             binding = present(Binding.DiscardPlace)
             place.target.scalar
+        } else if let present(ValueType.Erased(shape)) = annotation {
+            if try erased_argument(context, mut body, initializer, reachable, shape) { annotation } else { none }
         } else { try expression(context, mut body, initializer, reachable, view, false, annotation) }
         if let present(ValueType.Closure(_)) = actual {
             if let present(ValueType.Callable(_)) = annotation {

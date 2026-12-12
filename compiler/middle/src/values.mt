@@ -1917,6 +1917,18 @@ pub parent fn lower_call(mut builder: Builder, read sources: List<SourceModule>,
             builder.emit_value(Operation.RawWitnessCall(FunctionId(target.module_index, target.index), field, take arguments),
                 DataType.Scalar(Scalar.Unit), item.span)
         },
+        present(Binding.ErasedCall(receiver_shape, owner, slot)) => {
+            var target = try builder.pop_value(item.span)
+            var shape = receiver_shape
+            for parent in erased_path(checked, receiver_shape, owner).as_slice() {
+                let next = checked[0usize].erased_shapes[shape].parents[parent]
+                builder.emit_value(Operation.ErasedUpcast(target.slot, parent), DataType.Erased(next), item.span)
+                target = try builder.pop_value(item.span)
+                shape = next
+            }
+            let result = checked[0usize].erased_shapes[owner].methods[slot].result
+            builder.emit_value(Operation.ErasedCall(target.slot, slot, take arguments), result, item.span)
+        },
         present(Binding.IndirectCall(effect)) => {
             let target = try builder.pop_value(item.span)
             let DataType.Callable(contract) = target.value_type else { throw LoweringError.Inconsistent(item.span) }
@@ -2450,4 +2462,20 @@ fn lower_format_recipe(mut builder: Builder, read source: SourceFile, read parse
     let slice_val = try builder.pop_value(span)
     builder.emit_value(Operation.Call(FunctionId(msg_fn.module_index, msg_fn.index),
         alloc.vec.from_array([slice_val.slot, tail_text.slot])), view, span)
+}
+
+// Direct-parent slots from erased shape `from` to `to` (mirrors frontend checking/erasure.mt).
+fn erased_path(read checked: List<CheckedModule>, from: usize, to: usize): List<usize> {
+    if from == to { return List<usize>() }
+    let parents = read checked[0usize].erased_shapes[from].parents
+    for slot in 0usize..parents.len() {
+        let rest = erased_path(checked, parents[slot], to)
+        if parents[slot] == to || !rest.is_empty() {
+            var path = List<usize>()
+            path.push(slot)
+            for step in rest.as_slice() { { let copied0 = step; path.push(copied0) } }
+            return path
+        }
+    }
+    List<usize>()
 }

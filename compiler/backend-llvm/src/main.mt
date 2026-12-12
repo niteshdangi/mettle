@@ -276,6 +276,7 @@ fn data_layout(read program: Program, value_type: DataType, mut layouts: Map<(us
         },
         DataType.StaticBytes | DataType.BorrowedBytes | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.BorrowedProducts(_) | DataType.StaticText | DataType.BorrowedText | DataType.NamedText(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) =>
             (16u64, 8u64),
+        DataType.Erased(_) => (16u64, 8u64),
         DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) | DataType.ReadAtomicPointer(_) | DataType.ReadOptionalCell(_) | DataType.RawOptionalCell(_) | DataType.Callable(_) | DataType.Pointer(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) =>
             (8u64, 8u64),
         DataType.Outcome(outcome) => {
@@ -354,6 +355,7 @@ fn append_data_type(mut out: String, read program: Program, value_type: DataType
                 out.push_str("ptr")
             }
         },
+        DataType.Erased(_) => out.push_str("{ ptr, ptr }"),
         DataType.Callable(_) | DataType.Pointer(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) =>
             out.push_str("ptr"),
         DataType.Outcome(outcome) =>
@@ -767,6 +769,19 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
             Operation.PointerAdd(_, base_slot, _) => {
                 if base_slot >= slot { core.panic.panic("non-decreasing pointer add in slot_data_type") }
                 slot = base_slot
+            },
+            Operation.EraseView(table, _) => { return DataType.Erased(table.shape) },
+            Operation.ErasedCall(subject, method, _) => {
+                let DataType.Erased(shape) = slot_data_type(program, function, block, subject) else {
+                    core.panic.panic("erased call receiver is not erased in slot_data_type")
+                }
+                return program.erased[shape].methods[method].result
+            },
+            Operation.ErasedUpcast(subject, parent) => {
+                let DataType.Erased(shape) = slot_data_type(program, function, block, subject) else {
+                    core.panic.panic("erased upcast receiver is not erased in slot_data_type")
+                }
+                return DataType.Erased(program.erased[shape].parents[parent])
             },
             Operation.FunctionAddress(_, contract) => { return DataType.Callable(contract) },
             Operation.Ext(ext) => {
@@ -1249,6 +1264,14 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                 Operation.ReplaceOptionalCell(id, _, _) => { let _ = cell_replacements.insert((id.module_index, id.index)) },
                 Operation.StaticView(bytes, _) =>
                     append_byte_global(mut out, id, base + offset, bytes.as_slice()),
+                Operation.EraseView(table, _) => {
+                    var tag = new()
+                    let module_index = id.module_index
+                    let function_index = id.index
+                    let site = base + offset
+                    append_format(mut tag, f"{module_index}.{function_index}.{site}")
+                    append_erased_table(mut out, tag.as_text(), table)
+                },
                 Operation.TypeIdentity(identity) => {
                     if identities.insert(identity.key()) {
                         append_identity_symbol(mut out, identity)
@@ -1985,4 +2008,33 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
         out.push_str("  ret i32 %result\n}\n")
     }
     out
+}
+
+// Port of bootstrap/lowering/erasure.cpp table emission: `[methods..., parent tables...] x ptr`.
+fn append_erased_table(mut out: String, read tag: Text, read table: mettle_types.ErasedTable): Unit {
+    for position in 0usize..table.parents.len() {
+        var nested = new()
+        nested.push_str(tag)
+        append_format(mut nested, f".p{position}")
+        append_erased_table(mut out, nested.as_text(), table.parents[position])
+    }
+    let count = table.functions.len() + table.parents.len()
+    out.push_str("@mettle.erased.")
+    out.push_str(tag)
+    append_format(mut out, f" = private constant [{count} x ptr] [")
+    var first = true
+    for function in table.functions.as_slice() {
+        if !first { out.push_str(", ") }
+        first = false
+        out.push_str("ptr ")
+        append_value(mut out, Value.Address(FunctionId(function.module_index, function.index)))
+    }
+    for position in 0usize..table.parents.len() {
+        if !first { out.push_str(", ") }
+        first = false
+        out.push_str("ptr @mettle.erased.")
+        out.push_str(tag)
+        append_format(mut out, f".p{position}")
+    }
+    out.push_str("]\n")
 }

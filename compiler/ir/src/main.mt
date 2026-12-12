@@ -223,6 +223,10 @@ pub enum Operation {
     Ext(ExtOp),
     ByteSliceToRaw(mettle_types.PointerAccess, usize), RawToByteSlice(usize),
     FunctionAddress(FunctionId, usize), IndirectCall(usize, usize, List<usize>, bool),
+    // Erased dispatch (port of bootstrap/lowering/erasure.cpp): erase a place to `any I` with a
+    // constant method table, call table method `index` with the data pointer as receiver, and read a
+    // direct parent's table for a superinterface upcast.
+    EraseView(mettle_types.ErasedTable, usize), ErasedCall(usize, usize, List<usize>), ErasedUpcast(usize, usize),
     Call(FunctionId, List<usize>), RawWitnessCall(FunctionId, usize, List<usize>), CaptureCall(FunctionId, List<usize>),
     CallVariadic(FunctionId, List<usize>, List<DataType>),
     CallWithArrays(FunctionId, List<usize>, List<ArrayArgument>),
@@ -336,6 +340,7 @@ pub type Program {
     pub callables: List<CallableSignature>
     pub static_arrays: List<StaticArray>
     pub statics: List<StaticStorage>
+    pub erased: List<mettle_types.ErasedShape>
 }
 pub type VerifiedProgram { program: Program }
 

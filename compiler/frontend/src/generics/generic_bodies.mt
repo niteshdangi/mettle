@@ -451,6 +451,10 @@ internal fn dependent_constructor_field<region r>(read context: Context<region r
 
 internal fn generic_type_argument(read parsed: Parsed, id: NodeId): SyntaxNode throws CheckError {
     let argument = node(parsed, id)
+    // An owner type's payload stands in for its library product's single argument.
+    let ordinal = argument.kind as u32
+    if !argument.kind.is(NodeKind.TypeArgument) && !argument.kind.is(NodeKind.TypeConstArgument) && !argument.kind.is(NodeKind.TypeRegionArgument) && (argument.kind.is(NodeKind.TypeName) ||
+        (ordinal >= (NodeKind.TypeGroup as u32) && ordinal <= (NodeKind.TypeEffect as u32))) { return argument }
     if !argument.kind.is(NodeKind.TypeArgument) || argument.operation.is_present() ||
         argument.children.end - argument.children.begin != 1u32 { throw unsupported(argument.span) }
     node(parsed, child(parsed, argument, 0u32))

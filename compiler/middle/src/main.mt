@@ -25,7 +25,7 @@ module values;
 import initialization.verify_initialization;
 import coercions.{ callee_param_names, coerce_call_arg, coerce_value_to };
 import intrinsics.{ lower_bytes_eq, lower_pointer_method, lower_ptr_intrinsic, schedule_ptr_intrinsic };
-import expressions.{ evaluate };
+import expressions.{ evaluate, schedule_erasure };
 import control_flow.{ lower_if_guard, lower_if_optional, lower_for_start, lower_for_array,
     lower_for_windows, lower_loop_body, lower_while_single, lower_while_clause, lower_while_guard, lower_transfer };
 import values.{ lower_aggregate_work, lower_assignment, lower_binary, lower_call, lower_value_work };
@@ -120,6 +120,8 @@ type PendingBlock {
 copy enum LocalEvent { Read(usize, Span), Move(usize), Initialize(usize) }
 copy enum Work {
     ClosureParameter(usize, Span),
+    // Erase the value just lowered for an argument (see frontend ErasedArgument).
+    Erase(NodeId, Span), EvaluateDirect(NodeId),
     Evaluate(NodeId), Binary(NodeId), Negate(Span), Complement(Span), Cast(NodeId), Call(NodeId, usize), Chain(NodeId, u32),
     CallWithArrays(NodeId, bool), StackSlice(NodeId, NodeId), FormatRecipe(NodeId), ByteArrayView(u32, bool, ProductId?, Span),
     ByteSliceReborrow(u32, usize, bool, ProductId?, Span),
@@ -1289,8 +1291,33 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
             continue
         }
         match task {
-            Work.Evaluate(id) => { try evaluate(mut builder, sources, source, expressions, signature, checked, id) },
+            Work.Evaluate(id) => {
+                if !schedule_erasure(mut builder, expressions, id, parsed.nodes[id.index as usize].span) {
+                    try evaluate(mut builder, sources, source, expressions, signature, checked, id)
+                }
+            },
+            Work.EvaluateDirect(id) => { try evaluate(mut builder, sources, source, expressions, signature, checked, id) },
             Work.MoveLocal(slot) => builder.blocks[builder.current].locals.push(LocalEvent.Move(slot)),
+            Work.Erase(argument, at) => {
+                let value = try builder.pop_value(at)
+                let present(erasure) = expressions.erasure(argument) else { throw LoweringError.Inconsistent(at) }
+                match erasure {
+                    frontend.ErasedArgument.Erase(table) => {
+                        let shape = table.shape
+                        builder.emit_value(Operation.EraseView(table.duplicate(), value.slot), DataType.Erased(shape), at)
+                    },
+                    frontend.ErasedArgument.Upcast(_, path) => {
+                        var current = value
+                        for parent in path.as_slice() {
+                            let DataType.Erased(shape) = current.value_type else { throw LoweringError.Inconsistent(at) }
+                            let next = checked[0usize].erased_shapes[shape].parents[parent]
+                            builder.emit_value(Operation.ErasedUpcast(current.slot, parent), DataType.Erased(next), at)
+                            current = try builder.pop_value(at)
+                        }
+                        builder.values.push(current)
+                    }
+                }
+            },
             Work.Borrow(argument, at, writable) => {
                 match argument {
                     MutArgument.Local(id, operand) => {
@@ -2097,6 +2124,7 @@ pub fn lower(read sources: List<SourceModule>, read checked: List<CheckedModule>
     var callables = List<mettle_types.CallableSignature>()
     var static_arrays = List<StaticArray>()
     var statics = List<StaticStorage>()
+    var erased = List<mettle_types.ErasedShape>()
     if !checked.is_empty() {
         for array in checked[0usize].constant_arrays.as_slice() {
             static_arrays.push(StaticArray(array.element, array.values.as_slice().to_vec(), array.span, array.static_storage))
@@ -2104,6 +2132,7 @@ pub fn lower(read sources: List<SourceModule>, read checked: List<CheckedModule>
         for (initializer, span) in checked[0usize].statics.as_slice() {
             statics.push(StaticStorage(initializer, span))
         }
+        for shape in checked[0usize].erased_shapes.as_slice() { erased.push(shape.duplicate()) }
         for signature in checked[0usize].callables.as_slice() {
             var parameters = with_capacity<DataType>(signature.parameters.len())
             for parameter in signature.parameters.as_slice() { parameters.push(parameter) }
@@ -2112,7 +2141,7 @@ pub fn lower(read sources: List<SourceModule>, read checked: List<CheckedModule>
     }
     if let present(error) = first_error { throw error }
     var issues = List<InvalidIr>()
-    match take capture mettle_ir.verify_collecting(Program(take modules, entry, take callables, take static_arrays, take statics), mut issues) {
+    match take capture mettle_ir.verify_collecting(Program(take modules, entry, take callables, take static_arrays, take statics, take erased), mut issues) {
         success(verified) => verified,
         failure(error) => {
             for issue in issues.as_slice() {

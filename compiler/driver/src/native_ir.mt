@@ -230,6 +230,7 @@ fn append_data_type(mut out: String, ty: DataType): Unit {
         },
         DataType.Pointer(pointer) => append_pointer_type(mut out, pointer),
         DataType.Callable(id) => append_format(mut out, f"callable#{id}"),
+        DataType.Erased(shape) => append_format(mut out, f"erased#{shape}"),
         DataType.ScalarPlace(scalar) => {
             out.push_str("mut ")
             out.push_str(scalar.spelling())
@@ -615,6 +616,16 @@ fn append_operation(mut out: String, read op: Operation): Unit {
             append_fn_id(mut out, id)
             append_format(mut out, f" callable#{contract}")
         },
+        Operation.EraseView(table, place) => {
+            let shape = table.shape
+            append_format(mut out, f"erase %{place} erased#{shape}")
+        },
+        Operation.ErasedCall(subject, method, args) => {
+            append_format(mut out, f"erased_call %{subject} method#{method}(")
+            append_slots(mut out, args)
+            out.push(')')
+        },
+        Operation.ErasedUpcast(subject, parent) => append_format(mut out, f"erased_upcast %{subject} parent#{parent}"),
         Operation.IndirectCall(callee, contract, args, has_err) => {
             let mode = if has_err { "indirect_capture_call" } else { "indirect_call" }
             append_format(mut out, f"{mode} %{callee} callable#{contract}(")

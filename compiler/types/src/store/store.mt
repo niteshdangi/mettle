@@ -67,6 +67,9 @@ pub type TypeStore {
     pub region_erasure_revision: u64
     pub region_erasure_type_count: usize
     pub builtin_names: List<List<u8>>
+    // Physical (size, alignment) of generated futures, supplied by the backend from their frames
+    // (the seed's coroutineLayouts resolver).
+    pub coroutine_layouts: Map<u32, (u64, u64)>
 }
 
 pub fn type_ids(read values: [TypeId]): List<u32> {
@@ -186,7 +189,7 @@ extend TypeStore {
     pub static fn new(): TypeStore {
         TypeStore(List<Entry>(), List<ProductType>(), List<ViewType>(), List<SliceType>(), RegionStore.new(),
             List<CallableType>(), List<TypeParameter>(), List<ErasedType>(), LookupData.new(), 0u32, 64u32,
-            VaListAbi.SysV64, Map<u32, List<TypeId>>(), 0u32, Map<List<u32>, u32>(), none, Map<u32, u32>(), 0u64, 0usize, builtin_names())
+            VaListAbi.SysV64, Map<u32, List<TypeId>>(), 0u32, Map<List<u32>, u32>(), none, Map<u32, u32>(), 0u64, 0usize, builtin_names(), Map<u32, (u64, u64)>())
     }
 
     pub mut fn fail(message: read [u8] from static): TypeId {
