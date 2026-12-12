@@ -1064,7 +1064,7 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                         DataType.Outcome(mettle_types.OutcomeType(p, p))
                     } else { match slot_data_type(program, function, block, addr) {
                     DataType.ReadAtomicPointer(sc) => {
-                        let p = mettle_types.EffectPayload.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Scalar(sc)))
+                        let p = program.types.effect_thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Scalar(sc)))
                         DataType.Outcome(mettle_types.OutcomeType(p, p))
                     },
                     _ => core.panic.panic("invalid atomic cmpxchg address in slot_data_type"),
@@ -1156,7 +1156,7 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                 let ok = if let present(p) = program.types.effect_payload(callee.result) { p }
                     else if is_never_type(callee.result) { mettle_types.EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.Unit)) }
                     else if program.types.stored_type(callee.result).is_present() {
-                        mettle_types.EffectPayload.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Scalar(Scalar.U8)))
+                        program.types.effect_thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Scalar(Scalar.U8)))
                     } else { mettle_types.EffectPayload.Value(mettle_types.CopyPayload.Text) }
                 let present(err_p) = program.types.effect_payload(error) else {
                     core.panic.panic("invalid error payload in CaptureCall slot_data_type")

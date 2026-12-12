@@ -146,7 +146,6 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
                                 else { present(GenericArgument.Named(Pointee.Product(p))) }
                             },
                             ValueType.Enumeration(e) => present(GenericArgument.Named(Pointee.Enumeration(e))),
-                            ValueType.Pointer(pt) => present(GenericArgument.Pointer(pt.access, pt.pointee)),
                             ValueType.Optional(cp) => match cp {
                                 mettle_types.CopyPayload.Scalar(s) => present(GenericArgument.Optional(Pointee.Scalar(s))),
                                 mettle_types.CopyPayload.Product(p) | mettle_types.CopyPayload.ReadProduct(p) =>
@@ -307,7 +306,7 @@ internal fn place_argument<region r>(read context: Context<region r>, mut body: 
     }
     let place = node(parsed, operand)
     if let present(found) = try checked_place(context, mut body, operand) {
-        let direct = infer_read && generic_direct_read(found.target.scalar)
+        let direct = infer_read && generic_direct_read(context, found.target.scalar)
         try loan_place(mut body, found, id, operand, place.span, reachable, mode, !direct)
         if direct { record_read_wrappers(mut body, parsed, id, operand, found.target.scalar) }
         return found.target.scalar
@@ -346,7 +345,7 @@ internal fn place_argument<region r>(read context: Context<region r>, mut body: 
         record_read_wrappers(mut body, parsed, id, operand, actual)
         return actual
     }
-    if infer_read && generic_direct_read(actual) {
+    if infer_read && generic_direct_read(context, actual) {
         if !projecting { throw unsupported(place.span) }
         record_read_wrappers(mut body, parsed, id, operand, actual)
         return actual
@@ -363,11 +362,12 @@ internal fn record_read_wrappers(mut body: Body, read parsed: Parsed, id: NodeId
     }
 }
 
-fn generic_direct_read(value: ValueType?): bool {
+fn generic_direct_read<region r>(read context: Context<region r>, value: ValueType?): bool {
     let present(actual) = value else { return false }
     actual.is_text() || actual.slice().is_present() || actual.receiver_borrow_operand().is_present() ||
         match actual {
-            ValueType.ByteSlicePointer(_) | ValueType.ReadByteProduct(_) | ValueType.Optional(_) | ValueType.Pointer(_) | ValueType.Erased(_) => true,
+            ValueType.ByteSlicePointer(_) | ValueType.ReadByteProduct(_) | ValueType.Optional(_) | ValueType.Erased(_) => true,
+            ValueType.Store(tid) => context.types.store.is_pointer(tid),
             _ => false
         }
 }
@@ -540,7 +540,16 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         let present(ValueType.Product(found) | ValueType.ReadProduct(found)) = actual {
         found.module_index == expected.module_index && found.index == expected.index
     } else { false }
-    let matching_read = pointer_read || match (actual, parameter, product_place, read_product_place) {
+    let actual_ptr_read = if let present(ValueType.Store(atid)) = actual,
+        let present(pointer) = context.types.store.thin_pointer_parts(atid),
+        let Pointee.Product(found) = pointer.pointee {
+        if let DataType.ReadByteProduct(expected) | DataType.Product(expected) = parameter {
+            found.module_index == expected.module_index && found.index == expected.index
+        } else if let present(expected) = read_product_place {
+            found.module_index == expected.module_index && found.index == expected.index
+        } else { false }
+    } else { false }
+    let matching_read = pointer_read || actual_ptr_read || match (actual, parameter, product_place, read_product_place) {
         (present(ValueType.MutReceiverResult(found)), _, present(expected), _) =>
             found.module_index == expected.module_index && found.index == expected.index,
         (present(ValueType.RegionProduct(found, _)), _, present(expected), _) =>
@@ -559,10 +568,6 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
             },
         (present(ValueType.Array(a)), DataType.MutableBytes(_) | DataType.ByteSlicePointer(PointerAccess.Mut), _, _) => a.element.is(Scalar.U8),
         (present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)), DataType.MutableBytes(_) | DataType.ByteSlicePointer(PointerAccess.Mut), _, _) => true,
-        (present(ValueType.Pointer(pointer)), DataType.ReadByteProduct(expected) | DataType.Product(expected), _, _) | (present(ValueType.Pointer(pointer)), _, _, present(expected)) =>
-            if let Pointee.Product(found) = pointer.pointee {
-                found.module_index == expected.module_index && found.index == expected.index
-            } else { false },
         (present(ValueType.TrackedSlice(a, _)), DataType.TrackedSlice(b, _), _, _) => a.is(b),
         (present(ValueType.Array(a)), DataType.TrackedSlice(SliceElement.Scalar(s), _), _, _) => a.element.is(s),
         (present(ValueType.Array(a)), DataType.TrackedSlice(SliceElement.Byte, _), _, _) => a.element.is(Scalar.U8),
@@ -631,7 +636,8 @@ internal fn raw_witness_call<region r>(read context: Context<region r>, mut body
     let pointer = child(parsed, dereference, 0u32)
     let present(place) = try checked_place(context, mut body, pointer) else { return false }
     if !place.path.root.parameter || place.path.root.index != 0usize || place.path.fields.len() != 1usize { return false }
-    let present(ValueType.Pointer(actual)) = place.target.scalar else { return false }
+    let present(ValueType.Store(actual_tid)) = place.target.scalar else { return false }
+    let present(actual) = context.types.store.thin_pointer_parts(actual_tid) else { return false }
     let expected = mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Product(pointee))
     if !actual.is(expected) {
         throw CheckError(CheckPhase.Type, dereference.span, "raw witness receiver requires an exact mutable nominal pointer")

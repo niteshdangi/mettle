@@ -3,7 +3,7 @@
 // thin pointers are `ptr<read T>`/`ptr<mut T>` store pointers, as in the seed's TypeStore.
 import alloc.hash_map.Map
 import alloc.vec.List
-import super.{ CopyPayload, DataType, EffectPayload, EnumId, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, ThinPointer }
+import super.{ CopyPayload, DataType, EffectPayload, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, ThinPointer }
 import super.store.records.{ AggregateKind, BUILTIN_TYPE_COUNT, ParameterMode, TypeId }
 import super.store.store.{ EntryKind, TypeStore, entry_ordinal }
 
@@ -235,7 +235,7 @@ extend TypeStore {
         for index in 0usize..stored {
             let ty = self.type_at(index)
             if self.native_product(ty).is_present() || self.native_enumeration(ty).is_present() || self.is_array(ty) ||
-                self.is_optional(ty) || self.is_product(ty) {
+                self.is_optional(ty) || self.is_product(ty) || self.is_pointer(ty) || self.is_slice(ty) || self.is_erased(ty) {
                 payloads.push(ty)
             }
         }
@@ -255,9 +255,29 @@ extend TypeStore {
         DataType.Store(ty)
     }
 
-    pub fn thin_pointer(pointer: ThinPointer): DataType {
+    pub fn thin_pointer_id(pointer: ThinPointer): TypeId {
         let present(ty) = self.find_thin_pointer(pointer) else { panic("thin pointer type was not interned") }
-        DataType.Store(ty)
+        ty
+    }
+
+    pub fn thin_pointer(pointer: ThinPointer): DataType {
+        DataType.Store(self.thin_pointer_id(pointer))
+    }
+
+    pub fn field_thin_pointer(pointer: ThinPointer): FieldType {
+        FieldType.Store(self.thin_pointer_id(pointer))
+    }
+
+    pub fn field_pointer_of(field: FieldType): ThinPointer? {
+        if let FieldType.Store(ty) = field { self.thin_pointer_parts(ty) } else { none }
+    }
+
+    pub fn effect_thin_pointer(pointer: ThinPointer): EffectPayload {
+        EffectPayload.Value(CopyPayload.Store(self.thin_pointer_id(pointer)))
+    }
+
+    pub fn effect_pointer_of(effect: EffectPayload): ThinPointer? {
+        if let EffectPayload.Value(CopyPayload.Store(ty)) = effect { self.thin_pointer_parts(ty) } else { none }
     }
 
     pub fn place_of(value: DataType): (Pointee, PointerAccess)? {
@@ -345,7 +365,6 @@ extend TypeStore {
     pub fn effect_value_type(payload: EffectPayload): DataType {
         match payload {
             EffectPayload.Value(inner) => self.copy_value_type(inner),
-            EffectPayload.Pointer(pointer) => self.thin_pointer(pointer),
             _ => payload.value_type()
         }
     }
@@ -358,7 +377,6 @@ extend TypeStore {
     }
 
     pub fn effect_payload(value: DataType): EffectPayload? {
-        if let present(pointer) = self.pointer_of(value) { return present(EffectPayload.Pointer(pointer)) }
         if self.is_place(value) {
             return if let present(payload) = self.copy_payload(value) { present(payload.as_effect()) } else { none }
         }

@@ -738,7 +738,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                                     success(DataType.Enumeration(id)) => GenericType.Enumeration(id),
                                     success(DataType.Optional(payload)) => GenericType.Optional(payload),
                                     success(DataType.Scalar(scalar)) => GenericType.Scalar(scalar),
-                                    success(view) if store.pointer_of(view).is_present() => { let pointer = store.pointer_of(view).or_panic(); GenericType.Pointer(pointer) },
+                                    success(DataType.Store(tid)) => if store.is_pointer(tid) { GenericType.Store(tid) } else { GenericType.Scalar(Scalar.Unit) },
                                     success(DataType.ByteSlicePointer(access)) => GenericType.ByteSlicePointer(access),
                                     _ => GenericType.Scalar(Scalar.Unit)
                                 }
@@ -794,7 +794,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                                 success(DataType.Enumeration(id)) => present(GenericType.Enumeration(id)),
                                 success(DataType.Optional(payload)) => present(GenericType.Optional(payload)),
                                 success(DataType.Scalar(scalar)) => present(GenericType.Scalar(scalar)),
-                                success(view) if store.pointer_of(view).is_present() => { let pointer = store.pointer_of(view).or_panic(); present(GenericType.Pointer(pointer)) },
+                                success(DataType.Store(tid)) => if store.is_pointer(tid) { present(GenericType.Store(tid)) } else { present(GenericType.Scalar(Scalar.Unit)) },
                                 success(DataType.ByteSlicePointer(access)) => present(GenericType.ByteSlicePointer(access)),
                                 success(DataType.Text(SliceBacking.Static)) => present(GenericType.StaticText),
                                 _ => present(GenericType.Scalar(Scalar.Unit))

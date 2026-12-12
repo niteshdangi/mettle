@@ -5,6 +5,7 @@ import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
 import mettle_types.{ DataType, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking };
 import mettle_types.TypeIdentity;
+import super.super.types.type_registry.{ TypeRegistry, pointer_identity, register_application_enum, register_application_product };
 import super.super.interface_solving.interface_signatures.consuming_result_origin;
 import super.super.types.type_resolution.{ TypeBindings, TypeWork, copy_payload_from_pointee, resolve_concrete_type };
 import super.super.declaration.constants;
@@ -19,7 +20,8 @@ import super.super.resolution.name_lookup.imported_module;
 import super.super.resolution.intrinsics.operator_span;
 import super.super.BinaryProductKey;
 
-internal fn intern_enum_application(read declarations: List<Declarations>, mut applications: ProductApplications,
+internal fn intern_enum_application(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, mut applications: ProductApplications,
     origin: EnumId, take arguments: List<TypeIdentity>, span: Span, depth: usize): EnumId {
     var keys = with_capacity<(usize, usize, usize)>(arguments.len())
     for argument in arguments.as_slice() { keys.push(argument.key()) }
@@ -39,6 +41,7 @@ internal fn intern_enum_application(read declarations: List<Declarations>, mut a
     for ordinal in 0usize..variants.len() {
         let _ = variant_indices.insert(variants[ordinal].name.as_slice().to_vec(), ordinal)
     }
+    register_application_enum(sources, declarations, libraries, mut registry, id, origin, arguments.as_slice())
     applications.enum_pending[owner].push(Enumeration(template.declaration, template.name.as_slice().to_vec(),
         take variants, template.representation, template.copyable, template.visibility, take variant_indices,
         template.has_payloads, none, !template.has_payloads && template.copyable && !template.variants.is_empty(),
@@ -50,8 +53,8 @@ internal fn intern_enum_application(read declarations: List<Declarations>, mut a
 }
 
 internal fn resolve_enum_application_variants(read sources: List<SourceModule>, mut declarations: List<Declarations>,
-    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
-    id: EnumId, depth: usize): Unit throws CheckError {
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry,
+    mut applications: ProductApplications, id: EnumId, depth: usize): Unit throws CheckError {
     let owner = id.module_index
     let slot = id.index - declarations[owner].enumerations.len()
     var substitutions = Map<List<u8>, TypeIdentity>()
@@ -82,16 +85,14 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
                 if target.kind.is(NodeKind.TypeSlice) {
                     DataType.ByteSlicePointer(access)
                 } else {
-                    let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
-                        substitutions, TypeWork.Target(owner, target, TypeBindings.Outer, depth + 1usize, false))
-                    // The store does not exist yet: patched by patch_enum_pointer_fields once it does.
-                    applications.enum_pointer_fields.push((id, ordinal, types.len(), mettle_types.ThinPointer(access, pointee)))
-                    DataType.Scalar(Scalar.Unit)
+                    let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                        mut applications, substitutions, TypeWork.Target(owner, target, TypeBindings.Outer, depth + 1usize, false))
+                    DataType.Store(pointer_identity(sources, declarations, libraries, mut registry, access, pointee))
                 }
             } else if annotation.kind.is(NodeKind.TypeOptional) {
                 let inner = node(parsed, child(parsed, annotation, 0u32))
-                let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
-                    substitutions, TypeWork.Target(owner, inner, TypeBindings.Outer, depth + 1usize, false))
+                let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                    mut applications, substitutions, TypeWork.Target(owner, inner, TypeBindings.Outer, depth + 1usize, false))
                 DataType.Optional(try copy_payload_from_pointee(pointee, inner.span))
             } else if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32,
                 let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), parsed, node(parsed, child(parsed, annotation, 0u32))))) {
@@ -113,16 +114,12 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
                     },
                     TypeIdentity.Named(other) => other.value_type(),
                     TypeIdentity.Optional(pointee) => DataType.Optional(try copy_payload_from_pointee(pointee, annotation.span)),
-                    TypeIdentity.Pointer(access, pointee) => {
-                        applications.enum_pointer_fields.push((id, ordinal, types.len(), mettle_types.ThinPointer(access, pointee)))
-                        DataType.Scalar(Scalar.Unit)
-                    },
-                    TypeIdentity.Store(id) => DataType.Store(id),
+                    TypeIdentity.Store(tid) => DataType.Store(tid),
                     TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(annotation.span) }
                 }
             } else {
-                match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
-                    substitutions, TypeWork.Target(owner, annotation, TypeBindings.Outer, depth + 1usize, false)) {
+                match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                    mut applications, substitutions, TypeWork.Target(owner, annotation, TypeBindings.Outer, depth + 1usize, false)) {
                     Pointee.Scalar(Scalar.Never) => { throw unsupported(annotation.span) },
                     Pointee.Scalar(scalar) => DataType.Scalar(scalar),
                     Pointee.Product(product) => {
@@ -177,7 +174,8 @@ internal fn intern_ref_cell(read sources: List<SourceModule>, mut declarations: 
     id
 }
 
-internal fn intern_product_application(read declarations: List<Declarations>, mut applications: ProductApplications,
+internal fn intern_product_application(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, mut applications: ProductApplications,
     origin: ProductId, take arguments: List<TypeIdentity>, span: Span, depth: usize): ProductId {
     var keys = with_capacity<(usize, usize, usize)>(arguments.len())
     for argument in arguments.as_slice() { keys.push(argument.key()) }
@@ -188,6 +186,7 @@ internal fn intern_product_application(read declarations: List<Declarations>, mu
     let id = ProductId(owner, declarations[owner].products.len() + slot)
     let unchanged_id = id
     let _ = applications.indices.insert(take key, take unchanged_id)
+    register_application_product(sources, declarations, libraries, mut registry, id, origin, arguments.as_slice())
     applications.pending[owner].push(product_application_header(declarations[owner].products[origin.index],
         ProductApplication(origin, take arguments, List<ProductField>(), span)))
     let queued = id
@@ -207,8 +206,8 @@ internal fn binary_product_key(origin: ProductId, first: Pointee, second: Pointe
 }
 
 internal fn resolve_application_fields(read sources: List<SourceModule>, mut declarations: List<Declarations>,
-    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
-    id: ProductId, depth: usize): Unit throws CheckError {
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry,
+    mut applications: ProductApplications, id: ProductId, depth: usize): Unit throws CheckError {
     let owner = id.module_index
     let slot = id.index - declarations[owner].products.len()
     var substitutions = Map<List<u8>, TypeIdentity>()
@@ -236,15 +235,14 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 TypeIdentity.Named(Pointee.Enumeration(enumeration)) => FieldType.Enumeration(enumeration),
                 TypeIdentity.Named(other) => FieldType.Optional(other.optional_payload().or_panic()),
                 TypeIdentity.Optional(pointee) => FieldType.Optional(try copy_payload_from_pointee(pointee, application.span)),
-                TypeIdentity.Pointer(access, pointee) => FieldType.ThinPointer(access, pointee),
-                TypeIdentity.Store(id) => FieldType.Store(id),
+                TypeIdentity.Store(tid) => FieldType.Store(tid),
                 TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => FieldType.Scalar(Scalar.Unit)
             }
         } else { FieldType.Scalar(Scalar.Unit) }
         fields.push(ProductField(b"value".to_vec(), payload, 0u64, false, header.declaration))
         if header.name.as_slice() == b"MaybeUninit" && !application.arguments.is_empty() {
             let copyable = match application.arguments[0usize] {
-                TypeIdentity.Named(Pointee.Scalar(_)) | TypeIdentity.Pointer(_, _) => true,
+                TypeIdentity.Named(Pointee.Scalar(_)) => true,
                 TypeIdentity.Named(Pointee.Product(product) | Pointee.Optional(mettle_types.CopyPayload.Product(product))) | TypeIdentity.Optional(Pointee.Product(product)) => {
                     let base = declarations[product.module_index].products.len()
                     if product.index < base { declarations[product.module_index].products[product.index].copyable }
@@ -257,7 +255,7 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 },
                 TypeIdentity.Optional(Pointee.Scalar(_)) | TypeIdentity.Named(_) => true,
                 TypeIdentity.Optional(_) => false,
-                TypeIdentity.Store(_) => false,
+                TypeIdentity.Store(tid) => registry.store.is_copy(tid),
                 TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => false
             }
             applications.pending[owner][slot].copyable = copyable
@@ -283,19 +281,22 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 match *argument {
                     TypeIdentity.ErasedView(shape) => FieldType.ErasedPointer(access, shape),
                     TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased => FieldType.ByteSlicePointer(access),
-                    TypeIdentity.Named(pointee) => FieldType.ThinPointer(access, pointee),
-                    TypeIdentity.Pointer(_, _) => FieldType.ThinPointer(access, Pointee.Scalar(Scalar.Usize)),
-                    TypeIdentity.Optional(pointee) => FieldType.ThinPointer(access, Pointee.from_optional(try copy_payload_from_pointee(pointee, target.span))),
-                    TypeIdentity.Store(id) => FieldType.ThinPointer(access, Pointee.Store(id))
+                    TypeIdentity.Named(pointee) =>
+                        FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, access, pointee)),
+                    TypeIdentity.Optional(pointee) =>
+                        FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, access,
+                            Pointee.from_optional(try copy_payload_from_pointee(pointee, target.span)))),
+                    TypeIdentity.Store(tid) =>
+                        FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, access, Pointee.Store(tid)))
                 }
             } else if target.kind.is(NodeKind.TypeSlice) {
                 FieldType.ByteSlicePointer(access)
             } else if target.kind.is(NodeKind.TypePointer) {
-                FieldType.ThinPointer(access, Pointee.Scalar(Scalar.Usize))
+                FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, access, Pointee.Scalar(Scalar.Usize)))
             } else {
-                let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
-                    substitutions, TypeWork.Target(owner, target, TypeBindings.Outer, depth + 1usize, false))
-                FieldType.ThinPointer(access, pointee)
+                let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                    mut applications, substitutions, TypeWork.Target(owner, target, TypeBindings.Outer, depth + 1usize, false))
+                FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, access, pointee))
             }
         } else if annotation.kind.is(NodeKind.TypeOptional) {
             let inner = node(definition.syntax, child(definition.syntax, annotation, 0u32))
@@ -303,13 +304,12 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, inner, 0u32))))) {
                 match *argument {
                     TypeIdentity.Named(pointee) | TypeIdentity.Optional(pointee) => FieldType.Optional(try copy_payload_from_pointee(pointee, inner.span)),
-                    TypeIdentity.Pointer(access, pointee) => FieldType.ThinPointer(access, pointee),
-                    TypeIdentity.Store(id) => FieldType.Optional(mettle_types.CopyPayload.Store(id)),
+                    TypeIdentity.Store(tid) => if registry.store.is_pointer(tid) { FieldType.Store(tid) } else { FieldType.Optional(mettle_types.CopyPayload.Store(tid)) },
                     TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(inner.span) }
                 }
             } else {
-                match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
-                    substitutions, TypeWork.Target(owner, inner, TypeBindings.Outer, depth + 1usize, false)) {
+                match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                    mut applications, substitutions, TypeWork.Target(owner, inner, TypeBindings.Outer, depth + 1usize, false)) {
                     Pointee.Scalar(Scalar.Never) => { throw unsupported(inner.span) },
                     Pointee.Scalar(scalar) => FieldType.Optional(mettle_types.CopyPayload.Scalar(scalar)),
                     Pointee.Product(product) => FieldType.Optional(mettle_types.CopyPayload.Product(product)),
@@ -325,8 +325,8 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
             if pointee.kind.is(NodeKind.TypeSlice) {
                 if pointee.children.end - pointee.children.begin == 1u32 {
                     let elem_node = node(definition.syntax, child(definition.syntax, pointee, 0u32))
-                    if let success(elem_pt) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
-                        substitutions, TypeWork.Target(owner, elem_node, TypeBindings.Outer, depth + 1usize, false)),
+                    if let success(elem_pt) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                        mut applications, substitutions, TypeWork.Target(owner, elem_node, TypeBindings.Outer, depth + 1usize, false)),
                         !(if let Pointee.Scalar(Scalar.U8) = elem_pt { true } else { false }),
                         mettle_types.SliceElement.from_pointee(elem_pt).is_present() {
                         FieldType.Slice(elem_pt, SliceBacking.Parameter(1usize))
@@ -343,15 +343,16 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 match *argument {
                     TypeIdentity.ErasedView(shape) => FieldType.ErasedPointer(PointerAccess.Read, shape),
                     TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased => FieldType.ByteSlicePointer(PointerAccess.Read),
-                    TypeIdentity.Pointer(_, _) => FieldType.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.Usize)),
-                    TypeIdentity.Named(pt) | TypeIdentity.Optional(pt) => FieldType.ThinPointer(PointerAccess.Read, pt),
-                    TypeIdentity.Store(id) => FieldType.ThinPointer(PointerAccess.Read, Pointee.Store(id))
+                    TypeIdentity.Named(pt) | TypeIdentity.Optional(pt) =>
+                        FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, pt)),
+                    TypeIdentity.Store(tid) =>
+                        FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, Pointee.Store(tid)))
                 }
-            } else if let success(pt) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
-                substitutions, TypeWork.Target(owner, pointee, TypeBindings.Outer, depth + 1usize, false)) {
-                FieldType.ThinPointer(PointerAccess.Read, pt)
+            } else if let success(pt) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                mut applications, substitutions, TypeWork.Target(owner, pointee, TypeBindings.Outer, depth + 1usize, false)) {
+                FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, pt))
             } else {
-                FieldType.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8))
+                FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
             }
         } else if let present((pointee, origin)) = try sourced_borrow(definition.bytes.as_slice(), definition.syntax, annotation, b"mut") {
             let app = applications.pending[owner][slot].application.as_view().or_panic()
@@ -369,23 +370,24 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                     TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased => FieldType.ByteSlicePointer(PointerAccess.Mut),
                     TypeIdentity.Named(Pointee.Product(product)) =>
                         if let present(index) = binder { FieldType.RegionProduct(product, index, PointerAccess.Mut) }
-                        else { FieldType.ThinPointer(PointerAccess.Mut, Pointee.Product(product)) },
-                    TypeIdentity.Pointer(_, _) => FieldType.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.Usize)),
-                    TypeIdentity.Named(pt) | TypeIdentity.Optional(pt) => FieldType.ThinPointer(PointerAccess.Mut, pt),
-                    TypeIdentity.Store(id) => FieldType.ThinPointer(PointerAccess.Mut, Pointee.Store(id))
+                        else { FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Mut, Pointee.Product(product))) },
+                    TypeIdentity.Named(pt) | TypeIdentity.Optional(pt) =>
+                        FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Mut, pt)),
+                    TypeIdentity.Store(tid) =>
+                        FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Mut, Pointee.Store(tid)))
                 }
-            } else if let success(pt) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
-                substitutions, TypeWork.Target(owner, pointee, TypeBindings.Outer, depth + 1usize, false)) {
+            } else if let success(pt) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                mut applications, substitutions, TypeWork.Target(owner, pointee, TypeBindings.Outer, depth + 1usize, false)) {
                 if let Pointee.Product(product) = pt, let present(index) = binder {
                     FieldType.RegionProduct(product, index, PointerAccess.Mut)
-                } else { FieldType.ThinPointer(PointerAccess.Mut, pt) }
+                } else { FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Mut, pt)) }
             } else {
-                FieldType.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8))
+                FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
             }
         } else if annotation.kind.is(NodeKind.TypeArray) {
             FieldType.Array(try scalar_array_annotation(definition.bytes.as_slice(), definition.syntax, annotation))
         } else if annotation.kind.is(NodeKind.TypeCallable) {
-            FieldType.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8))
+            FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
         } else if let present(scalar) = try atomic_scalar_field(sources, declarations, mounts[sources[owner].package_index], libraries, owner, annotation) {
             FieldType.Scalar(scalar)
         } else if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32,
@@ -396,13 +398,12 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 TypeIdentity.Named(Pointee.Enumeration(enumeration)) => FieldType.Enumeration(enumeration),
                 TypeIdentity.Named(other) => FieldType.Optional(other.optional_payload().or_panic()),
                 TypeIdentity.Optional(pointee) => FieldType.Optional(try copy_payload_from_pointee(pointee, annotation.span)),
-                TypeIdentity.Pointer(access, pointee) => FieldType.ThinPointer(access, pointee),
-                TypeIdentity.Store(id) => FieldType.Store(id),
+                TypeIdentity.Store(tid) => FieldType.Store(tid),
                 TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(annotation.span) }
             }
         } else {
-            match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
-                substitutions, TypeWork.Target(owner, annotation, TypeBindings.Outer, depth + 1usize, false)) {
+            match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                mut applications, substitutions, TypeWork.Target(owner, annotation, TypeBindings.Outer, depth + 1usize, false)) {
                 Pointee.Scalar(scalar) => FieldType.Scalar(scalar),
                 Pointee.Product(product) => FieldType.Product(product),
                 Pointee.Enumeration(enumeration) => FieldType.Enumeration(enumeration),
@@ -443,8 +444,8 @@ internal fn all_default_parameters(read parameters: List<ProductParameter>): boo
 }
 
 internal fn collect_application_roots(read sources: List<SourceModule>, mut declarations: List<Declarations>,
-    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
-    owner: usize, take roots: List<SyntaxNode>): (Map<u32, ProductId>, Map<u32, EnumId>) throws CheckError {
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry,
+    mut applications: ProductApplications, owner: usize, take roots: List<SyntaxNode>): (Map<u32, ProductId>, Map<u32, EnumId>) throws CheckError {
     let source = source_file(sources, owner)
     let parsed = read source.syntax
     let module_mounts = read mounts[sources[owner].package_index]
@@ -469,7 +470,7 @@ internal fn collect_application_roots(read sources: List<SourceModule>, mut decl
                 }
             }
             if deferred { continue }
-            let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
+            let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                 mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, true)) else {
                 panic("tuple must resolve to a product")
             }
@@ -478,7 +479,7 @@ internal fn collect_application_roots(read sources: List<SourceModule>, mut decl
         }
         if annotation.kind.is(NodeKind.TypeOwner) || (annotation.kind.is(NodeKind.TypePinned) &&
             node(parsed, child(parsed, annotation, 0u32)).kind.is(NodeKind.TypeOwner)) {
-            let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
+            let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                 mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
                 panic("owner type must resolve to a product")
             }
@@ -487,7 +488,7 @@ internal fn collect_application_roots(read sources: List<SourceModule>, mut decl
         }
         if annotation.kind.is(NodeKind.TypeApply) {
             if (try ref_cell_application(sources, declarations, module_mounts, libraries, owner, annotation)).is_present() {
-                let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
+                let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                     mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
                     panic("cell application must resolve to a product")
                 }
@@ -508,7 +509,7 @@ internal fn collect_application_roots(read sources: List<SourceModule>, mut decl
                 if let NominalType.Product(origin) = target,
                     !declarations[origin.module_index].products[origin.index].parameters.is_empty() {
                     let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
-                        mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
+                        mut registry, mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
                         panic("application must resolve to a product")
                     }
                     let _ = uses.insert(annotation.span.begin, id)
@@ -518,7 +519,7 @@ internal fn collect_application_roots(read sources: List<SourceModule>, mut decl
                     !declarations[origin.module_index].enumerations[origin.index].parameters.is_empty(),
                     declarations[origin.module_index].enumerations[origin.index].regions.is_empty() {
                     let Pointee.Enumeration(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
-                        mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
+                        mut registry, mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
                         panic("enum application must resolve to an enumeration")
                     }
                     let _ = enum_uses.insert(annotation.span.begin, id)
@@ -533,7 +534,7 @@ internal fn collect_application_roots(read sources: List<SourceModule>, mut decl
                 let header = read declarations[origin.module_index].products[origin.index]
                 if all_default_parameters(header.parameters) && header.regions.is_empty() && !header.c_layout {
                     let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
-                        mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
+                        mut registry, mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
                         panic("default application must resolve to a product")
                     }
                     let _ = uses.insert(annotation.span.begin, id)
@@ -612,11 +613,10 @@ internal fn collect_implementation_roots(read bytes: [u8], read parsed: Parsed, 
 
 internal fn collect_product_applications(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
-    read constants: List<Constant>): ProductApplications throws CheckError {
+    read constants: List<Constant>, mut registry: TypeRegistry): ProductApplications throws CheckError {
     var applications = ProductApplications(Map<(usize, usize, List<(usize, usize, usize)>), ProductId>(),
         List<List<ProductHeader>>(), Map<List<(usize, usize, usize)>, ProductId>(), List<(ProductId, usize)>(),
-        Map<(usize, usize, List<(usize, usize, usize)>), EnumId>(), List<List<Enumeration>>(), List<(EnumId, usize)>(),
-        List<(EnumId, usize, usize, mettle_types.ThinPointer)>())
+        Map<(usize, usize, List<(usize, usize, usize)>), EnumId>(), List<List<Enumeration>>(), List<(EnumId, usize)>())
     for _ in 0usize..sources.len() {
         applications.pending.push(List<ProductHeader>())
         applications.enum_pending.push(List<Enumeration>())
@@ -625,7 +625,7 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
     for owner in 0usize..declarations.len() {
         for index in 0usize..declarations[owner].aliases.len() {
             if let AliasState.Unseen = declarations[owner].aliases[index].state {
-                let _ = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
+                let _ = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry, mut applications,
                     empty, TypeWork.EnterAlias(AliasId(owner, index), 0usize))
             }
         }
@@ -817,7 +817,7 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
                 bodies.push(nested)
             }
         }
-        let (uses, enum_uses) = try collect_application_roots(sources, mut declarations, mounts, libraries, mut applications, owner, take roots)
+        let (uses, enum_uses) = try collect_application_roots(sources, mut declarations, mounts, libraries, mut registry, mut applications, owner, take roots)
         declarations[owner].product_applications = take uses
         declarations[owner].enum_applications = take enum_uses
     }
@@ -866,17 +866,17 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
                         wrapper.copyable || wrapper.destructor.is_present() { continue }
                 }
                 let origin = try consuming_result_origin(sources, declarations, mounts, libraries, bound.module_index, shape)
-                let _ = intern_product_application(declarations, mut applications, origin,
+                let _ = intern_product_application(sources, declarations, libraries, mut registry, mut applications, origin,
                     alloc.vec.from_array([TypeIdentity.Named(Pointee.Product(resolved_receiver))]), result.span, 0usize)
             }
         }
     }
     while !applications.fields.is_empty() || !applications.enum_variants.is_empty() {
         while let present((id, depth)) = applications.fields.pop() {
-            try resolve_application_fields(sources, mut declarations, mounts, libraries, mut applications, id, depth)
+            try resolve_application_fields(sources, mut declarations, mounts, libraries, mut registry, mut applications, id, depth)
         }
         while let present((id, depth)) = applications.enum_variants.pop() {
-            try resolve_enum_application_variants(sources, mut declarations, mounts, libraries, mut applications, id, depth)
+            try resolve_enum_application_variants(sources, mut declarations, mounts, libraries, mut registry, mut applications, id, depth)
         }
     }
     for owner in 0usize..applications.pending.len() {
@@ -912,13 +912,4 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
         }
     }
     take applications
-}
-
-// Gives enum application pointer fields their store types once the store has every nominal.
-internal fn patch_enum_pointer_fields(read store: mettle_types.TypeStore, mut declarations: List<Declarations>,
-    read applications: ProductApplications) {
-    for index in 0usize..applications.enum_pointer_fields.len() {
-        let (id, ordinal, position, pointer) = applications.enum_pointer_fields[index]
-        declarations[id.module_index].enumerations[id.index].variants[ordinal].types[position] = store.thin_pointer(pointer)
-    }
 }

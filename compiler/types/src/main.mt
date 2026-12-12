@@ -298,7 +298,6 @@ pub copy enum CopyPayload { Scalar(Scalar), Product(ProductId), ReadProduct(Prod
 pub copy enum EffectPayload {
     Value(CopyPayload),
     Optional(CopyPayload),
-    Pointer(ThinPointer),
     ByteSlicePointer(PointerAccess),
     BorrowedBytes
 }
@@ -338,8 +337,6 @@ extend CopyPayload {
 extend EffectPayload {
     // Whether two payloads have the same value type, without the TypeStore.
     pub fn same_value_type(other: EffectPayload): bool {
-        if let EffectPayload.Pointer(a) = self { return if let EffectPayload.Pointer(b) = other { a.is(b) } else { false } }
-        if let EffectPayload.Pointer(_) = other { return false }
         if let EffectPayload.Value(a) = self, let EffectPayload.Value(b) = other { return a.same_value_type(b) }
         if let EffectPayload.Value(CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_)) = self { return false }
         if let EffectPayload.Value(CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_)) = other { return false }
@@ -349,7 +346,6 @@ extend EffectPayload {
         match self {
             EffectPayload.Value(payload) => payload.value_type(),
             EffectPayload.Optional(payload) => DataType.Optional(payload),
-            EffectPayload.Pointer(_) => panic("thin pointers live in the TypeStore: use TypeStore.effect_value_type"),
             EffectPayload.BorrowedBytes => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
             EffectPayload.ByteSlicePointer(access) => DataType.ByteSlicePointer(access)
         }
@@ -365,10 +361,6 @@ extend EffectPayload {
                 CopyPayload.Callable(id) => (13usize, id, 0usize),
                 CopyPayload.Erased(shape) => (17usize, shape, 0usize),
                 CopyPayload.Store(id) => (19usize, id.index as usize, 0usize)
-            },
-            EffectPayload.Pointer(pointer) => {
-                let (tag, a, b) = pointer.pointee.identity_key(3usize + (pointer.access as usize) * 3usize)
-                (tag, a, b)
             },
             EffectPayload.Optional(payload) => match payload {
                 CopyPayload.Scalar(scalar) => (9usize, scalar as usize, 0usize),
@@ -618,7 +610,7 @@ extend Pointee {
     }
 }
 
-pub copy enum TypeIdentity { Named(Pointee), Text, Slice(Pointee), Optional(Pointee), Pointer(PointerAccess, Pointee), Erased,
+pub copy enum TypeIdentity { Named(Pointee), Text, Slice(Pointee), Optional(Pointee), Erased,
     // An `any I` type argument with its erased shape (Declarations.erased_shapes); `Erased` alone is an unknown argument.
     ErasedView(usize),
     // Canonical TypeStore identity for types outside the closed enum.
@@ -630,7 +622,6 @@ extend TypeIdentity {
             TypeIdentity.Slice(value) => value.identity_key(3usize),
             TypeIdentity.Text => (6usize, 0usize, 0usize),
             TypeIdentity.Optional(value) => value.identity_key(7usize),
-            TypeIdentity.Pointer(access, value) => value.identity_key(if let PointerAccess.Mut = access { 10usize } else { 13usize }),
             TypeIdentity.Erased => (16usize, 0usize, 0usize),
             TypeIdentity.ErasedView(shape) => (17usize, shape, 0usize),
             TypeIdentity.Store(id) => (18usize, id.index as usize, 0usize)
@@ -639,7 +630,7 @@ extend TypeIdentity {
 }
 
 pub copy enum FieldType {
-    Scalar(Scalar), ThinPointer(PointerAccess, Pointee), ByteSlicePointer(PointerAccess), Product(ProductId), Enumeration(EnumId),
+    Scalar(Scalar), ByteSlicePointer(PointerAccess), Product(ProductId), Enumeration(EnumId),
     Optional(CopyPayload), Outcome(OutcomeType), Text(SliceBacking), Slice(Pointee, SliceBacking), RegionProduct(ProductId, usize, PointerAccess),
     ErasedMutWrite(ProductId, usize), MutableRegionBytes, ByteTail, Callable(usize), Array(ScalarArray),
     // `ptr<access any I>` in a generic owner (`Heap<any I>.p`): data pointer and method table, like DataType.Erased.

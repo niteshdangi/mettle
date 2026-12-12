@@ -152,12 +152,12 @@ fn atomic_cast_initializer<region r>(read context: Context<region r>, arg: Synta
 
 // Any other initializer: a mutable or read pointer expression, else an integer address.
 fn atomic_pointer_expression<region r>(read context: Context<region r>, arg_id: NodeId, expected: Scalar): Unit throws CheckError {
-    let ptr_expected = ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(expected)))
+    let ptr_expected = ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(expected))))
     match capture check_body(context, arg_id, ptr_expected, true, true) {
         success(_) => { return },
         failure(_) => {}
     }
-    let read_ptr_expected = ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Read, Pointee.Scalar(expected)))
+    let read_ptr_expected = ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Read, Pointee.Scalar(expected))))
     match capture check_body(context, arg_id, read_ptr_expected, true, true) {
         success(_) => { return },
         failure(_) => {}
@@ -283,7 +283,15 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
     }
     let pointer = if let present(value) = base {
         let pointer = match value {
-            ValueType.Pointer(pointer) => pointer,
+            ValueType.Store(tid) => {
+                let present(pointer) = context.types.store.thin_pointer_parts(tid) else { throw unsupported(path.span) }
+                if !casts && !adds, let Pointee.Store(inner_tid) = pointer.pointee,
+                    context.types.store.is_pointer(inner_tid) {
+                    mettle_types.ThinPointer(pointer.access, Pointee.Scalar(Scalar.Usize))
+                } else {
+                    pointer
+                }
+            },
             ValueType.DoublePointer(access, _) => mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize)),
             ValueType.ErasedPointer(access, _) => {
                 if !casts { throw unsupported(path.span) }
@@ -333,7 +341,7 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
             match ident_val {
                 TypeIdentity.Named(pt) => present(pt),
                 TypeIdentity.Optional(pt) => present(Pointee.from_optional(try copy_payload_from_pointee(pt, inner.span))),
-                TypeIdentity.Pointer(_, _) => present(Pointee.Scalar(Scalar.Usize)),
+                TypeIdentity.Store(tid) => present(Pointee.Store(tid)),
                 TypeIdentity.Slice(pt) => present(pt),
                 _ => present(Pointee.Scalar(Scalar.U8))
             }
@@ -347,7 +355,7 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
             match resolved_arg {
                 GenericArgument.Named(pt) => present(pt),
                 GenericArgument.Optional(pt) => present(Pointee.from_optional(try copy_payload_from_pointee(pt, inner.span))),
-                GenericArgument.Pointer(_, _) => present(Pointee.Scalar(Scalar.Usize)),
+                GenericArgument.Store(tid) => present(Pointee.Store(tid)),
                 GenericArgument.Slice(pt) => present(pt),
                 _ => present(Pointee.Scalar(Scalar.U8))
             }
@@ -359,24 +367,41 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
         } else { throw unsupported(argument.span) }
     } else { none }
     let present(pointer) = pointer else { return none }
-    if let present(pt) = target { present(ValueType.Pointer(mettle_types.ThinPointer(pointer.access, pt))) }
+    if let present(pt) = target {
+        let resolved_pt = if let Pointee.Store(tid) = pt,
+            context.types.store.find_thin_pointer(mettle_types.ThinPointer(pointer.access, pt)).is_none() {
+            if context.types.store.is_pointer(tid) { Pointee.Scalar(Scalar.Usize) }
+            else { Pointee.Scalar(Scalar.U8) }
+        } else {
+            pt
+        }
+        present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(pointer.access, resolved_pt))))
+    }
     else if adds { base }
     else { present(ValueType.Concrete(pointer.scalar().or_panic())) }
 }
 
-internal fn pointer_pointee(value: ValueType, require_mut: bool, span: Span): ValueType throws CheckError {
+internal fn pointer_pointee(read store: mettle_types.TypeStore, value: ValueType, require_mut: bool, span: Span): ValueType throws CheckError {
     match value {
-        ValueType.Pointer(pt) => {
-            if require_mut, let PointerAccess.Read = pt.access {
+        ValueType.Store(tid) => {
+            if !store.is_pointer(tid) {
+                throw CheckError(CheckPhase.Type, span, "expected a raw pointer")
+            }
+            let ptr = read store.pointer(tid)
+            if require_mut, let mettle_types.store.records.ParameterMode.Read = ptr.mode {
                 throw CheckError(CheckPhase.Type, span, "invalid primitive operation or operand types")
             }
-            ValueType.from_value(pt.pointee.value_type())
+            if let present(thin) = store.thin_pointer_parts(tid) {
+                ValueType.from_data(store, thin.pointee.value_type())
+            } else {
+                ValueType.Store(ptr.payload)
+            }
         },
         ValueType.DoublePointer(acc, inner) => {
             if require_mut, let PointerAccess.Read = acc {
                 throw CheckError(CheckPhase.Type, span, "invalid primitive operation or operand types")
             }
-            ValueType.Pointer(inner)
+            ValueType.Store(store.thin_pointer_id(inner))
         },
         ValueType.ByteSlicePointer(acc) => {
             if require_mut, let PointerAccess.Read = acc {
@@ -391,7 +416,10 @@ internal fn pointer_pointee(value: ValueType, require_mut: bool, span: Span): Va
 internal fn require_pointer_value_type(read store: mettle_types.TypeStore, mut body: Body, actual: ValueType?, expected: ValueType, span: Span): Unit throws CheckError {
     if let ValueType.Concrete(Scalar.Usize) = expected, let present(act) = actual {
         match act {
-            ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.Callable(_) => { return },
+            ValueType.Store(tid) => {
+                if store.is_pointer(tid) { return }
+            },
+            ValueType.DoublePointer(_, _) | ValueType.Callable(_) => { return },
             _ => {}
         }
     }
@@ -439,7 +467,7 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         let v_id = child(parsed, arguments, 1u32)
         let pv = try expression(context, mut body, p_id, reachable, false, false, none, false, false, true)
         let expected_val = if let present(pa) = pv {
-            present(try pointer_pointee(pa, true, node(parsed, p_id).span))
+            present(try pointer_pointee(context.types.store, pa, true, node(parsed, p_id).span))
         } else { none }
         let vv = try expression(context, mut body, v_id, reachable && pv.is_present(), false, false, expected_val, false, false, true)
         if let present(exp_v) = expected_val {
@@ -456,11 +484,11 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         let c_id = child(parsed, arguments, 2u32)
         let sv = try expression(context, mut body, s_id, reachable, false, false, none, false, false, true)
         let src_elem = if let present(sa) = sv {
-            present(try pointer_pointee(sa, false, node(parsed, s_id).span))
+            present(try pointer_pointee(context.types.store, sa, false, node(parsed, s_id).span))
         } else { none }
         let dv = try expression(context, mut body, d_id, reachable && sv.is_present(), false, false, none, false, false, true)
         if let present(da) = dv {
-            let dst_elem = try pointer_pointee(da, true, node(parsed, d_id).span)
+            let dst_elem = try pointer_pointee(context.types.store, da, true, node(parsed, d_id).span)
             if let present(se) = src_elem {
                 try require_type(context.types.store, mut body, present(se), dst_elem, node(parsed, d_id).span)
             }
@@ -477,7 +505,7 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         let pv = try expression(context, mut body, p_id, reachable, false, false, none, false, false, true)
         if let present(pa) = pv {
             if !(if let ValueType.ErasedPointer(PointerAccess.Mut, _) = pa { true } else { false }) {
-                let _ = try pointer_pointee(pa, true, node(parsed, p_id).span)
+                let _ = try pointer_pointee(context.types.store, pa, true, node(parsed, p_id).span)
             }
         }
         let res = if pv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
@@ -491,7 +519,7 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         let c_id = child(parsed, arguments, 2u32)
         let dv = try expression(context, mut body, d_id, reachable, false, false, none, false, false, true)
         if let present(da) = dv {
-            let _ = try pointer_pointee(da, true, node(parsed, d_id).span)
+            let _ = try pointer_pointee(context.types.store, da, true, node(parsed, d_id).span)
         }
         let vv = try expression(context, mut body, v_id, reachable && dv.is_present(), false, false, present(ValueType.Concrete(Scalar.U8)))
         try require_type(context.types.store, mut body, vv, ValueType.Concrete(Scalar.U8), node(parsed, v_id).span)
@@ -521,11 +549,11 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         let b_id = child(parsed, arguments, 1u32)
         let av = try expression(context, mut body, a_id, reachable, false, false, none, false, false, true)
         let a_elem = if let present(aa) = av {
-            present(try pointer_pointee(aa, true, node(parsed, a_id).span))
+            present(try pointer_pointee(context.types.store, aa, true, node(parsed, a_id).span))
         } else { none }
         let bv = try expression(context, mut body, b_id, reachable && av.is_present(), false, false, av, false, false, true)
         if let present(ba) = bv {
-            let b_elem = try pointer_pointee(ba, true, node(parsed, b_id).span)
+            let b_elem = try pointer_pointee(context.types.store, ba, true, node(parsed, b_id).span)
             if let present(ae) = a_elem {
                 try require_type(context.types.store, mut body, present(b_elem), ae, node(parsed, b_id).span)
             }
@@ -540,7 +568,7 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         let v_id = child(parsed, arguments, 1u32)
         let p_val = try expression(context, mut body, p_id, reachable, false, false, none, false, false, true)
         let expected_val = if let present(pa) = p_val {
-            present(try pointer_pointee(pa, true, node(parsed, p_id).span))
+            present(try pointer_pointee(context.types.store, pa, true, node(parsed, p_id).span))
         } else { none }
         let v_val = try expression(context, mut body, v_id, reachable && p_val.is_present(), false, false, expected_val, false, false, true)
         if let present(exp_v) = expected_val {
@@ -558,12 +586,13 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         let l_id = child(parsed, arguments, 1u32)
         let p_val = try expression(context, mut body, p_id, reachable)
         if let present(pa) = p_val {
-            let _ = try pointer_pointee(pa, writable_slice, node(parsed, p_id).span)
+            let _ = try pointer_pointee(context.types.store, pa, writable_slice, node(parsed, p_id).span)
         }
         let l_val = try expression(context, mut body, l_id, reachable && p_val.is_present(), false, false, present(ValueType.Concrete(Scalar.Usize)))
         try require_type(context.types.store, mut body, l_val, ValueType.Concrete(Scalar.Usize), node(parsed, l_id).span)
         let res = if !l_val.is_present() { none }
-            else if writable_slice, let present(ValueType.Pointer(pointer)) = p_val,
+            else if writable_slice, let present(ValueType.Store(tid)) = p_val,
+                let present(pointer) = context.types.store.thin_pointer_parts(tid),
                 let Pointee.Scalar(Scalar.U8) = pointer.pointee {
                 present(ValueType.MutableBytes(SliceBacking.Anonymous))
             }
@@ -572,7 +601,9 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
             else if let present(exp) = expected, exp.is_bytes() { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
             else if let present(exp) = expected, let present((se, _)) = exp.slice() {
                 present(ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(se)))
-            } else if let present(ValueType.Pointer(pt)) = p_val, let present(se) = SliceElement.from_pointee(pt.pointee) {
+            } else if let present(ValueType.Store(tid)) = p_val,
+                let present(pt) = context.types.store.thin_pointer_parts(tid),
+                let present(se) = SliceElement.from_pointee(pt.pointee) {
                 present(ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(se)))
             } else { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
         body.record(id, Fact(res, present(Binding.Ext(8u8, 0u8, p_id, l_id, NodeId(0u32))), none))
@@ -583,16 +614,18 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         let arg_id = child(parsed, arguments, 0u32)
         let av = try expression(context, mut body, arg_id, reachable, false, false, none, false, false, true)
         if let present(pa) = av {
-            let _ = try pointer_pointee(pa, false, node(parsed, arg_id).span)
+            let _ = try pointer_pointee(context.types.store, pa, false, node(parsed, arg_id).span)
         }
         let res = match av {
-            present(ValueType.DoublePointer(_, inner)) => present(ValueType.Pointer(inner)),
-            present(ValueType.Pointer(thin)) => present(match thin.pointee {
-                Pointee.Scalar(s) => ValueType.Concrete(s),
-                Pointee.Product(p) => ValueType.Product(p),
-                Pointee.Enumeration(e) => ValueType.Enumeration(e),
-                other => ValueType.from_data(context.types.store, other.value_type())
-            }),
+            present(ValueType.DoublePointer(_, inner)) => present(ValueType.Store(context.types.store.thin_pointer_id(inner))),
+            present(ValueType.Store(tid)) => if let present(thin) = context.types.store.thin_pointer_parts(tid) {
+                present(match thin.pointee {
+                    Pointee.Scalar(s) => ValueType.Concrete(s),
+                    Pointee.Product(p) => ValueType.Product(p),
+                    Pointee.Enumeration(e) => ValueType.Enumeration(e),
+                    other => ValueType.from_data(context.types.store, other.value_type())
+                })
+            } else { present(ValueType.Store(tid)) },
             other => other
         }
         let read_flag: u8 = if is_ptr_read_volatile { 1u8 } else { 0u8 }
@@ -725,7 +758,8 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
     }
     if callee.kind.is(NodeKind.Field) && (try intrinsic_path(context, body, path, b"data", scope, b"slice")) {
         // A raw `ptr<read u8>` result goes through the library function, as it did before this intrinsic.
-        if let present(ValueType.Pointer(expected_pointer)) = expected,
+        if let present(ValueType.Store(etid)) = expected,
+            let present(expected_pointer) = context.types.store.thin_pointer_parts(etid),
             let Pointee.Scalar(Scalar.U8) = expected_pointer.pointee, let PointerAccess.Read = expected_pointer.access {
             return false
         }
@@ -742,7 +776,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 return true
             }
             if let ValueType.MutableBytes(_) = actual {
-                let res = present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8))))
+                let res = present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))))
                 body.record(id, Fact(res, present(Binding.Ext(18u8, 0u8, slice_id, NodeId(0u32), NodeId(0u32))), none))
                 return true
             }
@@ -753,7 +787,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 _ => none
             }
             if let present(pointee) = pt {
-                let res = present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Read, pointee)))
+                let res = present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Read, pointee))))
                 body.record(id, Fact(res, present(Binding.Ext(18u8, 0u8, slice_id, NodeId(0u32), NodeId(0u32))), none))
                 return true
             }
@@ -825,26 +859,45 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
         }
         let value = try expression(context, mut body, inner, reachable, false, false, none, false, false, true)
         let result = match value {
-            present(ValueType.Concrete(s)) => present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(s)))),
+            present(ValueType.Concrete(s)) => present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(s))))),
             present(ValueType.Integer(iv)) => {
-                let sc = if let present(ValueType.Pointer(ep)) = expected, let Pointee.Scalar(es) = ep.pointee { es }
+                let sc = if let present(ValueType.Store(etid)) = expected,
+                    let present(ep) = context.types.store.thin_pointer_parts(etid),
+                    let Pointee.Scalar(es) = ep.pointee { es }
                     else { body.integers.known(ValueType.Integer(iv)).or(Scalar.I32) }
                 try require_type(context.types.store, mut body, present(ValueType.Integer(iv)), ValueType.Concrete(sc), inner_span)
-                present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(sc))))
+                present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(sc)))))
             },
             present(ValueType.Product(p) | ValueType.MutReceiverResult(p)) =>
-                present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Product(p)))),
+                present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Product(p))))),
             present(ValueType.ReadProduct(p)) =>
-                if from_mut_indexed { present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Product(p)))) }
+                if from_mut_indexed { present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Product(p))))) }
                 else { throw CheckError(CheckPhase.Ownership, inner_span, "from_mut requires a mutable place") },
-            present(ValueType.Enumeration(e)) => present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Enumeration(e)))),
+            present(ValueType.Enumeration(e)) => present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Enumeration(e))))),
             present(ValueType.Array(a)) => {
-                let pt = if let present(ValueType.Pointer(ep)) = expected, let Pointee.Scalar(_) = ep.pointee {
+                let pt = if let present(ValueType.Store(etid)) = expected,
+                    let present(ep) = context.types.store.thin_pointer_parts(etid),
+                    let Pointee.Scalar(_) = ep.pointee {
                     Pointee.Scalar(a.element)
                 } else {
                     Pointee.Array(a)
                 }
-                present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, pt)))
+                present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Mut, pt))))
+            },
+            present(ValueType.Store(tid)) => {
+                let inner_tid = if context.types.store.is_view(tid) {
+                    let v = read context.types.store.view(tid)
+                    if !from_mut_indexed, let mettle_types.store.records.ParameterMode.Read = v.mode {
+                        throw CheckError(CheckPhase.Ownership, inner_span, "from_mut requires a mutable place")
+                    }
+                    v.payload
+                } else {
+                    tid
+                }
+                let present(ptr_tid) = context.types.store.find_thin_pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Store(inner_tid))) else {
+                    throw unsupported(inner_span)
+                }
+                present(ValueType.Store(ptr_tid))
             },
             present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)) =>
                 present(ValueType.ByteSlicePointer(PointerAccess.Mut)),
@@ -944,14 +997,25 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             }
             let ann = try generic_type_argument(parsed, child(parsed, types, 0u32))
             let ga = try generic_call_argument(context, ann)
+            let acc = if is_wpm { PointerAccess.Mut } else { PointerAccess.Read }
             let pt = match ga {
                 GenericArgument.Named(p) => p,
                 GenericArgument.Optional(p) => Pointee.from_optional(try copy_payload_from_pointee(p, ann.span)),
-                GenericArgument.Pointer(_, _) => Pointee.Scalar(Scalar.Usize),
+                GenericArgument.Store(tid) => {
+                    let candidate = Pointee.Store(tid)
+                    if context.types.store.find_thin_pointer(mettle_types.ThinPointer(acc, candidate)).is_present() {
+                        candidate
+                    } else if context.types.store.is_pointer(tid) {
+                        Pointee.Scalar(Scalar.Usize)
+                    } else {
+                        throw unsupported(ann.span)
+                    }
+                },
                 _ => throw unsupported(ann.span)
             }
-            let acc = if is_wpm { PointerAccess.Mut } else { PointerAccess.Read }
-            let res = if av.is_present() { present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt))) } else { none }
+            let res = if av.is_present() {
+                present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(acc, pt))))
+            } else { none }
             body.record(id, Fact(res, present(Binding.Ext(0u8, 0u8, arg_id, NodeId(0u32), NodeId(0u32))), none))
             return true
         }
@@ -991,11 +1055,13 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                     let fn_res = context.declarations[context.owner.module_index].functions[context.owner.index].result
                     if let present((se, _)) = fn_res.slice() {
                         present(ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(se)))
-                    } else if let present(ValueType.Pointer(pt)) = p_val,
+                    } else if let present(ValueType.Store(tid)) = p_val,
+                        let present(pt) = context.types.store.thin_pointer_parts(tid),
                         let present(se) = SliceElement.from_pointee(pt.pointee) {
                         present(ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(se)))
                     } else { present(ValueType.ByteSlicePointer(acc)) }
-                } else if csp == b"slice_ptr_mut", let present(ValueType.Pointer(pt)) = p_val,
+                } else if csp == b"slice_ptr_mut", let present(ValueType.Store(tid)) = p_val,
+                    let present(pt) = context.types.store.thin_pointer_parts(tid),
                     let Pointee.Scalar(Scalar.U8) = pt.pointee {
                     present(ValueType.MutableBytes(SliceBacking.Anonymous))
                 } else { present(ValueType.ByteSlicePointer(acc)) }
@@ -1025,10 +1091,20 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                     ValueType.TrackedSlice(SliceElement.Scalar(s), _) => present(Pointee.Scalar(s)),
                     ValueType.TrackedSlice(SliceElement.Product(p), _) => present(Pointee.Product(p)),
                     ValueType.TrackedSlice(SliceElement.Enumeration(e), _) => present(Pointee.Enumeration(e)),
+                    ValueType.Store(tid) => {
+                        let inner = if context.types.store.is_view(tid) {
+                            context.types.store.view(tid).payload
+                        } else {
+                            tid
+                        }
+                        if context.types.store.find_thin_pointer(mettle_types.ThinPointer(PointerAccess.Read, Pointee.Store(inner))).is_present() {
+                            present(Pointee.Store(inner))
+                        } else { none }
+                    },
                     _ => none
                 }
                 if let present(pointee) = pt {
-                    let result = present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Read, pointee)))
+                    let result = present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Read, pointee))))
                     body.record(id, Fact(result, present(Binding.Ext(18u8, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
                     return true
                 }
@@ -1055,7 +1131,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                             try require_type(context.types.store, mut body, value, ValueType.Concrete(sc), node(parsed, operand).span)
                             sc.hosted_layout().size
                         },
-                        ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.Callable(_) => 8u64,
+                        ValueType.DoublePointer(_, _) | ValueType.Callable(_) => 8u64,
                         ValueType.ByteSlicePointer(_) | ValueType.Text(_) => 16u64,
                         ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.MutableBytes(_) => 16u64,
                         ValueType.TrackedSlice(_, _) => 16u64,
@@ -1100,9 +1176,13 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             let Pointee.Product(product) = target_pt else { throw unsupported(pointer.span) }
             let parts = read context.layouts[product.module_index][product.index]
             if !parts.value_eligible || parts.fields.len() != 2usize { throw unsupported(pointer.span) }
-            let FieldType.ThinPointer(access, Pointee.Scalar(Scalar.U8)) = parts.fields[0usize].field_type else {
+            let present(first_ptr) = context.types.store.field_pointer_of(parts.fields[0usize].field_type) else {
                 throw unsupported(pointer.span)
             }
+            let Pointee.Scalar(Scalar.U8) = first_ptr.pointee else {
+                throw unsupported(pointer.span)
+            }
+            let access = first_ptr.access
             let FieldType.Scalar(Scalar.Usize) = parts.fields[1usize].field_type else { throw unsupported(pointer.span) }
             let value = try expression(context, mut body, operand, reachable)
             // Chained tests: the reference compiler cannot lower these nested patterns inside a tuple match.
@@ -1142,7 +1222,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 if let present(sc) = super.super.primitive_scalar(leaf_sp) {
                     let value = try expression(context, mut body, operand, reachable)
                     let result = if value.is_present() {
-                        present(ValueType.Pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(sc))))
+                        present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(acc, Pointee.Scalar(sc)))))
                     } else { none }
                     let kind: u8 = if let present(ValueType.Concrete(src_sc)) = value, src_sc.integer_width() != 0u32 { 0u8 } else { 3u8 }
                     body.record(id, Fact(result, present(Binding.Ext(kind, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
@@ -1155,7 +1235,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
         if !has_byte_tail(context.layouts[product.module_index][product.index]) {
             let value = try expression(context, mut body, operand, reachable)
             let result = if value.is_present() {
-                present(ValueType.Pointer(mettle_types.ThinPointer(acc, Pointee.Product(product))))
+                present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(acc, Pointee.Product(product)))))
             } else { none }
             let kind: u8 = if let present(ValueType.Concrete(src_sc)) = value, src_sc.integer_width() != 0u32 { 0u8 } else { 3u8 }
             body.record(id, Fact(result, present(Binding.Ext(kind, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
@@ -1167,8 +1247,11 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             present(ValueType.ByteSlicePointer(PointerAccess.Mut)) =>
                 if let PointerAccess.Mut = acc { present(ValueType.RawBytePointer(present(product), none)) }
                 else { present(ValueType.RawBytePointer(present(product), none)) },
-            present(ValueType.Pointer(_)) => {
-                throw CheckError(CheckPhase.Type, pointer.span, "thin pointer cannot supply byte-tail metadata")
+            present(ValueType.Store(tid)) => {
+                if context.types.store.is_pointer(tid) {
+                    throw CheckError(CheckPhase.Type, pointer.span, "thin pointer cannot supply byte-tail metadata")
+                }
+                throw unsupported(node(parsed, operand).span)
             },
             none => none,
             _ => { throw unsupported(node(parsed, operand).span) }

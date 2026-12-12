@@ -8,7 +8,7 @@ import super.super.{ CheckError, CheckPhase, Declarations, Enumeration, NominalT
 import super.super.interface_solving.interfaces
 import super.type_resolution.{ effect_payload_read_eligible, effect_payload_value_eligible }
 
-fn product_fields(read sources: List<SourceModule>, read declarations: List<Declarations>,
+fn product_fields(read store: TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
     owner: ProductId): List<ProductField> throws CheckError {
     let source = source_file(sources, owner.module_index)
@@ -49,7 +49,7 @@ fn product_fields(read sources: List<SourceModule>, read declarations: List<Decl
             try check_template_field(sources, declarations, mounts, libraries, owner, annotation)
             continue
         }
-        let field_type = try product_field_type(sources, declarations, mounts, libraries, owner.module_index, present(owner), annotation)
+        let field_type = try product_field_type(store, sources, declarations, mounts, libraries, owner.module_index, present(owner), annotation)
         if let FieldType.Optional(_) | FieldType.Callable(_) = field_type {
             let header = read declarations[owner.module_index].products[owner.index]
             if header.c_layout { throw unsupported(annotation.span) }
@@ -151,7 +151,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
             layout = ProductLayout.new()
             var types = with_capacity<DataType>(variant.types.len())
             for field in variant.types.as_slice() {
-                let field_type = if let present(pointer) = store.pointer_of(field) { FieldType.ThinPointer(pointer.access, pointer.pointee) } else { match field {
+                let field_type = match field {
                     DataType.Scalar(scalar) => FieldType.Scalar(scalar),
                     DataType.Product(target) => {
                         if item.copyable && !declarations[target.module_index].products[target.index].copyable {
@@ -184,7 +184,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                         FieldType.Store(id)
                     },
                     _ => { throw unsupported(span) },
-                } }
+                }
                 let present(_) = layout.append(try field_layout(layouts, declarations, store, field_type, span)) else {
                     throw CheckError(CheckPhase.Type, span, "enum size exceeds target address space")
                 }
@@ -234,7 +234,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 types.push(if fat { DataType.ReadByteProduct(product) } else { store.place(Pointee.Product(product), PointerAccess.Read) })
                 continue
             }
-            let ty = try product_field_type(sources, declarations, package_mounts, libraries, id.module_index, none, annotation, !item.copyable)
+            let ty = try product_field_type(store, sources, declarations, package_mounts, libraries, id.module_index, none, annotation, !item.copyable)
             let field_type = match ty {
                 FieldType.Scalar(scalar) => {
                     if scalar.is(Scalar.Never) { throw unsupported(annotation.span) }
@@ -265,7 +265,6 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 FieldType.Text(SliceBacking.Static) => DataType.Text(SliceBacking.Static),
                 FieldType.Text(SliceBacking.Anonymous) => DataType.Text(SliceBacking.Anonymous),
                 FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
-                FieldType.ThinPointer(access, pointee) => store.thin_pointer(mettle_types.ThinPointer(access, pointee)),
                 FieldType.ByteSlicePointer(access) => DataType.ByteSlicePointer(access),
                 FieldType.ErasedPointer(_, shape) => DataType.Erased(shape),
                 FieldType.Array(array) => DataType.Array(array),
@@ -349,19 +348,21 @@ fn add_storage_dependency(mut users: Map<(usize, usize, bool), List<(StorageGate
     edges.push((gate, user))
 }
 
-fn prune_product_storage(mut states: List<List<ProductState>>, mut declarations: List<Declarations>): Unit {
+fn prune_product_storage(read store: mettle_types.TypeStore, mut states: List<List<ProductState>>, mut declarations: List<Declarations>): Unit {
     var invalid = List<StorageUser>()
     for owner in 0usize..states.len() {
         for index in 0usize..states[owner].len() {
             let state = read states[owner][index]
             if !state.value_eligible && !state.read_eligible && state.region_field.is_none() { continue }
             for field in state.fields.as_slice() {
-                let unsupported_reference = match field.field_type {
-                    FieldType.ThinPointer(_, Pointee.Product(target)) => !thin_pointee(Pointee.Product(target), states),
+                let unsupported_reference = if let present(pointer) = store.field_pointer_of(field.field_type),
+                    let Pointee.Product(target) = pointer.pointee {
+                    !thin_pointee(Pointee.Product(target), states)
+                } else { match field.field_type {
                     FieldType.RegionProduct(target, _, PointerAccess.Read) => !states[target.module_index][target.index].read_eligible,
                     FieldType.RegionProduct(target, _, PointerAccess.Mut) => !thin_pointee(Pointee.Product(target), states),
                     _ => false
-                }
+                } }
                 if unsupported_reference {
                     invalid.push(StorageUser.Product(ProductId(owner, index), true, true))
                     break
@@ -379,9 +380,10 @@ fn prune_product_storage(mut states: List<List<ProductState>>, mut declarations:
             let read_needs_value = declarations[owner].products[index].destructor.is_present()
             let both = StorageUser.Product(id, true, true)
             for field in state.fields.as_slice() {
-                match field.field_type {
-                    FieldType.ThinPointer(_, Pointee.Product(target)) =>
-                        add_storage_dependency(mut users, StorageGate.Thin(target), both, states, declarations),
+                if let present(pointer) = store.field_pointer_of(field.field_type),
+                    let Pointee.Product(target) = pointer.pointee {
+                    add_storage_dependency(mut users, StorageGate.Thin(target), both, states, declarations)
+                } else { match field.field_type {
                     FieldType.RegionProduct(target, _, PointerAccess.Read) =>
                         add_storage_dependency(mut users, StorageGate.Read(target), both, states, declarations),
                     FieldType.RegionProduct(target, _, PointerAccess.Mut) =>
@@ -418,7 +420,7 @@ fn prune_product_storage(mut states: List<List<ProductState>>, mut declarations:
                         }
                     },
                     _ => {}
-                }
+                } }
             }
         }
         for index in 0usize..declarations[owner].enumerations.len() {
@@ -478,7 +480,7 @@ internal fn layout_products(read sources: List<SourceModule>, mut declarations: 
                 let tuple = core.mem.replace(mut declarations[module_index].products[index].tuple_fields, none)
                 match take tuple {
                     present(fields) => take fields,
-                    none => try product_fields(sources, declarations, package_mounts, libraries, ProductId(module_index, index))
+                    none => try product_fields(store, sources, declarations, package_mounts, libraries, ProductId(module_index, index))
                 }
             }
             let header = read declarations[module_index].products[index]
@@ -520,7 +522,7 @@ internal fn layout_products(read sources: List<SourceModule>, mut declarations: 
     }
     work.reverse()
     try finish_product_layouts(sources, mut declarations, mounts, libraries, store, mut states, mut enum_entered, mut work)
-    prune_product_storage(mut states, mut declarations)
+    prune_product_storage(store, mut states, mut declarations)
     for owner in 0usize..states.len() {
         for index in 0usize..states[owner].len() {
             if states[owner][index].region_field.is_none() { continue }
@@ -603,7 +605,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                     }
                     for annotation in field_nodes.as_slice() {
                         if (try enum_borrow_payload(source.bytes.as_slice(), parsed, item, annotation)).is_present() { continue }
-                        match try product_field_type(sources, declarations, package_mounts, libraries,
+                        match try product_field_type(store, sources, declarations, package_mounts, libraries,
                             id.module_index, none, annotation, !item.copyable) {
                             FieldType.Product(target) | FieldType.Optional(mettle_types.CopyPayload.Product(target)) =>
                                 work.push(LayoutWork.StartProduct(target, annotation.span)),
@@ -781,7 +783,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                         FieldType.Enumeration(target) => declarations[target.module_index].enumerations[target.index].value_eligible &&
                             !declarations[id.module_index].products[id.index].destructor.is_present(),
                         FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) | FieldType.Text(SliceBacking.Static) | FieldType.Text(SliceBacking.Anonymous) | FieldType.Optional(_) | FieldType.Callable(_) | FieldType.ByteSlicePointer(_) | FieldType.Array(_) | FieldType.Store(_) => true,
-                        FieldType.ThinPointer(_, _) | FieldType.ErasedPointer(_, _) => true,
+                        FieldType.ErasedPointer(_, _) => true,
                         FieldType.Outcome(outcome) =>
                             effect_payload_value_eligible(outcome.ok, states, declarations) &&
                             effect_payload_value_eligible(outcome.err, states, declarations),

@@ -597,7 +597,9 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
                     success(DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Static)) => { parameters[index] = GenericType.StaticText },
                     success(DataType.Enumeration(e)) => { parameters[index] = GenericType.Enumeration(e) },
                     success(DataType.Optional(cp)) => { parameters[index] = GenericType.Optional(cp) },
-                    success(view) if store.pointer_of(view).is_present() => { let pt = store.pointer_of(view).or_panic(); parameters[index] = GenericType.Pointer(pt) },
+                    success(DataType.Store(tid)) => {
+                        if store.is_pointer(tid) { parameters[index] = GenericType.Store(tid) }
+                    },
                     _ => {}
                 }
             }
@@ -614,7 +616,7 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
                 success(DataType.Enumeration(e)) => GenericType.Enumeration(e),
                 success(DataType.Optional(payload)) => GenericType.Optional(payload),
                 success(DataType.Scalar(s)) => GenericType.Scalar(s),
-                success(view) if store.pointer_of(view).is_present() => { let pt = store.pointer_of(view).or_panic(); GenericType.Pointer(pt) },
+                success(DataType.Store(tid)) => if store.is_pointer(tid) { GenericType.Store(tid) } else { GenericType.Scalar(Scalar.Unit) },
                 success(DataType.ByteSlicePointer(acc)) => GenericType.ByteSlicePointer(acc),
                 _ => GenericType.Scalar(Scalar.Unit)
             }

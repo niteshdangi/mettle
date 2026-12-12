@@ -344,7 +344,8 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
             address = try builder.pop_value(at)
             continue
         }
-        if let FieldType.ThinPointer(_, Pointee.Product(p)) = field_ft, !(if let present(_) = checked[0usize].types.pointer_of(base_val) { true } else { false }) {
+        if let present(fpt) = checked[0usize].types.field_pointer_of(field_ft), let Pointee.Product(p) = fpt.pointee,
+            !(if let present(_) = checked[0usize].types.pointer_of(base_val) { true } else { false }) {
             let ptr_dt = try field_data_type(checked[0usize].types, field_ft, at)
             builder.emit_value(Operation.LoadField(owner, member, address.slot), ptr_dt, at)
             let loaded_ptr = try builder.pop_value(at)
@@ -963,8 +964,8 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                     base = try builder.pop_value(span)
                 } else if let present(list_id) = checked[0usize].types.product_or_place(base.value_type) {
                     let fields = read checked[list_id.module_index].products[list_id.index].fields
-                    if fields.len() == 4usize, let FieldType.ThinPointer(_, pt) = fields[0usize].field_type,
-                        let present(se) = SliceElement.from_pointee(pt) {
+                    if fields.len() == 4usize, let present(fpt) = checked[0usize].types.field_pointer_of(fields[0usize].field_type),
+                        let present(se) = SliceElement.from_pointee(fpt.pointee) {
                         let ptr_dt = try field_data_type(checked[0usize].types, fields[0usize].field_type, span)
                         let slice_ty = SliceBacking.Anonymous.view(se)
                         if checked[0usize].types.stored_type(base.value_type).is_present() {

@@ -224,7 +224,8 @@ pub parent fn lower_aggregate_work<region r>(mut builder: Builder<region r>, tas
             } } else { throw LoweringError.Inconsistent(at) }
             let fields = read checked[list_id.module_index].products[list_id.index].fields
             if fields.len() != 4usize { throw LoweringError.Inconsistent(at) }
-            let FieldType.ThinPointer(_, elem_pt) = fields[0usize].field_type else { throw LoweringError.Inconsistent(at) }
+            let present(fpt) = checked[0usize].types.field_pointer_of(fields[0usize].field_type) else { throw LoweringError.Inconsistent(at) }
+            let elem_pt = fpt.pointee
             let cp = match elem_pt {
                 Pointee.Scalar(scalar) => CopyPayload.Scalar(scalar),
                 Pointee.Product(product) =>
@@ -1096,9 +1097,10 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
     } } {
         let fields = read checked[p.module_index].products[p.index].fields
         if checked[p.module_index].products[p.index].name.as_slice() == b"List" && fields.len() == 4usize,
-            let FieldType.ThinPointer(_, elem_pt) = fields[0usize].field_type,
+            let present(fpt) = checked[0usize].types.field_pointer_of(fields[0usize].field_type),
             let FieldType.Scalar(Scalar.Usize) = fields[1usize].field_type,
             let FieldType.Scalar(Scalar.Usize) = fields[2usize].field_type {
+            let elem_pt = fpt.pointee
             var l_pl = try builder.read_value(left, at)
             if checked[0usize].types.stored_type(l_pl.value_type).is_none() {
                 try builder.address(l_pl, at)
@@ -1633,7 +1635,8 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
         var depth = 0usize
         while depth < 4usize {
             let cf = read checked[cur_p.module_index].products[cur_p.index].fields
-            if cf.len() == 4usize, let FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8)) = cf[0usize].field_type {
+            if cf.len() == 4usize, let present(fpt) = checked[0usize].types.field_pointer_of(cf[0usize].field_type),
+                let Pointee.Scalar(Scalar.U8) = fpt.pointee {
                 found_list = present(cur_p)
                 break
             }

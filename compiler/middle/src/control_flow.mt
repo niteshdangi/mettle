@@ -1125,17 +1125,21 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
         _ => none,
     } } {
         let iprod = read checked[iter_id.module_index].products[iter_id.index]
-        let is_list = iprod.fields.len() == 4usize && (if let FieldType.ThinPointer(_, _) = iprod.fields[0usize].field_type { true } else { false })
+        let is_list = iprod.fields.len() == 4usize && checked[0usize].types.field_pointer_of(iprod.fields[0usize].field_type).is_present()
         let is_map = !iprod.fields.is_empty() && (if let FieldType.Product(tbl_id) = iprod.fields[0usize].field_type,
             checked[tbl_id.module_index].products[tbl_id.index].fields.len() >= 3usize,
-            let FieldType.ThinPointer(_, Pointee.Product(_)) = checked[tbl_id.module_index].products[tbl_id.index].fields[0usize].field_type,
-            let FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8)) = checked[tbl_id.module_index].products[tbl_id.index].fields[1usize].field_type { true } else { false })
+            let present(tpt0) = checked[0usize].types.field_pointer_of(checked[tbl_id.module_index].products[tbl_id.index].fields[0usize].field_type),
+            let Pointee.Product(_) = tpt0.pointee,
+            let present(tpt1) = checked[0usize].types.field_pointer_of(checked[tbl_id.module_index].products[tbl_id.index].fields[1usize].field_type),
+            let Pointee.Scalar(Scalar.U8) = tpt1.pointee { true } else { false })
         let is_set = !iprod.fields.is_empty() && (if let FieldType.Product(inner_map_id) = iprod.fields[0usize].field_type,
             !checked[inner_map_id.module_index].products[inner_map_id.index].fields.is_empty(),
             let FieldType.Product(tbl_id) = checked[inner_map_id.module_index].products[inner_map_id.index].fields[0usize].field_type,
             checked[tbl_id.module_index].products[tbl_id.index].fields.len() >= 3usize,
-            let FieldType.ThinPointer(_, Pointee.Product(_)) = checked[tbl_id.module_index].products[tbl_id.index].fields[0usize].field_type,
-            let FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8)) = checked[tbl_id.module_index].products[tbl_id.index].fields[1usize].field_type { true } else { false })
+            let present(tpt0) = checked[0usize].types.field_pointer_of(checked[tbl_id.module_index].products[tbl_id.index].fields[0usize].field_type),
+            let Pointee.Product(_) = tpt0.pointee,
+            let present(tpt1) = checked[0usize].types.field_pointer_of(checked[tbl_id.module_index].products[tbl_id.index].fields[1usize].field_type),
+            let Pointee.Scalar(Scalar.U8) = tpt1.pointee { true } else { false })
         let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
         let has_witness = if let present(Binding.IteratorLoop(_, _)) = fact.binding { true } else { false }
         if has_witness || (!is_list && !is_map && !is_set) {
@@ -1234,7 +1238,8 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                     if let present((inner_f, slots_id, mid_opt)) = pair_opt {
                         let sfields = read checked[slots_id.module_index].products[slots_id.index].fields
                         if sfields.len() >= 3usize,
-                            let FieldType.ThinPointer(_, Pointee.Product(bkt_id)) = sfields[0usize].field_type {
+                            let present(spt0) = checked[0usize].types.field_pointer_of(sfields[0usize].field_type),
+                            let Pointee.Product(bkt_id) = spt0.pointee {
                             present((inner_f, slots_id, bkt_id, mid_opt, false))
                         } else if sfields.len() == 2usize,
                             let FieldType.Slice(Pointee.Product(mu_id), SliceBacking.Parameter(_)) = sfields[0usize].field_type {
@@ -1652,7 +1657,8 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
             DataType.Product(p) => present(p),
             _ => none,
         } }, checked[list_id.module_index].products[list_id.index].fields.len() == 4usize,
-            let FieldType.ThinPointer(_, elem_pt) = checked[list_id.module_index].products[list_id.index].fields[0usize].field_type {
+            let present(list_pt) = checked[0usize].types.field_pointer_of(checked[list_id.module_index].products[list_id.index].fields[0usize].field_type) {
+            let elem_pt = list_pt.pointee
             let place = if base.root.is_present() { try builder.read_value(base, at, false) } else { base }
             let ptr_dt = try field_data_type(checked[0usize].types, checked[list_id.module_index].products[list_id.index].fields[0usize].field_type, at)
             builder.emit_value(Operation.LoadField(list_id, 0usize, place.slot), ptr_dt, at)
@@ -1689,8 +1695,10 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
         } }, !checked[map_id.module_index].products[map_id.index].fields.is_empty(),
             let FieldType.Product(tbl_id) = checked[map_id.module_index].products[map_id.index].fields[0usize].field_type,
             checked[tbl_id.module_index].products[tbl_id.index].fields.len() >= 3usize,
-            let FieldType.ThinPointer(_, Pointee.Product(bkt_id)) = checked[tbl_id.module_index].products[tbl_id.index].fields[0usize].field_type,
-            let FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8)) = checked[tbl_id.module_index].products[tbl_id.index].fields[1usize].field_type {
+            let present(mpt0) = checked[0usize].types.field_pointer_of(checked[tbl_id.module_index].products[tbl_id.index].fields[0usize].field_type),
+            let Pointee.Product(bkt_id) = mpt0.pointee,
+            let present(mpt1) = checked[0usize].types.field_pointer_of(checked[tbl_id.module_index].products[tbl_id.index].fields[1usize].field_type),
+            let Pointee.Scalar(Scalar.U8) = mpt1.pointee {
             let place = if base.root.is_present() { try builder.read_value(base, at, false) } else { base }
             builder.emit_value(Operation.ProjectStorage(map_id, 0usize, place.slot), checked[0usize].types.place(Pointee.Product(tbl_id), PointerAccess.Read), at)
             let tbl_place = try builder.pop_value(at)
@@ -1714,8 +1722,10 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
             !checked[inner_map_id.module_index].products[inner_map_id.index].fields.is_empty(),
             let FieldType.Product(tbl_id) = checked[inner_map_id.module_index].products[inner_map_id.index].fields[0usize].field_type,
             checked[tbl_id.module_index].products[tbl_id.index].fields.len() >= 3usize,
-            let FieldType.ThinPointer(_, Pointee.Product(bkt_id)) = checked[tbl_id.module_index].products[tbl_id.index].fields[0usize].field_type,
-            let FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8)) = checked[tbl_id.module_index].products[tbl_id.index].fields[1usize].field_type {
+            let present(spt0) = checked[0usize].types.field_pointer_of(checked[tbl_id.module_index].products[tbl_id.index].fields[0usize].field_type),
+            let Pointee.Product(bkt_id) = spt0.pointee,
+            let present(spt1) = checked[0usize].types.field_pointer_of(checked[tbl_id.module_index].products[tbl_id.index].fields[1usize].field_type),
+            let Pointee.Scalar(Scalar.U8) = spt1.pointee {
             let place = if base.root.is_present() { try builder.read_value(base, at, false) } else { base }
             builder.emit_value(Operation.ProjectStorage(set_id, 0usize, place.slot), checked[0usize].types.place(Pointee.Product(inner_map_id), PointerAccess.Read), at)
             let map_place = try builder.pop_value(at)

@@ -135,7 +135,6 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                         TypeIdentity.Named(Pointee.Product(p)) => present(ValueType.Product(p)),
                         TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
                         TypeIdentity.Optional(p) => present(ValueType.Optional(try copy_payload_from_pointee(p, item.span))),
-                        TypeIdentity.Pointer(acc, p) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, p))),
                         TypeIdentity.Text => present(ValueType.Text(SliceBacking.Static)),
                         TypeIdentity.Store(tid) => present(store_value_type(context, tid)),
                         _ => none
@@ -352,7 +351,6 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             present(ValueType.MutReceiverResult(product)) => present((product, true)),
             present(ValueType.RegionProduct(product, _)) => present((product, true)),
             present(ValueType.ReadByteProduct(product)) => present((product, false)),
-            present(ValueType.Pointer(thin)) => if !is_ptr_builtin, let Pointee.Product(product) = thin.pointee { present((product, true)) } else { none },
             present(ValueType.Store(tid)) => {
                 let (inner, _, _) = store_unwrap_view(context, tid)
                 if let present(product) = store_product_id(context, inner) { present((product, true)) }
@@ -463,7 +461,7 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
         for index in 0u32..count {
             let operand = child(parsed, arguments, index)
             let span = node(parsed, operand).span
-            let expected = if exchange && index < 2u32 { ValueType.Pointer(pointer) } else { ValueType.AtomicOrdering }
+            let expected = if exchange && index < 2u32 { ValueType.Store(context.types.store.thin_pointer_id(pointer)) } else { ValueType.AtomicOrdering }
             let actual = try expression(context, mut body, operand, reachable && completes, false, false, present(expected))
             try require_type(context.types.store, mut body, actual, expected, span)
             if (!exchange || index == 3u32), let present(fact) = checked_fact(body, ungroup(parsed, operand)),
@@ -475,9 +473,9 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
         }
         let result = if completes {
             if exchange {
-                let payload = EffectPayload.Pointer(pointer)
+                let payload = context.types.store.effect_thin_pointer(pointer)
                 present(ValueType.Outcome(OutcomeType(payload, payload)))
-            } else { present(ValueType.Pointer(pointer)) }
+            } else { present(ValueType.Store(context.types.store.thin_pointer_id(pointer))) }
         } else { none }
         let operand = ungroup(parsed, receiver_id)
         let binding = if exchange { Binding.AtomicCompareExchange(operand) } else { Binding.AtomicLoad(operand) }
@@ -1131,7 +1129,6 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 } else { none }
                 match w_val {
                     present(ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.RegionProduct(p, _)) => present(p),
-                    present(ValueType.Pointer(pt)) => if let Pointee.Product(p) = pt.pointee { present(p) } else { none },
                     present(ValueType.Store(tid)) => {
                         let (inner, _, _) = store_unwrap_view(context, tid)
                         if let present(p) = store_product_id(context, inner) { present(p) }
@@ -1287,7 +1284,6 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                     } else { none },
                 TypeIdentity.Optional(p) =>
                     present(ValueType.Optional(try copy_payload_from_pointee(p, callee.span))),
-                TypeIdentity.Pointer(acc, p) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, p))),
                 TypeIdentity.Store(tid) =>
                     if spelling != b"get" || context.types.store.is_copy(tid) {
                         present(store_value_type(context, tid))
@@ -1335,7 +1331,6 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                         TypeIdentity.Named(pt) => present(GenericArgument.Named(pt)),
                         TypeIdentity.Optional(pt) => present(GenericArgument.Optional(pt)),
                         TypeIdentity.Slice(pt) => present(GenericArgument.Slice(pt)),
-                        TypeIdentity.Pointer(acc, pt) => present(GenericArgument.Pointer(acc, pt)),
                         TypeIdentity.Text => present(GenericArgument.Text),
                         TypeIdentity.Store(tid) => present(store_generic_arg(context, tid)),
                         _ => none
@@ -1817,7 +1812,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                 else if let present(e) = store_enum_id(context, elem_tid) { Pointee.Enumeration(e) }
                 else { Pointee.Store(elem_tid) }
             } else { throw unsupported(callee.span) }
-            let res = present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt)))
+            let res = present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(acc, pt))))
             body.record(id, Fact(res, present(Binding.Ext(18u8, 2u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
@@ -2264,14 +2259,14 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         }
         if (ptr_sp == b"read" || ptr_sp == b"read_volatile") && arguments.children.begin == arguments.children.end {
             try require_call_safety(true, body.unsafe_context, callee.span)
-            let res = present(ValueType.Pointer(inner_pt))
+            let res = present(ValueType.Store(context.types.store.thin_pointer_id(inner_pt)))
             let read_flag: u8 = if ptr_sp == b"read_volatile" { 1u8 } else { 0u8 }
             body.record(id, Fact(res, present(Binding.Ext(5u8, read_flag, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
         if ptr_sp == b"write" && arguments.children.end - arguments.children.begin == 1u32 {
             try require_call_safety(true, body.unsafe_context, callee.span)
-            let exp_val = try pointer_pointee(ValueType.DoublePointer(dp_acc, inner_pt), true, receiver_node.span)
+            let exp_val = try pointer_pointee(context.types.store, ValueType.DoublePointer(dp_acc, inner_pt), true, receiver_node.span)
             let v_id = child(parsed, arguments, 0u32)
             let vv = try expression(context, mut body, v_id, reachable, false, false, present(exp_val), false, false, true)
             try require_pointer_value_type(context.types.store, mut body, vv, exp_val, node(parsed, v_id).span)
@@ -2281,7 +2276,6 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         }
     }
     let raw_ptr_opt: mettle_types.ThinPointer? = match input {
-        present(ValueType.Pointer(pt)) => present(pt),
         present(ValueType.Store(tid)) => {
             if let present((elem_tid, true, is_mut)) = store_deref_info(context, tid) {
                 let acc = if is_mut { PointerAccess.Mut } else { PointerAccess.Read }
@@ -2314,7 +2308,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         }
         if ptr_sp == b"write_volatile" && arguments.children.end - arguments.children.begin == 1u32 {
             try require_call_safety(true, body.unsafe_context, callee.span)
-            let expected = try pointer_pointee(ValueType.Pointer(pt), true, receiver_node.span)
+            let expected = try pointer_pointee(context.types.store, input.or_panic(), true, receiver_node.span)
             let val_id = child(parsed, arguments, 0u32)
             let actual = try expression(context, mut body, val_id, reachable, false, false, present(expected), false, false, true)
             try require_pointer_value_type(context.types.store, mut body, actual, expected, node(parsed, val_id).span)
@@ -2353,7 +2347,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         }
         if (ptr_sp == b"cast_const" || ptr_sp == b"cast_mut") && arguments.children.begin == arguments.children.end {
             let acc = if ptr_sp == b"cast_const" { PointerAccess.Read } else { PointerAccess.Mut }
-            let res = present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt.pointee)))
+            let res = present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(acc, pt.pointee))))
             body.record(id, Fact(res, present(Binding.Ext(3u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
@@ -2382,7 +2376,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         }
         if ptr_sp == b"read_volatile" && arguments.children.begin == arguments.children.end {
             try require_call_safety(true, body.unsafe_context, callee.span)
-            let _ = try pointer_pointee(ValueType.Pointer(pt), false, receiver_node.span)
+            let _ = try pointer_pointee(context.types.store, input.or_panic(), false, receiver_node.span)
             let res = present(match pt.pointee {
                 Pointee.Scalar(s) => ValueType.Concrete(s),
                 Pointee.Product(p) => ValueType.Product(p),
@@ -2395,7 +2389,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         }
         if ptr_sp == b"replace" && arguments.children.end - arguments.children.begin == 1u32 {
             try require_call_safety(true, body.unsafe_context, callee.span)
-            let exp_val = try pointer_pointee(ValueType.Pointer(pt), true, receiver_node.span)
+            let exp_val = try pointer_pointee(context.types.store, input.or_panic(), true, receiver_node.span)
             let v_id = child(parsed, arguments, 0u32)
             let vv = try expression(context, mut body, v_id, reachable, false, false, present(exp_val), false, false, true)
             try require_pointer_value_type(context.types.store, mut body, vv, exp_val, node(parsed, v_id).span)
@@ -2405,14 +2399,14 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         }
         if ptr_sp == b"drop_in_place" && arguments.children.begin == arguments.children.end {
             try require_call_safety(true, body.unsafe_context, callee.span)
-            let _ = try pointer_pointee(ValueType.Pointer(pt), true, receiver_node.span)
+            let _ = try pointer_pointee(context.types.store, input.or_panic(), true, receiver_node.span)
             let res = present(ValueType.Concrete(Scalar.Unit))
             body.record(id, Fact(res, present(Binding.Ext(19u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
         if ptr_sp == b"write_bytes" && arguments.children.end - arguments.children.begin == 2u32 {
             try require_call_safety(true, body.unsafe_context, callee.span)
-            let _ = try pointer_pointee(ValueType.Pointer(pt), true, receiver_node.span)
+            let _ = try pointer_pointee(context.types.store, input.or_panic(), true, receiver_node.span)
             let v_id = child(parsed, arguments, 0u32)
             let c_id = child(parsed, arguments, 1u32)
             let vv = try expression(context, mut body, v_id, reachable, false, false, present(ValueType.Concrete(Scalar.U8)))
@@ -2425,7 +2419,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         }
         if (ptr_sp == b"copy_to" || ptr_sp == b"copy_to_nonoverlapping") && arguments.children.end - arguments.children.begin == 2u32 {
             try require_call_safety(true, body.unsafe_context, callee.span)
-            let src_elem = try pointer_pointee(ValueType.Pointer(pt), false, receiver_node.span)
+            let src_elem = try pointer_pointee(context.types.store, input.or_panic(), false, receiver_node.span)
             let d_id = child(parsed, arguments, 0u32)
             let c_id = child(parsed, arguments, 1u32)
             let dv = try expression(context, mut body, d_id, reachable, false, false, none, false, false, true)
@@ -2434,7 +2428,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                     let present((el_tid, true, is_mut)) = store_deref_info(context, dtid) {
                     if !is_mut { throw CheckError(CheckPhase.Type, node(parsed, d_id).span, "invalid primitive operation or operand types") }
                     store_value_type(context, el_tid)
-                } else { try pointer_pointee(da, true, node(parsed, d_id).span) }
+                } else { try pointer_pointee(context.types.store, da, true, node(parsed, d_id).span) }
                 try require_value_type(context, mut body, present(src_elem), dst_elem, node(parsed, d_id).span)
             }
             let cv = try expression(context, mut body, c_id, reachable && dv.is_present(), false, false, present(ValueType.Concrete(Scalar.Usize)))
@@ -2446,15 +2440,16 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         }
         if ptr_sp == b"swap" && arguments.children.end - arguments.children.begin == 1u32 {
             try require_call_safety(true, body.unsafe_context, callee.span)
-            let a_elem = try pointer_pointee(ValueType.Pointer(pt), true, receiver_node.span)
+            let present(input_val) = input else { return ReceiverCall.Checked(none) }
+            let a_elem = try pointer_pointee(context.types.store, input_val, true, receiver_node.span)
             let b_id = child(parsed, arguments, 0u32)
-            let bv = try expression(context, mut body, b_id, reachable, false, false, input, false, false, true)
+            let bv = try expression(context, mut body, b_id, reachable, false, false, present(input_val), false, false, true)
             if let present(ba) = bv {
                 let b_elem = if let ValueType.Store(btid) = ba,
                     let present((el_tid, true, is_mut)) = store_deref_info(context, btid) {
                     if !is_mut { throw CheckError(CheckPhase.Type, node(parsed, b_id).span, "invalid primitive operation or operand types") }
                     store_value_type(context, el_tid)
-                } else { try pointer_pointee(ba, true, node(parsed, b_id).span) }
+                } else { try pointer_pointee(context.types.store, ba, true, node(parsed, b_id).span) }
                 try require_value_type(context, mut body, present(b_elem), a_elem, node(parsed, b_id).span)
             }
             let res = if bv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }

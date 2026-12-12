@@ -247,7 +247,9 @@ fn owner_unsize<region r>(read context: Context<region r>, source: ProductId, ta
     if from_fields.is_empty() || from_fields.len() != to_fields.len() { return none }
     let TypeIdentity.ErasedView(shape) = to.arguments[0usize] else { return none }
     let TypeIdentity.Named(payload) = from.arguments[0usize] else { return none }
-    let FieldType.ThinPointer(PointerAccess.Mut, pointee) = from_fields[0usize].field_type else { return none }
+    let present(pointee_ptr) = context.types.store.field_pointer_of(from_fields[0usize].field_type) else { return none }
+    let PointerAccess.Mut = pointee_ptr.access else { return none }
+    let pointee = pointee_ptr.pointee
     let FieldType.ErasedPointer(PointerAccess.Mut, field_shape) = to_fields[0usize].field_type else { return none }
     if field_shape != shape || pointee.identity_key() != payload.identity_key() { return none }
     for index in 1usize..from.arguments.len() {

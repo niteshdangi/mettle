@@ -383,7 +383,6 @@ fn same_generic_type(lhs: GenericType, rhs: GenericType): bool {
         (GenericType.Scalar(left), GenericType.Scalar(right)) => left.is(right),
         (GenericType.Parameter(left), GenericType.Parameter(right)) => left == right,
         (GenericType.ReadParameter(left), GenericType.ReadParameter(right)) => left == right,
-        (GenericType.Pointer(left), GenericType.Pointer(right)) => left.is(right),
         (GenericType.ByteSlicePointer(left), GenericType.ByteSlicePointer(right)) => left as u32 == right as u32,
         (GenericType.PointerParameter(a, left), GenericType.PointerParameter(b, right)) =>
             a as u32 == b as u32 && left == right,
@@ -448,18 +447,23 @@ internal fn dependent_constructor_field<region r>(read context: Context<region r
         return GenericType.PointerParameter(try thin_pointer_access(bytes, definition.syntax, annotation), slot)
     }
     let mounts = read context.package_mounts[context.sources[origin.module_index].package_index]
-    match try product_field_type(context.sources, context.declarations, mounts, context.libraries, origin.module_index, none, annotation) {
+    let field_ty = try product_field_type(context.types.store, context.sources, context.declarations, mounts, context.libraries, origin.module_index, none, annotation)
+    match field_ty {
         FieldType.Scalar(scalar) => GenericType.Scalar(scalar),
         FieldType.Product(product) => {
             if !context.layouts[product.module_index][product.index].value_eligible { throw unsupported(annotation.span) }
             GenericType.Product(product)
         },
-        FieldType.ThinPointer(access, Pointee.Scalar(scalar)) =>
-            GenericType.Pointer(mettle_types.ThinPointer(access, Pointee.Scalar(scalar))),
-        FieldType.ThinPointer(access, Pointee.Product(product)) => {
-            let target = Pointee.Product(product)
-            if !thin_pointee(target, context.layouts) { throw unsupported(annotation.span) }
-            GenericType.Pointer(mettle_types.ThinPointer(access, target))
+        FieldType.Store(tid) => {
+            let present(ptr) = context.types.store.field_pointer_of(field_ty) else { throw unsupported(annotation.span) }
+            match ptr.pointee {
+                Pointee.Scalar(_) => GenericType.Store(tid),
+                Pointee.Product(_) => {
+                    if !thin_pointee(ptr.pointee, context.layouts) { throw unsupported(annotation.span) }
+                    GenericType.Store(tid)
+                },
+                _ => { throw unsupported(annotation.span) }
+            }
         },
         _ => { throw unsupported(annotation.span) }
     }
@@ -1314,7 +1318,7 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
         }
         let pt = try product_pointee(context.sources, context.declarations, context.mounts,
             context.libraries, context.owner.module_index, none, ty)
-        return GenericType.Pointer(mettle_types.ThinPointer(acc, pt))
+        return GenericType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(acc, pt)))
     }
     if macro_reference_scope(source, callee.span.begin).is_present() {
         throw unsupported(callee.span)
@@ -1879,7 +1883,7 @@ fn generic_optional_method<region r>(read context: Context<region r>, mut moved:
 }
 
 fn concrete_generic_type_data(read store: mettle_types.TypeStore, value: DataType): GenericType? {
-    if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { present(GenericType.MutProduct(id)) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { present(GenericType.ReadProduct(id)) } else if let present((id, place_access)) = store.enumeration_place(value), let PointerAccess.Read = place_access { present(GenericType.Enumeration(id)) } else if let present(pt) = store.pointer_of(value) { present(GenericType.Pointer(pt)) } else { match value {
+    if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { present(GenericType.MutProduct(id)) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { present(GenericType.ReadProduct(id)) } else if let present((id, place_access)) = store.enumeration_place(value), let PointerAccess.Read = place_access { present(GenericType.Enumeration(id)) } else { match value {
         DataType.Scalar(scalar) => present(GenericType.Scalar(scalar)),
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => present(GenericType.Bytes),
         DataType.Text(_) => present(GenericType.StaticText),
@@ -2768,7 +2772,7 @@ fn remap_generic_type<region r>(read context: Context<region r>, mut moved: Gene
             GenericType.Enumeration(e) => GenericType.ReadSlice(SliceElement.Enumeration(e)),
             _ => { throw unsupported(span) }
         },
-        GenericType.Scalar(_) | GenericType.Product(_) | GenericType.Enumeration(_) | GenericType.Pointer(_) | GenericType.StaticText | GenericType.Bytes => value,
+        GenericType.Scalar(_) | GenericType.Product(_) | GenericType.Enumeration(_) | GenericType.Store(_) | GenericType.StaticText | GenericType.Bytes => value,
         GenericType.TupleResult(_) => { throw unsupported(span) },
         _ => {
             if !unchanged { throw unsupported(span) }
@@ -2859,7 +2863,6 @@ internal fn generic_payload(payload: EffectPayload, span: Span): GenericType thr
             mettle_types.CopyPayload.Store(id) => GenericType.Store(id),
             _ => { throw unsupported(span) }
         },
-        EffectPayload.Pointer(pointer) => GenericType.Pointer(pointer),
         EffectPayload.BorrowedBytes => GenericType.Bytes,
         EffectPayload.Optional(payload) => GenericType.Optional(payload),
         _ => { throw unsupported(span) }
@@ -3098,7 +3101,7 @@ fn bind_generic_pattern<region r>(read context: Context<region r>, mut moved: Ge
             TupleComponent.Pointee(Pointee.Scalar(scalar)) => GenericType.Scalar(scalar),
             TupleComponent.Pointee(Pointee.Product(product)) => GenericType.Product(product),
             TupleComponent.Pointee(Pointee.Enumeration(id)) => GenericType.Enumeration(id),
-            TupleComponent.Outcome(_) | TupleComponent.Optional(_) | TupleComponent.Pointee(_) | TupleComponent.Pointer(_, _) | TupleComponent.StaticText | TupleComponent.BorrowedText | TupleComponent.StaticBytes | TupleComponent.MutBytes => { throw unsupported(leaf.span) }
+            TupleComponent.Outcome(_) | TupleComponent.Optional(_) | TupleComponent.Pointee(_) | TupleComponent.StaticText | TupleComponent.BorrowedText | TupleComponent.StaticBytes | TupleComponent.MutBytes => { throw unsupported(leaf.span) }
         }
         moved.bind(try name(context.source.bytes.as_slice(), parsed, leaf), ty)
     }

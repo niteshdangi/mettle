@@ -246,7 +246,7 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                         body.record(id, Fact(none, none, none))
                         return none
                     }
-                    let result = present(ValueType.Pointer(mettle_types.ThinPointer(access, pointee)))
+                    let result = present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(access, pointee))))
                     body.record(id, Fact(result, present(Binding.Ext(18u8, if is_mut { 1u8 } else { 0u8 }, inner, NodeId(0u32), NodeId(0u32))), none))
                     return result
                 }
@@ -255,9 +255,9 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                     body.record(id, Fact(none, none, none))
                     return none
                 }
-                let result = present(ValueType.Pointer(mettle_types.ThinPointer(access, pointee)))
+                let result = present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(access, pointee))))
                 match actual {
-                    ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.RawBytePointer(_, _) => {
+                    ValueType.DoublePointer(_, _) | ValueType.RawBytePointer(_, _) => {
                         body.record(id, Fact(result, present(Binding.Ext(3u8, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
                         return result
                     },
@@ -476,21 +476,31 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
             }
             // `read *p` as a scalar view result: the pointer itself is the place (no load).
             if let present(ValueType.ScalarView(wanted, false)) = expected_value,
-                let present(ValueType.Pointer(pt)) = value, let Pointee.Scalar(pointee) = pt.pointee, pointee.is(wanted) {
+                let present(ValueType.Store(tid)) = value,
+                let present(pt) = context.types.store.thin_pointer_parts(tid),
+                pt.is_scalar_pointee(wanted) {
                 let bind = present(Binding.Ext(26u8, 2u8, operand, NodeId(0u32), NodeId(0u32)))
                 body.record(input, Fact(expected_value, bind, none))
                 body.record(id, Fact(expected_value, bind, none))
                 return expected_value
             }
-            if let present(ValueType.Pointer(pt)) = value {
-                let res = if let present(ValueType.Pointer(_) | ValueType.ByteSlicePointer(_)) = expected_value,
-                    let Pointee.Scalar(Scalar.U8) = pt.pointee {
+            if let present(ValueType.Store(tid)) = value, let present(pt) = context.types.store.thin_pointer_parts(tid) {
+                let expected_is_raw_ptr = match expected_value {
+                    present(ValueType.ByteSlicePointer(_)) => true,
+                    present(ValueType.Store(etid)) => context.types.store.is_pointer(etid),
+                    _ => false
+                }
+                let res = if expected_is_raw_ptr && pt.is_scalar_pointee(Scalar.U8) {
                     expected_value
                 } else {
                     present(match pt.pointee {
                         Pointee.Scalar(s) => ValueType.Concrete(s),
                         Pointee.Product(p) => ValueType.ReadProduct(p),
                         Pointee.Enumeration(e) => ValueType.Enumeration(e),
+                        Pointee.Store(ptid) => {
+                            if let present(p) = store_product_id(context, ptid) { ValueType.ReadProduct(p) }
+                            else { store_value_type(context, ptid) }
+                        },
                         other => ValueType.from_data(context.types.store, other.value_type())
                     })
                 }
@@ -595,8 +605,10 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
                 throw CheckError(CheckPhase.Unsafe, u_op, "operation requires an unsafe block or unsafe function")
             }
             if let present(ValueType.ScalarView(wanted, true)) = expected_value,
-                let present(ValueType.Pointer(pt)) = pv, let PointerAccess.Mut = pt.access,
-                let Pointee.Scalar(pointee) = pt.pointee, pointee.is(wanted) {
+                let present(ValueType.Store(tid)) = pv,
+                let present(pt) = context.types.store.thin_pointer_parts(tid),
+                let PointerAccess.Mut = pt.access,
+                pt.is_scalar_pointee(wanted) {
                 let bind = present(Binding.Ext(26u8, 2u8, ptr_id, NodeId(0u32), NodeId(0u32)))
                 body.record(inner_id, Fact(expected_value, bind, none))
                 body.record(id, Fact(expected_value, bind, none))
@@ -608,7 +620,9 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
                 body.record(id, Fact(res, none, none))
                 return res
             }
-            if let present(ValueType.Pointer(pt)) = pv, let Pointee.Product(p) = pt.pointee {
+            if let present(ValueType.Store(tid)) = pv,
+                let present(pt) = context.types.store.thin_pointer_parts(tid),
+                let Pointee.Product(p) = pt.pointee {
                 let res = present(ValueType.Product(p))
                 let bind = present(Binding.Ext(26u8, 1u8, ptr_id, NodeId(0u32), NodeId(0u32)))
                 body.record(inner_id, Fact(res, bind, none))
@@ -724,19 +738,7 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
                         if !body.unsafe_context {
                             throw CheckError(CheckPhase.Unsafe, operator, "operation requires an unsafe block or unsafe function")
                         }
-                        (present(ValueType.Pointer(inner)), present(Binding.Ext(5u8, 0u8, operand, NodeId(0u32), NodeId(0u32))))
-                    },
-                    present(ValueType.Pointer(thin)) => {
-                        if !body.unsafe_context {
-                            throw CheckError(CheckPhase.Unsafe, operator, "operation requires an unsafe block or unsafe function")
-                        }
-                        (present(match thin.pointee {
-                            Pointee.Scalar(s) => ValueType.Concrete(s),
-                            Pointee.Product(p) => ValueType.Product(p),
-                            Pointee.Enumeration(e) => ValueType.Enumeration(e),
-                            Pointee.Store(tid) => store_value_type(context, tid),
-                            other => ValueType.from_data(context.types.store, other.value_type())
-                        }), present(Binding.Ext(if let Pointee.Product(_) = thin.pointee { 26u8 } else { 5u8 }, 0u8, operand, NodeId(0u32), NodeId(0u32))))
+                        (present(ValueType.Store(context.types.store.thin_pointer_id(inner))), present(Binding.Ext(5u8, 0u8, operand, NodeId(0u32), NodeId(0u32))))
                     },
                     present(ValueType.ByteSlicePointer(PointerAccess.Mut)) => {
                         if !body.unsafe_context {
@@ -755,7 +757,20 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
                     },
                     present(ValueType.ReadProduct(p)) => (present(ValueType.Product(p)), none),
                     present(ValueType.Store(tid)) => {
-                        if let present((pointee, is_raw, _)) = store_deref_info(context, tid) {
+                        if let present(thin) = context.types.store.thin_pointer_parts(tid) {
+                            if !body.unsafe_context {
+                                throw CheckError(CheckPhase.Unsafe, operator, "operation requires an unsafe block or unsafe function")
+                            }
+                            let deref_vt = match thin.pointee {
+                                Pointee.Scalar(s) => ValueType.Concrete(s),
+                                Pointee.Product(p) => ValueType.Product(p),
+                                Pointee.Enumeration(e) => ValueType.Enumeration(e),
+                                Pointee.Store(ptid) => store_value_type(context, ptid),
+                                other => ValueType.from_data(context.types.store, other.value_type())
+                            }
+                            let bind = present(Binding.Ext(if let ValueType.Product(_) = deref_vt { 26u8 } else { 5u8 }, 0u8, operand, NodeId(0u32), NodeId(0u32)))
+                            (present(deref_vt), bind)
+                        } else if let present((pointee, is_raw, _)) = store_deref_info(context, tid) {
                             if is_raw && !body.unsafe_context {
                                 throw CheckError(CheckPhase.Unsafe, operator, "operation requires an unsafe block or unsafe function")
                             }
@@ -880,10 +895,17 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                 let prod_opt = match value {
                     ValueType.Product(p) => present(p),
                     ValueType.ReadProduct(p) => present(p),
-                    ValueType.Pointer(thin) => if let Pointee.Product(p) = thin.pointee { present(p) } else { none },
                     ValueType.Store(tid) => {
-                        let (inner, _, _) = store_unwrap_view(context, tid)
-                        store_product_id(context, inner)
+                        if let present(thin) = context.types.store.thin_pointer_parts(tid) {
+                            match thin.pointee {
+                                Pointee.Product(p) => present(p),
+                                Pointee.Store(ptid) => store_product_id(context, ptid),
+                                _ => none
+                            }
+                        } else {
+                            let (inner, _, _) = store_unwrap_view(context, tid)
+                            store_product_id(context, inner)
+                        }
                     },
                     _ => none
                 }
@@ -901,7 +923,6 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                             TypeIdentity.Named(Pointee.Enumeration(e)) => ValueType.Enumeration(e),
                             TypeIdentity.Named(other) => ValueType.from_data(context.types.store, other.value_type()),
                             TypeIdentity.Optional(p) => ValueType.Optional(try copy_payload_from_pointee(p, item.span)),
-                            TypeIdentity.Pointer(acc, p) => ValueType.Pointer(mettle_types.ThinPointer(acc, p)),
                             TypeIdentity.Text => ValueType.Text(SliceBacking.Static),
                             TypeIdentity.Slice(pt) => {
                                 let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(item.span) }
@@ -921,7 +942,6 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                             TypeIdentity.Named(Pointee.Scalar(s)) => present(ValueType.Concrete(s)),
                             TypeIdentity.Named(Pointee.Product(p)) => present(ValueType.Product(p)),
                             TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
-                            TypeIdentity.Pointer(acc, p) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, p))),
                             TypeIdentity.Text => present(ValueType.Text(SliceBacking.Static)),
                             TypeIdentity.Store(id) => present(ValueType.Store(id)),
                             _ => none
@@ -935,7 +955,6 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                             TypeIdentity.Named(Pointee.Enumeration(e)) => ValueType.Enumeration(e),
                             TypeIdentity.Named(other) => ValueType.from_data(context.types.store, other.value_type()),
                             TypeIdentity.Optional(p) => ValueType.Optional(try copy_payload_from_pointee(p, item.span)),
-                            TypeIdentity.Pointer(acc, p) => ValueType.Pointer(mettle_types.ThinPointer(acc, p)),
                             TypeIdentity.Text => ValueType.Text(SliceBacking.Static),
                             TypeIdentity.Slice(pt) => {
                                 let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(item.span) }
@@ -1105,6 +1124,35 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                     }
                 }
                 if let ValueType.Store(tid) = actual {
+                    if let present(thin) = context.types.store.thin_pointer_parts(tid) {
+                        match thin.pointee {
+                            Pointee.Product(product) => {
+                                let (field_index, fval) = try product_field(context, product, item)
+                                try require_borrow_field(fval, item.span)
+                                let result = present(fval)
+                                body.record(id, Fact(result, present(Binding.Project(product, field_index)), none))
+                                return result
+                            },
+                            Pointee.Store(ptid) => {
+                                if let present(product) = store_product_id(context, ptid) {
+                                    let (field_index, fval) = try product_field(context, product, item)
+                                    try require_borrow_field(fval, item.span)
+                                    let result = present(fval)
+                                    body.record(id, Fact(result, present(Binding.Project(product, field_index)), none))
+                                    return result
+                                }
+                                let member_node = node(parsed, child(parsed, item, 1u32))
+                                let member_bytes = read bytes[member_node.span.begin as usize..member_node.span.end as usize]
+                                let present((_, field_tid, _)) = store_field_info(context, ptid, member_bytes) else {
+                                    throw CheckError(CheckPhase.Name, member_node.span, "unknown field")
+                                }
+                                let result = present(store_value_type(context, field_tid))
+                                body.record(id, Fact(result, none, none))
+                                return result
+                            },
+                            _ => throw unsupported(item.span)
+                        }
+                    }
                     let (inner, was_view, _) = store_unwrap_view(context, tid)
                     if let present(product) = store_product_id(context, inner) {
                         let (field_index, fval) = try product_field(context, product, item)
@@ -1128,24 +1176,6 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                     ValueType.MutReceiverResult(product) => (product, false),
                     ValueType.ReadProduct(product) => (product, true),
                     ValueType.ReadByteProduct(product) => (product, false),
-                    ValueType.Pointer(thin) => {
-                        match thin.pointee {
-                            Pointee.Product(product) => (product, true),
-                            Pointee.Store(tid) => {
-                                if let present(product) = store_product_id(context, tid) { (product, true) } else {
-                                    let member_node = node(parsed, child(parsed, item, 1u32))
-                                    let member_bytes = read bytes[member_node.span.begin as usize..member_node.span.end as usize]
-                                    let present((_, field_tid, _)) = store_field_info(context, tid, member_bytes) else {
-                                        throw CheckError(CheckPhase.Name, member_node.span, "unknown field")
-                                    }
-                                    let result = present(store_value_type(context, field_tid))
-                                    body.record(id, Fact(result, none, none))
-                                    return result
-                                }
-                            },
-                            _ => throw unsupported(item.span)
-                        }
-                    },
                     ValueType.VaList => {
                         throw CheckError(CheckPhase.Name, node(parsed, child(parsed, item, 1u32)).span, "unknown field")
                     },
@@ -1415,8 +1445,9 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             }
             binding = present(Binding.FunctionAddress(target))
             present(ValueType.Callable(contract))
-        } else if !body.required_constant, let present(ValueType.Pointer(pt)) = expected_value,
-            let PointerAccess.Read = pt.access, let Pointee.Scalar(Scalar.U8) = pt.pointee,
+        } else if !body.required_constant, let present(ValueType.Store(tid)) = expected_value,
+            let present(pt) = context.types.store.thin_pointer_parts(tid),
+            let PointerAccess.Read = pt.access, pt.is_scalar_pointee(Scalar.U8),
             context.declarations[scope].names.contains_key(identifier) {
             let declaration = try function_target(context, scope, identifier, item.span)
             let present(index) = context.declarations[declaration.module_index].definition_ids[declaration.index] else {

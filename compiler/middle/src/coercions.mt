@@ -181,7 +181,8 @@ fn optional_to_byte_slice_pointer<region r>(mut builder: Builder<region r>, read
         } else if !is_pl {
             let pfields = read checked[p.module_index].products[p.index].fields
             if pfields.len() == 2usize,
-                let FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8)) = pfields[0usize].field_type,
+                let present(fp0) = checked[0usize].types.field_pointer_of(pfields[0usize].field_type),
+                let Pointee.Scalar(Scalar.U8) = fp0.pointee,
                 let FieldType.Scalar(Scalar.Usize) = pfields[1usize].field_type {
                 let ptr_dt = try field_data_type(checked[0usize].types, pfields[0usize].field_type, span)
                 builder.emit_value(Operation.Project(p, 0usize, inner.slot), ptr_dt, span)
@@ -624,7 +625,8 @@ pub parent fn coerce_call_arg<region r>(mut builder: Builder<region r>, read che
         if let present((src_p, is_pl)) = src_info, !src_p.is(target_p) {
             let sfields = read checked[src_p.module_index].products[src_p.index].fields
             for fi in 0usize..sfields.len() {
-                if let FieldType.ThinPointer(_, Pointee.Product(fp)) = sfields[fi].field_type, fp.is(target_p) {
+                if let present(fpt) = checked[0usize].types.field_pointer_of(sfields[fi].field_type),
+                    let Pointee.Product(fp) = fpt.pointee, fp.is(target_p) {
                     let cur_v = if value.root.is_present() { try builder.read_value(value, span, false) } else { value }
                     let ptr_dt = try field_data_type(checked[0usize].types, sfields[fi].field_type, span)
                     if is_pl || value.root.is_present() {
@@ -807,7 +809,7 @@ pub parent fn coerce_value_to<region r>(mut builder: Builder<region r>, read che
         if let DataType.Product(ap) = value.value_type, value.root.is_none() {
             let afields = read checked[ap.module_index].products[ap.index].fields
             if afields.len() == 2usize,
-                let FieldType.ThinPointer(_, _) = afields[0usize].field_type,
+                checked[0usize].types.field_pointer_of(afields[0usize].field_type).is_present(),
                 let FieldType.Scalar(Scalar.Usize) = afields[1usize].field_type {
                 let ptr_dt = try field_data_type(checked[0usize].types, afields[0usize].field_type, span)
                 builder.emit_value(Operation.Project(ap, 0usize, value.slot), ptr_dt, span)
@@ -823,7 +825,7 @@ pub parent fn coerce_value_to<region r>(mut builder: Builder<region r>, read che
         if let DataType.Product(ap) = value.value_type, value.root.is_none() {
             let afields = read checked[ap.module_index].products[ap.index].fields
             if afields.len() == 2usize,
-                let FieldType.ThinPointer(_, _) = afields[0usize].field_type,
+                checked[0usize].types.field_pointer_of(afields[0usize].field_type).is_present(),
                 let FieldType.Scalar(Scalar.Usize) = afields[1usize].field_type {
                 let ptr_dt = try field_data_type(checked[0usize].types, afields[0usize].field_type, span)
                 builder.emit_value(Operation.Project(ap, 0usize, value.slot), ptr_dt, span)

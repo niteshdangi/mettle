@@ -833,7 +833,7 @@ fn type_name_bytes(read checked: List<CheckedModule>, identity: TypeIdentity): L
             }
             return b"store".to_vec()
         },
-        TypeIdentity.Named(value) | TypeIdentity.Slice(value) | TypeIdentity.Optional(value) | TypeIdentity.Pointer(_, value) => value
+        TypeIdentity.Named(value) | TypeIdentity.Slice(value) | TypeIdentity.Optional(value) => value
     }
     let spelling: List<u8> = match pointee {
         Pointee.Scalar(scalar) => scalar.spelling().as_bytes().to_vec(),
@@ -1339,7 +1339,8 @@ fn unwrap_byte_list_chain(read checked: List<CheckedModule>, start: ProductId): 
         let cur_i = cur.index
         chain.push(ProductId(cur_m, cur_i))
         let cf = read checked[cur_m].products[cur_i].fields
-        if cf.len() == 4usize, let FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8)) = cf[0usize].field_type {
+        if cf.len() == 4usize, let present(fpt) = checked[0usize].types.field_pointer_of(cf[0usize].field_type),
+            let Pointee.Scalar(Scalar.U8) = fpt.pointee {
             return present(take chain)
         }
         if cf.len() == 1usize, let FieldType.Product(inner) = cf[0usize].field_type {

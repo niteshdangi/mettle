@@ -441,17 +441,11 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
             }
             false
         },
-        ValueType.Pointer(tp) => {
+        ValueType.DoublePointer(acc, _) => {
             if !store.is_pointer(tid) { return false }
             let vp = read store.pointer(tid)
-            let tp_mut = if let PointerAccess.Mut = tp.access { true } else { false }
-            if store_is_expected {
-                if mode_is_mut(vp.mode) && !tp_mut { return false }
-                return store_unify(context, mut body, ValueType.from_data(context.types.store, tp.pointee.value_type()), ValueType.Store(vp.payload))
-            } else {
-                if tp_mut && !mode_is_mut(vp.mode) { return false }
-                return store_unify(context, mut body, ValueType.Store(vp.payload), ValueType.from_data(context.types.store, tp.pointee.value_type()))
-            }
+            let acc_mut = if let PointerAccess.Mut = acc { true } else { false }
+            acc_mut == mode_is_mut(vp.mode)
         },
         ValueType.ByteSlicePointer(acc) => {
             if !store.is_pointer(tid) { return false }
@@ -501,13 +495,6 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
     }
 }
 
-fn pointee_is_store(p: Pointee): bool {
-    match p {
-        Pointee.Store(_) | Pointee.Optional(mettle_types.CopyPayload.Store(_)) => true,
-        _ => false
-    }
-}
-
 fn effect_is_store(e: mettle_types.EffectPayload): bool {
     match e {
         mettle_types.EffectPayload.Value(mettle_types.CopyPayload.Store(_)) | mettle_types.EffectPayload.Optional(mettle_types.CopyPayload.Store(_)) => true,
@@ -533,13 +520,6 @@ internal fn store_unify<region r>(read context: Context<region r>, mut body: Bod
             return store_unify(context, mut body, ValueType.from_data(context.types.store, context.types.store.copy_value_type(a_cp)), ValueType.Store(e))
         }
     }
-    if let ValueType.Pointer(a_pt) = actual, let ValueType.Pointer(e_pt) = expected {
-        let a_mut = if let PointerAccess.Mut = a_pt.access { true } else { false }
-        let e_mut = if let PointerAccess.Mut = e_pt.access { true } else { false }
-        if e_mut && !a_mut { return false }
-        if !pointee_is_store(a_pt.pointee) && !pointee_is_store(e_pt.pointee) { return false }
-        return store_unify(context, mut body, ValueType.from_data(context.types.store, a_pt.pointee.value_type()), ValueType.from_data(context.types.store, e_pt.pointee.value_type()))
-    }
     if let ValueType.TrackedSlice(a_se, _) = actual, let ValueType.TrackedSlice(e_se, _) = expected {
         if let SliceElement.Store(a) = a_se {
             return store_unify(context, mut body, ValueType.Store(a), ValueType.from_data(context.types.store, e_se.value_type()))
@@ -555,7 +535,6 @@ fn involves_store(ty: ValueType): bool {
     match ty {
         ValueType.Store(_) => true,
         ValueType.Optional(mettle_types.CopyPayload.Store(_)) => true,
-        ValueType.Pointer(pt) => pointee_is_store(pt.pointee),
         ValueType.TrackedSlice(SliceElement.Store(_), _) => true,
         ValueType.Outcome(out) => effect_is_store(out.ok) || effect_is_store(out.err),
         _ => false
@@ -566,6 +545,14 @@ internal fn require_value_type<region r>(read context: Context<region r>, mut bo
     value: ValueType?, expected: ValueType, span: Span): Unit throws CheckError {
     let present(actual) = value else { return }
     if store_unify(context, mut body, actual, expected) { return }
+    if let ValueType.ByteSlicePointer(_) = expected, let ValueType.Store(tid) = actual, context.types.store.is_pointer(tid) {
+        return
+    }
+    if let ValueType.Store(tid) = expected, context.types.store.is_pointer(tid) {
+        if let ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) = actual {
+            return
+        }
+    }
     if involves_store(actual) || involves_store(expected) {
         throw CheckError(CheckPhase.Type, span, "value does not match the expected type")
     }

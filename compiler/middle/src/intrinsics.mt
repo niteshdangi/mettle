@@ -3391,10 +3391,10 @@ fn emit_hash_bytes<region r>(mut builder: Builder<region r>, wf: FunctionId, wf_
 fn hash_list_element(read checked: List<CheckedModule>, prod: ProductId): Pointee? {
     let def = read checked[prod.module_index].products[prod.index]
     if def.name.as_slice() == b"List" && def.fields.len() == 4usize,
-        let FieldType.ThinPointer(_, pointee) = def.fields[0usize].field_type,
+        let present(fpt) = checked[0usize].types.field_pointer_of(def.fields[0usize].field_type),
         let FieldType.Scalar(Scalar.Usize) = def.fields[1usize].field_type,
         let FieldType.Scalar(Scalar.Usize) = def.fields[2usize].field_type {
-        return present(pointee)
+        return present(fpt.pointee)
     }
     none
 }
@@ -3414,8 +3414,9 @@ fn hash_opaque_product(read checked: List<CheckedModule>, prod: ProductId): bool
     let def = read checked[prod.module_index].products[prod.index]
     if def.copyable { return false }
     for field in def.fields.as_slice() {
+        if checked[0usize].types.field_pointer_of(field.field_type).is_present() { return true }
         match field.field_type {
-            FieldType.ThinPointer(_, _) | FieldType.ErasedPointer(_, _) | FieldType.ByteSlicePointer(_) | FieldType.ErasedMutWrite(_, _) => { return true },
+            FieldType.ErasedPointer(_, _) | FieldType.ByteSlicePointer(_) | FieldType.ErasedMutWrite(_, _) => { return true },
             _ => {}
         }
     }
@@ -4719,9 +4720,10 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
             if id.module_index >= checked.len() || id.index >= checked[id.module_index].products.len() { throw LoweringError.Unsupported(span) }
             let fields = read checked[id.module_index].products[id.index].fields
             let is_ptr_len = if let DataType.Product(_) = operand.value_type, fields.len() == 2usize {
-                if let FieldType.ThinPointer(source_access, Pointee.Scalar(Scalar.U8)) = fields[0usize].field_type,
+                if let present(fpt) = checked[0usize].types.field_pointer_of(fields[0usize].field_type),
+                    let Pointee.Scalar(Scalar.U8) = fpt.pointee,
                     let FieldType.Scalar(Scalar.Usize) = fields[1usize].field_type {
-                    present(source_access)
+                    present(fpt.access)
                 } else { none }
             } else { none }
             let target = DataType.ByteSlicePointer(access)

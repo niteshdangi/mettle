@@ -315,7 +315,7 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
                 pointee
             }
             if !thin_pointee(target, context.layouts) { throw unsupported(annotation.span) }
-            let result = present(ValueType.Pointer(mettle_types.ThinPointer(access, target)))
+            let result = present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(access, target))))
             body.record(id, Fact(result, present(Binding.NullPointer), none))
             return result
         }
@@ -701,7 +701,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                     let is_key_view = m_sp.as_slice() == b"key_view" && argc == 1u32
                     let is_copy_clone = m_sp.as_slice() == b"clone" && argc == 1u32
                     let eq_ok = match other {
-                        TypeIdentity.Text | TypeIdentity.Pointer(_, _) | TypeIdentity.Slice(_) | TypeIdentity.Optional(Pointee.Scalar(_)) => true,
+                        TypeIdentity.Text | TypeIdentity.Slice(_) | TypeIdentity.Optional(Pointee.Scalar(_)) => true,
                         TypeIdentity.Store(tid) => {
                             let store = read context.types.store
                             store_is_text(context, tid) || store.is_pointer(tid) || store.is_slice(tid) ||
@@ -710,7 +710,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         _ => false
                     }
                     let kv_ok = match other {
-                        TypeIdentity.Text | TypeIdentity.Pointer(_, _) | TypeIdentity.Slice(_) | TypeIdentity.Optional(_) => true,
+                        TypeIdentity.Text | TypeIdentity.Slice(_) | TypeIdentity.Optional(_) => true,
                         TypeIdentity.Store(tid) => {
                             let store = read context.types.store
                             store_is_text(context, tid) || store.is_pointer(tid) || store.is_slice(tid) || store.is_optional(tid)
@@ -718,7 +718,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         _ => false
                     }
                     let clone_ok = match other {
-                        TypeIdentity.Text | TypeIdentity.Pointer(_, _) | TypeIdentity.Optional(Pointee.Scalar(_)) => true,
+                        TypeIdentity.Text | TypeIdentity.Optional(Pointee.Scalar(_)) => true,
                         TypeIdentity.Store(tid) => context.types.store.is_copy(tid) || store_is_text(context, tid),
                         _ => false
                     }
@@ -819,7 +819,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                     let is_key_view = m_sp.as_slice() == b"key_view" && argc == 1u32
                     let is_copy_clone = m_sp.as_slice() == b"clone" && argc == 1u32
                     let eq_ok = match other {
-                        GenericArgument.Text | GenericArgument.Pointer(_, _) | GenericArgument.Slice(_) | GenericArgument.Optional(Pointee.Scalar(_)) => true,
+                        GenericArgument.Text | GenericArgument.Slice(_) | GenericArgument.Optional(Pointee.Scalar(_)) => true,
                         GenericArgument.Store(tid) => {
                             let store = read context.types.store
                             store_is_text(context, tid) || store.is_pointer(tid) || store.is_slice(tid) ||
@@ -828,7 +828,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         _ => false
                     }
                     let kv_ok = match other {
-                        GenericArgument.Text | GenericArgument.Pointer(_, _) | GenericArgument.Slice(_) | GenericArgument.Optional(_) => true,
+                        GenericArgument.Text | GenericArgument.Slice(_) | GenericArgument.Optional(_) => true,
                         GenericArgument.Store(tid) => {
                             let store = read context.types.store
                             store_is_text(context, tid) || store.is_pointer(tid) || store.is_slice(tid) || store.is_optional(tid)
@@ -836,7 +836,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         _ => false
                     }
                     let clone_ok = match other {
-                        GenericArgument.Text | GenericArgument.Pointer(_, _) | GenericArgument.Optional(Pointee.Scalar(_)) | GenericArgument.DirectCallback(_) => true,
+                        GenericArgument.Text | GenericArgument.Optional(Pointee.Scalar(_)) | GenericArgument.DirectCallback(_) => true,
                         GenericArgument.Store(tid) => context.types.store.is_copy(tid) || store_is_text(context, tid),
                         _ => false
                     }
@@ -1154,15 +1154,8 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                             let spelling = read source.bytes.as_slice()[pointee.begin as usize..pointee.end as usize]
                             if spelling == header.parameters[0usize].name.as_slice() {
                                 let actual = try expression(context, mut body, a0, reachable, false, false, none, false, false, true)
-                                if let present(ValueType.Pointer(pointer)) = actual {
-                                    let identity = GenericArgument.Named(pointer.pointee)
-                                    inferred_product = dependent_product_instance(context.declarations, target, identity)
-                                    if inferred_product.is_none() {
-                                        body.product_demand = present(ProductDemand.UnaryDefault(target, identity, callee.span))
-                                        throw unsupported(callee.span)
-                                    }
-                                } else if let present(ValueType.DoublePointer(_, inner)) = actual {
-                                    let identity = GenericArgument.Pointer(inner.access, inner.pointee)
+                                if let present(ValueType.DoublePointer(_, inner)) = actual {
+                                    let identity = GenericArgument.Store(context.types.store.thin_pointer_id(inner))
                                     inferred_product = dependent_product_instance(context.declarations, target, identity)
                                     if inferred_product.is_none() {
                                         body.product_demand = present(ProductDemand.UnaryDefault(target, identity, callee.span))
@@ -1252,7 +1245,6 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         if let present(actual) = av {
                             let ti: TypeIdentity? = if match_kind == 2u8 {
                                 match actual {
-                                    ValueType.Pointer(pt) => present(TypeIdentity.Named(pt.pointee)),
                                     ValueType.Store(tid) => if let present((pt_tid, _)) = context.types.store.pointee_of(tid) {
                                         if let present(s) = store_scalar(pt_tid) { present(TypeIdentity.Named(Pointee.Scalar(s))) }
                                         else if let present(p) = store_product_id(context, pt_tid) { present(TypeIdentity.Named(Pointee.Product(p))) }
@@ -1278,7 +1270,6 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                                     ValueType.Enumeration(e) => present(TypeIdentity.Named(Pointee.Enumeration(e))),
                                     ValueType.Concrete(_) | ValueType.Integer(_) =>
                                         present(TypeIdentity.Named(Pointee.Scalar(body.integers.known(actual).or(Scalar.I32)))),
-                                    ValueType.Pointer(pt) => present(TypeIdentity.Pointer(pt.access, pt.pointee)),
                                     ValueType.Optional(cp) => present(TypeIdentity.Optional(Pointee.from_optional(cp))),
                                     ValueType.Store(tid) => {
                                         if let present(s) = store_scalar(tid) { present(TypeIdentity.Named(Pointee.Scalar(s))) }
@@ -1566,7 +1557,6 @@ fn generic_arg_from_identity(identity: TypeIdentity): GenericArgument? {
         TypeIdentity.Named(pt) => present(GenericArgument.Named(pt)),
         TypeIdentity.Optional(pt) => present(GenericArgument.Optional(pt)),
         TypeIdentity.Slice(pt) => present(GenericArgument.Slice(pt)),
-        TypeIdentity.Pointer(acc, pt) => present(GenericArgument.Pointer(acc, pt)),
         TypeIdentity.Text => present(GenericArgument.Text),
         TypeIdentity.ErasedView(shape) => present(GenericArgument.Erased(shape)),
         TypeIdentity.Store(id) => present(GenericArgument.Store(id)),
@@ -1585,7 +1575,6 @@ fn generic_arg_from_value<region r>(read context: Context<region r>, mut body: B
         ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.ReadByteProduct(p) | ValueType.RegionProduct(p, _) =>
             present(GenericArgument.Named(Pointee.Product(p))),
         ValueType.Enumeration(e) => present(GenericArgument.Named(Pointee.Enumeration(e))),
-        ValueType.Pointer(pt) => present(GenericArgument.Pointer(pt.access, pt.pointee)),
         ValueType.Optional(cp) => match cp {
             mettle_types.CopyPayload.Scalar(s) => present(GenericArgument.Optional(Pointee.Scalar(s))),
             mettle_types.CopyPayload.Product(p) | mettle_types.CopyPayload.ReadProduct(p) =>
@@ -1619,7 +1608,6 @@ fn value_from_generic_arg<region r>(read context: Context<region r>, arg: Generi
         GenericArgument.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
         GenericArgument.Named(Pointee.Store(id)) => present(store_value_type(context, id)),
         GenericArgument.Named(Pointee.Optional(payload)) => present(ValueType.Optional(payload)),
-        GenericArgument.Pointer(acc, pt) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt))),
         GenericArgument.Optional(Pointee.Scalar(s)) => present(ValueType.Optional(mettle_types.CopyPayload.Scalar(s))),
         GenericArgument.Optional(Pointee.Product(p)) => present(ValueType.Optional(mettle_types.CopyPayload.Product(p))),
         GenericArgument.Optional(Pointee.Enumeration(e)) => present(ValueType.Optional(mettle_types.CopyPayload.Enumeration(e))),
@@ -1642,7 +1630,6 @@ fn data_from_generic_arg<region r>(read context: Context<region r>, arg: Generic
         GenericArgument.Named(Pointee.Enumeration(e)) => present(DataType.Enumeration(e)),
         GenericArgument.Named(Pointee.Store(id)) => present(store_to_data_type(context, id)),
         GenericArgument.Named(Pointee.Optional(payload)) => present(DataType.Optional(payload)),
-        GenericArgument.Pointer(acc, pt) => present(context.types.store.thin_pointer(mettle_types.ThinPointer(acc, pt))),
         GenericArgument.Optional(Pointee.Scalar(s)) => present(DataType.Optional(mettle_types.CopyPayload.Scalar(s))),
         GenericArgument.Optional(Pointee.Product(p)) => present(DataType.Optional(mettle_types.CopyPayload.Product(p))),
         GenericArgument.Optional(Pointee.Enumeration(e)) => present(DataType.Optional(mettle_types.CopyPayload.Enumeration(e))),
@@ -1687,9 +1674,7 @@ internal fn infer_from_expected_result<region r>(read context: Context<region r>
         },
         GenericType.PointerParameter(access, slot) => {
             if hints[slot].is_none() {
-                if let ValueType.Pointer(pt) = expected, pt.access as u32 == access as u32 {
-                    hints[slot] = present(GenericArgument.Named(pt.pointee))
-                } else if let ValueType.Store(tid) = expected,
+                if let ValueType.Store(tid) = expected,
                     let present((pt_tid, true, mutable)) = store_deref_info(context, tid) {
                     let pt_acc = if mutable { PointerAccess.Mut } else { PointerAccess.Read }
                     if pt_acc as u32 == access as u32 {
@@ -1831,9 +1816,7 @@ internal fn infer_from_expected_result<region r>(read context: Context<region r>
                 let inner = node(decl_parsed, child(decl_parsed, res_node, 0u32))
                 if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, inner, signature.names),
                     hints[slot].is_none() {
-                    if let ValueType.Pointer(pt) = expected {
-                        hints[slot] = present(GenericArgument.Named(pt.pointee))
-                    } else if let ValueType.Store(tid) = expected,
+                    if let ValueType.Store(tid) = expected,
                         let present((pt_tid, _)) = context.types.store.pointee_of(tid) {
                         hints[slot] = present(store_generic_arg(context, pt_tid))
                     }
@@ -1985,13 +1968,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
             GenericType.PointerParameter(access, slot) => {
                 let actual = try expression(context, mut body, argument, reachable && completes)
                 if let present(value) = actual {
-                    let identity = if let ValueType.Pointer(pointer) = value {
-                        if pointer.access as u32 != access as u32 {
-                            throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
-                        }
-                        if !thin_pointee(pointer.pointee, context.layouts) { throw unsupported(span) }
-                        GenericArgument.Named(pointer.pointee)
-                    } else if let ValueType.Store(tid) = value,
+                    let identity = if let ValueType.Store(tid) = value,
                         let present((pt_tid, true, mutable)) = store_deref_info(context, tid) {
                         let pt_acc = if mutable { PointerAccess.Mut } else { PointerAccess.Read }
                         if pt_acc as u32 != access as u32 {
@@ -2201,7 +2178,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                     GenericType.ReadByteProduct(p) => present(DataType.ReadByteProduct(p)),
                     GenericType.Enumeration(e) => present(DataType.Enumeration(e)),
                     GenericType.Optional(cp) => present(DataType.Optional(cp)),
-                    GenericType.Pointer(pt) => present(context.types.store.thin_pointer(pt)),
+                    GenericType.Store(tid) => present(DataType.Store(tid)),
                     GenericType.ByteSlicePointer(acc) => present(DataType.ByteSlicePointer(acc)),
                     GenericType.StaticText => present(DataType.Text(SliceBacking.Anonymous)),
                     GenericType.Bytes => present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
@@ -2348,7 +2325,6 @@ fn layout_operand_type<region r>(read context: Context<region r>, annotation: Sy
                     GenericArgument.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
                     GenericArgument.Named(Pointee.Store(id)) => present(store_value_type(context, id)),
                     GenericArgument.Optional(pt) => present(ValueType.Optional(try copy_payload_from_pointee(pt, ann.span))),
-                    GenericArgument.Pointer(acc, pt) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt))),
                     GenericArgument.Erased(shape) => present(ValueType.Erased(shape)),
                     GenericArgument.Store(id) => present(store_value_type(context, id)),
                     GenericArgument.Text => present(ValueType.Text(SliceBacking.Anonymous)),
@@ -2367,7 +2343,6 @@ fn layout_operand_type<region r>(read context: Context<region r>, annotation: Sy
                 TypeIdentity.Named(Pointee.Product(p)) => present(ValueType.Product(p)),
                 TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
                 TypeIdentity.Optional(pt) => present(ValueType.Optional(try copy_payload_from_pointee(pt, ann.span))),
-                TypeIdentity.Pointer(acc, pt) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt))),
                 TypeIdentity.ErasedView(shape) => present(ValueType.Erased(shape)),
                 TypeIdentity.Store(id) => present(ValueType.Store(id)),
                 TypeIdentity.Text => present(ValueType.Text(SliceBacking.Anonymous)),
@@ -2388,14 +2363,13 @@ fn layout_operand_type<region r>(read context: Context<region r>, annotation: Sy
         }
         return none
     }
-    if let success(ft) = capture product_field_type(context.sources, context.declarations, context.mounts,
+    if let success(ft) = capture product_field_type(context.types.store, context.sources, context.declarations, context.mounts,
         context.libraries, context.owner.module_index, none, ann) {
         return match ft {
             FieldType.Scalar(s) => present(ValueType.Concrete(s)),
             FieldType.Product(p) => present(ValueType.Product(p)),
             FieldType.Enumeration(e) => present(ValueType.Enumeration(e)),
             FieldType.Array(a) => present(ValueType.Array(a)),
-            FieldType.ThinPointer(acc, pt) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt))),
             FieldType.Optional(cp) => present(ValueType.Optional(cp)),
             FieldType.Text(_) => present(ValueType.Text(SliceBacking.Anonymous)),
             FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) | FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Parameter(_)) => present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
@@ -3010,7 +2984,9 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
         var res_val = if is_ctor, let present(_) = context.types.store.mut_product_place(result_type) {
             ValueType.from_data(context.types.store, result_type)
         } else { ValueType.from_result(context.types.store, result_type) }
-        if let ValueType.Pointer(pt) = res_val, let Pointee.Scalar(Scalar.U8 | Scalar.Usize) = pt.pointee {
+        if let ValueType.Store(rtid) = res_val,
+            let present(pt) = context.types.store.thin_pointer_parts(rtid),
+            let Pointee.Scalar(Scalar.U8 | Scalar.Usize) = pt.pointee {
             let target_scope = read context.declarations[target.module_index]
             let hdr_idx = target_scope.parameter_owners[target.index]
             if hdr_idx < target_scope.function_headers.len() {
@@ -3036,8 +3012,9 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
                         let present(subs) = target_scope.member_substitutions.get(target.index) {
                         let sp = read target_bytes[inner_ann.span.begin as usize..inner_ann.span.end as usize]
                         if let present(found_sub) = subs.get(sp.to_vec()),
-                            let TypeIdentity.Pointer(inner_acc, inner_pt) = *found_sub {
-                            res_val = ValueType.DoublePointer(pt.access, mettle_types.ThinPointer(inner_acc, inner_pt))
+                            let TypeIdentity.Store(sub_tid) = *found_sub,
+                            let present(sub_pt) = context.types.store.thin_pointer_parts(sub_tid) {
+                            res_val = ValueType.DoublePointer(pt.access, sub_pt)
                         }
                     }
                 }

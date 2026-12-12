@@ -92,7 +92,6 @@ fn append_copy_payload(mut out: String, payload: CopyPayload): Unit {
 fn append_effect_payload(mut out: String, payload: EffectPayload): Unit {
     match payload {
         EffectPayload.Value(inner) => append_copy_payload(mut out, inner),
-        EffectPayload.Pointer(pointer) => append_pointer_type(mut out, pointer),
         EffectPayload.Optional(inner) => {
             append_copy_payload(mut out, inner)
             out.push('?')
@@ -269,13 +268,6 @@ fn append_type_identity(mut out: String, identity: TypeIdentity): Unit {
         TypeIdentity.Optional(pointee) => {
             append_pointee(mut out, pointee)
             out.push('?')
-        },
-        TypeIdentity.Pointer(access, pointee) => {
-            out.push_str("ptr<")
-            append_access(mut out, access)
-            out.push(' ')
-            append_pointee(mut out, pointee)
-            out.push('>')
         },
         TypeIdentity.Erased | TypeIdentity.ErasedView(_) => out.push_str("any"),
         TypeIdentity.Store(id) => append_format(mut out, f"store#{id.index}")

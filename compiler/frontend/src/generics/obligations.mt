@@ -700,7 +700,6 @@ fn bound_mentions_thread(read bytes: [u8], read parsed: mettle_syntax.Parsed, bo
 
 fn thread_denied_identity<region r>(read context: Context<region r>, argument: TypeIdentity, is_shared: bool): bool {
     match argument {
-        TypeIdentity.Pointer(_, _) => true,
         TypeIdentity.Named(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
         TypeIdentity.Slice(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
         TypeIdentity.Optional(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
@@ -803,7 +802,11 @@ fn thread_denied_product<region r>(read context: Context<region r>, product: Pro
         let layout = read context.layouts[id.module_index][id.index]
         for field in layout.fields.as_slice() {
             match field.field_type {
-                mettle_types.FieldType.ThinPointer(_, _) | mettle_types.FieldType.ErasedPointer(_, _) => { return true },
+                mettle_types.FieldType.ErasedPointer(_, _) => { return true },
+                mettle_types.FieldType.Store(tid) => {
+                    if context.types.store.is_pointer(tid) { return true }
+                    if let present(inner) = store_product_id(context, tid) { pending.push((inner, is_shared)) }
+                },
                 mettle_types.FieldType.ByteSlicePointer(_) => { return true },
                 mettle_types.FieldType.Product(inner) => pending.push((inner, is_shared)),
                 mettle_types.FieldType.Optional(mettle_types.CopyPayload.Product(inner)) => pending.push((inner, is_shared)),
@@ -820,7 +823,6 @@ fn thread_denied_product<region r>(read context: Context<region r>, product: Pro
 
 internal fn thread_denied<region r>(read context: Context<region r>, actual: GenericArgument, is_shared: bool): bool {
     match actual {
-        GenericArgument.Pointer(_, _) => true,
         GenericArgument.Named(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
         GenericArgument.Named(Pointee.Optional(mettle_types.CopyPayload.Product(id))) => thread_denied_product(context, id, is_shared),
         GenericArgument.Slice(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),

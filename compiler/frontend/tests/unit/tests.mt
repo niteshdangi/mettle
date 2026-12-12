@@ -516,7 +516,10 @@ fn alias_application_dependency_cycles(): Unit {
         b"type Link<T> { next: ptr<mut Node>; value: T }\nalias Node = Link<u32>\nfn size(): usize { core.mem.size_of<Node>() }")).or_panic()
     let link = read checked.products[1usize]
     let present(layout) = link.layout else { panic("expected recursive pointer layout") }
-    let FieldType.ThinPointer(_, Pointee.Product(target)) = link.fields[0usize].field_type else {
+    let present(link_pt) = checked.types.field_pointer_of(link.fields[0usize].field_type) else {
+        panic("expected a pointer back to the resolved alias")
+    }
+    let Pointee.Product(target) = link_pt.pointee else {
         panic("expected a pointer back to the resolved alias")
     }
     assert(target.is(ProductId(0usize, 1usize)) && layout.size == 16u64, "pointer recursion must not re-enter alias expansion")
@@ -1180,7 +1183,13 @@ fn c_product_field_layout(): Unit {
     let packet = read checked.products[0usize]
     assert(packet.c_layout && packet.copyable && packet.exported && packet.fields[0usize].exported,
         "product declaration lost its representation or modifiers")
-    let FieldType.ThinPointer(PointerAccess.Mut, Pointee.Product(pointee)) = packet.fields[1usize].field_type else {
+    let present(packet_pt) = checked.types.field_pointer_of(packet.fields[1usize].field_type) else {
+        panic("pointer field lost its access or pointee type")
+    }
+    let PointerAccess.Mut = packet_pt.access else {
+        panic("pointer field lost its access or pointee type")
+    }
+    let Pointee.Product(pointee) = packet_pt.pointee else {
         panic("pointer field lost its access or pointee type")
     }
     let FieldType.Product(length) = packet.fields[2usize].field_type else { panic("expected a by-value field") }

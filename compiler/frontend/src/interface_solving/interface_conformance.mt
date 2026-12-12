@@ -4,6 +4,7 @@ import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, TypeIdentity }
 import mettle_types.TypeStore
+import super.super.types.type_registry.TypeRegistry
 import super.super.{ ActiveItem, AssociatedEquality, AssociatedRequirement, CheckError, CheckPhase, Declarations, Enumeration, Function, FunctionId, NominalType, ProductState, SourceModule, annotation_nominal, atomic_scalar_field, child, declared_module, function_attributes, generic_type_argument, has_byte_tail, inside_module, name, node, nominal_bound, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, signature_type, source_file, unsupported }
 import super.interfaces
 import super.super.{ ProductApplications, sourced_borrow }
@@ -724,7 +725,7 @@ internal copy type InterfaceDefault {
 
 internal fn materialize_regional_witness(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
-    read store: TypeStore, mut applications: ProductApplications,
+    mut registry: TypeRegistry, mut applications: ProductApplications,
     contract: interfaces.InterfaceId, product: ProductId, span: Span): (usize, usize) throws CheckError {
     var selected: (usize, ActiveItem, Span)? = none
     for owner in 0usize..sources.len() {
@@ -774,7 +775,8 @@ internal fn materialize_regional_witness(read sources: List<SourceModule>, mut d
     try require_implementation_owner(sources, libraries, package_index,
         sources[product.module_index].package_index == package_index, contract.module_index, item.span)
     let members = node(source.syntax, child(source.syntax, item, item.children.end - item.children.begin - 1u32))
-    try materialize_implementation_types(sources, mut declarations, mut layouts, mounts, libraries, store, mut applications, owner, members)
+    try materialize_implementation_types(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications, owner, members)
+    let store = read registry.store
     let target = interfaces.Target.Product(product)
     let implementation = try declarations[contract.module_index].interfaces.register(source.bytes.as_slice(), source.syntax,
         extension, target, contract.module_index, present((contract.index, List<Pointee>())), true)

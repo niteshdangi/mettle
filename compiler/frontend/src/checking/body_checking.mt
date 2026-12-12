@@ -213,7 +213,6 @@ fn tuple_expression<region r>(read context: Context<region r>, mut body: Body, i
                 ValueType.Enumeration(e) => present(TupleComponent.Pointee(Pointee.Enumeration(e))),
                 ValueType.Optional(cp) => present(TupleComponent.Optional(cp)),
                 ValueType.Outcome(oc) => present(TupleComponent.Outcome(oc)),
-                ValueType.Pointer(pt) => present(TupleComponent.Pointer(pt.access, pt.pointee)),
                 ValueType.Text(SliceBacking.Static) => present(TupleComponent.StaticText),
                 ValueType.Text(SliceBacking.Anonymous) | ValueType.Text(SliceBacking.Parameter(_)) => present(TupleComponent.BorrowedText),
                 ValueType.Store(tid) => present(TupleComponent.Pointee(Pointee.Store(tid))),
@@ -449,7 +448,6 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                                 TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
                                 TypeIdentity.Named(other) => present(ValueType.from_data(context.types.store, other.value_type())),
                                 TypeIdentity.Optional(p) => present(ValueType.Optional(try copy_payload_from_pointee(p, source.span))),
-                                TypeIdentity.Pointer(acc, p) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, p))),
                                 TypeIdentity.Text => present(ValueType.Text(SliceBacking.Static)),
                                 TypeIdentity.Store(id) => present(ValueType.Store(id)),
                                 TypeIdentity.Slice(_) | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => present(ValueType.Concrete(Scalar.U8))
@@ -486,9 +484,14 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                         if !pfields.is_empty(), let FieldType.Product(tbl) = pfields[0usize].field_type {
                             let tfields = read context.layouts[tbl.module_index][tbl.index].fields
                             if tfields.len() >= 2usize,
-                                let FieldType.ThinPointer(_, Pointee.Product(bkt)) = tfields[0usize].field_type,
-                                let FieldType.ThinPointer(_, Pointee.Scalar(Scalar.U8)) = tfields[1usize].field_type {
-                                present(bkt)
+                                let present(ptr0) = context.types.store.field_pointer_of(tfields[0usize].field_type),
+                                let present(ptr1) = context.types.store.field_pointer_of(tfields[1usize].field_type),
+                                ptr1.is_scalar_pointee(Scalar.U8) {
+                                match ptr0.pointee {
+                                    Pointee.Product(bkt) => present(bkt),
+                                    Pointee.Store(tid) => store_product_id(context, tid),
+                                    _ => none
+                                }
                             } else { none }
                         } else { none }
                     }
@@ -503,7 +506,6 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                             TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
                             TypeIdentity.Named(other) => present(ValueType.from_data(context.types.store, other.value_type())),
                             TypeIdentity.Optional(p) => present(ValueType.Optional(try copy_payload_from_pointee(p, source.span))),
-                            TypeIdentity.Pointer(acc, p) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, p))),
                             TypeIdentity.Text => present(ValueType.Text(SliceBacking.Static)),
                             TypeIdentity.Store(id) => present(ValueType.Store(id)),
                             TypeIdentity.Slice(_) | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => present(ValueType.Concrete(Scalar.U8))
@@ -990,12 +992,12 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
         }
     }
     let lhs_is_ptr = match lhs {
-        present(ValueType.Pointer(_) | ValueType.DoublePointer(_, _)) => true,
+        present(ValueType.DoublePointer(_, _)) => true,
         present(ValueType.Store(tid)) => context.types.store.is_pointer(tid),
         _ => false
     }
     let rhs_is_ptr = match rhs {
-        present(ValueType.Pointer(_) | ValueType.DoublePointer(_, _)) => true,
+        present(ValueType.DoublePointer(_, _)) => true,
         present(ValueType.Store(tid)) => context.types.store.is_pointer(tid),
         _ => false
     }
@@ -1005,11 +1007,13 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
             (store_unify(context, mut body, l, r) || store_unify(context, mut body, r, l)) {
             return present(ValueType.Concrete(Scalar.Bool))
         }
-        if let present(ValueType.DoublePointer(la, _)) = lhs, let present(ValueType.Pointer(right)) = rhs,
+        if let present(ValueType.DoublePointer(la, _)) = lhs, let present(ValueType.Store(rtid)) = rhs,
+            let present(right) = context.types.store.thin_pointer_parts(rtid),
             (la as u32) == (right.access as u32) {
             return present(ValueType.Concrete(Scalar.Bool))
         }
-        if let present(ValueType.Pointer(left)) = lhs, let present(ValueType.DoublePointer(ra, _)) = rhs,
+        if let present(ValueType.Store(ltid)) = lhs, let present(left) = context.types.store.thin_pointer_parts(ltid),
+            let present(ValueType.DoublePointer(ra, _)) = rhs,
             (left.access as u32) == (ra as u32) {
             return present(ValueType.Concrete(Scalar.Bool))
         }
@@ -1265,7 +1269,7 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
             (ValueType.ReadProduct(a), ValueType.ReadByteProduct(b)) => a.is(b),
             (ValueType.ReadByteProduct(a), ValueType.ReadProduct(b)) => a.is(b),
             (_, ValueType.ByteSlicePointer(_)) => value.is_bytes() || value.is_text() || value.slice().is_present() || match value {
-                ValueType.Pointer(_) | ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.MutableBytes(_) | ValueType.Array(_) | ValueType.Optional(_) | ValueType.Store(_) => true,
+                ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.MutableBytes(_) | ValueType.Array(_) | ValueType.Optional(_) | ValueType.Store(_) => true,
                 _ => false
             },
             _ => false
@@ -1301,9 +1305,7 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
     let locals = body.local_count
     var integers = take body.integers
     for (span, value) in body.c_varargs.as_slice() {
-        let eligible = if let ValueType.Pointer(pointer) = value {
-            context.types.store.thin_pointer(pointer).is_c_vararg()
-        } else if let ValueType.DoublePointer(access, _) = value {
+        let eligible = if let ValueType.DoublePointer(access, _) = value {
             context.types.store.thin_pointer(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))).is_c_vararg()
         } else if let ValueType.Concrete(_) | ValueType.Integer(_) = value {
             DataType.Scalar(integers.known(value).or(Scalar.I32)).is_c_vararg()
@@ -1344,7 +1346,6 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
                 present(ValueType.Text(SliceBacking.Static)) => (none, none, present(DataType.Text(SliceBacking.Static)), none, none),
                 present(ValueType.Text(SliceBacking.Anonymous)) => (none, none, present(DataType.Text(SliceBacking.Anonymous)), none, none),
                 present(ValueType.Text(SliceBacking.Parameter(index))) => (none, none, present(DataType.Text(SliceBacking.Parameter(index))), none, none),
-                present(ValueType.Pointer(pointer)) => (none, none, none, present(pointer), none),
                 present(ValueType.DoublePointer(access, _)) => (none, none, none, present(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))), none),
                 present(ValueType.AtomicPlace(scalar)) => (none, none, present(DataType.ReadAtomicPointer(scalar)), none, none),
                 present(ValueType.AtomicOrdering) => (none, none, present(DataType.AtomicOrdering), none, none),

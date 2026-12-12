@@ -41,7 +41,7 @@ import types.nominal_types.{ annotation_nominal, atomic_annotation, atomic_scala
     product_field_type, product_member, product_pointee, read_product_type, receiver_borrow_product, ref_cell_application,
     region_product_type, signature_type, single_read_payload, sourced_borrow, thin_pointee };
 pub import types.nominal_types.receiver_borrow_payload;
-import generics.applications.{ all_default_parameters, binary_product_key, collect_product_applications, patch_enum_pointer_fields, intern_enum_application,
+import generics.applications.{ all_default_parameters, binary_product_key, collect_product_applications, intern_enum_application,
     intern_product_application, intern_ref_cell };
 import generics.generic_bodies.{ check_generic_body, generic_type_argument, require_call_safety };
 import resolution.name_lookup.{ constant_target, constructor_target, declared_module, function_target, generated_constructor, implicit_module,
@@ -138,13 +138,16 @@ fn format_type_identity<region r>(read context: Context<region r>, id: TypeIdent
         TypeIdentity.Text => out.push_str("Text"),
         TypeIdentity.Slice(pointee) => { out.push_str("["); format_pointee(context, pointee, mut out); out.push_str("]") },
         TypeIdentity.Optional(pointee) => { format_pointee(context, pointee, mut out); out.push_str("?") },
-        TypeIdentity.Pointer(access, pointee) => {
-            if let PointerAccess.Mut = access { out.push_str("*mut ") } else { out.push_str("*const ") }
-            format_pointee(context, pointee, mut out)
-        },
         TypeIdentity.Erased => out.push_str("_"),
         TypeIdentity.ErasedView(_) => out.push_str("any _"),
-        TypeIdentity.Store(tid) => out.push_str(String.from_utf8_lossy(context.types.store.name(tid).as_slice()).as_text())
+        TypeIdentity.Store(tid) => {
+            if let present(thin) = context.types.store.thin_pointer_parts(tid) {
+                if let PointerAccess.Mut = thin.access { out.push_str("*mut ") } else { out.push_str("*const ") }
+                format_pointee(context, thin.pointee, mut out)
+            } else {
+                out.push_str(String.from_utf8_lossy(context.types.store.name(tid).as_slice()).as_text())
+            }
+        }
     }
 }
 
@@ -158,17 +161,20 @@ fn format_copy_payload<region r>(read context: Context<region r>, payload: mettl
         mettle_types.CopyPayload.Text => out.push_str("Text"),
         mettle_types.CopyPayload.Callable(_) => out.push_str("fn(...)"),
         mettle_types.CopyPayload.Erased(_) => out.push_str("any _"),
-        mettle_types.CopyPayload.Store(tid) => out.push_str(String.from_utf8_lossy(context.types.store.name(tid).as_slice()).as_text())
+        mettle_types.CopyPayload.Store(tid) => {
+            if let present(thin) = context.types.store.thin_pointer_parts(tid) {
+                if let PointerAccess.Mut = thin.access { out.push_str("*mut ") } else { out.push_str("*const ") }
+                format_pointee(context, thin.pointee, mut out)
+            } else {
+                out.push_str(String.from_utf8_lossy(context.types.store.name(tid).as_slice()).as_text())
+            }
+        }
     }
 }
 
 fn format_effect_payload<region r>(read context: Context<region r>, payload: mettle_types.EffectPayload, mut out: String): Unit {
     match payload {
         mettle_types.EffectPayload.Value(inner) => format_copy_payload(context, inner, mut out),
-        mettle_types.EffectPayload.Pointer(thin) => {
-            if let PointerAccess.Mut = thin.access { out.push_str("*mut ") } else { out.push_str("*const ") }
-            format_pointee(context, thin.pointee, mut out)
-        },
         mettle_types.EffectPayload.Optional(inner) => { format_copy_payload(context, inner, mut out); out.push_str("?") },
         mettle_types.EffectPayload.ByteSlicePointer(access) => {
             if let PointerAccess.Mut = access { out.push_str("*mut [u8]") } else { out.push_str("*const [u8]") }
@@ -204,10 +210,12 @@ fn format_value_type<region r>(read context: Context<region r>, mut body: Body, 
         ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => { out.push_str("read [u8]"); true },
         ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => { out.push_str("read [u8]"); true },
         ValueType.MutableBytes(_) => { out.push_str("mut [u8]"); true },
-        ValueType.Pointer(thin) => {
-            if let PointerAccess.Mut = thin.access { out.push_str("*mut ") } else { out.push_str("*const ") }
-            format_pointee(context, thin.pointee, mut out)
-            true
+        ValueType.Store(tid) => {
+            if let present(thin) = context.types.store.thin_pointer_parts(tid) {
+                if let PointerAccess.Mut = thin.access { out.push_str("*mut ") } else { out.push_str("*const ") }
+                format_pointee(context, thin.pointee, mut out)
+                true
+            } else { false }
         },
         ValueType.ByteSlicePointer(access) => {
             if let PointerAccess.Mut = access { out.push_str("*mut [u8]") } else { out.push_str("*const [u8]") }
@@ -314,13 +322,13 @@ copy enum GenericType {
     MutScalar(Scalar), MutParameter(usize), ReadByteProduct(ProductId),
     DeferredFormatParameter(NodeId, Span), FormatMessage(ProductId),
     RefCell(usize), OptionalRefCell(usize, usize), RefCellParameter(usize, usize), ReadRefCell(usize, usize),
-    Pointer(mettle_types.ThinPointer), ByteSlicePointer(PointerAccess), PointerParameter(PointerAccess, usize),
+    ByteSlicePointer(PointerAccess), PointerParameter(PointerAccess, usize),
     DirectCallback(usize, CallbackBound), BorrowedProduct(ProductId, usize), BorrowedMutProduct(ProductId, usize),
     BorrowedText(usize), BorrowedBytes(usize),
     FixedArray(mettle_types.ScalarArray), ConstArray(Scalar, usize, u8), ByteHalves(usize, bool), ByteView(usize, bool),
     Store(TypeId)
 }
-copy enum GenericArgument { Named(Pointee), Erased(usize), Text, Slice(Pointee), Optional(Pointee), Pointer(PointerAccess, Pointee), DirectCallback(FunctionId), Constant(Scalar, u128), Store(TypeId) }
+copy enum GenericArgument { Named(Pointee), Erased(usize), Text, Slice(Pointee), Optional(Pointee), DirectCallback(FunctionId), Constant(Scalar, u128), Store(TypeId) }
 
 extend GenericArgument {
     fn identity(): TypeIdentity? {
@@ -329,7 +337,6 @@ extend GenericArgument {
             GenericArgument.Erased(shape) => present(TypeIdentity.ErasedView(shape)),
             GenericArgument.Text => present(TypeIdentity.Text),
             GenericArgument.Slice(ty) => present(TypeIdentity.Slice(ty)),
-            GenericArgument.Pointer(acc, ty) => present(TypeIdentity.Pointer(acc, ty)),
             GenericArgument.Store(id) => present(TypeIdentity.Store(id)),
             GenericArgument.Optional(_) | GenericArgument.DirectCallback(_) | GenericArgument.Constant(_, _) => none
         }
@@ -501,7 +508,7 @@ copy enum SpecializedEffect { Plain, FunctionAddress, ErasedWriteSink(ProductId,
 type Specialization { call: NodeId; declaration: FunctionDeclaration; arguments: SpecializationArguments; effect: SpecializedEffect }
 type DefinitionWork { id: FunctionId; arguments: List<GenericArgument> }
 copy type BinaryProductDemand { origin: ProductId; first: ProductId; second: ProductId; span: Span }
-copy enum TupleComponent { Pointee(Pointee), Outcome(OutcomeType), Optional(mettle_types.CopyPayload), Pointer(PointerAccess, Pointee), StaticText, BorrowedText, StaticBytes, MutBytes }
+copy enum TupleComponent { Pointee(Pointee), Outcome(OutcomeType), Optional(mettle_types.CopyPayload), StaticText, BorrowedText, StaticBytes, MutBytes }
 
 extend TupleComponent {
     fn append_key(mut key: List<(usize, usize, usize)>): Unit {
@@ -526,9 +533,6 @@ extend TupleComponent {
                     mettle_types.CopyPayload.Store(id) => (24usize, id.index as usize, 0usize)
                 })
             },
-            TupleComponent.Pointer(access, pointee) => {
-                key.push(pointee.identity_key(if let PointerAccess.Mut = access { 11usize } else { 14usize }))
-            },
             TupleComponent.StaticText => key.push((17usize, 0usize, 0usize)),
             TupleComponent.BorrowedText => key.push((21usize, 0usize, 0usize)),
             TupleComponent.StaticBytes => key.push((18usize, 0usize, 0usize)),
@@ -544,7 +548,6 @@ extend TupleComponent {
             TupleComponent.Outcome(outcome) => ValueType.Outcome(outcome),
             TupleComponent.Optional(payload) => ValueType.Optional(payload),
             TupleComponent.Pointee(other) => ValueType.from_value(other.value_type()),
-            TupleComponent.Pointer(access, pointee) => ValueType.Pointer(mettle_types.ThinPointer(access, pointee)),
             TupleComponent.StaticText => ValueType.Text(SliceBacking.Static),
             TupleComponent.BorrowedText => ValueType.Text(SliceBacking.Anonymous),
             TupleComponent.StaticBytes => ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
@@ -1012,7 +1015,7 @@ copy enum ValueType {
     Closure(NodeId),
     Concrete(Scalar), Integer(usize), Product(ProductId), ReadProduct(ProductId), MutReceiverResult(ProductId), Enumeration(EnumId),
     MutableBytes(SliceBacking), ByteArray(usize), ConstantArray(usize), Array(mettle_types.ScalarArray),
-    Pointer(mettle_types.ThinPointer), DoublePointer(PointerAccess, mettle_types.ThinPointer), ByteSlicePointer(PointerAccess),
+    DoublePointer(PointerAccess, mettle_types.ThinPointer), ByteSlicePointer(PointerAccess),
     Outcome(OutcomeType), Optional(mettle_types.CopyPayload), Text(SliceBacking), ReadByteProduct(ProductId),
     RawBytePointer(ProductId?, usize?), Callable(usize), RegionProduct(ProductId, SliceBacking),
     ExclusiveByteDescriptor(ProductId, SliceBacking), TrackedSlice(SliceElement, SliceBacking),
@@ -1049,7 +1052,7 @@ extend ValueType {
     }
 
     static fn from_data(read store: mettle_types.TypeStore, value: DataType): ValueType {
-        if let present((scalar, _)) = store.scalar_place(value) { ValueType.Concrete(scalar) } else if let present((array, _)) = store.array_place(value) { ValueType.Array(array) } else if let present((id, _)) = store.product_place(value) { ValueType.Product(id) } else if let present((id, _)) = store.enumeration_place(value) { ValueType.Enumeration(id) } else if let present((pointee, access)) = store.place_of(value) { ValueType.Pointer(mettle_types.ThinPointer(access, pointee)) } else if let present(pointer) = store.pointer_of(value) { ValueType.Pointer(pointer) } else { ValueType.from_value(value) }
+        if let present((scalar, _)) = store.scalar_place(value) { ValueType.Concrete(scalar) } else if let present((array, _)) = store.array_place(value) { ValueType.Array(array) } else if let present((id, _)) = store.product_place(value) { ValueType.Product(id) } else if let present((id, _)) = store.enumeration_place(value) { ValueType.Enumeration(id) } else if let present((pointee, access)) = store.place_of(value), let present(tid) = store.find_thin_pointer(mettle_types.ThinPointer(access, pointee)) { ValueType.Store(tid) } else { ValueType.from_value(value) }
     }
 
     // A value type for any data type that is not a store place or thin pointer.
@@ -1091,7 +1094,7 @@ extend ValueType {
             ValueType.Erased(_) | ValueType.ErasedPointer(_, _) | ValueType.Store(_) => true,
             ValueType.Enumeration(_) | ValueType.Outcome(_) | ValueType.Optional(_) => true,
             ValueType.ConstantArray(_) | ValueType.Array(_) => true,
-            ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => true,
+            ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => true,
             ValueType.Text(_) | ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList => true,
             _ => false
         }
@@ -1289,7 +1292,7 @@ extend IntegerTypes {
             ValueType.Erased(_) | ValueType.ErasedPointer(_, _) | ValueType.Store(_) => none,
             ValueType.Enumeration(_) | ValueType.Outcome(_) | ValueType.Optional(_) => none,
             ValueType.ConstantArray(_) | ValueType.Array(_) => none,
-            ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => none,
+            ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => none,
             ValueType.Text(_) => none,
             ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList => none,
             ValueType.Integer(index) => {
@@ -1359,15 +1362,13 @@ extend IntegerTypes {
             (ValueType.Store(_), _) | (_, ValueType.Store(_)) => false,
             (ValueType.Callable(a), ValueType.Callable(b)) => a == b,
             (ValueType.Callable(_), _) | (_, ValueType.Callable(_)) => false,
-            (ValueType.Pointer(a), ValueType.Pointer(b)) => a.is(b),
             (ValueType.DoublePointer(aa, ap), ValueType.DoublePointer(ba, bp)) => (aa as u32) == (ba as u32) && ap.is(bp),
-            (ValueType.DoublePointer(aa, _), ValueType.Pointer(b)) | (ValueType.Pointer(b), ValueType.DoublePointer(aa, _)) => (aa as u32) == (b.access as u32),
             (ValueType.AtomicPlace(a), ValueType.AtomicPlace(b)) => a.is(b),
             (ValueType.AtomicOrdering, ValueType.AtomicOrdering) => true,
             (ValueType.VaList, ValueType.VaList) => true,
             (ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList, _) | (_, ValueType.AtomicPlace(_) | ValueType.AtomicOrdering | ValueType.VaList) => false,
             (ValueType.ByteSlicePointer(a), ValueType.ByteSlicePointer(b)) => a as u32 == b as u32,
-            (ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_), _) | (_, ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_)) => false,
+            (ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_), _) | (_, ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_)) => false,
             (ValueType.ByteArray(_), _) | (_, ValueType.ByteArray(_)) => false,
             (ValueType.Product(_), _) | (_, ValueType.Product(_)) => false,
             (ValueType.Enumeration(_), _) | (_, ValueType.Enumeration(_)) => false,
@@ -1594,8 +1595,6 @@ type ProductApplications {
     enum_indices: Map<(usize, usize, List<(usize, usize, usize)>), EnumId>
     enum_pending: List<List<Enumeration>>
     enum_variants: List<(EnumId, usize)>
-    // Pointer fields of enum applications, typed once the store exists.
-    enum_pointer_fields: List<(EnumId, usize, usize, mettle_types.ThinPointer)>
 }
 
 fn integer_type(read spelling: [u8]): Scalar? {
@@ -1766,10 +1765,30 @@ fn require_type(read store: mettle_types.TypeStore, mut body: Body, value: Value
     }
     if let ValueType.ByteSlicePointer(_) = expected {
         if actual.is_bytes() || actual.is_text() || actual.slice().is_present() { return }
-        if let ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.MutableBytes(_) | ValueType.Pointer(_) | ValueType.Array(_) = actual { return }
+        if let ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.MutableBytes(_) | ValueType.Array(_) = actual { return }
+        if let ValueType.Store(tid) = actual, store.is_pointer(tid) { return }
     }
-    if let ValueType.Pointer(_) = expected {
+    if let ValueType.Store(etid) = expected, store.is_pointer(etid) {
         if let ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) = actual { return }
+        if let ValueType.Store(atid) = actual, store.is_pointer(atid) {
+            let ep = read store.pointer(etid)
+            let ap = read store.pointer(atid)
+            let e_mut = if let mettle_types.store.records.ParameterMode.Mut = ep.mode { true } else { false }
+            let a_mut = if let mettle_types.store.records.ParameterMode.Mut = ap.mode { true } else { false }
+            if (!e_mut || a_mut) && ap.payload.same(ep.payload) { return }
+        }
+        if let ValueType.DoublePointer(aa, _) = actual {
+            let ep = read store.pointer(etid)
+            let e_mut = if let mettle_types.store.records.ParameterMode.Mut = ep.mode { true } else { false }
+            let a_mut = if let PointerAccess.Mut = aa { true } else { false }
+            if a_mut == e_mut { return }
+        }
+    }
+    if let ValueType.DoublePointer(ea, _) = expected, let ValueType.Store(atid) = actual, store.is_pointer(atid) {
+        let ap = read store.pointer(atid)
+        let e_mut = if let PointerAccess.Mut = ea { true } else { false }
+        let a_mut = if let mettle_types.store.records.ParameterMode.Mut = ap.mode { true } else { false }
+        if a_mut == e_mut { return }
     }
     if let ValueType.Product(_) = actual {
         record_type_mismatch(mut body, expected, actual, span)
@@ -1779,11 +1798,19 @@ fn require_type(read store: mettle_types.TypeStore, mut body: Body, value: Value
         record_type_mismatch(mut body, expected, actual, span)
         throw CheckError(CheckPhase.Type, span, "value does not match the expected callable type")
     }
-    if let ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) = expected {
+    if let ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) = expected {
         record_type_mismatch(mut body, expected, actual, span)
         throw CheckError(CheckPhase.Type, span, "value does not match the expected raw pointer type")
     }
-    if let ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) = actual {
+    if let ValueType.Store(tid) = expected, store.is_pointer(tid) {
+        record_type_mismatch(mut body, expected, actual, span)
+        throw CheckError(CheckPhase.Type, span, "value does not match the expected raw pointer type")
+    }
+    if let ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) = actual {
+        record_type_mismatch(mut body, expected, actual, span)
+        throw CheckError(CheckPhase.Type, span, "expected a scalar, found a raw pointer")
+    }
+    if let ValueType.Store(tid) = actual, store.is_pointer(tid) {
         record_type_mismatch(mut body, expected, actual, span)
         throw CheckError(CheckPhase.Type, span, "expected a scalar, found a raw pointer")
     }
@@ -1832,7 +1859,6 @@ fn value_field_type(field: FieldType, span: Span): ValueType throws CheckError {
         FieldType.ByteSlicePointer(access) => ValueType.ByteSlicePointer(access),
         FieldType.ErasedPointer(access, shape) => ValueType.ErasedPointer(access, shape),
         FieldType.MutableRegionBytes => ValueType.MutableBytes(SliceBacking.Anonymous),
-        FieldType.ThinPointer(access, pointee) => ValueType.Pointer(mettle_types.ThinPointer(access, pointee)),
         FieldType.Store(id) => ValueType.Store(id)
     }
 }
@@ -1975,7 +2001,7 @@ fn owned_product_value(read declarations: List<Declarations>, read layouts: List
             let supported = match member.field_type {
                 FieldType.Scalar(scalar) => !scalar.is(Scalar.Never),
                 FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) | FieldType.Text(SliceBacking.Static) | FieldType.Text(SliceBacking.Anonymous) | FieldType.Text(SliceBacking.Parameter(0usize)) | FieldType.Callable(_) | FieldType.Optional(_) | FieldType.Array(_) | FieldType.ByteSlicePointer(_) | FieldType.Store(_) => true,
-                FieldType.ThinPointer(_, _) | FieldType.ErasedPointer(_, _) | FieldType.RegionProduct(_, 0usize, PointerAccess.Mut) | FieldType.ErasedMutWrite(_, 0usize) => true,
+                FieldType.ErasedPointer(_, _) | FieldType.RegionProduct(_, 0usize, PointerAccess.Mut) | FieldType.ErasedMutWrite(_, 0usize) => true,
                 FieldType.Product(target) => {
                     if layouts[target.module_index][target.index].value_eligible { true }
                     else {
@@ -2080,16 +2106,14 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     var declarations = take scopes
     // Erased shapes first: owner applications over `any I` (`heap any I`) carry their shape.
     collect_erased_types(sources, mut declarations, mounts, libraries)
-    var applications = try collect_product_applications(sources, mut declarations, mounts, libraries, constant_items)
     var registry = TypeRegistry.new(sources.len())
     declare_nominals(sources, declarations, mut registry)
+    var applications = try collect_product_applications(sources, mut declarations, mounts, libraries, constant_items, mut registry)
     link_all(sources, declarations, libraries, mut registry)
     try define_nominals(sources, declarations, mounts, libraries, mut registry)
     try annotate_modules(sources, declarations, mounts, libraries, mut registry)
     registry.store.intern_native_views()
-    patch_enum_pointer_fields(registry.store, mut declarations, applications)
     collect_callable_types(registry.store, sources, mut declarations, mounts, libraries)
-    applications.enum_pointer_fields.clear()
     for owner in 0usize..declarations.len() {
         declarations[owner].typed_annotations = core.mem.replace(mut registry.annotations[owner], Map<u32, TypeId>())
     }
@@ -2135,24 +2159,24 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                     none => { break },
                     present(ProductDemand.UnaryDefault(origin, argument, span)) => {
                         try materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            registry.store, mut applications, origin, present(argument), span, owner)
+                            mut registry, mut applications, origin, present(argument), span, owner)
                         link_all(sources, declarations, libraries, mut registry)
                         if dependent_product_instance(declarations, origin, argument).is_none() { throw unsupported(span) }
                     },
                     present(ProductDemand.MultiGeneric(scope, origin, args, span)) => {
                         try materialize_multi_generic(sources, mut declarations, mut product_states, mounts, libraries,
-                            registry.store, mut applications, scope, origin, take args, span)
+                            mut registry, mut applications, scope, origin, take args, span)
                         link_all(sources, declarations, libraries, mut registry)
                         if !declarations[scope].product_applications.contains_key(span.begin) { throw unsupported(span) }
                     },
                     present(ProductDemand.UnaryEnumDefault(origin, argument, span)) => {
                         try materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            registry.store, mut applications, origin, argument, span)
+                            mut registry, mut applications, origin, argument, span)
                         link_all(sources, declarations, libraries, mut registry)
                     },
                     present(ProductDemand.GenericMethod(product, name, span)) => {
                         try materialize_generic_member(sources, mut declarations, mut product_states, mounts, libraries,
-                            registry.store, mut applications, mut pending, product, name, false, span)
+                            mut registry, mut applications, mut pending, product, name, false, span)
                         link_all(sources, declarations, libraries, mut registry)
                         let key = (0u8, product.index, name.as_slice().to_vec())
                         if !declarations[product.module_index].inherent_methods.contains_key(key) { throw unsupported(span) }
@@ -2160,7 +2184,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                     present(ProductDemand.GenericApplyProduct(scope, callee_id, span)) => {
                         let empty_env = Map<List<u8>, TypeIdentity>()
                         try materialize_generic_apply_product(sources, mut declarations, mut product_states, mounts, libraries,
-                            registry.store, mut applications, scope, callee_id, span, empty_env)
+                            mut registry, mut applications, scope, callee_id, span, empty_env)
                         link_all(sources, declarations, libraries, mut registry)
                         if !declarations[scope].product_applications.contains_key(span.begin) { throw unsupported(span) }
                     },
@@ -2287,15 +2311,15 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             CheckedDefinition.Product(request) => {
                 let mat = match take request {
                     ProductDemand.Binary(request) =>
-                        capture materialize_binary_product(sources, mut declarations, mut product_states, mounts, libraries, registry.store, mut applications, request),
+                        capture materialize_binary_product(sources, mut declarations, mut product_states, mounts, libraries, mut registry, mut applications, request),
                     ProductDemand.RefCell(core, payload, span) =>
                         capture materialize_ref_cell(sources, mut declarations, mut product_states, mounts, libraries, registry.store, core, payload, span),
                     ProductDemand.Tuple(owner, annotation, components) =>
                         capture materialize_tuple(sources, mut declarations, mut product_states, mounts, libraries,
-                            registry.store, mut applications, owner, annotation, components.as_slice()),
+                            mut registry, mut applications, owner, annotation, components.as_slice()),
                     ProductDemand.TupleExpr(owner, tuple_id, components, span) =>
                         capture materialize_tuple_expr(sources, mut declarations, mut product_states, mounts, libraries,
-                            registry.store, mut applications, owner, tuple_id, components.as_slice(), span),
+                            mut registry, mut applications, owner, tuple_id, components.as_slice(), span),
                     ProductDemand.GenericApplyProduct(scope, callee_id, span) => {
                         var outer_env = Map<List<u8>, TypeIdentity>()
                         if !arguments.is_empty() {
@@ -2318,17 +2342,17 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                             }
                         }
                         capture materialize_generic_apply_product(sources, mut declarations, mut product_states, mounts, libraries,
-                            registry.store, mut applications, scope, callee_id, span, outer_env)
+                            mut registry, mut applications, scope, callee_id, span, outer_env)
                     },
                     ProductDemand.GenericMethod(product, method_name, span) =>
                         capture materialize_generic_member(sources, mut declarations, mut product_states, mounts, libraries,
-                            registry.store, mut applications, mut pending, product, method_name, false, span),
+                            mut registry, mut applications, mut pending, product, method_name, false, span),
                     ProductDemand.GenericConstructor(product, span) =>
                         capture materialize_generic_member(sources, mut declarations, mut product_states, mounts, libraries,
-                            registry.store, mut applications, mut pending, product, b"".to_vec(), true, span),
+                            mut registry, mut applications, mut pending, product, b"".to_vec(), true, span),
                     ProductDemand.RegionalWitness(contract, product, span) => capture {
                         let (implementation_owner, first) = try materialize_regional_witness(sources, mut declarations,
-                            mut product_states, mounts, libraries, registry.store, mut applications, contract, product, span)
+                            mut product_states, mounts, libraries, mut registry, mut applications, contract, product, span)
                         if !library_packages.contains(sources[implementation_owner].package_index) {
                             for function in first..declarations[implementation_owner].functions.len() {
                                 if enqueued.insert((implementation_owner, function)) {
@@ -2339,16 +2363,16 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                     },
                     ProductDemand.DefaultProduct(scope, origin, span) =>
                         capture materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            registry.store, mut applications, origin, none, span, scope),
+                            mut registry, mut applications, origin, none, span, scope),
                     ProductDemand.UnaryDefault(origin, argument, span) =>
                         capture materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            registry.store, mut applications, origin, present(argument), span, owner),
+                            mut registry, mut applications, origin, present(argument), span, owner),
                     ProductDemand.MultiGeneric(scope, origin, args, span) =>
                         capture materialize_multi_generic(sources, mut declarations, mut product_states, mounts, libraries,
-                            registry.store, mut applications, scope, origin, take args, span),
+                            mut registry, mut applications, scope, origin, take args, span),
                     ProductDemand.UnaryEnumDefault(origin, argument, span) =>
                         capture materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
-                            registry.store, mut applications, origin, argument, span)
+                            mut registry, mut applications, origin, argument, span)
                 }
                 match mat {
                     success(_) => {

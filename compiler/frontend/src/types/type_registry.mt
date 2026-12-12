@@ -828,11 +828,6 @@ pub fn identity_type(read sources: List<SourceModule>, read declarations: List<D
             let present(payload) = pointee_type(sources, declarations, libraries, mut registry, pointee) else { return none }
             present(optional_of(mut registry, payload))
         },
-        TypeIdentity.Pointer(access, pointee) => {
-            let present(payload) = pointee_type(sources, declarations, libraries, mut registry, pointee) else { return none }
-            let mode = match access { PointerAccess.Read => ParameterMode.Read, PointerAccess.Mut => ParameterMode.Mut }
-            present(registry.store.pointer_type(payload, mode))
-        },
         TypeIdentity.ErasedView(shape) => erased_shape_type(sources, declarations, mut registry, shape),
         TypeIdentity.Store(id) => present(id),
         TypeIdentity.Erased => none
@@ -907,12 +902,6 @@ pub fn link_tuples(read sources: List<SourceModule>, read declarations: List<Dec
                         FieldType.Scalar(scalar) => present(scalar_type(scalar)),
                         FieldType.Product(id) => registry.product_type(id),
                         FieldType.Enumeration(id) => registry.enumeration_type(id),
-                        FieldType.ThinPointer(access, pointee) => {
-                            if let present(payload) = pointee_type(sources, declarations, libraries, mut registry, pointee) {
-                                let mode = if let PointerAccess.Mut = access { ParameterMode.Mut } else { ParameterMode.Read }
-                                present(registry.store.pointer_type(payload, mode))
-                            } else { none }
-                        },
                         FieldType.ErasedPointer(access, shape) => {
                             if let present(payload) = erased_shape_type(sources, declarations, mut registry, shape) {
                                 let mode = if let PointerAccess.Mut = access { ParameterMode.Mut } else { ParameterMode.Read }
@@ -958,4 +947,82 @@ pub fn link_all(read sources: List<SourceModule>, read declarations: List<Declar
         if after == before { break }
     }
     registry.store.intern_native_views()
+}
+
+pub fn pointer_identity(read sources: List<SourceModule>, read declarations: List<Declarations>, read libraries: Map<List<u8>, usize>,
+    mut registry: TypeRegistry, access: PointerAccess, pointee: Pointee): TypeId {
+    let mode = match access { PointerAccess.Read => ParameterMode.Read, PointerAccess.Mut => ParameterMode.Mut }
+    if let present(payload) = pointee_type(sources, declarations, libraries, mut registry, pointee) {
+        return registry.store.pointer_type(payload, mode)
+    }
+    registry.store.pointer_type(TypeId.u8(), mode)
+}
+
+pub fn register_application_product(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, id: ProductId, origin: ProductId,
+    read arguments: [TypeIdentity]) {
+    if registry.products.contains_key((id.module_index, id.index)) { return }
+    let present(origin_ty) = registry.product_type(origin) else { return }
+    var store_args = List<TypeId>()
+    for argument in arguments {
+        let present(ty) = identity_type(sources, declarations, libraries, mut registry, argument) else { return }
+        store_args.push(ty)
+    }
+    let instance = registry.store.instantiate_product(origin_ty, take store_args)
+    registry.store.register_native_product(id, { let copied0 = instance; copied0 })
+    let _ = registry.products.insert((id.module_index, id.index), instance)
+}
+
+pub fn register_application_enum(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, id: EnumId, origin: EnumId,
+    read arguments: [TypeIdentity]) {
+    if registry.enumerations.contains_key((id.module_index, id.index)) { return }
+    let present(origin_ty) = registry.enumeration_type(origin) else { return }
+    var store_args = List<TypeId>()
+    for argument in arguments {
+        let present(ty) = identity_type(sources, declarations, libraries, mut registry, argument) else { return }
+        store_args.push(ty)
+    }
+    let instance = registry.store.instantiate_product(origin_ty, take store_args)
+    registry.store.register_native_enumeration(id, { let copied0 = instance; copied0 })
+    let _ = registry.enumerations.insert((id.module_index, id.index), instance)
+}
+
+pub fn register_tuple_product(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, id: ProductId,
+    read fields: [super.super.ProductField]) {
+    if registry.products.contains_key((id.module_index, id.index)) { return }
+    var elements = List<TypeId>()
+    for field in fields {
+        let element: TypeId? = match field.field_type {
+            FieldType.Scalar(scalar) => present(scalar_type(scalar)),
+            FieldType.Product(pid) => registry.product_type(pid),
+            FieldType.Enumeration(eid) => registry.enumeration_type(eid),
+            FieldType.ErasedPointer(access, shape) => {
+                if let present(payload) = erased_shape_type(sources, declarations, mut registry, shape) {
+                    let mode = if let PointerAccess.Mut = access { ParameterMode.Mut } else { ParameterMode.Read }
+                    present(registry.store.pointer_type(payload, mode))
+                } else { none }
+            },
+            FieldType.ByteSlicePointer(access) => {
+                let slice = registry.store.slice_type(TypeId.u8())
+                let mode = if let PointerAccess.Mut = access { ParameterMode.Mut } else { ParameterMode.Read }
+                present(registry.store.pointer_type(slice, mode))
+            },
+            FieldType.Array(array) => {
+                let count = registry.store.constant(TypeId.usize(), array.count as i64)
+                present(registry.store.array_type(scalar_type(array.element), count))
+            },
+            FieldType.Optional(payload) => {
+                pointee_type(sources, declarations, libraries, mut registry, Pointee.from_optional(payload))
+            },
+            FieldType.Store(tid) => present(tid),
+            _ => present(TypeId.unknown())
+        }
+        let present(ty) = element else { return }
+        elements.push(ty)
+    }
+    let ty = registry.store.structural(AggregateKind.Tuple, take elements)
+    registry.store.register_native_product(id, { let copied0 = ty; copied0 })
+    let _ = registry.products.insert((id.module_index, id.index), ty)
 }

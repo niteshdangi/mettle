@@ -722,7 +722,6 @@ pub parent fn field_data_type(read types: mettle_types.TypeStore, field: FieldTy
         FieldType.Callable(id) => DataType.Callable(id),
         FieldType.ByteSlicePointer(access) => DataType.ByteSlicePointer(access),
         FieldType.ErasedPointer(_, shape) => DataType.Erased(shape),
-        FieldType.ThinPointer(access, pointee) => types.thin_pointer(mettle_types.ThinPointer(access, pointee)),
         FieldType.Store(id) => DataType.Store(id),
         _ => { throw LoweringError.Inconsistent(span) }
     }

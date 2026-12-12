@@ -11,7 +11,7 @@ import super.store_support.{ require_value_type, store_deref_info, store_enum_id
 
 fn assembly_accepts_value<region r>(read context: Context<region r>, mut body: Body, class: assembly.RegisterClass, value: ValueType, span: Span): Unit throws CheckError {
     match value {
-        ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => {
+        ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => {
             if let assembly.RegisterClass.GeneralByte = class {
                 throw CheckError(CheckPhase.Assembly, span, "operand type is not supported by the native assembly register class")
             }
@@ -215,7 +215,6 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                     present(ValueType.Product(p)) => EffectPayload.Value(mettle_types.CopyPayload.Product(p)),
                     present(ValueType.Enumeration(e)) => EffectPayload.Value(mettle_types.CopyPayload.Enumeration(e)),
                     present(ValueType.Optional(cp)) => cp.as_effect(true),
-                    present(ValueType.Pointer(pt)) => EffectPayload.Pointer(pt),
                     present(ValueType.Store(tid)) => EffectPayload.Value(mettle_types.CopyPayload.Store(tid)),
                     _ => EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.Unit))
                 }
@@ -761,7 +760,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                     let _ = body.addressed_locals.insert(addressed)
                 }
             } else if let ValueType.Optional(_) | ValueType.Enumeration(_) | ValueType.Outcome(_) = actual {
-            } else if let ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) | ValueType.Text(SliceBacking.Anonymous) | ValueType.Text(SliceBacking.Static) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous) | ValueType.TrackedSlice(_, _) | ValueType.MutableBytes(_) = actual {
+            } else if let ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) | ValueType.Text(SliceBacking.Anonymous) | ValueType.Text(SliceBacking.Static) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous) | ValueType.TrackedSlice(_, _) | ValueType.MutableBytes(_) = actual {
             } else if let ValueType.Closure(_) = actual {}
             else if let ValueType.Store(tid) = actual {
                 if !wildcard && (context.types.store.is_product(tid) || context.types.store.is_array(tid)) {
@@ -879,7 +878,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                     }
                 }
                 let is_raw_ptr = match pv {
-                    present(ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_)) => true,
+                    present(ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_)) => true,
                     present(ValueType.Store(tid)) => context.types.store.is_pointer(tid),
                     _ => false
                 }
@@ -888,17 +887,11 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                 }
                 let expected_rhs: ValueType? = if let present(p_actual) = pv {
                     match p_actual {
-                        ValueType.Pointer(pt) => {
-                            if let PointerAccess.Read = pt.access {
-                                throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter")
-                            }
-                            present(ValueType.from_data(context.types.store, pt.pointee.value_type()))
-                        },
                         ValueType.DoublePointer(acc, inner) => {
                             if let PointerAccess.Read = acc {
                                 throw CheckError(CheckPhase.Type, node(parsed, ptr_id).span, "invalid primitive operation or operand types")
                             }
-                            present(ValueType.Pointer(inner))
+                            present(ValueType.Store(context.types.store.thin_pointer_id(inner)))
                         },
                         ValueType.ByteSlicePointer(acc) => {
                             if let PointerAccess.Read = acc {

@@ -1413,7 +1413,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                         if !values[expected].is(ty) || !values[desired].is(ty) {
                             throw InvalidIr(Violation.Operand, span)
                         }
-                        let payload = EffectPayload.Pointer(pointer)
+                        let payload = program.types.effect_thin_pointer(pointer)
                         DataType.Outcome(OutcomeType(payload, payload))
                     },
                     _ => throw InvalidIr(Violation.Operand, span),
@@ -1763,7 +1763,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                         (if let DataType.MutableBytes(_) | DataType.ReadByteProduct(_) = result { true } else { false }) {
                         EffectPayload.Value(CopyPayload.Text)
                     } else if program.types.stored_type(result).is_present() {
-                        EffectPayload.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
+                        program.types.effect_thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
                     } else { throw InvalidIr(Violation.Effect, span) }
                 let present(err) = program.types.effect_payload(error) else { throw InvalidIr(Violation.Effect, span) }
                 let outcome = OutcomeType(ok, err)

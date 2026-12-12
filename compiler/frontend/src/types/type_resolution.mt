@@ -5,6 +5,7 @@ import mettle_foundation.Span
 import super.super.interface_solving.interfaces
 import mettle_syntax.{ NodeKind, Parsed, SyntaxNode }
 import mettle_types.{ CallableSignature, DataType, EffectPayload, EnumId, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
+import super.type_registry.{ TypeRegistry, pointer_identity, register_tuple_product }
 import super.super.{ AliasId, AliasState, CheckError, CheckPhase, Declarations, Local, ModuleVisibility, NominalType, ProductApplications, ProductField, ProductHeader, ProductParameter, ProductState, SourceFile, SourceModule, TupleComponent, all_default_parameters, annotation_nominal, atomic_scalar_field, byte_slice_annotation, child, concrete_nominal, field_effect_payload, generic_type_argument, intern_enum_application, intern_product_application, intern_ref_cell, name, node, primitive_scalar, product_field_type, product_pointee, ref_cell_application, scalar_array_annotation, source_file, thin_pointer_access, unsupported }
 
 internal copy enum TypeBindings { Empty, Outer, Local(usize) }
@@ -151,7 +152,8 @@ fn effect_payload_from_pointee(value: Pointee, optional: bool, span: Span): Effe
     payload.as_effect(optional)
 }
 
-internal fn intern_tuple(read declarations: List<Declarations>, mut applications: ProductApplications,
+internal fn intern_tuple(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, mut applications: ProductApplications,
     read parsed: Parsed, owner: usize, tuple: SyntaxNode, read components: [TupleComponent]): ProductId throws CheckError {
     let key = tuple_key(components)
     if let present(existing) = applications.tuples.get(key) { return *existing }
@@ -188,6 +190,7 @@ internal fn intern_tuple(read declarations: List<Declarations>, mut applications
             },
             TupleComponent.Pointee(Pointee.Store(id)) => {
                 name.extend_from_slice(b"Store")
+                copyable = copyable && registry.store.is_copy(id)
                 FieldType.Store(id)
             },
             TupleComponent.Pointee(_) => { throw unsupported(tuple.span) },
@@ -216,10 +219,6 @@ internal fn intern_tuple(read declarations: List<Declarations>, mut applications
                 }
                 FieldType.Optional(payload)
             },
-            TupleComponent.Pointer(access, pointee) => {
-                name.extend_from_slice(b"ptr")
-                FieldType.ThinPointer(access, pointee)
-            },
             TupleComponent.StaticText => {
                 name.extend_from_slice(b"Text")
                 FieldType.Text(SliceBacking.Static)
@@ -244,6 +243,7 @@ internal fn intern_tuple(read declarations: List<Declarations>, mut applications
     let product = ProductId(owner, declarations[owner].products.len() + applications.pending[owner].len())
     let declaration = child(parsed, tuple, 0u32)
     let members_node = SyntaxNode(NodeKind.Tuple, tuple.span, tuple.tokens, tuple.children, tuple.operation, false)
+    register_tuple_product(sources, declarations, libraries, mut registry, product, fields.as_slice())
     applications.pending[owner].push(ProductHeader(declaration, take name, members_node, Map<List<u8>, usize>(),
         List<ProductParameter>(), none, none, false, copyable, ModuleVisibility.Private, none, present(take fields), 0u8))
     let stored = product
@@ -252,8 +252,8 @@ internal fn intern_tuple(read declarations: List<Declarations>, mut applications
 }
 
 internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: List<Declarations>,
-    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, mut applications: ProductApplications,
-    read outer: Map<List<u8>, TypeIdentity>, first: TypeWork): Pointee throws CheckError {
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry,
+    mut applications: ProductApplications, read outer: Map<List<u8>, TypeIdentity>, first: TypeWork): Pointee throws CheckError {
     var work = List<TypeWork>()
     var values = List<Pointee>()
     var tuple_components = List<TupleComponent>()
@@ -488,7 +488,8 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
             },
             TypeWork.PushTuplePointer(access) => {
                 let value = values.pop().or_panic()
-                tuple_components.push(TupleComponent.Pointer(access, value))
+                let tid = pointer_identity(sources, declarations, libraries, mut registry, access, value)
+                tuple_components.push(TupleComponent.Pointee(Pointee.Store(tid)))
             },
             TypeWork.PushTupleText => {
                 tuple_components.push(TupleComponent.StaticText)
@@ -506,8 +507,8 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
             TypeWork.Tuple(scope, tuple) => {
                 let count = (tuple.children.end - tuple.children.begin) as usize
                 let mark = tuple_components.len() - count
-                let id = try intern_tuple(declarations, mut applications, source_file(sources, scope).syntax,
-                    scope, tuple, read tuple_components.as_slice()[mark..])
+                let id = try intern_tuple(sources, declarations, libraries, mut registry, mut applications,
+                    source_file(sources, scope).syntax, scope, tuple, read tuple_components.as_slice()[mark..])
                 tuple_components.truncate(mark)
                 values.push(Pointee.Product(id))
             },
@@ -524,11 +525,11 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                 if frame.index == parameters.len() {
                     let environment = environments.pop().or_panic()
                     if frame.is_enum {
-                        values.push(Pointee.Enumeration(intern_enum_application(declarations, mut applications,
-                            EnumId(frame.origin.module_index, frame.origin.index), take environment.arguments, frame.span, frame.depth)))
+                        values.push(Pointee.Enumeration(intern_enum_application(sources, declarations, libraries, mut registry,
+                            mut applications, EnumId(frame.origin.module_index, frame.origin.index), take environment.arguments, frame.span, frame.depth)))
                     } else {
-                        values.push(Pointee.Product(intern_product_application(declarations, mut applications,
-                            frame.origin, take environment.arguments, frame.span, frame.depth)))
+                        values.push(Pointee.Product(intern_product_application(sources, declarations, libraries, mut registry,
+                            mut applications, frame.origin, take environment.arguments, frame.span, frame.depth)))
                     }
                 } else {
                     if frame.index < frame.actual_count {
@@ -559,7 +560,8 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                         if let present(value) = substituted {
                             work.push(TypeWork.Bind(frame, present(value)))
                         } else if actual.kind.is(NodeKind.TypeSources) || actual.kind.is(NodeKind.TypeBorrow) {
-                            work.push(TypeWork.Bind(frame, present(TypeIdentity.Pointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8)))))
+                            let tid = pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, Pointee.Scalar(Scalar.U8))
+                            work.push(TypeWork.Bind(frame, present(TypeIdentity.Store(tid))))
                         } else if byte_slice_annotation(source.bytes.as_slice(), parsed, actual) ||
                             actual.kind.is(NodeKind.TypeSlice) {
                             if !parameters[frame.index].unsized {
@@ -570,11 +572,11 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                             if actual.kind.is(NodeKind.TypeSlice) {
                                 let elem = node(parsed, child(parsed, actual, 0u32))
                                 let resolved = if let TypeBindings.Local(index) = frame.bindings {
-                                    capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
-                                        environments[index].substitutions, TypeWork.Target(frame.scope, elem, TypeBindings.Outer, frame.depth, false))
+                                    capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                                        mut applications, environments[index].substitutions, TypeWork.Target(frame.scope, elem, TypeBindings.Outer, frame.depth, false))
                                 } else {
-                                    capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
-                                        outer, TypeWork.Target(frame.scope, elem, frame.bindings, frame.depth, false))
+                                    capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                                        mut applications, outer, TypeWork.Target(frame.scope, elem, frame.bindings, frame.depth, false))
                                 }
                                 if let success(found) = resolved, SliceElement.from_pointee(found).is_present() { element = found }
                             }
@@ -605,16 +607,19 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                             let access = try thin_pointer_access(source.bytes.as_slice(), parsed, actual)
                             let pointee = node(parsed, child(parsed, actual, 0u32))
                             if pointee.kind.is(NodeKind.TypeSlice) {
-                                work.push(TypeWork.Bind(frame, present(TypeIdentity.Pointer(access, Pointee.Scalar(Scalar.U8)))))
+                                let tid = pointer_identity(sources, declarations, libraries, mut registry, access, Pointee.Scalar(Scalar.U8))
+                                work.push(TypeWork.Bind(frame, present(TypeIdentity.Store(tid))))
                             } else if pointee.kind.is(NodeKind.TypeArray) {
-                                work.push(TypeWork.Bind(frame, present(TypeIdentity.Pointer(access,
-                                    Pointee.Array(try scalar_array_annotation(source.bytes.as_slice(), parsed, pointee))))))
+                                let arr = Pointee.Array(try scalar_array_annotation(source.bytes.as_slice(), parsed, pointee))
+                                let tid = pointer_identity(sources, declarations, libraries, mut registry, access, arr)
+                                work.push(TypeWork.Bind(frame, present(TypeIdentity.Store(tid))))
                             } else {
                                 work.push(TypeWork.BindPointer(frame, access))
                                 work.push(TypeWork.Target(frame.scope, pointee, frame.bindings, frame.depth + 1usize, frame.alias_rhs))
                             }
                         } else if actual.kind.is(NodeKind.TypeCallable) {
-                            work.push(TypeWork.Bind(frame, present(TypeIdentity.Pointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8)))))
+                            let tid = pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, Pointee.Scalar(Scalar.U8))
+                            work.push(TypeWork.Bind(frame, present(TypeIdentity.Store(tid))))
                         } else {
                             work.push(TypeWork.Bind(frame, none))
                             work.push(TypeWork.Target(frame.scope, actual, frame.bindings, frame.depth + 1usize, frame.alias_rhs))
@@ -658,7 +663,8 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                 work.push(TypeWork.Argument(next))
             },
             TypeWork.BindPointer(frame, access) => {
-                let argument = TypeIdentity.Pointer(access, values.pop().or_panic())
+                let tid = pointer_identity(sources, declarations, libraries, mut registry, access, values.pop().or_panic())
+                let argument = TypeIdentity.Store(tid)
                 let stored = argument
                 let parameter = if frame.is_enum {
                     read declarations[frame.origin.module_index].enumerations[frame.origin.index].parameters[frame.index]
@@ -700,8 +706,8 @@ fn callable_signature(read store: mettle_types.TypeStore, read sources: List<Sou
             if args.children.end - args.children.begin != 2u32 { return none }
             let ok_node = try generic_type_argument(parsed, child(parsed, args, 0u32))
             let err_node = try generic_type_argument(parsed, child(parsed, args, 1u32))
-            let ok = try field_effect_payload(sources, declarations, mounts, libraries, owner, none, ok_node)
-            let err = try field_effect_payload(sources, declarations, mounts, libraries, owner, none, err_node)
+            let ok = try field_effect_payload(store, sources, declarations, mounts, libraries, owner, none, ok_node)
+            let err = try field_effect_payload(store, sources, declarations, mounts, libraries, owner, none, err_node)
             (Scalar.Unit, present(OutcomeType(ok, err)))
         } else { return none }
     let error = if count == off + 3u32 {
@@ -755,9 +761,9 @@ fn callable_signature(read store: mettle_types.TypeStore, read sources: List<Sou
                 }
             } else { return none }
         } else if annotation.kind.is(NodeKind.TypePointer) {
-            let FieldType.ThinPointer(access, pointee) =
-                try product_field_type(sources, declarations, mounts, libraries, owner, none, annotation) else { return none }
-            store.thin_pointer(mettle_types.ThinPointer(access, pointee))
+            let FieldType.Store(tid) =
+                try product_field_type(store, sources, declarations, mounts, libraries, owner, none, annotation) else { return none }
+            DataType.Store(tid)
         } else if let present(scalar) = callable_scalar(source, annotation) {
             DataType.Scalar(scalar)
         } else {
