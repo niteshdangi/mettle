@@ -77,7 +77,7 @@ internal fn atomic_path<region r>(read context: Context<region r>, owner: Syntax
 }
 
 // True when `path` names `core.ptr.<name>` and `core` is not shadowed.
-fn core_ptr_fn<region r>(read context: Context<region r>, path: SyntaxNode, read name: [u8]): bool throws CheckError {
+internal fn core_ptr_fn<region r>(read context: Context<region r>, path: SyntaxNode, read name: [u8]): bool throws CheckError {
     let present(root) = take try intrinsic_root(context, path, name, b"ptr") else { return false }
     unshadowed_core_module(context, context.owner.module_index, root)
 }

@@ -318,13 +318,35 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
                     constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none, false))
                     continue
                 }
-                if !extent.kind.is(NodeKind.Integer) || !array.kind.is(NodeKind.Array) { throw unsupported(annotation.span) }
+                if !extent.kind.is(NodeKind.Integer) || (!array.kind.is(NodeKind.Array) && !array.kind.is(NodeKind.Repeat)) {
+                    throw unsupported(annotation.span)
+                }
                 let scalar = try scalar_type(bytes, element)
                 if !scalar.has_scalar_storage() { throw unsupported(element.span) }
                 let (suffix, length) = try integer(read bytes[extent.span.begin as usize..extent.span.end as usize], extent.span)
                 if let present(kind) = suffix {
                     let limit = kind.integer_mask() >> (kind.is_signed() as u32)
                     if length > limit { throw CheckError(CheckPhase.Type, extent.span, "integer literal is outside its type") }
+                }
+                if array.kind.is(NodeKind.Repeat) {
+                    let rep_elem = child(parsed, array, 0u32)
+                    let rep_cnt = node(parsed, child(parsed, array, 1u32))
+                    if !rep_cnt.kind.is(NodeKind.Integer) { throw unsupported(rep_cnt.span) }
+                    let (rsuf, rlen) = try integer(read bytes[rep_cnt.span.begin as usize..rep_cnt.span.end as usize], rep_cnt.span)
+                    if let present(kind) = rsuf {
+                        let limit = kind.integer_mask() >> (kind.is_signed() as u32)
+                        if rlen > limit { throw CheckError(CheckPhase.Type, rep_cnt.span, "integer literal is outside its type") }
+                    }
+                    if rlen != length {
+                        throw CheckError(CheckPhase.Constant, array.span, "constant aggregate length does not match")
+                    }
+                    let count = length as usize
+                    constants.push(Constant(index, initializer, ConstantType.Scalar(scalar), visibility,
+                        present(ConstantArrayElements(constants.len() + 1usize, count, item.span, static_storage)), mutable_static))
+                    for _ in 0usize..count {
+                        constants.push(Constant(index, rep_elem, ConstantType.Scalar(scalar), ModuleVisibility.Private, none, false))
+                    }
+                    continue
                 }
                 let count = (array.children.end - array.children.begin) as usize
                 if length != count as u128 {

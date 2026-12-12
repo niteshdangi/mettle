@@ -135,6 +135,20 @@ internal fn product_pointee(read sources: List<SourceModule>, read declarations:
     if annotation.kind.is(NodeKind.TypeProjection) {
         return Pointee.Scalar(try declarations[from].interfaces.scalar_annotation(bytes, parsed, annotation))
     }
+    if annotation.kind.is(NodeKind.TypeOptional) && annotation.children.end - annotation.children.begin == 1u32 {
+        let inner = node(parsed, child(parsed, annotation, 0u32))
+        if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32,
+            read bytes[inner.span.begin as usize..inner.span.end as usize] == b"Text" {
+            return Pointee.OptionalText
+        }
+        let target = try product_pointee(sources, declarations, mounts, libraries, from, self_type, inner)
+        return match target {
+            Pointee.Scalar(s) => Pointee.OptionalScalar(s),
+            Pointee.Product(p) => Pointee.OptionalProduct(p),
+            Pointee.Enumeration(e) => Pointee.OptionalEnumeration(e),
+            _ => throw unsupported(annotation.span)
+        }
+    }
     if !annotation.kind.is(NodeKind.TypeName) { throw unsupported(annotation.span) }
     let end = annotation.children.end - 1u32
     if end == annotation.children.begin {

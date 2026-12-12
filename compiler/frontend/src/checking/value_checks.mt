@@ -424,6 +424,15 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
     let _ = mark_borrowed_deref_field_chain(parsed, mut body, operand0, false)
     let viewed = match value {
         present(ValueType.Product(product)) => present(ValueType.ReadProduct(product)),
+        present(ValueType.Array(arr)) => {
+            if let present(ValueType.TrackedSlice(SliceElement.Scalar(el), backing)) = expected_value, el.is(arr.element) {
+                present(ValueType.TrackedSlice(SliceElement.Scalar(el), backing))
+            } else if let present(ValueType.TrackedSlice(SliceElement.Byte, backing)) = expected_value, arr.element.is(Scalar.U8) {
+                present(ValueType.TrackedSlice(SliceElement.Byte, backing))
+            } else if let present(exp) = expected_value, exp.is_bytes() && arr.element.is(Scalar.U8) {
+                present(ValueType.BorrowedBytes)
+            } else { present(ValueType.Array(arr)) }
+        },
         present(other) => present(other),
         none => none
     }

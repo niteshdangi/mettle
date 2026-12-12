@@ -3,7 +3,7 @@ import alloc.vec.{ List, with_capacity };
 import core.iter.Iterator;
 import mettle_foundation.{ Diagnostics, Span };
 import mettle_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode };
-import mettle_types.{ DataType, EffectPayload, FieldType, Pointee, ProductId, Scalar, ScalarArray, SliceElement, TypeIdentity };
+import mettle_types.{ DataType, EffectPayload, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceElement, TypeIdentity };
 import super.super.checking.patterns.{ collect_tuple_pattern, enum_type, optional_pattern };
 import super.super.interface_solving.interfaces;
 import super.super.interface_solving.interface_conformance.{ interface_application, require_interface_proof, require_text_interface_proof };
@@ -11,13 +11,13 @@ import super.super.interface_solving.interface_signatures.typed_interface_signat
 import super.super.{ CallbackBound, CallbackOutput, CheckError, CheckPhase, ConstantType, Context, FunctionDeclaration, FunctionHeader, FunctionId, GenericArgument, GenericBounds, GenericCapture, InherentOwner, NominalType,
     ConstParameter, GenericLocal, GenericLoop, GenericMoves, GenericObligations, GenericPayload, GenericSignature, GenericType, TupleComponent, ValueType, child,
     has_byte_tail, integer, merge_generic_slots, name, node, owned_product_value, primitive_scalar, ProductDemand, scalar_type, source_file, unsupported };
-import super.super.types.nominal_types.{ byte_slice_annotation, inherited_read_contract, product_field_type, product_member, receiver_borrow_payload, single_read_payload,
+import super.super.types.nominal_types.{ byte_slice_annotation, inherited_read_contract, product_field_type, product_member, product_pointee, receiver_borrow_payload, single_read_payload,
     thin_pointee };
 import super.super.declaration.declaration_syntax.{ const_array_count, contains_generic_parameter, dependent_pointer, enumeration, generic_parameter, parameter_annotation,
     required_parameter_count, thin_pointer_access };
 import super.super.resolution.name_lookup.{ constant_target, constructor_target, declared_module, function_target, generated_constructor, inherent_instance_target, inherent_method_declaration, inside_module, module_path_target, ref_cell_new_root,
     static_method_declaration, visible_nominal };
-import super.super.resolution.intrinsics.{ intrinsic_root, macro_reference_scope, operator_span, type_query, unshadowed_core_module };
+import super.super.resolution.intrinsics.{ core_ptr_fn, intrinsic_root, macro_reference_scope, operator_span, type_query, unshadowed_core_module };
 import super.obligations.{ check_generic_format_argument, check_generic_mut_method, dependent_product_instance, generic_obligations, has_resolved_obligations, require_abstract_interface,
     require_concrete_bounds };
 import super.specialization.{ checked_type_identity, concrete_generic_type, generic_call_argument, generic_tuple_component,
@@ -1167,6 +1167,28 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
         }
         return if identity { GenericType.Scalar(Scalar.U64) } else { GenericType.StaticText }
     }
+    let is_null_mut = try core_ptr_fn(context, callee, b"null_mut")
+    if is_null_mut || (try core_ptr_fn(context, callee, b"null")) {
+        if let present(at) = capturing {
+            throw CheckError(CheckPhase.Effects, at, "try/capture requires a typed throwing expression")
+        }
+        let args = node(parsed, child(parsed, item, 1u32))
+        if args.children.begin != args.children.end {
+            throw CheckError(CheckPhase.Type, args.span, "function argument count does not match its parameters")
+        }
+        let type_args = node(parsed, child(parsed, application, 1u32))
+        if type_args.children.end - type_args.children.begin != 1u32 {
+            throw CheckError(CheckPhase.Type, type_args.span, "generic argument count does not match its type parameters")
+        }
+        let ty = try generic_type_argument(parsed, child(parsed, type_args, 0u32))
+        let acc = if is_null_mut { PointerAccess.Mut } else { PointerAccess.Read }
+        if let present(slot) = try generic_parameter(bytes, parsed, ty, signature.names) {
+            return GenericType.PointerParameter(acc, slot)
+        }
+        let pt = try product_pointee(context.sources, context.declarations, context.mounts,
+            context.libraries, context.owner.module_index, none, ty)
+        return GenericType.Pointer(mettle_types.ThinPointer(acc, pt))
+    }
     if macro_reference_scope(source, callee.span.begin).is_present() {
         throw unsupported(callee.span)
     }
@@ -1384,14 +1406,26 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
             }
             let source = source_file(context.sources, contract.module_index)
             let shape = try interfaces.method_shape(source.bytes.as_slice(), source.syntax, node(source.syntax, *declaration))
-            if let interfaces.Receiver.Static = shape.receiver_mode {} else {
-                throw CheckError(CheckPhase.Type, member.span, "instance function requires a receiver")
-            }
+            let has_recv = if let interfaces.Receiver.Static = shape.receiver_mode { false } else { true }
             try require_call_safety(shape.unsafe_call, moved.unsafe_context, member.span)
             if shape.error.is_present() || shape.type_binder.is_present() { throw unsupported(member.span) }
             let arguments = node(parsed, child(parsed, item, 1u32))
-            if (arguments.children.end - arguments.children.begin) as usize != shape.parameters.len() {
+            if (arguments.children.end - arguments.children.begin) as usize != shape.parameters.len() + (has_recv as usize) {
                 throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+            }
+            if has_recv {
+                let recv_op = child(parsed, arguments, 0u32)
+                let recv_actual = try check_generic_value(context, signature, parameters, mut moved, recv_op, false, false)
+                let recv_ok = match (shape.receiver_mode, recv_actual) {
+                    (interfaces.Receiver.Read, GenericType.ReadParameter(s)) => s == slot,
+                    (interfaces.Receiver.Read, GenericType.Parameter(s)) => s == slot,
+                    (interfaces.Receiver.Mut, GenericType.MutParameter(s)) => s == slot,
+                    (interfaces.Receiver.Take, GenericType.Parameter(s)) => s == slot,
+                    _ => false
+                }
+                if !recv_ok {
+                    throw CheckError(CheckPhase.Type, node(parsed, recv_op).span, "argument does not match the parameter type")
+                }
             }
             for position in 0usize..shape.parameters.len() {
                 let formal = node(source.syntax, shape.parameters[position])
@@ -1401,7 +1435,7 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
                 } else {
                     GenericType.Scalar(try scalar_type(source.bytes.as_slice(), annotation))
                 }
-                let operand = child(parsed, arguments, position as u32)
+                let operand = child(parsed, arguments, (position + (has_recv as usize)) as u32)
                 let actual = try check_generic_value(context, signature, parameters, mut moved, operand, false, true,
                     if let GenericType.Scalar(scalar) = required { present(scalar) } else { none })
                 try require_generic_type(actual, required, node(parsed, operand).span)
