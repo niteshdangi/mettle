@@ -62,7 +62,8 @@ pub type TypeStore {
     pub regional_substitutions: Map<List<u32>, u32>
     // The seed throws std::invalid_argument / std::length_error from interning and its callers
     // catch them; here the first such failure is recorded and the operation yields unknown.
-    pub fault: (read [u8] from static)?
+    // First failure message; empty when none (owned: native cannot yet lower optional static views).
+    pub fault: List<u8>
     pub erased_regions: Map<u32, u32>
     pub region_erasure_revision: u64
     pub region_erasure_type_count: usize
@@ -189,11 +190,11 @@ extend TypeStore {
     pub static fn new(): TypeStore {
         TypeStore(List<Entry>(), List<ProductType>(), List<ViewType>(), List<SliceType>(), RegionStore.new(),
             List<CallableType>(), List<TypeParameter>(), List<ErasedType>(), LookupData.new(), 0u32, 64u32,
-            VaListAbi.SysV64, Map<u32, List<TypeId>>(), 0u32, Map<List<u32>, u32>(), none, Map<u32, u32>(), 0u64, 0usize, builtin_names(), Map<u32, (u64, u64)>())
+            VaListAbi.SysV64, Map<u32, List<TypeId>>(), 0u32, Map<List<u32>, u32>(), List<u8>(), Map<u32, u32>(), 0u64, 0usize, builtin_names(), Map<u32, (u64, u64)>())
     }
 
     pub mut fn fail(message: read [u8] from static): TypeId {
-        if !self.fault.is_present() { self.fault = present(message) }
+        if self.fault.is_empty() { self.fault = message.to_vec() }
         TypeId.unknown()
     }
 
@@ -208,10 +209,9 @@ extend TypeStore {
         }
     }
 
-    pub mut fn take_failure(): (read [u8] from static)? {
-        let result = self.fault
-        self.fault = none
-        result
+    pub mut fn take_failure(): List<u8>? {
+        if self.fault.is_empty() { return none }
+        present(core.mem.replace(mut self.fault, List<u8>()))
     }
 
     pub fn entry_kind(ty: TypeId): EntryKind { self.entries[(ty.index - BUILTIN_TYPE_COUNT) as usize].kind }

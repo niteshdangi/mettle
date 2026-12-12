@@ -1447,12 +1447,8 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
 pub parent fn schedule_erasure(mut builder: Builder, read expressions: BodyFacts, id: NodeId, at: Span): bool {
     let present(erasure) = expressions.erasure(id) else { return false }
     builder.work.push(Work.Erase(id, at))
-    match erasure {
-        frontend.ErasedArgument.Upcast(inner, _) => builder.work.push(Work.EvaluateDirect(inner)),
-        frontend.ErasedArgument.Erase(_) => {
-            if let present(borrowed) = expressions.mutable_argument(id) { builder.work.push(Work.Borrow(borrowed, at, true)) }
-            else { builder.work.push(Work.EvaluateDirect(id)) }
-        }
-    }
+    if let present(inner) = erasure.upcast { builder.work.push(Work.EvaluateDirect(inner)) }
+    else if let present(borrowed) = expressions.mutable_argument(id) { builder.work.push(Work.Borrow(borrowed, at, true)) }
+    else { builder.work.push(Work.EvaluateDirect(id)) }
     true
 }

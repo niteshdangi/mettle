@@ -779,6 +779,8 @@ pub type ErasedMethod {
     pub mutable: bool
     pub parameters: alloc.vec.List<DataType>
     pub result: DataType
+    // Non-empty: why a call through the erased view is rejected (async methods).
+    pub unavailable: alloc.vec.List<u8>
 }
 
 // The dispatch shape of `any I`: I's methods in declaration order, then one slot per direct parent
@@ -787,6 +789,8 @@ pub type ErasedShape {
     pub name: alloc.vec.List<u8>
     pub methods: alloc.vec.List<ErasedMethod>
     pub parents: alloc.vec.List<usize>
+    // Non-empty: why the interface cannot be erased at all (methods taking Self inputs).
+    pub blocked: alloc.vec.List<u8>
 }
 
 pub copy type FunctionRef { pub module_index: usize; pub index: usize }
@@ -825,7 +829,7 @@ extend ErasedMethod {
     pub fn duplicate(): ErasedMethod {
         var parameters = alloc.vec.List<DataType>()
         for parameter in self.parameters.as_slice() { { let copied0 = parameter; parameters.push(copied0) } }
-        ErasedMethod(self.name.as_slice().to_vec(), self.mutable, take parameters, self.result)
+        ErasedMethod(self.name.as_slice().to_vec(), self.mutable, take parameters, self.result, self.unavailable.as_slice().to_vec())
     }
 }
 
@@ -835,6 +839,6 @@ extend ErasedShape {
         for method in self.methods.as_slice() { methods.push(method.duplicate()) }
         var parents = alloc.vec.List<usize>()
         for parent in self.parents.as_slice() { { let copied0 = parent; parents.push(copied0) } }
-        ErasedShape(self.name.as_slice().to_vec(), take methods, take parents)
+        ErasedShape(self.name.as_slice().to_vec(), take methods, take parents, self.blocked.as_slice().to_vec())
     }
 }

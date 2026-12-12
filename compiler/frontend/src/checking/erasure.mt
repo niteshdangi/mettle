@@ -80,9 +80,12 @@ internal fn erased_local<region r>(read context: Context<region r>, read body: B
 // Check `argument` where an erased view of `shape` is expected: either an erased view (passed on,
 // or upcast to a superinterface) or a concrete place borrowed and erased through its table.
 internal fn erased_argument<region r>(read context: Context<region r>, mut body: Body, argument: NodeId,
-    reachable: bool, shape: usize): bool throws CheckError {
+    reachable: bool, shape: usize, site: Span? = none): bool throws CheckError {
     let parsed = read context.source.syntax
     let span = node(parsed, argument).span
+    if blocked_shape(context, shape) {
+        throw CheckError(CheckPhase.Type, site.or(span), "interface method is not dispatchable with this erased contract")
+    }
     var inner = ungroup(parsed, argument)
     var explicit: bool? = none
     let outer = node(parsed, inner)
@@ -99,7 +102,7 @@ internal fn erased_argument<region r>(read context: Context<region r>, mut body:
         let present(path) = upcast_path(context, actual, shape) else {
             throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
         }
-        let key0 = argument.index; let _ = body.erasures.insert(key0, ErasedArgument.Upcast(inner, take path))
+        let key0 = argument.index; let _ = body.erasures.insert(key0, ErasedArgument(present(inner), take path, none))
         body.record(argument, Fact(present(ValueType.Erased(shape)), none, none))
         return value.is_present()
     }
@@ -112,12 +115,12 @@ internal fn erased_argument<region r>(read context: Context<region r>, mut body:
         let present(path) = upcast_path(context, found, shape) else {
             throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
         }
-        let key0 = argument.index; let _ = body.erasures.insert(key0, ErasedArgument.Upcast(inner, take path))
+        let key0 = argument.index; let _ = body.erasures.insert(key0, ErasedArgument(present(inner), take path, none))
         return true
     }
     let target = try erasure_target(actual, span)
     let table = try erased_table(context, shape, target, span)
-    let key0 = argument.index; let _ = body.erasures.insert(key0, ErasedArgument.Erase(table))
+    let key0 = argument.index; let _ = body.erasures.insert(key0, ErasedArgument(none, List<usize>(), present(table)))
     actual.is_present()
 }
 
@@ -151,6 +154,11 @@ internal fn erased_call<region r>(read context: Context<region r>, mut body: Bod
     }
     let subject = try expression(context, mut body, base, reachable)
     let method = read context.declarations[0usize].erased_shapes[owner].methods[slot]
+    if !method.unavailable.is_empty() {
+        body.detail = alloc.string.from_text("")
+        body.detail.push_str(alloc.string.String.from_utf8_lossy(method.unavailable.as_slice()).as_text())
+        throw CheckError(CheckPhase.Type, node(parsed, id).span, "method is not available through this erased interface")
+    }
     let count = (arguments.children.end - arguments.children.begin) as usize
     if count != method.parameters.len() {
         throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
@@ -163,4 +171,12 @@ internal fn erased_call<region r>(read context: Context<region r>, mut body: Bod
     let result = if completes { present(ValueType.from_result(method.result)) } else { none }
     body.record(id, Fact(result, present(Binding.ErasedCall(shape, owner, slot)), none))
     result
+}
+
+fn blocked_shape<region r>(read context: Context<region r>, shape: usize): bool {
+    if !context.declarations[0usize].erased_shapes[shape].blocked.is_empty() { return true }
+    for parent in context.declarations[0usize].erased_shapes[shape].parents.as_slice() {
+        if blocked_shape(context, parent) { return true }
+    }
+    false
 }

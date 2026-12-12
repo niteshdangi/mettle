@@ -130,7 +130,7 @@ fn is_type_node(kind: NodeKind): bool {
 }
 
 fn operator_word<region r>(read bytes: [u8] from r, read parsed: Parsed, item: SyntaxNode): read [u8] from r {
-    let present(operation) = item.operation else { return b"" }
+    let present(operation) = item.operation else { return read bytes[0usize..0usize] }
     let span = parsed.tokens[operation as usize].span
     read bytes[span.begin as usize..span.end as usize]
 }

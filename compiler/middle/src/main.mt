@@ -1304,12 +1304,11 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
             Work.Erase(argument, at) => {
                 let value = try builder.pop_value(at)
                 let present(erasure) = expressions.erasure(argument) else { throw LoweringError.Inconsistent(at) }
-                match erasure {
-                    frontend.ErasedArgument.Erase(table) => {
-                        let shape = table.shape
-                        builder.emit_value(Operation.EraseView(table.duplicate(), value.slot), DataType.Erased(shape), at)
-                    },
-                    frontend.ErasedArgument.Upcast(_, path) => {
+                if let present(table) = erasure.table.as_view() {
+                    let shape = table.shape
+                    builder.emit_value(Operation.EraseView(table.duplicate(), value.slot), DataType.Erased(shape), at)
+                } else {
+                    let path = read erasure.path
                         var current = value
                         for parent in path.as_slice() {
                             let DataType.Erased(shape) = current.value_type else { throw LoweringError.Inconsistent(at) }
@@ -1318,7 +1317,6 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                             current = try builder.pop_value(at)
                         }
                         builder.values.push(current)
-                    }
                 }
             },
             Work.Borrow(argument, at, writable) => {

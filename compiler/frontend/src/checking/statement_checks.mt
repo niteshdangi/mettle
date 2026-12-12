@@ -546,7 +546,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
             binding = present(Binding.DiscardPlace)
             place.target.scalar
         } else if let present(ValueType.Erased(shape)) = annotation {
-            if try erased_argument(context, mut body, initializer, reachable, shape) { annotation } else { none }
+            if try erased_argument(context, mut body, initializer, reachable, shape, present(item.span)) { annotation } else { none }
         } else {
             if let present(ValueType.Callable(contract)) = annotation {
                 let init_node = node(parsed, ungroup(parsed, initializer))

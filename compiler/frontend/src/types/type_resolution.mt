@@ -846,7 +846,7 @@ internal fn collect_erased_types(read sources: List<SourceModule>, mut declarati
     var shapes = List<mettle_types.ErasedShape>()
     for (module_index, index) in contracts.as_slice() {
         shapes.push(mettle_types.ErasedShape(declarations[module_index].interfaces.declaration_name(index),
-            List<mettle_types.ErasedMethod>(), List<usize>()))
+            List<mettle_types.ErasedMethod>(), List<usize>(), List<u8>()))
     }
     declarations[0usize].erased_shapes = take shapes
     declarations[0usize].erased_interfaces = take contracts
@@ -873,7 +873,7 @@ internal fn fill_erased_shapes(read sources: List<SourceModule>, mut declaration
             let id = if let present(id) = found { id } else {
                 contracts.push((parent_module, parent_index))
                 shapes.push(mettle_types.ErasedShape(declarations[parent_module].interfaces.declaration_name(parent_index),
-                    List<mettle_types.ErasedMethod>(), List<usize>()))
+                    List<mettle_types.ErasedMethod>(), List<usize>(), List<u8>()))
                 contracts.len() - 1usize
             }
             parents.push(id)
@@ -885,7 +885,24 @@ internal fn fill_erased_shapes(read sources: List<SourceModule>, mut declaration
             let witness = table.some_instance(index)
             for method_id in interfaces.source_ordered(typed).as_slice() {
                 let item = node(source.syntax, method_id)
-                let success(shape) = capture interfaces.method_shape(source.bytes.as_slice(), source.syntax, item) else { continue }
+                let success(shape) = capture interfaces.method_shape(source.bytes.as_slice(), source.syntax, item) else {
+                    // Async methods have no dispatch shape: calls through the view are rejected.
+                    if !declaration_has_word(source.bytes.as_slice(), item.span.begin, item.span.end, b"async") { continue }
+                    let present(method_name) = method_name_of(typed, method_id) else { continue }
+                    var message = b"async method '".to_vec()
+                    append_bytes(mut message, method_name.as_slice())
+                    append_bytes(mut message, b"' is not available through 'any ")
+                    append_bytes(mut message, shapes[cursor].name.as_slice())
+                    append_bytes(mut message, b"'")
+                    methods.push(mettle_types.ErasedMethod(take method_name, false, List<DataType>(), DataType.Scalar(Scalar.Unit), take message))
+                    continue
+                }
+                for parameter in shape.parameters.as_slice() {
+                    let parameter_node = node(source.syntax, parameter)
+                    if declaration_has_word(source.bytes.as_slice(), parameter_node.span.begin, parameter_node.span.end, b"Self") {
+                        shapes[cursor].blocked = b"interface method is not dispatchable: it takes a Self input".to_vec()
+                    }
+                }
                 let mutable = shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32
                 var parameters = List<DataType>()
                 var result = DataType.Scalar(Scalar.Unit)
@@ -897,7 +914,7 @@ internal fn fill_erased_shapes(read sources: List<SourceModule>, mut declaration
                     }
                     result = function.result
                 }
-                methods.push(mettle_types.ErasedMethod(shape.name.as_slice().to_vec(), mutable, take parameters, result))
+                methods.push(mettle_types.ErasedMethod(shape.name.as_slice().to_vec(), mutable, take parameters, result, List<u8>()))
             }
         }
         shapes[cursor].methods = take methods
@@ -906,4 +923,32 @@ internal fn fill_erased_shapes(read sources: List<SourceModule>, mut declaration
     }
     declarations[0usize].erased_shapes = take shapes
     declarations[0usize].erased_interfaces = take contracts
+}
+
+// Whether `word` appears as a whole word in source bytes [begin, end).
+fn declaration_has_word(read bytes: [u8], begin: u32, end: u32, read word: [u8]): bool {
+    let text = read bytes[begin as usize..end as usize]
+    if text.len() < word.len() { return false }
+    for start in 0usize..text.len() - word.len() + 1usize {
+        if read text[start..start + word.len()] != word { continue }
+        let before = start == 0usize || !identifier_byte(text[start - 1usize])
+        let after = start + word.len() == text.len() || !identifier_byte(text[start + word.len()])
+        if before && after { return true }
+    }
+    false
+}
+
+fn identifier_byte(value: u8): bool {
+    (value >= 97u8 && value <= 122u8) || (value >= 65u8 && value <= 90u8) || (value >= 48u8 && value <= 57u8) || value == 95u8
+}
+
+fn method_name_of(read methods: Map<List<u8>, mettle_syntax.NodeId>, id: mettle_syntax.NodeId): List<u8>? {
+    for entry in methods {
+        if entry.value.index == id.index { return present(entry.key.as_slice().to_vec()) }
+    }
+    none
+}
+
+fn append_bytes(mut out: List<u8>, read bytes: [u8]) {
+    for value in bytes { out.push(value) }
 }

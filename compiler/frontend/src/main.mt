@@ -2614,7 +2614,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
 
 // How an argument becomes an erased view (port of bootstrap/semantics erasure coercions): erase a
 // concrete place through a method table, or walk direct-parent tables for a superinterface upcast.
-pub enum ErasedArgument { Erase(mettle_types.ErasedTable), Upcast(NodeId, List<usize>) }
+pub type ErasedArgument { pub upcast: NodeId?; pub path: List<usize>; pub table: mettle_types.ErasedTable? }
 
 // Port of the seed's opaque-result check: the hidden type a `some I` body yields must implement I.
 fn check_opaque_results(read sources: List<SourceModule>, read declarations: List<Declarations>,

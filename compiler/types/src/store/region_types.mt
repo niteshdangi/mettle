@@ -148,7 +148,7 @@ extend TypeStore {
     pub mut fn erase_regions(ty: TypeId): TypeId {
         var state = ErasureState(List<(TypeId, TypeId)>(), List<u32>(), self.region_erasure_revision)
         let result = self.erase_visit(ty, false, mut state)
-        if self.fault.is_present() {
+        if !self.fault.is_empty() {
             // A failed erasure leaves no partial entries behind.
             for index in state.added.as_slice() { let _ = self.erased_regions.remove(index) }
             return result
