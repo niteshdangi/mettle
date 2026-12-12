@@ -4,6 +4,7 @@ import mettle_foundation.Span
 import mettle_syntax.{ NodeKind, SyntaxNode }
 import mettle_types.{ DataType, EffectPayload, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking }
 import super.super.{ CheckError, CheckPhase, Declarations, Enumeration, NominalType, ProductState, SourceFile, SourceModule, annotation_nominal, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, generic_type_argument, has_byte_tail, name, node, operator_span, owned_product_value, parameter_annotation, primitive_scalar, read_product_type, receiver_borrow_product, region_product_type, signature_type, source_file, sourced_borrow, unsupported }
+import super.super.types.nominal_types.erased_view
 import super.interfaces
 
 internal fn resolve_superinterfaces(read sources: List<SourceModule>, mut declarations: List<Declarations>,
@@ -189,6 +190,9 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
                 return DataType.ByteSlicePointer(if mode == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
             }
             if inner.kind.is(NodeKind.TypeErased) {
+                if let present(shape) = erased_view(declarations, source.syntax, owner, inner) {
+                    return DataType.Erased(shape)
+                }
                 return DataType.ByteSlicePointer(if mode == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
             }
             return try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, target, inner, mode, false, instance)
@@ -214,7 +218,12 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
     if node_syntax.kind.is(NodeKind.TypeOptional) {
         var inner = node(source.syntax, child(source.syntax, node_syntax, 0u32))
         while inner.kind.is(NodeKind.TypeGroup) { inner = node(source.syntax, child(source.syntax, inner, 0u32)) }
-        if inner.kind.is(NodeKind.TypeErased) { return DataType.ByteSlicePointer(PointerAccess.Read) }
+        if inner.kind.is(NodeKind.TypeErased) {
+            if let present(shape) = erased_view(declarations, source.syntax, owner, inner) {
+                return DataType.Optional(mettle_types.CopyPayload.Erased(shape))
+            }
+            return DataType.ByteSlicePointer(PointerAccess.Read)
+        }
         let resolved = try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, target, inner, b"", false, instance)
         if let DataType.ReadByteProduct(id) = resolved { return DataType.Optional(mettle_types.CopyPayload.ReadProduct(id)) }
         if let present(payload) = resolved.copy_payload() { return DataType.Optional(payload) }

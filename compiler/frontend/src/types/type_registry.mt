@@ -754,8 +754,23 @@ pub fn pointee_type(read sources: List<SourceModule>, read declarations: List<De
             let view = registry.store.view_type(text, ParameterMode.Read)
             present(optional_of(mut registry, view))
         },
-        Pointee.OptionalCallable(_) | Pointee.OptionalErased(_) => none
+        Pointee.OptionalErased(shape) => {
+            let present(erased) = erased_shape_type(sources, declarations, mut registry, shape) else { return none }
+            let view = registry.store.view_type(erased, ParameterMode.Read)
+            present(optional_of(mut registry, view))
+        },
+        Pointee.OptionalCallable(_) => none
     }
+}
+
+fn erased_shape_type(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    mut registry: TypeRegistry, shape: usize): TypeId? {
+    if declarations.is_empty() || shape >= declarations[0usize].erased_interfaces.len() { return none }
+    let (owner, index) = declarations[0usize].erased_interfaces[shape]
+    let present(number) = registry.interface_numbers.get((owner, index)) else { return none }
+    let written_name = declarations[owner].interfaces.declaration_name(index)
+    let descriptor = ErasedType.new(canonical_name(sources, owner, written_name.as_slice()), *number)
+    present(registry.store.erased_type(take descriptor))
 }
 
 fn optional_of(mut registry: TypeRegistry, payload: TypeId): TypeId {
@@ -795,14 +810,7 @@ pub fn identity_type(read sources: List<SourceModule>, read declarations: List<D
             let mode = match access { PointerAccess.Read => ParameterMode.Read, PointerAccess.Mut => ParameterMode.Mut }
             present(registry.store.pointer_type(payload, mode))
         },
-        TypeIdentity.ErasedView(shape) => {
-            if declarations.is_empty() || shape >= declarations[0usize].erased_interfaces.len() { return none }
-            let (owner, index) = declarations[0usize].erased_interfaces[shape]
-            let present(number) = registry.interface_numbers.get((owner, index)) else { return none }
-            let written_name = declarations[owner].interfaces.declaration_name(index)
-            let descriptor = ErasedType.new(canonical_name(sources, owner, written_name.as_slice()), *number)
-            present(registry.store.erased_type(take descriptor))
-        },
+        TypeIdentity.ErasedView(shape) => erased_shape_type(sources, declarations, mut registry, shape),
         TypeIdentity.Erased => none
     }
 }
@@ -878,6 +886,24 @@ pub fn link_tuples(read sources: List<SourceModule>, read declarations: List<Dec
                                 let mode = if let PointerAccess.Mut = access { ParameterMode.Mut } else { ParameterMode.Read }
                                 present(registry.store.pointer_type(payload, mode))
                             } else { none }
+                        },
+                        FieldType.ErasedPointer(access, shape) => {
+                            if let present(payload) = erased_shape_type(sources, declarations, mut registry, shape) {
+                                let mode = if let PointerAccess.Mut = access { ParameterMode.Mut } else { ParameterMode.Read }
+                                present(registry.store.pointer_type(payload, mode))
+                            } else { none }
+                        },
+                        FieldType.ByteSlicePointer(access) => {
+                            let slice = registry.store.slice_type(TypeId.u8())
+                            let mode = if let PointerAccess.Mut = access { ParameterMode.Mut } else { ParameterMode.Read }
+                            present(registry.store.pointer_type(slice, mode))
+                        },
+                        FieldType.Array(array) => {
+                            let count = registry.store.constant(TypeId.usize(), array.count as i64)
+                            present(registry.store.array_type(scalar_type(array.element), count))
+                        },
+                        FieldType.Optional(payload) => {
+                            pointee_type(sources, declarations, libraries, mut registry, Pointee.from_optional(payload))
                         },
                         _ => present(TypeId.unknown())
                     }

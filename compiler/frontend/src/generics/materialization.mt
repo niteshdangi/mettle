@@ -729,6 +729,7 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
             DataType.Product(p) => DataType.Pointer(mettle_types.ThinPointer(acc, Pointee.Product(p))),
             DataType.Enumeration(e) => DataType.Pointer(mettle_types.ThinPointer(acc, Pointee.Enumeration(e))),
             DataType.Optional(payload) => DataType.Pointer(mettle_types.ThinPointer(acc, Pointee.from_optional(payload))),
+            DataType.Erased(shape) => DataType.Erased(shape),
             DataType.Pointer(_) => DataType.Pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.Usize))),
             _ => DataType.Pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8)))
         }

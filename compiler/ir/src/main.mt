@@ -94,6 +94,7 @@ extend ExtOp {
             DataType.Optional(CopyPayload.Callable(id)) => (48u8, Scalar.Unit, 0usize, id),
             DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Callable(id)), _) => (49u8, Scalar.Unit, 0usize, id),
             DataType.Erased(shape) => (77u8, Scalar.Unit, 0usize, shape),
+            DataType.Store(id) => (82u8, Scalar.Unit, 0usize, id.index as usize),
             DataType.Optional(CopyPayload.Erased(shape)) => (78u8, Scalar.Unit, 0usize, shape),
             DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Erased(shape)), _) => (79u8, Scalar.Unit, 0usize, shape),
             DataType.RegionProduct(p, _) => (30u8, Scalar.Unit, p.module_index, p.index),
@@ -191,6 +192,7 @@ extend ExtOp {
             79u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Erased(self.type_idx)), SliceBacking.Anonymous),
             80u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.OptionalErased(self.type_idx))),
             81u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.OptionalErased(self.type_idx))),
+            82u8 => DataType.Store(mettle_types.TypeId(self.type_idx as u32)),
             _ => DataType.Scalar(Scalar.Unit)
         }
     }
@@ -351,6 +353,7 @@ pub type Program {
     pub static_arrays: List<StaticArray>
     pub statics: List<StaticStorage>
     pub erased: List<mettle_types.ErasedShape>
+    pub types: mettle_types.TypeStore
 }
 pub type VerifiedProgram { program: Program }
 
@@ -390,6 +393,7 @@ pub fn read_variant_field(read program: Program, field: DataType): DataType {
 }
 
 pub fn is_owned(read program: Program, value: DataType): bool {
+    if let DataType.Store(id) = value { return program.types.contains(id) && program.types.needs_drop(id) }
     if let DataType.Product(id) | DataType.RegionProduct(id, _) = value,
         let present(item) = nominal_product(program, id) { return !item.copyable && !item.byte_tail }
     if let DataType.Enumeration(id) = value, let present(item) = enumeration(program, id) { return !item.copyable }

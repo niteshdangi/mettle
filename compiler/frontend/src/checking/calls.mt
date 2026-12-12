@@ -2717,8 +2717,12 @@ internal fn owner_expression<region r>(read context: Context<region r>, mut body
     if owner_word(words, b"weak") {
         // The syntax already carries the receiver as the only argument.
         let operand = child(parsed, arguments, 0u32)
-        let present(place) = try checked_place(context, mut body, operand) else { throw unsupported(keywords.span) }
-        let present(ValueType.Product(product) | ValueType.ReadProduct(product)) = place.target.scalar else {
+        let (is_place, operand_scalar) = if let present(place) = try checked_place(context, mut body, operand) {
+            (true, place.target.scalar)
+        } else {
+            (false, try expression(context, mut body, operand, reachable))
+        }
+        let present(ValueType.Product(product) | ValueType.ReadProduct(product)) = operand_scalar else {
             throw CheckError(CheckPhase.Type, keywords.span, "weak requires a shared owner")
         }
         let present(app) = context.declarations[product.module_index].products[product.index].application.as_view() else {
@@ -2738,6 +2742,11 @@ internal fn owner_expression<region r>(read context: Context<region r>, mut body
         }
         let present(index) = context.declarations[decl.module_index].definition_ids[decl.index] else { throw unsupported(keywords.span) }
         let target = FunctionId(decl.module_index, index)
+        if !is_place {
+            let signature = read context.declarations[target.module_index].functions[target.index]
+            try require_call_safety(signature.unsafe_call, body.unsafe_context, keywords.span)
+            return finish_expression(mut body, id, present(ValueType.from_result(signature.result)), present(Binding.Function(target)), false)
+        }
         let mark = body.exclusive_loans.mark()
         let (result, call) = try check_direct_arguments(context, mut body, id, target, arguments, 0usize, false,
             reachable, mark, false, false, item.span, keywords.span)

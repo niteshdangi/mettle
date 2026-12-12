@@ -61,14 +61,21 @@ so the migration is incremental, not a parallel rewrite.
   dereferenced pointer places (`Binding.Ext(26/5)`), and scalar `core.sync.atomic`
   (`Atomic*.new`, `fence`, `load`, `store`, `swap`, `fetch_add`, `fetch_sub`, `compare_exchange`,
   `compare_exchange_weak`).
-- 3-stage fixed-point bootstrap (`tools/native/verify.sh`, `b == c`) and all 6 focused machine
-  owner tests pass (`native-heap-owner`, `native-heap-mut-scalar`, `native-heap-erased-owner-drop`,
-  `native-local-shared-owner`, `native-weak-owner-upgrade-after-drop`,
-  `native-shared-unsized-erased-weak-drop`).
-- Still open: general weak expressions beyond places, introducing `DataType.Store(TypeId)` across
-  all stages, and migrating the closed `DataType`/`ValueType`/`TypeIdentity` families onto
-  store-backed `TypeId`s. Shaped erasure currently bridges into the store via `identity_type`;
-  the IR still uses `DataType.Erased`.
+- Step 1 (`DataType.Store(TypeId)` + `Program.types: TypeStore`) is wired end-to-end:
+  `DataType.Store(TypeId)` and `ValueType.Store(TypeId)` exist; `TypeRegistry.store` transfers
+  zero-copy from frontend (`CheckedModule[0].types`) through `middle.lower` to `ir.Program.types`
+  after post-specialization `link_tuples`/`link_instances`; IR (`ExtOp`, `is_owned`, `layout.mt`,
+  `verification.mt`, `ownership.mt`), `driver/native_ir.mt`, and `backend-llvm` (`data_layout`,
+  `append_store_type`, thin/fat pointer classification) handle `DataType.Store(TypeId)`.
+- Replaced remaining lossy `ByteSlicePointer`/`ptr<u8>` fallbacks for erased pointers/views in
+  `generics/materialization.mt`, `types/nominal_types.mt`, and `interface_solving/interface_signatures.mt`,
+  completed `TypeRegistry` linking for `Pointee.OptionalErased` and remaining tuple field types,
+  and enabled general `weak <expr>` beyond places in `checking/calls.mt`.
+- 3-stage fixed-point bootstrap (`tools/native/verify.sh`, `b == c`), all 6 focused machine
+  owner tests, general `weak <expr>`, and `verify_store_datatype_and_ext_roundtrip` pass.
+- Still open: migrating the closed `DataType`/`ValueType`/`TypeIdentity` families onto
+  `DataType.Store(TypeId)` one family at a time (Step 4) and retiring per-type generic
+  materialization helpers onto TypeId-based generic checking (Step 5).
 
 Focused fixtures live in `tests/source/run/machine`. Start with `native-heap-owner`,
 `native-heap-mut-scalar` and `native-heap-erased-owner-drop`. The latter checks size,

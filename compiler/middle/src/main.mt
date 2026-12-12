@@ -1914,7 +1914,7 @@ fn report_lowering_error(read sources: List<SourceModule>, error: LoweringError)
     }
 }
 
-pub fn lower(read sources: List<SourceModule>, read checked: List<CheckedModule>): VerifiedProgram throws LoweringError {
+pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>): VerifiedProgram throws LoweringError {
     if sources.len() != checked.len() { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
     var modules = List<Module>()
     var entry: FunctionId? = none
@@ -2154,8 +2154,10 @@ pub fn lower(read sources: List<SourceModule>, read checked: List<CheckedModule>
         }
     }
     if let present(error) = first_error { throw error }
+    let types = if checked.is_empty() { mettle_types.TypeStore.new() }
+        else { core.mem.replace(mut checked[0usize].types, mettle_types.TypeStore.new()) }
     var issues = List<InvalidIr>()
-    match take capture mettle_ir.verify_collecting(Program(take modules, entry, take callables, take static_arrays, take statics, take erased), mut issues) {
+    match take capture mettle_ir.verify_collecting(Program(take modules, entry, take callables, take static_arrays, take statics, take erased, take types), mut issues) {
         success(verified) => verified,
         failure(error) => {
             for issue in issues.as_slice() {

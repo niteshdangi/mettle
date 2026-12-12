@@ -1,5 +1,7 @@
 import alloc.vec.List
 pub module store;
+pub import store.records.TypeId
+pub import store.store.TypeStore
 
 pub copy enum Scalar { Unit, Bool, I32, U8, U32, U64, Usize, I8, I16, I64, Isize, U16, Never, U128, I128, Char, F32, F64 }
 
@@ -294,7 +296,9 @@ pub copy enum DataType {
     RawBytePointer(ProductId?), ByteSlicePointer(PointerAccess), ReadAtomicPointer(Scalar), AtomicOrdering,
     ReadOptionalCell(ProductId), RawOptionalCell(ProductId),
     // A view of an erased (`any I`) value: its data pointer and the method table of an ErasedShape.
-    Erased(usize)
+    Erased(usize),
+    // A type represented directly in the compilation's TypeStore (strangler migration to TypeId).
+    Store(TypeId)
 }
 
 pub copy enum CopyPayload { Scalar(Scalar), Product(ProductId), ReadProduct(ProductId), Enumeration(EnumId), ReadEnumeration(EnumId), Callable(usize), Text, Erased(usize) }
@@ -408,6 +412,7 @@ extend DataType {
             (DataType.BorrowedProducts(left), DataType.BorrowedProducts(right)) => left.is(right),
             (DataType.Callable(left), DataType.Callable(right)) => left == right,
             (DataType.Erased(left), DataType.Erased(right)) => left == right,
+            (DataType.Store(left), DataType.Store(right)) => left.same(right),
             (DataType.Pointer(left), DataType.Pointer(right)) => left.is(right),
             (DataType.ReadAtomicPointer(left), DataType.ReadAtomicPointer(right)) => left.is(right),
             (DataType.ReadOptionalCell(left), DataType.ReadOptionalCell(right)) => left.is(right),

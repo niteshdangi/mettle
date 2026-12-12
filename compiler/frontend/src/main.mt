@@ -795,6 +795,7 @@ pub type CheckedModule {
     pub async_functions: Map<usize, AsyncKind>
     pub entry: usize?
     pub erased_shapes: List<mettle_types.ErasedShape>
+    pub types: mettle_types.TypeStore
 }
 
 pub type SourceFile {
@@ -1030,7 +1031,9 @@ copy enum ValueType {
     Erased(usize), ErasedPointer(PointerAccess, usize),
     // The expected result of a body whose declared result is a scalar view (`read S from self`,
     // `mut S from self`): the result expression must yield the place, not a loaded copy.
-    ScalarView(Scalar, bool)
+    ScalarView(Scalar, bool),
+    // A type represented directly in the compilation's TypeStore (strangler migration to TypeId).
+    Store(mettle_types.TypeId)
 }
 
 extend ValueType {
@@ -1082,7 +1085,8 @@ extend ValueType {
             DataType.Optional(payload) => ValueType.Optional(payload),
             DataType.ReadAtomicPointer(scalar) => ValueType.AtomicPlace(scalar),
             DataType.ReadOptionalCell(_) | DataType.RawOptionalCell(_) => panic("owned optional cell is an internal storage operand"),
-            DataType.AtomicOrdering => ValueType.AtomicOrdering
+            DataType.AtomicOrdering => ValueType.AtomicOrdering,
+            DataType.Store(id) => ValueType.Store(id)
         }
     }
 
@@ -1090,7 +1094,7 @@ extend ValueType {
         match self {
             ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.MutReceiverResult(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.ExclusiveByteDescriptor(_, _) => true,
             ValueType.RawBytePointer(_, _) | ValueType.Callable(_) | ValueType.Closure(_) => true,
-            ValueType.Erased(_) | ValueType.ErasedPointer(_, _) => true,
+            ValueType.Erased(_) | ValueType.ErasedPointer(_, _) | ValueType.Store(_) => true,
             ValueType.Enumeration(_) | ValueType.Outcome(_) | ValueType.Optional(_) => true,
             ValueType.ConstantArray(_) | ValueType.Array(_) => true,
             ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.BorrowedProducts(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => true,
@@ -1279,7 +1283,7 @@ extend IntegerTypes {
             ValueType.ScalarView(scalar, _) => present(scalar),
             ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.MutReceiverResult(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.ExclusiveByteDescriptor(_, _) => none,
             ValueType.RawBytePointer(_, _) | ValueType.Callable(_) | ValueType.Closure(_) => none,
-            ValueType.Erased(_) | ValueType.ErasedPointer(_, _) => none,
+            ValueType.Erased(_) | ValueType.ErasedPointer(_, _) | ValueType.Store(_) => none,
             ValueType.Enumeration(_) | ValueType.Outcome(_) | ValueType.Optional(_) => none,
             ValueType.ConstantArray(_) | ValueType.Array(_) => none,
             ValueType.StaticBytes | ValueType.BorrowedBytes | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.BorrowedProducts(_) | ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => none,
@@ -1352,6 +1356,8 @@ extend IntegerTypes {
             (ValueType.ErasedPointer(_, _), _) | (_, ValueType.ErasedPointer(_, _)) => false,
             (ValueType.Erased(a), ValueType.Erased(b)) => a == b,
             (ValueType.Erased(_), _) | (_, ValueType.Erased(_)) => false,
+            (ValueType.Store(a), ValueType.Store(b)) => a.index == b.index,
+            (ValueType.Store(_), _) | (_, ValueType.Store(_)) => false,
             (ValueType.Callable(a), ValueType.Callable(b)) => a == b,
             (ValueType.Callable(_), _) | (_, ValueType.Callable(_)) => false,
             (ValueType.Pointer(a), ValueType.Pointer(b)) => a.is(b),
@@ -2605,6 +2611,8 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     }
     bodies.reverse()
     product_states.reverse()
+    link_tuples(sources, declarations, libraries, mut registry)
+    link_instances(sources, declarations, libraries, mut registry)
     phase_time("finish", mut clock)
     var result = List<CheckedModule>()
     for scope in take declarations {
@@ -2632,8 +2640,11 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
         let storage = if result.is_empty() {
             core.mem.replace(mut statics, List<(mettle_types.StaticInitializer, Span)>())
         } else { List<(mettle_types.StaticInitializer, Span)>() }
+        let store = if result.is_empty() {
+            core.mem.replace(mut registry.store, mettle_types.TypeStore.new())
+        } else { mettle_types.TypeStore.new() }
         result.push(CheckedModule(take arrays, take storage, take scope.callables, take functions, take products, take scope.enumerations,
-            take scope_bodies, take scope.async_functions, if result.is_empty() { entry } else { none }, take scope.erased_shapes))
+            take scope_bodies, take scope.async_functions, if result.is_empty() { entry } else { none }, take scope.erased_shapes, take store))
     }
     result
 }

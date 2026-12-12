@@ -109,7 +109,7 @@ fn product_storage(checks: OverflowChecks): i32 {
     let entry = straight_line(List<Scalar>(), Scalar.I32, take instructions, 10usize, span)
     let modules = from_array([Module(from_array([take entry, take make]), take products, List<Enumeration?>())])
     write_artifact(Program(take modules, present(FunctionId(0, 0)),
-        List<mettle_types.CallableSignature>(), List<mettle_ir.StaticArray>(), List<mettle_ir.StaticStorage>(), List<mettle_types.ErasedShape>()), checks)
+        List<mettle_types.CallableSignature>(), List<mettle_ir.StaticArray>(), List<mettle_ir.StaticStorage>(), List<mettle_types.ErasedShape>(), mettle_types.TypeStore.new()), checks)
 }
 
 fn emit_cross_module(left: i32, bias: i32, checks: OverflowChecks): i32 {
@@ -146,7 +146,7 @@ fn emit_cross_module(left: i32, bias: i32, checks: OverflowChecks): i32 {
     modules.push(Module(take helpers, List<Product?>(), List<Enumeration?>()))
 
     write_artifact(Program(take modules, present(FunctionId(0, 0)),
-        List<mettle_types.CallableSignature>(), List<mettle_ir.StaticArray>(), List<mettle_ir.StaticStorage>(), List<mettle_types.ErasedShape>()), checks)
+        List<mettle_types.CallableSignature>(), List<mettle_ir.StaticArray>(), List<mettle_ir.StaticStorage>(), List<mettle_types.ErasedShape>(), mettle_types.TypeStore.new()), checks)
 }
 
 fn write_artifact(take input: Program, checks: OverflowChecks): i32 {
@@ -182,7 +182,7 @@ fn arithmetic(operation: Arithmetic, left: i32, right: i32, checks: OverflowChec
     helpers.push(straight_line(from_array([Scalar.I32, Scalar.I32]), Scalar.I32, take helper_ops, returned, span))
     write_artifact(Program(from_array([Module(take entries, List<Product?>(), List<Enumeration?>()),
         Module(take helpers, List<Product?>(), List<Enumeration?>())]),
-        present(FunctionId(0, 0)), List<mettle_types.CallableSignature>(), List<mettle_ir.StaticArray>(), List<mettle_ir.StaticStorage>(), List<mettle_types.ErasedShape>()), checks)
+        present(FunctionId(0, 0)), List<mettle_types.CallableSignature>(), List<mettle_ir.StaticArray>(), List<mettle_ir.StaticStorage>(), List<mettle_types.ErasedShape>(), mettle_types.TypeStore.new()), checks)
 }
 
 fn guarded_join(checks: OverflowChecks): i32 {
@@ -213,5 +213,5 @@ fn guarded_join(checks: OverflowChecks): i32 {
         from_array([take start, take guarded, take alternate, take junction, take exit]), span, InlineHint.Default, false, false, none, none, none,
         List<mettle_ir.OwnedRoot>())
     write_artifact(Program(from_array([Module(from_array([take function]), List<Product?>(), List<Enumeration?>())]),
-        present(FunctionId(0, 0)), List<mettle_types.CallableSignature>(), List<mettle_ir.StaticArray>(), List<mettle_ir.StaticStorage>(), List<mettle_types.ErasedShape>()), checks)
+        present(FunctionId(0, 0)), List<mettle_types.CallableSignature>(), List<mettle_ir.StaticArray>(), List<mettle_ir.StaticStorage>(), List<mettle_types.ErasedShape>(), mettle_types.TypeStore.new()), checks)
 }

@@ -277,6 +277,12 @@ fn data_layout(read program: Program, value_type: DataType, mut layouts: Map<(us
         DataType.StaticBytes | DataType.BorrowedBytes | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.BorrowedProducts(_) | DataType.StaticText | DataType.BorrowedText | DataType.NamedText(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) =>
             (16u64, 8u64),
         DataType.Erased(_) => (16u64, 8u64),
+        DataType.Store(id) => {
+            let present(stored) = mettle_types.store.layout.object_layout(program.types, id) else {
+                core.panic.panic("missing TypeStore layout in LLVM layout")
+            }
+            (stored.size, stored.alignment)
+        },
         DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) | DataType.ReadAtomicPointer(_) | DataType.ReadOptionalCell(_) | DataType.RawOptionalCell(_) | DataType.Callable(_) | DataType.Pointer(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) =>
             (8u64, 8u64),
         DataType.Outcome(outcome) => {
@@ -356,6 +362,7 @@ fn append_data_type(mut out: String, read program: Program, value_type: DataType
             }
         },
         DataType.Erased(_) => out.push_str("{ ptr, ptr }"),
+        DataType.Store(id) => append_store_type(mut out, program, id),
         DataType.Callable(_) | DataType.Pointer(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) =>
             out.push_str("ptr"),
         DataType.Outcome(outcome) =>
@@ -366,6 +373,50 @@ fn append_data_type(mut out: String, read program: Program, value_type: DataType
             out.push_str(" }")
         },
     }
+}
+
+fn append_store_type(mut out: String, read program: Program, id: mettle_types.TypeId): Unit {
+    let types = read program.types
+    if id.same(mettle_types.TypeId.unit()) || id.same(mettle_types.TypeId.never()) { out.push_str("{}"); return }
+    if id.same(mettle_types.TypeId.bool()) { out.push_str("i1"); return }
+    if id.same(mettle_types.TypeId.char()) { out.push_str("i32"); return }
+    if mettle_types.store.numeric.is_integer(id) {
+        let bits = mettle_types.store.numeric.integer_width(id)
+        append_format(mut out, f"i{bits}")
+        return
+    }
+    if id.same(mettle_types.TypeId.f32()) { out.push_str("float"); return }
+    if id.same(mettle_types.TypeId.f64()) { out.push_str("double"); return }
+    if types.is_function_pointer(id) { out.push_str("ptr"); return }
+    if types.is_view(id) || types.is_pointer(id) {
+        match types.pointer_metadata(types.view(id).payload) {
+            mettle_types.store.records.PointerMetadata.None => out.push_str("ptr"),
+            mettle_types.store.records.PointerMetadata.ElementCount => out.push_str("{ ptr, i64 }"),
+            mettle_types.store.records.PointerMetadata.Witness => out.push_str("{ ptr, ptr, ptr }"),
+            mettle_types.store.records.PointerMetadata.Dependent => core.panic.panic("dependent pointer metadata in LLVM store type")
+        }
+        return
+    }
+    if types.is_product(id) {
+        let record = types.product(id)
+        if let mettle_types.store.records.AggregateKind.Opaque = record.kind {
+            append_store_type(mut out, program, record.fields[0usize].ty)
+            return
+        }
+        if let mettle_types.store.records.AggregateKind.Array = record.kind,
+            !record.components.is_empty(), let present(count) = types.array_length(id) {
+            append_format(mut out, f"[{count} x ")
+            append_store_type(mut out, program, record.components[0usize])
+            out.push_str("]")
+            return
+        }
+    }
+    let present(stored) = mettle_types.store.layout.object_layout(types, id) else {
+        core.panic.panic("missing TypeStore layout in LLVM store type emission")
+    }
+    if stored.size == 0u64 { out.push_str("{}"); return }
+    let bytes = stored.size
+    append_format(mut out, f"[{bytes} x i8]")
 }
 
 fn append_result_type(mut out: String, read program: Program, result: DataType, error: DataType? = none): Unit {
@@ -629,6 +680,9 @@ fn is_llvm_ptr_type(read program: Program, value_type: DataType): bool {
     match value_type {
         DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) | DataType.ReadAtomicPointer(_) | DataType.ReadOptionalCell(_) | DataType.RawOptionalCell(_) | DataType.Callable(_) | DataType.Pointer(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) => true,
         DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => !is_byte_tail_product(program, id),
+        DataType.Store(id) => program.types.is_function_pointer(id) ||
+            ((program.types.is_view(id) || program.types.is_pointer(id)) &&
+                (if let mettle_types.store.records.PointerMetadata.None = program.types.pointer_metadata(program.types.view(id).payload) { true } else { false })),
         _ => false
     }
 }
@@ -637,6 +691,8 @@ fn is_llvm_fat_ptr_type(read program: Program, value_type: DataType): bool {
     match value_type {
         DataType.StaticBytes | DataType.BorrowedBytes | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.BorrowedProducts(_) | DataType.StaticText | DataType.BorrowedText | DataType.NamedText(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) => true,
         DataType.Product(id) | DataType.RegionProduct(id, _) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => is_byte_tail_product(program, id),
+        DataType.Store(id) => (program.types.is_view(id) || program.types.is_pointer(id)) &&
+            (if let mettle_types.store.records.PointerMetadata.ElementCount = program.types.pointer_metadata(program.types.view(id).payload) { true } else { false }),
         _ => false
     }
 }

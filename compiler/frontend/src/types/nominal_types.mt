@@ -951,7 +951,13 @@ internal fn signature_type(read sources: List<SourceModule>, read declarations: 
         let parsed = read source.syntax
         let access = try thin_pointer_access(bytes, parsed, annotation)
         let pointee = node(parsed, child(parsed, annotation, 0u32))
-        if pointee.kind.is(NodeKind.TypeSlice) || pointee.kind.is(NodeKind.TypeErased) { return DataType.ByteSlicePointer(access) }
+        if pointee.kind.is(NodeKind.TypeSlice) { return DataType.ByteSlicePointer(access) }
+        if pointee.kind.is(NodeKind.TypeErased) {
+            if let present(shape) = erased_view(declarations, parsed, module_index, pointee) {
+                return DataType.Erased(shape)
+            }
+            return DataType.ByteSlicePointer(access)
+        }
         if pointee.kind.is(NodeKind.TypePointer) {
             return DataType.Pointer(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize)))
         }

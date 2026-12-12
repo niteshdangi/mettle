@@ -1170,6 +1170,7 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
                 present(ValueType.AtomicPlace(scalar)) => (none, none, present(DataType.ReadAtomicPointer(scalar)), none, none),
                 present(ValueType.AtomicOrdering) => (none, none, present(DataType.AtomicOrdering), none, none),
                 present(ValueType.Erased(shape) | ValueType.ErasedPointer(_, shape)) => (none, none, present(DataType.Erased(shape)), none, none),
+                present(ValueType.Store(tid)) => (none, none, present(DataType.Store(tid)), none, none),
                 present(ValueType.ScalarView(scalar, mutable)) =>
                     (none, none, present(if mutable { DataType.ScalarPlace(scalar) } else { DataType.ReadScalarPlace(scalar) }), none, none),
                 present(ValueType.ByteSlicePointer(access)) => (none, none, present(DataType.ByteSlicePointer(access)), none, none),

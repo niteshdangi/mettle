@@ -2000,6 +2000,11 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
     }
     if let DataType.Pointer(pointer) = function.result { try verify_thin_pointer(program, pointer, function.span) }
     if let DataType.Callable(id) = function.result { try verify_callable(program, id, function.span) }
+    if let DataType.Store(id) = function.result {
+        if !program.types.contains(id) || mettle_types.store.layout.object_layout(program.types, id).is_none() {
+            throw InvalidIr(Violation.Return, function.span)
+        }
+    }
     var region_parameter: usize? = none
     for index in 0usize..function.parameters.len() {
         let parameter = function.parameters[index]
@@ -2069,6 +2074,11 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
             },
             DataType.Outcome(outcome) => try verify_outcome(program, outcome, function.span),
             DataType.Optional(payload) => try verify_payload(program, payload, function.span, true),
+            DataType.Store(id) => {
+                if !program.types.contains(id) || mettle_types.store.layout.object_layout(program.types, id).is_none() {
+                    throw InvalidIr(Violation.Parameter, function.span)
+                }
+            },
             _ => {}
         }
         if let DataType.Enumeration(id) = parameter, enumeration(program, id).is_none() {
@@ -2264,6 +2274,11 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
             match parameter {
                 DataType.Scalar(Scalar.Never) => { throw InvalidIr(Violation.CallTarget, Span(0, 0, 0)) },
                 DataType.Scalar(_) | DataType.BorrowedText | DataType.StaticText | DataType.BorrowedBytes | DataType.StaticBytes | DataType.ProductPlace(_) | DataType.ReadProductPlace(_) | DataType.Product(_) | DataType.ReadByteProduct(_) | DataType.RegionProduct(_, _) | DataType.Enumeration(_) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.TrackedSlice(_, _) | DataType.Optional(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => {},
+                DataType.Store(id) => {
+                    if !program.types.contains(id) || mettle_types.store.layout.object_layout(program.types, id).is_none() {
+                        throw InvalidIr(Violation.CallTarget, Span(0, 0, 0))
+                    }
+                },
                 _ => { throw InvalidIr(Violation.CallTarget, Span(0, 0, 0)) }
             }
         }
@@ -2293,6 +2308,11 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
                         match field {
                             DataType.Scalar(Scalar.Never) => { throw InvalidIr(Violation.Enumeration, item.span) },
                             DataType.Scalar(_) | DataType.Array(_) | DataType.StaticBytes | DataType.StaticText | DataType.BorrowedBytes | DataType.BorrowedText | DataType.NamedText(_) | DataType.BorrowedProducts(_) | DataType.TrackedSlice(_, _) | DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => {},
+                            DataType.Store(id) => {
+                                if !program.types.contains(id) || mettle_types.store.layout.object_layout(program.types, id).is_none() {
+                                    throw InvalidIr(Violation.Enumeration, item.span)
+                                }
+                            },
                             DataType.ReadByteProduct(target) => {
                                 if !has_byte_tail(program, target) { throw InvalidIr(Violation.Product, item.span) }
                             },

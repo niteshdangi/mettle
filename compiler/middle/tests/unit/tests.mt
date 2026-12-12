@@ -24,11 +24,11 @@ fn lower_mounted_test(read app: [u8], read library: [u8]): VerifiedProgram throw
     let _ = dependencies.insert(b"dependency".to_vec(), 1usize)
     mounts.push(take dependencies)
     mounts.push(alloc.hash_map.Map<List<u8>, usize>())
-    let checked = match take capture frontend.check_modules(sources, mounts, true) {
+    var checked = match take capture frontend.check_modules(sources, mounts, true) {
         success(checked) => checked,
         failure(error) => { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
     }
-    try lower(sources, checked)
+    try lower(sources, mut checked)
 }
 
 @test
@@ -819,7 +819,7 @@ fn owned_defaults_survive_invoke_and_drop_on_both_edges(): Unit throws LoweringE
     }
     checked[0usize].products[0usize].copyable = false
     checked[0usize].products[0usize].destructor = present(frontend.FunctionId(0usize, 0usize))
-    let verified = try lower(sources, checked)
+    let verified = try lower(sources, mut checked)
     let program = verified.program()
     assert(program.modules[0usize].functions[3usize].owned.len() == 2usize, "default helpers did not materialize both owned roots")
 }

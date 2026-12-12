@@ -47,11 +47,11 @@ pub fn compile_modules(read sources: List<SourceModule>, read mounts: List<Map<L
 
 pub fn compile_modules_with_detail(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
     executable: bool, mut detail: alloc.string.String, read libraries: Map<List<u8>, usize>): VerifiedProgram throws CompileError {
-    let checked = match take capture frontend.check_modules_with_detail(sources, mounts, executable, mut detail, libraries) {
+    var checked = match take capture frontend.check_modules_with_detail(sources, mounts, executable, mut detail, libraries) {
         success(checked) => checked,
         failure(error) => throw CompileError.Check(error)
     }
-    match take capture lower(sources, checked) {
+    match take capture lower(sources, mut checked) {
         success(verified) => verified,
         failure(error) => throw lowering_error(error)
     }

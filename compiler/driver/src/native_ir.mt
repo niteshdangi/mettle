@@ -235,6 +235,10 @@ fn append_data_type(mut out: String, ty: DataType): Unit {
         DataType.Pointer(pointer) => append_pointer_type(mut out, pointer),
         DataType.Callable(id) => append_format(mut out, f"callable#{id}"),
         DataType.Erased(shape) => append_format(mut out, f"erased#{shape}"),
+        DataType.Store(id) => {
+            let index = id.index
+            append_format(mut out, f"store#{index}")
+        },
         DataType.ScalarPlace(scalar) => {
             out.push_str("mut ")
             out.push_str(scalar.spelling())

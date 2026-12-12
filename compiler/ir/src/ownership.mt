@@ -35,6 +35,7 @@ pub parent fn product_holds_region_borrow(read program: Program, id: ProductId):
     for field in item.fields.as_slice() {
         let is_borrow = match field {
             DataType.ReadByteProduct(_) | DataType.ReadProductPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ReadArrayPlace(_) | DataType.BorrowedBytes | DataType.BorrowedText | DataType.BorrowedProducts(_) | DataType.NamedText(_) | DataType.TrackedSlice(_, _) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.RawBytePointer(_) | DataType.MutableBytes(_) | DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) => true,
+            DataType.Store(tid) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
             _ => false
         }
         if is_borrow { return true }
@@ -42,17 +43,18 @@ pub parent fn product_holds_region_borrow(read program: Program, id: ProductId):
     false
 }
 
-fn is_borrowed_view(ty: DataType): bool {
+fn is_borrowed_view(read program: Program, ty: DataType): bool {
     match ty {
         DataType.StaticBytes | DataType.StaticText => false,
         DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) | DataType.Optional(CopyPayload.Text) | DataType.Optional(CopyPayload.Erased(_)) => true,
         DataType.Optional(_) => false,
         DataType.Erased(_) | DataType.RawOptionalCell(_) | DataType.ReadOptionalCell(_) | DataType.ByteSlicePointer(_) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) => true,
+        DataType.Store(tid) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
         _ => ty.is_read_place() || ty.stored_type().is_present() || ty.is_receiver_borrow() || ty.is_byte_view() || ty.is_text() || ty.slice().is_present()
     }
 }
 
-fn owned_edge(read function: Function, read edge: Edge, read aliases: List<OwnedAlias?>, read state: List<u8>,
+fn owned_edge(read program: Program, read function: Function, read edge: Edge, read aliases: List<OwnedAlias?>, read state: List<u8>,
     read generations: List<usize>, mut live_values: Set<usize>, span: Span, prefix: usize = 0usize, read fields: List<(usize, OwnedAlias)> = List<(usize, OwnedAlias)>()): (usize, List<(usize, OwnedAlias)>) throws InvalidIr {
     let parameters = read function.blocks[edge.block].parameters
     var incoming = List<(usize, OwnedAlias)>()
@@ -62,7 +64,7 @@ fn owned_edge(read function: Function, read edge: Edge, read aliases: List<Owned
         let _ = live_values.remove(argument)
         if let present(loan) = aliases[argument] {
             let pty = parameters[prefix + index]
-            if is_borrowed_view(pty) {
+            if is_borrowed_view(program, pty) {
                 try verify_owned_alias(aliases, state, generations, argument, span)
                 incoming.push((prefix + index, OwnedAlias(loan.root, 0usize, loan.source, loan.field)))
             }
@@ -207,7 +209,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                 Operation.ConstructOptional(payload, operand) => {
                     if let present(slot) = operand {
                         if consumed.contains(slot) { throw InvalidIr(Violation.Ownership, span) }
-                        if is_borrowed_view(payload.value_type()) {
+                        if is_borrowed_view(program, payload.value_type()) {
                             try verify_owned_alias(aliases, state, generations, slot, span)
                             origin = aliases[slot]
                         }
@@ -225,7 +227,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                     let callee = lookup(program, id).or_panic()
                     owned = is_owned(program, callee.result)
                     if let present(error) = callee.error { owned = owned || is_owned(program, error) }
-                    if is_borrowed_view(callee.result) && (callee.result_source.is_present() || callee.result.is_receiver_borrow() || callee.result.is(DataType.BorrowedBytes)) {
+                    if is_borrowed_view(program, callee.result) && (callee.result_source.is_present() || callee.result.is_receiver_borrow() || callee.result.is(DataType.BorrowedBytes)) {
                         let result_source = callee.result_source
                         let source = result_source.or(0usize)
                         if source < arguments.len() { origin = aliases[arguments[source]] }
@@ -280,7 +282,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                 },
                 Operation.SliceIndex(base, _, _, element, writable) => {
                     try verify_owned_alias(aliases, state, generations, base, span)
-                    if writable || is_borrowed_view(element) { origin = aliases[base] }
+                    if writable || is_borrowed_view(program, element) { origin = aliases[base] }
                 },
                 Operation.LoadStorage(base) | Operation.StoreStorage(base, _) => {
                     try verify_owned_alias(aliases, state, generations, base, span)
@@ -349,7 +351,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
         let span = block.span
         let exiting = match read block.terminator {
             Terminator.Return(value) => {
-                let local_escape = if is_borrowed_view(function.result), let present(loan) = aliases[value] {
+                let local_escape = if is_borrowed_view(program, function.result), let present(loan) = aliases[value] {
                     if loan.root < state.len() && function.owned[loan.root].parameter.is_none() {
                         let root_ty = function.owned[loan.root].value_type
                         let holds_region = match root_ty {
@@ -367,7 +369,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                 true
             },
             Terminator.Raise(value) => {
-                let err_borrowed = if let present(err_ty) = function.error { is_borrowed_view(err_ty) } else { false }
+                let err_borrowed = if let present(err_ty) = function.error { is_borrowed_view(program, err_ty) } else { false }
                 let local_escape = if err_borrowed, let present(loan) = aliases[value] {
                     if loan.root < state.len() && function.owned[loan.root].parameter.is_none() {
                         let root_ty = function.owned[loan.root].value_type
@@ -412,13 +414,13 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                     root_targets = present((no.block, failure_root, success_root))
                 }
                 if let present(edge) = yes.as_view() {
-                    successors.push(try owned_edge(function, edge, aliases, state, generations, mut values, span))
+                    successors.push(try owned_edge(program, function, edge, aliases, state, generations, mut values, span))
                 }
-                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(program, function, no, aliases, state, generations, mut values, span))
                 false
             },
             Terminator.Jump(edge) => {
-                successors.push(try owned_edge(function, edge, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(program, function, edge, aliases, state, generations, mut values, span))
                 false
             },
             Terminator.BranchReadVariant(id, variant, value, yes, no) => {
@@ -432,8 +434,8 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                         fields.push((field, OwnedAlias(root, 0usize, index, field)))
                     }
                 }
-                successors.push(try owned_edge(function, yes, aliases, state, generations, mut values, span, definition.types.len(), fields))
-                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(program, function, yes, aliases, state, generations, mut values, span, definition.types.len(), fields))
+                successors.push(try owned_edge(program, function, no, aliases, state, generations, mut values, span))
                 false
             },
             Terminator.BranchOptionalCell(_, operand, yes, no) => {
@@ -442,23 +444,23 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                     try verify_owned_alias(aliases, state, generations, operand, span)
                     fields.push((0usize, OwnedAlias(loan.root, 0usize, loan.source, loan.field)))
                 }
-                successors.push(try owned_edge(function, yes, aliases, state, generations, mut values, span, 1usize, fields))
-                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(program, function, yes, aliases, state, generations, mut values, span, 1usize, fields))
+                successors.push(try owned_edge(program, function, no, aliases, state, generations, mut values, span))
                 false
             },
             Terminator.SwitchOptional(payload, operand, yes, no) => {
                 var fields = List<(usize, OwnedAlias)>()
-                if is_borrowed_view(payload.value_type()), let present(loan) = aliases[operand] {
+                if is_borrowed_view(program, payload.value_type()), let present(loan) = aliases[operand] {
                     try verify_owned_alias(aliases, state, generations, operand, span)
                     fields.push((yes.arguments.len(), OwnedAlias(loan.root, 0usize, loan.source, loan.field)))
                 }
-                successors.push(try owned_edge(function, yes, aliases, state, generations, mut values, span, fields: fields))
-                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(program, function, yes, aliases, state, generations, mut values, span, fields: fields))
+                successors.push(try owned_edge(program, function, no, aliases, state, generations, mut values, span))
                 false
             },
             Terminator.Branch(_, yes, no) | Terminator.SwitchOutcome(_, _, yes, no) | Terminator.BranchVariant(_, _, _, yes, no) => {
-                successors.push(try owned_edge(function, yes, aliases, state, generations, mut values, span))
-                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(program, function, yes, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(program, function, no, aliases, state, generations, mut values, span))
                 false
             }
             Terminator.SwitchOwnedOutcome(_, source, success_root, failure_root, yes, no) => {
@@ -468,8 +470,8 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                 if let present(root) = success_root { try verify_vacant_root(state, root, span) }
                 if let present(root) = failure_root { try verify_vacant_root(state, root, span) }
                 root_targets = present((yes.block, success_root, failure_root))
-                successors.push(try owned_edge(function, yes, aliases, state, generations, mut values, span))
-                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(program, function, yes, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(program, function, no, aliases, state, generations, mut values, span))
                 false
             }
             Terminator.SwitchOwnedOptional(_, source, destination, yes, no) => {
@@ -478,8 +480,8 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                 generations[source] = aliases.len()
                 try verify_vacant_root(state, destination, span)
                 root_targets = present((yes.block, present(destination), none))
-                successors.push(try owned_edge(function, yes, aliases, state, generations, mut values, span))
-                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(program, function, yes, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(program, function, no, aliases, state, generations, mut values, span))
                 false
             },
             Terminator.BranchOwnedVariant(_, _, source, fields, yes, no) => {
@@ -491,8 +493,8 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                 yes_state[source] = 0u8
                 var yes_gens = generations.as_slice().to_vec()
                 yes_gens[source] = aliases.len()
-                successors.push(try owned_edge(function, yes, aliases, yes_state, yes_gens, mut values, span))
-                successors.push(try owned_edge(function, no, aliases, state, generations, mut values, span))
+                successors.push(try owned_edge(program, function, yes, aliases, yes_state, yes_gens, mut values, span))
+                successors.push(try owned_edge(program, function, no, aliases, state, generations, mut values, span))
                 owned_variant_targets = present((yes.block, source, fields.as_slice().to_vec()))
                 false
             }
