@@ -184,7 +184,7 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
         let present(index) = functions.definition_ids[declaration.index] else { throw unsupported(item.span) }
         let literal = read functions.functions[index]
         if !literal.exported || !literal.unsafe_call || literal.error.is_present() || literal.track_caller ||
-            literal.parameters.len() != 1usize || !literal.parameters[0usize].is(DataType.NamedText(0usize)) ||
+            literal.parameters.len() != 1usize || !literal.parameters[0usize].is(DataType.Text(SliceBacking.Parameter(0usize))) ||
             !literal.result.is(DataType.RegionProduct(message, SliceBacking.Parameter(0usize))) {
             throw unsupported(item.span)
         }
@@ -412,7 +412,7 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
     } else { none }
     let exclusive = parameter.is(DataType.MutableBytes(SliceBacking.Anonymous)) || descriptor.is_present()
     if exclusive && !scoped_bytes { throw unsupported(span) }
-    if scoped_bytes && (exclusive || parameter.is(DataType.BorrowedBytes)) {
+    if scoped_bytes && (exclusive || parameter.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))) {
         var operand = ungroup(parsed, argument)
         if let present(product) = descriptor {
             let call = node(parsed, operand)
@@ -523,7 +523,7 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
             false, present(ValueType.from_data(parameter)))
     } else {
         let erased_param = parameter.is_byte_view() || parameter.is_text() || match parameter {
-            DataType.ByteSlicePointer(PointerAccess.Read) | DataType.Optional(mettle_types.CopyPayload.ReadProduct(_)) | DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(_)) | DataType.BorrowedProducts(_) | DataType.TrackedSlice(_, _) => true,
+            DataType.ByteSlicePointer(PointerAccess.Read) | DataType.Optional(mettle_types.CopyPayload.ReadProduct(_)) | DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(_)) | DataType.TrackedSlice(_, _) => true,
             DataType.Store(tid) => context.types.store.is_view(tid) || context.types.store.is_slice(tid) || context.types.store.is_optional(tid),
             _ => false
         }
@@ -559,10 +559,9 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
                 found.module_index == expected.module_index && found.index == expected.index
             } else { false },
         (present(ValueType.TrackedSlice(a, _)), DataType.TrackedSlice(b, _)) => a.is(b),
-        (present(ValueType.TrackedSlice(SliceElement.Product(a), _)), DataType.BorrowedProducts(b)) => a.is(b),
         (present(ValueType.BorrowedProducts(a)), DataType.TrackedSlice(SliceElement.Product(b), _)) => a.is(b),
         (present(ValueType.Array(a)), DataType.TrackedSlice(SliceElement.Scalar(s), _)) => a.element.is(s),
-        (present(ValueType.Array(a)), DataType.TrackedSlice(SliceElement.Byte, _) | DataType.BorrowedBytes) => a.element.is(Scalar.U8),
+        (present(ValueType.Array(a)), DataType.TrackedSlice(SliceElement.Byte, _)) => a.element.is(Scalar.U8),
         (present(v), DataType.ReadProductPlace(expected)) => {
             let pname = context.declarations[expected.module_index].products[expected.index].name.as_slice()
             (v.is_text() && pname == b"String") || (v.is_bytes() && pname == b"List<u8>")
@@ -577,12 +576,12 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         _ => false
     }
     if let present(value) = actual, !matching_read && !store_unify(context, mut body, value, ValueType.from_data(parameter)),
-        !(parameter.is(DataType.BorrowedBytes) && value.is_byte_view()),
-        !(parameter.is(DataType.BorrowedText) && value.is_text()) {
+        !(parameter.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) && value.is_byte_view()),
+        !(parameter.is(DataType.Text(SliceBacking.Anonymous)) && value.is_text()) {
         if let DataType.Optional(payload) = parameter, store_unify(context, mut body, value, ValueType.from_data(payload.value_type())) {
             throw unsupported(span)
         }
-        if parameter.is(DataType.StaticBytes), let ValueType.BorrowedBytes = value {
+        if parameter.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)), let ValueType.BorrowedBytes = value {
             try require_type(mut body, actual, ValueType.StaticBytes, span)
         }
         super.super.record_type_mismatch(mut body, ValueType.from_data(parameter), value, span)

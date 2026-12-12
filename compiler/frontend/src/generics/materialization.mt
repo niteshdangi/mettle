@@ -4,7 +4,7 @@ import alloc.vec_deque.Deque;
 import core.iter.Iterator;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode };
-import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement };
+import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeId };
 import mettle_types.TypeIdentity;
 import mettle_types.TypeStore;
 import super.super.interface_solving.interface_conformance.register_generic_implementations_for;
@@ -585,7 +585,11 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
             else { TypeIdentity.Pointer(acc, try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
                 outer_env, TypeWork.Target(scope, pt, mode, 0usize, false))) }
         } else if actual.kind.is(NodeKind.TypeSlice) {
-            TypeIdentity.Slice(Pointee.Scalar(Scalar.U8))
+            let elem = node(parsed, child(parsed, actual, 0u32))
+            if let success(element) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
+                outer_env, TypeWork.Target(scope, elem, mode, 0usize, false)), SliceElement.from_pointee(element).is_present() {
+                TypeIdentity.Slice(element)
+            } else { TypeIdentity.Slice(Pointee.Scalar(Scalar.U8)) }
         } else if actual.kind.is(NodeKind.TypeErased) {
             if let present(shape) = super.super.types.nominal_types.erased_view(declarations, parsed, scope, actual) {
                 TypeIdentity.ErasedView(shape)
@@ -644,10 +648,17 @@ fn identity_to_data(identity: TypeIdentity, read declarations: List<Declarations
         TypeIdentity.Named(other) => other.value_type(),
         TypeIdentity.Optional(p) => DataType.Optional(try copy_payload_from_pointee(p, span)),
         TypeIdentity.Pointer(acc, p) => DataType.Pointer(mettle_types.ThinPointer(acc, p)),
-        TypeIdentity.Text => if read access == b"mut" { DataType.ByteSlicePointer(PointerAccess.Mut) } else { DataType.BorrowedText },
+        TypeIdentity.Text => if read access == b"mut" { DataType.ByteSlicePointer(PointerAccess.Mut) } else { DataType.Text(SliceBacking.Anonymous) },
         TypeIdentity.ErasedView(shape) => DataType.Erased(shape),
         TypeIdentity.Store(id) => DataType.Store(id),
-        TypeIdentity.Slice(_) | TypeIdentity.Erased => DataType.ByteSlicePointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
+        TypeIdentity.Slice(pt) => {
+            if read access != b"mut", let present(se) = SliceElement.from_pointee(pt) {
+                SliceBacking.Anonymous.view(se)
+            } else {
+                DataType.ByteSlicePointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
+            }
+        },
+        TypeIdentity.Erased => DataType.ByteSlicePointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
     }
 }
 
@@ -689,8 +700,13 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
             DataType.ReadEnumPlace(e) =>
                 if declarations[e.module_index].enumerations[e.index].copyable { DataType.Optional(mettle_types.CopyPayload.Enumeration(e)) }
                 else { DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(e)) },
-            DataType.BorrowedText | DataType.StaticText | DataType.NamedText(_) => DataType.Optional(mettle_types.CopyPayload.Text),
-            _ => DataType.ByteSlicePointer(PointerAccess.Read)
+            DataType.Text(_) => DataType.Optional(mettle_types.CopyPayload.Text),
+            _ => {
+                if let present(tid) = declarations[owner].typed_annotations.get(ann.span.begin) {
+                    return DataType.Store(*tid)
+                }
+                DataType.ByteSlicePointer(PointerAccess.Read)
+            }
         }
     }
     if ann.kind.is(NodeKind.TypeSources) && ann.children.end - ann.children.begin == 2u32 {
@@ -734,7 +750,12 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
             DataType.Erased(shape) => DataType.Erased(shape),
             DataType.Pointer(_) => DataType.Pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.Usize))),
             DataType.Store(tid) => DataType.Pointer(mettle_types.ThinPointer(acc, Pointee.Store(tid))),
-            _ => DataType.Pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8)))
+            _ => {
+                if let present(tid) = declarations[owner].typed_annotations.get(pt.span.begin) {
+                    return DataType.Pointer(mettle_types.ThinPointer(acc, Pointee.Store(*tid)))
+                }
+                DataType.Pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8)))
+            }
         }
     }
     if ann.kind.is(NodeKind.TypeApply) || ann.kind.is(NodeKind.TypeTuple) {
@@ -746,7 +767,7 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
     }
     if ann.kind.is(NodeKind.TypeName) && read access == b"read",
         let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, owner, ann) {
-        return DataType.BorrowedText
+        return DataType.Text(SliceBacking.Anonymous)
     }
     let resolved = try signature_type(sources, declarations, layouts, module_mounts, libraries, owner, ann, true, is_result, read access == b"read", true)
     if read access == b"read" { if let present(p) = resolved.as_read_place() { return p } }
@@ -817,8 +838,24 @@ internal fn encode_hash_type(vt: ValueType): List<u8>? {
             out.push(b't')
             present(take out)
         },
+        ValueType.Store(id) => {
+            out.push(b's')
+            out.push(b'$')
+            append_usize_decimal(mut out, id.index as usize)
+            present(take out)
+        },
         _ => none
     }
+}
+
+fn parse_usize_single(read bytes: [u8]): usize? {
+    if bytes.is_empty() { return none }
+    var a = 0usize
+    for i in 0usize..bytes.len() {
+        if bytes[i] < b'0' || bytes[i] > b'9' { return none }
+        a = a * 10usize + (bytes[i] - b'0') as usize
+    }
+    present(a)
 }
 
 fn decode_hash_type(read name: [u8]): TypeIdentity? {
@@ -833,6 +870,9 @@ fn decode_hash_type(read name: [u8]): TypeIdentity? {
     }
     if name.len() > 11usize && name[9usize] == b'e' && name[10usize] == b'$' {
         if let present((m, i)) = parse_usize_pair(read name[11usize..name.len()]) { return present(TypeIdentity.Named(Pointee.Enumeration(EnumId(m, i)))) }
+    }
+    if name.len() > 11usize && name[9usize] == b's' && name[10usize] == b'$' {
+        if let present(idx) = parse_usize_single(read name[11usize..name.len()]) { return present(TypeIdentity.Store(TypeId(idx as u32))) }
     }
     none
 }

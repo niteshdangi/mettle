@@ -127,19 +127,8 @@ fn format_pointee<region r>(read context: Context<region r>, pointee: Pointee, m
         Pointee.Product(id) => format_product_name(context, id, mut out),
         Pointee.Enumeration(id) => format_enum_name(context, id, mut out),
         Pointee.Array(array) => { out.push_str("["); out.push_str(array.element.spelling()); out.push_str("]") },
-        Pointee.OptionalScalar(scalar) => { out.push_str(scalar.spelling()); out.push_str("?") },
-        Pointee.OptionalProduct(id) => { format_product_name(context, id, mut out); out.push_str("?") },
-        Pointee.OptionalEnumeration(id) => { format_enum_name(context, id, mut out); out.push_str("?") },
-        Pointee.OptionalReadProduct(id) => { out.push_str("read "); format_product_name(context, id, mut out); out.push_str("?") },
-        Pointee.OptionalReadEnumeration(id) => { out.push_str("read "); format_enum_name(context, id, mut out); out.push_str("?") },
-        Pointee.OptionalText => out.push_str("Text?"),
-        Pointee.OptionalCallable(_) => out.push_str("fn(...)?"),
-        Pointee.OptionalErased(_) => out.push_str("any _?"),
-        Pointee.Store(id) => out.push_str(String.from_utf8_lossy(context.types.store.name(id).as_slice()).as_text()),
-        Pointee.OptionalStore(id) => {
-            out.push_str(String.from_utf8_lossy(context.types.store.name(id).as_slice()).as_text())
-            out.push_str("?")
-        }
+        Pointee.Optional(payload) => { format_copy_payload(context, payload, mut out); out.push_str("?") },
+        Pointee.Store(id) => out.push_str(String.from_utf8_lossy(context.types.store.name(id).as_slice()).as_text())
     }
 }
 
@@ -175,30 +164,16 @@ fn format_copy_payload<region r>(read context: Context<region r>, payload: mettl
 
 fn format_effect_payload<region r>(read context: Context<region r>, payload: mettle_types.EffectPayload, mut out: String): Unit {
     match payload {
-        mettle_types.EffectPayload.Scalar(scalar) => out.push_str(scalar.spelling()),
-        mettle_types.EffectPayload.Product(id) => format_product_name(context, id, mut out),
-        mettle_types.EffectPayload.Enumeration(id) => format_enum_name(context, id, mut out),
+        mettle_types.EffectPayload.Value(inner) => format_copy_payload(context, inner, mut out),
         mettle_types.EffectPayload.Pointer(thin) => {
             if let PointerAccess.Mut = thin.access { out.push_str("*mut ") } else { out.push_str("*const ") }
             format_pointee(context, thin.pointee, mut out)
         },
-        mettle_types.EffectPayload.OptionalScalar(scalar) => { out.push_str(scalar.spelling()); out.push_str("?") },
-        mettle_types.EffectPayload.OptionalProduct(id) => { format_product_name(context, id, mut out); out.push_str("?") },
-        mettle_types.EffectPayload.OptionalEnumeration(id) => { format_enum_name(context, id, mut out); out.push_str("?") },
-        mettle_types.EffectPayload.Callable(_) => out.push_str("fn(...)"),
-        mettle_types.EffectPayload.OptionalCallable(_) => out.push_str("fn(...)?"),
-        mettle_types.EffectPayload.Text => out.push_str("Text"),
+        mettle_types.EffectPayload.Optional(inner) => { format_copy_payload(context, inner, mut out); out.push_str("?") },
         mettle_types.EffectPayload.ByteSlicePointer(access) => {
             if let PointerAccess.Mut = access { out.push_str("*mut [u8]") } else { out.push_str("*const [u8]") }
         },
-        mettle_types.EffectPayload.BorrowedBytes => out.push_str("read [u8]"),
-        mettle_types.EffectPayload.Erased(_) => out.push_str("any _"),
-        mettle_types.EffectPayload.OptionalErased(_) => out.push_str("any _?"),
-        mettle_types.EffectPayload.Store(tid) => out.push_str(String.from_utf8_lossy(context.types.store.name(tid).as_slice()).as_text()),
-        mettle_types.EffectPayload.OptionalStore(tid) => {
-            out.push_str(String.from_utf8_lossy(context.types.store.name(tid).as_slice()).as_text())
-            out.push_str("?")
-        }
+        mettle_types.EffectPayload.BorrowedBytes => out.push_str("read [u8]")
     }
 }
 
@@ -342,7 +317,8 @@ copy enum GenericType {
     Pointer(mettle_types.ThinPointer), ByteSlicePointer(PointerAccess), PointerParameter(PointerAccess, usize),
     DirectCallback(usize, CallbackBound), BorrowedProduct(ProductId, usize), BorrowedMutProduct(ProductId, usize),
     BorrowedText(usize), BorrowedBytes(usize),
-    FixedArray(mettle_types.ScalarArray), ConstArray(Scalar, usize, u8), ByteHalves(usize, bool), ByteView(usize, bool)
+    FixedArray(mettle_types.ScalarArray), ConstArray(Scalar, usize, u8), ByteHalves(usize, bool), ByteView(usize, bool),
+    Store(TypeId)
 }
 copy enum GenericArgument { Named(Pointee), Erased(usize), Text, Slice(Pointee), Optional(Pointee), Pointer(PointerAccess, Pointee), DirectCallback(FunctionId), Constant(Scalar, u128), Store(TypeId) }
 
@@ -1076,21 +1052,22 @@ extend ValueType {
     static fn from_data(value: DataType): ValueType {
         match value {
             DataType.Scalar(scalar) | DataType.ScalarPlace(scalar) | DataType.ReadScalarPlace(scalar) => ValueType.Concrete(scalar),
-            DataType.Array(array) | DataType.ArrayPlace(array) | DataType.ReadArrayPlace(array) => ValueType.Array(array),
+            DataType.Array(array) | DataType.ArrayPlace(array, _) => ValueType.Array(array),
             DataType.Product(id) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => ValueType.Product(id),
             DataType.RegionProduct(id, backing) => ValueType.RegionProduct(id, backing),
             DataType.ExclusiveByteDescriptor(id, backing) => ValueType.ExclusiveByteDescriptor(id, backing),
             DataType.ReadByteProduct(id) => ValueType.ReadByteProduct(id),
             DataType.RawBytePointer(id) => ValueType.RawBytePointer(id, none),
             DataType.Enumeration(id) | DataType.ReadEnumPlace(id) => ValueType.Enumeration(id),
-            DataType.StaticBytes => ValueType.StaticBytes,
-            DataType.BorrowedBytes => ValueType.BorrowedBytes,
+            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => ValueType.StaticBytes,
+            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => ValueType.BorrowedBytes,
             DataType.MutableBytes(backing) => ValueType.MutableBytes(backing),
+            DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous) => ValueType.BorrowedProducts(id),
             DataType.TrackedSlice(element, backing) => ValueType.TrackedSlice(element, backing),
-            DataType.StaticText => ValueType.StaticText,
-            DataType.BorrowedText => ValueType.BorrowedText,
-            DataType.NamedText(index) => ValueType.NamedText(index),
-            DataType.BorrowedProducts(id) => ValueType.BorrowedProducts(id),
+            DataType.Text(SliceBacking.Static) => ValueType.StaticText,
+            DataType.Text(SliceBacking.Anonymous) => ValueType.BorrowedText,
+            DataType.Text(SliceBacking.Parameter(index)) => ValueType.NamedText(index),
+            DataType.Text(SliceBacking.Temporary(_)) => ValueType.BorrowedText,
             DataType.Pointer(pointer) => ValueType.Pointer(pointer),
             DataType.ByteSlicePointer(access) => ValueType.ByteSlicePointer(access),
             DataType.Callable(id) => ValueType.Callable(id),
@@ -1146,9 +1123,9 @@ extend ValueType {
         if let ValueType.RegionProduct(id, backing) = self { return present(DataType.RegionProduct(id, backing)) }
         if let present((element, backing)) = self.slice() { return present(backing.view(element)) }
         match self {
-            ValueType.StaticText => present(DataType.StaticText),
-            ValueType.BorrowedText => present(DataType.BorrowedText),
-            ValueType.NamedText(index) => present(DataType.NamedText(index)),
+            ValueType.StaticText => present(DataType.Text(SliceBacking.Static)),
+            ValueType.BorrowedText => present(DataType.Text(SliceBacking.Anonymous)),
+            ValueType.NamedText(index) => present(DataType.Text(SliceBacking.Parameter(index))),
             _ => none
         }
     }
@@ -1828,8 +1805,9 @@ fn value_field_type(field: FieldType, span: Span): ValueType throws CheckError {
         FieldType.Product(id) => ValueType.Product(id),
         FieldType.Enumeration(id) => ValueType.Enumeration(id),
         FieldType.StaticBytes => ValueType.StaticBytes,
-        FieldType.StaticText => ValueType.StaticText,
-        FieldType.BorrowedText => ValueType.BorrowedText,
+        FieldType.Text(SliceBacking.Static) => ValueType.StaticText,
+        FieldType.Text(SliceBacking.Anonymous) => ValueType.BorrowedText,
+        FieldType.Text(_) => throw unsupported(span),
         FieldType.RegionText(0usize) => ValueType.BorrowedText,
         FieldType.RegionText(_) => throw unsupported(span),
         FieldType.ByteTail => ValueType.BorrowedBytes,
@@ -1960,17 +1938,17 @@ fn ref_cell_instance(read declarations: List<Declarations>, owner: usize, argume
 fn owned_effect_payload(read declarations: List<Declarations>, read layouts: List<List<ProductState>>,
     payload: EffectPayload, structural: bool, mut seen: Set<(usize, usize)>, mut pending: List<ProductId>): bool {
     match payload {
-        EffectPayload.Scalar(scalar) => !scalar.is(Scalar.Never),
-        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) | EffectPayload.Erased(_) | EffectPayload.OptionalErased(_) | EffectPayload.Store(_) | EffectPayload.OptionalStore(_) => true,
-        EffectPayload.Product(target) => {
+        EffectPayload.Value(mettle_types.CopyPayload.Scalar(scalar)) => !scalar.is(Scalar.Never),
+        EffectPayload.Value(mettle_types.CopyPayload.Product(target)) => {
             if layouts[target.module_index][target.index].value_eligible { true }
             else if structural {
                 if seen.insert((target.module_index, target.index)) { pending.push(target) }
                 true
             } else { false }
         },
-        EffectPayload.Enumeration(target) => declarations[target.module_index].enumerations[target.index].copyable &&
-            declarations[target.module_index].enumerations[target.index].value_eligible
+        EffectPayload.Value(mettle_types.CopyPayload.Enumeration(target)) => declarations[target.module_index].enumerations[target.index].copyable &&
+            declarations[target.module_index].enumerations[target.index].value_eligible,
+        _ => true
     }
 }
 
@@ -1988,7 +1966,7 @@ fn owned_product_value(read declarations: List<Declarations>, read layouts: List
         for member in state.fields.as_slice() {
             let supported = match member.field_type {
                 FieldType.Scalar(scalar) => !scalar.is(Scalar.Never),
-                FieldType.StaticBytes | FieldType.StaticText | FieldType.BorrowedText | FieldType.RegionText(0usize) | FieldType.Callable(_) | FieldType.Optional(_) | FieldType.Array(_) | FieldType.ByteSlicePointer(_) | FieldType.Store(_) => true,
+                FieldType.StaticBytes | FieldType.Text(_) | FieldType.RegionText(0usize) | FieldType.Callable(_) | FieldType.Optional(_) | FieldType.Array(_) | FieldType.ByteSlicePointer(_) | FieldType.Store(_) => true,
                 FieldType.ThinPointer(_, _) | FieldType.ErasedPointer(_, _) | FieldType.RegionMutProduct(_, 0usize) | FieldType.ErasedMutWrite(_, 0usize) => true,
                 FieldType.Product(target) => {
                     if layouts[target.module_index][target.index].value_eligible { true }
@@ -2199,7 +2177,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             let annotation = node(source_file(sources, owner).syntax, id)
             let ty = try signature_type(sources, declarations, product_states, mounts[sources[owner].package_index],
                 libraries, owner, annotation, true, true)
-            if !ty.is(DataType.StaticText) { throw unsupported(annotation.span) }
+            if !ty.is(DataType.Text(SliceBacking.Static)) { throw unsupported(annotation.span) }
         }
         let context = Context(source_file(sources, owner), read sources, FunctionId(owner, 0usize), read declarations,
             read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,

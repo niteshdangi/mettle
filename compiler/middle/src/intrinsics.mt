@@ -314,7 +314,7 @@ fn encode_char_utf8_bytes(mut builder: Builder, ch: Value, at: Span): Value thro
     let count = try builder.pop_value(at)
     builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
     let origin = try builder.pop_value(at)
-    builder.emit_value(Operation.SliceRange(array.slot, origin.slot, present(count.slot), false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, at)
+    builder.emit_value(Operation.SliceRange(array.slot, origin.slot, present(count.slot), false, DataType.Scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
     try builder.pop_value(at)
 }
 
@@ -361,7 +361,7 @@ fn utf8_byte(mut builder: Builder, cp: Value, groups: Value, lead: Value, contin
 
 fn lower_byte_view_op(mut builder: Builder, haystack: Value, needle_in: Value, flags: u8, fact_res: DataType?, at: Span): Unit throws LoweringError {
     let hay = if haystack.value_type.is_text() {
-        builder.emit_value(Operation.TextBytes(haystack.slot), DataType.BorrowedBytes, at)
+        builder.emit_value(Operation.TextBytes(haystack.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
         try builder.pop_value(at)
     } else { haystack }
     let needle = if let DataType.Scalar(Scalar.Char) = needle_in.value_type {
@@ -507,7 +507,7 @@ fn lower_byte_view_op(mut builder: Builder, haystack: Value, needle_in: Value, f
             return
         }
         let ndl = if needle.value_type.is_text() {
-            builder.emit_value(Operation.TextBytes(needle.slot), DataType.BorrowedBytes, at)
+            builder.emit_value(Operation.TextBytes(needle.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
             try builder.pop_value(at)
         } else { needle }
         builder.emit(Operation.SliceLength(hay.slot), Scalar.Usize, at)
@@ -712,7 +712,7 @@ fn lower_byte_view_op(mut builder: Builder, haystack: Value, needle_in: Value, f
         return
     }
     let pat = if needle.value_type.is_text() {
-        builder.emit_value(Operation.TextBytes(needle.slot), DataType.BorrowedBytes, at)
+        builder.emit_value(Operation.TextBytes(needle.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
         try builder.pop_value(at)
     } else { needle }
     builder.emit(Operation.SliceLength(hay.slot), Scalar.Usize, at)
@@ -727,7 +727,7 @@ fn lower_byte_view_op(mut builder: Builder, haystack: Value, needle_in: Value, f
         DataType.Optional(CopyPayload.Text)
     } else if let present(fr) = fact_res {
         match fr {
-            DataType.ByteSlicePointer(_) | DataType.Optional(_) | DataType.BorrowedBytes | DataType.StaticBytes => fr,
+            DataType.ByteSlicePointer(_) | DataType.Optional(_) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => fr,
             _ => DataType.ByteSlicePointer(PointerAccess.Read)
         }
     } else {
@@ -828,11 +828,11 @@ fn lower_byte_view_op(mut builder: Builder, haystack: Value, needle_in: Value, f
                 let z = try builder.pop_value(at)
                 builder.emit_value(Operation.Ext(ExtOp.make(8u8, res_ty, np.slot, z.slot, 0usize, 1u8)), res_ty, at)
             },
-            DataType.StaticBytes => {
-                builder.emit_value(Operation.StaticView(List<u8>(), false), DataType.StaticBytes, at)
+            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => {
+                builder.emit_value(Operation.StaticView(List<u8>(), false), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static), at)
             },
             _ => {
-                builder.emit_value(Operation.StaticView(List<u8>(), false), DataType.StaticBytes, at)
+                builder.emit_value(Operation.StaticView(List<u8>(), false), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static), at)
                 let sv = try builder.pop_value(at)
                 builder.emit_value(Operation.Ext(ExtOp.make(3u8, res_ty, sv.slot)), res_ty, at)
             }
@@ -847,7 +847,7 @@ fn lower_byte_view_op(mut builder: Builder, haystack: Value, needle_in: Value, f
         let ok_hay = builder.values[base_vals]
         let ok_plen = builder.values[base_vals + 1usize]
         builder.values.truncate(base_vals)
-        builder.emit_value(Operation.SliceRange(ok_hay.slot, ok_plen.slot, none, false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, at)
+        builder.emit_value(Operation.SliceRange(ok_hay.slot, ok_plen.slot, none, false, DataType.Scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
         let tail_slice = try builder.pop_value(at)
         match res_ty {
             DataType.Optional(cp) => {
@@ -859,7 +859,7 @@ fn lower_byte_view_op(mut builder: Builder, haystack: Value, needle_in: Value, f
             DataType.ByteSlicePointer(acc) => {
                 builder.emit_value(Operation.ByteSliceToRaw(acc, tail_slice.slot), res_ty, at)
             },
-            DataType.BorrowedBytes => {
+            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => {
                 builder.values.push(tail_slice)
             },
             _ => {
@@ -876,11 +876,11 @@ fn lower_byte_view_op(mut builder: Builder, haystack: Value, needle_in: Value, f
 
 pub parent fn lower_bytes_eq(mut builder: Builder, left: Value, right: Value, want_eq: bool, at: Span): Unit throws LoweringError {
     let lhs = if left.value_type.is_text() {
-        builder.emit_value(Operation.TextBytes(left.slot), DataType.BorrowedBytes, at)
+        builder.emit_value(Operation.TextBytes(left.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
         try builder.pop_value(at)
     } else { left }
     let rhs = if right.value_type.is_text() {
-        builder.emit_value(Operation.TextBytes(right.slot), DataType.BorrowedBytes, at)
+        builder.emit_value(Operation.TextBytes(right.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
         try builder.pop_value(at)
     } else { right }
     builder.emit(Operation.SliceLength(lhs.slot), Scalar.Usize, at)
@@ -990,7 +990,7 @@ fn emit_ilog2(mut builder: Builder, sc: Scalar, x: Value, checked_mode: bool, at
         let j1 = builder.edge(done)
         builder.close(Terminator.Jump(take j1))
     } else {
-        builder.emit_value(Operation.StaticView(b"argument of integer logarithm must be positive".to_vec(), true), DataType.StaticText, at)
+        builder.emit_value(Operation.StaticView(b"argument of integer logarithm must be positive".to_vec(), true), DataType.Text(SliceBacking.Static), at)
         let msg = try builder.pop_value(at)
         builder.close(Terminator.Panic(msg.slot))
     }
@@ -1042,7 +1042,7 @@ fn emit_ilog_base(mut builder: Builder, sc: Scalar, x: Value, base_v: Value, che
         let j1 = builder.edge(done)
         builder.close(Terminator.Jump(take j1))
     } else {
-        builder.emit_value(Operation.StaticView(b"argument of integer logarithm must be positive".to_vec(), true), DataType.StaticText, at)
+        builder.emit_value(Operation.StaticView(b"argument of integer logarithm must be positive".to_vec(), true), DataType.Text(SliceBacking.Static), at)
         let msg = try builder.pop_value(at)
         builder.close(Terminator.Panic(msg.slot))
     }
@@ -1632,7 +1632,7 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
         builder.values.truncate(base_vals)
         builder.close(Terminator.Branch(bad_bounds.slot, take go_bad, take go_ok))
         builder.enter(bad_blk)
-        builder.emit_value(Operation.StaticView(b"min > max in clamp".to_vec(), true), DataType.StaticText, at)
+        builder.emit_value(Operation.StaticView(b"min > max in clamp".to_vec(), true), DataType.Text(SliceBacking.Static), at)
         let msg = try builder.pop_value(at)
         builder.close(Terminator.Panic(msg.slot))
         builder.enter(ok_blk)
@@ -1946,7 +1946,7 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
             let jo = builder.edge(done)
             builder.close(Terminator.Jump(take jo))
         } else {
-            builder.emit_value(Operation.StaticView(b"next_power_of_two overflow".to_vec(), true), DataType.StaticText, at)
+            builder.emit_value(Operation.StaticView(b"next_power_of_two overflow".to_vec(), true), DataType.Text(SliceBacking.Static), at)
             let msg = try builder.pop_value(at)
             builder.close(Terminator.Panic(msg.slot))
         }
@@ -2141,7 +2141,7 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
                 let jn = builder.edge(done)
                 builder.close(Terminator.Jump(take jn))
             } else {
-                builder.emit_value(Operation.StaticView(b"argument of integer square root cannot be negative".to_vec(), true), DataType.StaticText, at)
+                builder.emit_value(Operation.StaticView(b"argument of integer square root cannot be negative".to_vec(), true), DataType.Text(SliceBacking.Static), at)
                 let msg = try builder.pop_value(at)
                 builder.close(Terminator.Panic(msg.slot))
             }
@@ -2774,7 +2774,7 @@ fn lower_scalar_method(mut builder: Builder, op: u8, recv: Value, arg0_opt: Valu
         builder.values.truncate(base_vals)
         builder.close(Terminator.Branch(is_z.slot, take go_bad, take go_ok))
         builder.enter(bad_b)
-        builder.emit_value(Operation.StaticView(b"division by zero".to_vec(), true), DataType.StaticText, at)
+        builder.emit_value(Operation.StaticView(b"division by zero".to_vec(), true), DataType.Text(SliceBacking.Static), at)
         let msg = try builder.pop_value(at)
         builder.close(Terminator.Panic(msg.slot))
         builder.enter(ok_b)
@@ -3299,7 +3299,7 @@ fn emit_hash_scalar(mut builder: Builder, wf: FunctionId, wf_param: DataType, st
     let arr = try builder.pop_value(span)
     builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
     let z = try builder.pop_value(span)
-    builder.emit_value(Operation.SliceRange(arr.slot, z.slot, none, false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, span)
+    builder.emit_value(Operation.SliceRange(arr.slot, z.slot, none, false, DataType.Scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
     let bytes = try builder.pop_value(span)
     builder.emit_value(Operation.Call(wf, alloc.vec.from_array([state_place.slot, bytes.slot])), DataType.Scalar(Scalar.Unit), span)
     let _ = try builder.pop_value(span)
@@ -3440,25 +3440,25 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
     state_place: Value, val_in: Value, span: Span): Unit throws LoweringError {
     var val = val_in
     if let present(st) = val.value_type.stored_type(), !owns_value(checked, st) {
-        if let DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) = val.value_type {}
+        if let DataType.ArrayPlace(_, _) = val.value_type {}
         else { val = try builder.load(val, span) }
     }
     if val.value_type.is_text() {
-        builder.emit_value(Operation.TextBytes(val.slot), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.TextBytes(val.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let tb = try builder.pop_value(span)
         try emit_hash_text_bytes(mut builder, wf, wf_param, state_place, tb, span)
         return
     }
     if let DataType.ReadByteProduct(prod) = val.value_type {
         // Byte-tail products (OsStr, CStr) hash as their byte slice.
-        builder.emit_value(Operation.ProjectByteTail(prod, val.slot), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.ProjectByteTail(prod, val.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let pb = try builder.pop_value(span)
         try emit_hash_byte_slice(mut builder, wf, wf_param, state_place, pb, span)
         return
     }
     if val.value_type.is_byte_view() || (if let DataType.MutableBytes(_) = val.value_type { true } else { false }) {
-        let bval = if val.value_type.is(DataType.BorrowedBytes) { val } else {
-            builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedBytes, val.slot)), DataType.BorrowedBytes, span)
+        let bval = if val.value_type.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) { val } else {
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), val.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             try builder.pop_value(span)
         }
         try emit_hash_byte_slice(mut builder, wf, wf_param, state_place, bval, span)
@@ -3530,11 +3530,11 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
         builder.enter(done)
         return
     }
-    if let DataType.Array(arr) | DataType.ArrayPlace(arr) | DataType.ReadArrayPlace(arr) = val.value_type {
+    if let DataType.Array(arr) | DataType.ArrayPlace(arr, _) = val.value_type {
         if arr.element.is(Scalar.U8) {
             builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
             let z = try builder.pop_value(span)
-            builder.emit_value(Operation.SliceRange(val.slot, z.slot, none, false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.SliceRange(val.slot, z.slot, none, false, DataType.Scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let bs = try builder.pop_value(span)
             try emit_hash_byte_slice(mut builder, wf, wf_param, state_place, bs, span)
             return
@@ -3617,7 +3617,7 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
             builder.emit_value(Operation.ProjectStorage(prod, 0usize, p_val.slot), DataType.ReadProductPlace(inner), span)
             let list_place = try builder.pop_value(span)
             let bytes = try hash_list_view(mut builder, checked, inner, list_place, span)
-            if !bytes.value_type.is(DataType.BorrowedBytes) { throw LoweringError.Inconsistent(span) }
+            if !bytes.value_type.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) { throw LoweringError.Inconsistent(span) }
             try emit_hash_text_bytes(mut builder, wf, wf_param, state_place, bytes, span)
             return
         }
@@ -3644,7 +3644,7 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
                     builder.emit_value(Operation.ProjectStorage(prod, fi, p_slot), DataType.ReadEnumPlace(fe), span)
                     try builder.pop_value(span)
                 } else if let DataType.Array(arr) = fdt {
-                    builder.emit_value(Operation.ProjectStorage(prod, fi, p_slot), DataType.ReadArrayPlace(arr), span)
+                    builder.emit_value(Operation.ProjectStorage(prod, fi, p_slot), DataType.ArrayPlace(arr, PointerAccess.Read), span)
                     try builder.pop_value(span)
                 } else if let DataType.Optional(CopyPayload.Product(op)) = fdt, !checked[op.module_index].products[op.index].copyable {
                     builder.emit_value(Operation.ProjectOptionalField(op, prod, fi, p_slot), DataType.RawOptionalCell(op), span)
@@ -3900,7 +3900,7 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
         let st_nn = try builder.pop_value(span)
         let v_nn = try builder.pop_value(span)
         try emit_hash_constant(mut builder, wf, wf_param, st_nn, Scalar.U8, 1u128, span)
-        builder.emit_value(Operation.RawToByteSlice(v_nn.slot), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.RawToByteSlice(v_nn.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let bs = try builder.pop_value(span)
         try emit_hash_byte_slice(mut builder, wf, wf_param, st_nn, bs, span)
         let j2 = builder.edge(done)
@@ -3990,7 +3990,7 @@ fn lower_hash_write(mut builder: Builder, read checked: List<CheckedModule>, wf:
         }
         builder.emit(Operation.Integer(Scalar.Usize, sz as u128), Scalar.Usize, span)
         let sz_v = try builder.pop_value(span)
-        builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, cur_ptr.slot, sz_v.slot)), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), cur_ptr.slot, sz_v.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let bs = try builder.pop_value(span)
         try emit_hash_byte_slice(mut builder, wf, wf_param, cur_st, bs, span)
         return
@@ -4042,12 +4042,12 @@ fn lower_text_split(mut builder: Builder, read checked: List<CheckedModule>, kin
         let tfields = read checked[tuple_id.module_index].products[tuple_id.index].fields
         let f0_ty = try field_type_at(tfields, 0usize, span)
         let f1_ty = try field_type_at(tfields, 1usize, span)
-        builder.emit_value(Operation.TextBytes(recv.slot), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.TextBytes(recv.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let hay = try builder.pop_value(span)
         let pat_b = if let DataType.Scalar(Scalar.Char) = pat_in.value_type {
             try encode_char_utf8_bytes(mut builder, pat_in, span)
         } else if pat_in.value_type.is_text() {
-            builder.emit_value(Operation.TextBytes(pat_in.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.TextBytes(pat_in.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             try builder.pop_value(span)
         } else if let DataType.Scalar(Scalar.U8) = pat_in.value_type {
             let arr_ty = ScalarArray(Scalar.U8, 4usize)
@@ -4059,7 +4059,7 @@ fn lower_text_split(mut builder: Builder, read checked: List<CheckedModule>, kin
             let z0 = try builder.pop_value(span)
             builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
             let l1 = try builder.pop_value(span)
-            builder.emit_value(Operation.SliceRange(a1.slot, z0.slot, present(l1.slot), false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.SliceRange(a1.slot, z0.slot, present(l1.slot), false, DataType.Scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             try builder.pop_value(span)
         } else { pat_in }
         builder.emit(Operation.SliceLength(pat_b.slot), Scalar.Usize, span)
@@ -4095,11 +4095,11 @@ fn lower_text_split(mut builder: Builder, read checked: List<CheckedModule>, kin
         let m_hay = try builder.pop_value(span)
         builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
         let z0 = try builder.pop_value(span)
-        builder.emit_value(Operation.SliceRange(m_hay.slot, z0.slot, present(found_i.slot), false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.SliceRange(m_hay.slot, z0.slot, present(found_i.slot), false, DataType.Scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let left_raw = try builder.pop_value(span)
         builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, found_i.slot, m_plen.slot), Scalar.Usize, span)
         let tail_start = try builder.pop_value(span)
-        builder.emit_value(Operation.SliceRange(m_hay.slot, tail_start.slot, none, false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.SliceRange(m_hay.slot, tail_start.slot, none, false, DataType.Scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let right_raw = try builder.pop_value(span)
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, f0_ty, left_raw.slot)), f0_ty, span)
         let left_t = try builder.pop_value(span)
@@ -4115,7 +4115,7 @@ fn lower_text_split(mut builder: Builder, read checked: List<CheckedModule>, kin
     }
     let present(DataType.RegionProduct(product, backing)) = fact_res else { throw LoweringError.Inconsistent(span) }
     let separator = if let present(arg) = arg_opt, arg.value_type.is_text() { arg } else {
-        builder.emit_value(Operation.StaticView(List<u8>(), true), DataType.StaticText, span)
+        builder.emit_value(Operation.StaticView(List<u8>(), true), DataType.Text(SliceBacking.Static), span)
         try builder.pop_value(span)
     }
     let separator_char = if let present(arg) = arg_opt, arg.value_type.is_scalar(Scalar.Char) { arg } else {
@@ -4216,11 +4216,11 @@ fn lower_text_iter_next(mut builder: Builder, read source: SourceFile, read pars
         let ne_cur = try builder.pop_value(span)
         builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
         let z0 = try builder.pop_value(span)
-        builder.emit_value(Operation.SliceIndex(ne_cur.slot, z0.slot, Scalar.Usize, DataType.BorrowedText, false), DataType.BorrowedText, span)
+        builder.emit_value(Operation.SliceIndex(ne_cur.slot, z0.slot, Scalar.Usize, DataType.Text(SliceBacking.Anonymous), false), DataType.Text(SliceBacking.Anonymous), span)
         let first = try builder.pop_value(span)
         builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
         let one = try builder.pop_value(span)
-        builder.emit_value(Operation.SliceRange(ne_cur.slot, one.slot, none, false, DataType.BorrowedText), cur_ty, span)
+        builder.emit_value(Operation.SliceRange(ne_cur.slot, one.slot, none, false, DataType.Text(SliceBacking.Anonymous)), cur_ty, span)
         let rest = try builder.pop_value(span)
         if let present(pl) = place_opt {
             builder.emit(Operation.Ext(ExtOp.make(6u8, cur_ty, pl.slot, rest.slot)), Scalar.Unit, span)
@@ -4246,7 +4246,7 @@ fn lower_text_iter_next(mut builder: Builder, read source: SourceFile, read pars
             let rest_t = try builder.pop_value(span)
             builder.emit_value(Operation.Project(iter_prod, 1usize, cur.slot), DataType.Scalar(Scalar.Bool), span)
             let asc_v = try builder.pop_value(span)
-            builder.emit_value(Operation.TextBytes(rest_t.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.TextBytes(rest_t.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let hay = try builder.pop_value(span)
             builder.emit(Operation.SliceLength(hay.slot), Scalar.Usize, span)
             let hlen = try builder.pop_value(span)
@@ -4296,7 +4296,7 @@ fn lower_text_iter_next(mut builder: Builder, read source: SourceFile, read pars
             let ae_hay = builder.values[base_vals + 2usize]
             let ae_asc = builder.values[base_vals + 3usize]
             builder.values.truncate(base_vals)
-            builder.emit_value(Operation.SliceRange(ae_hay.slot, ae_len.slot, none, false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.SliceRange(ae_hay.slot, ae_len.slot, none, false, DataType.Scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let empty_b = try builder.pop_value(span)
             let empty_t = if empty_b.value_type.is(f0_ty) { empty_b } else {
                 builder.emit_value(Operation.Ext(ExtOp.make(3u8, f0_ty, empty_b.slot)), f0_ty, span)
@@ -4354,11 +4354,11 @@ fn lower_text_iter_next(mut builder: Builder, read source: SourceFile, read pars
             let we_asc = builder.values[base_vals + 3usize]
             let we_start = builder.values[base_vals + 4usize]
             builder.values.truncate(base_vals)
-            builder.emit_value(Operation.SliceRange(we_hay.slot, we_start.slot, present(we_end.slot), false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.SliceRange(we_hay.slot, we_start.slot, present(we_end.slot), false, DataType.Scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let item_b = try builder.pop_value(span)
-            builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedText, item_b.slot)), DataType.BorrowedText, span)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.Text(SliceBacking.Anonymous), item_b.slot)), DataType.Text(SliceBacking.Anonymous), span)
             let item_t = try builder.pop_value(span)
-            builder.emit_value(Operation.SliceRange(we_hay.slot, we_end.slot, none, false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.SliceRange(we_hay.slot, we_end.slot, none, false, DataType.Scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let rem_b = try builder.pop_value(span)
             let rem_t = if rem_b.value_type.is(f0_ty) { rem_b } else {
                 builder.emit_value(Operation.Ext(ExtOp.make(3u8, f0_ty, rem_b.slot)), f0_ty, span)
@@ -4412,7 +4412,7 @@ fn lower_text_iter_next(mut builder: Builder, read source: SourceFile, read pars
             builder.close(Terminator.Jump(take je))
             builder.enter(scan_blk)
             let s_txt = builder.values[base_vals + 2usize]
-            builder.emit_value(Operation.TextBytes(s_txt.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.TextBytes(s_txt.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let hay = try builder.pop_value(span)
             builder.values.push(hay)
             let nl_hdr = builder.continuation(none, span)
@@ -4496,9 +4496,9 @@ fn lower_text_iter_next(mut builder: Builder, read source: SourceFile, read pars
             builder.enter(emit_line)
             let line_end = builder.values[base_vals + 6usize]
             builder.values.truncate(base_vals)
-            builder.emit_value(Operation.SliceRange(h_hay.slot, h_start.slot, present(line_end.slot), false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.SliceRange(h_hay.slot, h_start.slot, present(line_end.slot), false, DataType.Scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let line_b = try builder.pop_value(span)
-            builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedText, line_b.slot)), DataType.BorrowedText, span)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.Text(SliceBacking.Anonymous), line_b.slot)), DataType.Text(SliceBacking.Anonymous), span)
             let line_t = try builder.pop_value(span)
             builder.emit_value(Operation.Construct(iter_prod, alloc.vec.from_array([h_txt.slot, next_front.slot, h_back.slot, h_nl.slot])), cur.value_type, span)
             let new_it = try builder.pop_value(span)
@@ -4519,9 +4519,9 @@ fn lower_text_iter_next(mut builder: Builder, read source: SourceFile, read pars
             let e_start = builder.values[base_vals + 4usize]
             let e_hay = builder.values[base_vals + 5usize]
             builder.values.truncate(base_vals)
-            builder.emit_value(Operation.SliceRange(e_hay.slot, e_start.slot, present(e_back.slot), false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.SliceRange(e_hay.slot, e_start.slot, present(e_back.slot), false, DataType.Scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let eline_b = try builder.pop_value(span)
-            builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedText, eline_b.slot)), DataType.BorrowedText, span)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.Text(SliceBacking.Anonymous), eline_b.slot)), DataType.Text(SliceBacking.Anonymous), span)
             let eline_t = try builder.pop_value(span)
             builder.emit_value(Operation.Construct(iter_prod, alloc.vec.from_array([e_txt.slot, e_back.slot, e_back.slot, e_nl.slot])), cur.value_type, span)
             let enew_it = try builder.pop_value(span)
@@ -5360,14 +5360,14 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
             DataType.Scalar(Scalar.U8)
         } else if let present(el) = slice.value_type.slice_element() {
             el
-        } else if let DataType.Array(arr) | DataType.ArrayPlace(arr) | DataType.ReadArrayPlace(arr) = slice.value_type {
+        } else if let DataType.Array(arr) | DataType.ArrayPlace(arr, _) = slice.value_type {
             DataType.Scalar(arr.element)
         } else {
             DataType.Scalar(Scalar.U8)
         }
         let mid_slot = mid.slot
         let (range_base, range_mid) = if is_text {
-            builder.emit_value(Operation.TextBytes(slice.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.TextBytes(slice.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let tb = try builder.pop_value(span)
             builder.emit(Operation.SliceLength(tb.slot), Scalar.Usize, span)
             let tlen = try builder.pop_value(span)
@@ -5413,7 +5413,7 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
             let go_bad2 = builder.edge(bad_blk)
             builder.close(Terminator.Branch(valid_b.slot, take go_ok, take go_bad2))
             builder.enter(bad_blk)
-            builder.emit_value(Operation.StaticView(b"byte index is not a char boundary".to_vec(), true), DataType.StaticText, span)
+            builder.emit_value(Operation.StaticView(b"byte index is not a char boundary".to_vec(), true), DataType.Text(SliceBacking.Static), span)
             let msg = try builder.pop_value(span)
             builder.close(Terminator.Panic(msg.slot))
             builder.enter(ok_blk)
@@ -5421,17 +5421,17 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
             let ok_mid = try builder.pop_value(span)
             let ok_tb = try builder.pop_value(span)
             (ok_tb, ok_mid)
-        } else if slice.value_type.is(DataType.BorrowedBytes) || slice.value_type.is(DataType.StaticBytes) ||
+        } else if slice.value_type.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || slice.value_type.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) ||
             slice.value_type.slice().is_present() ||
-            (if let DataType.Array(_) | DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) = slice.value_type { true } else { false }) {
+            (if let DataType.Array(_) | DataType.ArrayPlace(_, _) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) = slice.value_type { true } else { false }) {
             (slice, mid)
         } else {
-            builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedBytes, slice.slot)), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), slice.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             (try builder.pop_value(span), mid)
         }
         builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
         let zero = try builder.pop_value(span)
-        let range_ty = if elem_dt.is_scalar(Scalar.U8) { DataType.BorrowedBytes } else { DataType.TrackedSlice(SliceElement.from_data(elem_dt).or(SliceElement.Byte), SliceBacking.Anonymous) }
+        let range_ty = if elem_dt.is_scalar(Scalar.U8) { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) } else { DataType.TrackedSlice(SliceElement.from_data(elem_dt).or(SliceElement.Byte), SliceBacking.Anonymous) }
         builder.emit_value(Operation.SliceRange(range_base.slot, zero.slot, present(range_mid.slot), false, elem_dt), range_ty, span)
         let left_raw = try builder.pop_value(span)
         builder.emit_value(Operation.SliceRange(range_base.slot, range_mid.slot, none, false, elem_dt), range_ty, span)
@@ -5708,27 +5708,27 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
         }
         if flags == 1u8 {
             let lhs_b = if left.value_type.is_text() {
-                builder.emit_value(Operation.TextBytes(left.slot), DataType.BorrowedBytes, span)
+                builder.emit_value(Operation.TextBytes(left.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
                 let tb = try builder.pop_value(span)
-                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedBytes, tb.slot)), DataType.BorrowedBytes, span)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), tb.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
                 try builder.pop_value(span)
             } else if let DataType.ReadByteProduct(bp) = left.value_type {
-                builder.emit_value(Operation.ProjectByteTail(bp, left.slot), DataType.BorrowedBytes, span)
+                builder.emit_value(Operation.ProjectByteTail(bp, left.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
                 try builder.pop_value(span)
             } else {
-                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedBytes, left.slot)), DataType.BorrowedBytes, span)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), left.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
                 try builder.pop_value(span)
             }
             let rhs_b = if right.value_type.is_text() {
-                builder.emit_value(Operation.TextBytes(right.slot), DataType.BorrowedBytes, span)
+                builder.emit_value(Operation.TextBytes(right.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
                 let tb = try builder.pop_value(span)
-                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedBytes, tb.slot)), DataType.BorrowedBytes, span)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), tb.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
                 try builder.pop_value(span)
             } else if let DataType.ReadByteProduct(bp) = right.value_type {
-                builder.emit_value(Operation.ProjectByteTail(bp, right.slot), DataType.BorrowedBytes, span)
+                builder.emit_value(Operation.ProjectByteTail(bp, right.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
                 try builder.pop_value(span)
             } else {
-                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedBytes, right.slot)), DataType.BorrowedBytes, span)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), right.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
                 try builder.pop_value(span)
             }
             builder.emit(Operation.SliceLength(lhs_b.slot), Scalar.Usize, span)
@@ -5886,9 +5886,9 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
         let pat_bytes = try encode_char_utf8_bytes(mut builder, pat_val, span)
         builder.emit(Operation.SliceLength(pat_bytes.slot), Scalar.Usize, span)
         let plen_v = try builder.pop_value(span)
-        builder.emit_value(Operation.TextBytes(recv_val.slot), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.TextBytes(recv_val.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let raw_tb = try builder.pop_value(span)
-        builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedBytes, raw_tb.slot)), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), raw_tb.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let bytes = try builder.pop_value(span)
         builder.emit(Operation.SliceLength(bytes.slot), Scalar.Usize, span)
         let len_v = try builder.pop_value(span)
@@ -6046,9 +6046,9 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
         let fin_lo = builder.values[base_vals + 3usize]
         let fin_hi = builder.values[base_vals + 4usize]
         builder.values.truncate(base_vals)
-        builder.emit_value(Operation.SliceRange(fin_bytes.slot, fin_lo.slot, present(fin_hi.slot), false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.SliceRange(fin_bytes.slot, fin_lo.slot, present(fin_hi.slot), false, DataType.Scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let sub_s = try builder.pop_value(span)
-        builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedText, sub_s.slot)), DataType.BorrowedText, span)
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.Text(SliceBacking.Anonymous), sub_s.slot)), DataType.Text(SliceBacking.Anonymous), span)
         return
     }
     if k == 39u8 {
@@ -6311,7 +6311,7 @@ pub parent fn lower_ptr_intrinsic(mut builder: Builder, read source: SourceFile,
             let go_bad = builder.edge(bad_b)
             builder.close(Terminator.Branch(bounds_ok.slot, take go_ok, take go_bad))
             builder.enter(bad_b)
-            builder.emit_value(Operation.StaticView(b"clamp bounds require non-NaN min <= max".to_vec(), true), DataType.StaticText, span)
+            builder.emit_value(Operation.StaticView(b"clamp bounds require non-NaN min <= max".to_vec(), true), DataType.Text(SliceBacking.Static), span)
             let msg = try builder.pop_value(span)
             builder.close(Terminator.Panic(msg.slot))
             builder.enter(ok_b)
@@ -6568,20 +6568,20 @@ fn lower_value_cmp(mut builder: Builder, read checked: List<CheckedModule>, left
     }
     if left.value_type.is_text() || left.value_type.is_byte_view() {
         let lb = if left.value_type.is_text() {
-            builder.emit_value(Operation.TextBytes(left.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.TextBytes(left.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             try builder.pop_value(span)
         } else { left }
         let rb = if right.value_type.is_text() {
-            builder.emit_value(Operation.TextBytes(right.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.TextBytes(right.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             try builder.pop_value(span)
         } else { right }
         try lower_bytes_cmp(mut builder, lb, rb, ord_id, less_bits, eq_bits, gt_bits, span)
         return
     }
     if let DataType.ReadByteProduct(bp) = left.value_type {
-        builder.emit_value(Operation.ProjectByteTail(bp, left.slot), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.ProjectByteTail(bp, left.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let lb = try builder.pop_value(span)
-        builder.emit_value(Operation.ProjectByteTail(bp, right.slot), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.ProjectByteTail(bp, right.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let rb = try builder.pop_value(span)
         try lower_bytes_cmp(mut builder, lb, rb, ord_id, less_bits, eq_bits, gt_bits, span)
         return
@@ -6616,13 +6616,13 @@ fn lower_value_cmp(mut builder: Builder, read checked: List<CheckedModule>, left
             let lb_ptr = try builder.pop_value(span)
             builder.emit(Operation.LoadField(list_p, 1usize, l_place.slot), Scalar.Usize, span)
             let lb_len = try builder.pop_value(span)
-            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, lb_ptr.slot, lb_len.slot)), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), lb_ptr.slot, lb_len.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let lp = try builder.pop_value(span)
             builder.emit_value(Operation.LoadField(list_p, 0usize, r_place.slot), ptr_dt, span)
             let rb_ptr = try builder.pop_value(span)
             builder.emit(Operation.LoadField(list_p, 1usize, r_place.slot), Scalar.Usize, span)
             let rb_len = try builder.pop_value(span)
-            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, rb_ptr.slot, rb_len.slot)), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), rb_ptr.slot, rb_len.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let rp = try builder.pop_value(span)
             try lower_bytes_cmp(mut builder, lp, rp, ord_id, less_bits, eq_bits, gt_bits, span)
             return
@@ -6808,9 +6808,9 @@ fn lower_value_cmp(mut builder: Builder, read checked: List<CheckedModule>, left
         }
         builder.emit(Operation.Integer(Scalar.Usize, sz as u128), Scalar.Usize, span)
         let sz_v = try builder.pop_value(span)
-        builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, cur_l.slot, sz_v.slot)), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), cur_l.slot, sz_v.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let l_bs = try builder.pop_value(span)
-        builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, cur_r.slot, sz_v.slot)), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), cur_r.slot, sz_v.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let r_bs = try builder.pop_value(span)
         try lower_bytes_cmp(mut builder, l_bs, r_bs, ord_id, less_bits, eq_bits, gt_bits, span)
         return

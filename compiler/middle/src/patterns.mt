@@ -4,7 +4,7 @@ import mettle_frontend.{ Binding, BodyFacts, CheckedModule, MutArgument, SourceF
 import mettle_frontend as frontend
 import mettle_ir.{ Arithmetic, Bitwise, Comparison, Edge, ExtOp, Instruction, Operation, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode, character_value }
-import mettle_types.{ CopyPayload, DataType, EnumId, FieldType, Pointee, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
+import mettle_types.{ CopyPayload, DataType, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
 import super.{ Builder, LocalValue, LoweringError, Value, Work, child, find_local_slot_in_subtree, owns_value, value_type }
 
 fn lower_let_else(mut builder: Builder, read parsed: Parsed, read expressions: BodyFacts,
@@ -73,12 +73,12 @@ fn lower_let_else(mut builder: Builder, read parsed: Parsed, read expressions: B
                 builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, at)
                 let is_non_null = try builder.pop_value(at)
                 let matched_block = if !alternate {
-                    builder.continuation(none, at, false, alloc.vec.from_array([DataType.BorrowedBytes]))
+                    builder.continuation(none, at, false, alloc.vec.from_array([DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)]))
                 } else { builder.continuation(none, at) }
                 let else_target = builder.continuation(none, else_node.span)
                 let else_edge = builder.edge(else_target)
                 let matched_edge = if !alternate {
-                    builder.emit_value(Operation.RawToByteSlice(value.slot), DataType.BorrowedBytes, at)
+                    builder.emit_value(Operation.RawToByteSlice(value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
                     let view_val = try builder.pop_value(at)
                     let base_e = builder.edge(matched_block)
                     var full = alloc.vec.from_array([view_val.slot])
@@ -446,8 +446,8 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
             let null_ptr = try builder.pop_value(span)
             builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, span)
             let is_non_null = try builder.pop_value(span)
-            let matched = builder.continuation(none, span, false, alloc.vec.from_array([DataType.BorrowedBytes]))
-            builder.emit_value(Operation.RawToByteSlice(input.slot), DataType.BorrowedBytes, span)
+            let matched = builder.continuation(none, span, false, alloc.vec.from_array([DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)]))
+            builder.emit_value(Operation.RawToByteSlice(input.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let view_v = try builder.pop_value(span)
             let base_e = builder.edge(matched)
             var full = alloc.vec.from_array([view_v.slot])
@@ -706,10 +706,10 @@ pub parent fn field_data_type(field: FieldType, span: Span): DataType throws Low
         FieldType.Array(array) => DataType.Array(array),
         FieldType.Product(target) => DataType.Product(target),
         FieldType.Enumeration(target) => DataType.Enumeration(target),
-        FieldType.StaticBytes => DataType.StaticBytes,
-        FieldType.StaticText => DataType.StaticText,
-        FieldType.BorrowedText => DataType.BorrowedText,
-        FieldType.RegionText(0usize) => DataType.BorrowedText,
+        FieldType.StaticBytes => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
+        FieldType.Text(SliceBacking.Static) => DataType.Text(SliceBacking.Static),
+        FieldType.Text(SliceBacking.Anonymous) => DataType.Text(SliceBacking.Anonymous),
+        FieldType.RegionText(0usize) => DataType.Text(SliceBacking.Anonymous),
         FieldType.RegionSlice(pointee, 0usize) | FieldType.RegionSlice(pointee, 1usize) => {
             let present(element) = SliceElement.from_pointee(pointee) else { throw LoweringError.Inconsistent(span) }
             SliceBacking.Anonymous.view(element)
@@ -928,7 +928,7 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
                     let sub_ty: DataType? = if let present(DataType.Optional(payload)) = expected_ty { present(payload.value_type()) }
                         else if let present(DataType.Outcome(outcome)) = expected_ty {
                             if let present(Binding.TaggedPattern(true, _)) = pf.binding { present(outcome.err.value_type()) } else { present(outcome.ok.value_type()) }
-                        } else if let present(DataType.ByteSlicePointer(_)) = expected_ty { present(DataType.BorrowedBytes) }
+                        } else if let present(DataType.ByteSlicePointer(_)) = expected_ty { present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
                         else { none }
                     collect_pattern_bindings(source, parsed, expressions, checked, child(parsed, pnode, 1usize), mut slots, mut types, read_mode, scope_node, sub_ty)
                 }
@@ -1003,7 +1003,7 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
             return
         }
         if let present(DataType.ByteSlicePointer(_)) = expected_ty, pnode.children.end - pnode.children.begin >= 2u32 {
-            collect_pattern_bindings(source, parsed, expressions, checked, child(parsed, pnode, 1usize), mut slots, mut types, read_mode, scope_node, present(DataType.BorrowedBytes))
+            collect_pattern_bindings(source, parsed, expressions, checked, child(parsed, pnode, 1usize), mut slots, mut types, read_mode, scope_node, present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)))
             return
         }
         let enum_owner: EnumId? = match expected_ty {
@@ -1034,10 +1034,10 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
     }
     if pnode.kind.is(NodeKind.PatternArray) {
         let elem_ty: DataType? = match expected_ty {
-            present(DataType.Array(a) | DataType.ArrayPlace(a) | DataType.ReadArrayPlace(a)) => present(DataType.Scalar(a.element)),
-            present(DataType.StaticBytes | DataType.BorrowedBytes | DataType.MutableBytes(_)) => present(DataType.Scalar(Scalar.U8)),
+            present(DataType.Array(a) | DataType.ArrayPlace(a, _)) => present(DataType.Scalar(a.element)),
+            present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.MutableBytes(_)) => present(DataType.Scalar(Scalar.U8)),
+            present(DataType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous)) => present(if checked[p.module_index].products[p.index].copyable { DataType.Product(p) } else { DataType.ReadProductPlace(p) }),
             present(DataType.TrackedSlice(se, _)) => present(se.value_type()),
-            present(DataType.BorrowedProducts(p)) => present(if checked[p.module_index].products[p.index].copyable { DataType.Product(p) } else { DataType.ReadProductPlace(p) }),
             _ => none
         }
         let total = (pnode.children.end - pnode.children.begin) as usize
@@ -1049,7 +1049,7 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
                 parsed.nodes[child(parsed, cn, 1usize).index as usize].kind.is(NodeKind.PatternRest) {
                 let name_id = child(parsed, cn, 0usize)
                 let rest_ty: DataType? = match expected_ty {
-                    present(DataType.Array(a) | DataType.ArrayPlace(a) | DataType.ReadArrayPlace(a)) =>
+                    present(DataType.Array(a) | DataType.ArrayPlace(a, _)) =>
                         present(DataType.Array(ScalarArray(a.element, a.count - (total - 1usize)))),
                     _ => expected_ty
                 }
@@ -1183,7 +1183,7 @@ pub parent fn lower_array_pattern(mut builder: Builder, read source: SourceFile,
     let min_len = prefix_len + suffix_len
     let arr_opt: (ScalarArray, bool)? = match value.value_type {
         DataType.Array(a) => present((a, false)),
-        DataType.ArrayPlace(a) | DataType.ReadArrayPlace(a) => present((a, true)),
+        DataType.ArrayPlace(a, _) => present((a, true)),
         _ => none
     }
     if let present((arr, is_place)) = arr_opt {
@@ -1196,7 +1196,7 @@ pub parent fn lower_array_pattern(mut builder: Builder, read source: SourceFile,
             try builder.address(value, at)
             try builder.pop_value(at)
         }
-        let elem_place_ty = if let DataType.ArrayPlace(_) = base_place.value_type {
+        let elem_place_ty = if let DataType.ArrayPlace(_, PointerAccess.Mut) = base_place.value_type {
             DataType.ScalarPlace(arr.element)
         } else { DataType.ReadScalarPlace(arr.element) }
         let saved_base = builder.values.len()
@@ -1310,7 +1310,7 @@ pub parent fn lower_array_pattern(mut builder: Builder, read source: SourceFile,
             let elem_ptr = try builder.pop_value(at)
             builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem_dt, elem_ptr.slot)), elem_dt, at)
         } else if let DataType.Optional(CopyPayload.Store(id)) = elem_dt, owns_value(checked, elem_dt) {
-            let ptr_ty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.OptionalStore(id)))
+            let ptr_ty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Optional(CopyPayload.Store(id))))
             builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_ty, cur_base.slot)), ptr_ty, at)
             let base_ptr = try builder.pop_value(at)
             builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_dt, base_ptr.slot, idx_slot)), ptr_ty, at)
@@ -1459,9 +1459,9 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
                     let null_ptr = try builder.pop_value(at)
                     builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, at)
                     let is_non_null = try builder.pop_value(at)
-                    let yes_blk = builder.continuation(none, at, false, alloc.vec.from_array([DataType.BorrowedBytes]))
+                    let yes_blk = builder.continuation(none, at, false, alloc.vec.from_array([DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)]))
                     let no_e = nested_miss_edge(mut builder, missed_blk, mark, at)
-                    builder.emit_value(Operation.RawToByteSlice(value.slot), DataType.BorrowedBytes, at)
+                    builder.emit_value(Operation.RawToByteSlice(value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
                     let view_v = try builder.pop_value(at)
                     let base_e = builder.edge(yes_blk)
                     var full = alloc.vec.from_array([view_v.slot])
@@ -1861,8 +1861,8 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
                 builder.enter(yes_blk)
                 return
             }
-            let yes_blk = builder.continuation(none, at, false, alloc.vec.from_array([DataType.BorrowedBytes]))
-            builder.emit_value(Operation.RawToByteSlice(value.slot), DataType.BorrowedBytes, at)
+            let yes_blk = builder.continuation(none, at, false, alloc.vec.from_array([DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)]))
+            builder.emit_value(Operation.RawToByteSlice(value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
             let view_v = try builder.pop_value(at)
             let base_e = builder.edge(yes_blk)
             var full = alloc.vec.from_array([view_v.slot])

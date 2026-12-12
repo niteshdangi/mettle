@@ -143,17 +143,17 @@ fn optional_to_byte_slice_pointer(mut builder: Builder, read checked: List<Check
     if inner.value_type.is_byte_view() || (if let DataType.MutableBytes(_) = inner.value_type { true } else { false }) {
         builder.emit_value(Operation.ByteSliceToRaw(acc, inner.slot), expected, span)
     } else if inner.value_type.is_text() {
-        builder.emit_value(Operation.TextBytes(inner.slot), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.TextBytes(inner.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let bv = try builder.pop_value(span)
         builder.emit_value(Operation.ByteSliceToRaw(acc, bv.slot), expected, span)
     } else if let DataType.ReadByteProduct(src_bp) = inner.value_type {
-        builder.emit_value(Operation.ProjectByteTail(src_bp, inner.slot), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.ProjectByteTail(src_bp, inner.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let bv = try builder.pop_value(span)
         builder.emit_value(Operation.ByteSliceToRaw(acc, bv.slot), expected, span)
     } else if let DataType.Product(p) | DataType.ReadProductPlace(p) | DataType.ProductPlace(p) = inner.value_type {
         let is_pl = if let DataType.Product(_) = inner.value_type { false } else { true }
         if product_has_byte_tail(checked, p) {
-            builder.emit_value(Operation.ProjectByteTail(p, inner.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.ProjectByteTail(p, inner.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let bv = try builder.pop_value(span)
             builder.emit_value(Operation.ByteSliceToRaw(acc, bv.slot), expected, span)
         } else if let present(chain) = unwrap_byte_list_chain(checked, p) {
@@ -175,7 +175,7 @@ fn optional_to_byte_slice_pointer(mut builder: Builder, read checked: List<Check
             let p_v = try builder.pop_value(span)
             builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.Scalar(Scalar.Usize), span)
             let l_v = try builder.pop_value(span)
-            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, p_v.slot, l_v.slot)), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), p_v.slot, l_v.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let b_v = try builder.pop_value(span)
             builder.emit_value(Operation.ByteSliceToRaw(acc, b_v.slot), expected, span)
         } else if !is_pl {
@@ -188,7 +188,7 @@ fn optional_to_byte_slice_pointer(mut builder: Builder, read checked: List<Check
                 let pv = try builder.pop_value(span)
                 builder.emit_value(Operation.Project(p, 1usize, inner.slot), DataType.Scalar(Scalar.Usize), span)
                 let lv = try builder.pop_value(span)
-                builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, pv.slot, lv.slot)), DataType.BorrowedBytes, span)
+                builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), pv.slot, lv.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
                 let bv = try builder.pop_value(span)
                 builder.emit_value(Operation.ByteSliceToRaw(acc, bv.slot), expected, span)
             } else {
@@ -216,32 +216,32 @@ fn is_compatible_coercion(expected: DataType, actual: DataType): bool {
             actual.is_byte_view() || actual.is_text() || actual.slice().is_present() || actual.is_receiver_borrow() || actual.stored_type().is_present() ||
             (if let DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) = actual { true } else { false }),
         DataType.ByteSlicePointer(PointerAccess.Mut) | DataType.MutableBytes(_) =>
-            (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(PointerAccess.Mut) | DataType.ArrayPlace(_) | DataType.ProductPlace(_) = actual { true } else { false }),
-        DataType.BorrowedBytes | DataType.TrackedSlice(SliceElement.Byte, _) =>
+            (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(PointerAccess.Mut) | DataType.ArrayPlace(_, PointerAccess.Mut) | DataType.ProductPlace(_) = actual { true } else { false }),
+        DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => false,
+        DataType.TrackedSlice(SliceElement.Byte, _) =>
             actual.is_byte_view() || match actual {
                 DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.TrackedSlice(SliceElement.Scalar(Scalar.U8), _) => true,
                 DataType.Array(arr) => arr.element.is(Scalar.U8),
-                DataType.ArrayPlace(arr) => arr.element.is(Scalar.U8),
-                DataType.ReadArrayPlace(arr) => arr.element.is(Scalar.U8),
+                DataType.ArrayPlace(arr, PointerAccess.Mut) => arr.element.is(Scalar.U8),
+                DataType.ArrayPlace(arr, PointerAccess.Read) => arr.element.is(Scalar.U8),
                 _ => false
             },
-        DataType.BorrowedProducts(ep) => match actual {
-            DataType.TrackedSlice(SliceElement.Product(ap), _) | DataType.BorrowedProducts(ap) => ep.is(ap),
+        DataType.TrackedSlice(SliceElement.Product(ep), SliceBacking.Anonymous) => match actual {
+            DataType.TrackedSlice(SliceElement.Product(ap), _) => ep.is(ap),
             DataType.ByteSlicePointer(_) => true,
             _ => false
         },
         DataType.TrackedSlice(el, _) => match actual {
             DataType.TrackedSlice(al, _) => el.is(al) || el.value_type().is(al.value_type()),
-            DataType.BorrowedProducts(ap) => if let SliceElement.Product(ep) = el { ep.is(ap) } else { false },
-            DataType.BorrowedBytes | DataType.StaticBytes | DataType.MutableBytes(_) => el.value_type().is_scalar(Scalar.U8),
+            DataType.MutableBytes(_) => el.value_type().is_scalar(Scalar.U8),
             DataType.Array(arr) => el.value_type().is_scalar(arr.element),
-            DataType.ArrayPlace(arr) => el.value_type().is_scalar(arr.element),
-            DataType.ReadArrayPlace(arr) => el.value_type().is_scalar(arr.element),
+            DataType.ArrayPlace(arr, PointerAccess.Mut) => el.value_type().is_scalar(arr.element),
+            DataType.ArrayPlace(arr, PointerAccess.Read) => el.value_type().is_scalar(arr.element),
             DataType.ByteSlicePointer(_) => true,
             _ => false
         },
         DataType.Pointer(_) =>
-            (if let DataType.Pointer(_) | DataType.ProductPlace(_) | DataType.ReadProductPlace(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) | DataType.RawOptionalCell(_) | DataType.ReadOptionalCell(_) = actual { true } else { false }),
+            (if let DataType.Pointer(_) | DataType.ProductPlace(_) | DataType.ReadProductPlace(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ArrayPlace(_, _) | DataType.RawOptionalCell(_) | DataType.ReadOptionalCell(_) = actual { true } else { false }),
         DataType.ReadByteProduct(ep) =>
             (if let DataType.Product(ap) | DataType.ReadProductPlace(ap) | DataType.ProductPlace(ap) | DataType.RegionProduct(ap, _) = actual { ep.is(ap) } else { false }),
         DataType.ProductPlace(ep) => match actual {
@@ -255,11 +255,11 @@ fn is_compatible_coercion(expected: DataType, actual: DataType): bool {
             _ => false
         },
         DataType.Array(ea) => match actual {
-            DataType.ArrayPlace(aa) | DataType.ReadArrayPlace(aa) => ea.is(aa),
+            DataType.ArrayPlace(aa, _) => ea.is(aa),
             _ => false
         },
-        DataType.ArrayPlace(ea) => match actual {
-            DataType.ReadArrayPlace(aa) => ea.is(aa),
+        DataType.ArrayPlace(ea, PointerAccess.Mut) => match actual {
+            DataType.ArrayPlace(aa, PointerAccess.Read) => ea.is(aa),
             _ => false
         },
         DataType.ReadScalarPlace(es) => match actual {
@@ -345,7 +345,7 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
     }
     let scalar_arr = match value.value_type {
         DataType.Array(arr) => present((arr, false)),
-        DataType.ArrayPlace(arr) | DataType.ReadArrayPlace(arr) => present((arr, true)),
+        DataType.ArrayPlace(arr, _) => present((arr, true)),
         _ => none
     }
     if let present((arr, is_pl)) = scalar_arr, !arr.element.is(Scalar.U8),
@@ -364,13 +364,13 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
     }
     let is_byte_arr = match value.value_type {
         DataType.Array(arr) => if arr.element.is(Scalar.U8) { present((arr.count, false, false)) } else { none },
-        DataType.ArrayPlace(arr) => if arr.element.is(Scalar.U8) { present((arr.count, true, true)) } else { none },
-        DataType.ReadArrayPlace(arr) => if arr.element.is(Scalar.U8) { present((arr.count, true, false)) } else { none },
+        DataType.ArrayPlace(arr, PointerAccess.Mut) => if arr.element.is(Scalar.U8) { present((arr.count, true, true)) } else { none },
+        DataType.ArrayPlace(arr, PointerAccess.Read) => if arr.element.is(Scalar.U8) { present((arr.count, true, false)) } else { none },
         _ => none
     }
     if let present((arr_len, is_place, arr_mut)) = is_byte_arr {
         let want_bytes = match pty {
-            DataType.BorrowedBytes | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) => true,
+            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) => true,
             _ => false
         }
         if want_bytes {
@@ -394,8 +394,8 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
         }
     }
     if let DataType.ByteSlicePointer(_) = value.value_type {
-        if pty.is(DataType.BorrowedBytes) || pty.is(DataType.StaticBytes) {
-            builder.emit_value(Operation.RawToByteSlice(value.slot), DataType.BorrowedBytes, span)
+        if pty.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || pty.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) {
+            builder.emit_value(Operation.RawToByteSlice(value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             return present(try builder.pop_value(span))
         }
         if let DataType.MutableBytes(_) = pty {
@@ -409,14 +409,14 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
         }
         if value.value_type.is_byte_view() || value.value_type.is_text() || (if let DataType.MutableBytes(_) = value.value_type { true } else { false }) {
             let src = if value.value_type.is_text() {
-                builder.emit_value(Operation.TextBytes(value.slot), DataType.BorrowedBytes, span)
+                builder.emit_value(Operation.TextBytes(value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
                 try builder.pop_value(span)
             } else { value }
             builder.emit_value(Operation.ByteSliceToRaw(acc, src.slot), pty, span)
             return present(try builder.pop_value(span))
         }
         if let DataType.ReadByteProduct(src_bp) = value.value_type {
-            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let bv = try builder.pop_value(span)
             builder.emit_value(Operation.ByteSliceToRaw(acc, bv.slot), pty, span)
             return present(try builder.pop_value(span))
@@ -447,7 +447,7 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
             let p_v = try builder.pop_value(span)
             builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.Scalar(Scalar.Usize), span)
             let l_v = try builder.pop_value(span)
-            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, p_v.slot, l_v.slot)), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), p_v.slot, l_v.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let b_v = try builder.pop_value(span)
             builder.emit_value(Operation.ByteSliceToRaw(acc, b_v.slot), pty, span)
             return present(try builder.pop_value(span))
@@ -463,7 +463,7 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
             return present(try builder.pop_value(span))
         }
         if value.value_type.is_text() {
-            builder.emit_value(Operation.TextBytes(value.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.TextBytes(value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let bv = try builder.pop_value(span)
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, bv.slot)), pty, span)
             return present(try builder.pop_value(span))
@@ -498,7 +498,7 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
             let p_v = try builder.pop_value(span)
             builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.Scalar(Scalar.Usize), span)
             let l_v = try builder.pop_value(span)
-            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, p_v.slot, l_v.slot)), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), p_v.slot, l_v.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let b_v = try builder.pop_value(span)
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.ReadByteProduct(bp), b_v.slot)), DataType.ReadByteProduct(bp), span)
             return present(try builder.pop_value(span))
@@ -506,29 +506,29 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
     }
     if let DataType.ReadByteProduct(src_bp) = value.value_type {
         if pty.is_byte_view() {
-            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let bv = try builder.pop_value(span)
-            if pty.is(DataType.BorrowedBytes) { return present(bv) }
+            if pty.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) { return present(bv) }
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, bv.slot)), pty, span)
             return present(try builder.pop_value(span))
         }
         if pty.is_text() {
-            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let bv = try builder.pop_value(span)
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, bv.slot)), pty, span)
             return present(try builder.pop_value(span))
         }
         if let DataType.ReadByteProduct(dst_bp) = pty, !src_bp.is(dst_bp) {
-            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let bv = try builder.pop_value(span)
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, bv.slot)), pty, span)
             return present(try builder.pop_value(span))
         }
     }
     if value.value_type.is_text() && pty.is_byte_view() {
-        builder.emit_value(Operation.TextBytes(value.slot), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.TextBytes(value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let bv = try builder.pop_value(span)
-        if pty.is(DataType.BorrowedBytes) { return present(bv) }
+        if pty.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) { return present(bv) }
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, bv.slot)), pty, span)
         return present(try builder.pop_value(span))
     }
@@ -536,7 +536,7 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, value.slot)), pty, span)
         return present(try builder.pop_value(span))
     }
-    if pty.is_byte_view() || pty.is_text() || (if let DataType.MutableBytes(_) | DataType.TrackedSlice(_, _) = pty { true } else { false }) {
+    if pty.is_byte_view() || pty.is_text() || (if let DataType.MutableBytes(_) | DataType.TrackedSlice(_, _) = pty { !pty.is_borrowed_products() } else { false }) {
         let prod_opt: (ProductId, bool)? = match value.value_type {
             DataType.Product(p) => present((p, false)),
             DataType.ReadProductPlace(p) | DataType.ProductPlace(p) => present((p, true)),
@@ -674,7 +674,7 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
             let p_v = try builder.pop_value(span)
             builder.emit_value(Operation.LoadField(list_p, 1usize, cur_v.slot), DataType.Scalar(Scalar.Usize), span)
             let l_v = try builder.pop_value(span)
-            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.BorrowedBytes, p_v.slot, l_v.slot)), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.Ext(ExtOp.make(8u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), p_v.slot, l_v.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let b_v = try builder.pop_value(span)
             if pty.is_text() || !b_v.value_type.is(pty) {
                 builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, b_v.slot)), pty, span)
@@ -687,7 +687,7 @@ pub parent fn coerce_call_arg(mut builder: Builder, read checked: List<CheckedMo
         value.value_type.is_text() || value.value_type.is_byte_view(),
         let present(chain) = unwrap_byte_list_chain(checked, str_id) {
         let bv = if value.value_type.is_text() {
-            builder.emit_value(Operation.TextBytes(value.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.TextBytes(value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             try builder.pop_value(span)
         } else { value }
         let list_p = chain[chain.len() - 1usize]
@@ -803,7 +803,7 @@ pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedMo
     if let present(st) = value.value_type.stored_type(), st.is(expected), !owns_value(checked, expected) {
         return try builder.load(value, span)
     }
-    if let DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.TrackedSlice(_, _) = expected {
+    if let DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.TrackedSlice(_, _) = expected, !expected.is_plain_view() {
         if let DataType.Product(ap) = value.value_type, value.root.is_none() {
             let afields = read checked[ap.module_index].products[ap.index].fields
             if afields.len() == 2usize,
@@ -836,7 +836,7 @@ pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedMo
         }
     }
     if let DataType.ByteSlicePointer(acc) = expected {
-        if let DataType.BorrowedProducts(_) | DataType.TrackedSlice(_, _) = value.value_type {
+        if let DataType.TrackedSlice(_, _) = value.value_type, !value.value_type.is_static_bytes(), !value.value_type.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) {
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, value.slot)), expected, span)
             return try builder.pop_value(span)
         }
@@ -845,13 +845,13 @@ pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedMo
             return try builder.pop_value(span)
         }
         if value.value_type.is_text() {
-            builder.emit_value(Operation.TextBytes(value.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.TextBytes(value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let bv = try builder.pop_value(span)
             builder.emit_value(Operation.ByteSliceToRaw(acc, bv.slot), expected, span)
             return try builder.pop_value(span)
         }
         if let DataType.ReadByteProduct(src_bp) = value.value_type {
-            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let bv = try builder.pop_value(span)
             builder.emit_value(Operation.ByteSliceToRaw(acc, bv.slot), expected, span)
             return try builder.pop_value(span)
@@ -924,14 +924,14 @@ pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedMo
     }
     if let DataType.ReadByteProduct(src_bp) = value.value_type {
         if expected.is_byte_view() {
-            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let bv = try builder.pop_value(span)
-            if expected.is(DataType.BorrowedBytes) { return bv }
+            if expected.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) { return bv }
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, bv.slot)), expected, span)
             return try builder.pop_value(span)
         }
         if expected.is_text() || (if let DataType.ReadByteProduct(dst_bp) = expected { !src_bp.is(dst_bp) } else { false }) {
-            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.ProjectByteTail(src_bp, value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let bv = try builder.pop_value(span)
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, bv.slot)), expected, span)
             return try builder.pop_value(span)
@@ -939,7 +939,7 @@ pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedMo
     }
     if let DataType.ReadByteProduct(_) = expected {
         if value.value_type.is_text() {
-            builder.emit_value(Operation.TextBytes(value.slot), DataType.BorrowedBytes, span)
+            builder.emit_value(Operation.TextBytes(value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
             let bv = try builder.pop_value(span)
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, bv.slot)), expected, span)
             return try builder.pop_value(span)
@@ -950,9 +950,9 @@ pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedMo
         }
     }
     if value.value_type.is_text() && expected.is_byte_view() {
-        builder.emit_value(Operation.TextBytes(value.slot), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.TextBytes(value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let bv = try builder.pop_value(span)
-        if expected.is(DataType.BorrowedBytes) { return bv }
+        if expected.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) { return bv }
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, bv.slot)), expected, span)
         return try builder.pop_value(span)
     }
@@ -961,9 +961,9 @@ pub parent fn coerce_value_to(mut builder: Builder, read checked: List<CheckedMo
         return try builder.pop_value(span)
     }
     if let DataType.ByteSlicePointer(_) = value.value_type, expected.is_byte_view() {
-        builder.emit_value(Operation.RawToByteSlice(value.slot), DataType.BorrowedBytes, span)
+        builder.emit_value(Operation.RawToByteSlice(value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
         let bv = try builder.pop_value(span)
-        if expected.is(DataType.BorrowedBytes) { return bv }
+        if expected.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) { return bv }
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, bv.slot)), expected, span)
         return try builder.pop_value(span)
     }

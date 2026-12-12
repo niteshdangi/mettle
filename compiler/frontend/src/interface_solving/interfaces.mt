@@ -3,7 +3,7 @@ import core.iter.Iterator
 import alloc.vec.List
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
-import mettle_types.{ DataType, EnumId, InlineHint, Pointee, ProductId, Scalar }
+import mettle_types.{ DataType, EnumId, InlineHint, Pointee, ProductId, Scalar, SliceBacking }
 import super.super.{ ActiveItem, CheckError, CheckPhase, Function, FunctionId, ModuleVisibility, child, explicit_receiver, item_visibility, name, node, receiver_borrow_payload,
     primitive_scalar, scalar_type, signature_syntax, ungroup, unsupported }
 
@@ -242,7 +242,7 @@ type Instance { arguments: List<Pointee>; types: List<AssociatedValue?>; methods
 extend Instance {
     fn associated_type(index: usize): Pointee {
         if let present(AssociatedValue.ReadProduct(id)) = self.types[index] { return Pointee.Product(id) }
-        if let present(AssociatedValue.BorrowedText) = self.types[index] { return Pointee.OptionalText }
+        if let present(AssociatedValue.BorrowedText) = self.types[index] { return Pointee.Optional(mettle_types.CopyPayload.Text) }
         let present(AssociatedValue.Resolved(ty)) = self.types[index] else { panic("unresolved interface associated type") }
         ty
     }
@@ -1486,7 +1486,7 @@ extend Table {
         if let present(AssociatedValue.ReadProduct(id)) = self.instances[instance].types[slot] {
             DataType.ReadProductPlace(id)
         } else if let present(AssociatedValue.BorrowedText) = self.instances[instance].types[slot] {
-            DataType.BorrowedText
+            DataType.Text(SliceBacking.Anonymous)
         } else { witness_value(self.associated_type(instance, slot)) }
     }
 

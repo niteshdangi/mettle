@@ -546,7 +546,7 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                 completes = completes && actual.is_present()
             }
             let result = if completes {
-                let payload = EffectPayload.Scalar(sc)
+                let payload = EffectPayload.Value(mettle_types.CopyPayload.Scalar(sc))
                 present(ValueType.Outcome(OutcomeType(payload, payload)))
             } else { none }
             body.record(id, Fact(result, present(Binding.Ext(55u8, 5u8, operand, NodeId(0u32), NodeId(0u32))), none))
@@ -1256,7 +1256,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                     let err_name = if is_mut { b"BorrowMutError".to_vec() } else { b"BorrowError".to_vec() }
                     if let present(found_err) = context.declarations[cell_mod.index].type_names.get(err_name),
                         let NominalType.Product(err_prod) = *found_err {
-                        let outcome = OutcomeType(EffectPayload.Product(guard_prod), EffectPayload.Product(err_prod))
+                        let outcome = OutcomeType(EffectPayload.Value(mettle_types.CopyPayload.Product(guard_prod)), EffectPayload.Value(mettle_types.CopyPayload.Product(err_prod)))
                         let res = present(ValueType.Outcome(outcome))
                         body.record(id, Fact(res, present(Binding.Ext(36u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
                         return ReceiverCall.Checked(res)
@@ -1350,7 +1350,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                             let err_name = if is_mut { b"BorrowMutError".to_vec() } else { b"BorrowError".to_vec() }
                             if let present(found_err) = context.declarations[cell_mod.index].type_names.get(err_name),
                                 let NominalType.Product(err_prod) = *found_err {
-                                let outcome = OutcomeType(EffectPayload.Product(guard_prod), EffectPayload.Product(err_prod))
+                                let outcome = OutcomeType(EffectPayload.Value(mettle_types.CopyPayload.Product(guard_prod)), EffectPayload.Value(mettle_types.CopyPayload.Product(err_prod)))
                                 let res = present(ValueType.Outcome(outcome))
                                 body.record(id, Fact(res, present(Binding.Ext(36u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
                                 return ReceiverCall.Checked(res)
@@ -1446,7 +1446,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
     }
     let function = read context.declarations[target.module_index].functions[target.index]
     if returned_view && (function.result_source.is_present() || function.result.is_receiver_borrow() ||
-        function.result.region_parameter().is_present() || function.result.is(DataType.BorrowedBytes)) {
+        function.result.region_parameter().is_present() || function.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))) {
         throw unsupported(callee.span)
     }
     let input_type = function.parameters[0usize]

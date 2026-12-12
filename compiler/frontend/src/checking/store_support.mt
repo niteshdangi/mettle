@@ -80,12 +80,12 @@ internal fn value_is_owned<region r>(read context: Context<region r>, value: Val
         present(ValueType.Optional(mettle_types.CopyPayload.Store(tid))) => !context.types.store.is_copy(tid),
         present(ValueType.Outcome(out)) => {
             let ok_owned = match out.ok {
-                mettle_types.EffectPayload.Store(tid) | mettle_types.EffectPayload.OptionalStore(tid) =>
+                mettle_types.EffectPayload.Value(mettle_types.CopyPayload.Store(tid)) | mettle_types.EffectPayload.Optional(mettle_types.CopyPayload.Store(tid)) =>
                     !context.types.store.is_copy(tid),
                 _ => context.owns_value(present(ValueType.from_data(out.ok.value_type())))
             }
             let err_owned = match out.err {
-                mettle_types.EffectPayload.Store(tid) | mettle_types.EffectPayload.OptionalStore(tid) =>
+                mettle_types.EffectPayload.Value(mettle_types.CopyPayload.Store(tid)) | mettle_types.EffectPayload.Optional(mettle_types.CopyPayload.Store(tid)) =>
                     !context.types.store.is_copy(tid),
                 _ => context.owns_value(present(ValueType.from_data(out.err.value_type())))
             }
@@ -514,14 +514,14 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
 
 fn pointee_is_store(p: Pointee): bool {
     match p {
-        Pointee.Store(_) | Pointee.OptionalStore(_) => true,
+        Pointee.Store(_) | Pointee.Optional(mettle_types.CopyPayload.Store(_)) => true,
         _ => false
     }
 }
 
 fn effect_is_store(e: mettle_types.EffectPayload): bool {
     match e {
-        mettle_types.EffectPayload.Store(_) | mettle_types.EffectPayload.OptionalStore(_) => true,
+        mettle_types.EffectPayload.Value(mettle_types.CopyPayload.Store(_)) | mettle_types.EffectPayload.Optional(mettle_types.CopyPayload.Store(_)) => true,
         _ => false
     }
 }

@@ -191,8 +191,8 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
                 let err_dt = store_to_data_type(context, sig.error)
                 if capturing {
                     let ok_dt = store_to_data_type(context, res_tid)
-                    let ok_eff = if let present(p) = ok_dt.effect_payload() { p } else { EffectPayload.Store(res_tid) }
-                    let err_eff = if let present(p) = err_dt.effect_payload() { p } else { EffectPayload.Store(sig.error) }
+                    let ok_eff = if let present(p) = ok_dt.effect_payload() { p } else { EffectPayload.Value(mettle_types.CopyPayload.Store(res_tid)) }
+                    let err_eff = if let present(p) = err_dt.effect_payload() { p } else { EffectPayload.Value(mettle_types.CopyPayload.Store(sig.error)) }
                     value = ValueType.Outcome(OutcomeType(ok_eff, err_eff))
                     mode = IndirectEffect.Capture
                 } else {
@@ -229,7 +229,7 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
         var value = if let present(o) = signature.outcome { ValueType.Outcome(o) } else { ValueType.Concrete(signature.result) }
         if let present(error) = signature.error {
             if capturing {
-                value = ValueType.Outcome(OutcomeType(EffectPayload.Scalar(signature.result), error.as_effect()))
+                value = ValueType.Outcome(OutcomeType(EffectPayload.Value(mettle_types.CopyPayload.Scalar(signature.result)), error.as_effect()))
                 mode = IndirectEffect.Capture
             } else {
                 if !body.propagating {
@@ -1621,7 +1621,7 @@ fn value_from_generic_arg<region r>(read context: Context<region r>, arg: Generi
         GenericArgument.Named(Pointee.Product(p)) => present(ValueType.Product(p)),
         GenericArgument.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
         GenericArgument.Named(Pointee.Store(id)) => present(store_value_type(context, id)),
-        GenericArgument.Named(Pointee.OptionalStore(id)) => present(ValueType.Optional(mettle_types.CopyPayload.Store(id))),
+        GenericArgument.Named(Pointee.Optional(payload)) => present(ValueType.Optional(payload)),
         GenericArgument.Pointer(acc, pt) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt))),
         GenericArgument.Optional(Pointee.Scalar(s)) => present(ValueType.Optional(mettle_types.CopyPayload.Scalar(s))),
         GenericArgument.Optional(Pointee.Product(p)) => present(ValueType.Optional(mettle_types.CopyPayload.Product(p))),
@@ -1644,15 +1644,15 @@ fn data_from_generic_arg<region r>(read context: Context<region r>, arg: Generic
         GenericArgument.Named(Pointee.Product(p)) => present(DataType.Product(p)),
         GenericArgument.Named(Pointee.Enumeration(e)) => present(DataType.Enumeration(e)),
         GenericArgument.Named(Pointee.Store(id)) => present(store_to_data_type(context, id)),
-        GenericArgument.Named(Pointee.OptionalStore(id)) => present(DataType.Optional(mettle_types.CopyPayload.Store(id))),
+        GenericArgument.Named(Pointee.Optional(payload)) => present(DataType.Optional(payload)),
         GenericArgument.Pointer(acc, pt) => present(DataType.Pointer(mettle_types.ThinPointer(acc, pt))),
         GenericArgument.Optional(Pointee.Scalar(s)) => present(DataType.Optional(mettle_types.CopyPayload.Scalar(s))),
         GenericArgument.Optional(Pointee.Product(p)) => present(DataType.Optional(mettle_types.CopyPayload.Product(p))),
         GenericArgument.Optional(Pointee.Enumeration(e)) => present(DataType.Optional(mettle_types.CopyPayload.Enumeration(e))),
         GenericArgument.Optional(Pointee.Store(id)) => present(DataType.Optional(mettle_types.CopyPayload.Store(id))),
         GenericArgument.Erased(shape) => present(DataType.Erased(shape)),
-        GenericArgument.Text => present(DataType.BorrowedText),
-        GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(DataType.BorrowedBytes),
+        GenericArgument.Text => present(DataType.Text(SliceBacking.Anonymous)),
+        GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
         GenericArgument.Slice(pt) => if let present(se) = SliceElement.from_pointee(pt) {
             present(SliceBacking.Anonymous.view(se))
         } else { none },
@@ -1705,15 +1705,21 @@ internal fn infer_from_expected_result<region r>(read context: Context<region r>
             if hints[slot].is_none() {
                 if let ValueType.Outcome(out) = expected {
                     let ok_arg = match out.ok {
-                        EffectPayload.Scalar(s) => present(GenericArgument.Named(Pointee.Scalar(s))),
-                        EffectPayload.Product(p) => present(GenericArgument.Named(Pointee.Product(p))),
-                        EffectPayload.Enumeration(e) => present(GenericArgument.Named(Pointee.Enumeration(e))),
-                        EffectPayload.OptionalScalar(s) => present(GenericArgument.Optional(Pointee.Scalar(s))),
-                        EffectPayload.OptionalProduct(p) => present(GenericArgument.Optional(Pointee.Product(p))),
-                        EffectPayload.OptionalEnumeration(e) => present(GenericArgument.Optional(Pointee.Enumeration(e))),
-                        EffectPayload.Text => present(GenericArgument.Text),
-                        EffectPayload.Store(id) => present(store_generic_arg(context, id)),
-                        EffectPayload.OptionalStore(id) => present(GenericArgument.Optional(Pointee.Store(id))),
+                        EffectPayload.Value(inner) => match inner {
+                            mettle_types.CopyPayload.Scalar(s) => present(GenericArgument.Named(Pointee.Scalar(s))),
+                            mettle_types.CopyPayload.Product(p) => present(GenericArgument.Named(Pointee.Product(p))),
+                            mettle_types.CopyPayload.Enumeration(e) => present(GenericArgument.Named(Pointee.Enumeration(e))),
+                            mettle_types.CopyPayload.Text => present(GenericArgument.Text),
+                            mettle_types.CopyPayload.Store(id) => present(store_generic_arg(context, id)),
+                            _ => none
+                        },
+                        EffectPayload.Optional(inner) => match inner {
+                            mettle_types.CopyPayload.Scalar(s) => present(GenericArgument.Optional(Pointee.Scalar(s))),
+                            mettle_types.CopyPayload.Product(p) => present(GenericArgument.Optional(Pointee.Product(p))),
+                            mettle_types.CopyPayload.Enumeration(e) => present(GenericArgument.Optional(Pointee.Enumeration(e))),
+                            mettle_types.CopyPayload.Store(id) => present(GenericArgument.Optional(Pointee.Store(id))),
+                            _ => none
+                        },
                         _ => none
                     }
                     if let present(arg) = ok_arg { hints[slot] = present(arg) }
@@ -2145,15 +2151,21 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                         throw CheckError(CheckPhase.Type, span, "Outcome failure does not match the parameter type")
                     }
                     let ok_arg = match outcome.ok {
-                        EffectPayload.Scalar(s) => present(GenericArgument.Named(Pointee.Scalar(s))),
-                        EffectPayload.Product(p) => present(GenericArgument.Named(Pointee.Product(p))),
-                        EffectPayload.Enumeration(e) => present(GenericArgument.Named(Pointee.Enumeration(e))),
-                        EffectPayload.OptionalScalar(s) => present(GenericArgument.Optional(Pointee.Scalar(s))),
-                        EffectPayload.OptionalProduct(p) => present(GenericArgument.Optional(Pointee.Product(p))),
-                        EffectPayload.OptionalEnumeration(e) => present(GenericArgument.Optional(Pointee.Enumeration(e))),
-                        EffectPayload.Text => present(GenericArgument.Text),
-                        EffectPayload.Store(id) => present(store_generic_arg(context, id)),
-                        EffectPayload.OptionalStore(id) => present(GenericArgument.Optional(Pointee.Store(id))),
+                        EffectPayload.Value(inner) => match inner {
+                            mettle_types.CopyPayload.Scalar(s) => present(GenericArgument.Named(Pointee.Scalar(s))),
+                            mettle_types.CopyPayload.Product(p) => present(GenericArgument.Named(Pointee.Product(p))),
+                            mettle_types.CopyPayload.Enumeration(e) => present(GenericArgument.Named(Pointee.Enumeration(e))),
+                            mettle_types.CopyPayload.Text => present(GenericArgument.Text),
+                            mettle_types.CopyPayload.Store(id) => present(store_generic_arg(context, id)),
+                            _ => none
+                        },
+                        EffectPayload.Optional(inner) => match inner {
+                            mettle_types.CopyPayload.Scalar(s) => present(GenericArgument.Optional(Pointee.Scalar(s))),
+                            mettle_types.CopyPayload.Product(p) => present(GenericArgument.Optional(Pointee.Product(p))),
+                            mettle_types.CopyPayload.Enumeration(e) => present(GenericArgument.Optional(Pointee.Enumeration(e))),
+                            mettle_types.CopyPayload.Store(id) => present(GenericArgument.Optional(Pointee.Store(id))),
+                            _ => none
+                        },
                         _ => none
                     }
                     if let present(identity) = ok_arg {
@@ -2194,8 +2206,8 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                     GenericType.Optional(cp) => present(DataType.Optional(cp)),
                     GenericType.Pointer(pt) => present(DataType.Pointer(pt)),
                     GenericType.ByteSlicePointer(acc) => present(DataType.ByteSlicePointer(acc)),
-                    GenericType.StaticText => present(DataType.BorrowedText),
-                    GenericType.Bytes => present(DataType.BorrowedBytes),
+                    GenericType.StaticText => present(DataType.Text(SliceBacking.Anonymous)),
+                    GenericType.Bytes => present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
                     GenericType.ReadSlice(se) => present(SliceBacking.Anonymous.view(se)),
                     _ => none
                 }
@@ -2301,7 +2313,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
         }
         if capturing {
             let ok = if let present(p) = result.effect_payload() { p }
-                else if result.is_scalar(Scalar.Never) { EffectPayload.Scalar(Scalar.Never) }
+                else if result.is_scalar(Scalar.Never) { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.Never)) }
                 else { throw unsupported(span) }
             let err = if let present(p) = resolved.effect_payload() { p }
                 else { throw unsupported(span) }
@@ -2388,7 +2400,7 @@ fn layout_operand_type<region r>(read context: Context<region r>, annotation: Sy
             FieldType.Array(a) => present(ValueType.Array(a)),
             FieldType.ThinPointer(acc, pt) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, pt))),
             FieldType.Optional(cp) => present(ValueType.Optional(cp)),
-            FieldType.StaticText | FieldType.BorrowedText | FieldType.RegionText(_) => present(ValueType.BorrowedText),
+            FieldType.Text(_) | FieldType.RegionText(_) => present(ValueType.BorrowedText),
             FieldType.StaticBytes | FieldType.RegionSlice(Pointee.Scalar(Scalar.U8), _) => present(ValueType.BorrowedBytes),
             FieldType.RegionSlice(pt, _) => if let present(se) = SliceElement.from_pointee(pt) {
                 present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
@@ -2966,7 +2978,7 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
     let binding = if let present(error) = signature.error {
         if capturing {
             let ok = if let present(p) = signature.result.effect_payload() { p }
-                else if signature.result.is_scalar(Scalar.Never) { EffectPayload.Scalar(Scalar.Never) }
+                else if signature.result.is_scalar(Scalar.Never) { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.Never)) }
                 else { throw unsupported(span) }
             let err = if let present(p) = error.effect_payload() { p }
                 else { throw unsupported(span) }

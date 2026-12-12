@@ -5,7 +5,7 @@ import mettle_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile }
 import mettle_frontend as frontend
 import mettle_ir.{ Arithmetic, Assembly, Bitwise, Comparison, ExtOp, Instruction, Operation, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed }
-import mettle_types.{ AssemblyRegister, DataType, FieldType, Pointee, Scalar, SliceBacking, SliceElement }
+import mettle_types.{ AssemblyRegister, DataType, FieldType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
 import super.{ Builder, LocalEvent, LoweringError, Value, Work, address_value, child, eval_simple_index, owns_value, parameter_value, value_type }
 import super.lower_list_index
 import super.patterns.{ field_data_type, split_owned_product }
@@ -117,7 +117,7 @@ pub parent fn storage_place(mut builder: Builder, read source: SourceFile, read 
         match fact.binding {
             present(Binding.ReadResultField(product, member)) => {
                 let present(DataType.Array(array)) = value_type(fact) else { throw LoweringError.Inconsistent(item.span) }
-                builder.emit_value(Operation.ReadResultField(product, member), DataType.ReadArrayPlace(array), item.span)
+                builder.emit_value(Operation.ReadResultField(product, member), DataType.ArrayPlace(array, PointerAccess.Read), item.span)
                 break try builder.pop_value(item.span)
             },
             present(Binding.ProjectPlace(owner, member)) | present(Binding.Project(owner, member)) | present(Binding.LoadField(owner, member)) => {
@@ -177,7 +177,7 @@ pub parent fn storage_place(mut builder: Builder, read source: SourceFile, read 
                         Pointee.Product(p) => present(if writable { DataType.ProductPlace(p) } else { DataType.ReadProductPlace(p) }),
                         Pointee.Scalar(s) => present(if writable { DataType.ScalarPlace(s) } else { DataType.ReadScalarPlace(s) }),
                         Pointee.Enumeration(e) => present(DataType.ReadEnumPlace(e)),
-                        Pointee.Array(a) => present(if writable { DataType.ArrayPlace(a) } else { DataType.ReadArrayPlace(a) }),
+                        Pointee.Array(a) => present(if writable { DataType.ArrayPlace(a, PointerAccess.Mut) } else { DataType.ArrayPlace(a, PointerAccess.Read) }),
                         _ => none
                     }
                     if let present(place_ty) = deref_place {
@@ -415,7 +415,7 @@ pub parent fn lower_read_slice_element(mut builder: Builder, read checked: List<
                 return
             },
             DataType.Optional(mettle_types.CopyPayload.Store(id)) => {
-                let pointer = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.OptionalStore(id)))
+                let pointer = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Optional(mettle_types.CopyPayload.Store(id))))
                 builder.emit_value(Operation.Ext(ExtOp.make(25u8, pointer, base.slot)), pointer, span)
                 let start = try builder.pop_value(span)
                 builder.emit_value(Operation.Ext(ExtOp.make(4u8, element, start.slot, index.slot)), pointer, span)
@@ -461,7 +461,7 @@ pub parent fn lower_place_work(mut builder: Builder, task: Work, read source: So
             }
             let base = try builder.read_value(input, span)
             if base.value_type.is(DataType.ReadByteProduct(product)) {
-                if member != 0usize || !result.is(DataType.BorrowedBytes) { throw LoweringError.Inconsistent(span) }
+                if member != 0usize || !result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) { throw LoweringError.Inconsistent(span) }
                 builder.emit_value(Operation.ProjectByteTail(product, base.slot), result, span)
             } else if let DataType.Pointer(pt) = base.value_type, let Pointee.Product(p) = pt.pointee {
                 let is_mut_ptr = if let mettle_types.PointerAccess.Mut = pt.access { true } else { false }
@@ -551,7 +551,7 @@ pub parent fn lower_place_work(mut builder: Builder, task: Work, read source: So
         Work.StaticArrayView(target, span) => {
             let present(array) = arrays.get(target) else { throw LoweringError.Inconsistent(span) }
             let el = checked[0usize].constant_arrays[*array].element
-            let view_ty = if el.is(Scalar.U8) { DataType.StaticBytes }
+            let view_ty = if el.is(Scalar.U8) { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) }
                 else { DataType.TrackedSlice(SliceElement.Scalar(el), SliceBacking.Static) }
             builder.emit_value(Operation.StaticArrayView(*array), view_ty, span)
         },
@@ -777,11 +777,11 @@ pub parent fn lower_place_work(mut builder: Builder, task: Work, read source: So
             let lower = try builder.pop_value(span)
             var base = if let present(value) = trailing_base { value } else { try builder.pop_value(span) }
             let is_text_base = match base.value_type {
-                DataType.StaticText | DataType.BorrowedText | DataType.NamedText(_) => true,
+                DataType.Text(_) => true,
                 _ => false
             }
             if is_text_base {
-                builder.emit_value(Operation.TextBytes(base.slot), DataType.BorrowedBytes, span)
+                builder.emit_value(Operation.TextBytes(base.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
                 var bytes_v = try builder.pop_value(span)
                 builder.emit(Operation.SliceLength(bytes_v.slot), Scalar.Usize, span)
                 var len_v = try builder.pop_value(span)
@@ -801,11 +801,11 @@ pub parent fn lower_place_work(mut builder: Builder, task: Work, read source: So
                         let j_bad = builder.edge(bad_b)
                         builder.close(Terminator.Branch(in_b.slot, take j_ok, take j_bad))
                         builder.enter(bad_b)
-                        builder.emit_value(Operation.StaticView(b"range index out of bounds".to_vec(), true), DataType.StaticText, span)
+                        builder.emit_value(Operation.StaticView(b"range index out of bounds".to_vec(), true), DataType.Text(SliceBacking.Static), span)
                         let msg = try builder.pop_value(span)
                         builder.close(Terminator.Panic(msg.slot))
                         builder.enter(ok_b)
-                        bytes_v = Value(builder.values[base_vals].slot, DataType.BorrowedBytes, none)
+                        bytes_v = Value(builder.values[base_vals].slot, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), none)
                         len_v = Value(builder.values[base_vals + 1usize].slot, DataType.Scalar(Scalar.Usize), none)
                         lo_v = Value(builder.values[base_vals + 2usize].slot, DataType.Scalar(Scalar.Usize), none)
                         let s_up_slot = builder.values[base_vals + 3usize].slot
@@ -837,11 +837,11 @@ pub parent fn lower_place_work(mut builder: Builder, task: Work, read source: So
                 let j_o1 = builder.edge(b_ok1)
                 builder.close(Terminator.Branch(oob.slot, take j_b1, take j_o1))
                 builder.enter(b_bad1)
-                builder.emit_value(Operation.StaticView(b"range index out of bounds".to_vec(), true), DataType.StaticText, span)
+                builder.emit_value(Operation.StaticView(b"range index out of bounds".to_vec(), true), DataType.Text(SliceBacking.Static), span)
                 let msg1 = try builder.pop_value(span)
                 builder.close(Terminator.Panic(msg1.slot))
                 builder.enter(b_ok1)
-                let sb1 = Value(builder.values[base_v1].slot, DataType.BorrowedBytes, none)
+                let sb1 = Value(builder.values[base_v1].slot, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), none)
                 let sl1 = Value(builder.values[base_v1 + 1usize].slot, DataType.Scalar(Scalar.Usize), none)
                 let slo1 = Value(builder.values[base_v1 + 2usize].slot, DataType.Scalar(Scalar.Usize), none)
                 let send1 = Value(builder.values[base_v1 + 3usize].slot, DataType.Scalar(Scalar.Usize), none)
@@ -876,11 +876,11 @@ pub parent fn lower_place_work(mut builder: Builder, task: Work, read source: So
                 let j_ok_lo = builder.edge(after_lo)
                 builder.close(Terminator.Branch(is_cont_lo.slot, take j_bad_lo, take j_ok_lo))
                 builder.enter(bad_lo)
-                builder.emit_value(Operation.StaticView(b"byte index is not a char boundary".to_vec(), true), DataType.StaticText, span)
+                builder.emit_value(Operation.StaticView(b"byte index is not a char boundary".to_vec(), true), DataType.Text(SliceBacking.Static), span)
                 let msg2 = try builder.pop_value(span)
                 builder.close(Terminator.Panic(msg2.slot))
                 builder.enter(after_lo)
-                let sb2 = Value(builder.values[base_v2].slot, DataType.BorrowedBytes, none)
+                let sb2 = Value(builder.values[base_v2].slot, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), none)
                 let sl2 = Value(builder.values[base_v2 + 1usize].slot, DataType.Scalar(Scalar.Usize), none)
                 let slo2 = Value(builder.values[base_v2 + 2usize].slot, DataType.Scalar(Scalar.Usize), none)
                 let send2 = Value(builder.values[base_v2 + 3usize].slot, DataType.Scalar(Scalar.Usize), none)
@@ -915,7 +915,7 @@ pub parent fn lower_place_work(mut builder: Builder, task: Work, read source: So
                 let j_ok_hi = builder.edge(after_hi)
                 builder.close(Terminator.Branch(is_cont_hi.slot, take j_bad_hi, take j_ok_hi))
                 builder.enter(bad_hi)
-                builder.emit_value(Operation.StaticView(b"byte index is not a char boundary".to_vec(), true), DataType.StaticText, span)
+                builder.emit_value(Operation.StaticView(b"byte index is not a char boundary".to_vec(), true), DataType.Text(SliceBacking.Static), span)
                 let msg3 = try builder.pop_value(span)
                 builder.close(Terminator.Panic(msg3.slot))
                 builder.enter(after_hi)
@@ -923,16 +923,16 @@ pub parent fn lower_place_work(mut builder: Builder, task: Work, read source: So
                 let slo3_s = builder.values[base_v3 + 2usize].slot
                 let send3_s = builder.values[base_v3 + 3usize].slot
                 builder.values.truncate(base_v3)
-                builder.emit_value(Operation.SliceRange(sb3_s, slo3_s, present(send3_s), false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, span)
+                builder.emit_value(Operation.SliceRange(sb3_s, slo3_s, present(send3_s), false, DataType.Scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), span)
                 let sub_bytes = try builder.pop_value(span)
-                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.BorrowedText, sub_bytes.slot)), DataType.BorrowedText, span)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.Text(SliceBacking.Anonymous), sub_bytes.slot)), DataType.Text(SliceBacking.Anonymous), span)
                 return
             }
             if base.value_type.slice_element().is_none() {
                 let array_opt = match base.value_type {
                     DataType.Array(arr) => present((arr, false, false)),
-                    DataType.ArrayPlace(arr) => present((arr, true, true)),
-                    DataType.ReadArrayPlace(arr) => present((arr, true, false)),
+                    DataType.ArrayPlace(arr, PointerAccess.Mut) => present((arr, true, true)),
+                    DataType.ArrayPlace(arr, PointerAccess.Read) => present((arr, true, false)),
                     _ => none
                 }
                 if let present((arr, is_place, writable)) = array_opt {
@@ -942,7 +942,7 @@ pub parent fn lower_place_work(mut builder: Builder, task: Work, read source: So
                     }
                     if arr.element.is(Scalar.U8) {
                         let ptr_ty = DataType.Pointer(mettle_types.ThinPointer(if writable { mettle_types.PointerAccess.Mut } else { mettle_types.PointerAccess.Read }, Pointee.Scalar(Scalar.U8)))
-                        let view_ty = if writable { DataType.MutableBytes(SliceBacking.Anonymous) } else { DataType.BorrowedBytes }
+                        let view_ty = if writable { DataType.MutableBytes(SliceBacking.Anonymous) } else { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) }
                         builder.emit_value(Operation.Ext(ExtOp.make(3u8, ptr_ty, addr.slot)), ptr_ty, span)
                         let p_v = try builder.pop_value(span)
                         builder.emit(Operation.Integer(Scalar.Usize, arr.count as u128), Scalar.Usize, span)
@@ -960,7 +960,7 @@ pub parent fn lower_place_work(mut builder: Builder, task: Work, read source: So
                         base = try builder.pop_value(span)
                     }
                 } else if let DataType.ByteSlicePointer(acc) = base.value_type {
-                    let view_ty = if let mettle_types.PointerAccess.Mut = acc { DataType.MutableBytes(SliceBacking.Anonymous) } else { DataType.BorrowedBytes }
+                    let view_ty = if let mettle_types.PointerAccess.Mut = acc { DataType.MutableBytes(SliceBacking.Anonymous) } else { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) }
                     builder.emit_value(Operation.Ext(ExtOp.make(3u8, view_ty, base.slot)), view_ty, span)
                     base = try builder.pop_value(span)
                 } else if let DataType.ReadProductPlace(list_id) | DataType.ProductPlace(list_id) | DataType.Product(list_id) = base.value_type {

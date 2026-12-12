@@ -257,7 +257,7 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
                                     present(DataType.ReadProductPlace(p))
                                 } else { present(payload.value_type()) }
                             },
-                            DataType.ByteSlicePointer(_) => present(DataType.BorrowedBytes),
+                            DataType.ByteSlicePointer(_) => present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
                             _ => none
                         }
                     } else { none }
@@ -300,7 +300,7 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
                                 match it {
                                     DataType.Optional(payload) => present((slot, payload.value_type())),
                                     DataType.Outcome(outcome) => present((slot, outcome.ok.value_type())),
-                                    DataType.ByteSlicePointer(_) => present((slot, DataType.BorrowedBytes)),
+                                    DataType.ByteSlicePointer(_) => present((slot, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))),
                                     _ => none
                                 }
                             },

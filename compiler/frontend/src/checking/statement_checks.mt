@@ -171,7 +171,7 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
             } else {
                 let operand = child(parsed, item, 0u32)
                 if cell_source.is_present() { body.cell_return_match = cell_result_match(parsed, operand) }
-                try expression(context, mut body, operand, reachable, expected.is(DataType.StaticBytes),
+                try expression(context, mut body, operand, reachable, expected.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)),
                     false, present(ValueType.from_result(expected)))
             }
             if reachable && body.loop_isolation.is_none() {
@@ -182,7 +182,7 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                 if !ret_rewritten { try require_value_type(context, mut body, actual, ret_expected, item.span) }
                 if actual.is_present() {
                     match expected {
-                        DataType.ReadByteProduct(_) | DataType.BorrowedBytes =>
+                        DataType.ReadByteProduct(_) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) =>
                             try require_byte_result_source(context, body, child(parsed, item, 0u32), signature.result_source),
                         DataType.ReadProductPlace(_) => {
                             if let present(source) = cell_source {
@@ -213,15 +213,15 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                 body.propagating = outer
                 body.effect = previous
                 let ok_p = match result {
-                    present(ValueType.Concrete(s)) => EffectPayload.Scalar(s),
-                    present(ValueType.Product(p)) => EffectPayload.Product(p),
-                    present(ValueType.Enumeration(e)) => EffectPayload.Enumeration(e),
+                    present(ValueType.Concrete(s)) => EffectPayload.Value(mettle_types.CopyPayload.Scalar(s)),
+                    present(ValueType.Product(p)) => EffectPayload.Value(mettle_types.CopyPayload.Product(p)),
+                    present(ValueType.Enumeration(e)) => EffectPayload.Value(mettle_types.CopyPayload.Enumeration(e)),
                     present(ValueType.Optional(cp)) => cp.as_effect(true),
                     present(ValueType.Pointer(pt)) => EffectPayload.Pointer(pt),
-                    present(ValueType.Store(tid)) => EffectPayload.Store(tid),
-                    _ => EffectPayload.Scalar(Scalar.Unit)
+                    present(ValueType.Store(tid)) => EffectPayload.Value(mettle_types.CopyPayload.Store(tid)),
+                    _ => EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.Unit))
                 }
-                let err_p = if let present(e) = captured_err, let present(p) = e.effect_payload() { p } else { EffectPayload.Scalar(Scalar.Unit) }
+                let err_p = if let present(e) = captured_err, let present(p) = e.effect_payload() { p } else { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.Unit)) }
                 let outcome = present(ValueType.Outcome(OutcomeType(ok_p, err_p)))
                 body.record(id, Fact(outcome, none, none))
                 return outcome
@@ -441,7 +441,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                         let tag = node(parsed, child(parsed, pattern, 0u32)).span
                         let alternate = try optional_pattern(read bytes[tag.begin as usize..tag.end as usize], arity, pattern.span)
                         let index = if !alternate {
-                            try bind_variant_payload(context, mut body, pattern, DataType.BorrowedBytes, true, writable)
+                            try bind_variant_payload(context, mut body, pattern, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), true, writable)
                         } else { none }
                         body.record(pattern_id, Fact(none, present(Binding.TaggedPattern(alternate, index)), none))
                     },

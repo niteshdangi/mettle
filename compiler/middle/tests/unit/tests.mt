@@ -3,7 +3,7 @@ import alloc.vec.List
 import mettle_frontend.{ ModuleLink, SourceFile, SourceModule }
 import mettle_frontend as frontend
 import mettle_ir.{ Arithmetic, Instruction, Operation, Terminator, VerifiedProgram }
-import mettle_types.{ DataType, EffectPayload, Pointee, ProductId, Scalar }
+import mettle_types.{ DataType, EffectPayload, Pointee, ProductId, Scalar, SliceBacking, SliceElement }
 import super.{ LoweringError, lower }
 
 fn mounted_test_source(read bytes: [u8], index: usize): SourceModule {
@@ -144,10 +144,10 @@ fn lower_readonly_regional_product_fields(): Unit throws LoweringError {
     assert(mettle_ir.nominal_product(program, cursor).or_panic().fields[2usize].is(DataType.ReadProductPlace(ProductId(0usize, 0usize))),
         "a stored readonly reference must retain its pointee identity")
     let fields = read mettle_ir.nominal_product(program, id).or_panic().fields
-    let DataType.BorrowedProducts(entry) = fields[1usize] else {
+    let DataType.TrackedSlice(SliceElement.Product(entry), SliceBacking.Anonymous) = fields[1usize] else {
         core.panic.panic("the non-Copy slice element must keep its nominal identity")
     }
-    assert(fields[0usize].is(DataType.BorrowedBytes) && entry.is(ProductId(0usize, 0usize)),
+    assert(fields[0usize].is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) && entry.is(ProductId(0usize, 0usize)),
         "both readonly fields must retain their element types")
 }
 
@@ -326,7 +326,7 @@ fn lower_copy_tuple_patterns(): Unit throws LoweringError {
         for block in function.blocks.as_slice() {
             match read block.terminator {
                 Terminator.SwitchOutcome(outcome, _, succeeded, _) => {
-                    if let EffectPayload.Product(tuple) = outcome.ok {
+                    if let EffectPayload.Value(mettle_types.CopyPayload.Product(tuple)) = outcome.ok {
                         for instruction in function.blocks[succeeded.block].instructions.as_slice() {
                             if let Operation.Project(product, field, _) = instruction.operation, tuple.is(product) {
                                 assert(field == 1usize, "tuple pattern projected the wildcard element")

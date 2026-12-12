@@ -46,7 +46,7 @@ fn sort_elem_arg(mut builder: Builder, read checked: List<CheckedModule>, data_p
             builder.emit_value(Operation.Ext(ExtOp.make(5u8, sty, ep.slot)), sty, span)
             try builder.pop_value(span)
         },
-        Pointee.OptionalStore(id) => {
+        Pointee.Optional(CopyPayload.Store(id)) => {
             let oty = DataType.Optional(CopyPayload.Store(id))
             builder.emit_value(Operation.Ext(ExtOp.make(5u8, oty, ep.slot)), oty, span)
             try builder.pop_value(span)
@@ -300,7 +300,7 @@ pub parent fn lower_partition(mut builder: Builder, read checked: List<CheckedMo
                         builder.emit_value(Operation.Ext(ExtOp.make(5u8, sty, ep.slot)), sty, span)
                         try builder.pop_value(span)
                     },
-                    Pointee.OptionalStore(id) => {
+                    Pointee.Optional(CopyPayload.Store(id)) => {
                         let oty = DataType.Optional(CopyPayload.Store(id))
                         builder.emit_value(Operation.Ext(ExtOp.make(5u8, oty, ep.slot)), oty, span)
                         try builder.pop_value(span)
@@ -644,8 +644,8 @@ pub parent fn lower_if_optional(mut builder: Builder, read source: SourceFile, r
         let null_ptr = try builder.pop_value(at)
         builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, at)
         let is_non_null = try builder.pop_value(at)
-        let block = builder.continuation(none, at, false, alloc.vec.from_array([DataType.BorrowedBytes]))
-        builder.emit_value(Operation.RawToByteSlice(input.slot), DataType.BorrowedBytes, at)
+        let block = builder.continuation(none, at, false, alloc.vec.from_array([DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)]))
+        builder.emit_value(Operation.RawToByteSlice(input.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
         let view_v = try builder.pop_value(at)
         let base_e = builder.edge(block)
         var full = alloc.vec.from_array([view_v.slot])
@@ -953,8 +953,8 @@ pub parent fn lower_if_guard(mut builder: Builder, read source: SourceFile, read
             let null_ptr = try builder.pop_value(at)
             builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, at)
             let is_non_null = try builder.pop_value(at)
-            let matched = builder.continuation(none, at, false, alloc.vec.from_array([DataType.BorrowedBytes]))
-            builder.emit_value(Operation.RawToByteSlice(value.slot), DataType.BorrowedBytes, at)
+            let matched = builder.continuation(none, at, false, alloc.vec.from_array([DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)]))
+            builder.emit_value(Operation.RawToByteSlice(value.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
             let view_v = try builder.pop_value(at)
             let base_e = builder.edge(matched)
             var full = alloc.vec.from_array([view_v.slot])
@@ -1324,7 +1324,7 @@ pub parent fn lower_for_start(mut builder: Builder, read sources: List<SourceMod
                     builder.emit_value(Operation.Ext(ExtOp.make(25u8, ctrl_ptr_ty, ctrl_sl.slot)), ctrl_ptr_ty, at)
                     let cv = try builder.pop_value(at)
                     let ctrl_len_slot = if let DataType.ByteSlicePointer(_) = ctrl_sl.value_type {
-                        builder.emit_value(Operation.RawToByteSlice(ctrl_sl.slot), DataType.BorrowedBytes, at)
+                        builder.emit_value(Operation.RawToByteSlice(ctrl_sl.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
                         (try builder.pop_value(at)).slot
                     } else { ctrl_sl.slot }
                     builder.emit(Operation.SliceLength(ctrl_len_slot), Scalar.Usize, at)
@@ -1436,15 +1436,15 @@ pub parent fn lower_for_start(mut builder: Builder, read sources: List<SourceMod
                         try builder.pop_value(at)
                     }
                     if let DataType.ReadByteProduct(os_id) = p_val.value_type {
-                        builder.emit_value(Operation.ProjectByteTail(os_id, p_val.slot), DataType.BorrowedBytes, at)
+                        builder.emit_value(Operation.ProjectByteTail(os_id, p_val.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
                         try builder.pop_value(at)
                     } else if let DataType.Pointer(pt) = p_val.value_type, let Pointee.Product(os_id) = pt.pointee {
                         builder.emit_value(Operation.Ext(ExtOp.make(5u8, DataType.ReadByteProduct(os_id), p_val.slot)), DataType.ReadByteProduct(os_id), at)
                         let rbp = try builder.pop_value(at)
-                        builder.emit_value(Operation.ProjectByteTail(os_id, rbp.slot), DataType.BorrowedBytes, at)
+                        builder.emit_value(Operation.ProjectByteTail(os_id, rbp.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
                         try builder.pop_value(at)
                     } else if let DataType.Pointer(_) = p_val.value_type {
-                        builder.emit_value(Operation.Ext(ExtOp.make(5u8, DataType.BorrowedBytes, p_val.slot)), DataType.BorrowedBytes, at)
+                        builder.emit_value(Operation.Ext(ExtOp.make(5u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), p_val.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
                         try builder.pop_value(at)
                     } else { p_val }
                 } else {
@@ -1467,15 +1467,15 @@ pub parent fn lower_for_start(mut builder: Builder, read sources: List<SourceMod
                     builder.emit_value(Operation.Project(comp_id, 0usize, comp_v.slot), p_dt, at)
                     let path_v = try builder.pop_value(at)
                     if let DataType.ReadByteProduct(path_id) = path_v.value_type {
-                        builder.emit_value(Operation.ProjectByteTail(path_id, path_v.slot), DataType.BorrowedBytes, at)
+                        builder.emit_value(Operation.ProjectByteTail(path_id, path_v.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
                         try builder.pop_value(at)
                     } else if let DataType.Pointer(pt) = path_v.value_type, let Pointee.Product(path_id) = pt.pointee {
                         builder.emit_value(Operation.Ext(ExtOp.make(5u8, DataType.ReadByteProduct(path_id), path_v.slot)), DataType.ReadByteProduct(path_id), at)
                         let rbp = try builder.pop_value(at)
-                        builder.emit_value(Operation.ProjectByteTail(path_id, rbp.slot), DataType.BorrowedBytes, at)
+                        builder.emit_value(Operation.ProjectByteTail(path_id, rbp.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
                         try builder.pop_value(at)
                     } else if let DataType.Pointer(_) = path_v.value_type {
-                        builder.emit_value(Operation.Ext(ExtOp.make(5u8, DataType.BorrowedBytes, path_v.slot)), DataType.BorrowedBytes, at)
+                        builder.emit_value(Operation.Ext(ExtOp.make(5u8, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), path_v.slot)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
                         try builder.pop_value(at)
                     } else { path_v }
                 }
@@ -1550,7 +1550,7 @@ pub parent fn lower_for_start(mut builder: Builder, read sources: List<SourceMod
                 let seg_stop = builder.values[pending + 3usize]
                 let seg_len = builder.values[pending + 1usize]
                 let seg_bytes = builder.values[pending + 2usize]
-                builder.emit_value(Operation.SliceRange(seg_bytes.slot, seg_begin.slot, present(seg_stop.slot), false, DataType.Scalar(Scalar.U8)), DataType.BorrowedBytes, at)
+                builder.emit_value(Operation.SliceRange(seg_bytes.slot, seg_begin.slot, present(seg_stop.slot), false, DataType.Scalar(Scalar.U8)), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
                 let seg_slice = try builder.pop_value(at)
                 builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, seg_stop.slot, seg_len.slot), Scalar.Bool, at)
                 let has_sep = try builder.pop_value(at)
@@ -1628,7 +1628,7 @@ pub parent fn lower_for_start(mut builder: Builder, read sources: List<SourceMod
     }
     let array = if let present(base) = base_opt {
         if base.value_type.is_text() {
-            builder.emit_value(Operation.TextBytes(base.slot), DataType.BorrowedBytes, at)
+            builder.emit_value(Operation.TextBytes(base.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
             let bytes_val = try builder.pop_value(at)
             text_iter = true
             builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
@@ -2141,7 +2141,7 @@ pub parent fn lower_for_windows(mut builder: Builder, read parsed: Parsed, read 
     let invalid = builder.continuation(none, at)
     builder.branch(nonzero.slot, header, invalid)
     builder.enter(invalid)
-    builder.emit_value(Operation.StaticView(b"window size must be nonzero".to_vec(), true), DataType.StaticText, at)
+    builder.emit_value(Operation.StaticView(b"window size must be nonzero".to_vec(), true), DataType.Text(SliceBacking.Static), at)
     let message = try builder.pop_value(at)
     builder.close(Terminator.Panic(message.slot))
     builder.enter(header)

@@ -1,6 +1,6 @@
 import alloc.vec.{ List, with_capacity }
 import mettle_foundation.Span
-import mettle_types.{ DataType, EnumId, ObjectLayout, ProductId, ProductLayout, Scalar }
+import mettle_types.{ DataType, EnumId, ObjectLayout, ProductId, ProductLayout, Scalar, SliceBacking }
 import super.{ InvalidIr, Program, Violation, enumeration, is_owned, nominal_product, product }
 import super.verification.{ exclusive_byte_descriptor, has_byte_tail, lookup, verify_callable, verify_outcome, verify_payload }
 
@@ -95,7 +95,7 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                             throw InvalidIr(Violation.Ownership, root_item.span)
                         }
                     },
-                    DataType.Scalar(_) | DataType.Array(_) | DataType.StaticBytes | DataType.StaticText | DataType.ByteSlicePointer(_) | DataType.BorrowedBytes | DataType.BorrowedText | DataType.NamedText(_) | DataType.BorrowedProducts(_) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => {},
+                    DataType.Scalar(_) | DataType.Array(_) | DataType.Text(SliceBacking.Static) | DataType.ByteSlicePointer(_) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => {},
                     DataType.Pointer(pointer) => {
                         if module_index == 0usize { try verify_thin_pointer(program, pointer, root_item.span) }
                     },
@@ -193,7 +193,7 @@ fn field_object_layout(read program: Program, read layouts: List<List<LayoutFact
             address_only = true
             layout
         },
-        DataType.StaticBytes | DataType.StaticText | DataType.BorrowedBytes | DataType.BorrowedText | DataType.NamedText(_) | DataType.BorrowedProducts(_) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.Erased(_) | DataType.ReadByteProduct(_) =>
+        DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.Erased(_) | DataType.ReadByteProduct(_) =>
             ObjectLayout(16u64, 8u64),
         DataType.Store(id) => {
             let present(stored) = mettle_types.store.layout.object_layout(program.types, id) else {
@@ -201,7 +201,7 @@ fn field_object_layout(read program: Program, read layouts: List<List<LayoutFact
             }
             ObjectLayout(stored.size, stored.alignment)
         },
-        DataType.Pointer(_) | DataType.Callable(_) | DataType.ReadScalarPlace(_) | DataType.ScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) => ObjectLayout(8u64, 8u64),
+        DataType.Pointer(_) | DataType.Callable(_) | DataType.ReadScalarPlace(_) | DataType.ScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ArrayPlace(_, _) => ObjectLayout(8u64, 8u64),
         DataType.ReadProductPlace(id) | DataType.ProductPlace(id) =>
             if has_byte_tail(program, id) { ObjectLayout(16u64, 8u64) } else { ObjectLayout(8u64, 8u64) },
         DataType.Product(id) | DataType.RegionProduct(id, _) | DataType.ExclusiveByteDescriptor(id, _) => {

@@ -1,7 +1,7 @@
 import alloc.hash_map.{ Map, Set }
 import alloc.vec.{ List, with_capacity }
 import mettle_foundation.{ Span, invalid_utf8 }
-import mettle_types.{ AssemblyOperand, AssemblyPiece, DataType, CopyPayload, EffectPayload, EnumId, EnumRepresentation, OutcomeType, Pointee, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeIdentity }
+import mettle_types.{ AssemblyOperand, AssemblyPiece, CopyPayload, DataType, EffectPayload, EnumId, EnumRepresentation, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeIdentity }
 import super.{ ArrayArgument, Assembly, Block, ExtOp, Function, FunctionId, InvalidIr, Operation, Product, Program, Terminator, Violation, enumeration, is_owned, nominal_product, product }
 import super.ownership.{ successors, verify_owned_flow, verify_result_initialization }
 import super.control_flow.verify_terminator
@@ -49,32 +49,32 @@ pub parent fn compatible_operand(expected: DataType, actual: DataType): bool {
             actual.is_byte_view() || actual.is_text() || actual.slice().is_present() || actual.is_receiver_borrow() || actual.stored_type().is_present() ||
             (if let DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) = actual { true } else { false }),
         DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) | DataType.MutableBytes(_) =>
-            (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) | DataType.ArrayPlace(_) | DataType.ProductPlace(_) = actual { true } else { false }),
-        DataType.BorrowedBytes | DataType.TrackedSlice(SliceElement.Byte, _) =>
+            (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) | DataType.ArrayPlace(_, PointerAccess.Mut) | DataType.ProductPlace(_) = actual { true } else { false }),
+        DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => false,
+        DataType.TrackedSlice(SliceElement.Byte, _) =>
             actual.is_byte_view() || match actual {
                 DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.TrackedSlice(SliceElement.Scalar(Scalar.U8), _) => true,
                 DataType.Array(arr) => arr.element.is(Scalar.U8),
-                DataType.ArrayPlace(arr) => arr.element.is(Scalar.U8),
-                DataType.ReadArrayPlace(arr) => arr.element.is(Scalar.U8),
+                DataType.ArrayPlace(arr, PointerAccess.Mut) => arr.element.is(Scalar.U8),
+                DataType.ArrayPlace(arr, PointerAccess.Read) => arr.element.is(Scalar.U8),
                 _ => false
             },
-        DataType.BorrowedProducts(ep) => match actual {
-            DataType.TrackedSlice(SliceElement.Product(ap), _) | DataType.BorrowedProducts(ap) => ep.is(ap),
+        DataType.TrackedSlice(SliceElement.Product(ep), SliceBacking.Anonymous) => match actual {
+            DataType.TrackedSlice(SliceElement.Product(ap), _) => ep.is(ap),
             DataType.ByteSlicePointer(_) => true,
             _ => false
         },
         DataType.TrackedSlice(el, _) => match actual {
             DataType.TrackedSlice(al, _) => el.is(al) || (el.value_type().is(al.value_type())),
-            DataType.BorrowedProducts(ap) => if let SliceElement.Product(ep) = el { ep.is(ap) } else { false },
-            DataType.BorrowedBytes | DataType.StaticBytes | DataType.MutableBytes(_) => el.value_type().is_scalar(Scalar.U8),
+            DataType.MutableBytes(_) => el.value_type().is_scalar(Scalar.U8),
             DataType.Array(arr) => el.value_type().is_scalar(arr.element),
-            DataType.ArrayPlace(arr) => el.value_type().is_scalar(arr.element),
-            DataType.ReadArrayPlace(arr) => el.value_type().is_scalar(arr.element),
+            DataType.ArrayPlace(arr, PointerAccess.Mut) => el.value_type().is_scalar(arr.element),
+            DataType.ArrayPlace(arr, PointerAccess.Read) => el.value_type().is_scalar(arr.element),
             DataType.ByteSlicePointer(_) => true,
             _ => false
         },
         DataType.Pointer(_) =>
-            (if let DataType.Pointer(_) | DataType.ProductPlace(_) | DataType.ReadProductPlace(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) | DataType.RawOptionalCell(_) | DataType.ReadOptionalCell(_) = actual { true } else { false }),
+            (if let DataType.Pointer(_) | DataType.ProductPlace(_) | DataType.ReadProductPlace(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ArrayPlace(_, _) | DataType.RawOptionalCell(_) | DataType.ReadOptionalCell(_) = actual { true } else { false }),
         DataType.ReadByteProduct(ep) =>
             (if let DataType.Product(ap) | DataType.ReadProductPlace(ap) | DataType.ProductPlace(ap) | DataType.RegionProduct(ap, _) = actual { ep.is(ap) } else { false }),
         DataType.ProductPlace(ep) => match actual {
@@ -88,12 +88,12 @@ pub parent fn compatible_operand(expected: DataType, actual: DataType): bool {
             _ => false
         },
         DataType.Array(ea) => match actual {
-            DataType.ArrayPlace(aa) => ea.is(aa),
-            DataType.ReadArrayPlace(aa) => ea.is(aa),
+            DataType.ArrayPlace(aa, PointerAccess.Mut) => ea.is(aa),
+            DataType.ArrayPlace(aa, PointerAccess.Read) => ea.is(aa),
             _ => false
         },
-        DataType.ArrayPlace(ea) => match actual {
-            DataType.ReadArrayPlace(aa) => ea.is(aa),
+        DataType.ArrayPlace(ea, PointerAccess.Mut) => match actual {
+            DataType.ArrayPlace(aa, PointerAccess.Read) => ea.is(aa),
             _ => false
         },
         DataType.ReadScalarPlace(es) => match actual {
@@ -191,7 +191,7 @@ pub parent fn verify_outcome(read program: Program, outcome: OutcomeType, span: 
 
 fn verify_effect_payload(read program: Program, effect: EffectPayload, span: Span): Unit throws InvalidIr {
     let ty = effect.value_type()
-    if let DataType.ByteSlicePointer(_) | DataType.BorrowedBytes = ty { return }
+    if let DataType.ByteSlicePointer(_) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = ty { return }
     if let DataType.Pointer(pointer) = ty {
         try verify_thin_pointer(program, pointer, span)
         return
@@ -313,7 +313,7 @@ pub parent fn verify_call(read program: Program, read block: Block, read values:
         if array_index < arrays.len() && arrays[array_index].position == index {
             let array = read arrays[array_index]
             if is_owned(program, DataType.Product(array.element)) { throw InvalidIr(Violation.Ownership, span) }
-            if !expected.is(DataType.BorrowedProducts(array.element)) || array.values.is_empty() {
+            if !expected.is(DataType.TrackedSlice(SliceElement.Product(array.element), SliceBacking.Anonymous)) || array.values.is_empty() {
                 throw InvalidIr(Violation.ArgumentType, span)
             }
             for operand in array.values.as_slice() {
@@ -364,7 +364,7 @@ pub parent fn verify_call(read program: Program, read block: Block, read values:
             if compatible_operand(expected, actual) { continue }
             throw InvalidIr(Violation.ArgumentType, span)
         }
-        if (expected.is(DataType.BorrowedBytes) || (if let DataType.TrackedSlice(SliceElement.Byte, _) = expected { true } else { false })),
+        if (expected.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || (if let DataType.TrackedSlice(SliceElement.Byte, _) = expected { !expected.is_static_bytes() } else { false })),
             !result.is_receiver_borrow(), result.region_backing().is_none(),
             let DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Temporary(site)) = actual {
             let present(slot) = live.remove(site) else { throw InvalidIr(Violation.ArgumentType, span) }
@@ -484,7 +484,7 @@ pub parent fn cell_result_source(read function: Function): usize? {
 fn is_pointer_like(read program: Program, ty: DataType): bool {
     match ty {
         DataType.Pointer(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => true,
-        DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) | DataType.ReadEnumPlace(_) => true,
+        DataType.ArrayPlace(_, _) | DataType.ReadEnumPlace(_) => true,
         DataType.RawOptionalCell(_) | DataType.ReadOptionalCell(_) | DataType.ReadAtomicPointer(_) | DataType.Callable(_) => true,
         DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => !has_byte_tail(program, id),
         _ => false
@@ -502,9 +502,9 @@ fn is_enum_place_value(ty: DataType): bool {
 
 fn is_fat_ptr_like(read program: Program, ty: DataType): bool {
     match ty {
-        DataType.StaticBytes | DataType.BorrowedBytes | DataType.MutableBytes(_) => true,
-        DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.BorrowedProducts(_) => true,
-        DataType.StaticText | DataType.BorrowedText | DataType.NamedText(_) => true,
+        DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.MutableBytes(_) => true,
+        DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) => true,
+        DataType.Text(_) => true,
         DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) => true,
         DataType.Product(id) | DataType.RegionProduct(id, _) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => has_byte_tail(program, id),
         _ => false
@@ -531,7 +531,7 @@ fn is_borrow_owned_slot(read block: Block, slot: usize): bool {
 
 fn verify_ext_decoded_type(read program: Program, ty: DataType, span: Span): Unit throws InvalidIr {
     match ty {
-        DataType.Product(id) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) | DataType.BorrowedProducts(id) | DataType.RawOptionalCell(id) | DataType.ReadOptionalCell(id) | DataType.RegionProduct(id, _) | DataType.ExclusiveByteDescriptor(id, _) | DataType.ReadByteProduct(id) => {
+        DataType.Product(id) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) | DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous) | DataType.RawOptionalCell(id) | DataType.ReadOptionalCell(id) | DataType.RegionProduct(id, _) | DataType.ExclusiveByteDescriptor(id, _) | DataType.ReadByteProduct(id) => {
             if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, span) }
         },
         DataType.RawBytePointer(present(id)) => {
@@ -631,7 +631,7 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         let width = if sc.is_float() { sc.float_width() } else { sc.integer_width() }
         if width == 0u32 || ext.flags > 1u8 || ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
         let arr = match values[ext.a] {
-            DataType.Array(a) | DataType.ArrayPlace(a) | DataType.ReadArrayPlace(a) => a,
+            DataType.Array(a) | DataType.ArrayPlace(a, _) => a,
             _ => { throw InvalidIr(Violation.Operand, span) }
         }
         if !arr.element.is(Scalar.U8) || arr.count != (width / 8u32) as usize {
@@ -867,10 +867,10 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             DataType.ReadAtomicPointer(scalar) => {
                 if !scalar.has_scalar_storage() { throw InvalidIr(Violation.Parameter, block.span) }
             },
-            DataType.ArrayPlace(array) | DataType.ReadArrayPlace(array) => {
+            DataType.ArrayPlace(array, _) => {
                 if array.hosted_layout().is_none() { throw InvalidIr(Violation.Parameter, block.span) }
             },
-            DataType.Product(id) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) | DataType.BorrowedProducts(id) => {
+            DataType.Product(id) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) | DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous) => {
                 if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, block.span) }
             },
             DataType.ReadByteProduct(id) => {
@@ -973,7 +973,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             },
             Operation.StaticView(bytes, text) => {
                 if text && invalid_utf8(bytes.as_slice()).is_present() { throw InvalidIr(Violation.Operand, span) }
-                if text { DataType.StaticText } else { DataType.StaticBytes }
+                if text { DataType.Text(SliceBacking.Static) } else { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) }
             },
             Operation.StaticArrayIndex(array, index, offset) => {
                 if array >= program.static_arrays.len() || index >= values.len() || !values[index].is_scalar(offset) ||
@@ -987,7 +987,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                     throw InvalidIr(Violation.Operand, span)
                 }
                 let el = program.static_arrays[array].element
-                if el.is(Scalar.U8) { DataType.StaticBytes }
+                if el.is(Scalar.U8) { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) }
                 else { DataType.TrackedSlice(SliceElement.Scalar(el), SliceBacking.Static) }
             },
             Operation.SliceLength(operand) => {
@@ -996,7 +996,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 }
                 let ok = values[operand].slice_element().is_present() || values[operand].is_text() ||
                     match values[operand] {
-                        DataType.ByteSlicePointer(_) | DataType.ReadByteProduct(_) | DataType.Array(_) | DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) => true,
+                        DataType.ByteSlicePointer(_) | DataType.ReadByteProduct(_) | DataType.Array(_) | DataType.ArrayPlace(_, _) => true,
                         DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => has_byte_tail(program, id),
                         DataType.Pointer(pt) => if let mettle_types.Pointee.Product(id) = pt.pointee { has_byte_tail(program, id) } else { false },
                         _ => false
@@ -1008,8 +1008,8 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 if operand >= values.len() { throw InvalidIr(Violation.Operand, span) }
                 if let present(backing) = values[operand].text_backing() {
                     backing.view(SliceElement.Byte)
-                } else if let DataType.ReadByteProduct(_) | DataType.BorrowedBytes | DataType.StaticBytes = values[operand] {
-                    DataType.BorrowedBytes
+                } else if let DataType.ReadByteProduct(_) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) = values[operand] {
+                    DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)
                 } else {
                     throw InvalidIr(Violation.Operand, span)
                 }
@@ -1022,7 +1022,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 let DataType.Pointer(pointer) = item.fields[0usize] else { throw InvalidIr(Violation.Operand, span) }
                 let valid = match (pointer.access, values[operand]) {
                     (mettle_types.PointerAccess.Mut, DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) | DataType.MutableBytes(_)) => true,
-                    (mettle_types.PointerAccess.Read, DataType.RawBytePointer(none) | DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.BorrowedBytes | DataType.StaticBytes) => true,
+                    (mettle_types.PointerAccess.Read, DataType.RawBytePointer(none) | DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) => true,
                     _ => false
                 }
                 if !pointer.is_scalar_pointee(Scalar.U8) || !valid || values[operand].temporary_site().is_present() {
@@ -1049,8 +1049,8 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                                 else { throw InvalidIr(Violation.Operand, span) }
                             },
                             DataType.Array(arr) => DataType.Scalar(arr.element),
-                            DataType.ArrayPlace(arr) => DataType.Scalar(arr.element),
-                            DataType.ReadArrayPlace(arr) => DataType.Scalar(arr.element),
+                            DataType.ArrayPlace(arr, PointerAccess.Mut) => DataType.Scalar(arr.element),
+                            DataType.ArrayPlace(arr, PointerAccess.Read) => DataType.Scalar(arr.element),
                             _ => { throw InvalidIr(Violation.Operand, span) }
                         }
                     }
@@ -1062,7 +1062,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 } else if writable {
                     match values[base] {
                         DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut) => DataType.ScalarPlace(Scalar.U8),
-                        DataType.ArrayPlace(arr) => DataType.ScalarPlace(arr.element),
+                        DataType.ArrayPlace(arr, PointerAccess.Mut) => DataType.ScalarPlace(arr.element),
                         _ => { throw InvalidIr(Violation.Operand, span) }
                     }
                 } else { expected }
@@ -1083,25 +1083,25 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                             DataType.ByteSlicePointer(_) | DataType.ReadByteProduct(_) => DataType.Scalar(Scalar.U8),
                             DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => {
                                 if !has_byte_tail(program, id) { throw InvalidIr(Violation.Operand, span) }
-                                arr_result = present(DataType.BorrowedBytes)
+                                arr_result = present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))
                                 DataType.Scalar(Scalar.U8)
                             },
                             DataType.Pointer(pt) => {
                                 if let mettle_types.Pointee.Product(id) = pt.pointee, has_byte_tail(program, id) {
-                                    arr_result = present(DataType.BorrowedBytes)
+                                    arr_result = present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))
                                     DataType.Scalar(Scalar.U8)
                                 } else { throw InvalidIr(Violation.Operand, span) }
                             },
                             DataType.Array(arr) => {
-                                arr_result = present(if arr.element.is(Scalar.U8) { DataType.BorrowedBytes } else { DataType.TrackedSlice(SliceElement.Scalar(arr.element), SliceBacking.Anonymous) })
+                                arr_result = present(if arr.element.is(Scalar.U8) { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) } else { DataType.TrackedSlice(SliceElement.Scalar(arr.element), SliceBacking.Anonymous) })
                                 DataType.Scalar(arr.element)
                             },
-                            DataType.ArrayPlace(arr) => {
-                                arr_result = present(if arr.element.is(Scalar.U8) { DataType.BorrowedBytes } else { DataType.TrackedSlice(SliceElement.Scalar(arr.element), SliceBacking.Anonymous) })
+                            DataType.ArrayPlace(arr, PointerAccess.Mut) => {
+                                arr_result = present(if arr.element.is(Scalar.U8) { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) } else { DataType.TrackedSlice(SliceElement.Scalar(arr.element), SliceBacking.Anonymous) })
                                 DataType.Scalar(arr.element)
                             },
-                            DataType.ReadArrayPlace(arr) => {
-                                arr_result = present(if arr.element.is(Scalar.U8) { DataType.BorrowedBytes } else { DataType.TrackedSlice(SliceElement.Scalar(arr.element), SliceBacking.Anonymous) })
+                            DataType.ArrayPlace(arr, PointerAccess.Read) => {
+                                arr_result = present(if arr.element.is(Scalar.U8) { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) } else { DataType.TrackedSlice(SliceElement.Scalar(arr.element), SliceBacking.Anonymous) })
                                 DataType.Scalar(arr.element)
                             },
                             _ => { throw InvalidIr(Violation.Operand, span) }
@@ -1287,7 +1287,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                     throw InvalidIr(Violation.Operand, span)
                 }
                 if !array.element.is(Scalar.U8) || array.count != count { throw InvalidIr(Violation.Operand, span) }
-                if writable && !values[operand].is(DataType.ArrayPlace(array)) { throw InvalidIr(Violation.Operand, span) }
+                if writable && !values[operand].is(DataType.ArrayPlace(array, PointerAccess.Mut)) { throw InvalidIr(Violation.Operand, span) }
                 try scoped_byte_view(program, descriptor, site, writable, span)
             },
             Operation.ByteSliceReborrow(site, operand, writable, descriptor) => {
@@ -1304,11 +1304,11 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                     throw InvalidIr(Violation.Operand, span)
                 }
                 match values[base] {
-                    DataType.ArrayPlace(found) => {
+                    DataType.ArrayPlace(found, PointerAccess.Mut) => {
                         if !array.is(found) { throw InvalidIr(Violation.Operand, span) }
                         DataType.ScalarPlace(array.element)
                     },
-                    DataType.ReadArrayPlace(found) => {
+                    DataType.ArrayPlace(found, PointerAccess.Read) => {
                         if !array.is(found) { throw InvalidIr(Violation.Operand, span) }
                         DataType.ReadScalarPlace(array.element)
                     },
@@ -1374,7 +1374,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                             !values[expected].is_scalar(sc) || !values[desired].is_scalar(sc) {
                             throw InvalidIr(Violation.Operand, span)
                         }
-                        let payload = EffectPayload.Scalar(sc)
+                        let payload = EffectPayload.Value(CopyPayload.Scalar(sc))
                         DataType.Outcome(OutcomeType(payload, payload))
                     },
                     _ => throw InvalidIr(Violation.Operand, span)
@@ -1404,7 +1404,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                         _ => false
                     }
                 if !ok { throw InvalidIr(Violation.Operand, span) }
-                DataType.BorrowedBytes
+                DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)
             },
             Operation.ByteFromRef(operand) => {
                 if operand >= values.len() { throw InvalidIr(Violation.Operand, span) }
@@ -1436,7 +1436,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                     _ => false
                 }
                 if !ok { throw InvalidIr(Violation.Operand, span) }
-                DataType.BorrowedBytes
+                DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)
             },
             Operation.ByteTransmute(id, operand) => {
                 if !has_byte_tail(program, id) || operand >= values.len() ||
@@ -1720,10 +1720,10 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 let (result, effect) = try verify_call(program, block, values, mut live, target, arguments, span)
                 let present(error) = effect else { throw InvalidIr(Violation.Effect, span) }
                 let ok = if let present(p) = result.effect_payload() { p }
-                    else if result.is_scalar(Scalar.Never) { EffectPayload.Scalar(Scalar.Unit) }
+                    else if result.is_scalar(Scalar.Never) { EffectPayload.Value(CopyPayload.Scalar(Scalar.Unit)) }
                     else if result.is_text() || result.is_byte_view() || result.slice().is_present() ||
                         (if let DataType.MutableBytes(_) | DataType.ReadByteProduct(_) = result { true } else { false }) {
-                        EffectPayload.Text
+                        EffectPayload.Value(CopyPayload.Text)
                     } else if result.stored_type().is_present() {
                         EffectPayload.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
                     } else { throw InvalidIr(Violation.Effect, span) }
@@ -1761,7 +1761,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             },
             Operation.CallerLocation(id) => {
                 let present(item) = product(program, id) else { throw InvalidIr(Violation.Product, span) }
-                if !item.copyable || item.fields.len() != 3usize || !item.fields[0usize].is(DataType.StaticBytes) ||
+                if !item.copyable || item.fields.len() != 3usize || !item.fields[0usize].is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) ||
                     !item.fields[1usize].is(DataType.Scalar(Scalar.U64)) || !item.fields[2usize].is(DataType.Scalar(Scalar.U64)) {
                     throw InvalidIr(Violation.Product, span)
                 }
@@ -1800,7 +1800,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             },
             Operation.ReadResultField(id, member) => {
                 let field = try result_field(program, constructed, id, member, span)
-                if let DataType.Array(array) = field { DataType.ReadArrayPlace(array) }
+                if let DataType.Array(array) = field { DataType.ArrayPlace(array, PointerAccess.Read) }
                 else { field }
             },
             Operation.FinishResult => {
@@ -2040,10 +2040,10 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
             DataType.ReadEnumPlace(id) => {
                 if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, function.span) }
             },
-            DataType.ArrayPlace(array) | DataType.ReadArrayPlace(array) => {
+            DataType.ArrayPlace(array, _) => {
                 if array.hosted_layout().is_none() { throw InvalidIr(Violation.Parameter, function.span) }
             },
-            DataType.Product(id) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) | DataType.BorrowedProducts(id) => {
+            DataType.Product(id) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) | DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous) => {
                 if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, function.span) }
             },
             DataType.ReadByteProduct(id) => {
@@ -2130,7 +2130,7 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
     if let DataType.MutableBytes(_) = function.result {
         if function.parameters.is_empty() { throw InvalidIr(Violation.Return, function.span) }
     }
-    if let DataType.NamedText(_) | DataType.TrackedSlice(_, _) = function.result {
+    if let DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) = function.result, !function.result.is_plain_view() {
         let has_recv = !function.parameters.is_empty()
         if let present(source) = function.result.region_parameter() {
             if region_parameter != present(source) && !(source == 0usize && has_recv) && source >= function.parameters.len() {
@@ -2195,7 +2195,8 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
                 DataType.ReadProductPlace(id) => {
                     if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, function.span) }
                 },
-                DataType.BorrowedBytes | DataType.BorrowedText | DataType.NamedText(_) | DataType.TrackedSlice(_, _) | DataType.BorrowedProducts(_) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.Optional(_) | DataType.RegionProduct(_, _) | DataType.ReadScalarPlace(_) | DataType.ScalarPlace(_) => {},
+                DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => { throw InvalidIr(Violation.Return, function.span) },
+                DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.Optional(_) | DataType.RegionProduct(_, _) | DataType.ReadScalarPlace(_) | DataType.ScalarPlace(_) => {},
                 _ => { throw InvalidIr(Violation.Return, function.span) }
             }
         }
@@ -2205,7 +2206,7 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
         if !has_byte_tail(program, id) || function.parameters.is_empty() {
             throw InvalidIr(Violation.Return, function.span)
         }
-    } else if function.result.is(DataType.BorrowedBytes) || function.result.is(DataType.BorrowedText) {
+    } else if function.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || function.result.is(DataType.Text(SliceBacking.Anonymous)) {
         if function.parameters.is_empty() { throw InvalidIr(Violation.Return, function.span) }
     } else if let DataType.RawBytePointer(_) = function.result {
         throw InvalidIr(Violation.Return, function.span)
@@ -2213,10 +2214,10 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
         // A scalar view result (`read S from self`) derives from a parameter, like product views.
         if function.parameters.is_empty() { throw InvalidIr(Violation.Return, function.span) }
     } else if function.result.stored_type().is_present() ||
-        (function.result.is_byte_view() && !function.result.is(DataType.StaticBytes) && function.result.region_parameter().is_none()) {
+        (function.result.is_byte_view() && !function.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) && function.result.region_parameter().is_none()) {
         throw InvalidIr(Violation.Return, function.span)
     }
-    if let DataType.BorrowedProducts(id) = function.result {
+    if let DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous) = function.result {
         if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, function.span) }
         if function.parameters.is_empty() { throw InvalidIr(Violation.Return, function.span) }
     }
@@ -2224,7 +2225,7 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
         try verify_value_storage(program, layouts, error, function.span)
         let ok_result = function.result.is_effect_success() || function.result.is_byte_view() || function.result.slice().is_present() || function.result.is_text() || function.result.stored_type().is_present() || function.result.is_receiver_borrow() ||
             (if let DataType.RegionProduct(_, _) | DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) | DataType.Callable(_) = function.result { true } else { false })
-        if let DataType.Pointer(_) | DataType.BorrowedBytes = error { throw InvalidIr(Violation.Effect, function.span) }
+        if let DataType.Pointer(_) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = error { throw InvalidIr(Violation.Effect, function.span) }
         if !error.is_effect_payload() || !ok_result {
             throw InvalidIr(Violation.Effect, function.span)
         }
@@ -2296,7 +2297,7 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
         for parameter in signature.parameters.as_slice() {
             match parameter {
                 DataType.Scalar(Scalar.Never) => { throw InvalidIr(Violation.CallTarget, Span(0, 0, 0)) },
-                DataType.Scalar(_) | DataType.BorrowedText | DataType.StaticText | DataType.BorrowedBytes | DataType.StaticBytes | DataType.ProductPlace(_) | DataType.ReadProductPlace(_) | DataType.Product(_) | DataType.ReadByteProduct(_) | DataType.RegionProduct(_, _) | DataType.Enumeration(_) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.TrackedSlice(_, _) | DataType.Optional(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => {},
+                DataType.Scalar(_) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Static) | DataType.ProductPlace(_) | DataType.ReadProductPlace(_) | DataType.Product(_) | DataType.ReadByteProduct(_) | DataType.RegionProduct(_, _) | DataType.Enumeration(_) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.TrackedSlice(_, _) | DataType.Optional(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => {},
                 DataType.Store(id) => {
                     if !program.types.contains(id) || mettle_types.store.layout.object_layout(program.types, id).is_none() {
                         throw InvalidIr(Violation.CallTarget, Span(0, 0, 0))
@@ -2330,7 +2331,7 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
                         if item.copyable && is_owned(program, field) { throw InvalidIr(Violation.Ownership, item.span) }
                         match field {
                             DataType.Scalar(Scalar.Never) => { throw InvalidIr(Violation.Enumeration, item.span) },
-                            DataType.Scalar(_) | DataType.Array(_) | DataType.StaticBytes | DataType.StaticText | DataType.BorrowedBytes | DataType.BorrowedText | DataType.NamedText(_) | DataType.BorrowedProducts(_) | DataType.TrackedSlice(_, _) | DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => {},
+                            DataType.Scalar(_) | DataType.Array(_) | DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) => {},
                             DataType.Store(id) => {
                                 if !program.types.contains(id) || mettle_types.store.layout.object_layout(program.types, id).is_none() {
                                     throw InvalidIr(Violation.Enumeration, item.span)

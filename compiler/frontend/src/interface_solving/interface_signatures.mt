@@ -2,7 +2,7 @@ import alloc.hash_map.{ Map, Set }
 import alloc.vec.{ List, with_capacity }
 import mettle_foundation.Span
 import mettle_syntax.{ NodeKind, SyntaxNode }
-import mettle_types.{ DataType, EffectPayload, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking }
+import mettle_types.{ DataType, EffectPayload, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
 import super.super.{ CheckError, CheckPhase, Declarations, Enumeration, NominalType, ProductState, SourceFile, SourceModule, annotation_nominal, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, generic_type_argument, has_byte_tail, name, node, operator_span, owned_product_value, parameter_annotation, primitive_scalar, read_product_type, receiver_borrow_product, region_product_type, signature_type, source_file, sourced_borrow, unsupported }
 import super.super.types.nominal_types.erased_view
 import super.interfaces
@@ -186,7 +186,7 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
             let mode = read source.bytes[op.begin as usize..op.end as usize]
             let inner = node(source.syntax, child(source.syntax, view, 0u32))
             if inner.kind.is(NodeKind.TypeSlice) {
-                if mode == b"read" && byte_slice_annotation(source.bytes.as_slice(), source.syntax, inner) { return DataType.BorrowedBytes }
+                if mode == b"read" && byte_slice_annotation(source.bytes.as_slice(), source.syntax, inner) { return DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) }
                 return DataType.ByteSlicePointer(if mode == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
             }
             if inner.kind.is(NodeKind.TypeErased) {
@@ -203,7 +203,7 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
         let mode = read source.bytes[op.begin as usize..op.end as usize]
         let inner = node(source.syntax, child(source.syntax, node_syntax, 0u32))
         if inner.kind.is(NodeKind.TypeSlice) {
-            if mode == b"read" && byte_slice_annotation(source.bytes.as_slice(), source.syntax, inner) { return DataType.BorrowedBytes }
+            if mode == b"read" && byte_slice_annotation(source.bytes.as_slice(), source.syntax, inner) { return DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) }
             return DataType.ByteSlicePointer(if mode == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
         }
         return try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, target, inner, mode, false, instance)
@@ -213,7 +213,7 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
     }
     if node_syntax.kind.is(NodeKind.TypeName) && node_syntax.children.end - node_syntax.children.begin == 1u32 && read access == b"read",
         let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts[sources[owner].package_index], libraries, owner, node_syntax) {
-        return DataType.BorrowedText
+        return DataType.Text(SliceBacking.Anonymous)
     }
     if node_syntax.kind.is(NodeKind.TypeOptional) {
         var inner = node(source.syntax, child(source.syntax, node_syntax, 0u32))
@@ -237,8 +237,8 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
             let err_s = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
             let ok = try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, target, ok_s, b"", false, instance)
             let err = try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, target, err_s, b"", false, instance)
-            let ok_p = if let present(p) = ok.effect_payload() { p } else { EffectPayload.Scalar(Scalar.U64) }
-            let err_p = if let present(p) = err.effect_payload() { p } else { EffectPayload.Scalar(Scalar.U64) }
+            let ok_p = if let present(p) = ok.effect_payload() { p } else { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.U64)) }
+            let err_p = if let present(p) = err.effect_payload() { p } else { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.U64)) }
             return DataType.Outcome(OutcomeType(ok_p, err_p))
         }
     }

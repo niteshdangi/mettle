@@ -91,35 +91,18 @@ fn append_copy_payload(mut out: String, payload: CopyPayload): Unit {
 
 fn append_effect_payload(mut out: String, payload: EffectPayload): Unit {
     match payload {
-        EffectPayload.Scalar(scalar) => out.push_str(scalar.spelling()),
-        EffectPayload.Product(id) => append_product_id(mut out, id),
-        EffectPayload.Enumeration(id) => append_enum_id(mut out, id),
+        EffectPayload.Value(inner) => append_copy_payload(mut out, inner),
         EffectPayload.Pointer(pointer) => append_pointer_type(mut out, pointer),
-        EffectPayload.OptionalScalar(scalar) => {
-            out.push_str(scalar.spelling())
+        EffectPayload.Optional(inner) => {
+            append_copy_payload(mut out, inner)
             out.push('?')
         },
-        EffectPayload.OptionalProduct(id) => {
-            append_product_id(mut out, id)
-            out.push('?')
-        },
-        EffectPayload.OptionalEnumeration(id) => {
-            append_enum_id(mut out, id)
-            out.push('?')
-        },
-        EffectPayload.Callable(id) => append_format(mut out, f"callable#{id}"),
-        EffectPayload.OptionalCallable(id) => append_format(mut out, f"callable#{id}?"),
-        EffectPayload.Text => out.push_str("Text"),
         EffectPayload.BorrowedBytes => out.push_str("read [u8]"),
         EffectPayload.ByteSlicePointer(access) => {
             out.push_str("ptr<")
             append_access(mut out, access)
             out.push_str(" [u8]>")
-        },
-        EffectPayload.Erased(shape) => append_format(mut out, f"erased#{shape}"),
-        EffectPayload.OptionalErased(shape) => append_format(mut out, f"erased#{shape}?"),
-        EffectPayload.Store(id) => append_format(mut out, f"store#{id.index}"),
-        EffectPayload.OptionalStore(id) => append_format(mut out, f"store#{id.index}?")
+        }
     }
 }
 
@@ -128,34 +111,12 @@ fn append_pointee(mut out: String, pointee: Pointee): Unit {
         Pointee.Scalar(scalar) => out.push_str(scalar.spelling()),
         Pointee.Product(id) => append_product_id(mut out, id),
         Pointee.Enumeration(id) => append_enum_id(mut out, id),
-        Pointee.OptionalScalar(scalar) => {
-            out.push_str(scalar.spelling())
+        Pointee.Optional(inner) => {
+            append_copy_payload(mut out, inner)
             out.push('?')
         },
-        Pointee.OptionalProduct(id) => {
-            append_product_id(mut out, id)
-            out.push('?')
-        },
-        Pointee.OptionalReadProduct(id) => {
-            out.push_str("read ")
-            append_product_id(mut out, id)
-            out.push('?')
-        },
-        Pointee.OptionalEnumeration(id) => {
-            append_enum_id(mut out, id)
-            out.push('?')
-        },
-        Pointee.OptionalReadEnumeration(id) => {
-            out.push_str("read ")
-            append_enum_id(mut out, id)
-            out.push('?')
-        },
-        Pointee.OptionalCallable(id) => append_format(mut out, f"callable#{id}?"),
-        Pointee.OptionalText => out.push_str("Text?"),
-        Pointee.OptionalErased(shape) => append_format(mut out, f"erased#{shape}?"),
         Pointee.Array(a) => append_format(mut out, f"[{a.element.spelling()}; {a.count}]"),
-        Pointee.Store(id) => append_format(mut out, f"store#{id.index}"),
-        Pointee.OptionalStore(id) => append_format(mut out, f"store#{id.index}?")
+        Pointee.Store(id) => append_format(mut out, f"store#{id.index}")
     }
 }
 
@@ -211,32 +172,32 @@ fn append_data_type(mut out: String, ty: DataType): Unit {
             let count = arr.count
             append_format(mut out, f"[{elem}; {count}]")
         },
-        DataType.ArrayPlace(arr) => {
+        DataType.ArrayPlace(arr, PointerAccess.Mut) => {
             let elem = arr.element.spelling()
             let count = arr.count
             append_format(mut out, f"mut [{elem}; {count}]")
         },
-        DataType.ReadArrayPlace(arr) => {
+        DataType.ArrayPlace(arr, PointerAccess.Read) => {
             let elem = arr.element.spelling()
             let count = arr.count
             append_format(mut out, f"read [{elem}; {count}]")
         },
-        DataType.StaticBytes => out.push_str("static [u8]"),
-        DataType.BorrowedBytes => out.push_str("read [u8]"),
+        DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => out.push_str("static [u8]"),
+        DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => out.push_str("read [u8]"),
         DataType.MutableBytes(backing) => {
             out.push_str("mut [u8] from ")
             append_backing(mut out, backing)
+        },
+        DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous) => {
+            out.push_str("read [")
+            append_product_id(mut out, id)
+            out.push(']')
         },
         DataType.TrackedSlice(element, backing) => {
             out.push('[')
             append_slice_element(mut out, element)
             out.push_str("] from ")
             append_backing(mut out, backing)
-        },
-        DataType.BorrowedProducts(id) => {
-            out.push_str("read [")
-            append_product_id(mut out, id)
-            out.push(']')
         },
         DataType.Pointer(pointer) => append_pointer_type(mut out, pointer),
         DataType.Callable(id) => append_format(mut out, f"callable#{id}"),
@@ -270,9 +231,10 @@ fn append_data_type(mut out: String, ty: DataType): Unit {
             append_copy_payload(mut out, payload)
             out.push('?')
         },
-        DataType.StaticText => out.push_str("static Text"),
-        DataType.BorrowedText => out.push_str("read Text"),
-        DataType.NamedText(index) => append_format(mut out, f"Text from param#{index}"),
+        DataType.Text(SliceBacking.Static) => out.push_str("static Text"),
+        DataType.Text(SliceBacking.Anonymous) => out.push_str("read Text"),
+        DataType.Text(SliceBacking.Parameter(index)) => append_format(mut out, f"Text from param#{index}"),
+        DataType.Text(SliceBacking.Temporary(site)) => append_format(mut out, f"Text from temp#{site}"),
         DataType.ReadByteProduct(id) => {
             out.push_str("read bytes ")
             append_product_id(mut out, id)

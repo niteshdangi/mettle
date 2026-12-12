@@ -450,8 +450,8 @@ internal fn collect_tuple_pattern<region r>(read context: Context<region r>, id:
             FieldType.Outcome(outcome) => TupleComponent.Outcome(outcome),
             FieldType.Optional(payload) => TupleComponent.Optional(payload),
             FieldType.ThinPointer(access, pointee) => TupleComponent.Pointer(access, pointee),
-            FieldType.StaticText => TupleComponent.StaticText,
-            FieldType.BorrowedText => TupleComponent.BorrowedText,
+            FieldType.Text(SliceBacking.Static) => TupleComponent.StaticText,
+            FieldType.Text(SliceBacking.Anonymous) => TupleComponent.BorrowedText,
             FieldType.StaticBytes => TupleComponent.StaticBytes,
             FieldType.ByteSlicePointer(PointerAccess.Mut) => TupleComponent.MutBytes,
             FieldType.ByteSlicePointer(PointerAccess.Read) => TupleComponent.StaticBytes,
@@ -1135,8 +1135,8 @@ fn field_to_tuple_component(field: FieldType): TupleComponent? {
         FieldType.Outcome(o) => present(TupleComponent.Outcome(o)),
         FieldType.Optional(cp) => present(TupleComponent.Optional(cp)),
         FieldType.ThinPointer(acc, pt) => present(TupleComponent.Pointer(acc, pt)),
-        FieldType.StaticText => present(TupleComponent.StaticText),
-        FieldType.BorrowedText => present(TupleComponent.BorrowedText),
+        FieldType.Text(SliceBacking.Static) => present(TupleComponent.StaticText),
+        FieldType.Text(SliceBacking.Anonymous) => present(TupleComponent.BorrowedText),
         FieldType.StaticBytes => present(TupleComponent.StaticBytes),
         FieldType.ByteSlicePointer(PointerAccess.Mut) => present(TupleComponent.MutBytes),
         FieldType.ByteSlicePointer(PointerAccess.Read) => present(TupleComponent.StaticBytes),
@@ -1180,10 +1180,7 @@ internal fn join_tuple_products<region r>(read context: Context<region r>, left:
             (FieldType.Outcome(x), FieldType.Outcome(y)) => x.is(y),
             (FieldType.ThinPointer(ax, px), FieldType.ThinPointer(ay, py)) =>
                 mettle_types.ThinPointer(ax, px).is(mettle_types.ThinPointer(ay, py)),
-            (FieldType.StaticText, FieldType.StaticText) => true,
-            (FieldType.BorrowedText, FieldType.BorrowedText) => true,
-            (FieldType.StaticText, FieldType.BorrowedText) => true,
-            (FieldType.BorrowedText, FieldType.StaticText) => true,
+            (FieldType.Text(_), FieldType.Text(_)) => true,
             (FieldType.StaticBytes, FieldType.StaticBytes) => true,
             (FieldType.ByteSlicePointer(ax), FieldType.ByteSlicePointer(ay)) => (ax as u32) == (ay as u32),
             (FieldType.Store(ax), FieldType.Store(ay)) => store_types_compatible(context.types.store, ax, ay),
@@ -1191,7 +1188,7 @@ internal fn join_tuple_products<region r>(read context: Context<region r>, left:
         }
         if !ok { return none }
         let chosen = if a_ph { b }
-            else if (if let (FieldType.StaticText, FieldType.BorrowedText) = (a, b) { true } else { false }) { b }
+            else if (if let FieldType.Text(SliceBacking.Static) = a { true } else { false }) && (if let FieldType.Text(SliceBacking.Anonymous) = b { true } else { false }) { b }
             else { a }
         if let present(c) = field_to_tuple_component(chosen) { merged.push(c) } else { can_merge = false }
     }
@@ -2015,7 +2012,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         }
     }
     if let present(ValueType.ByteSlicePointer(_)) = input {
-        let res = try check_tagged_match(context, mut body, item, DataType.BorrowedBytes, none, reachable, byte_view, expected, none, false, input)
+        let res = try check_tagged_match(context, mut body, item, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), none, reachable, byte_view, expected, none, false, input)
         body.exclusive_loans.release_to(loan_mark)
         return res
     }

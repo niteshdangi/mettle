@@ -4,7 +4,7 @@ import core.text.Text
 import mettle_foundation.Span
 import super.super.interface_solving.interfaces
 import mettle_syntax.{ NodeKind, Parsed, SyntaxNode }
-import mettle_types.{ CallableSignature, DataType, EffectPayload, EnumId, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, TypeIdentity }
+import mettle_types.{ CallableSignature, DataType, EffectPayload, EnumId, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
 import super.super.{ AliasId, AliasState, CheckError, CheckPhase, Declarations, Local, ModuleVisibility, NominalType, ProductApplications, ProductField, ProductHeader, ProductParameter, ProductState, SourceFile, SourceModule, TupleComponent, all_default_parameters, annotation_nominal, atomic_scalar_field, byte_slice_annotation, child, concrete_nominal, field_effect_payload, generic_type_argument, intern_enum_application, intern_product_application, intern_ref_cell, name, node, primitive_scalar, product_field_type, product_pointee, ref_cell_application, scalar_array_annotation, source_file, thin_pointer_access, unsupported }
 
 internal copy enum TypeBindings { Empty, Outer, Local(usize) }
@@ -68,22 +68,22 @@ type ApplicationBindings {
 internal fn effect_payload_value_eligible(payload: EffectPayload, read states: List<List<ProductState>>,
     read declarations: List<Declarations>): bool {
     match payload {
-        EffectPayload.Scalar(scalar) => !scalar.is(Scalar.Never),
-        EffectPayload.Product(target) => states[target.module_index][target.index].value_eligible,
-        EffectPayload.Enumeration(target) => declarations[target.module_index].enumerations[target.index].copyable &&
+        EffectPayload.Value(mettle_types.CopyPayload.Scalar(scalar)) => !scalar.is(Scalar.Never),
+        EffectPayload.Value(mettle_types.CopyPayload.Product(target)) => states[target.module_index][target.index].value_eligible,
+        EffectPayload.Value(mettle_types.CopyPayload.Enumeration(target)) => declarations[target.module_index].enumerations[target.index].copyable &&
             declarations[target.module_index].enumerations[target.index].value_eligible,
-        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) | EffectPayload.Erased(_) | EffectPayload.OptionalErased(_) | EffectPayload.Store(_) | EffectPayload.OptionalStore(_) => true
+        _ => true
     }
 }
 
 internal fn effect_payload_read_eligible(payload: EffectPayload, read states: List<List<ProductState>>,
     read declarations: List<Declarations>): bool {
     match payload {
-        EffectPayload.Scalar(scalar) => !scalar.is(Scalar.Never),
-        EffectPayload.Product(target) => states[target.module_index][target.index].read_eligible,
-        EffectPayload.Enumeration(target) => declarations[target.module_index].enumerations[target.index].copyable &&
+        EffectPayload.Value(mettle_types.CopyPayload.Scalar(scalar)) => !scalar.is(Scalar.Never),
+        EffectPayload.Value(mettle_types.CopyPayload.Product(target)) => states[target.module_index][target.index].read_eligible,
+        EffectPayload.Value(mettle_types.CopyPayload.Enumeration(target)) => declarations[target.module_index].enumerations[target.index].copyable &&
             declarations[target.module_index].enumerations[target.index].value_eligible,
-        EffectPayload.OptionalScalar(_) | EffectPayload.OptionalProduct(_) | EffectPayload.OptionalEnumeration(_) | EffectPayload.Pointer(_) | EffectPayload.Callable(_) | EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) | EffectPayload.Erased(_) | EffectPayload.OptionalErased(_) | EffectPayload.Store(_) | EffectPayload.OptionalStore(_) => true
+        _ => true
     }
 }
 
@@ -115,13 +115,13 @@ internal fn tuple_key(read components: [TupleComponent]): List<(usize, usize, us
 fn effect_payload_copyable(read declarations: List<Declarations>, read applications: ProductApplications,
     payload: EffectPayload): bool {
     match payload {
-        EffectPayload.Product(id) => {
+        EffectPayload.Value(mettle_types.CopyPayload.Product(id)) => {
             let base = declarations[id.module_index].products.len()
             let header = if id.index < base { read declarations[id.module_index].products[id.index] }
                 else { read applications.pending[id.module_index][id.index - base] }
             header.copyable
         },
-        EffectPayload.Enumeration(id) => {
+        EffectPayload.Value(mettle_types.CopyPayload.Enumeration(id)) => {
             let base = declarations[id.module_index].enumerations.len()
             let header = if id.index < base { read declarations[id.module_index].enumerations[id.index] }
                 else { read applications.enum_pending[id.module_index][id.index - base] }
@@ -143,14 +143,12 @@ internal fn copy_payload_from_pointee(value: Pointee, span: Span): mettle_types.
 }
 
 fn effect_payload_from_pointee(value: Pointee, optional: bool, span: Span): EffectPayload throws CheckError {
-    match value {
-        Pointee.Scalar(Scalar.Never) => { throw unsupported(span) },
-        Pointee.Scalar(scalar) => if optional { EffectPayload.OptionalScalar(scalar) } else { EffectPayload.Scalar(scalar) },
-        Pointee.Product(id) => if optional { EffectPayload.OptionalProduct(id) } else { EffectPayload.Product(id) },
-        Pointee.Enumeration(id) => if optional { EffectPayload.OptionalEnumeration(id) } else { EffectPayload.Enumeration(id) },
-        Pointee.Store(id) => if optional { EffectPayload.OptionalStore(id) } else { EffectPayload.Store(id) },
-        other => { if optional { throw unsupported(span) }; other.optional_payload().or_panic().as_effect(true) }
+    if let present(inner) = value.optional_payload() {
+        if optional { throw unsupported(span) }
+        return inner.as_effect(true)
     }
+    let payload = try copy_payload_from_pointee(value, span)
+    payload.as_effect(optional)
 }
 
 internal fn intern_tuple(read declarations: List<Declarations>, mut applications: ProductApplications,
@@ -224,11 +222,11 @@ internal fn intern_tuple(read declarations: List<Declarations>, mut applications
             },
             TupleComponent.StaticText => {
                 name.extend_from_slice(b"Text")
-                FieldType.StaticText
+                FieldType.Text(SliceBacking.Static)
             },
             TupleComponent.BorrowedText => {
                 name.extend_from_slice(b"ref Text")
-                FieldType.BorrowedText
+                FieldType.Text(SliceBacking.Anonymous)
             },
             TupleComponent.StaticBytes => {
                 name.extend_from_slice(b"[u8]")
@@ -567,7 +565,17 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                             if !parameters[frame.index].unsized {
                                 throw CheckError(CheckPhase.Type, actual.span, "generic type argument must be sized")
                             }
-                            work.push(TypeWork.Bind(frame, present(TypeIdentity.Slice(Pointee.Scalar(Scalar.U8)))))
+                            // `[T]` binds its element; arguments under local bindings keep the byte view until they resolve on TypeIds.
+                            var element = Pointee.Scalar(Scalar.U8)
+                            let locally_bound = if let TypeBindings.Local(_) = frame.bindings { true } else { false }
+                            if actual.kind.is(NodeKind.TypeSlice), !locally_bound {
+                                let elem = node(parsed, child(parsed, actual, 0u32))
+                                if let success(found) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
+                                    outer, TypeWork.Target(frame.scope, elem, frame.bindings, frame.depth, false)), SliceElement.from_pointee(found).is_present() {
+                                    element = found
+                                }
+                            }
+                            work.push(TypeWork.Bind(frame, present(TypeIdentity.Slice(element))))
                         } else if actual.kind.is(NodeKind.TypeErased) {
                             if !parameters[frame.index].unsized {
                                 throw CheckError(CheckPhase.Type, actual.span, "generic type argument must be sized")
@@ -723,7 +731,7 @@ fn callable_signature(read sources: List<SourceModule>, read declarations: List<
             let mode = read bytes[span.begin as usize..span.end as usize]
             if mode == b"read" {
                 match try annotation_nominal(sources, declarations, mounts, libraries, owner, annotation) {
-                    present(NominalType.Text) => DataType.BorrowedText,
+                    present(NominalType.Text) => DataType.Text(SliceBacking.Anonymous),
                     present(NominalType.Product(id)) => {
                         let header = read declarations[id.module_index].products[id.index]
                         if header.name.as_slice() == b"Path" || header.name.as_slice() == b"OsStr" { DataType.ReadByteProduct(id) }
@@ -783,7 +791,7 @@ fn append_callable_key(mut key: List<usize>, value: DataType): Unit {
                 other => { let (a, b, c) = other.identity_key(); key.push(a); key.push(b); key.push(c) }
             }
         },
-        DataType.BorrowedText => key.push(2usize),
+        DataType.Text(SliceBacking.Anonymous) => key.push(2usize),
         DataType.ProductPlace(id) => { key.push(3usize); key.push(id.module_index); key.push(id.index) },
         DataType.ScalarPlace(scalar) => { key.push(11usize); key.push(scalar as usize) },
         DataType.ReadProductPlace(id) => { key.push(9usize); key.push(id.module_index); key.push(id.index) },

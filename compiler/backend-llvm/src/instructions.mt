@@ -1,7 +1,7 @@
 import alloc.string.{ String, new }
 import mettle_foundation.Span
 import mettle_ir.{ Arithmetic, Bitwise, Block, Comparison, ExtOp, Function, FunctionId, Operation, Program, Shift, enumeration, product }
-import mettle_types.{ DataType, EnumId, ProductId, Scalar, ScalarArray }
+import mettle_types.{ DataType, EnumId, PointerAccess, ProductId, Scalar, ScalarArray }
 import super.{ CallerArguments, EmitError, OverflowChecks, Value, append_arithmetic, append_array_copy, append_assembly, append_assembly_type, append_compare, append_data_type, append_enum_type, append_format, append_guard, append_hex_u64, append_variant_type, append_identity_symbol, append_operands, append_product_to_fat_ptr, append_product_type, append_result_type, append_shift, append_value, array_byte_size, atomic_scalar_bits, check_product_to_fat_ptr, data_scalar, is_bool_type, is_llvm_fat_ptr_slot, is_llvm_fat_ptr_type, is_llvm_ptr_slot, is_llvm_ptr_type, is_unit_type, llvm_float_name, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_field_type, product_to_fat_ptr_kind, require_product_field_type, returns_construction, slot_data_type, slot_is_i32, storage_type, store_array_count, store_scalar, underlying_place_value, value_at }
 import super.calls.{ append_array_stores, append_call, append_erased_call, append_indirect_call }
 import super.cleanup.{ append_drop_address, append_root_drop }
@@ -1415,7 +1415,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
             Operation.SliceLength(operand) => {
                 let op_ty = slot_data_type(program, signature, block, operand)
                 let arr_count: usize? = match op_ty {
-                    DataType.Array(arr) | DataType.ArrayPlace(arr) | DataType.ReadArrayPlace(arr) => present(arr.count),
+                    DataType.Array(arr) | DataType.ArrayPlace(arr, _) => present(arr.count),
                     _ => store_array_count(program, op_ty)
                 }
                 if let present(count) = arr_count {
@@ -1465,8 +1465,8 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 let op_ty = slot_data_type(program, signature, block, operand)
                 let arr_info: (DataType, usize, bool)? = match op_ty {
                     DataType.Array(arr) => present((DataType.Array(arr), arr.count, is_llvm_ptr_slot(program, signature, block, operand))),
-                    DataType.ArrayPlace(arr) => present((DataType.Array(arr), arr.count, true)),
-                    DataType.ReadArrayPlace(arr) => present((DataType.Array(arr), arr.count, true)),
+                    DataType.ArrayPlace(arr, PointerAccess.Mut) => present((DataType.Array(arr), arr.count, true)),
+                    DataType.ArrayPlace(arr, PointerAccess.Read) => present((DataType.Array(arr), arr.count, true)),
                     _ => if let present(count) = store_array_count(program, op_ty) {
                         present((op_ty, count, is_llvm_ptr_slot(program, signature, block, operand)))
                     } else { none }
@@ -1540,8 +1540,8 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 let op_ty = slot_data_type(program, signature, block, operand)
                 let arr_info: (DataType, usize, bool)? = match op_ty {
                     DataType.Array(arr) => present((DataType.Array(arr), arr.count, is_llvm_ptr_slot(program, signature, block, operand))),
-                    DataType.ArrayPlace(arr) => present((DataType.Array(arr), arr.count, true)),
-                    DataType.ReadArrayPlace(arr) => present((DataType.Array(arr), arr.count, true)),
+                    DataType.ArrayPlace(arr, PointerAccess.Mut) => present((DataType.Array(arr), arr.count, true)),
+                    DataType.ArrayPlace(arr, PointerAccess.Read) => present((DataType.Array(arr), arr.count, true)),
                     _ => if let present(count) = store_array_count(program, op_ty) {
                         present((op_ty, count, is_llvm_ptr_slot(program, signature, block, operand)))
                     } else { none }

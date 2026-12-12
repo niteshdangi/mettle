@@ -8,7 +8,7 @@ import mettle_ir.{ ArrayArgument, Assembly, Arithmetic, Bitwise, Block, Comparis
     Enumeration, InvalidIr, Module, Operation, OwnedRoot, Product, Program, Shift, StaticArray, StaticId, StaticStorage,
     Terminator, VariantFields, VerifiedProgram, verify }
 import mettle_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode, byte_string, text_literal }
-import mettle_types.{ AssemblyRegister, CopyPayload, DataType, EffectPayload, EnumId, EnumRepresentation, FieldType, InlineHint, OutcomeType, Pointee, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeId, TypeIdentity }
+import mettle_types.{ AssemblyRegister, CopyPayload, DataType, EffectPayload, EnumId, EnumRepresentation, FieldType, InlineHint, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeId, TypeIdentity }
 
 
 module initialization;
@@ -95,7 +95,7 @@ internal fn emit_zero_array_place(mut builder: Builder, arr: ScalarArray, span: 
     let arr_ty = DataType.Array(arr)
     builder.emit_value(Operation.RepeatArray(arr, zero.slot), arr_ty, span)
     let rep = try builder.pop_value(span)
-    builder.emit_value(Operation.LocalStorage(arr_ty, rep.slot), DataType.ArrayPlace(arr), span)
+    builder.emit_value(Operation.LocalStorage(arr_ty, rep.slot), DataType.ArrayPlace(arr, PointerAccess.Mut), span)
     try builder.pop_value(span)
 }
 
@@ -842,7 +842,7 @@ fn type_name_bytes(read checked: List<CheckedModule>, identity: TypeIdentity): L
                 checked[0usize].types.name(id).as_slice().to_vec()
             } else { b"store".to_vec() }
         },
-        Pointee.OptionalStore(id) => {
+        Pointee.Optional(CopyPayload.Store(id)) => {
             if !checked.is_empty() && checked[0usize].types.contains(id) {
                 var name = checked[0usize].types.name(id).as_slice().to_vec()
                 name.push(b'?')
@@ -886,9 +886,9 @@ fn schedule_slice_bounds(mut builder: Builder, lower: NodeId?, upper: NodeId?): 
 fn emit_literal_view(mut builder: Builder, read source: SourceFile, literal: Span, view: DataType, span: Span): Unit throws LoweringError {
     var diagnostics = Diagnostics()
     let spelling = read source.bytes.as_slice()[literal.begin as usize..literal.end as usize]
-    let text = view.is(DataType.StaticText)
+    let text = view.is(DataType.Text(SliceBacking.Static))
     let bytes = if text { text_literal(spelling, literal, mut diagnostics) }
-        else if view.is(DataType.StaticBytes) { byte_string(spelling, literal, mut diagnostics) }
+        else if view.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) { byte_string(spelling, literal, mut diagnostics) }
         else { throw LoweringError.Inconsistent(span) }
     let present(bytes) = take bytes else { throw LoweringError.Inconsistent(literal) }
     builder.emit_value(Operation.StaticView(take bytes, text), view, span)
@@ -1030,16 +1030,16 @@ fn emit_zero_value(mut builder: Builder, read checked: List<CheckedModule>, ty: 
             builder.emit_value(Operation.RepeatArray(arr, elem.slot), ty, span)
             try builder.pop_value(span)
         },
-        DataType.StaticBytes | DataType.BorrowedBytes => {
-            builder.emit_value(Operation.StaticView(List<u8>(), false), DataType.StaticBytes, span)
+        DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => {
+            builder.emit_value(Operation.StaticView(List<u8>(), false), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static), span)
             try builder.pop_value(span)
         },
-        DataType.StaticText | DataType.BorrowedText => {
-            builder.emit_value(Operation.StaticView(List<u8>(), true), DataType.StaticText, span)
+        DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) => {
+            builder.emit_value(Operation.StaticView(List<u8>(), true), DataType.Text(SliceBacking.Static), span)
             try builder.pop_value(span)
         },
         DataType.ByteSlicePointer(access) => {
-            builder.emit_value(Operation.StaticView(List<u8>(), false), DataType.StaticBytes, span)
+            builder.emit_value(Operation.StaticView(List<u8>(), false), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static), span)
             let sv = try builder.pop_value(span)
             builder.emit_value(Operation.ByteSliceToRaw(access, sv.slot), ty, span)
             try builder.pop_value(span)
@@ -1056,7 +1056,7 @@ fn emit_zero_value(mut builder: Builder, read checked: List<CheckedModule>, ty: 
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.Callable(contract), np.slot)), ty, span)
             try builder.pop_value(span)
         },
-        DataType.TrackedSlice(_, _) | DataType.BorrowedProducts(_) => {
+        DataType.TrackedSlice(_, _) => {
             let null_pt = mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8))
             builder.emit_value(Operation.NullPointer(null_pt), DataType.Pointer(null_pt), span)
             let p = try builder.pop_value(span)
@@ -2227,7 +2227,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                             if item.copyable && owns_value(checked, field) { all_valid = false; break }
                             let ok = match field {
                                 DataType.Scalar(Scalar.Never) => false,
-                                DataType.Scalar(_) | DataType.StaticBytes | DataType.StaticText | DataType.BorrowedBytes | DataType.BorrowedText | DataType.NamedText(_) | DataType.BorrowedProducts(_) | DataType.TrackedSlice(_, _) | DataType.ByteSlicePointer(_) | DataType.Pointer(_) | DataType.Optional(_) | DataType.Outcome(_) => true,
+                                DataType.Scalar(_) | DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.ByteSlicePointer(_) | DataType.Pointer(_) | DataType.Optional(_) | DataType.Outcome(_) => true,
                                 DataType.ReadByteProduct(t) => checked[t.module_index].products[t.index].layout.is_none() || !checked[t.module_index].products[t.index].generic_template,
                                 DataType.ReadProductPlace(t) | DataType.Product(t) => !checked[t.module_index].products[t.index].generic_template && checked[t.module_index].products[t.index].layout.is_present(),
                                 DataType.Enumeration(t) => !checked[t.module_index].enumerations[t.index].variants.is_empty(),
@@ -2322,7 +2322,7 @@ fn unsize_owner(mut builder: Builder, read checked: List<CheckedModule>, value: 
             Pointee.Product(id) => DataType.ProductPlace(id),
             Pointee.Scalar(scalar) => DataType.ScalarPlace(scalar),
             Pointee.Enumeration(id) => DataType.ReadEnumPlace(id),
-            Pointee.Store(_) | Pointee.OptionalStore(_) => DataType.ScalarPlace(Scalar.U8),
+            Pointee.Store(_) | Pointee.Optional(CopyPayload.Store(_)) => DataType.ScalarPlace(Scalar.U8),
             _ => { throw LoweringError.Unsupported(at) }
         }
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, payload_place, loaded.slot)), payload_place, at)

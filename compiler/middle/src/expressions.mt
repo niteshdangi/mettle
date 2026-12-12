@@ -3,7 +3,7 @@ import mettle_foundation.{ Diagnostics, Span }
 import mettle_frontend.{ Binding, BodyFacts, CheckedModule, MutArgument, SourceFile, SourceModule, source_file }
 import mettle_ir.{ ExtOp, FunctionId, Operation, StaticId, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, text_literal }
-import mettle_types.{ CopyPayload, DataType, FieldType, Pointee, Scalar }
+import mettle_types.{ CopyPayload, DataType, FieldType, Pointee, PointerAccess, Scalar, SliceBacking }
 import mettle_frontend as frontend
 import super.{ Builder, LocalEvent, LoopFrame, LoweringError, Work, child, emit_literal_view, emit_zero_value, lower, operator, owns_value, parameter_value, schedule_array_index, schedule_slice_bounds, type_name_bytes, value_type }
 import super.places.storage_place
@@ -208,7 +208,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             text_literal(literal.as_slice(), span, mut diagnostics)
         }
         let present(bytes) = take decoded else { throw LoweringError.Inconsistent(span) }
-        builder.emit_value(Operation.StaticView(take bytes, true), DataType.StaticText, span)
+        builder.emit_value(Operation.StaticView(take bytes, true), DataType.Text(SliceBacking.Static), span)
         let tail = try builder.pop_value(span)
         let present(view) = fact.view else { throw LoweringError.Inconsistent(span) }
         var arguments = List<usize>()
@@ -289,11 +289,11 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
         return
     }
     if let present(Binding.TypeName(identity)) = fact.binding {
-        builder.emit_value(Operation.StaticView(type_name_bytes(checked, identity), true), DataType.StaticText, span)
+        builder.emit_value(Operation.StaticView(type_name_bytes(checked, identity), true), DataType.Text(SliceBacking.Static), span)
         return
     }
     if let present(Binding.ConstantText(owner, literal)) = fact.binding {
-        try emit_literal_view(mut builder, source_file(sources, owner), literal, DataType.StaticText, span)
+        try emit_literal_view(mut builder, source_file(sources, owner), literal, DataType.Text(SliceBacking.Static), span)
         return
     }
     if let present(Binding.EnumVariant(bits)) = fact.binding {
@@ -834,7 +834,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             }
             if let present(Binding.ByteWindows(base, width)) = fact.binding {
                 if let present(wf) = expressions.expression(width), let present(0u128) = wf.integer {
-                    builder.emit_value(Operation.StaticView(b"window size must be nonzero".to_vec(), true), DataType.StaticText, span)
+                    builder.emit_value(Operation.StaticView(b"window size must be nonzero".to_vec(), true), DataType.Text(SliceBacking.Static), span)
                     let message = try builder.pop_value(span)
                     builder.close(Terminator.Panic(message.slot))
                     return
@@ -853,7 +853,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                     let bad_blk = builder.continuation(none, span)
                     builder.branch(nonzero.slot, ok_blk, bad_blk)
                     builder.enter(bad_blk)
-                    builder.emit_value(Operation.StaticView(b"window size must be nonzero".to_vec(), true), DataType.StaticText, span)
+                    builder.emit_value(Operation.StaticView(b"window size must be nonzero".to_vec(), true), DataType.Text(SliceBacking.Static), span)
                     let message = try builder.pop_value(span)
                     builder.close(Terminator.Panic(message.slot))
                     builder.enter(ok_blk)
@@ -1365,7 +1365,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
         NodeKind.Field => {
             if let present(Binding.ReadResultField(product, member)) = fact.binding {
                 let present(value) = value_type(fact) else { throw LoweringError.Inconsistent(span) }
-                let ty = if let DataType.Array(array) = value { DataType.ReadArrayPlace(array) } else { value }
+                let ty = if let DataType.Array(array) = value { DataType.ArrayPlace(array, PointerAccess.Read) } else { value }
                 builder.emit_value(Operation.ReadResultField(product, member), ty, span)
                 return
             }

@@ -1,7 +1,7 @@
 import alloc.hash_map.{ Map, Set }
 import alloc.vec.{ List, with_capacity }
 import mettle_foundation.Span
-import mettle_types.{ CopyPayload, DataType, ProductId }
+import mettle_types.{ CopyPayload, DataType, PointerAccess, ProductId, SliceBacking, SliceElement }
 import super.{ Edge, Function, InvalidIr, InvokeTarget, Operation, Program, Terminator, Violation, enumeration, is_owned, nominal_product }
 import super.verification.{ lookup, verify_outcome }
 
@@ -34,7 +34,8 @@ pub parent fn product_holds_region_borrow(read program: Program, id: ProductId):
     if item.region_field.is_present() { return true }
     for field in item.fields.as_slice() {
         let is_borrow = match field {
-            DataType.ReadByteProduct(_) | DataType.ReadProductPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ReadArrayPlace(_) | DataType.BorrowedBytes | DataType.BorrowedText | DataType.BorrowedProducts(_) | DataType.NamedText(_) | DataType.TrackedSlice(_, _) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.RawBytePointer(_) | DataType.MutableBytes(_) | DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) => true,
+            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => false,
+            DataType.ReadByteProduct(_) | DataType.ReadProductPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) | DataType.ArrayPlace(_, PointerAccess.Read) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.RawBytePointer(_) | DataType.MutableBytes(_) | DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) => true,
             DataType.Store(tid) | DataType.Optional(CopyPayload.Store(tid)) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
             _ => false
         }
@@ -45,7 +46,7 @@ pub parent fn product_holds_region_borrow(read program: Program, id: ProductId):
 
 fn is_borrowed_view(read program: Program, ty: DataType): bool {
     match ty {
-        DataType.StaticBytes | DataType.StaticText => false,
+        DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.Text(SliceBacking.Static) => false,
         DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) | DataType.Optional(CopyPayload.Text) | DataType.Optional(CopyPayload.Erased(_)) => true,
         DataType.Optional(CopyPayload.Store(tid)) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
         DataType.Optional(_) => false,
@@ -228,7 +229,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                     let callee = lookup(program, id).or_panic()
                     owned = is_owned(program, callee.result)
                     if let present(error) = callee.error { owned = owned || is_owned(program, error) }
-                    if is_borrowed_view(program, callee.result) && (callee.result_source.is_present() || callee.result.is_receiver_borrow() || callee.result.is(DataType.BorrowedBytes)) {
+                    if is_borrowed_view(program, callee.result) && (callee.result_source.is_present() || callee.result.is_receiver_borrow() || callee.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))) {
                         let result_source = callee.result_source
                         let source = result_source.or(0usize)
                         if source < arguments.len() { origin = aliases[arguments[source]] }

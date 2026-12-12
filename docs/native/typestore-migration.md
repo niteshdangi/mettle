@@ -71,11 +71,35 @@ so the migration is incremental, not a parallel rewrite.
   `generics/materialization.mt`, `types/nominal_types.mt`, and `interface_solving/interface_signatures.mt`,
   completed `TypeRegistry` linking for `Pointee.OptionalErased` and remaining tuple field types,
   and enabled general `weak <expr>` beyond places in `checking/calls.mt`.
+- Collapsed redundant closed-enum optional and payload families onto `CopyPayload` / `TypeStore`:
+  `Pointee` shrank from 14 to 6 variants (collapsing all 9 `Pointee.Optional*` variants into
+  `Pointee.Optional(CopyPayload)`), and `EffectPayload` shrank from 16 to 5 variants (collapsing
+  all 6 `EffectPayload.Optional*` and 7 duplicate value variants into `EffectPayload.Optional(CopyPayload)`
+  and `EffectPayload.Value(CopyPayload)`).
+- Wired `GenericType.Store(TypeId)` and `TypeStore` / `TypeId` support across `generics/`
+  (`generic_bodies.mt`, `specialization.mt`, `materialization.mt`, `obligations.mt`): generic
+  substitution, tuple/slice/optional/pointer materialization via `typed_annotations`, concrete
+  bound & auto-trait (`Send`/`Sync`/`Unpin`/`Freeze`) checks, and `hash_one$s$<id>` hash encoding.
+- Step 4 slice/text/place families: `DataType.StaticText`/`BorrowedText`/`NamedText(i)` became
+  `DataType.Text(SliceBacking)`; `StaticBytes`/`BorrowedBytes`/`BorrowedProducts(P)` became
+  `TrackedSlice(Byte, Static)`/`TrackedSlice(Byte, Anonymous)`/`TrackedSlice(Product(P), Anonymous)`;
+  `ArrayPlace`/`ReadArrayPlace` became `ArrayPlace(ScalarArray, PointerAccess)`; `FieldType.StaticText`/
+  `BorrowedText` became `FieldType.Text(SliceBacking)`. Arms that previously did not see the old byte
+  variants keep their behaviour through `DataType.is_static_bytes`/`is_borrowed_products`/`is_plain_view`
+  (IR verifier, coercions, ownership). IR serialization tags are unchanged.
+- Step 5: generic `[T]` arguments bind `TypeIdentity.Slice(element)` instead of always `[u8]`
+  (`generics/materialization.mt`, `types/type_resolution.mt` for empty/outer bindings; arguments under
+  local application bindings still bind the byte view). `SliceElement.from_pointee` returns `none` for
+  arrays instead of panicking.
 - 3-stage fixed-point bootstrap (`tools/native/verify.sh`, `b == c`), all 6 focused machine
   owner tests, general `weak <expr>`, and `verify_store_datatype_and_ext_roundtrip` pass.
-- Still open: migrating the closed `DataType`/`ValueType`/`TypeIdentity` families onto
-  `DataType.Store(TypeId)` one family at a time (Step 4) and retiring per-type generic
-  materialization helpers onto TypeId-based generic checking (Step 5).
+- Still open (Step 4): the scalar/product/enum place family (`ScalarPlace`, `ProductPlace`,
+  `Read*Place`), `ReadOptionalCell`/`RawOptionalCell`, `FieldType.StaticBytes`/`Region*`, and the
+  frontend `ValueType` text/bytes variants, then moving what remains onto `DataType.Store(TypeId)`.
+- Still open (Step 5): `ptr<[T]>` generic arguments still bind `ptr<u8>`; slice arguments under local
+  application bindings still bind `[u8]`; remaining per-type materialization helpers in `generics/`
+  should become TypeId-based checking ported from bootstrap/semantics/generics.cpp and
+  bootstrap/instances/specialize.cpp.
 
 Focused fixtures live in `tests/source/run/machine`. Start with `native-heap-owner`,
 `native-heap-mut-scalar` and `native-heap-erased-owner-drop`. The latter checks size,

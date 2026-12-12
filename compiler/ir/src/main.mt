@@ -1,7 +1,7 @@
 import alloc.hash_map.Set
 import alloc.vec.List
 import mettle_foundation.Span
-import mettle_types.{ AssemblyOptions, AssemblyPiece, AssemblyRegister, CallableSignature, CSymbol, DataType,
+import mettle_types.{ AssemblyOptions, AssemblyPiece, AssemblyRegister, CallableSignature, CSymbol, DataType, PointerAccess,
     CopyPayload, EnumId, EnumRepresentation, InlineHint, OutcomeType, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeIdentity }
 
 module verification;
@@ -62,9 +62,9 @@ extend ExtOp {
                     }
                 }
             },
-            DataType.BorrowedBytes => (6u8, Scalar.U8, 0usize, 0usize),
-            DataType.StaticBytes => (46u8, Scalar.U8, 0usize, 0usize),
-            DataType.BorrowedProducts(p) => (7u8, Scalar.Unit, p.module_index, p.index),
+            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => (6u8, Scalar.U8, 0usize, 0usize),
+            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => (46u8, Scalar.U8, 0usize, 0usize),
+            DataType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous) => (7u8, Scalar.Unit, p.module_index, p.index),
             DataType.TrackedSlice(SliceElement.Byte, _) => (6u8, Scalar.U8, 0usize, 0usize),
             DataType.TrackedSlice(SliceElement.Scalar(s), _) => (8u8, s, 0usize, 0usize),
             DataType.TrackedSlice(SliceElement.Product(p), _) => (7u8, Scalar.Unit, p.module_index, p.index),
@@ -83,8 +83,8 @@ extend ExtOp {
             DataType.ScalarPlace(s) => (17u8, s, 0usize, 0usize),
             DataType.ByteSlicePointer(acc) => (if let mettle_types.PointerAccess.Mut = acc { 19u8 } else { 18u8 }, Scalar.U8, 0usize, 0usize),
             DataType.ReadEnumPlace(e) => (20u8, Scalar.Unit, e.module_index, e.index),
-            DataType.BorrowedText | DataType.NamedText(_) => (21u8, Scalar.U8, 0usize, 0usize),
-            DataType.StaticText => (47u8, Scalar.U8, 0usize, 0usize),
+            DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) => (21u8, Scalar.U8, 0usize, 0usize),
+            DataType.Text(SliceBacking.Static) => (47u8, Scalar.U8, 0usize, 0usize),
             DataType.ReadByteProduct(p) => (22u8, Scalar.Unit, p.module_index, p.index),
             DataType.MutableBytes(_) => (23u8, Scalar.U8, 0usize, 0usize),
             DataType.Optional(CopyPayload.Scalar(s)) => (25u8, s, 0usize, 0usize),
@@ -106,8 +106,8 @@ extend ExtOp {
             DataType.Callable(c) => (31u8, Scalar.Unit, 0usize, c),
             DataType.ReadOptionalCell(p) => (32u8, Scalar.Unit, p.module_index, p.index),
             DataType.Array(a) => (38u8, a.element, a.count, 0usize),
-            DataType.ArrayPlace(a) => (39u8, a.element, a.count, 0usize),
-            DataType.ReadArrayPlace(a) => (40u8, a.element, a.count, 0usize),
+            DataType.ArrayPlace(a, PointerAccess.Mut) => (39u8, a.element, a.count, 0usize),
+            DataType.ArrayPlace(a, PointerAccess.Read) => (40u8, a.element, a.count, 0usize),
             DataType.AtomicOrdering => (41u8, Scalar.I32, 0usize, 0usize),
             DataType.ReadAtomicPointer(s) => (42u8, s, 0usize, 0usize),
             DataType.RawBytePointer(none) => (43u8, Scalar.U8, 0usize, 0usize),
@@ -147,8 +147,8 @@ extend ExtOp {
             13u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Scalar(self.scalar))),
             14u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Product(ProductId(self.mod_idx, self.type_idx)))),
             15u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Enumeration(EnumId(self.mod_idx, self.type_idx)))),
-            6u8 => DataType.BorrowedBytes,
-            7u8 => DataType.BorrowedProducts(ProductId(self.mod_idx, self.type_idx)),
+            6u8 => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
+            7u8 => DataType.TrackedSlice(SliceElement.Product(ProductId(self.mod_idx, self.type_idx)), SliceBacking.Anonymous),
             8u8 => DataType.TrackedSlice(SliceElement.Scalar(self.scalar), SliceBacking.Anonymous),
             9u8 => DataType.TrackedSlice(SliceElement.Enumeration(EnumId(self.mod_idx, self.type_idx)), SliceBacking.Anonymous),
             10u8 => DataType.ReadProductPlace(ProductId(self.mod_idx, self.type_idx)),
@@ -159,7 +159,7 @@ extend ExtOp {
             18u8 => DataType.ByteSlicePointer(mettle_types.PointerAccess.Read),
             19u8 => DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut),
             20u8 => DataType.ReadEnumPlace(EnumId(self.mod_idx, self.type_idx)),
-            21u8 => DataType.BorrowedText,
+            21u8 => DataType.Text(SliceBacking.Anonymous),
             22u8 => DataType.ReadByteProduct(ProductId(self.mod_idx, self.type_idx)),
             23u8 => DataType.MutableBytes(SliceBacking.Anonymous),
             24u8 => DataType.TrackedSlice(SliceElement.Text, SliceBacking.Anonymous),
@@ -179,15 +179,15 @@ extend ExtOp {
             63u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.ReadEnumeration(EnumId(self.mod_idx, self.type_idx))), SliceBacking.Anonymous),
             37u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Text), SliceBacking.Anonymous),
             38u8 => DataType.Array(ScalarArray(self.scalar, self.mod_idx)),
-            39u8 => DataType.ArrayPlace(ScalarArray(self.scalar, self.mod_idx)),
-            40u8 => DataType.ReadArrayPlace(ScalarArray(self.scalar, self.mod_idx)),
+            39u8 => DataType.ArrayPlace(ScalarArray(self.scalar, self.mod_idx), PointerAccess.Mut),
+            40u8 => DataType.ArrayPlace(ScalarArray(self.scalar, self.mod_idx), PointerAccess.Read),
             41u8 => DataType.AtomicOrdering,
             42u8 => DataType.ReadAtomicPointer(self.scalar),
             43u8 => DataType.RawBytePointer(none),
             44u8 => DataType.RawBytePointer(present(ProductId(self.mod_idx, self.type_idx))),
             45u8 => DataType.ExclusiveByteDescriptor(ProductId(self.mod_idx, self.type_idx), SliceBacking.Anonymous),
-            46u8 => DataType.StaticBytes,
-            47u8 => DataType.StaticText,
+            46u8 => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
+            47u8 => DataType.Text(SliceBacking.Static),
             48u8 => DataType.Optional(CopyPayload.Callable(self.type_idx)),
             49u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Callable(self.type_idx)), SliceBacking.Anonymous),
             66u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Array(ScalarArray(self.scalar, self.type_idx)))),
@@ -195,13 +195,13 @@ extend ExtOp {
             77u8 => DataType.Erased(self.type_idx),
             78u8 => DataType.Optional(CopyPayload.Erased(self.type_idx)),
             79u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Erased(self.type_idx)), SliceBacking.Anonymous),
-            80u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.OptionalErased(self.type_idx))),
-            81u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.OptionalErased(self.type_idx))),
+            80u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Optional(CopyPayload.Erased(self.type_idx)))),
+            81u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Optional(CopyPayload.Erased(self.type_idx)))),
             82u8 => DataType.Store(mettle_types.TypeId(self.type_idx as u32)),
             83u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Store(mettle_types.TypeId(self.type_idx as u32)))),
             84u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Store(mettle_types.TypeId(self.type_idx as u32)))),
-            85u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.OptionalStore(mettle_types.TypeId(self.type_idx as u32)))),
-            86u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.OptionalStore(mettle_types.TypeId(self.type_idx as u32)))),
+            85u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Optional(CopyPayload.Store(mettle_types.TypeId(self.type_idx as u32))))),
+            86u8 => DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Optional(CopyPayload.Store(mettle_types.TypeId(self.type_idx as u32))))),
             87u8 => DataType.Optional(CopyPayload.Store(mettle_types.TypeId(self.type_idx as u32))),
             88u8 => DataType.TrackedSlice(SliceElement.Store(mettle_types.TypeId(self.type_idx as u32)), SliceBacking.Anonymous),
             89u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Store(mettle_types.TypeId(self.type_idx as u32))), SliceBacking.Anonymous),
@@ -334,7 +334,7 @@ pub type Product { pub fields: List<DataType>; pub span: Span; pub byte_tail: bo
 
 extend Product {
     internal fn regional_text(index: usize): bool {
-        self.region_field.is_present() && self.fields[index].is(DataType.BorrowedText)
+        self.region_field.is_present() && self.fields[index].is(DataType.Text(SliceBacking.Anonymous))
     }
 
     internal fn regional_slice(index: usize): SliceElement? {

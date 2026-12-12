@@ -796,7 +796,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                                 success(DataType.Scalar(scalar)) => present(GenericType.Scalar(scalar)),
                                 success(DataType.Pointer(pointer)) => present(GenericType.Pointer(pointer)),
                                 success(DataType.ByteSlicePointer(access)) => present(GenericType.ByteSlicePointer(access)),
-                                success(DataType.StaticText) => present(GenericType.StaticText),
+                                success(DataType.Text(SliceBacking.Static)) => present(GenericType.StaticText),
                                 _ => present(GenericType.Scalar(Scalar.Unit))
                             }
                         }
@@ -888,7 +888,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                         else if writable { DataType.ScalarPlace(scalar) }
                         else { DataType.ReadScalarPlace(scalar) }
                     },
-                    InherentOwner.Text => DataType.BorrowedText
+                    InherentOwner.Text => DataType.Text(SliceBacking.Anonymous)
                 }
                 parameters.push(receiver_type)
             }
@@ -948,7 +948,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 }
                 if !foreign && annotation.kind.is(NodeKind.TypeArray) && (access == b"read" || access == b"mut") {
                     let array = try scalar_array_annotation(bytes, parsed, annotation)
-                    parameters.push(if access == b"read" { DataType.ReadArrayPlace(array) } else { DataType.ArrayPlace(array) })
+                    parameters.push(if access == b"read" { DataType.ArrayPlace(array, PointerAccess.Read) } else { DataType.ArrayPlace(array, PointerAccess.Mut) })
                     continue
                 }
                 if let present(binder_id) = header.region_binder, access == b"read" || access == b"" {
@@ -979,7 +979,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                             let source = parameters.len()
                             if region_source.is_none() { region_source = present(source) }
                             if text {
-                                parameters.push(DataType.NamedText(source))
+                                parameters.push(DataType.Text(SliceBacking.Parameter(source)))
                                 continue
                             }
                             if byte_slice_annotation(bytes, parsed, view) {
@@ -1021,7 +1021,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                         } else { resolved }
                     } else { none }
                     if access == b"read", let present(NominalType.Text) = nominal {
-                        parameters.push(DataType.BorrowedText)
+                        parameters.push(DataType.Text(SliceBacking.Anonymous))
                         continue
                     }
                     if let present(NominalType.Product(id)) = nominal, has_byte_tail(layouts[id.module_index][id.index]) {
@@ -1065,7 +1065,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                     access == b"mut"
                 } else { false }
                 if borrowed_slice {
-                    if !mutable && byte_slice_annotation(bytes, parsed, annotation) { parameters.push(DataType.BorrowedBytes) }
+                    if !mutable && byte_slice_annotation(bytes, parsed, annotation) { parameters.push(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
                     else if !mutable {
                         let element = node(parsed, child(parsed, annotation, 0u32))
                         let resolved_elem = try signature_type(sources, declarations, layouts, module_mounts,
@@ -1122,10 +1122,10 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 let present(payload) = try receiver_borrow_payload(bytes, parsed, annotation) {
                 let inner = node(parsed, payload)
                 if byte_slice_annotation(bytes, parsed, inner) {
-                    present(DataType.BorrowedBytes)
+                    present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))
                 } else if inner.kind.is(NodeKind.TypeName),
                     let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, inner) {
-                    present(DataType.BorrowedText)
+                    present(DataType.Text(SliceBacking.Anonymous))
                 } else if inner.kind.is(NodeKind.TypeSlice) && inner.children.end - inner.children.begin == 1u32 {
                     let elem = node(parsed, child(parsed, inner, 0u32))
                     if let success(resolved) = capture signature_type(sources, declarations, layouts, module_mounts,
@@ -1173,7 +1173,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                         }
                         present(DataType.ReadProductPlace(id))
                     } else if byte_slice_annotation(bytes, parsed, inner) {
-                        present(DataType.BorrowedBytes)
+                        present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))
                     } else if inner.kind.is(NodeKind.TypeSlice) && inner.children.end - inner.children.begin == 1u32 {
                         let elem = node(parsed, child(parsed, inner, 0u32))
                         if let success(resolved) = capture signature_type(sources, declarations, layouts, module_mounts,
@@ -1185,7 +1185,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                         present(DataType.ByteSlicePointer(PointerAccess.Read))
                     } else if inner.kind.is(NodeKind.TypeName),
                         let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, inner) {
-                        present(DataType.BorrowedText)
+                        present(DataType.Text(SliceBacking.Anonymous))
                     } else if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, inner) {
                         present(if has_byte_tail(layouts[id.module_index][id.index]) { DataType.ReadByteProduct(id) } else { DataType.ReadProductPlace(id) })
                     } else {
@@ -1208,7 +1208,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                         } else { throw unsupported(pointee.span) }
                     } else if view.kind.is(NodeKind.TypeName),
                         let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, view) {
-                        present(DataType.NamedText(source))
+                        present(DataType.Text(SliceBacking.Parameter(source)))
                     } else if view.kind.is(NodeKind.TypeName),
                         let present(NominalType.Alias(id)) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, view),
                         let AliasState.ResolvedBorrow(access, pt) = declarations[id.module_index].aliases[id.index].state {
@@ -1244,7 +1244,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 let descriptor = try region_product_type(sources, declarations, layouts, module_mounts, libraries,
                     module_index, annotation, none, none, false, true)
                 if let present(DataType.RegionProduct(_, SliceBacking.Parameter(_))) = descriptor {
-                    parameters[0usize] = DataType.NamedText(0usize)
+                    parameters[0usize] = DataType.Text(SliceBacking.Parameter(0usize))
                 }
                 descriptor
             } else if !foreign, let present(method) = header.method_receiver,
@@ -1278,7 +1278,7 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                 let effect = node(parsed, id)
                 let resolved = try signature_type(sources, declarations, layouts, module_mounts, libraries, module_index,
                     effect, true, true, false, true)
-                if !resolved.is_effect_payload() || resolved.is(DataType.BorrowedBytes) {
+                if !resolved.is_effect_payload() || resolved.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) {
                     throw unsupported(effect.span)
                 }
                 present(resolved)
@@ -1295,13 +1295,13 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                     DataType.Enumeration(e) => !declarations[e.module_index].enumerations[e.index].copyable,
                     DataType.Outcome(o) => {
                         let ok_own = match o.ok {
-                            EffectPayload.Product(p) => !declarations[p.module_index].products[p.index].copyable,
-                            EffectPayload.Enumeration(e) => !declarations[e.module_index].enumerations[e.index].copyable,
+                            EffectPayload.Value(mettle_types.CopyPayload.Product(p)) => !declarations[p.module_index].products[p.index].copyable,
+                            EffectPayload.Value(mettle_types.CopyPayload.Enumeration(e)) => !declarations[e.module_index].enumerations[e.index].copyable,
                             _ => false
                         }
                         let err_own = match o.err {
-                            EffectPayload.Product(p) => !declarations[p.module_index].products[p.index].copyable,
-                            EffectPayload.Enumeration(e) => !declarations[e.module_index].enumerations[e.index].copyable,
+                            EffectPayload.Value(mettle_types.CopyPayload.Product(p)) => !declarations[p.module_index].products[p.index].copyable,
+                            EffectPayload.Value(mettle_types.CopyPayload.Enumeration(e)) => !declarations[e.module_index].enumerations[e.index].copyable,
                             _ => false
                         }
                         ok_own || err_own

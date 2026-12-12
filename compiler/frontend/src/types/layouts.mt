@@ -2,7 +2,7 @@ import alloc.hash_map.{ Map, Set }
 import alloc.vec.{ List, with_capacity }
 import mettle_foundation.Span
 import mettle_syntax.{ NodeKind, Parsed, SyntaxNode }
-import mettle_types.{ DataType, EnumId, EffectPayload, FieldType, ObjectLayout, Pointee, PointerAccess, ProductId, ProductLayout, Scalar, SliceElement }
+import mettle_types.{ DataType, EffectPayload, EnumId, FieldType, ObjectLayout, Pointee, PointerAccess, ProductId, ProductLayout, Scalar, SliceBacking, SliceElement }
 import mettle_types.TypeStore
 import super.super.{ CheckError, CheckPhase, Declarations, Enumeration, NominalType, ProductApplication, ProductField, ProductHeader, ProductState, SourceModule, annotation_nominal, child, check_template_field, field_layout, has_byte_tail, name, node, nominal_bound, product_field_type, product_member, product_pointee, source_file, sourced_borrow, thin_pointee, unsupported }
 import super.super.interface_solving.interfaces
@@ -175,8 +175,8 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                     DataType.Optional(payload) => FieldType.Optional(payload),
                     DataType.Array(array) => FieldType.Array(array),
                     DataType.Outcome(outcome) => FieldType.Outcome(outcome),
-                    DataType.StaticText => FieldType.StaticText,
-                    DataType.StaticBytes => FieldType.StaticBytes,
+                    DataType.Text(SliceBacking.Static) => FieldType.Text(SliceBacking.Static),
+                    DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => FieldType.StaticBytes,
                     DataType.Callable(id) => FieldType.Callable(id),
                     DataType.Store(id) => {
                         if item.copyable && !store.is_copy(id) {
@@ -263,9 +263,9 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                         item.copyable && !layouts[target.module_index][target.index].value_eligible { throw unsupported(annotation.span) }
                     DataType.Optional(payload)
                 },
-                FieldType.StaticText => DataType.StaticText,
-                FieldType.BorrowedText => DataType.BorrowedText,
-                FieldType.StaticBytes => DataType.StaticBytes,
+                FieldType.Text(SliceBacking.Static) => DataType.Text(SliceBacking.Static),
+                FieldType.Text(SliceBacking.Anonymous) => DataType.Text(SliceBacking.Anonymous),
+                FieldType.StaticBytes => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
                 FieldType.ThinPointer(access, pointee) => DataType.Pointer(mettle_types.ThinPointer(access, pointee)),
                 FieldType.ByteSlicePointer(access) => DataType.ByteSlicePointer(access),
                 FieldType.ErasedPointer(_, shape) => DataType.Erased(shape),
@@ -402,7 +402,7 @@ fn prune_product_storage(mut states: List<List<ProductState>>, mut declarations:
                     FieldType.Outcome(outcome) => {
                         for arm in [outcome.ok, outcome.err] {
                             match arm {
-                                EffectPayload.Product(target) => {
+                                EffectPayload.Value(mettle_types.CopyPayload.Product(target)) => {
                                     add_storage_dependency(mut users, StorageGate.Value(target),
                                         StorageUser.Product(id, true, read_needs_value), states, declarations)
                                     if !read_needs_value && state.read_eligible {
@@ -410,9 +410,9 @@ fn prune_product_storage(mut states: List<List<ProductState>>, mut declarations:
                                             StorageUser.Product(id, false, true), states, declarations)
                                     }
                                 },
-                                EffectPayload.OptionalProduct(target) =>
+                                EffectPayload.Optional(mettle_types.CopyPayload.Product(target)) =>
                                     add_storage_dependency(mut users, StorageGate.Value(target), both, states, declarations),
-                                EffectPayload.Enumeration(target) | EffectPayload.OptionalEnumeration(target) =>
+                                EffectPayload.Value(mettle_types.CopyPayload.Enumeration(target)) | EffectPayload.Optional(mettle_types.CopyPayload.Enumeration(target)) =>
                                     add_storage_dependency(mut users, StorageGate.Enumeration(target), both, states, declarations),
                                 _ => {}
                             }
@@ -494,7 +494,7 @@ internal fn layout_products(read sources: List<SourceModule>, mut declarations: 
                         FieldType.RegionMutProduct(_, 0usize) | FieldType.ErasedMutWrite(_, 0usize) => { exclusive = true },
                         FieldType.RegionReadProduct(_, 0usize) => {},
                         FieldType.RegionSlice(_, 0usize) | FieldType.RegionText(0usize) | FieldType.Product(_) | FieldType.Scalar(_) => {},
-                        FieldType.Enumeration(_) | FieldType.Array(_) | FieldType.StaticBytes | FieldType.StaticText | FieldType.BorrowedText | FieldType.Optional(_) | FieldType.Store(_) => {},
+                        FieldType.Enumeration(_) | FieldType.Array(_) | FieldType.StaticBytes | FieldType.Text(_) | FieldType.Optional(_) | FieldType.Store(_) => {},
                         _ => { regional = false; break }
                     }
                 }
@@ -724,7 +724,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                     var waiting = false
                     for arm in [outcome.ok, outcome.err] {
                         match arm {
-                            EffectPayload.Product(target) | EffectPayload.OptionalProduct(target) => {
+                            EffectPayload.Value(mettle_types.CopyPayload.Product(target)) | EffectPayload.Optional(mettle_types.CopyPayload.Product(target)) => {
                                 let target_state = read states[target.module_index][target.index]
                                 if has_byte_tail(target_state) { throw unsupported(span) }
                                 if target_state.layout.is_none() {
@@ -738,12 +738,12 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                                             declarations[id.module_index].products[id.index].declaration).span
                                         throw CheckError(CheckPhase.Type, decl_span, "Copy product field is not Copy")
                                     }
-                                    if let EffectPayload.OptionalProduct(_) = arm, !target_state.value_eligible {
+                                    if let EffectPayload.Optional(_) = arm, !target_state.value_eligible {
                                         throw unsupported(span)
                                     }
                                 }
                             },
-                            EffectPayload.Enumeration(target) | EffectPayload.OptionalEnumeration(target) => {
+                            EffectPayload.Value(mettle_types.CopyPayload.Enumeration(target)) | EffectPayload.Optional(mettle_types.CopyPayload.Enumeration(target)) => {
                                 let enumeration = read declarations[target.module_index].enumerations[target.index]
                                 if declarations[id.module_index].products[id.index].copyable && !enumeration.copyable {
                                     let decl_span = node(source_file(sources, id.module_index).syntax,
@@ -781,7 +781,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                         FieldType.Scalar(scalar) => !scalar.is(Scalar.Never),
                         FieldType.Enumeration(target) => declarations[target.module_index].enumerations[target.index].value_eligible &&
                             !declarations[id.module_index].products[id.index].destructor.is_present(),
-                        FieldType.StaticBytes | FieldType.StaticText | FieldType.BorrowedText | FieldType.Optional(_) | FieldType.Callable(_) | FieldType.ByteSlicePointer(_) | FieldType.Array(_) | FieldType.Store(_) => true,
+                        FieldType.StaticBytes | FieldType.Text(_) | FieldType.Optional(_) | FieldType.Callable(_) | FieldType.ByteSlicePointer(_) | FieldType.Array(_) | FieldType.Store(_) => true,
                         FieldType.ThinPointer(_, _) | FieldType.ErasedPointer(_, _) => true,
                         FieldType.Outcome(outcome) =>
                             effect_payload_value_eligible(outcome.ok, states, declarations) &&

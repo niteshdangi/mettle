@@ -4,7 +4,7 @@ import core.iter.Iterator;
 import core.text.Text;
 import mettle_foundation.Phase;
 import mettle_syntax.{ NodeId, NodeKind };
-import mettle_types.{ CallableSignature, DataType, EnumId, InlineHint, ProductId, Scalar, SliceBacking };
+import mettle_types.{ CallableSignature, DataType, EnumId, InlineHint, ProductId, Scalar, SliceBacking, SliceElement };
 import mettle_types.TypeIdentity;
 import mettle_types.store.records.TypeId;
 import super.source_items.module_declaration;
@@ -441,12 +441,12 @@ internal fn resolve_defaults(read sources: List<SourceModule>, mut declarations:
                     let data_type = function.parameters[position + recv_offset]
                     let required = parameter.children.end - parameter.children.begin != parameter_annotation(parsed, parameter) + 2u32
                     let supported = match data_type {
-                        DataType.BorrowedText | DataType.BorrowedBytes | DataType.StaticText | DataType.StaticBytes => true,
+                        DataType.Text(SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.Text(SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => true,
                         DataType.ReadProductPlace(_) | DataType.Optional(_) | DataType.Product(_) | DataType.Enumeration(_) => true,
                         DataType.Scalar(_) => parameter.operation.is_none(),
                         DataType.ProductPlace(_) | DataType.Pointer(_) | DataType.ReadScalarPlace(_) => required,
                         DataType.ScalarPlace(_) | DataType.Array(_) | DataType.ByteSlicePointer(_) => required,
-                        DataType.BorrowedProducts(_) | DataType.ReadByteProduct(_) => required,
+                        DataType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous) | DataType.ReadByteProduct(_) => required,
                         DataType.TrackedSlice(_, SliceBacking.Parameter(_)) => required,
                         _ => required
                     }
@@ -484,8 +484,8 @@ internal fn resolve_defaults(read sources: List<SourceModule>, mut declarations:
                     }
                     let data_type = function.parameters[position + recv_offset]
                     let result = match data_type {
-                        DataType.BorrowedText => DataType.StaticText,
-                        DataType.BorrowedBytes => DataType.StaticBytes,
+                        DataType.Text(SliceBacking.Anonymous) => DataType.Text(SliceBacking.Static),
+                        DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
                         DataType.ReadProductPlace(id) => DataType.Product(id),
                         _ => data_type
                     }

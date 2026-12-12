@@ -240,12 +240,12 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
         if header.name.as_slice() == b"MaybeUninit" && !application.arguments.is_empty() {
             let copyable = match application.arguments[0usize] {
                 TypeIdentity.Named(Pointee.Scalar(_)) | TypeIdentity.Pointer(_, _) => true,
-                TypeIdentity.Named(Pointee.Product(product) | Pointee.OptionalProduct(product)) | TypeIdentity.Optional(Pointee.Product(product)) => {
+                TypeIdentity.Named(Pointee.Product(product) | Pointee.Optional(mettle_types.CopyPayload.Product(product))) | TypeIdentity.Optional(Pointee.Product(product)) => {
                     let base = declarations[product.module_index].products.len()
                     if product.index < base { declarations[product.module_index].products[product.index].copyable }
                     else { applications.pending[product.module_index][product.index - base].copyable }
                 },
-                TypeIdentity.Named(Pointee.Enumeration(enumeration) | Pointee.OptionalEnumeration(enumeration)) | TypeIdentity.Optional(Pointee.Enumeration(enumeration)) => {
+                TypeIdentity.Named(Pointee.Enumeration(enumeration) | Pointee.Optional(mettle_types.CopyPayload.Enumeration(enumeration))) | TypeIdentity.Optional(Pointee.Enumeration(enumeration)) => {
                     let base = declarations[enumeration.module_index].enumerations.len()
                     if enumeration.index < base { declarations[enumeration.module_index].enumerations[enumeration.index].copyable }
                     else { applications.enum_pending[enumeration.module_index][enumeration.index - base].copyable }

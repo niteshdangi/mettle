@@ -4,7 +4,7 @@ import mettle_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile }
 import mettle_frontend as frontend
 import mettle_ir.{ Comparison, Edge, ExtOp, Operation, StaticId, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
-import mettle_types.{ CopyPayload, DataType, EnumId, Pointee, ProductId, Scalar }
+import mettle_types.{ CopyPayload, DataType, EnumId, Pointee, ProductId, Scalar, SliceBacking, SliceElement }
 import super.{ Builder, LocalValue, LoweringError, Value, Work, child, owns_value, value_type }
 import super.places.storage_place
 import super.patterns.{ collect_pattern_bindings, dispatch_pattern, field_data_type, lower_nested_pattern,
@@ -48,7 +48,7 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
                 let present(CopyPayload.Product(_)) = sf.optional { true } else { false }
             (if mut_cell { DataType.ProductPlace(payload) } else { DataType.ReadProductPlace(payload) }, none)
         },
-        DataType.ByteSlicePointer(_) => (DataType.BorrowedBytes, none),
+        DataType.ByteSlicePointer(_) => (DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), none),
         _ => throw LoweringError.Inconsistent(item.span)
     }
     let arm_total = (item.children.end - item.children.begin - 1u32) as usize
@@ -105,7 +105,7 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
                 let null_ptr = try builder.pop_value(item.span)
                 builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, item.span)
                 let is_non_null = try builder.pop_value(item.span)
-                builder.emit_value(Operation.RawToByteSlice(input.slot), DataType.BorrowedBytes, item.span)
+                builder.emit_value(Operation.RawToByteSlice(input.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), item.span)
                 let view_v = try builder.pop_value(item.span)
                 let base_e = builder.edge(pos_blk)
                 var full = alloc.vec.from_array([view_v.slot])
@@ -520,7 +520,7 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
             let null_ptr = try builder.pop_value(item.span)
             builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, item.span)
             let is_non_null = try builder.pop_value(item.span)
-            builder.emit_value(Operation.RawToByteSlice(input.slot), DataType.BorrowedBytes, item.span)
+            builder.emit_value(Operation.RawToByteSlice(input.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), item.span)
             let view_v = try builder.pop_value(item.span)
             let sblk = success_blk.or_panic()
             let base_e = builder.edge(sblk)
@@ -960,9 +960,9 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
     }
     let is_scalar_or_seq = if let present(input) = input {
         match input.value_type {
-            DataType.Scalar(_) | DataType.Array(_) | DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) => true,
-            DataType.StaticBytes | DataType.BorrowedBytes | DataType.MutableBytes(_) => true,
-            DataType.TrackedSlice(_, _) | DataType.BorrowedProducts(_) => true,
+            DataType.Scalar(_) | DataType.Array(_) | DataType.ArrayPlace(_, _) => true,
+            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.MutableBytes(_) => true,
+            DataType.TrackedSlice(_, _) => true,
             _ => false
         }
     } else { false }

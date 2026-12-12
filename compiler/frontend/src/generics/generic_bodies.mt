@@ -3,7 +3,7 @@ import alloc.vec.{ List, with_capacity };
 import core.iter.Iterator;
 import mettle_foundation.{ Diagnostics, Span };
 import mettle_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode };
-import mettle_types.{ DataType, EffectPayload, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceElement, TypeIdentity };
+import mettle_types.{ DataType, EffectPayload, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeIdentity };
 import super.super.checking.patterns.{ collect_tuple_pattern, enum_type, optional_pattern };
 import super.super.interface_solving.interfaces;
 import super.super.interface_solving.interface_conformance.{ interface_application, require_interface_proof, require_text_interface_proof };
@@ -375,6 +375,7 @@ internal fn dependent_product_parts(value: GenericType): (ProductId, usize)? {
 }
 
 fn same_generic_type(lhs: GenericType, rhs: GenericType): bool {
+    if let GenericType.Store(left) = lhs, let GenericType.Store(right) = rhs { return left.same(right) }
     match (lhs, rhs) {
         (GenericType.ReadSliceParameter(a, r), GenericType.ReadSliceParameter(b, s)) => a == b && r == s,
         (GenericType.RefCell(a), GenericType.RefCell(b)) => a == b,
@@ -567,8 +568,8 @@ fn check_effect_target<region r>(read context: Context<region r>, read signature
             completes = false
             continue
         }
-        if let DataType.BorrowedBytes = param_dt, let GenericType.BorrowedBytes(_) = actual { continue }
-        if let DataType.BorrowedText = param_dt, let GenericType.BorrowedText(_) = actual { continue }
+        if let DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = param_dt, let GenericType.BorrowedBytes(_) = actual { continue }
+        if let DataType.Text(SliceBacking.Anonymous) = param_dt, let GenericType.BorrowedText(_) = actual { continue }
         if generic_read_product_matches(actual, parameter) { continue }
         try require_generic_type(actual, parameter, span)
     }
@@ -661,7 +662,7 @@ fn check_typed_plain_target<region r>(read context: Context<region r>, read sign
         DataType.Optional(payload) => GenericType.Optional(payload),
         DataType.Enumeration(id) => GenericType.Enumeration(id),
         DataType.Product(id) => GenericType.Product(id),
-        DataType.StaticText => GenericType.StaticText,
+        DataType.Text(SliceBacking.Static) => GenericType.StaticText,
         DataType.ReadProductPlace(id) => GenericType.ReadProduct(id),
         DataType.ReadByteProduct(id) => GenericType.ReadByteProduct(id),
         _ => { return none }
@@ -697,8 +698,8 @@ fn check_typed_plain_target<region r>(read context: Context<region r>, read sign
                 result = GenericType.BorrowedProduct(product, origin)
             } else if let GenericType.StaticText = actual {} else { throw unsupported(at) }
         }
-        if let DataType.BorrowedBytes = parameter, let GenericType.BorrowedBytes(_) = actual { continue }
-        if let DataType.BorrowedText = parameter, let GenericType.BorrowedText(_) = actual { continue }
+        if let DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = parameter, let GenericType.BorrowedBytes(_) = actual { continue }
+        if let DataType.Text(SliceBacking.Anonymous) = parameter, let GenericType.BorrowedText(_) = actual { continue }
         if generic_read_product_matches(actual, required) { continue }
         try require_generic_type(actual, required, at)
     }
@@ -1772,8 +1773,8 @@ fn check_generic_view_method<region r>(read context: Context<region r>, mut move
     match function.result {
         DataType.ReadProductPlace(product) => GenericType.BorrowedProduct(product, origin),
         DataType.ReadByteProduct(product) => GenericType.BorrowedProduct(product, origin),
-        DataType.BorrowedText => GenericType.BorrowedText(origin),
-        DataType.BorrowedBytes => GenericType.BorrowedBytes(origin),
+        DataType.Text(SliceBacking.Anonymous) => GenericType.BorrowedText(origin),
+        DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => GenericType.BorrowedBytes(origin),
         _ => { throw unsupported(member.span) }
     }
 }
@@ -1804,7 +1805,7 @@ fn check_concrete_plain_method<region r>(read context: Context<region r>, read s
     }
     let function = read context.declarations[target.module_index].functions[target.index]
     if function.parameters.is_empty() || function.result.is_receiver_borrow() || function.result_source.is_present() { return none }
-    if let DataType.BorrowedBytes | DataType.BorrowedText = function.result { return none }
+    if let DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.Text(SliceBacking.Anonymous) = function.result { return none }
     if function.error.is_present() { throw CheckError(CheckPhase.Effects, span, "throwing call requires try or capture") }
     let input = function.parameters[0usize]
     let mutable = input.is(DataType.ProductPlace(owner))
@@ -1846,7 +1847,7 @@ fn check_concrete_plain_method<region r>(read context: Context<region r>, read s
         if let GenericType.Scalar(Scalar.Never) = actual { return present(actual) }
         if let GenericType.Bytes = required, let GenericType.BorrowedBytes(origin) = actual,
             !mutable || !moved.origins[origin].contains(exclusive_root) { continue }
-        if let DataType.BorrowedText = parameter, let GenericType.BorrowedText(origin) = actual,
+        if let DataType.Text(SliceBacking.Anonymous) = parameter, let GenericType.BorrowedText(origin) = actual,
             !mutable || !moved.origins[origin].contains(exclusive_root) { continue }
         if generic_read_product_matches(actual, required) {
             if mutable, let GenericType.BorrowedProduct(_, origin) = actual, moved.origins[origin].contains(exclusive_root) {
@@ -1883,8 +1884,8 @@ fn generic_optional_method<region r>(read context: Context<region r>, mut moved:
 fn concrete_generic_type_data(value: DataType): GenericType? {
     match value {
         DataType.Scalar(scalar) => present(GenericType.Scalar(scalar)),
-        DataType.BorrowedBytes | DataType.StaticBytes => present(GenericType.Bytes),
-        DataType.StaticText | DataType.BorrowedText | DataType.NamedText(_) => present(GenericType.StaticText),
+        DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => present(GenericType.Bytes),
+        DataType.Text(_) => present(GenericType.StaticText),
         DataType.Product(id) => present(GenericType.Product(id)),
         DataType.ProductPlace(id) => present(GenericType.MutProduct(id)),
         DataType.ReadProductPlace(id) => present(GenericType.ReadProduct(id)),
@@ -1894,7 +1895,7 @@ fn concrete_generic_type_data(value: DataType): GenericType? {
         DataType.Pointer(pt) => present(GenericType.Pointer(pt)),
         DataType.ByteSlicePointer(acc) => present(GenericType.ByteSlicePointer(acc)),
         DataType.TrackedSlice(se, _) => present(GenericType.ReadSlice(se)),
-        DataType.BorrowedProducts(id) => present(GenericType.ReadSlice(SliceElement.Product(id))),
+        DataType.Store(id) => present(GenericType.Store(id)),
         _ => none,
     }
 }
@@ -2857,17 +2858,16 @@ fn use_generic_binding(mut slots: List<bool>, slot: usize, value: GenericType, o
 
 internal fn generic_payload(payload: EffectPayload, span: Span): GenericType throws CheckError {
     match payload {
-        EffectPayload.Scalar(scalar) => GenericType.Scalar(scalar),
-        EffectPayload.Product(id) => GenericType.Product(id),
-        EffectPayload.Enumeration(id) => GenericType.Enumeration(id),
+        EffectPayload.Value(inner) => match inner {
+            mettle_types.CopyPayload.Scalar(scalar) => GenericType.Scalar(scalar),
+            mettle_types.CopyPayload.Product(id) => GenericType.Product(id),
+            mettle_types.CopyPayload.Enumeration(id) => GenericType.Enumeration(id),
+            mettle_types.CopyPayload.Store(id) => GenericType.Store(id),
+            _ => { throw unsupported(span) }
+        },
         EffectPayload.Pointer(pointer) => GenericType.Pointer(pointer),
         EffectPayload.BorrowedBytes => GenericType.Bytes,
-        EffectPayload.OptionalScalar(scalar) => GenericType.Optional(mettle_types.CopyPayload.Scalar(scalar)),
-        EffectPayload.OptionalProduct(id) => GenericType.Optional(mettle_types.CopyPayload.Product(id)),
-        EffectPayload.OptionalEnumeration(id) => GenericType.Optional(mettle_types.CopyPayload.Enumeration(id)),
-        EffectPayload.OptionalCallable(id) => GenericType.Optional(mettle_types.CopyPayload.Callable(id)),
-        EffectPayload.OptionalErased(shape) => GenericType.Optional(mettle_types.CopyPayload.Erased(shape)),
-        EffectPayload.OptionalStore(id) => GenericType.Optional(mettle_types.CopyPayload.Store(id)),
+        EffectPayload.Optional(payload) => GenericType.Optional(payload),
         _ => { throw unsupported(span) }
     }
 }
@@ -2879,7 +2879,7 @@ fn check_generic_capture<region r>(read context: Context<region r>, read signatu
     let value = try check_generic_block(context, signature, parameters, mut moved, block, false, none)
     let captured = moved.captures.pop().or_panic()
     let _ = merge_generic_slots(mut moved.slots, captured.slots)
-    let ok = if let GenericType.Scalar(Scalar.Never) = value { GenericPayload.Concrete(EffectPayload.Scalar(Scalar.Unit)) }
+    let ok = if let GenericType.Scalar(Scalar.Never) = value { GenericPayload.Concrete(EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.Unit))) }
         else { try generic_block_payload(value, block.span) }
     let err = try generic_block_payload(captured.error.or(GenericType.Scalar(Scalar.Unit)), block.span)
     GenericType.CapturedOutcome(ok, err)

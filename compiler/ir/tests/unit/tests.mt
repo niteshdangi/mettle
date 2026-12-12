@@ -1,7 +1,7 @@
 import alloc.hash_map.Set
 import alloc.vec.List
 import mettle_foundation.Span
-import mettle_types.{ AssemblyOperand, AssemblyOptions, AssemblyPiece, AssemblyRegister, CallableSignature, DataType, CopyPayload, EffectPayload, EnumId, EnumRepresentation, InlineHint, OutcomeType, Pointee, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeIdentity }
+import mettle_types.{ AssemblyOperand, AssemblyOptions, AssemblyPiece, AssemblyRegister, CallableSignature, CopyPayload, DataType, EffectPayload, EnumId, EnumRepresentation, InlineHint, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeIdentity }
 import super.{ Arithmetic, ArrayArgument, Assembly, Block, Edge, Enumeration, ExtOp, Function, FunctionId, Instruction, InvalidIr, InvokeTarget, Module, Operation, OwnedRoot, Product, Program, Shift, StaticArray, StaticId, StaticStorage, Terminator, VariantFields, Violation, product, verify }
 
 @test
@@ -275,7 +275,7 @@ fn reject_whole_value_of_array_bearing_product_with_borrowed_storage(): Unit {
     let outer = ProductId(0usize, 1usize)
     let scalar = DataType.Scalar(Scalar.I32)
     for load in [false, true] {
-        let fields = alloc.vec.from_array([DataType.Array(ScalarArray(Scalar.U8, 8usize)), DataType.BorrowedText])
+        let fields = alloc.vec.from_array([DataType.Array(ScalarArray(Scalar.U8, 8usize)), DataType.Text(SliceBacking.Anonymous)])
         let products = alloc.vec.from_array([
             present(Product(take fields, span, false, none, true, none)),
             present(Product(alloc.vec.from_array([DataType.Product(inner)]), span, false, none, true, none))
@@ -441,7 +441,7 @@ fn reject_forged_byte_tail_operations(): Unit {
                 instructions.push(Instruction(Operation.ByteFromRef(0usize), span))
                 instructions.push(Instruction(Operation.ByteTransmute(first, 1usize), span))
                 instructions.push(Instruction(Operation.ByteReborrow(if fault == 3u32 { second } else { first }, 2usize), span))
-                (DataType.BorrowedBytes, view, 3usize)
+                (DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), view, 3usize)
             }
         }
         let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(returned), span)])
@@ -484,10 +484,10 @@ fn reject_byte_tail_forwarded_from_another_receiver(): Unit {
             Function(alloc.vec.from_array([view, view]), view,
                 alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(3usize), span)]),
                 span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>()),
-            Function(alloc.vec.from_array([view, view]), DataType.BorrowedBytes,
+            Function(alloc.vec.from_array([view, view]), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
                 alloc.vec.from_array([Block(List<DataType>(), take project, Terminator.Return(1usize), span)]),
                 span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>()),
-            Function(alloc.vec.from_array([DataType.BorrowedBytes]), view,
+            Function(alloc.vec.from_array([DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)]), view,
                 alloc.vec.from_array([Block(List<DataType>(), take wrap, Terminator.Return(3usize), span)]),
                 span, InlineHint.Default, false, false, none, none, present(0usize), List<OwnedRoot>())
         ])
@@ -530,10 +530,10 @@ fn reject_static_promotion_of_borrowed_subslice(): Unit {
     ])
     let blocks = alloc.vec.from_array([
         Block(List<DataType>(), take instructions, Terminator.Jump(Edge(1usize, alloc.vec.from_array([2usize]))), span),
-        Block(alloc.vec.from_array([DataType.StaticBytes]), List<Instruction>(), Terminator.Return(0usize), span)
+        Block(alloc.vec.from_array([DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)]), List<Instruction>(), Terminator.Return(0usize), span)
     ])
     let functions = alloc.vec.from_array([
-        Function(alloc.vec.from_array([DataType.BorrowedBytes]), DataType.StaticBytes, take blocks,
+        Function(alloc.vec.from_array([DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)]), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static), take blocks,
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
     ])
     let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
@@ -550,8 +550,8 @@ fn reject_region_product_escape(): Unit {
     for (operand, backing) in [(0usize, SliceBacking.Parameter(0usize)),
         (1usize, SliceBacking.Parameter(0usize)), (0usize, SliceBacking.Static)] {
         let parameters = alloc.vec.from_array([
-            if let SliceBacking.Static = backing { DataType.BorrowedBytes } else { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Parameter(0usize)) },
-            DataType.BorrowedBytes
+            if let SliceBacking.Static = backing { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) } else { DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Parameter(0usize)) },
+            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)
         ])
         let ops = alloc.vec.from_array([
             Instruction(Operation.Parameter(0usize), span),
@@ -562,7 +562,7 @@ fn reject_region_product_escape(): Unit {
         let function = Function(take parameters, DataType.RegionProduct(id, backing), take blocks,
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
         let products = alloc.vec.from_array([
-            present(Product(alloc.vec.from_array([DataType.BorrowedBytes, DataType.BorrowedBytes]),
+            present(Product(alloc.vec.from_array([DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)]),
                 span, false, present(0usize), true, none))
         ])
         let module_ir = Module(alloc.vec.from_array([take function]), take products, List<Enumeration?>())
@@ -584,7 +584,7 @@ fn reject_reusing_consumed_scoped_descriptor(): Unit {
     let scalar = DataType.Scalar(Scalar.I32)
     let products = alloc.vec.from_array([
         present(Product(alloc.vec.from_array([scalar]), span, false, none, true, none)),
-        present(Product(alloc.vec.from_array([DataType.BorrowedProducts(field)]), span, false, present(0usize), true, none))
+        present(Product(alloc.vec.from_array([DataType.TrackedSlice(SliceElement.Product(field), SliceBacking.Anonymous)]), span, false, present(0usize), true, none))
     ])
     let source = SliceBacking.Parameter(0usize)
     let descriptor_type = DataType.RegionProduct(descriptor, source)
@@ -622,7 +622,7 @@ fn reject_forged_or_reused_fixed_byte_view(): Unit {
     let span = Span(1, 2, 3)
     let scalar = DataType.Scalar(Scalar.I32)
     for mode in [0u8, 1u8, 2u8] {
-        let callee = Function(alloc.vec.from_array([DataType.BorrowedBytes]), scalar,
+        let callee = Function(alloc.vec.from_array([DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)]), scalar,
             alloc.vec.from_array([Block(List<DataType>(), alloc.vec.from_array([
                 Instruction(Operation.Integer(Scalar.I32, 42u128), span)
             ]), Terminator.Return(0usize), span)]),
@@ -636,7 +636,7 @@ fn reject_forged_or_reused_fixed_byte_view(): Unit {
             Instruction(Operation.Call(target, alloc.vec.from_array([if mode == 1u8 { 1usize } else { 3usize }])), span),
             Instruction(Operation.Call(target, alloc.vec.from_array([3usize])), span)
         ])
-        let caller = Function(alloc.vec.from_array([DataType.ReadArrayPlace(ScalarArray(Scalar.U8, 2usize))]), scalar,
+        let caller = Function(alloc.vec.from_array([DataType.ArrayPlace(ScalarArray(Scalar.U8, 2usize), PointerAccess.Read)]), scalar,
             alloc.vec.from_array([Block(List<DataType>(), take code, Terminator.Return(5usize), span)]),
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
         let module_ir = Module(alloc.vec.from_array([take caller, take callee]), List<Product?>(), List<Enumeration?>())
@@ -664,7 +664,7 @@ fn reject_forged_exclusive_byte_range_and_reuse(): Unit {
                 Instruction(Operation.Integer(Scalar.I32, 42u128), span)
             ]), Terminator.Return(0usize), span)]),
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
-        let caller = Function(alloc.vec.from_array([if readonly { DataType.ReadArrayPlace(array) } else { DataType.ArrayPlace(array) }]),
+        let caller = Function(alloc.vec.from_array([if readonly { DataType.ArrayPlace(array, PointerAccess.Read) } else { DataType.ArrayPlace(array, PointerAccess.Mut) }]),
             scalar, alloc.vec.from_array([Block(List<DataType>(), alloc.vec.from_array([
                 Instruction(Operation.Parameter(0usize), span),
                 Instruction(Operation.ByteArrayView(7u32, 2usize, 0usize, true, none), if readonly { invalid } else { span }),
@@ -691,7 +691,7 @@ fn reject_forged_exclusive_byte_range_and_reuse(): Unit {
 fn reject_exclusive_byte_descriptor_with_wrong_nominal_type(): Unit {
     let span = Span(1, 2, 3)
     let wrong = Span(1, 4, 5)
-    let array = DataType.ArrayPlace(ScalarArray(Scalar.U8, 2usize))
+    let array = DataType.ArrayPlace(ScalarArray(Scalar.U8, 2usize), PointerAccess.Mut)
     let integer = DataType.Scalar(Scalar.I32)
     let first = ProductId(0usize, 0usize)
     let second = ProductId(0usize, 1usize)
@@ -758,14 +758,14 @@ fn reject_forged_mutable_receiver_result(): Unit {
 fn reject_forged_text_values(): Unit {
     let span = Span(1, 2, 3)
     for invalid_literal in [true, false] {
-        let parameters = if invalid_literal { List<DataType>() } else { alloc.vec.from_array([DataType.BorrowedText]) }
+        let parameters = if invalid_literal { List<DataType>() } else { alloc.vec.from_array([DataType.Text(SliceBacking.Anonymous)]) }
         let operand = if invalid_literal { Operation.StaticView(alloc.vec.from_array([255u8]), true) }
             else { Operation.Parameter(0usize) }
         let blocks = alloc.vec.from_array([
             Block(List<DataType>(), alloc.vec.from_array([Instruction(take operand, span)]), Terminator.Return(0usize), span)
         ])
         let functions = alloc.vec.from_array([
-            Function(take parameters, DataType.StaticText, take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+            Function(take parameters, DataType.Text(SliceBacking.Static), take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
         ])
         let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
         let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), mettle_types.TypeStore.new())) else {
@@ -788,11 +788,11 @@ fn reject_static_promotion_of_text_join(): Unit {
         Instruction(Operation.Parameter(1usize), span),
         Instruction(Operation.StaticView(List<u8>(), true), span)
     ]), Terminator.Branch(0usize, take yes, take no), span)
-    let borrowed = Block(alloc.vec.from_array([DataType.BorrowedText]), List<Instruction>(),
+    let borrowed = Block(alloc.vec.from_array([DataType.Text(SliceBacking.Anonymous)]), List<Instruction>(),
         Terminator.Jump(Edge(2usize, alloc.vec.from_array([0usize]))), span)
-    let join = Block(alloc.vec.from_array([DataType.BorrowedText]), List<Instruction>(), Terminator.Return(0usize), span)
+    let join = Block(alloc.vec.from_array([DataType.Text(SliceBacking.Anonymous)]), List<Instruction>(), Terminator.Return(0usize), span)
     let functions = alloc.vec.from_array([
-        Function(alloc.vec.from_array([DataType.Scalar(Scalar.Bool), DataType.BorrowedText]), DataType.StaticText,
+        Function(alloc.vec.from_array([DataType.Scalar(Scalar.Bool), DataType.Text(SliceBacking.Anonymous)]), DataType.Text(SliceBacking.Static),
             alloc.vec.from_array([take entry, take borrowed, take join]), span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
     ])
     let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
@@ -1147,7 +1147,7 @@ fn reject_forged_outcome_payloads(): Unit {
     let packet = ProductId(0usize, 0usize)
     let other = ProductId(0usize, 1usize)
     let scalar = DataType.Scalar(Scalar.I32)
-    let outcome = OutcomeType(EffectPayload.Product(packet), EffectPayload.Product(other))
+    let outcome = OutcomeType(EffectPayload.Value(CopyPayload.Product(packet)), EffectPayload.Value(CopyPayload.Product(other)))
     for wrong_constructor in [false, true] {
         let instructions = alloc.vec.from_array([
             Instruction(Operation.Construct(if wrong_constructor { other } else { packet }, List<usize>()), span),
@@ -1184,7 +1184,7 @@ fn owned_outcome_switch_initializes_only_the_selected_destination(): Unit {
     let id = ProductId(0usize, 0usize)
     let owner = DataType.Product(id)
     let scalar = DataType.Scalar(Scalar.I32)
-    let outcome = OutcomeType(EffectPayload.Product(id), EffectPayload.Scalar(Scalar.I32))
+    let outcome = OutcomeType(EffectPayload.Value(CopyPayload.Product(id)), EffectPayload.Value(CopyPayload.Scalar(Scalar.I32)))
     for mode in [0u8, 1u8, 2u8] {
         let destination = if mode == 1u8 { 1usize } else { 0usize }
         let blocks = alloc.vec.from_array([
@@ -1279,7 +1279,7 @@ fn reject_slice_index_with_wrong_nominal_element(): Unit {
     ])
     let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(2usize), span)])
     let functions = alloc.vec.from_array([
-        Function(alloc.vec.from_array([DataType.BorrowedProducts(element)]), other, take blocks,
+        Function(alloc.vec.from_array([DataType.TrackedSlice(SliceElement.Product(element), SliceBacking.Anonymous)]), other, take blocks,
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
     ])
     let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
@@ -1313,7 +1313,7 @@ fn reject_forged_array_call_arguments(): Unit {
         let caller = Function(alloc.vec.from_array([DataType.Product(supplied)]), scalar,
             alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(1usize), span)]),
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
-        let callee = Function(alloc.vec.from_array([DataType.BorrowedProducts(element)]), scalar,
+        let callee = Function(alloc.vec.from_array([DataType.TrackedSlice(SliceElement.Product(element), SliceBacking.Anonymous)]), scalar,
             alloc.vec.from_array([Block(List<DataType>(), alloc.vec.from_array([Instruction(Operation.Integer(Scalar.I32, 0u128), span)]),
                 Terminator.Return(0usize), span)]), span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
         let modules = alloc.vec.from_array([

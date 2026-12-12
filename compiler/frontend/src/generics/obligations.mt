@@ -3,7 +3,7 @@ import alloc.vec.{ List, with_capacity };
 import core.iter.Iterator;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode };
-import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar };
+import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement };
 import mettle_types.TypeIdentity;
 import super.super.interface_solving.interface_conformance.require_interface_proof;
 import super.super.interface_solving.interface_signatures.typed_interface_signature;
@@ -19,6 +19,7 @@ import super.generic_bodies.{ check_generic_value, generic_payload, generic_regi
     require_generic_type };
 import super.specialization.{ require_generic_bounds, static_argument };
 import super.super.checking.body_checking.expression;
+import super.super.checking.store_support.{ store_enum_id, store_product_id, store_scalar };
 
 internal fn require_product_argument_bounds<region r>(read context: Context<region r>, scope: usize,
     bounds: SyntaxNode, argument: LayoutValue, span: Span): Unit throws CheckError {
@@ -492,8 +493,8 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
         }
         let (required, scalar) = match inputs[position] {
             DataType.Scalar(scalar) => (GenericType.Scalar(scalar), present(scalar)),
-            DataType.BorrowedBytes => (GenericType.Bytes, none),
-            DataType.BorrowedText => (GenericType.StaticText, none),
+            DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => (GenericType.Bytes, none),
+            DataType.Text(SliceBacking.Anonymous) => (GenericType.StaticText, none),
             DataType.ReadProductPlace(id) => (GenericType.ReadProduct(id), none),
             DataType.ReadByteProduct(id) => (GenericType.ReadByteProduct(id), none),
             _ => { throw unsupported(span) }
@@ -583,10 +584,12 @@ fn requirement_positional_arguments(read obligation: InterfaceRequirement, targe
         if slot < all_arguments.len() {
             let arg_pt = match all_arguments[slot] {
                 GenericArgument.Named(pt) => pt,
+                GenericArgument.Store(id) => Pointee.Store(id),
                 GenericArgument.Optional(pt) => match pt {
-                    Pointee.Scalar(s) => Pointee.OptionalScalar(s),
-                    Pointee.Product(p) => Pointee.OptionalProduct(p),
-                    Pointee.Enumeration(e) => Pointee.OptionalEnumeration(e),
+                    Pointee.Scalar(s) => Pointee.Optional(mettle_types.CopyPayload.Scalar(s)),
+                    Pointee.Product(p) => Pointee.Optional(mettle_types.CopyPayload.Product(p)),
+                    Pointee.Enumeration(e) => Pointee.Optional(mettle_types.CopyPayload.Enumeration(e)),
+                    Pointee.Store(tid) => Pointee.Optional(mettle_types.CopyPayload.Store(tid)),
                     other => other
                 },
                 _ => { return none }
@@ -617,6 +620,7 @@ internal fn require_concrete_bounds<region r>(read context: Context<region r>, r
     let unsized = match actual {
         GenericArgument.Erased(_) | GenericArgument.Text | GenericArgument.Slice(_) => true,
         GenericArgument.Named(Pointee.Product(id)) => has_byte_tail(context.layouts[id.module_index][id.index]),
+        GenericArgument.Store(id) => mettle_types.store.layout.object_layout(context.types.store, id).is_none(),
         _ => false
     }
     if bounds.thin && unsized {
@@ -647,6 +651,12 @@ internal fn require_concrete_bounds<region r>(read context: Context<region r>, r
         GenericArgument.Named(Pointee.Product(product)) => interfaces.Target.Product(product),
         GenericArgument.Named(Pointee.Scalar(scalar)) => interfaces.Target.Scalar(scalar),
         GenericArgument.Named(Pointee.Enumeration(id)) => interfaces.Target.Enumeration(id),
+        GenericArgument.Store(id) => {
+            if let present(product) = store_product_id(context, id) { interfaces.Target.Product(product) }
+            else if let present(en) = store_enum_id(context, id) { interfaces.Target.Enumeration(en) }
+            else if let present(sc) = store_scalar(id) { interfaces.Target.Scalar(sc) }
+            else { throw unsupported(span) }
+        },
         GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => {
             if bounds.unsized { return }
             throw unsupported(span)
@@ -695,8 +705,13 @@ fn thread_denied_identity<region r>(read context: Context<region r>, argument: T
         TypeIdentity.Named(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
         TypeIdentity.Slice(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
         TypeIdentity.Optional(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
-        TypeIdentity.Named(Pointee.OptionalProduct(id)) => thread_denied_product(context, id, is_shared),
-        TypeIdentity.Named(Pointee.OptionalReadProduct(id)) => thread_denied_product(context, id, true),
+        TypeIdentity.Named(Pointee.Optional(mettle_types.CopyPayload.Product(id))) => thread_denied_product(context, id, is_shared),
+        TypeIdentity.Named(Pointee.Optional(mettle_types.CopyPayload.ReadProduct(id))) => thread_denied_product(context, id, true),
+        TypeIdentity.Store(id) => {
+            if context.types.store.is_pointer(id) { return true }
+            if let present(product) = store_product_id(context, id) { return thread_denied_product(context, product, is_shared) }
+            false
+        },
         _ => false
     }
 }
@@ -808,10 +823,15 @@ internal fn thread_denied<region r>(read context: Context<region r>, actual: Gen
     match actual {
         GenericArgument.Pointer(_, _) => true,
         GenericArgument.Named(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
-        GenericArgument.Named(Pointee.OptionalProduct(id)) => thread_denied_product(context, id, is_shared),
+        GenericArgument.Named(Pointee.Optional(mettle_types.CopyPayload.Product(id))) => thread_denied_product(context, id, is_shared),
         GenericArgument.Slice(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
         GenericArgument.Optional(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
-        GenericArgument.Named(Pointee.OptionalReadProduct(id)) => thread_denied_product(context, id, true),
+        GenericArgument.Named(Pointee.Optional(mettle_types.CopyPayload.ReadProduct(id))) => thread_denied_product(context, id, true),
+        GenericArgument.Store(id) => {
+            if context.types.store.is_pointer(id) { return true }
+            if let present(product) = store_product_id(context, id) { return thread_denied_product(context, product, is_shared) }
+            false
+        },
         _ => false
     }
 }
@@ -894,9 +914,10 @@ internal fn unpin_denied_product<region r>(read context: Context<region r>, prod
 internal fn unpin_denied<region r>(read context: Context<region r>, actual: GenericArgument): bool {
     match actual {
         GenericArgument.Named(Pointee.Product(id)) => unpin_denied_product(context, id),
-        GenericArgument.Named(Pointee.OptionalProduct(id)) => unpin_denied_product(context, id),
+        GenericArgument.Named(Pointee.Optional(mettle_types.CopyPayload.Product(id))) => unpin_denied_product(context, id),
         GenericArgument.Slice(Pointee.Product(id)) => unpin_denied_product(context, id),
         GenericArgument.Optional(Pointee.Product(id)) => unpin_denied_product(context, id),
+        GenericArgument.Store(id) => if let present(product) = store_product_id(context, id) { unpin_denied_product(context, product) } else { false },
         _ => false
     }
 }
@@ -940,9 +961,10 @@ internal fn freeze_denied_product<region r>(read context: Context<region r>, pro
 internal fn freeze_denied<region r>(read context: Context<region r>, actual: GenericArgument): bool {
     match actual {
         GenericArgument.Named(Pointee.Product(id)) => freeze_denied_product(context, id),
-        GenericArgument.Named(Pointee.OptionalProduct(id)) => freeze_denied_product(context, id),
+        GenericArgument.Named(Pointee.Optional(mettle_types.CopyPayload.Product(id))) => freeze_denied_product(context, id),
         GenericArgument.Slice(Pointee.Product(id)) => freeze_denied_product(context, id),
         GenericArgument.Optional(Pointee.Product(id)) => freeze_denied_product(context, id),
+        GenericArgument.Store(id) => if let present(product) = store_product_id(context, id) { freeze_denied_product(context, product) } else { false },
         _ => false
     }
 }

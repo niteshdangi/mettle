@@ -57,13 +57,13 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
             if let DataType.TrackedSlice(el, SliceBacking.Parameter(_)) = function.result,
                 let DataType.TrackedSlice(al, SliceBacking.Anonymous) = actual, el.is(al) {
             } else if let DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Parameter(_)) = function.result,
-                actual.is(DataType.BorrowedBytes) || actual.is(DataType.StaticBytes) {
+                actual.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || actual.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) {
             } else if let DataType.TrackedSlice(SliceElement.Product(ep), SliceBacking.Parameter(_)) = function.result,
-                let DataType.BorrowedProducts(ap) = actual, ep.is(ap) {
+                let DataType.TrackedSlice(SliceElement.Product(ap), SliceBacking.Anonymous) = actual, ep.is(ap) {
             } else if let DataType.ProductPlace(ep) = function.result, let DataType.Product(ap) = actual, ep.is(ap) {
-            } else if function.unsafe_call && function.result.is_text() && actual.is(DataType.BorrowedBytes) {
+            } else if function.unsafe_call && function.result.is_text() && actual.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) {
             } else if !compatible_operand(function.result, actual) { throw InvalidIr(Violation.Return, block.span) }
-            let slice_result = function.result.is(DataType.BorrowedBytes) || function.result.slice().is_present()
+            let slice_result = function.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || function.result.slice().is_present()
             if let DataType.ProductPlace(_) = function.result {
                 if value < block.parameters.len() { throw InvalidIr(Violation.Return, block.span) }
                 var place = value
@@ -139,7 +139,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                         Operation.Call(target, arguments) => {
                             let present(callee) = lookup(program, target) else { throw InvalidIr(Violation.Return, block.span) }
                             let index = if let present(index) = callee.result_source { index }
-                                else if callee.result.is(DataType.BorrowedBytes) || callee.result.is_receiver_borrow() || callee.result.slice().is_present() || callee.result.is_text() || callee.result.stored_type().is_present() || (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) = callee.result { true } else { false }) { 0usize }
+                                else if callee.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || callee.result.is_receiver_borrow() || callee.result.slice().is_present() || callee.result.is_text() || callee.result.stored_type().is_present() || (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) = callee.result { true } else { false }) { 0usize }
                                 else { throw InvalidIr(Violation.Return, block.span) }
                             if arguments.is_empty() { break }
                             if index >= arguments.len() { throw InvalidIr(Violation.Return, block.span) }

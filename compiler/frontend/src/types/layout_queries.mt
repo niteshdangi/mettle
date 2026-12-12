@@ -134,20 +134,28 @@ fn generic_layout_value<region r>(read context: Context<region r>, mut instances
     LayoutValue(key, try field_layout(context.layouts, context.declarations, context.types.store, field, annotation.span), copyable)
 }
 
+fn copy_payload_needs_drop(read declarations: List<Declarations>, read store: TypeStore, payload: mettle_types.CopyPayload): bool {
+    match payload {
+        mettle_types.CopyPayload.Product(p) => !declarations[p.module_index].products[p.index].copyable,
+        mettle_types.CopyPayload.Enumeration(e) => !declarations[e.module_index].enumerations[e.index].copyable,
+        mettle_types.CopyPayload.Store(id) => !store.is_copy(id),
+        _ => false
+    }
+}
+
 fn pointee_needs_drop(read declarations: List<Declarations>, read store: TypeStore, pointee: Pointee): bool {
     match pointee {
-        Pointee.Product(p) | Pointee.OptionalProduct(p) => !declarations[p.module_index].products[p.index].copyable,
-        Pointee.Enumeration(e) | Pointee.OptionalEnumeration(e) => !declarations[e.module_index].enumerations[e.index].copyable,
-        Pointee.Store(id) | Pointee.OptionalStore(id) => !store.is_copy(id),
+        Pointee.Product(p) => !declarations[p.module_index].products[p.index].copyable,
+        Pointee.Enumeration(e) => !declarations[e.module_index].enumerations[e.index].copyable,
+        Pointee.Optional(payload) => copy_payload_needs_drop(declarations, store, payload),
+        Pointee.Store(id) => !store.is_copy(id),
         _ => false
     }
 }
 
 fn effect_payload_needs_drop(read declarations: List<Declarations>, read store: TypeStore, payload: EffectPayload): bool {
     match payload {
-        EffectPayload.Product(p) | EffectPayload.OptionalProduct(p) => !declarations[p.module_index].products[p.index].copyable,
-        EffectPayload.Enumeration(e) | EffectPayload.OptionalEnumeration(e) => !declarations[e.module_index].enumerations[e.index].copyable,
-        EffectPayload.Store(id) | EffectPayload.OptionalStore(id) => !store.is_copy(id),
+        EffectPayload.Value(inner) | EffectPayload.Optional(inner) => copy_payload_needs_drop(declarations, store, inner),
         _ => false
     }
 }
@@ -542,7 +550,7 @@ internal fn field_layout(read layouts: List<List<ProductState>>, read declaratio
         FieldType.RegionReadProduct(target, _) =>
             if has_byte_tail(layouts[target.module_index][target.index]) { ObjectLayout(16u64, 8u64) }
             else { ObjectLayout(8u64, 8u64) },
-        FieldType.StaticBytes | FieldType.StaticText | FieldType.BorrowedText | FieldType.RegionText(_) | FieldType.RegionSlice(_, _) | FieldType.MutableRegionBytes | FieldType.ByteSlicePointer(_) | FieldType.ErasedPointer(_, _) =>
+        FieldType.StaticBytes | FieldType.Text(_) | FieldType.RegionText(_) | FieldType.RegionSlice(_, _) | FieldType.MutableRegionBytes | FieldType.ByteSlicePointer(_) | FieldType.ErasedPointer(_, _) =>
             ObjectLayout(16u64, 8u64),
         FieldType.Enumeration(target) => {
             let item = read declarations[target.module_index].enumerations[target.index]
@@ -599,53 +607,60 @@ internal fn field_layout(read layouts: List<List<ProductState>>, read declaratio
 fn effect_payload_layout(read layouts: List<List<ProductState>>, read declarations: List<Declarations>,
     read store: TypeStore, payload: EffectPayload, span: Span): ObjectLayout throws CheckError {
     match payload {
-        EffectPayload.Scalar(scalar) => scalar.hosted_layout(),
-        EffectPayload.Product(target) => {
-            let present(layout) = layouts[target.module_index][target.index].layout else {
-                throw CheckError(CheckPhase.Type, span, "Outcome payload must be sized")
-            }
-            layout
-        },
-        EffectPayload.Enumeration(target) => {
-            let item = read declarations[target.module_index].enumerations[target.index]
-            if !item.has_payloads { item.representation.hosted_layout() }
-            else {
-                let present(layout) = item.payload_layout else { throw unsupported(span) }
+        EffectPayload.Value(inner) => match inner {
+            mettle_types.CopyPayload.Scalar(scalar) => scalar.hosted_layout(),
+            mettle_types.CopyPayload.Product(target) | mettle_types.CopyPayload.ReadProduct(target) => {
+                let present(layout) = layouts[target.module_index][target.index].layout else {
+                    throw CheckError(CheckPhase.Type, span, "Outcome payload must be sized")
+                }
                 layout
+            },
+            mettle_types.CopyPayload.Enumeration(target) | mettle_types.CopyPayload.ReadEnumeration(target) => {
+                let item = read declarations[target.module_index].enumerations[target.index]
+                if !item.has_payloads { item.representation.hosted_layout() }
+                else {
+                    let present(layout) = item.payload_layout else { throw unsupported(span) }
+                    layout
+                }
+            },
+            mettle_types.CopyPayload.Callable(_) => ObjectLayout(8u64, 8u64),
+            mettle_types.CopyPayload.Text | mettle_types.CopyPayload.Erased(_) => ObjectLayout(16u64, 8u64),
+            mettle_types.CopyPayload.Store(id) => try store_object_layout(store, id, span)
+        },
+        EffectPayload.Optional(inner) => match inner {
+            mettle_types.CopyPayload.Scalar(scalar) => {
+                let present(tagged) = scalar.hosted_layout().tagged_optional() else {
+                    throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
+                }
+                tagged
+            },
+            mettle_types.CopyPayload.Product(target) => {
+                let present(layout) = layouts[target.module_index][target.index].layout else {
+                    throw CheckError(CheckPhase.Type, span, "optional payload must be sized")
+                }
+                let present(tagged) = layout.tagged_optional() else {
+                    throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
+                }
+                tagged
+            },
+            mettle_types.CopyPayload.Enumeration(target) => {
+                let layout = declarations[target.module_index].enumerations[target.index].representation.hosted_layout()
+                let present(tagged) = layout.tagged_optional() else {
+                    throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
+                }
+                tagged
+            },
+            mettle_types.CopyPayload.ReadProduct(_) | mettle_types.CopyPayload.ReadEnumeration(_) | mettle_types.CopyPayload.Callable(_) => ObjectLayout(16u64, 8u64),
+            mettle_types.CopyPayload.Text | mettle_types.CopyPayload.Erased(_) => ObjectLayout(24u64, 8u64),
+            mettle_types.CopyPayload.Store(id) => {
+                let layout = try store_object_layout(store, id, span)
+                let present(tagged) = layout.tagged_optional() else {
+                    throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
+                }
+                tagged
             }
         },
-        EffectPayload.OptionalScalar(scalar) => {
-            let present(tagged) = scalar.hosted_layout().tagged_optional() else {
-                throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
-            }
-            tagged
-        },
-        EffectPayload.OptionalProduct(target) => {
-            let present(layout) = layouts[target.module_index][target.index].layout else {
-                throw CheckError(CheckPhase.Type, span, "optional payload must be sized")
-            }
-            let present(tagged) = layout.tagged_optional() else {
-                throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
-            }
-            tagged
-        },
-        EffectPayload.OptionalEnumeration(target) => {
-            let layout = declarations[target.module_index].enumerations[target.index].representation.hosted_layout()
-            let present(tagged) = layout.tagged_optional() else {
-                throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
-            }
-            tagged
-        },
-        EffectPayload.Pointer(_) | EffectPayload.Callable(_) => ObjectLayout(8u64, 8u64),
-        EffectPayload.OptionalCallable(_) | EffectPayload.Text | EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) | EffectPayload.Erased(_) => ObjectLayout(16u64, 8u64),
-        EffectPayload.OptionalErased(_) => ObjectLayout(24u64, 8u64),
-        EffectPayload.Store(id) => try store_object_layout(store, id, span),
-        EffectPayload.OptionalStore(id) => {
-            let layout = try store_object_layout(store, id, span)
-            let present(tagged) = layout.tagged_optional() else {
-                throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
-            }
-            tagged
-        }
+        EffectPayload.Pointer(_) => ObjectLayout(8u64, 8u64),
+        EffectPayload.BorrowedBytes | EffectPayload.ByteSlicePointer(_) => ObjectLayout(16u64, 8u64)
     }
 }

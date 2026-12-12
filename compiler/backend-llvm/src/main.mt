@@ -5,7 +5,7 @@ import core.fmt.Message
 import mettle_foundation.Span
 import mettle_ir.{ ArrayArgument, Assembly, Arithmetic, Bitwise, Block, Comparison, ExtOp, Function, FunctionId, Operation, Program,
     Shift, Terminator, VerifiedProgram, enumeration, nominal_product }
-import mettle_types.{ AssemblyOperand, AssemblyPiece, DataType, EnumId, InlineHint, ProductId, Scalar, ScalarArray, TypeIdentity }
+import mettle_types.{ AssemblyOperand, AssemblyPiece, DataType, EnumId, InlineHint, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeIdentity }
 
 module link
 module cleanup
@@ -274,7 +274,7 @@ fn data_layout(read program: Program, value_type: DataType, mut layouts: Map<(us
             }
             if item.byte_tail { (16u64, 8u64) } else { (8u64, 8u64) }
         },
-        DataType.StaticBytes | DataType.BorrowedBytes | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.BorrowedProducts(_) | DataType.StaticText | DataType.BorrowedText | DataType.NamedText(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) =>
+        DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.Text(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) =>
             (16u64, 8u64),
         DataType.Erased(_) => (16u64, 8u64),
         DataType.Store(id) => {
@@ -283,7 +283,7 @@ fn data_layout(read program: Program, value_type: DataType, mut layouts: Map<(us
             }
             (stored.size, stored.alignment)
         },
-        DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) | DataType.ReadAtomicPointer(_) | DataType.ReadOptionalCell(_) | DataType.RawOptionalCell(_) | DataType.Callable(_) | DataType.Pointer(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) =>
+        DataType.ArrayPlace(_, _) | DataType.ReadAtomicPointer(_) | DataType.ReadOptionalCell(_) | DataType.RawOptionalCell(_) | DataType.Callable(_) | DataType.Pointer(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) =>
             (8u64, 8u64),
         DataType.Outcome(outcome) => {
             let ok = outcome.ok.value_type()
@@ -325,7 +325,7 @@ fn append_data_type(mut out: String, read program: Program, value_type: DataType
             let ty = llvm_type(array.element)
             append_format(mut out, f"[{count} x {ty}]")
         },
-        DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) => out.push_str("ptr"),
+        DataType.ArrayPlace(_, _) => out.push_str("ptr"),
         DataType.ReadAtomicPointer(_) | DataType.ReadOptionalCell(_) | DataType.RawOptionalCell(_) => out.push_str("ptr"),
         DataType.AtomicOrdering => out.push_str("i32"),
         DataType.Product(id) | DataType.RegionProduct(id, _) => {
@@ -349,7 +349,7 @@ fn append_data_type(mut out: String, read program: Program, value_type: DataType
                 out.push_str(llvm_type(tag))
             } else { append_enum_type(mut out, id) }
         },
-        DataType.StaticBytes | DataType.BorrowedBytes | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.BorrowedProducts(_) | DataType.StaticText | DataType.BorrowedText | DataType.NamedText(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) =>
+        DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.Text(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) =>
             out.push_str("{ ptr, i64 }"),
         DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => {
             let present(item) = mettle_ir.nominal_product(program, id) else {
@@ -837,7 +837,7 @@ fn is_byte_tail_product(read program: Program, id: ProductId): bool {
 
 fn is_llvm_ptr_type(read program: Program, value_type: DataType): bool {
     match value_type {
-        DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) | DataType.ReadAtomicPointer(_) | DataType.ReadOptionalCell(_) | DataType.RawOptionalCell(_) | DataType.Callable(_) | DataType.Pointer(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) => true,
+        DataType.ArrayPlace(_, _) | DataType.ReadAtomicPointer(_) | DataType.ReadOptionalCell(_) | DataType.RawOptionalCell(_) | DataType.Callable(_) | DataType.Pointer(_) | DataType.ScalarPlace(_) | DataType.ReadScalarPlace(_) | DataType.ReadEnumPlace(_) => true,
         DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => !is_byte_tail_product(program, id),
         DataType.Store(id) => {
             let cur = unwrap_store_wrapper(program, id)
@@ -851,7 +851,7 @@ fn is_llvm_ptr_type(read program: Program, value_type: DataType): bool {
 
 fn is_llvm_fat_ptr_type(read program: Program, value_type: DataType): bool {
     match value_type {
-        DataType.StaticBytes | DataType.BorrowedBytes | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.BorrowedProducts(_) | DataType.StaticText | DataType.BorrowedText | DataType.NamedText(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) => true,
+        DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.Text(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) => true,
         DataType.Product(id) | DataType.RegionProduct(id, _) | DataType.ProductPlace(id) | DataType.ReadProductPlace(id) => is_byte_tail_product(program, id),
         DataType.Store(id) => {
             let cur = unwrap_store_wrapper(program, id)
@@ -1076,7 +1076,7 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                         DataType.Outcome(mettle_types.OutcomeType(p, p))
                     },
                     DataType.ScalarPlace(sc) | DataType.ReadScalarPlace(sc) => {
-                        let p = mettle_types.EffectPayload.Scalar(sc)
+                        let p = mettle_types.EffectPayload.Value(mettle_types.CopyPayload.Scalar(sc))
                         DataType.Outcome(mettle_types.OutcomeType(p, p))
                     },
                     _ => core.panic.panic("invalid atomic cmpxchg address in slot_data_type")
@@ -1118,12 +1118,12 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
             },
             Operation.ReadResultField(id, member) => {
                 let fty = product_field_type(program, id, member)
-                return if let DataType.Array(arr) = fty { DataType.ReadArrayPlace(arr) } else { fty }
+                return if let DataType.Array(arr) = fty { DataType.ArrayPlace(arr, PointerAccess.Read) } else { fty }
             },
             Operation.ConstructArray(arr, _) | Operation.RepeatArray(arr, _) => { return DataType.Array(arr) },
             Operation.IndexArray(arr, base_slot, _, _) => {
                 let base_ty = slot_data_type(program, function, block, base_slot)
-                return if let DataType.ArrayPlace(_) = base_ty { DataType.ScalarPlace(arr.element) }
+                return if let DataType.ArrayPlace(_, PointerAccess.Mut) = base_ty { DataType.ScalarPlace(arr.element) }
                     else { DataType.ReadScalarPlace(arr.element) }
             },
             Operation.IntegerBigEndianBytes(sc, _) => {
@@ -1131,7 +1131,7 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
             },
             Operation.ConstructOutcome(o, _, _) => { return DataType.Outcome(o) },
             Operation.ConstructOptional(p, _) => { return DataType.Optional(p) },
-            Operation.StaticView(_, _) | Operation.StaticArrayView(_) | Operation.ByteArrayView(_, _, _, _, _) | Operation.SliceRange(_, _, _, _, _) | Operation.StackSlice(_, _, _) | Operation.SliceLiteral(_, _) => { return DataType.BorrowedBytes },
+            Operation.StaticView(_, _) | Operation.StaticArrayView(_) | Operation.ByteArrayView(_, _, _, _, _) | Operation.SliceRange(_, _, _, _, _) | Operation.StackSlice(_, _, _) | Operation.SliceLiteral(_, _) => { return DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) },
             Operation.SliceIndex(_, _, _, element, writable) => {
                 return if writable { element.as_place().or(element) } else { element }
             },
@@ -1166,10 +1166,10 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                     core.panic.panic("missing error type in CaptureCall slot_data_type")
                 }
                 let ok = if let present(p) = callee.result.effect_payload() { p }
-                    else if is_never_type(callee.result) { mettle_types.EffectPayload.Scalar(Scalar.Unit) }
+                    else if is_never_type(callee.result) { mettle_types.EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.Unit)) }
                     else if callee.result.stored_type().is_present() {
                         mettle_types.EffectPayload.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Scalar(Scalar.U8)))
-                    } else { mettle_types.EffectPayload.Text }
+                    } else { mettle_types.EffectPayload.Value(mettle_types.CopyPayload.Text) }
                 let present(err_p) = error.effect_payload() else {
                     core.panic.panic("invalid error payload in CaptureCall slot_data_type")
                 }
@@ -1262,7 +1262,7 @@ fn needs_place_deref(read program: Program, read function: Function, read block:
     if is_llvm_fat_ptr_type(program, expected) {
         let actual = slot_data_type(program, function, block, slot)
         match actual {
-            DataType.Array(_) | DataType.ArrayPlace(_) | DataType.ReadArrayPlace(_) => { return false },
+            DataType.Array(_) | DataType.ArrayPlace(_, _) => { return false },
             _ => {
                 if store_array_count(program, actual).is_present() { return false }
             }
@@ -1280,8 +1280,8 @@ fn check_product_to_fat_ptr(read program: Program, read function: Function, read
     let actual = slot_data_type(program, function, block, slot)
     let arr_opt: (DataType, usize)? = match actual {
         DataType.Array(arr) => present((DataType.Array(arr), arr.count)),
-        DataType.ArrayPlace(arr) => present((DataType.Array(arr), arr.count)),
-        DataType.ReadArrayPlace(arr) => present((DataType.Array(arr), arr.count)),
+        DataType.ArrayPlace(arr, PointerAccess.Mut) => present((DataType.Array(arr), arr.count)),
+        DataType.ArrayPlace(arr, PointerAccess.Read) => present((DataType.Array(arr), arr.count)),
         _ => if let present(count) = store_array_count(program, actual) { present((actual, count)) } else { none }
     }
     if let present((arr_ty, count)) = arr_opt {

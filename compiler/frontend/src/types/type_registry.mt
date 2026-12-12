@@ -747,38 +747,40 @@ pub fn pointee_type(read sources: List<SourceModule>, read declarations: List<De
             let count = registry.store.constant(TypeId.usize(), array.count as i64)
             present(registry.store.array_type(scalar_type(array.element), count))
         },
-        Pointee.OptionalScalar(scalar) => present(optional_of(mut registry, scalar_type(scalar))),
-        Pointee.OptionalProduct(id) => {
-            let present(payload) = registry.product_type(id) else { return none }
-            present(optional_of(mut registry, payload))
+        Pointee.Optional(payload) => match payload {
+            mettle_types.CopyPayload.Scalar(scalar) => present(optional_of(mut registry, scalar_type(scalar))),
+            mettle_types.CopyPayload.Product(id) => {
+                let present(inner) = registry.product_type(id) else { return none }
+                present(optional_of(mut registry, inner))
+            },
+            mettle_types.CopyPayload.ReadProduct(id) => {
+                let present(inner) = registry.product_type(id) else { return none }
+                let view = registry.store.view_type(inner, ParameterMode.Read)
+                present(optional_of(mut registry, view))
+            },
+            mettle_types.CopyPayload.Enumeration(id) => {
+                let present(inner) = registry.enumeration_type(id) else { return none }
+                present(optional_of(mut registry, inner))
+            },
+            mettle_types.CopyPayload.ReadEnumeration(id) => {
+                let present(inner) = registry.enumeration_type(id) else { return none }
+                let view = registry.store.view_type(inner, ParameterMode.Read)
+                present(optional_of(mut registry, view))
+            },
+            mettle_types.CopyPayload.Text => {
+                let present(text) = text_type(sources, declarations, libraries, registry) else { return none }
+                let view = registry.store.view_type(text, ParameterMode.Read)
+                present(optional_of(mut registry, view))
+            },
+            mettle_types.CopyPayload.Erased(shape) => {
+                let present(erased) = erased_shape_type(sources, declarations, mut registry, shape) else { return none }
+                let view = registry.store.view_type(erased, ParameterMode.Read)
+                present(optional_of(mut registry, view))
+            },
+            mettle_types.CopyPayload.Store(id) => present(optional_of(mut registry, id)),
+            mettle_types.CopyPayload.Callable(_) => none
         },
-        Pointee.OptionalReadProduct(id) => {
-            let present(payload) = registry.product_type(id) else { return none }
-            let view = registry.store.view_type(payload, ParameterMode.Read)
-            present(optional_of(mut registry, view))
-        },
-        Pointee.OptionalEnumeration(id) => {
-            let present(payload) = registry.enumeration_type(id) else { return none }
-            present(optional_of(mut registry, payload))
-        },
-        Pointee.OptionalReadEnumeration(id) => {
-            let present(payload) = registry.enumeration_type(id) else { return none }
-            let view = registry.store.view_type(payload, ParameterMode.Read)
-            present(optional_of(mut registry, view))
-        },
-        Pointee.OptionalText => {
-            let present(text) = text_type(sources, declarations, libraries, registry) else { return none }
-            let view = registry.store.view_type(text, ParameterMode.Read)
-            present(optional_of(mut registry, view))
-        },
-        Pointee.OptionalErased(shape) => {
-            let present(erased) = erased_shape_type(sources, declarations, mut registry, shape) else { return none }
-            let view = registry.store.view_type(erased, ParameterMode.Read)
-            present(optional_of(mut registry, view))
-        },
-        Pointee.Store(id) => present(id),
-        Pointee.OptionalStore(id) => present(optional_of(mut registry, id)),
-        Pointee.OptionalCallable(_) => none
+        Pointee.Store(id) => present(id)
     }
 }
 

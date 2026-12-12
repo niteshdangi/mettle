@@ -318,9 +318,10 @@ internal fn register_nominal_implementations(read sources: List<SourceModule>, m
                     let inner = node(assoc_parsed, child(assoc_parsed, annotation, 0u32))
                     if let success(pt) = capture product_pointee(sources, declarations, assoc_mounts, libraries, assoc_scope, receiver_product, inner) {
                         match pt {
-                            Pointee.Scalar(s) => Pointee.OptionalScalar(s),
-                            Pointee.Product(p) => Pointee.OptionalProduct(p),
-                            Pointee.Enumeration(e) => Pointee.OptionalEnumeration(e),
+                            Pointee.Scalar(s) => Pointee.Optional(mettle_types.CopyPayload.Scalar(s)),
+                            Pointee.Product(p) => Pointee.Optional(mettle_types.CopyPayload.Product(p)),
+                            Pointee.Enumeration(e) => Pointee.Optional(mettle_types.CopyPayload.Enumeration(e)),
+                            Pointee.Store(tid) => Pointee.Optional(mettle_types.CopyPayload.Store(tid)),
                             _ => Pointee.Scalar(Scalar.Unit)
                         }
                     } else { Pointee.Scalar(Scalar.Unit) }

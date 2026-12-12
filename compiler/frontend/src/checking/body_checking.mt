@@ -3,7 +3,7 @@ import alloc.vec.List;
 import core.iter.Iterator;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
-import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar };
+import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement };
 import mettle_types.TypeIdentity;
 import super.super.types.type_resolution.copy_payload_from_pointee;
 import super.calls.{ call_expression, owner_expression };
@@ -694,7 +694,7 @@ fn control_expression<region r>(read context: Context<region r>, mut body: Body,
                                 !context.declarations[p.module_index].products[p.index].copyable {
                                 DataType.ReadProductPlace(p)
                             } else { payload.value_type() },
-                        present(ValueType.ByteSlicePointer(_)) => DataType.BorrowedBytes,
+                        present(ValueType.ByteSlicePointer(_)) => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
                         present(ValueType.Store(tid)) => {
                             let (inner_tid, _, _) = store_unwrap_view(context, tid)
                             let present(pay_tid) = context.types.store.optional_payload(inner_tid) else {
@@ -1332,15 +1332,15 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
                 present(ValueType.ReadByteProduct(id)) => (none, none, present(DataType.ReadByteProduct(id)), none, none),
                 present(ValueType.RawBytePointer(id, _)) => (none, none, present(DataType.RawBytePointer(id)), none, none),
                 present(ValueType.Enumeration(id)) => (none, none, none, none, present(id)),
-                present(ValueType.StaticBytes) | present(ValueType.ByteArray(_)) => (none, none, present(DataType.StaticBytes), none, none),
-                present(ValueType.BorrowedBytes) => (none, none, present(DataType.BorrowedBytes), none, none),
+                present(ValueType.StaticBytes) | present(ValueType.ByteArray(_)) => (none, none, present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)), none, none),
+                present(ValueType.BorrowedBytes) => (none, none, present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)), none, none),
                 present(ValueType.MutableBytes(backing)) => (none, none, present(DataType.MutableBytes(backing)), none, none),
                 present(ValueType.ExclusiveByteDescriptor(id, backing)) => (none, none, present(DataType.ExclusiveByteDescriptor(id, backing)), none, none),
                 present(ValueType.TrackedSlice(element, backing)) => (none, none, present(DataType.TrackedSlice(element, backing)), none, none),
-                present(ValueType.StaticText) => (none, none, present(DataType.StaticText), none, none),
-                present(ValueType.BorrowedText) => (none, none, present(DataType.BorrowedText), none, none),
-                present(ValueType.NamedText(index)) => (none, none, present(DataType.NamedText(index)), none, none),
-                present(ValueType.BorrowedProducts(id)) => (none, none, present(DataType.BorrowedProducts(id)), none, none),
+                present(ValueType.StaticText) => (none, none, present(DataType.Text(SliceBacking.Static)), none, none),
+                present(ValueType.BorrowedText) => (none, none, present(DataType.Text(SliceBacking.Anonymous)), none, none),
+                present(ValueType.NamedText(index)) => (none, none, present(DataType.Text(SliceBacking.Parameter(index))), none, none),
+                present(ValueType.BorrowedProducts(id)) => (none, none, present(DataType.TrackedSlice(SliceElement.Product(id), SliceBacking.Anonymous)), none, none),
                 present(ValueType.Pointer(pointer)) => (none, none, none, present(pointer), none),
                 present(ValueType.DoublePointer(access, _)) => (none, none, none, present(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))), none),
                 present(ValueType.AtomicPlace(scalar)) => (none, none, present(DataType.ReadAtomicPointer(scalar)), none, none),
