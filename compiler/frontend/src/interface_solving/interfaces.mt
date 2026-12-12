@@ -918,7 +918,7 @@ extend Table {
             let message = if definition.unsafe_interface { "unsafe interface implementation requires an unsafe extend" }
                 else { "unsafe extend requires an unsafe interface or native property" }
             let phase = if definition.unsafe_interface { CheckPhase.Unsafe } else { CheckPhase.Type }
-            throw CheckError(phase, annotation.span, message)
+            throw CheckError(phase, item.span, message)
         }
         try definition.complete_arguments(target, mut arguments, annotation.span)
         let key = target.key(arguments.as_slice())

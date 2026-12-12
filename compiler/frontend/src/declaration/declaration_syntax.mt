@@ -29,8 +29,8 @@ internal fn symbol_attribute(read bytes: [u8], read parsed: Parsed, item: Syntax
         let link = spelling == b"link_name"
         if !link && spelling != b"export_name" { continue }
         if (link && seen_link) || (!link && seen_export) {
-            throw CheckError(CheckPhase.Attribute, attribute.span,
-                if link { "duplicate singleton attribute 'link_name'" } else { "duplicate singleton attribute 'export_name'" })
+            if link { throw CheckError(CheckPhase.Attribute, attribute.span, "duplicate singleton attribute 'link_name'") }
+            throw CheckError(CheckPhase.Attribute, attribute.span, "duplicate singleton attribute 'export_name'")
         }
         if link { seen_link = true } else { seen_export = true }
         var text: Span? = none

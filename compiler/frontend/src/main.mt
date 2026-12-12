@@ -1,4 +1,5 @@
 import alloc.hash_map.{ Map, Set };
+import alloc.string.String;
 import alloc.vec.{ List, with_capacity };
 import alloc.vec_deque;
 import core.iter.Iterator;
@@ -61,19 +62,184 @@ import checking.places.{ cell_payload, cell_result_match, checked_fact, checked_
     take_owned_place, ungroup };
 import checking.arguments.{ call_argument, check_slice_range, format_argument, place_argument, raw_witness_call, readonly_array,
     record_read_wrappers };
-import checking.body_checking.{ check_body, infer_body_result, expression, finish_expression, tagged_expression };
+import checking.body_checking.{ check_body, check_body_with_detail, infer_body_result, expression, finish_expression, tagged_expression };
 pub import checking.body_checking.{ literal_condition, loop_label };
 import declaration.declarations.{ check_foreign_symbols, collect, resolve_defaults };
 import generics.materialization.{ append_usize_decimal, encode_hash_type, has_generic_extension_member, materialize_binary_product,
     materialize_generic_apply_product, materialize_generic_member, materialize_ref_cell, materialize_tuple, materialize_tuple_expr,
     materialize_multi_generic, materialize_unary_default, materialize_unary_enum_default };
 
-pub copy enum CheckPhase { CapturedFormat, Feature, Lex, Name, Type, Signature, Attribute, Macro, Constant, Parse, Limit, Unsafe, Ownership, Effects, Region }
+pub copy enum CheckPhase { CapturedFormat, Feature, Lex, Name, Type, Signature, Attribute, Macro, Constant, Parse, Limit, Unsafe, Ownership, Effects, Region, Assembly }
 
 pub copy type CheckError {
     pub phase: CheckPhase
     pub span: Span
     pub message: read Text from static
+}
+
+copy type TypeMismatch { span: Span; expected: ValueType; actual: ValueType }
+
+fn record_type_mismatch(mut body: Body, expected: ValueType, actual: ValueType, span: Span): Unit {
+    body.mismatch = present(TypeMismatch(span, expected, actual))
+}
+
+fn format_product_name<region r>(read context: Context<region r>, id: ProductId, mut out: String): Unit {
+    let header = read context.declarations[id.module_index].products[id.index]
+    if let present(app) = header.application.as_view() {
+        let origin = read context.declarations[app.origin.module_index].products[app.origin.index]
+        out.push_str(String.from_utf8_lossy(origin.name.as_slice()).as_text())
+        if !app.arguments.is_empty() {
+            out.push_str("<")
+            for i in 0usize..app.arguments.len() {
+                if i > 0usize { out.push_str(", ") }
+                format_type_identity(context, app.arguments[i], mut out)
+            }
+            out.push_str(">")
+        }
+    } else {
+        out.push_str(String.from_utf8_lossy(header.name.as_slice()).as_text())
+    }
+}
+
+fn format_enum_name<region r>(read context: Context<region r>, id: EnumId, mut out: String): Unit {
+    let header = read context.declarations[id.module_index].enumerations[id.index]
+    if let present(app) = header.application.as_view() {
+        let origin = read context.declarations[app.origin.module_index].enumerations[app.origin.index]
+        out.push_str(String.from_utf8_lossy(origin.name.as_slice()).as_text())
+        if !app.arguments.is_empty() {
+            out.push_str("<")
+            for i in 0usize..app.arguments.len() {
+                if i > 0usize { out.push_str(", ") }
+                format_type_identity(context, app.arguments[i], mut out)
+            }
+            out.push_str(">")
+        }
+    } else {
+        out.push_str(String.from_utf8_lossy(header.name.as_slice()).as_text())
+    }
+}
+
+fn format_pointee<region r>(read context: Context<region r>, pointee: Pointee, mut out: String): Unit {
+    match pointee {
+        Pointee.Scalar(scalar) => out.push_str(scalar.spelling()),
+        Pointee.Product(id) => format_product_name(context, id, mut out),
+        Pointee.Enumeration(id) => format_enum_name(context, id, mut out),
+        Pointee.Array(array) => { out.push_str("["); out.push_str(array.element.spelling()); out.push_str("]") },
+        Pointee.OptionalScalar(scalar) => { out.push_str(scalar.spelling()); out.push_str("?") },
+        Pointee.OptionalProduct(id) => { format_product_name(context, id, mut out); out.push_str("?") },
+        Pointee.OptionalEnumeration(id) => { format_enum_name(context, id, mut out); out.push_str("?") },
+        Pointee.OptionalReadProduct(id) => { out.push_str("read "); format_product_name(context, id, mut out); out.push_str("?") },
+        Pointee.OptionalReadEnumeration(id) => { out.push_str("read "); format_enum_name(context, id, mut out); out.push_str("?") },
+        Pointee.OptionalText => out.push_str("Text?"),
+        Pointee.OptionalCallable(_) => out.push_str("fn(...)?")
+    }
+}
+
+fn format_type_identity<region r>(read context: Context<region r>, id: TypeIdentity, mut out: String): Unit {
+    match id {
+        TypeIdentity.Named(pointee) => format_pointee(context, pointee, mut out),
+        TypeIdentity.Text => out.push_str("Text"),
+        TypeIdentity.Slice(pointee) => { out.push_str("["); format_pointee(context, pointee, mut out); out.push_str("]") },
+        TypeIdentity.Optional(pointee) => { format_pointee(context, pointee, mut out); out.push_str("?") },
+        TypeIdentity.Pointer(access, pointee) => {
+            if let PointerAccess.Mut = access { out.push_str("*mut ") } else { out.push_str("*const ") }
+            format_pointee(context, pointee, mut out)
+        },
+        TypeIdentity.Erased => out.push_str("_")
+    }
+}
+
+fn format_copy_payload<region r>(read context: Context<region r>, payload: mettle_types.CopyPayload, mut out: String): Unit {
+    match payload {
+        mettle_types.CopyPayload.Scalar(scalar) => out.push_str(scalar.spelling()),
+        mettle_types.CopyPayload.Product(id) => format_product_name(context, id, mut out),
+        mettle_types.CopyPayload.ReadProduct(id) => { out.push_str("read "); format_product_name(context, id, mut out) },
+        mettle_types.CopyPayload.Enumeration(id) => format_enum_name(context, id, mut out),
+        mettle_types.CopyPayload.ReadEnumeration(id) => { out.push_str("read "); format_enum_name(context, id, mut out) },
+        mettle_types.CopyPayload.Text => out.push_str("Text"),
+        mettle_types.CopyPayload.Callable(_) => out.push_str("fn(...)")
+    }
+}
+
+fn format_effect_payload<region r>(read context: Context<region r>, payload: mettle_types.EffectPayload, mut out: String): Unit {
+    match payload {
+        mettle_types.EffectPayload.Scalar(scalar) => out.push_str(scalar.spelling()),
+        mettle_types.EffectPayload.Product(id) => format_product_name(context, id, mut out),
+        mettle_types.EffectPayload.Enumeration(id) => format_enum_name(context, id, mut out),
+        mettle_types.EffectPayload.Pointer(thin) => {
+            if let PointerAccess.Mut = thin.access { out.push_str("*mut ") } else { out.push_str("*const ") }
+            format_pointee(context, thin.pointee, mut out)
+        },
+        mettle_types.EffectPayload.OptionalScalar(scalar) => { out.push_str(scalar.spelling()); out.push_str("?") },
+        mettle_types.EffectPayload.OptionalProduct(id) => { format_product_name(context, id, mut out); out.push_str("?") },
+        mettle_types.EffectPayload.OptionalEnumeration(id) => { format_enum_name(context, id, mut out); out.push_str("?") },
+        mettle_types.EffectPayload.Callable(_) => out.push_str("fn(...)"),
+        mettle_types.EffectPayload.OptionalCallable(_) => out.push_str("fn(...)?"),
+        mettle_types.EffectPayload.Text => out.push_str("Text"),
+        mettle_types.EffectPayload.ByteSlicePointer(access) => {
+            if let PointerAccess.Mut = access { out.push_str("*mut [u8]") } else { out.push_str("*const [u8]") }
+        },
+        mettle_types.EffectPayload.BorrowedBytes => out.push_str("read [u8]")
+    }
+}
+
+fn format_value_type<region r>(read context: Context<region r>, mut body: Body, ty: ValueType, mut out: String): bool {
+    if let present(scalar) = body.integers.known_or_default(ty) {
+        out.push_str(scalar.spelling())
+        return true
+    }
+    match ty {
+        ValueType.Product(id) => { format_product_name(context, id, mut out); true },
+        ValueType.ReadProduct(id) => { format_product_name(context, id, mut out); true },
+        ValueType.MutReceiverResult(id) => { format_product_name(context, id, mut out); true },
+        ValueType.ReadByteProduct(id) => { format_product_name(context, id, mut out); true },
+        ValueType.RegionProduct(id, _) => { format_product_name(context, id, mut out); true },
+        ValueType.Enumeration(id) => { format_enum_name(context, id, mut out); true },
+        ValueType.Optional(payload) => { format_copy_payload(context, payload, mut out); out.push_str("?"); true },
+        ValueType.Outcome(outcome) => {
+            out.push_str("Outcome<")
+            format_effect_payload(context, outcome.ok, mut out)
+            out.push_str(", ")
+            format_effect_payload(context, outcome.err, mut out)
+            out.push_str(">")
+            true
+        },
+        ValueType.BorrowedText => { out.push_str("read Text"); true },
+        ValueType.StaticText => { out.push_str("read Text"); true },
+        ValueType.NamedText(_) => { out.push_str("read Text"); true },
+        ValueType.BorrowedBytes => { out.push_str("read [u8]"); true },
+        ValueType.StaticBytes => { out.push_str("read [u8]"); true },
+        ValueType.MutableBytes(_) => { out.push_str("mut [u8]"); true },
+        ValueType.Pointer(thin) => {
+            if let PointerAccess.Mut = thin.access { out.push_str("*mut ") } else { out.push_str("*const ") }
+            format_pointee(context, thin.pointee, mut out)
+            true
+        },
+        ValueType.ByteSlicePointer(access) => {
+            if let PointerAccess.Mut = access { out.push_str("*mut [u8]") } else { out.push_str("*const [u8]") }
+            true
+        },
+        ValueType.Array(arr) => {
+            out.push_str("[")
+            out.push_str(arr.element.spelling())
+            out.push_str("]")
+            true
+        },
+        _ => false
+    }
+}
+
+internal fn format_type_mismatch<region r>(read context: Context<region r>, mut body: Body,
+    expected: ValueType, actual: ValueType, mut out: String): Unit {
+    var want = alloc.string.from_text("")
+    var got = alloc.string.from_text("")
+    if !format_value_type(context, mut body, expected, mut want) { return }
+    if !format_value_type(context, mut body, actual, mut got) { return }
+    if want.as_text() == got.as_text() { return }
+    out.push_str("expected ")
+    out.push_str(want.as_text())
+    out.push_str(", found ")
+    out.push_str(got.as_text())
 }
 
 pub type Function {
@@ -314,7 +480,7 @@ type AssociatedRequirement { slot: usize; contract: interfaces.InterfaceId; equa
 
 enum GenericObligations { Unresolved(List<NodeId>), Resolved(List<InterfaceRequirement>) }
 
-type GenericBounds { static_bound: NodeId?; unsized: bool; nominal: GenericObligations; callback: CallbackBound?; copyable: bool }
+type GenericBounds { static_bound: NodeId?; unsized: bool; nominal: GenericObligations; callback: CallbackBound?; copyable: bool; transferable: bool; shareable: bool; thin: bool; unpin: bool; freeze: bool }
 
 copy type ConstParameter { scalar: Scalar; default_value: NodeId? }
 
@@ -736,11 +902,11 @@ copy type Imported {
 }
 
 copy type MacroId { module_index: usize; declaration: NodeId; exported: bool }
-copy type MacroLink { target: MacroId; exported: bool }
+copy type MacroLink { target: MacroId; exported: bool; ambiguous: bool; denied: bool }
 
 copy type ImportItem { id: NodeId; offset: u32; exported: bool }
 copy type ConstantArrayElements { start: usize; count: usize; declaration: Span; static_storage: bool; repeat: bool }
-copy enum ConstantType { Scalar(Scalar), StaticText(NodeId), StaticScalar(Scalar, usize), StaticAtomic(Scalar, usize), StaticOptionalCell(NodeId, usize), StaticProduct, Deferred(NodeId) }
+copy enum ConstantType { Scalar(Scalar), StaticText(NodeId), StaticScalar(Scalar, usize), StaticAtomic(Scalar, usize), StaticOptionalCell(NodeId, usize), StaticProduct(NodeId, Span), Deferred(NodeId) }
 copy type Constant { module_index: usize; initializer: NodeId; ty: ConstantType; visibility: ModuleVisibility; elements: ConstantArrayElements?; is_static: bool; mutable: bool }
 
 extend ConstantType {
@@ -749,7 +915,7 @@ extend ConstantType {
             ConstantType.Scalar(scalar) | ConstantType.StaticScalar(scalar, _) => ValueType.Concrete(scalar),
             ConstantType.StaticText(_) => ValueType.StaticText,
             ConstantType.StaticAtomic(scalar, _) => ValueType.AtomicPlace(scalar),
-            ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct | ConstantType.Deferred(_) =>
+            ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct(_, _) | ConstantType.Deferred(_) =>
                 panic("deferred constant is not a scalar constant value")
         }
     }
@@ -1014,6 +1180,8 @@ type Body {
     propagating: bool
     effect: DataType?
     asynchronous: bool
+    detail: String
+    mismatch: TypeMismatch?
 }
 
 type CheckedPlace { path: PlacePath; target: Local; read_only: bool; borrowed_field: bool }
@@ -1082,6 +1250,12 @@ extend IntegerTypes {
                 self.entries[root].scalar
             }
         }
+    }
+
+    mut fn known_or_default(value: ValueType): Scalar? {
+        if let present(scalar) = self.known(value) { return present(scalar) }
+        if let ValueType.Integer(_) = value { return present(Scalar.I32) }
+        none
     }
 
     mut fn constrain_integer(index: usize, scalar: Scalar): bool {
@@ -1506,27 +1680,34 @@ fn require_type(mut body: Body, value: ValueType?, expected: ValueType, span: Sp
     if let ValueType.Optional(mettle_types.CopyPayload.ReadEnumeration(a)) = expected,
         let ValueType.Optional(mettle_types.CopyPayload.Enumeration(b)) = actual, a.is(b) { return }
     if actual.is_bytes() || expected.is_bytes() {
+        record_type_mismatch(mut body, expected, actual, span)
         throw CheckError(CheckPhase.Type, span, "value does not match the expected byte array or view type")
     }
     if expected.outcome().is_present() || actual.outcome().is_present() {
+        record_type_mismatch(mut body, expected, actual, span)
         throw CheckError(CheckPhase.Type, span, "value does not match the expected Outcome type")
     }
     if let present(payload) = expected.optional(), body.integers.unify(actual, ValueType.from_data(payload.value_type())) {
         throw unsupported(span)
     }
     if expected.optional().is_present() || actual.optional().is_present() {
+        record_type_mismatch(mut body, expected, actual, span)
         throw CheckError(CheckPhase.Type, span, "value does not match the expected optional type")
     }
     if let ValueType.Enumeration(_) = expected {
+        record_type_mismatch(mut body, expected, actual, span)
         throw CheckError(CheckPhase.Type, span, "value does not match the expected nominal enum type")
     }
     if let ValueType.Enumeration(_) = actual {
+        record_type_mismatch(mut body, expected, actual, span)
         throw CheckError(CheckPhase.Type, span, "unexpected nominal enum value")
     }
     if let ValueType.Product(_) = expected {
+        record_type_mismatch(mut body, expected, actual, span)
         throw CheckError(CheckPhase.Type, span, "value does not match the expected nominal product type")
     }
     if let ValueType.ReadByteProduct(_) = expected {
+        record_type_mismatch(mut body, expected, actual, span)
         throw CheckError(CheckPhase.Type, span, "value does not match the expected nominal readonly byte product")
     }
     if let ValueType.ByteSlicePointer(_) = expected {
@@ -1537,24 +1718,37 @@ fn require_type(mut body: Body, value: ValueType?, expected: ValueType, span: Sp
         if let ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) = actual { return }
     }
     if let ValueType.Product(_) = actual {
+        record_type_mismatch(mut body, expected, actual, span)
         throw CheckError(CheckPhase.Type, span, "expected a scalar, found a product")
     }
-    if let ValueType.Callable(_) = expected { throw CheckError(CheckPhase.Type, span, "value does not match the expected callable type") }
-    if let ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) = expected { throw CheckError(CheckPhase.Type, span, "value does not match the expected raw pointer type") }
-    if let ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) = actual { throw CheckError(CheckPhase.Type, span, "expected a scalar, found a raw pointer") }
-    if let ValueType.VaList = actual { throw CheckError(CheckPhase.Ownership, span, "a variadic cursor cannot escape its invocation") }
-    let expected = if let present(scalar) = body.integers.known(expected) { scalar } else { Scalar.I32 }
-    let found = if let present(scalar) = body.integers.known(actual) { scalar } else { Scalar.I32 }
-    let message = match (expected, found) {
-        (Scalar.I32, Scalar.Bool) => "expected i32, found bool",
-        (Scalar.I32, Scalar.Unit) => "expected i32, found Unit",
-        (Scalar.Bool, Scalar.I32) => "expected bool, found i32",
-        (Scalar.Bool, Scalar.Unit) => "expected bool, found Unit",
-        (Scalar.Unit, Scalar.I32) => "expected Unit, found i32",
-        (Scalar.Unit, Scalar.Bool) => "expected Unit, found bool",
-        _ => "scalar type does not match the expected type"
+    if let ValueType.Callable(_) = expected {
+        record_type_mismatch(mut body, expected, actual, span)
+        throw CheckError(CheckPhase.Type, span, "value does not match the expected callable type")
     }
-    throw CheckError(CheckPhase.Type, span, message)
+    if let ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) = expected {
+        record_type_mismatch(mut body, expected, actual, span)
+        throw CheckError(CheckPhase.Type, span, "value does not match the expected raw pointer type")
+    }
+    if let ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) = actual {
+        record_type_mismatch(mut body, expected, actual, span)
+        throw CheckError(CheckPhase.Type, span, "expected a scalar, found a raw pointer")
+    }
+    if let ValueType.VaList = actual { throw CheckError(CheckPhase.Ownership, span, "a variadic cursor cannot escape its invocation") }
+    if let present(exp_scalar) = body.integers.known_or_default(expected), let present(got_scalar) = body.integers.known_or_default(actual) {
+        record_type_mismatch(mut body, ValueType.Concrete(exp_scalar), ValueType.Concrete(got_scalar), span)
+        let message = match (exp_scalar, got_scalar) {
+            (Scalar.I32, Scalar.Bool) => "expected i32, found bool",
+            (Scalar.I32, Scalar.Unit) => "expected i32, found Unit",
+            (Scalar.Bool, Scalar.I32) => "expected bool, found i32",
+            (Scalar.Bool, Scalar.Unit) => "expected bool, found Unit",
+            (Scalar.Unit, Scalar.I32) => "expected Unit, found i32",
+            (Scalar.Unit, Scalar.Bool) => "expected Unit, found bool",
+            _ => "scalar type does not match the expected type"
+        }
+        throw CheckError(CheckPhase.Type, span, message)
+    }
+    record_type_mismatch(mut body, expected, actual, span)
+    throw CheckError(CheckPhase.Type, span, "value does not match the expected type")
 }
 
 fn value_field_type(field: FieldType, span: Span): ValueType throws CheckError {
@@ -1813,6 +2007,12 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
 
 pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
     executable: bool, read libraries: Map<List<u8>, usize> = Map<List<u8>, usize>()): List<CheckedModule> throws CheckError {
+    var detail = alloc.string.from_text("")
+    try check_modules_with_detail(sources, mounts, executable, mut detail, libraries)
+}
+
+pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
+    executable: bool, mut detail: String, read libraries: Map<List<u8>, usize> = Map<List<u8>, usize>()): List<CheckedModule> throws CheckError {
     if sources.is_empty() { throw unsupported(Span(0, 0, 0)) }
     var clock = std.time.now()
     let (scopes, constant_items) = try collect_scopes(sources, mounts, libraries, false)
@@ -1889,34 +2089,17 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
             }
         }
     }
-    var entry: usize? = none
-    if executable {
-        let parsed = read source_file(sources, 0).syntax
-        let present(main) = declarations[0].names.get(b"main".to_vec()) else {
-            let root = try root_node(parsed)
-            throw CheckError(CheckPhase.Name, Span(root.span.source, 0, 0), "missing entry function 'main'")
-        }
-        let present(index) = declarations[0].definition_ids[*main] else {
-            throw CheckError(CheckPhase.Type, node(parsed, declarations[0].function_headers[*main].declaration).span,
-                "entry function cannot be generic")
-        }
+    if executable, let present(main) = declarations[0].names.get(b"main".to_vec()),
+        let present(index) = declarations[0].definition_ids[*main],
+        uninferred.contains((0usize, index)) {
         // A body that could not be inferred is checked against i32, so its own error is the one
         // reported, as the seed reports it, rather than the entry signature.
-        if uninferred.contains((0usize, index)) { declarations[0].functions[index].result = DataType.Scalar(Scalar.I32) }
-        let function = read declarations[0].functions[index]
-        if function.error.is_present() {
-            throw CheckError(CheckPhase.Effects, node(parsed, function.declaration).span,
-                "entry function cannot expose an unhandled typed failure")
-        }
-        if !function.result.is_scalar(Scalar.I32) || !function.parameters.is_empty() {
-            throw CheckError(CheckPhase.Type, node(parsed, function.declaration).span, "entry function must have no parameters and return i32")
-        }
-        entry = present(index)
+        declarations[0].functions[index].result = DataType.Scalar(Scalar.I32)
     }
     let no_type_arguments = List<GenericArgument>()
     var initializers = with_capacity<BodyFacts>(constant_items.len())
     for constant in constant_items.as_slice() {
-        if constant.elements.is_present() || (if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct | ConstantType.Deferred(_) = constant.ty { true } else { false }) {
+        if constant.elements.is_present() || (if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct(_, _) | ConstantType.Deferred(_) = constant.ty { true } else { false }) {
             initializers.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>()))
             continue
         }
@@ -1930,13 +2113,14 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
         let context = Context(source_file(sources, owner), read sources, FunctionId(owner, 0usize), read declarations,
             read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
             no_type_arguments.as_slice(), read applications.tuples)
-        let checked = capture check_body(context, constant.initializer, constant.ty.value_type(), true, false)
+        let checked = capture check_body_with_detail(context, constant.initializer, constant.ty.value_type(), true, false, false, mut detail)
         let definition = match take checked {
             success(definition) => take definition,
             failure(error) => {
                 if constant.is_static &&
                     ((if let CheckPhase.Feature = error.phase { error.message == "unsupported expression in native required constant" } else { false }) ||
                      (if let CheckPhase.Constant = error.phase { error.message == "non-const function cannot be called in a constant expression" } else { false })) {
+                    detail = alloc.string.from_text("")
                     throw CheckError(CheckPhase.Constant, error.span, "static initializer requires a validated constant expression")
                 }
                 throw error
@@ -2010,7 +2194,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
                     } else { ValueType.from_result(function.result) }
                     (expected, false)
                 }
-                match take capture check_body(context, function.body, expected, false, function.unsafe_call, asynchronous) {
+                match take capture check_body_with_detail(context, function.body, expected, false, function.unsafe_call, asynchronous, mut detail) {
                     success(d) => take d,
                     failure(error) => {
                         throw error
@@ -2272,6 +2456,31 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
             try empty_cell_initializer(context, constant.initializer)
             statics.push((mettle_types.StaticInitializer.EmptyOptionalCell(payload), node(context.source.syntax, constant.initializer).span))
         }
+        if let ConstantType.StaticProduct(annotation_id, decl_span) = constant.ty, !constant.mutable {
+            let owner = constant.module_index
+            let context = Context(source_file(sources, owner), read sources, FunctionId(owner, 0usize), read declarations,
+                read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
+                no_type_arguments.as_slice(), read applications.tuples)
+            let annotation = node(context.source.syntax, annotation_id)
+            let product = if let present(applied) = declarations[owner].product_applications.get(annotation.span.begin) {
+                present(*applied)
+            } else {
+                let head = if annotation.kind.is(NodeKind.TypeApply) { node(context.source.syntax, child(context.source.syntax, annotation, 0u32)) } else { annotation }
+                if let success(present(NominalType.Product(found))) = capture annotation_nominal(sources, declarations,
+                    mounts[sources[owner].package_index], libraries, owner, head) { present(found) } else { none }
+            }
+            if let present(product) = product {
+                let origin = if let present(app) = declarations[product.module_index].products[product.index].application.as_view() { app.origin } else { product }
+                let bare_unsafe_cell = if let present(core_root) = libraries.get(b"core".to_vec()),
+                    let present(cell) = declared_module(sources, *core_root, b"cell".to_vec()),
+                    origin.module_index == cell.index {
+                    declarations[origin.module_index].products[origin.index].name.as_slice() == b"UnsafeCell"
+                } else { false }
+                if !bare_unsafe_cell && generics.obligations.thread_denied(context, GenericArgument.Named(Pointee.Product(product)), true) {
+                    throw CheckError(CheckPhase.Type, decl_span, "immutable static storage requires a Shareable type")
+                }
+            }
+        }
         if let present(array) = constant.elements {
             var elements = with_capacity<u128>(array.count)
             if array.repeat {
@@ -2294,6 +2503,40 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
             let span = node(source_file(sources, constant.module_index).syntax, constant.initializer).span
             constant_arrays.push(CheckedConstantArray(index, constant.ty.scalar(), take elements, span, array.static_storage))
         }
+    }
+    var entry: usize? = none
+    if executable {
+        let parsed = read source_file(sources, 0).syntax
+        let present(main) = declarations[0].names.get(b"main".to_vec()) else {
+            let root = try root_node(parsed)
+            throw CheckError(CheckPhase.Name, Span(root.span.source, 0, 0), "missing entry function 'main'")
+        }
+        let present(index) = declarations[0].definition_ids[*main] else {
+            throw CheckError(CheckPhase.Type, node(parsed, declarations[0].function_headers[*main].declaration).span,
+                "entry function cannot be generic")
+        }
+        let function = read declarations[0].functions[index]
+        let entry_node = node(parsed, function.declaration)
+        let entry_features = declaration.source_items.function_target_features(source_file(sources, 0).bytes.as_slice(), parsed, entry_node)
+        for feat in entry_features.as_slice() {
+            if !declaration.source_items.baseline_target_feature(feat.as_slice()) {
+                var attr_count = 0u32
+                let child_count = entry_node.children.end - entry_node.children.begin
+                while attr_count < child_count && node(parsed, child(parsed, entry_node, attr_count)).kind.is(NodeKind.Attribute) {
+                    attr_count += 1u32
+                }
+                throw CheckError(CheckPhase.Feature, declaration.source_items.item_keyword_span(parsed, entry_node, attr_count),
+                    "hosted entry requires baseline target feature availability")
+            }
+        }
+        if function.error.is_present() {
+            throw CheckError(CheckPhase.Effects, node(parsed, function.declaration).span,
+                "entry function cannot expose an unhandled typed failure")
+        }
+        if !function.result.is_scalar(Scalar.I32) || !function.parameters.is_empty() {
+            throw CheckError(CheckPhase.Type, node(parsed, function.declaration).span, "entry function must have no parameters and return i32")
+        }
+        entry = present(index)
     }
     bodies.reverse()
     product_states.reverse()

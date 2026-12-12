@@ -496,8 +496,8 @@ fn is_local_live(read builder: Builder, read expressions: BodyFacts, local_id: u
         while ei > 0usize {
             ei -= 1usize
             match evs[ei] {
-                LocalEvent.Initialize(id) => { if id == local_id { found = present(true); break } },
-                LocalEvent.Move(id) => { if id == local_id { found = present(false); break } },
+                LocalEvent.Initialize(id) | LocalEvent.Assign(id, _) => { if id == local_id { found = present(true); break } },
+                LocalEvent.Move(id) | LocalEvent.Declare(id, _) => { if id == local_id { found = present(false); break } },
                 LocalEvent.Read(_, _) => {}
             }
         }

@@ -275,7 +275,6 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                 if value.is_non_scalar() { throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion") }
                 let scalar = body.integers.known(value).or(Scalar.I32)
                 if !scalar.casts_to(target) {
-                    if target.is(Scalar.Char) { throw CheckError(CheckPhase.Type, item.span, "only u8 can be cast to char") }
                     throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion")
                 }
                 present(ValueType.Concrete(target))
@@ -955,14 +954,14 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             }
             if let present(found) = try checked_place(context, mut body, id) {
                 if found.borrowed_field && !projecting && context.owns_value(found.target.scalar) {
-                    throw CheckError(CheckPhase.Ownership, item.span, "cannot move from a borrowed place")
+                    throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of a viewed place")
                 }
                 if !projecting, let present((member, split_on_binding)) = try owned_product_field_place(context, body, id, found) {
                     let owned = context.owns_value(found.target.scalar)
                     let outcome = if let present(ValueType.Outcome(_)) = found.target.scalar { split_on_binding } else { false }
                     if owned || outcome {
                         if try place_is_borrowed(context, body, id, found) {
-                            throw CheckError(CheckPhase.Ownership, item.span, "cannot move from a borrowed place")
+                            throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of a viewed place")
                         }
                         let _ = body.taken_places.insert((found.path.root.parameter, found.path.root.index))
                         try body.check_unloaned(found.path.root, found.path.fields.as_slice(), item.span, reachable, LoanMode.Exclusive)
@@ -1167,7 +1166,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                 present(ValueType.AtomicPlace(scalar))
             } else if let ConstantType.StaticOptionalCell(_, _) = constant.ty {
                 throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of static storage")
-            } else if let ConstantType.StaticProduct = constant.ty {
+            } else if let ConstantType.StaticProduct(_, _) = constant.ty {
                 if !projecting { throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of static storage") }
                 throw unsupported(item.span)
             } else if let ConstantType.Deferred(_) = constant.ty {

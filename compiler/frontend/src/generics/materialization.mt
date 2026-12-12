@@ -325,9 +325,9 @@ fn find_generic_extension_member(read sources: List<SourceModule>, read declarat
                 if !origin.is(app.origin) { continue }
                 var substitutions = Map<List<u8>, TypeIdentity>()
                 var matched = true
+                var arg_i = 0usize
                 if target_node.kind.is(NodeKind.TypeApply) {
                     let t_args = node(parsed, child(parsed, target_node, 1u32))
-                    var arg_i = 0usize
                     for pos in t_args.children.begin..t_args.children.end {
                         let raw = node(parsed, parsed.children[pos as usize])
                         if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
@@ -346,11 +346,32 @@ fn find_generic_extension_member(read sources: List<SourceModule>, read declarat
                         arg_i += 1usize
                     }
                 }
+                let template_params = read declarations[origin.module_index].products[origin.index].parameters
+                if matched && arg_i < app.arguments.len() {
+                    let origin_source = source_file(sources, origin.module_index)
+                    let origin_mounts = read mounts[sources[origin.module_index].package_index]
+                    for rem_i in arg_i..app.arguments.len() {
+                        if rem_i >= template_params.len() { matched = false; break }
+                        let present(def_node) = template_params[rem_i].default_type else { matched = false; break }
+                        if let success(present(NominalType.Product(def_prod))) = capture annotation_nominal(sources, declarations,
+                            origin_mounts, libraries, origin.module_index, def_node) {
+                            let ok_def = if let TypeIdentity.Named(Pointee.Product(actual_prod)) = app.arguments[rem_i] {
+                                actual_prod.is(def_prod)
+                            } else { false }
+                            if !ok_def { matched = false; break }
+                        } else if def_node.kind.is(NodeKind.TypeName) && def_node.children.end - def_node.children.begin == 1u32,
+                            let success(dp) = take capture name(origin_source.bytes.as_slice(), origin_source.syntax,
+                                node(origin_source.syntax, child(origin_source.syntax, def_node, 0u32))),
+                            let present(dsc) = primitive_scalar(dp.as_slice()) {
+                            let ok_sc = if let TypeIdentity.Named(Pointee.Scalar(actual_sc)) = app.arguments[rem_i] { actual_sc.is(dsc) } else { false }
+                            if !ok_sc { matched = false; break }
+                        } else { matched = false; break }
+                    }
+                }
                 if !matched { continue }
                 if check_bounds && !meets_copy_bounds(sources, declarations, owner, node(parsed, child(parsed, item, gp_offset)), substitutions) {
                     continue
                 }
-                let template_params = read declarations[origin.module_index].products[origin.index].parameters
                 for i in 0usize..template_params.len() {
                     if i < app.arguments.len() && !substitutions.contains_key(template_params[i].name) {
                         let arg_val = app.arguments[i]
@@ -845,6 +866,45 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
     let source = source_file(sources, ext_owner)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
+    let member_syntax = node(parsed, member_id)
+    for ci in member_syntax.children.begin..member_syntax.children.end {
+        let clause = node(parsed, parsed.children[ci as usize])
+        if !clause.kind.is(NodeKind.Constraints) { continue }
+        for at in clause.children.begin..clause.children.end {
+            let entry = node(parsed, parsed.children[at as usize])
+            if !entry.kind.is(NodeKind.Constraint) || entry.children.end - entry.children.begin != 2u32 { continue }
+            let subject = node(parsed, child(parsed, entry, 0u32))
+            if !subject.kind.is(NodeKind.TypeName) { continue }
+            let success(sub_name) = take capture name(bytes, parsed, subject) else { continue }
+            let present(sub_id) = substitutions.get(sub_name) else { continue }
+            let list = node(parsed, child(parsed, entry, 1u32))
+            if !list.kind.is(NodeKind.Bounds) { continue }
+            for bi in list.children.begin..list.children.end {
+                let bound = node(parsed, parsed.children[bi as usize])
+                let bword = read bytes[bound.span.begin as usize..bound.span.end as usize]
+                if bword == b"Unpin", let TypeIdentity.Named(Pointee.Product(target_prod)) = *sub_id {
+                    if super.obligations.unpin_denied_product_raw(sources, declarations, layouts, mounts, libraries, target_prod) {
+                        throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy Unpin")
+                    }
+                } else if bword == b"Freeze", let TypeIdentity.Named(Pointee.Product(target_prod)) = *sub_id {
+                    if super.obligations.freeze_denied_product_raw(sources, declarations, layouts, mounts, libraries, target_prod) {
+                        throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy Freeze")
+                    }
+                } else if bword == b"Thin" {
+                    let unsized = match *sub_id {
+                        TypeIdentity.Text | TypeIdentity.Slice(_) => true,
+                        TypeIdentity.Named(Pointee.Product(target_prod)) => super.super.has_byte_tail(layouts[target_prod.module_index][target_prod.index]),
+                        _ => false
+                    }
+                    if unsized { throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy Thin") }
+                } else if bword == b"Copy", let TypeIdentity.Named(Pointee.Product(target_prod)) = *sub_id {
+                    if !declarations[target_prod.module_index].products[target_prod.index].copyable {
+                        throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy Copy")
+                    }
+                }
+            }
+        }
+    }
     let has_parent = sources[ext_owner].parent.is_present()
     let (header, locals) = if is_constructor {
         try constructor_header(bytes, parsed, member_id, has_parent, product)

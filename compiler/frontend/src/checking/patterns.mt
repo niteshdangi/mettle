@@ -138,7 +138,7 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
     let fields = read variant.types
     if fields.len() != (item.children.end - position) as usize {
         if fields.is_empty() { throw CheckError(CheckPhase.Type, item.span, "fieldless enum pattern cannot have payloads") }
-        throw CheckError(CheckPhase.Type, item.span, "enum pattern has the wrong number of payload fields")
+        throw CheckError(CheckPhase.Type, item.span, "pattern payload count does not match variant")
     }
     let binding = if fields.is_empty() && !read_payload && enumeration.copyable { Binding.PatternVariant(variant.discriminant_bits) } else {
         if !fields.is_empty() && !bind_payload && !read_payload { throw unsupported(item.span) }
@@ -680,7 +680,7 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
         body.restore_scope(mark)
     }
     if (!succeeded && nested_ok < 2usize) || (!failed && (owned_error.is_present() || nested_err < 2usize)) {
-        throw CheckError(CheckPhase.Type, item.span, "nonexhaustive match")
+        throw CheckError(CheckPhase.Type, item.span, "non-exhaustive match")
     }
     if let present(final_val) = result {
         for position in (item.children.begin + 1u32)..item.children.end {
@@ -1040,6 +1040,78 @@ fn join_match(mut body: Body, result: ValueType?, branch: ValueType?, span: Span
     throw CheckError(CheckPhase.Type, span, "match arms must have the same result type")
 }
 
+// Bias signed bits into unsigned order so even i128::MIN and u128::MAX
+// can be represented without a wider type. Intervals have inclusive ends.
+copy type ScalarInterval { low: u128; high: u128 }
+
+fn domain_max(scalar: Scalar): u128 {
+    if scalar.is(Scalar.Bool) { return 1u128 }
+    if scalar.is(Scalar.Char) { return 0x10ffffu128 }
+    scalar.integer_mask()
+}
+
+fn ordered_bits(read body: Body, id: NodeId, scalar: Scalar, span: Span): u128 throws CheckError {
+    let present(fact) = checked_fact(body, id) else { throw unsupported(span) }
+    let present(bits) = fact.integer else { throw unsupported(span) }
+    if scalar.is_signed() { bits ^ (1u128 << (scalar.integer_width() - 1u32)) } else { bits }
+}
+
+// Merge overlapping or adjacent intervals. Subtract only in increasing
+// order so adjacency at the largest endpoint never wraps.
+fn cover_interval(mut ranges: List<ScalarInterval>, interval: ScalarInterval): bool {
+    var low = interval.low
+    var high = interval.high
+    var at = 0usize
+    while at < ranges.len() {
+        let old = ranges[at]
+        if old.low <= low && old.high >= high { return false }
+        if (old.high < low && low - old.high > 1u128) ||
+            (high < old.low && old.low - high > 1u128) {
+            at += 1usize
+            continue
+        }
+        if old.low < low { low = old.low }
+        if old.high > high { high = old.high }
+        let _ = ranges.swap_remove(at)
+    }
+    ranges.push(ScalarInterval(low, high))
+    true
+}
+
+fn cover_pattern<region r>(read context: Context<region r>, read body: Body, id: NodeId,
+    scalar: Scalar, mut ranges: List<ScalarInterval>, mut redundant: List<Span>): bool throws CheckError {
+    let parsed = read context.source.syntax
+    let pattern = node(parsed, id)
+    if pattern.kind.is(NodeKind.PatternAt) {
+        return try cover_pattern(context, body, child(parsed, pattern, 1u32), scalar, mut ranges, mut redundant)
+    }
+    if pattern.kind.is(NodeKind.PatternOr) {
+        var useful = false
+        for i in pattern.children.begin..pattern.children.end {
+            let part = parsed.children[i as usize]
+            if try cover_pattern(context, body, part, scalar, mut ranges, mut redundant) {
+                useful = true
+            } else if redundant.is_empty() {
+                redundant.push(node(parsed, part).span)
+            }
+        }
+        return useful
+    }
+    if pattern.kind.is(NodeKind.PatternWildcard) || pattern.kind.is(NodeKind.Name) {
+        return cover_interval(mut ranges, ScalarInterval(0u128, domain_max(scalar)))
+    }
+    if pattern.kind.is(NodeKind.PatternRange) {
+        let low = try ordered_bits(body, child(parsed, pattern, 0u32), scalar, pattern.span)
+        let high = try ordered_bits(body, child(parsed, pattern, 1u32), scalar, pattern.span)
+        let op = try operator_span(parsed, pattern)
+        let bytes = context.source.bytes.as_slice()
+        let inclusive = read bytes[op.begin as usize..op.end as usize] == b"..="
+        return cover_interval(mut ranges, ScalarInterval(low, if inclusive { high } else { high - 1u128 }))
+    }
+    let bit = try ordered_bits(body, id, scalar, pattern.span)
+    cover_interval(mut ranges, ScalarInterval(bit, bit))
+}
+
 internal fn check_scalar_pattern<region r>(read context: Context<region r>, mut body: Body,
     id: NodeId, scalar: Scalar, register_bindings: bool = true): Unit throws CheckError {
     let parsed = read context.source.syntax
@@ -1144,7 +1216,22 @@ internal fn check_scalar_pattern<region r>(read context: Context<region r>, mut 
         let limit = if scalar.is_signed() { (mask >> 1u32) + (negative as u128) } else { mask }
         let mismatched_suffix = if let present(declared) = suffix { !declared.is(scalar) } else { false }
         if mismatched_suffix || (negative && !scalar.is_signed()) || magnitude > limit {
-            throw CheckError(CheckPhase.Type, pattern.span, "integer pattern does not fit the scrutinee type")
+            let msg = match scalar {
+                Scalar.I8 => "pattern literal is outside the i8 range",
+                Scalar.I16 => "pattern literal is outside the i16 range",
+                Scalar.I32 => "pattern literal is outside the i32 range",
+                Scalar.I64 => "pattern literal is outside the i64 range",
+                Scalar.I128 => "pattern literal is outside the i128 range",
+                Scalar.Isize => "pattern literal is outside the isize range",
+                Scalar.U8 => "pattern literal is outside the u8 range",
+                Scalar.U16 => "pattern literal is outside the u16 range",
+                Scalar.U32 => "pattern literal is outside the u32 range",
+                Scalar.U64 => "pattern literal is outside the u64 range",
+                Scalar.U128 => "pattern literal is outside the u128 range",
+                Scalar.Usize => "pattern literal is outside the usize range",
+                _ => "pattern literal is outside the integer range"
+            }
+            throw CheckError(CheckPhase.Type, pattern.span, msg)
         }
         if negative { 0u128.wrapping_sub(magnitude) & mask } else { magnitude }
     } else if scalar.is(Scalar.Bool) && (spelling == b"true" || spelling == b"false") {
@@ -1563,13 +1650,29 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         _ => none
     }
     if let present(sc) = scalar_scrutinee {
+        var ranges = List<ScalarInterval>()
+        if sc.is(Scalar.Char) { ranges.push(ScalarInterval(0xd800u128, 0xdfffu128)) }
         var result: ValueType? = none
         for position in (item.children.begin + 1u32)..item.children.end {
             let arm = node(parsed, parsed.children[position as usize])
             let arm_count = arm.children.end - arm.children.begin
             if arm_count != 2u32 && arm_count != 3u32 { throw unsupported(arm.span) }
             let scope = body.shadows.len()
-            try check_scalar_pattern(context, mut body, child(parsed, arm, 0u32), sc, true)
+            let pattern_id = child(parsed, arm, 0u32)
+            try check_scalar_pattern(context, mut body, pattern_id, sc, true)
+            // Guarded arms must be reachable but cannot establish coverage.
+            var saved = List<ScalarInterval>()
+            if arm_count == 3u32 {
+                for entry in ranges.as_slice() { saved.push(entry) }
+            }
+            var redundant = List<Span>()
+            if !(try cover_pattern(context, body, pattern_id, sc, mut ranges, mut redundant)) {
+                throw CheckError(CheckPhase.Type, arm.span, "unreachable match arm")
+            }
+            if !redundant.is_empty() {
+                throw CheckError(CheckPhase.Type, redundant[0usize], "unreachable or-pattern alternative")
+            }
+            if arm_count == 3u32 { ranges = take saved }
             if arm_count == 3u32 {
                 let raw_guard = child(parsed, arm, 1u32)
                 let guard_expr = if node(parsed, raw_guard).kind.is(NodeKind.Guard) {
@@ -1588,6 +1691,9 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                 result = try join_branch_values(context, mut body, result, value, node(parsed, branch).span)
             }
             body.restore_scope(scope)
+        }
+        if ranges.len() != 1usize || ranges[0usize].low != 0u128 || ranges[0usize].high != domain_max(sc) {
+            throw CheckError(CheckPhase.Type, item.span, "non-exhaustive match")
         }
         if let present(final_val) = result {
             for position in (item.children.begin + 1u32)..item.children.end {
@@ -1632,7 +1738,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             body.restore_scope(scope)
         }
         if !exhaustive {
-            throw CheckError(CheckPhase.Type, item.span, "nonexhaustive match")
+            throw CheckError(CheckPhase.Type, item.span, "non-exhaustive match")
         }
         if let present(final_val) = result {
             for position in (item.children.begin + 1u32)..item.children.end {
@@ -1745,7 +1851,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         }
     }
     if remaining != 0usize {
-        throw CheckError(CheckPhase.Type, item.span, "nonexhaustive match")
+        throw CheckError(CheckPhase.Type, item.span, "non-exhaustive match")
     }
     if let present(final_val) = result {
         for position in (item.children.begin + 1u32)..item.children.end {

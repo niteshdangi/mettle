@@ -1,11 +1,12 @@
-import alloc.hash_map.{ Map }
+import alloc.hash_map.{ Map, Set }
 import alloc.vec.{ List, with_capacity }
-import mettle_syntax.{ IndexRange, NodeId, NodeKind, Parsed }
+import mettle_foundation.Span
+import mettle_syntax.{ IndexRange, Kind, NodeId, NodeKind, Parsed }
 import mettle_types.{ DataType, EffectPayload, EnumId, EnumRepresentation, FieldType, InlineHint, ObjectLayout, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
 import super.super.{ ActiveItem, AliasState, AsyncKind, CheckError, CheckPhase, Declarations, EnumVariant, Enumeration, Function, FunctionDeclaration, FunctionId, GenericObligations, GenericType, InherentOwner, ModuleVisibility, NominalType, ProductField, ProductHeader, ProductParameter, ProductState, SourceModule, annotation_nominal, atomic_annotation, atomic_scalar_field, bare_signature, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, constructor_header, dependent_enum_type, dependent_product_type, enumeration, generic_parameter, generic_type_argument, has_byte_tail, imported_module, name, node, optional_cell_annotation, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, receiver_borrow_payload, receiver_borrow_product, ref_cell_application, region_product_type, require_nominal_argument_bounds, resolve_generic_obligations, scalar_array_annotation, signature_header, signature_type, single_read_payload, source_file, sourced_borrow, unsupported }
 import super.super.interface_solving.interfaces
 import super.super.interface_solving.interface_signatures.{ resolve_interface_contracts, resolve_superinterfaces }
-import super.super.interface_solving.interface_conformance.{ InterfaceDefault, check_associated_bounds, implement_abstract_scalar, implement_typed_interface, materialize_interface_default, register_generic_implementations, register_nominal_implementations }
+import super.super.interface_solving.interface_conformance.{ InterfaceDefault, check_associated_bounds, check_implementation_coherence, implement_abstract_scalar, implement_typed_interface, materialize_interface_default, register_generic_implementations, register_nominal_implementations }
 import super.super.interface_solving.interface_defaults.{ check_abstract_interface_defaults, check_safe_typed_contracts }
 import super.super.generics.generic_bodies.dependent_product_parts
 
@@ -55,13 +56,199 @@ internal fn register_product_destructor(read parsed: Parsed, mut declarations: L
     declarations[owner].products[product.index].destructor_function = present(FunctionId(owner, index))
 }
 
+fn constructor_arity(read parsed: Parsed, ctor: mettle_syntax.SyntaxNode): (usize, usize) {
+    let total = ctor.children.end - ctor.children.begin
+    var offset = 0u32
+    while offset < total && !node(parsed, child(parsed, ctor, offset)).kind.is(NodeKind.Parameters) {
+        offset += 1u32
+    }
+    if offset >= total { return (0usize, 0usize) }
+    let params = node(parsed, child(parsed, ctor, offset))
+    var required = 0usize
+    var maximum = 0usize
+    for pos in params.children.begin..params.children.end {
+        let param = node(parsed, parsed.children[pos as usize])
+        var has_default = false
+        for cp in param.children.begin..param.children.end {
+            if node(parsed, parsed.children[cp as usize]).kind.is(NodeKind.DefaultValue) {
+                has_default = true
+                break
+            }
+        }
+        maximum += 1usize
+        if !has_default { required += 1usize }
+    }
+    (required, maximum)
+}
+
+fn check_overlapping_constructors(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>): Unit throws CheckError {
+    // Track (min_arity, max_arity, target_args: List<List<u8>?>) per base ProductId.
+    // `none` in target_args means a generic wildcard parameter; `present(bytes)` means concrete type text.
+    var seen = Map<(usize, usize), List<(usize, usize, List<List<u8>?>)>>()
+    for module_index in 0usize..sources.len() {
+        let source = source_file(sources, module_index)
+        let parsed = read source.syntax
+        let bytes = source.bytes.as_slice()
+        let module_mounts = read mounts[sources[module_index].package_index]
+        for extension in declarations[module_index].generic_extensions.as_slice() {
+            let item = node(parsed, extension.id)
+            if !item.kind.is(NodeKind.Extension) { continue }
+            let marked_unsafe = interfaces.unsafe_extension(bytes, parsed, extension)
+            let gp_offset = extension.offset + (marked_unsafe as u32)
+            let first_child = node(parsed, child(parsed, item, gp_offset))
+            let has_gp = first_child.kind.is(NodeKind.GenericParameters)
+            let target_offset = gp_offset + (has_gp as u32)
+            let total = item.children.end - item.children.begin
+            if total != target_offset + 2u32 { continue }
+            let target_node = node(parsed, child(parsed, item, target_offset))
+            let members = node(parsed, child(parsed, item, target_offset + 1u32))
+            if !members.kind.is(NodeKind.Members) { continue }
+            let head = if target_node.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, target_node, 0u32)) } else { target_node }
+            if !head.kind.is(NodeKind.TypeName) { continue }
+            let success(present(NominalType.Product(origin))) = capture annotation_nominal(sources, declarations,
+                module_mounts, libraries, module_index, head) else { continue }
+            var generic_names = Set<List<u8>>()
+            if has_gp {
+                for p in first_child.children.begin..first_child.children.end {
+                    let gp = node(parsed, parsed.children[p as usize])
+                    if gp.children.begin < gp.children.end,
+                        let success(gn) = take capture name(bytes, parsed, node(parsed, child(parsed, gp, 0u32))) {
+                        let _ = generic_names.insert(gn.as_slice().to_vec())
+                    }
+                }
+            }
+            var pattern = List<List<u8>?>()
+            if target_node.kind.is(NodeKind.TypeApply) {
+                let t_args = node(parsed, child(parsed, target_node, 1u32))
+                for pos in t_args.children.begin..t_args.children.end {
+                    let raw = node(parsed, parsed.children[pos as usize])
+                    if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+                    let success(actual) = capture generic_type_argument(parsed, parsed.children[pos as usize]) else { pattern.push(none); continue }
+                    if actual.kind.is(NodeKind.TypeName) && actual.children.end - actual.children.begin == 1u32,
+                        let success(sp) = take capture name(bytes, parsed, node(parsed, child(parsed, actual, 0u32))),
+                        generic_names.contains(sp) {
+                        pattern.push(none)
+                    } else {
+                        pattern.push(present(bytes[actual.span.begin as usize..actual.span.end as usize].to_vec()))
+                    }
+                }
+            }
+            for pos in members.children.begin..members.children.end {
+                let mid = parsed.children[pos as usize]
+                let mnode = node(parsed, mid)
+                if !mnode.kind.is(NodeKind.Constructor) { continue }
+                let (lo, hi) = constructor_arity(parsed, mnode)
+                let key = (origin.module_index, origin.index)
+                if let present(existing) = seen.get(key) {
+                    for (elo, ehi, epat) in existing.as_slice() {
+                        if lo <= ehi && elo <= hi {
+                            var overlaps = true
+                            let common = if pattern.len() < epat.len() { pattern.len() } else { epat.len() }
+                            for ci in 0usize..common {
+                                if let present(a) = pattern[ci].as_view(), let present(b) = epat[ci].as_view(),
+                                    a.as_slice() != b.as_slice() {
+                                    overlaps = false
+                                    break
+                                }
+                            }
+                            if overlaps {
+                                throw CheckError(CheckPhase.Type, mnode.span, "overlapping constructor argument shapes")
+                            }
+                        }
+                    }
+                }
+                var copy_pat = List<List<u8>?>()
+                for entry in pattern.as_slice() {
+                    if let present(b) = entry.as_view() { copy_pat.push(present(b.as_slice().to_vec())) }
+                    else { copy_pat.push(none) }
+                }
+                if seen.contains_key(key) {
+                    let present(existing) = seen.get_mut(key) else { continue }
+                    existing.push((lo, hi, take copy_pat))
+                } else {
+                    var list = List<(usize, usize, List<List<u8>?>)>()
+                    list.push((lo, hi, take copy_pat))
+                    let _ = seen.insert(key, take list)
+                }
+            }
+        }
+        for extension in declarations[module_index].inherent_extensions.as_slice() {
+            let item = node(parsed, extension.id)
+            if !item.kind.is(NodeKind.Extension) { continue }
+            let target_offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
+            if item.children.end - item.children.begin != target_offset + 2u32 { continue }
+            let target_node = node(parsed, child(parsed, item, target_offset))
+            let members = node(parsed, child(parsed, item, target_offset + 1u32))
+            if !members.kind.is(NodeKind.Members) { continue }
+            let head = if target_node.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, target_node, 0u32)) } else { target_node }
+            if !head.kind.is(NodeKind.TypeName) { continue }
+            let success(present(NominalType.Product(target_prod))) = capture annotation_nominal(sources, declarations,
+                module_mounts, libraries, module_index, head) else { continue }
+            let origin = if let present(app) = declarations[target_prod.module_index].products[target_prod.index].application.as_view() {
+                app.origin
+            } else { target_prod }
+            var pattern = List<List<u8>?>()
+            if target_node.kind.is(NodeKind.TypeApply) {
+                let t_args = node(parsed, child(parsed, target_node, 1u32))
+                for pos in t_args.children.begin..t_args.children.end {
+                    let raw = node(parsed, parsed.children[pos as usize])
+                    if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+                    let success(actual) = capture generic_type_argument(parsed, parsed.children[pos as usize]) else { pattern.push(none); continue }
+                    pattern.push(present(bytes[actual.span.begin as usize..actual.span.end as usize].to_vec()))
+                }
+            }
+            for pos in members.children.begin..members.children.end {
+                let mid = parsed.children[pos as usize]
+                let mnode = node(parsed, mid)
+                if !mnode.kind.is(NodeKind.Constructor) { continue }
+                let (lo, hi) = constructor_arity(parsed, mnode)
+                let key = (origin.module_index, origin.index)
+                if let present(existing) = seen.get(key) {
+                    for (elo, ehi, epat) in existing.as_slice() {
+                        if lo <= ehi && elo <= hi {
+                            var overlaps = true
+                            let common = if pattern.len() < epat.len() { pattern.len() } else { epat.len() }
+                            for ci in 0usize..common {
+                                if let present(a) = pattern[ci].as_view(), let present(b) = epat[ci].as_view(),
+                                    a.as_slice() != b.as_slice() {
+                                    overlaps = false
+                                    break
+                                }
+                            }
+                            if overlaps {
+                                throw CheckError(CheckPhase.Type, mnode.span, "overlapping constructor argument shapes")
+                            }
+                        }
+                    }
+                }
+                var copy_pat = List<List<u8>?>()
+                for entry in pattern.as_slice() {
+                    if let present(b) = entry.as_view() { copy_pat.push(present(b.as_slice().to_vec())) }
+                    else { copy_pat.push(none) }
+                }
+                if seen.contains_key(key) {
+                    let present(existing) = seen.get_mut(key) else { continue }
+                    existing.push((lo, hi, take copy_pat))
+                } else {
+                    var list = List<(usize, usize, List<List<u8>?>)>()
+                    list.push((lo, hi, take copy_pat))
+                    let _ = seen.insert(key, take list)
+                }
+            }
+        }
+    }
+}
+
 internal fn resolve_signatures(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>): Unit throws CheckError {
     try resolve_interface_contracts(sources, mut declarations, layouts, mounts, libraries)
     try resolve_superinterfaces(sources, mut declarations, mounts, libraries)
     try check_safe_typed_contracts(sources, declarations, layouts, mounts, libraries)
+    try check_implementation_coherence(sources, declarations, mounts, libraries)
     try register_nominal_implementations(sources, mut declarations, layouts, mounts, libraries)
+    try check_overlapping_constructors(sources, declarations, mounts, libraries)
     var interface_defaults = List<InterfaceDefault>()
     register_generic_implementations(sources, mut declarations, mounts, libraries, mut interface_defaults)
     match capture check_associated_bounds(sources, declarations, layouts, mounts, libraries) {
@@ -90,11 +277,101 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
     for scope in declarations.as_slice() {
         if scope.interfaces.has_interfaces() { has_interfaces = true; break }
     }
+    var inherent_consts = Map<(u8, usize, usize, List<u8>), Span>()
     for module_index in 0usize..sources.len() {
         let source = source_file(sources, module_index)
         let parsed = read source.syntax
         let bytes = source.bytes.as_slice()
         let package_index = sources[module_index].package_index
+        for extension in declarations[module_index].generic_extensions.as_slice() {
+            let item = node(parsed, extension.id)
+            let offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
+            if item.kind.is(NodeKind.NegativeExtension) && item.children.end - item.children.begin >= offset + 3u32 {
+                let binder = node(parsed, child(parsed, item, offset))
+                let contract = node(parsed, child(parsed, item, offset + 2u32))
+                if binder.kind.is(NodeKind.GenericParameters) && contract.kind.is(NodeKind.TypeName) &&
+                    read bytes[contract.span.begin as usize..contract.span.end as usize] == b"Unpin" {
+                    var has_bounds = item.children.end - item.children.begin > offset + 3u32
+                    for pi in binder.children.begin..binder.children.end {
+                        let param = node(parsed, parsed.children[pi as usize])
+                        if param.children.end - param.children.begin >= 2u32 { has_bounds = true; break }
+                    }
+                    if has_bounds {
+                        throw CheckError(CheckPhase.Type, item.span, "negative Unpin declarations cannot specialize bounds")
+                    }
+                }
+                continue
+            }
+            if !item.kind.is(NodeKind.Extension) || item.children.end - item.children.begin < offset + 3u32 { continue }
+            let binder = node(parsed, child(parsed, item, offset))
+            let target = node(parsed, child(parsed, item, offset + 1u32))
+            if !binder.kind.is(NodeKind.GenericParameters) { continue }
+            var used_names = Set<List<u8>>()
+            for ti in target.tokens.begin..target.tokens.end {
+                let tok = parsed.tokens[ti as usize]
+                if let present(ident) = tok.identifier(bytes) { let _ = used_names.insert(ident.as_slice().to_vec()) }
+            }
+            let item_count = item.children.end - item.children.begin
+            if offset + 2u32 < item_count {
+                let next_node = node(parsed, child(parsed, item, offset + 2u32))
+                if !next_node.kind.is(NodeKind.Members) && !next_node.kind.is(NodeKind.Constraints) {
+                    for ti in next_node.tokens.begin..next_node.tokens.end {
+                        let tok = parsed.tokens[ti as usize]
+                        if let present(ident) = tok.identifier(bytes) { let _ = used_names.insert(ident.as_slice().to_vec()) }
+                    }
+                }
+            }
+            for ci in (offset + 2u32)..item_count {
+                let cnode = node(parsed, child(parsed, item, ci))
+                if cnode.kind.is(NodeKind.Constraints) {
+                    for wi in cnode.children.begin..cnode.children.end {
+                        let clause = node(parsed, parsed.children[wi as usize])
+                        var has_eq = false
+                        for ti in clause.tokens.begin..clause.tokens.end {
+                            let sp = parsed.tokens[ti as usize].span
+                            if read bytes[sp.begin as usize..sp.end as usize] == b"=" { has_eq = true; break }
+                        }
+                        if has_eq {
+                            for ti in clause.tokens.begin..clause.tokens.end {
+                                let tok = parsed.tokens[ti as usize]
+                                if let present(ident) = tok.identifier(bytes) { let _ = used_names.insert(ident.as_slice().to_vec()) }
+                            }
+                        }
+                    }
+                }
+            }
+            for pi in binder.children.begin..binder.children.end {
+                let param = node(parsed, parsed.children[pi as usize])
+                if param.children.end - param.children.begin >= 2u32 {
+                    var seen_eq = false
+                    for ti in param.tokens.begin..param.tokens.end {
+                        let tok = parsed.tokens[ti as usize]
+                        let sp = tok.span
+                        if read bytes[sp.begin as usize..sp.end as usize] == b"=" {
+                            seen_eq = true
+                            continue
+                        }
+                        if seen_eq, let present(ident) = tok.identifier(bytes) {
+                            let _ = used_names.insert(ident.as_slice().to_vec())
+                        }
+                    }
+                }
+            }
+            for pi in binder.children.begin..binder.children.end {
+                let param = node(parsed, parsed.children[pi as usize])
+                if param.children.begin == param.children.end { continue }
+                if let present(op) = param.operation {
+                    let marker = parsed.tokens[op as usize].span
+                    if read bytes[marker.begin as usize..marker.end as usize] == b"region" { continue }
+                }
+                let param_name_node = node(parsed, child(parsed, param, 0u32))
+                if let success(param_name) = take capture name(bytes, parsed, param_name_node) {
+                    if !used_names.contains(param_name) {
+                        throw CheckError(CheckPhase.Type, item.span, "unconstrained implementation parameter")
+                    }
+                }
+            }
+        }
         for index in 0usize..declarations[module_index].products.len() {
             let product = ProductId(module_index, index)
             let header = read declarations[module_index].products[index]
@@ -224,7 +501,31 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                     }
                     continue
                 }
-                if member_node.kind.is(NodeKind.Constant) { continue }
+                if member_node.kind.is(NodeKind.Constant) {
+                    var c_offset = 0u32
+                    let c_children = member_node.children.end - member_node.children.begin
+                    while c_offset < c_children {
+                        let part = node(parsed, child(parsed, member_node, c_offset))
+                        if !part.kind.is(NodeKind.Attribute) && !part.kind.is(NodeKind.Visibility) && !part.kind.is(NodeKind.Modifier) { break }
+                        c_offset += 1u32
+                    }
+                    if c_offset < c_children {
+                        let member_span = member_node.span
+                        let const_name = try name(bytes, parsed, node(parsed, child(parsed, member_node, c_offset)))
+                        if let InherentOwner.Enumeration(e) = owner {
+                            if declarations[e.module_index].enumerations[e.index].variant_indices.contains_key(const_name) {
+                                throw CheckError(CheckPhase.Name, member_span, "duplicate associated item")
+                            }
+                        }
+                        if declarations[target_module].inherent_methods.contains_key((owner_kind, owner_index, const_name.as_slice().to_vec())) {
+                            throw CheckError(CheckPhase.Name, member_span, "duplicate associated item")
+                        }
+                        if inherent_consts.insert((owner_kind, target_module, owner_index, take const_name), member_span).is_present() {
+                            throw CheckError(CheckPhase.Name, member_node.span, "duplicate associated constant")
+                        }
+                    }
+                    continue
+                }
                 var attr_offset = 0u32
                 let total_children = member_node.children.end - member_node.children.begin
                 while attr_offset < total_children && node(parsed, child(parsed, member_node, attr_offset)).kind.is(NodeKind.Attribute) {
@@ -234,6 +535,9 @@ internal fn resolve_signatures(read sources: List<SourceModule>, mut declaration
                     sources[module_index].parent.is_present(), present(owner)) {
                     success(v) => take v,
                     failure(error) => { throw error }
+                }
+                if let present(const_span) = inherent_consts.get((owner_kind, target_module, owner_index, identifier.as_slice().to_vec())) {
+                    throw CheckError(CheckPhase.Name, *const_span, "duplicate associated item")
                 }
                 let key = (owner_kind, owner_index, take identifier)
                 let target = FunctionDeclaration(module_index, declarations[module_index].function_headers.len())

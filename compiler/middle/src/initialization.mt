@@ -4,7 +4,7 @@ import mettle_foundation.Span
 import mettle_ir.Terminator
 import super.{ LocalEvent, LoweringError, PendingBlock }
 
-copy enum Initialization { RequiresEntry, Initialized, Moved }
+copy enum Initialization { RequiresEntry, Initialized, Moved, Declared }
 
 pub parent fn successors(read terminator: Terminator): (usize?, usize?) {
     match terminator {
@@ -26,6 +26,8 @@ pub parent fn verify_initialization(read blocks: List<PendingBlock>): Unit throw
     var visit = List<usize>()
     visit.push(0usize)
     var transfers = Map<(usize, usize), Initialization>()
+    var immutable = Set<usize>()
+    var first_writes = List<(usize, usize, Span)>()
     var required_reads = List<(usize, usize, Span)>()
     while let present(block) = visit.pop() {
         let current = read blocks[block]
@@ -43,16 +45,39 @@ pub parent fn verify_initialization(read blocks: List<PendingBlock>): Unit throw
         }
         for event in current.locals.as_slice() {
             let slot = match event {
-                LocalEvent.Read(slot, _) | LocalEvent.Move(slot) | LocalEvent.Initialize(slot) => slot
+                LocalEvent.Read(slot, _) => slot,
+                LocalEvent.Move(slot) => slot,
+                LocalEvent.Initialize(slot) => slot,
+                LocalEvent.Declare(slot, _) => slot,
+                LocalEvent.Assign(slot, _) => slot
             }
             let state = match event {
                 LocalEvent.Read(_, span) => {
                     if let present(previous) = transfers.get((block, slot)) {
+                        if let Initialization.Declared = *previous { throw LoweringError.DelayedBinding(span, false) }
                         if let Initialization.Moved = *previous { throw LoweringError.Uninitialized(span) }
                         continue
                     }
                     required_reads.push((block, slot, span))
                     Initialization.RequiresEntry
+                },
+                LocalEvent.Declare(id, single) => {
+                    if single { let _ = immutable.insert(id) }
+                    Initialization.Declared
+                },
+                LocalEvent.Assign(id, span) => {
+                    if immutable.contains(id) {
+                        if let present(previous) = transfers.get((block, id)) {
+                            match *previous {
+                                Initialization.Initialized => { throw LoweringError.DelayedBinding(span, true) },
+                                Initialization.Declared => {},
+                                _ => { first_writes.push((block, id, span)) }
+                            }
+                        } else {
+                            first_writes.push((block, id, span))
+                        }
+                    }
+                    Initialization.Initialized
                 },
                 LocalEvent.Move(_) => Initialization.Moved,
                 LocalEvent.Initialize(_) => Initialization.Initialized
@@ -67,10 +92,28 @@ pub parent fn verify_initialization(read blocks: List<PendingBlock>): Unit throw
         while let present(current) = visit.pop() {
             for previous in predecessors[current].as_slice() {
                 if let present(state) = transfers.get((previous, slot)) {
+                    if let Initialization.Declared = *state { throw LoweringError.DelayedBinding(span, false) }
                     if let Initialization.Moved = *state { throw LoweringError.Uninitialized(span) }
                     if let Initialization.Initialized = *state { continue }
                 }
                 if checked.insert((previous, slot)) { visit.push(previous) }
+            }
+        }
+    }
+    // A back edge can reach the same assignment twice. A declaration
+    // encountered first on that path instead starts a fresh lifetime.
+    for (block, slot, span) in first_writes.as_slice() {
+        var seen = Set<usize>()
+        visit.push(block)
+        while let present(current) = visit.pop() {
+            let block_index = current
+            if !seen.insert(block_index) { continue }
+            for previous in predecessors[current].as_slice() {
+                if let present(state) = transfers.get((previous, slot)) {
+                    if let Initialization.Initialized | Initialization.Moved = *state { throw LoweringError.DelayedBinding(span, true) }
+                    if let Initialization.Declared = *state { continue }
+                }
+                visit.push(previous)
             }
         }
     }

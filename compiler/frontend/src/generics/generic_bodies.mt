@@ -67,7 +67,7 @@ internal fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: S
                 let _ = const_parameters.insert(names.len(), ConstParameter(scalar,
                     if count == 3u32 { present(child(parsed, parameter, 2u32)) } else { none }))
                 names.push(take identifier)
-                bounds.push(GenericBounds(none, false, GenericObligations.Unresolved(List<NodeId>()), none, false))
+                bounds.push(GenericBounds(none, false, GenericObligations.Unresolved(List<NodeId>()), none, false, false, false, false, false, false))
                 continue
             } else { throw unsupported(parameter.span) }
         }
@@ -83,6 +83,11 @@ internal fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: S
         var nominal = List<NodeId>()
         var callback: CallbackBound? = none
         var copyable = false
+        var transferable = false
+        var shareable = false
+        var thin = false
+        var unpin = false
+        var freeze = false
         if count == 2u32 {
             let list = node(parsed, child(parsed, parameter, 1u32))
             if !list.kind.is(NodeKind.Bounds) { throw unsupported(list.span) }
@@ -141,6 +146,11 @@ internal fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: S
                 let spelling = read bytes[bound.span.begin as usize..bound.span.end as usize]
                 if spelling == b"Static" { static_bound = present(id) }
                 else if spelling == b"unsized" { unsized = true }
+                else if spelling == b"Transferable" { transferable = true }
+                else if spelling == b"Shareable" { shareable = true }
+                else if spelling == b"Thin" { thin = true }
+                else if spelling == b"Unpin" { unpin = true }
+                else if spelling == b"Freeze" { freeze = true }
                 else if spelling == b"Copy" { copyable = true; nominal.push(id) }
                 else { nominal.push(id) }
             }
@@ -148,7 +158,7 @@ internal fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: S
         if callback.is_present() && unsized {
             throw unsupported(parameter.span)
         }
-        bounds.push(GenericBounds(static_bound, unsized, GenericObligations.Unresolved(take nominal), callback, copyable))
+        bounds.push(GenericBounds(static_bound, unsized, GenericObligations.Unresolved(take nominal), callback, copyable, transferable, shareable, thin, unpin, freeze))
     }
     if names.is_empty() { throw unsupported(generics.span) }
     if let present(where_id) = constraints {
@@ -169,6 +179,11 @@ internal fn generic_signature(read bytes: [u8], read parsed: Parsed, generics: S
                     let spelling = read bytes[bound.span.begin as usize..bound.span.end as usize]
                     if spelling == b"Static" { bounds[slot].static_bound = present(id) }
                     else if spelling == b"unsized" { bounds[slot].unsized = true }
+                    else if spelling == b"Transferable" { bounds[slot].transferable = true }
+                    else if spelling == b"Shareable" { bounds[slot].shareable = true }
+                    else if spelling == b"Thin" { bounds[slot].thin = true }
+                    else if spelling == b"Unpin" { bounds[slot].unpin = true }
+                    else if spelling == b"Freeze" { bounds[slot].freeze = true }
                     else {
                         if spelling == b"Copy" { bounds[slot].copyable = true }
                         let existing = core.mem.replace(mut bounds[slot].nominal, GenericObligations.Unresolved(List<NodeId>()))
@@ -3184,7 +3199,7 @@ fn check_generic_scalar_match<region r>(read context: Context<region r>, read si
         }
         for index in 0usize..joined.len() { joined[index] = joined[index] || moved.slots[index] }
     }
-    if !exhaustive { throw CheckError(CheckPhase.Type, item.span, "nonexhaustive match") }
+    if !exhaustive { throw CheckError(CheckPhase.Type, item.span, "non-exhaustive match") }
     if let present(span) = absent {
         if let GenericType.Optional(_) = result {}
         else if tail, let GenericType.Scalar(Scalar.Never) = result, let GenericType.Optional(_) = signature.result {
@@ -3384,7 +3399,7 @@ fn check_generic_match<region r>(read context: Context<region r>, read signature
         } else { try require_generic_type(actual, result, node(parsed, branch).span) }
         for index in 0usize..joined.len() { joined[index] = joined[index] || moved.slots[index] }
     }
-    if !succeeded || !failed { throw CheckError(CheckPhase.Type, item.span, "nonexhaustive match") }
+    if !succeeded || !failed { throw CheckError(CheckPhase.Type, item.span, "non-exhaustive match") }
     moved.slots = take joined
     result
 }

@@ -52,11 +52,11 @@ internal fn product_field_index<region r>(read context: Context<region r>, produ
         let member = read fields[index]
         if member.name != spelling { continue }
         if !member.exported && !inside_module(context.sources, scope, product.module_index) {
-            throw CheckError(CheckPhase.Name, identifier.span, "product field is private")
+            throw CheckError(CheckPhase.Name, identifier.span, "private or restricted field")
         }
         return index
     }
-    throw CheckError(CheckPhase.Name, identifier.span, "unknown product field")
+    throw CheckError(CheckPhase.Name, identifier.span, "unknown field")
 }
 
 internal fn product_field<region r>(read context: Context<region r>, product: ProductId, field: SyntaxNode): (usize, ValueType) throws CheckError {
@@ -237,7 +237,7 @@ internal fn loan_place(mut body: Body, read found: CheckedPlace, id: NodeId, ope
     span: Span, reachable: bool, mode: LoanMode, address: bool = true): Unit throws CheckError {
     let read_only = if let LoanMode.Shared = mode { true } else { false }
     if !read_only && !found.target.writable {
-        if found.read_only { throw CheckError(CheckPhase.Ownership, span, "selected mutable receiver is behind a read view") }
+        if found.read_only { throw CheckError(CheckPhase.Ownership, span, "mutable place required for mutable borrow or receiver") }
         throw CheckError(CheckPhase.Ownership, span, "mut view requires a mutable place")
     }
     let root = found.path.root
@@ -418,7 +418,7 @@ internal fn take_owned_place<region r>(read context: Context<region r>, mut body
         }
         let key = place.path.root
         if try place_is_borrowed(context, body, operand, place) {
-            throw CheckError(CheckPhase.Ownership, source.span, "cannot move from a borrowed place")
+            throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of a viewed place")
         }
         let _ = body.taken_places.insert((key.parameter, key.index))
         try body.check_unloaned(key, place.path.fields.as_slice(), source.span, reachable, LoanMode.Exclusive)
@@ -429,18 +429,18 @@ internal fn take_owned_place<region r>(read context: Context<region r>, mut body
         throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of borrowed atomic storage")
     }
     if let present(ValueType.ReadProduct(_)) = place.target.scalar {
-        throw CheckError(CheckPhase.Ownership, source.span, "cannot move from a borrowed place")
+        throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of a viewed place")
     }
     let key = place.path.root
     let owned = context.owns_value(place.target.scalar)
     if owned {
         if !key.parameter && body.read_enum_bindings.contains(key.index) {
-            throw CheckError(CheckPhase.Ownership, source.span, "cannot move from a borrowed place")
+            throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of a viewed place")
         }
         if key.parameter {
             let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[key.index]
             if parameter.stored_type().is_present() {
-                throw CheckError(CheckPhase.Ownership, source.span, "cannot move from a borrowed place")
+                throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of a viewed place")
             }
         }
     } else {

@@ -2,7 +2,7 @@ import alloc.hash_map.Set
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, EffectPayload, OutcomeType, PointerAccess, Scalar, SliceBacking, SliceElement }
-import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, IndirectEffect, Local, SpecializedEffect, ValueType, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, expression, finish_expression, function_target, module_target, name, node, operator_span, optional_cell_deref, receiver_loan_initializer, receiver_loan_uses, require_byte_result_source, require_cell_result_source, require_type, scalar_array_annotation, signature_type, source_file, tagged_expression, ungroup, unsupported }
+import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, IndirectEffect, Local, SpecializedEffect, ValueType, annotation_nominal, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, expression, finish_expression, function_target, module_target, name, node, operator_span, optional_cell_deref, receiver_loan_initializer, receiver_loan_uses, require_byte_result_source, require_cell_result_source, require_type, scalar_array_annotation, signature_type, source_file, tagged_expression, ungroup, unsupported }
 import super.patterns.{ bind_copy_tuple_pattern, bind_variant_payload, coerce_placeholder_value, is_mut_borrow_expr, optional_pattern, pattern_variant }
 import super.loans.PlaceRoot
 import super.super.assembly
@@ -11,18 +11,18 @@ fn assembly_accepts_value(mut body: Body, class: assembly.RegisterClass, value: 
     match value {
         ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) => {
             if let assembly.RegisterClass.GeneralByte = class {
-                throw CheckError(CheckPhase.Feature, span, "operand type is not supported by the native assembly register class")
+                throw CheckError(CheckPhase.Assembly, span, "operand type is not supported by the native assembly register class")
             }
         },
         ValueType.Concrete(scalar) => {
             if !class.accepts_scalar(scalar) {
-                throw CheckError(CheckPhase.Feature, span, "operand type is not supported by the native assembly register class")
+                throw CheckError(CheckPhase.Assembly, span, "operand type is not supported by the native assembly register class")
             }
         },
         ValueType.Integer(_) => {
             if let present(scalar) = body.integers.known(value) {
                 if !class.accepts_scalar(scalar) {
-                    throw CheckError(CheckPhase.Feature, span, "operand type is not supported by the native assembly register class")
+                    throw CheckError(CheckPhase.Assembly, span, "operand type is not supported by the native assembly register class")
                 }
             } else {
                 let default_scalar = if let assembly.RegisterClass.GeneralByte = class { Scalar.U8 } else { Scalar.I32 }
@@ -30,7 +30,7 @@ fn assembly_accepts_value(mut body: Body, class: assembly.RegisterClass, value: 
             }
         },
         _ => {
-            throw CheckError(CheckPhase.Feature, span, "operand type is not supported by the native assembly register class")
+            throw CheckError(CheckPhase.Assembly, span, "operand type is not supported by the native assembly register class")
         }
     }
 }
@@ -77,7 +77,7 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                         throw CheckError(CheckPhase.Type, place.span, "assembly outputs require distinct local destinations")
                     }
                     let present(output) = destination.scalar else { throw unsupported(place.span) }
-                    try assembly_accepts_value(mut body, class, output, place.span)
+                    try assembly_accepts_value(mut body, class, output, item.span)
                     body.record(output_id, Fact(present(output), present(destination.binding), none))
                 } else if let present(checked) = try checked_place(context, mut body, output_id) {
                     if checked.read_only || !checked.target.writable {
@@ -85,12 +85,12 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                     }
                     try body.check_unloaned(checked.path.root, checked.path.fields.as_slice(), place.span, reachable)
                     let present(output) = checked.target.scalar else { throw unsupported(place.span) }
-                    try assembly_accepts_value(mut body, class, output, place.span)
+                    try assembly_accepts_value(mut body, class, output, item.span)
                     body.record(output_id, Fact(present(output), present(checked.target.binding), none))
                 } else {
                     let value = try expression(context, mut body, output_id, reachable)
                     if let present(output) = value {
-                        try assembly_accepts_value(mut body, class, output, place.span)
+                        try assembly_accepts_value(mut body, class, output, item.span)
                     }
                 }
             }
@@ -98,10 +98,9 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
             for in_idx in 0usize..spec.inputs.len() {
                 let input = spec.inputs[in_idx].0
                 let class = spec.input_classes[in_idx]
-                let at = node(parsed, input).span
                 let value = try expression(context, mut body, input, reachable && completes)
                 if let present(value) = value {
-                    try assembly_accepts_value(mut body, class, value, at)
+                    try assembly_accepts_value(mut body, class, value, item.span)
                 } else { completes = false }
             }
             for const_id in spec.constants.as_slice() {
@@ -323,10 +322,23 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
             if second.kind.is(NodeKind.TypeName) || second.kind.is(NodeKind.TypeApply) ||
                 second.kind.is(NodeKind.TypeTuple) || second.kind.is(NodeKind.TypeOptional) ||
                 second.kind.is(NodeKind.TypePointer) || second.kind.is(NodeKind.TypeArray) {
-                var decl_ty = if let success(v) = capture signature_type(context.sources, context.declarations, context.layouts,
-                    context.mounts, context.libraries, context.owner.module_index, second, true, false, false, true) {
-                    present(ValueType.from_data(v))
-                } else { expected_value }
+                let resolved_sig = capture signature_type(context.sources, context.declarations, context.layouts,
+                    context.mounts, context.libraries, context.owner.module_index, second, true, false, false, true)
+                var decl_ty = match resolved_sig {
+                    success(v) => present(ValueType.from_data(v)),
+                    failure(error) => {
+                        if let CheckPhase.Name = error.phase { throw error }
+                        if second.kind.is(NodeKind.TypeApply), second.children.end > second.children.begin {
+                            let base = node(parsed, child(parsed, second, 0u32))
+                            if base.kind.is(NodeKind.TypeName),
+                                let success(none) = capture annotation_nominal(context.sources, context.declarations,
+                                    context.mounts, context.libraries, context.owner.module_index, base) {
+                                throw CheckError(CheckPhase.Name, base.span, "unresolved or inaccessible type")
+                            }
+                        }
+                        expected_value
+                    }
+                }
                 if decl_ty.is_none() {
                     let sig_res = context.declarations[context.owner.module_index].functions[context.owner.index].result
                     if let DataType.Product(prod) = sig_res {
@@ -336,6 +348,11 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                 let idx = body.local_count
                 body.local_count += 1usize
                 if !context.owns_value(decl_ty) { let _ = body.addressed_locals.insert(idx + 0usize) }
+                // A scalar with delayed initialization needs the same read
+                // events and CFG pass as a local that can be moved.
+                if let present(ValueType.Concrete(_)) = decl_ty {
+                    let _ = body.taken_places.insert((false, idx))
+                }
                 body.bind_local(try name(bytes, parsed, pattern), Local(decl_ty, Binding.Local(idx), true))
                 body.record(pattern_id, Fact(decl_ty, present(Binding.Local(idx)), none))
                 let unit = present(ValueType.Concrete(Scalar.Unit))
@@ -461,6 +478,23 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
         if tuple && writable { throw unsupported(pattern.span) }
         if count < 2u32 || count > 3u32 { throw unsupported(item.span) }
         let initializer = child(parsed, item, count - 1u32)
+        if count == 3u32 {
+            let syntax = node(parsed, child(parsed, item, 1u32))
+            if syntax.kind.is(NodeKind.TypeBorrow) && syntax.span.end - syntax.span.begin >= 3u32 &&
+                read bytes[syntax.span.begin as usize..syntax.span.begin as usize + 3usize] == b"mut" {
+                let init_node = node(parsed, ungroup(parsed, initializer))
+                if init_node.kind.is(NodeKind.Unary) && init_node.span.end - init_node.span.begin >= 4u32 &&
+                    read bytes[init_node.span.begin as usize..init_node.span.begin as usize + 4usize] == b"read" {
+                    let inner = node(parsed, child(parsed, syntax, 0u32))
+                    let ty_text = alloc.string.String.from_utf8_lossy(read bytes[inner.span.begin as usize..inner.span.end as usize])
+                    body.detail = alloc.string.from_text("expected mut ")
+                    body.detail.push_str(ty_text.as_text())
+                    body.detail.push_str(", found read ")
+                    body.detail.push_str(ty_text.as_text())
+                    throw CheckError(CheckPhase.Type, item.span, "expected mutable view, found read view")
+                }
+            }
+        }
         let annotation = if count == 3u32 {
             let syntax = node(parsed, child(parsed, item, 1u32))
             if syntax.kind.is(NodeKind.TypeArray) {
@@ -711,13 +745,13 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                         },
                         ValueType.DoublePointer(acc, inner) => {
                             if let PointerAccess.Read = acc {
-                                throw CheckError(CheckPhase.Type, node(parsed, ptr_id).span, "cannot write through a read pointer")
+                                throw CheckError(CheckPhase.Type, node(parsed, ptr_id).span, "invalid primitive operation or operand types")
                             }
                             present(ValueType.Pointer(inner))
                         },
                         ValueType.ByteSlicePointer(acc) => {
                             if let PointerAccess.Read = acc {
-                                throw CheckError(CheckPhase.Type, node(parsed, ptr_id).span, "cannot write through a read pointer")
+                                throw CheckError(CheckPhase.Type, node(parsed, ptr_id).span, "invalid primitive operation or operand types")
                             }
                             present(ValueType.Concrete(Scalar.U8))
                         },

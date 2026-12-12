@@ -164,7 +164,7 @@ extend<region r> Parser<region r> {
     }
     mut fn name(discard: bool): Unit throws Failure {
         if !(self.name_token() || (discard && self.at("_"))) {
-            try self.fail("expected a name", Phase.Parse)
+            try self.fail("expected an identifier", Phase.Parse)
         }
         let start = self.anchor()
         let mark = self.pending.len()
@@ -704,7 +704,6 @@ extend<region r> Parser<region r> {
                     try self.expression(1usize)
                     try self.finish(NodeKind.NamedArgument, start, mark, none)
                 } else {
-                    if named { try self.fail("positional arguments must precede named arguments", Phase.Parse) }
                     try self.expression(1usize)
                 }
                 if !self.consume(",") || self.at(close) { break }
@@ -756,7 +755,7 @@ extend<region r> Parser<region r> {
             try self.close(close, "expected a pattern closing delimiter")
             try self.finish(if tuple { NodeKind.PatternTuple } else { NodeKind.PatternArray }, start, mark, none)
         } else if self.pattern_literal() || self.at("-") {
-            if self.consume("-") && !(self.look.token.kind.is(Kind.Integer) || self.look.token.kind.is(Kind.Floating)) { try self.fail("expected a numeric literal after '-' in a pattern", Phase.Parse) }
+            if self.consume("-") && !self.look.token.kind.is(Kind.Integer) { try self.fail("expected an integer literal after '-' in a pattern", Phase.Parse) }
             if self.look.token.kind.is(Kind.Text) || self.look.token.kind.is(Kind.PrefixedText) {
                 let span = self.look.token.span
                 validate_text(read self.bytes[span.begin as usize..span.end as usize], span, mut self.result.diagnostics)
@@ -1991,6 +1990,8 @@ extend<region r> Parser<region r> {
             try self.type_name(true)
             try self.finish(NodeKind.FieldDeclaration, start, mark, none)
             if !self.consume(",") { try self.end_item("expected a newline or ';' between fields") }
+        } else if self.at("impl") && !self.followed_by("!") {
+            try self.fail("implementation blocks must start with `extend`", Phase.Parse)
         } else if self.name_token() {
             try self.name(false)
             while self.consume(".") { try self.name(false) }

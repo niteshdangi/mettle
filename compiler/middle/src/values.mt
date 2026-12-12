@@ -423,7 +423,7 @@ pub parent fn lower_assignment(mut builder: Builder, read source: SourceFile, re
             let target = parsed.nodes[child(parsed, item, 0usize).index as usize].span
             builder.blocks[builder.current].locals.push(LocalEvent.Read(slot, target))
         }
-        builder.blocks[builder.current].locals.push(LocalEvent.Initialize(slot))
+        builder.blocks[builder.current].locals.push(LocalEvent.Assign(slot, at))
     }
     let value = if spelling == b"=" { right } else {
         let left = try builder.load(destination, at)

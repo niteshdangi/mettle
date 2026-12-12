@@ -1224,6 +1224,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             throw CheckError(CheckPhase.Type, arguments.span, "cannot infer generic type argument")
         }
     }
+    try super.obligations.check_thread_bounds(context, generic, actual_types, node(parsed, id).span)
     try require_all_concrete_bounds(context, generic, actual_types, arguments.span)
     var result_source: usize? = none
     let result = if let GenericType.ReadRefCell(slot, source) = generic.result {

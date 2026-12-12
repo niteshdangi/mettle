@@ -325,7 +325,9 @@ internal fn product_field_type(read sources: List<SourceModule>, read declaratio
     if byte_slice_annotation(bytes, parsed, annotation) { return FieldType.ByteTail }
     if let present(scalar) = try atomic_scalar_field(sources, declarations, mounts, libraries, from, annotation) {
         if let present(owner) = self_type, declarations[owner.module_index].products[owner.index].copyable {
-            throw CheckError(CheckPhase.Type, annotation.span, "Copy product field is not Copy")
+            let decl_span = node(source_file(sources, owner.module_index).syntax,
+                declarations[owner.module_index].products[owner.index].declaration).span
+            throw CheckError(CheckPhase.Type, decl_span, "Copy product field is not Copy")
         }
         return FieldType.Scalar(scalar)
     }

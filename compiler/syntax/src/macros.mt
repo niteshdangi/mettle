@@ -10,7 +10,7 @@ import super.parser.{ is_identifier, is_type_fragment, parse, fragment_end }
 
 pub copy type ExpansionError { pub span: Span; pub fault: ExpansionFault }
 pub copy enum ExpansionFault {
-    RuleSubset, Malformed, DuplicateCapture, Unbound, NoMatch, Item, ItemTarget, Hygiene, Depth, Recursion, Scope, Expression, Size
+    RuleSubset, Malformed, DuplicateCapture, Unbound, NoMatch, Item, ItemTarget, Hygiene, Depth, Follow, EmptyPlus, MultipleOptional, Recursion, Scope, Expression, Size
 }
 
 extend ExpansionFault {
@@ -32,6 +32,9 @@ extend ExpansionFault {
             ExpansionFault.Item => "native item macros must emit functions, extensions, or unqualified file-level macro calls",
             ExpansionFault.ItemTarget => "native generated item macro calls require a fixed name and an active same-file definition",
             ExpansionFault.Hygiene => "native item macro cannot separate overlapping template and captured names",
+            ExpansionFault.Follow => "invalid token after macro fragment",
+            ExpansionFault.EmptyPlus => "nonempty macro repetition has no elements",
+            ExpansionFault.MultipleOptional => "optional macro repetition has more than one element",
             ExpansionFault.Depth => "macro capture is used at the wrong repetition depth",
             ExpansionFault.Recursion => "macro recursion limit of 256 exceeded",
             ExpansionFault.Scope => "native macro expansion requires file-level definitions",
@@ -345,7 +348,7 @@ fn parse_matcher(read bytes: [u8], read tokens: List<Token>, start: usize, end: 
                 slot_depths.push(take slot_depth)
                 let collected = slot_index
                 collected_slots.push(take collected)
-                items.push(MatcherNode.Capture(kind, slot_index, token.span))
+                items.push(MatcherNode.Capture(kind, slot_index, Span(token.span.source, token.span.begin, tokens[index + 3usize].span.end)))
                 index += 4usize
             }
         } else if is_opener(bytes, token) {
@@ -435,21 +438,29 @@ fn allowed_after(read bytes: [u8], fragment: Fragment, follower: Follower): bool
 }
 
 fn check_follow(read bytes: [u8], read nodes: List<MatcherNode>, begin: usize, end: usize,
-    read outer: List<Follower>): Unit throws ExpansionError {
+    read outer: List<Follower>, mut detail: String): Unit throws ExpansionError {
     for i in begin..end {
         let next = starts(nodes, i + 1usize, end, outer)
         match read nodes[i] {
             MatcherNode.Capture(fragment, _, span) => {
                 for follower in next.as_slice() {
                     if !allowed_after(bytes, fragment, follower) {
-                        throw ExpansionError(span, ExpansionFault.RuleSubset)
+                        detail.push_str("fragment '")
+                        detail.push_str(from_utf8(spelling(bytes, span)).or_panic())
+                        detail.push_str("' cannot be followed by ")
+                        if let present(after) = follower.text {
+                            detail.push_str("'")
+                            detail.push_str(from_utf8(spelling(bytes, after)).or_panic())
+                            detail.push_str("'")
+                        } else { detail.push_str("another metavariable") }
+                        throw ExpansionError(span, ExpansionFault.Follow)
                     }
                 }
             },
             MatcherNode.Group(_, close_span, g_begin, g_end) => {
                 var group_outer = List<Follower>()
                 group_outer.push(Follower(present(close_span), false))
-                try check_follow(bytes, nodes, g_begin, g_end, group_outer)
+                try check_follow(bytes, nodes, g_begin, g_end, group_outer, mut detail)
             },
             MatcherNode.Repeat(r_begin, r_end, rep, _) => {
                 var inner = List<Follower>()
@@ -463,7 +474,7 @@ fn check_follow(read bytes: [u8], read nodes: List<MatcherNode>, begin: usize, e
                         append_followers(mut inner, again)
                     }
                 }
-                try check_follow(bytes, nodes, r_begin, r_end, inner)
+                try check_follow(bytes, nodes, r_begin, r_end, inner, mut detail)
             },
             MatcherNode.Fixed(_) => {}
         }
@@ -480,9 +491,15 @@ fn has_newline(read bytes: [u8], begin: u32, end: u32): bool {
     false
 }
 
+fn append_depth(mut detail: String, value: usize) {
+    if value >= 10usize { append_depth(mut detail, value / 10usize) }
+    let digit = value % 10usize
+    detail.push_str(from_utf8(read b"0123456789"[digit..digit + 1usize]).or_panic())
+}
+
 fn parse_template(read bytes: [u8], read tokens: List<Token>, begin: usize, end: usize,
     read slots: Map<List<u8>, Slot>, read slot_depths: List<usize>, depth: usize, item: bool,
-    mut nodes: List<Substitution>, mut used_slots: List<usize>,
+    mut nodes: List<Substitution>, mut used_slots: List<usize>, mut detail: String,
     malformed: ExpansionError, unsupported: ExpansionError): (usize, usize) throws ExpansionError {
     var items = List<Substitution>()
     var i = begin
@@ -500,7 +517,7 @@ fn parse_template(read bytes: [u8], read tokens: List<Token>, begin: usize, end:
                 if close >= end { throw malformed }
                 var child_used = List<usize>()
                 let (c_begin, c_end) = try parse_template(bytes, tokens, i + 1usize, close, slots,
-                    slot_depths, depth + 1usize, item, mut nodes, mut child_used, malformed, unsupported)
+                    slot_depths, depth + 1usize, item, mut nodes, mut child_used, mut detail, malformed, unsupported)
                 var drives = false
                 for slot_idx in child_used.as_slice() {
                     if slot_depths[slot_idx] >= depth + 1usize { drives = true; break }
@@ -518,9 +535,20 @@ fn parse_template(read bytes: [u8], read tokens: List<Token>, begin: usize, end:
             } else {
                 let present(name) = tokens[i].identifier(bytes) else { throw malformed }
                 let present(slot) = slots.get(name) else {
-                    throw ExpansionError(tokens[i].span, ExpansionFault.Unbound)
+                    detail.push_str("unbound metavariable '$")
+                    detail.push_str(from_utf8(spelling(bytes, tokens[i].span)).or_panic())
+                    detail.push_str("'")
+                    throw ExpansionError(token.span, ExpansionFault.Unbound)
                 }
-                if slot.depth > depth { throw ExpansionError(tokens[i].span, ExpansionFault.Depth) }
+                if slot.depth > depth {
+                    detail.push_str("metavariable '$")
+                    detail.push_str(from_utf8(spelling(bytes, tokens[i].span)).or_panic())
+                    detail.push_str("' is bound ")
+                    append_depth(mut detail, slot.depth)
+                    detail.push_str(" repetition level(s) deep but used at depth ")
+                    append_depth(mut detail, depth)
+                    throw ExpansionError(token.span, ExpansionFault.Depth)
+                }
                 used_slots.push(slot.index)
                 items.push(Substitution.Capture(*slot))
                 i += 1usize
@@ -538,7 +566,7 @@ fn parse_template(read bytes: [u8], read tokens: List<Token>, begin: usize, end:
     (out_begin, nodes.len())
 }
 
-fn rules(read bytes: [u8], read tokens: List<Token>, span: Span, item: bool): List<Rule> throws ExpansionError {
+fn rules(read bytes: [u8], read tokens: List<Token>, span: Span, item: bool, mut detail: String): List<Rule> throws ExpansionError {
     let unsupported = ExpansionError(span, ExpansionFault.RuleSubset)
     let malformed = ExpansionError(span, ExpansionFault.Malformed)
     var result = List<Rule>()
@@ -556,7 +584,7 @@ fn rules(read bytes: [u8], read tokens: List<Token>, span: Span, item: bool): Li
             0usize, mut matcher_nodes, mut root_slots, malformed, unsupported)
         var outer = List<Follower>()
         outer.push(Follower(none, false))
-        try check_follow(bytes, matcher_nodes, m_begin, m_end, outer)
+        try check_follow(bytes, matcher_nodes, m_begin, m_end, outer, mut detail)
         i = end + 1usize
         if !at(bytes, tokens, i, b"=>") || i + 1usize >= tokens.len() || !is_opener(bytes, tokens[i + 1usize]) { throw malformed }
         let close = close_group(bytes, tokens, i + 1usize)
@@ -565,7 +593,7 @@ fn rules(read bytes: [u8], read tokens: List<Token>, span: Span, item: bool): Li
         var template_used = List<usize>()
         let reference = !item && reference_shape(bytes, read tokens.as_slice()[i + 2usize..close])
         let (t_begin, t_end) = try parse_template(bytes, tokens, i + 2usize, close, slots, slot_depths,
-            0usize, item || reference, mut template_nodes, mut template_used, malformed, unsupported)
+            0usize, item || reference, mut template_nodes, mut template_used, mut detail, malformed, unsupported)
         result.push(Rule(Pattern(take matcher_nodes, m_begin, m_end, slot_depths.len()),
             Template(take template_nodes, t_begin, t_end, reference)))
         i = close + 1usize
@@ -891,7 +919,8 @@ extend<region r> Materializer<region r> {
                         throw ExpansionError(span, ExpansionFault.Depth)
                     }
                     if !cardinality(rep.quantifier, repeat_count) {
-                        throw ExpansionError(span, ExpansionFault.Depth)
+                        if let Quantifier.Plus = rep.quantifier { throw ExpansionError(span, ExpansionFault.EmptyPlus) }
+                        throw ExpansionError(span, ExpansionFault.MultipleOptional)
                     }
                     var saved = List<usize>()
                     for slot_idx in repeating.as_slice() {
@@ -956,7 +985,7 @@ extend<region r> ItemScope<region r> {
             throw ExpansionError(self.root, ExpansionFault.Recursion)
         }
         self.active.push(name)
-        let edit = try materialize(self.bytes, self.syntax, declaration, arguments, parsed, invocation, site)
+        let edit = try materialize(self.bytes, self.syntax, declaration, arguments, parsed, invocation, site, mut detail)
         let result = try self.expand_items(take edit, mut detail)
         let _ = self.active.pop()
         take result
@@ -1183,11 +1212,18 @@ fn item_calls(read edit: Edit, read arguments: Arguments, read parsed: Parsed,
     take calls
 }
 
+// Validate active definitions even if no invocation selects a rule.
+pub fn validate_definition(read bytes: [u8], read parsed: Parsed, declaration: SyntaxNode,
+    mut detail: String): Unit throws ExpansionError {
+    let template = child(parsed, declaration, declaration.children.end - declaration.children.begin - 1u32)
+    let _ = try rules(bytes, significant(parsed, template), declaration.span, false, mut detail)
+}
+
 fn materialize(read definition: [u8], read definition_syntax: Parsed, declaration: SyntaxNode,
-    read input: Arguments, read parsed: Parsed, invocation: SyntaxNode, site: Span): Edit throws ExpansionError {
+    read input: Arguments, read parsed: Parsed, invocation: SyntaxNode, site: Span, mut detail: String): Edit throws ExpansionError {
     let item = invocation.operation.is_none()
     let template = child(definition_syntax, declaration, declaration.children.end - declaration.children.begin - 1u32)
-    let ruleset = try rules(definition, significant(definition_syntax, template), declaration.span, item)
+    let ruleset = try rules(definition, significant(definition_syntax, template), declaration.span, item, mut detail)
     let arguments = significant(parsed, child(parsed, invocation, invocation.children.end - invocation.children.begin - 1u32))
     let present(close) = pair_tokens(input.bytes, arguments) else {
         throw ExpansionError(site, ExpansionFault.NoMatch)
@@ -1227,6 +1263,10 @@ fn materialize(read definition: [u8], read definition_syntax: Parsed, declaratio
         }
         return Edit(site, take output.pieces, item, false)
     }
+    let identifier = child(definition_syntax, declaration, declaration.children.end - declaration.children.begin - 2u32)
+    detail.push_str("no rule of macro '")
+    detail.push_str(from_utf8(spelling(definition, identifier.span)).or_panic())
+    detail.push_str("' matches the invocation")
     throw ExpansionError(site, ExpansionFault.NoMatch)
 }
 
@@ -1237,7 +1277,7 @@ pub fn expand_invocation(read definition: [u8], read definition_syntax: Parsed, 
     let pieces = List<Piece>()
     let input = Arguments(read bytes, origins.as_slice(), pieces.as_slice())
     if invocation.operation.is_present() {
-        return try materialize(definition, definition_syntax, declaration, input, parsed, invocation, invocation.span)
+        return try materialize(definition, definition_syntax, declaration, input, parsed, invocation, invocation.span, mut detail)
     }
     if declaration.span.source != invocation.span.source {
         throw ExpansionError(invocation.span, ExpansionFault.ItemTarget)

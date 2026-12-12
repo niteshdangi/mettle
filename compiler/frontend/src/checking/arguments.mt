@@ -557,6 +557,7 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         if parameter.is(DataType.StaticBytes), let ValueType.BorrowedBytes = value {
             try require_type(mut body, actual, ValueType.StaticBytes, span)
         }
+        super.super.record_type_mismatch(mut body, ValueType.from_data(parameter), value, span)
         throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
     }
     actual.is_present()

@@ -963,7 +963,8 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
         List<LoopScope>(), none, 0usize, false, unsafe_context, false,
         LoanIndex.new(), none, Set<usize>(), none, Map<u32, List<usize>>(), Map<u32, MutArgument>(),
-        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), none, false, none, false)
+        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), none, false, none, false,
+        alloc.string.from_text(""), none)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
     let present(value) = try expression(context, mut body, root, true, false, false, none) else { return none }
@@ -979,8 +980,28 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
     }
 }
 
+fn export_body_detail<region r>(read context: Context<region r>, mut body: Body, error: CheckError, mut detail: alloc.string.String): Unit {
+    if !body.detail.is_empty() {
+        detail.push_str(body.detail.as_text())
+    } else if let CheckPhase.Type = error.phase {
+        let maybe_mismatch = body.mismatch
+        if let present(mismatch) = maybe_mismatch {
+            let at = mismatch.span
+            if at.source == error.span.source && at.begin == error.span.begin && at.end == error.span.end {
+                super.super.format_type_mismatch(context, mut body, mismatch.expected, mismatch.actual, mut detail)
+            }
+        }
+    }
+}
+
 internal fn check_body<region r>(read context: Context<region r>, root: NodeId, expected: ValueType,
     required_constant: bool, unsafe_context: bool, asynchronous: bool = false): CheckedDefinition throws CheckError {
+    var detail = alloc.string.from_text("")
+    try check_body_with_detail(context, root, expected, required_constant, unsafe_context, asynchronous, mut detail)
+}
+
+internal fn check_body_with_detail<region r>(read context: Context<region r>, root: NodeId, expected: ValueType,
+    required_constant: bool, unsafe_context: bool, asynchronous: bool, mut detail: alloc.string.String): CheckedDefinition throws CheckError {
     let parsed = read context.source.syntax
     let result_source = if required_constant { none }
         else { context.declarations[context.owner.module_index].functions[context.owner.index].result_source }
@@ -1003,7 +1024,8 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
         List<LoopScope>(), none, 0usize, required_constant, unsafe_context, node(parsed, root).kind.is(NodeKind.DefaultValue),
         LoanIndex.new(), none, Set<usize>(), none, Map<u32, List<usize>>(), Map<u32, MutArgument>(),
-        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), none, false, none, asynchronous)
+        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), none, false, none, asynchronous,
+        alloc.string.from_text(""), none)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
     if !required_constant, let present(cursor_name) = context.declarations[context.owner.module_index].variadic_cursors.get(context.owner.index) {
@@ -1020,6 +1042,7 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
                 none => {}
             }
             if let present(request) = body.closure_demand { return CheckedDefinition.Closure(request) }
+            export_body_detail(context, mut body, error, mut detail)
             throw error
         }
     }
@@ -1031,7 +1054,10 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
         ValueType.RegionProduct(_, _) | ValueType.NamedText(_) | ValueType.StaticText | ValueType.TrackedSlice(_, _) => true,
         _ => false
     } {
-        try require_type(mut body, result, expected, span)
+        if let failure(error) = capture require_type(mut body, result, expected, span) {
+            export_body_detail(context, mut body, error, mut detail)
+            throw error
+        }
     } else if let present(value) = result, !body.integers.unify(value, expected) {
         let compatible = match (value, expected) {
             (ValueType.Optional(mettle_types.CopyPayload.Product(a)), ValueType.Optional(mettle_types.CopyPayload.ReadProduct(b))) => a.is(b),
@@ -1059,9 +1085,15 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
                 _ => false
             }
             if borrowed_static_mismatch {
-                try require_type(mut body, result, expected, span)
+                if let failure(error) = capture require_type(mut body, result, expected, span) {
+                    export_body_detail(context, mut body, error, mut detail)
+                    throw error
+                }
             }
-            throw CheckError(CheckPhase.Type, span, "function body does not match its declared result type")
+            super.super.record_type_mismatch(mut body, expected, value, span)
+            let error = CheckError(CheckPhase.Type, span, "function body does not match its declared result type")
+            export_body_detail(context, mut body, error, mut detail)
+            throw error
         }
     }
     if result.is_present() && byte_result {
@@ -1080,7 +1112,7 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
         } else if let ValueType.Concrete(_) | ValueType.Integer(_) = value {
             DataType.Scalar(integers.known(value).or(Scalar.I32)).is_c_vararg()
         } else { false }
-        if !eligible { throw CheckError(CheckPhase.Signature, span, "native variadic argument requires a C scalar or thin pointer") }
+        if !eligible { throw CheckError(CheckPhase.Signature, span, "variadic argument has no C-compatible representation") }
     }
     let drafts = take body.expressions
     let literals = take body.literals
