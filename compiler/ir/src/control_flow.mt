@@ -6,16 +6,16 @@ import super.{ Block, Edge, Function, InvalidIr, InvokeTarget, Operation, Progra
 import super.ownership.product_holds_region_borrow
 import super.verification.{ cell_result_source, compatible_operand, lookup, owned_root, result_edge_payload, verify_call, verify_indirect, verify_outcome, verify_payload }
 
-fn verify_edge(read function: Function, read values: List<DataType>, read live: Map<u32, usize>, read edge: Edge, span: Span,
+fn verify_edge(read program: Program, read function: Function, read values: List<DataType>, read live: Map<u32, usize>, read edge: Edge, span: Span,
     payload: DataType? = none): Unit throws InvalidIr {
-    if let present(ty) = payload { try verify_edge_fields(function, values, live, edge, span, [ty]) }
+    if let present(ty) = payload { try verify_edge_fields(program, function, values, live, edge, span, [ty]) }
     else {
         let empty = [DataType.Scalar(Scalar.Unit); 0]
-        try verify_edge_fields(function, values, live, edge, span, read empty[..])
+        try verify_edge_fields(program, function, values, live, edge, span, read empty[..])
     }
 }
 
-fn verify_edge_fields(read function: Function, read values: List<DataType>, read live: Map<u32, usize>, read edge: Edge, span: Span,
+fn verify_edge_fields(read program: Program, read function: Function, read values: List<DataType>, read live: Map<u32, usize>, read edge: Edge, span: Span,
     read fields: [DataType], prefix: bool = false, exact_fields: bool = false): Unit throws InvalidIr {
     if edge.block == 0usize || edge.block >= function.blocks.len() {
         throw InvalidIr(Violation.BranchTarget, span)
@@ -29,14 +29,14 @@ fn verify_edge_fields(read function: Function, read values: List<DataType>, read
         let parameter = if prefix { index } else { count + index }
         let expected = parameters[parameter]
         let actual = fields[index]
-        if !(if exact_fields { expected.is(actual) } else { compatible_operand(expected, actual) }) {
+        if !(if exact_fields { expected.is(actual) } else { compatible_operand(program, expected, actual) }) {
             throw InvalidIr(Violation.EdgeArguments, span)
         }
     }
     for index in 0usize..count {
         let argument = edge.arguments[index]
         let parameter = if prefix { fields.len() + index } else { index }
-        if argument >= values.len() || !compatible_operand(parameters[parameter], values[argument]) {
+        if argument >= values.len() || !compatible_operand(program, parameters[parameter], values[argument]) {
             throw InvalidIr(Violation.EdgeArguments, span)
         }
         if let present(site) = values[argument].temporary_site() {
@@ -60,11 +60,11 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                 actual.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || actual.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) {
             } else if let DataType.TrackedSlice(SliceElement.Product(ep), SliceBacking.Parameter(_)) = function.result,
                 let DataType.TrackedSlice(SliceElement.Product(ap), SliceBacking.Anonymous) = actual, ep.is(ap) {
-            } else if let DataType.Place(Pointee.Product(ep), PointerAccess.Mut) = function.result, let DataType.Product(ap) = actual, ep.is(ap) {
+            } else if let present(ep) = program.types.mut_product_place(function.result), let DataType.Product(ap) = actual, ep.is(ap) {
             } else if function.unsafe_call && function.result.is_text() && actual.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) {
-            } else if !compatible_operand(function.result, actual) { throw InvalidIr(Violation.Return, block.span) }
+            } else if !compatible_operand(program, function.result, actual) { throw InvalidIr(Violation.Return, block.span) }
             let slice_result = function.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || function.result.slice().is_present()
-            if let DataType.Place(Pointee.Product(_), PointerAccess.Mut) = function.result {
+            if program.types.mut_product_place(function.result).is_present() {
                 if value < block.parameters.len() { throw InvalidIr(Violation.Return, block.span) }
                 var place = value
                 loop {
@@ -86,7 +86,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                         _ => { throw InvalidIr(Violation.Return, block.span) }
                     }
                 }
-            } else if (function.result.is_receiver_borrow() || slice_result) && cell_result_source(function).is_none() {
+            } else if (program.types.is_receiver_borrow(function.result) || slice_result) && cell_result_source(program, function).is_none() {
                 let source = function.result_source
                 let byte_receiver = if let DataType.ReadByteProduct(_) = function.result { source.is_none() } else { slice_result || function.result.is_text() }
                 var place = value
@@ -103,7 +103,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                             let has_region = match root_ty {
                                 DataType.RegionProduct(_, _) => true,
                                 DataType.Product(id) => product_holds_region_borrow(program, id),
-                                _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || root_ty.is_receiver_borrow()
+                                _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || program.types.is_receiver_borrow(root_ty)
                             }
                             if function.owned[root].parameter != present(source.or(0usize)) && !has_region {
                                 throw InvalidIr(Violation.Return, block.span)
@@ -139,7 +139,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                         Operation.Call(target, arguments) => {
                             let present(callee) = lookup(program, target) else { throw InvalidIr(Violation.Return, block.span) }
                             let index = if let present(index) = callee.result_source { index }
-                                else if callee.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || callee.result.is_receiver_borrow() || callee.result.slice().is_present() || callee.result.is_text() || callee.result.stored_type().is_present() || (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) = callee.result { true } else { false }) { 0usize }
+                                else if callee.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || program.types.is_receiver_borrow(callee.result) || callee.result.slice().is_present() || callee.result.is_text() || program.types.stored_type(callee.result).is_present() || (if let DataType.MutableBytes(_) | DataType.ByteSlicePointer(_) = callee.result { true } else { false }) { 0usize }
                                 else { throw InvalidIr(Violation.Return, block.span) }
                             if arguments.is_empty() { break }
                             if index >= arguments.len() { throw InvalidIr(Violation.Return, block.span) }
@@ -168,7 +168,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                             place = base
                         },
                         Operation.LoadStorage(base) => {
-                            if values[base].stored_type().is_none() { throw InvalidIr(Violation.Return, block.span) }
+                            if program.types.stored_type(values[base]).is_none() { throw InvalidIr(Violation.Return, block.span) }
                             place = base
                         },
                         Operation.Ext(ext) => {
@@ -182,7 +182,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
         },
         Terminator.Raise(value) => {
             let present(error) = function.error else { throw InvalidIr(Violation.Effect, block.span) }
-            if value >= values.len() || !compatible_operand(error, values[value]) { throw InvalidIr(Violation.Effect, block.span) }
+            if value >= values.len() || !compatible_operand(program, error, values[value]) { throw InvalidIr(Violation.Effect, block.span) }
         },
         Terminator.Abort => {},
         Terminator.Panic(message) => {
@@ -198,7 +198,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                     try verify_call(program, block, values, mut live, id, arguments, span),
                 InvokeTarget.Indirect(operand, contract) => {
                     let (result, error) = try verify_indirect(program, values, operand, contract, arguments, span)
-                    (result, if let present(error) = error { present(error.value_type()) } else { none })
+                    (result, if let present(error) = error { present(program.types.copy_value_type(error)) } else { none })
                 }
             }
             let present(error) = effect else { throw InvalidIr(Violation.Effect, span) }
@@ -213,9 +213,9 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
             let err = try result_edge_payload(program, function, failure_root, error, span)
             if let present(edge) = succeeded.as_view() {
                 if edge.block == failed.block { throw InvalidIr(Violation.BranchTarget, span) }
-                try verify_edge(function, values, live, edge, span, ok)
+                try verify_edge(program, function, values, live, edge, span, ok)
             }
-            try verify_edge(function, values, live, failed, span, err)
+            try verify_edge(program, function, values, live, failed, span, err)
         },
         Terminator.SwitchOutcome(outcome, value, succeeded, failed) => {
             if is_owned(program, DataType.Outcome(outcome)) { throw InvalidIr(Violation.Ownership, block.span) }
@@ -223,8 +223,8 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                 throw InvalidIr(Violation.Operand, block.span)
             }
             if succeeded.block == failed.block { throw InvalidIr(Violation.BranchTarget, block.span) }
-            try verify_edge(function, values, live, succeeded, block.span, present(outcome.ok.value_type()))
-            try verify_edge(function, values, live, failed, block.span, present(outcome.err.value_type()))
+            try verify_edge(program, function, values, live, succeeded, block.span, present(program.types.effect_value_type(outcome.ok)))
+            try verify_edge(program, function, values, live, failed, block.span, present(program.types.effect_value_type(outcome.err)))
         },
         Terminator.SwitchOwnedOutcome(outcome, source, success_root, failure_root, succeeded, failed) => {
             let ty = DataType.Outcome(outcome)
@@ -233,40 +233,40 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                 throw InvalidIr(Violation.Ownership, block.span)
             }
             if succeeded.block == failed.block { throw InvalidIr(Violation.BranchTarget, block.span) }
-            let ok = try result_edge_payload(program, function, success_root, outcome.ok.value_type(), block.span)
-            let err = try result_edge_payload(program, function, failure_root, outcome.err.value_type(), block.span)
-            try verify_edge(function, values, live, succeeded, block.span, ok)
-            try verify_edge(function, values, live, failed, block.span, err)
+            let ok = try result_edge_payload(program, function, success_root, program.types.effect_value_type(outcome.ok), block.span)
+            let err = try result_edge_payload(program, function, failure_root, program.types.effect_value_type(outcome.err), block.span)
+            try verify_edge(program, function, values, live, succeeded, block.span, ok)
+            try verify_edge(program, function, values, live, failed, block.span, err)
         },
         Terminator.SwitchOptional(payload, value, yes, no) => {
             try verify_payload(program, payload, block.span, true)
-            if value >= values.len() || !compatible_operand(DataType.Optional(payload), values[value]) {
+            if value >= values.len() || !compatible_operand(program, DataType.Optional(payload), values[value]) {
                 throw InvalidIr(Violation.Operand, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
-            try verify_edge(function, values, live, yes, block.span, present(payload.value_type()))
-            try verify_edge(function, values, live, no, block.span)
+            try verify_edge(program, function, values, live, yes, block.span, present(program.types.copy_value_type(payload)))
+            try verify_edge(program, function, values, live, no, block.span)
         },
         Terminator.SwitchOwnedOptional(payload, source, destination, yes, no) => {
             let ty = DataType.Optional(payload)
             try verify_payload(program, payload, block.span, true)
             if !(try owned_root(function, source, block.span)).is(ty) ||
-                !compatible_operand(payload.value_type(), try owned_root(function, destination, block.span)) {
+                !compatible_operand(program, program.types.copy_value_type(payload), try owned_root(function, destination, block.span)) {
                 throw InvalidIr(Violation.Ownership, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
-            try verify_edge(function, values, live, yes, block.span)
-            try verify_edge(function, values, live, no, block.span)
+            try verify_edge(program, function, values, live, yes, block.span)
+            try verify_edge(program, function, values, live, no, block.span)
         },
         Terminator.BranchVariant(id, variant, value, yes, no) => {
             if is_owned(program, DataType.Enumeration(id)) { throw InvalidIr(Violation.Ownership, block.span) }
             let present(item) = enumeration(program, id) else { throw InvalidIr(Violation.Enumeration, block.span) }
-            if variant >= item.variants.len() || value >= values.len() || !compatible_operand(DataType.Enumeration(id), values[value]) {
+            if variant >= item.variants.len() || value >= values.len() || !compatible_operand(program, DataType.Enumeration(id), values[value]) {
                 throw InvalidIr(Violation.Operand, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
-            try verify_edge_fields(function, values, live, yes, block.span, item.variants[variant].types.as_slice(), exact_fields: true)
-            try verify_edge(function, values, live, no, block.span)
+            try verify_edge_fields(program, function, values, live, yes, block.span, item.variants[variant].types.as_slice(), exact_fields: true)
+            try verify_edge(program, function, values, live, no, block.span)
         },
         Terminator.BranchOwnedVariant(id, variant, source, fields, yes, no) => {
             if !is_owned(program, DataType.Enumeration(id)) { throw InvalidIr(Violation.Ownership, block.span) }
@@ -295,19 +295,19 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                     copy_fields.push(field)
                 }
             }
-            try verify_edge_fields(function, values, live, yes, block.span, copy_fields.as_slice())
-            try verify_edge(function, values, live, no, block.span)
+            try verify_edge_fields(program, function, values, live, yes, block.span, copy_fields.as_slice())
+            try verify_edge(program, function, values, live, no, block.span)
         },
         Terminator.BranchReadVariant(id, variant, value, yes, no) => {
             let present(item) = enumeration(program, id) else { throw InvalidIr(Violation.Enumeration, block.span) }
-            if variant >= item.variants.len() || value >= values.len() || !compatible_operand(DataType.Place(Pointee.Enumeration(id), PointerAccess.Read), values[value]) {
+            if variant >= item.variants.len() || value >= values.len() || !compatible_operand(program, program.types.place(Pointee.Enumeration(id), PointerAccess.Read), values[value]) {
                 throw InvalidIr(Violation.Operand, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
             var fields = List<DataType>()
             for field in item.variants[variant].types.as_slice() { fields.push(read_variant_field(program, field)) }
-            try verify_edge_fields(function, values, live, yes, block.span, fields.as_slice(), true)
-            try verify_edge(function, values, live, no, block.span)
+            try verify_edge_fields(program, function, values, live, yes, block.span, fields.as_slice(), true)
+            try verify_edge(program, function, values, live, no, block.span)
         },
         Terminator.BranchOptionalCell(payload, pointer, yes, no) => {
             if pointer >= values.len() || !values[pointer].is(DataType.OptionalCell(payload, PointerAccess.Mut)) {
@@ -315,20 +315,20 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
             let cell_ty = if yes.block < function.blocks.len() && !function.blocks[yes.block].parameters.is_empty() &&
-                function.blocks[yes.block].parameters[0usize].is(DataType.Place(Pointee.Product(payload), PointerAccess.Mut)) {
-                DataType.Place(Pointee.Product(payload), PointerAccess.Mut)
-            } else { DataType.Place(Pointee.Product(payload), PointerAccess.Read) }
-            try verify_edge_fields(function, values, live, yes, block.span, [cell_ty], true, true)
-            try verify_edge(function, values, live, no, block.span)
+                function.blocks[yes.block].parameters[0usize].is(program.types.place(Pointee.Product(payload), PointerAccess.Mut)) {
+                program.types.place(Pointee.Product(payload), PointerAccess.Mut)
+            } else { program.types.place(Pointee.Product(payload), PointerAccess.Read) }
+            try verify_edge_fields(program, function, values, live, yes, block.span, [cell_ty], true, true)
+            try verify_edge(program, function, values, live, no, block.span)
         },
-        Terminator.Jump(edge) => { try verify_edge(function, values, live, edge, block.span) },
+        Terminator.Jump(edge) => { try verify_edge(program, function, values, live, edge, block.span) },
         Terminator.Branch(value, yes, no) => {
             if value >= values.len() || !values[value].is(DataType.Scalar(Scalar.Bool)) {
                 throw InvalidIr(Violation.BranchCondition, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
-            try verify_edge(function, values, live, yes, block.span)
-            try verify_edge(function, values, live, no, block.span)
+            try verify_edge(program, function, values, live, yes, block.span)
+            try verify_edge(program, function, values, live, no, block.span)
         }
     }
 }

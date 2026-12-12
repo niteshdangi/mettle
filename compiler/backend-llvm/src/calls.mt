@@ -173,7 +173,7 @@ pub parent fn append_call<region r>(mut out: String, read program: Program, read
     }
     let target_module = target.module_index
     let target_function = target.index
-    let construction = callee.constructed_result()
+    let construction = callee.constructed_result(program.types)
     for position in 0usize..variadic.len() {
         if let present(scalar) = data_scalar(variadic[position]), !scalar.is_float() && !scalar.is(Scalar.Char) && !scalar.is(Scalar.Unit) && !scalar.is(Scalar.Never) && scalar.integer_width() < 32u32, callee.parameters.len() + position < arguments.len() {
             let opcode = if scalar.is_signed() { "sext" } else { "zext" }
@@ -267,7 +267,7 @@ pub parent fn append_indirect_call(mut out: String, read program: Program, read 
     if id >= program.callables.len() { core.panic.panic("missing callable contract in indirect call") }
     let contract = read program.callables[id]
     let result = if let present(o) = contract.outcome { DataType.Outcome(o) } else { DataType.Scalar(contract.result) }
-    let error = if let present(payload) = contract.error { present(payload.value_type()) } else { none }
+    let error = if let present(payload) = contract.error { present(program.types.copy_value_type(payload)) } else { none }
     let call_index = if let present(index) = result_index { index } else { base + block.instructions.len() }
     var deref_positions = List<u8>()
     for position in 0usize..contract.parameters.len() {

@@ -525,7 +525,7 @@ internal fn dependent_pointer(read bytes: [u8], read parsed: Parsed, annotation:
     present(GenericType.PointerParameter(try thin_pointer_access(bytes, parsed, annotation), slot))
 }
 
-internal fn bare_signature(read sources: List<SourceModule>, read declarations: List<Declarations>,
+internal fn bare_signature(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
     owner: usize, read header: FunctionHeader): GenericSignature? throws CheckError {
     let source = source_file(sources, owner)
@@ -573,7 +573,7 @@ internal fn bare_signature(read sources: List<SourceModule>, read declarations: 
                 parameters[index] = GenericType.Bytes
             } else if mode == b"read" && ann.kind.is(NodeKind.TypeSlice) {
                 if ann.children.end - ann.children.begin == 1u32,
-                    let success(resolved_elem) = capture signature_type(sources, declarations, layouts, mounts, libraries,
+                    let success(resolved_elem) = capture signature_type(store, sources, declarations, layouts, mounts, libraries,
                         owner, node(parsed, child(parsed, ann, 0u32)), true, false, false, true),
                     let present(se) = SliceElement.from_data(resolved_elem) {
                     parameters[index] = GenericType.ReadSlice(se)
@@ -584,20 +584,20 @@ internal fn bare_signature(read sources: List<SourceModule>, read declarations: 
                 let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, owner, ann) {
                 parameters[index] = GenericType.StaticText
             } else {
-                match capture signature_type(sources, declarations, layouts, mounts, libraries, owner, ann, true, false, mode == b"read", true) {
+                match capture signature_type(store, sources, declarations, layouts, mounts, libraries, owner, ann, true, false, mode == b"read", true) {
                     success(DataType.Scalar(sc)) => { parameters[index] = if mode == b"mut" { GenericType.MutScalar(sc) } else { GenericType.Scalar(sc) } },
                     success(DataType.Product(p)) => {
                         parameters[index] = if mode == b"mut" { GenericType.MutProduct(p) }
                             else if mode == b"read" { GenericType.ReadProduct(p) }
                             else { GenericType.Product(p) }
                     },
-                    success(DataType.Place(Pointee.Product(p), PointerAccess.Read)) => { parameters[index] = GenericType.ReadProduct(p) },
+                    success(view) if store.read_product_place(view).is_present() => { let p = store.read_product_place(view).or_panic(); parameters[index] = GenericType.ReadProduct(p) },
                     success(DataType.ReadByteProduct(p)) => { parameters[index] = GenericType.ReadByteProduct(p) },
                     success(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) => { parameters[index] = GenericType.Bytes },
                     success(DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Static)) => { parameters[index] = GenericType.StaticText },
                     success(DataType.Enumeration(e)) => { parameters[index] = GenericType.Enumeration(e) },
                     success(DataType.Optional(cp)) => { parameters[index] = GenericType.Optional(cp) },
-                    success(DataType.Pointer(pt)) => { parameters[index] = GenericType.Pointer(pt) },
+                    success(view) if store.pointer_of(view).is_present() => { let pt = store.pointer_of(view).or_panic(); parameters[index] = GenericType.Pointer(pt) },
                     _ => {}
                 }
             }
@@ -607,21 +607,21 @@ internal fn bare_signature(read sources: List<SourceModule>, read declarations: 
     let result_node = node(parsed, header.result)
     let result = if result_node.kind.is(NodeKind.Block) { GenericType.Scalar(Scalar.Unit) }
         else {
-            match capture signature_type(sources, declarations, layouts, mounts, libraries, owner, result_node, true, true, false, true) {
+            match capture signature_type(store, sources, declarations, layouts, mounts, libraries, owner, result_node, true, true, false, true) {
                 success(DataType.Product(p)) => GenericType.Product(p),
-                success(DataType.Place(Pointee.Product(p), PointerAccess.Read)) => GenericType.ReadProduct(p),
+                success(view) if store.read_product_place(view).is_present() => { let p = store.read_product_place(view).or_panic(); GenericType.ReadProduct(p) },
                 success(DataType.ReadByteProduct(p)) => GenericType.ReadByteProduct(p),
                 success(DataType.Enumeration(e)) => GenericType.Enumeration(e),
                 success(DataType.Optional(payload)) => GenericType.Optional(payload),
                 success(DataType.Scalar(s)) => GenericType.Scalar(s),
-                success(DataType.Pointer(pt)) => GenericType.Pointer(pt),
+                success(view) if store.pointer_of(view).is_present() => { let pt = store.pointer_of(view).or_panic(); GenericType.Pointer(pt) },
                 success(DataType.ByteSlicePointer(acc)) => GenericType.ByteSlicePointer(acc),
                 _ => GenericType.Scalar(Scalar.Unit)
             }
         }
     let error = if let present(id) = header.error {
         let annotation = node(parsed, id)
-        match capture signature_type(sources, declarations, layouts, mounts, libraries, owner, annotation, true, true, false, true) {
+        match capture signature_type(store, sources, declarations, layouts, mounts, libraries, owner, annotation, true, true, false, true) {
             success(DataType.Product(product)) => present(GenericType.Product(product)),
             success(DataType.Enumeration(e)) => present(GenericType.Enumeration(e)),
             success(DataType.Scalar(s)) => present(GenericType.Scalar(s)),

@@ -448,7 +448,7 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
     let shape = try interfaces.method_shape(source.bytes.as_slice(), source.syntax, node(source.syntax, declaration))
     if let interfaces.Receiver.Mut = shape.receiver_mode {} else { throw unsupported(method.span) }
     try require_call_safety(shape.unsafe_call, moved.unsafe_context, method.span)
-    let (inputs, output, error, result_source) = try typed_interface_signature(context.sources, context.declarations,
+    let (inputs, output, error, result_source) = try typed_interface_signature(context.types.store, context.sources, context.declarations,
         context.layouts, context.package_mounts, context.libraries, contract.module_index, none, shape)
     if result_source.is_present() { throw unsupported(method.span) }
     if arguments.children.end - arguments.children.begin != inputs.len() as u32 {
@@ -491,14 +491,13 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
             }
             continue
         }
-        let (required, scalar) = match inputs[position] {
+        let (required, scalar) = if let present((id, place_access)) = context.types.store.product_place(inputs[position]), let PointerAccess.Read = place_access { (GenericType.ReadProduct(id), none) } else { match inputs[position] {
             DataType.Scalar(scalar) => (GenericType.Scalar(scalar), present(scalar)),
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => (GenericType.Bytes, none),
             DataType.Text(SliceBacking.Anonymous) => (GenericType.StaticText, none),
-            DataType.Place(Pointee.Product(id), PointerAccess.Read) => (GenericType.ReadProduct(id), none),
             DataType.ReadByteProduct(id) => (GenericType.ReadByteProduct(id), none),
-            _ => { throw unsupported(span) }
-        }
+            _ => { throw unsupported(span) },
+        } }
         let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, false, scalar)
         let borrowed = match (required, actual) {
             (GenericType.Bytes, GenericType.BorrowedBytes(origin)) => present(origin),
@@ -521,14 +520,14 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
         let present(problem) = error else {
             throw CheckError(CheckPhase.Effects, span, "try/capture requires a typed throwing expression")
         }
-        let present(ok) = output.effect_payload() else { throw unsupported(method.span) }
-        let present(err) = problem.effect_payload() else { throw unsupported(method.span) }
+        let present(ok) = context.types.store.effect_payload(output) else { throw unsupported(method.span) }
+        let present(err) = context.types.store.effect_payload(problem) else { throw unsupported(method.span) }
         if completes { return GenericType.CapturedOutcome(GenericPayload.Concrete(ok), GenericPayload.Concrete(err)) }
     } else {
         if error.is_present() { throw CheckError(CheckPhase.Effects, method.span, "throwing call requires try or capture") }
         if completes {
             if output.is_scalar(Scalar.Never) { return GenericType.Scalar(Scalar.Never) }
-            let present(payload) = output.effect_payload() else { throw unsupported(method.span) }
+            let present(payload) = context.types.store.effect_payload(output) else { throw unsupported(method.span) }
             return try generic_payload(payload, method.span)
         }
     }

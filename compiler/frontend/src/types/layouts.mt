@@ -151,7 +151,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
             layout = ProductLayout.new()
             var types = with_capacity<DataType>(variant.types.len())
             for field in variant.types.as_slice() {
-                let field_type = match field {
+                let field_type = if let present(pointer) = store.pointer_of(field) { FieldType.ThinPointer(pointer.access, pointer.pointee) } else { match field {
                     DataType.Scalar(scalar) => FieldType.Scalar(scalar),
                     DataType.Product(target) => {
                         if item.copyable && !declarations[target.module_index].products[target.index].copyable {
@@ -170,7 +170,6 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                         if payload.variants.is_empty() { throw unsupported(span) }
                         FieldType.Enumeration(target)
                     },
-                    DataType.Pointer(pointer) => FieldType.ThinPointer(pointer.access, pointer.pointee),
                     DataType.ByteSlicePointer(access) => FieldType.ByteSlicePointer(access),
                     DataType.Optional(payload) => FieldType.Optional(payload),
                     DataType.Array(array) => FieldType.Array(array),
@@ -184,8 +183,8 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                         }
                         FieldType.Store(id)
                     },
-                    _ => { throw unsupported(span) }
-                }
+                    _ => { throw unsupported(span) },
+                } }
                 let present(_) = layout.append(try field_layout(layouts, declarations, store, field_type, span)) else {
                     throw CheckError(CheckPhase.Type, span, "enum size exceeds target address space")
                 }
@@ -232,7 +231,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 let present(_) = layout.append(ObjectLayout(if fat { 16u64 } else { 8u64 }, 8u64)) else {
                     throw CheckError(CheckPhase.Type, annotation.span, "enum size exceeds target address space")
                 }
-                types.push(if fat { DataType.ReadByteProduct(product) } else { DataType.Place(Pointee.Product(product), PointerAccess.Read) })
+                types.push(if fat { DataType.ReadByteProduct(product) } else { store.place(Pointee.Product(product), PointerAccess.Read) })
                 continue
             }
             let ty = try product_field_type(sources, declarations, package_mounts, libraries, id.module_index, none, annotation, !item.copyable)
@@ -266,7 +265,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 FieldType.Text(SliceBacking.Static) => DataType.Text(SliceBacking.Static),
                 FieldType.Text(SliceBacking.Anonymous) => DataType.Text(SliceBacking.Anonymous),
                 FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
-                FieldType.ThinPointer(access, pointee) => DataType.Pointer(mettle_types.ThinPointer(access, pointee)),
+                FieldType.ThinPointer(access, pointee) => store.thin_pointer(mettle_types.ThinPointer(access, pointee)),
                 FieldType.ByteSlicePointer(access) => DataType.ByteSlicePointer(access),
                 FieldType.ErasedPointer(_, shape) => DataType.Erased(shape),
                 FieldType.Array(array) => DataType.Array(array),

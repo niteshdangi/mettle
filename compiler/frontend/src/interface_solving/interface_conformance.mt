@@ -441,7 +441,7 @@ internal fn check_associated_bounds(read sources: List<SourceModule>, read decla
     }
 }
 
-fn abstract_scalar_signature(read sources: List<SourceModule>, read declarations: List<Declarations>,
+fn abstract_scalar_signature(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     definition: interfaces.InterfaceId, instance: usize, target: interfaces.Target,
     read contract: interfaces.AbstractReadMethod): (List<DataType>, DataType) throws CheckError {
@@ -452,14 +452,14 @@ fn abstract_scalar_signature(read sources: List<SourceModule>, read declarations
     let subject_param = match target {
         interfaces.Target.Scalar(Scalar.Never) => DataType.Scalar(Scalar.Never),
         interfaces.Target.Scalar(scalar) => if contract.shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 {
-            DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut)
-        } else { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read) },
+            store.place(Pointee.Scalar(scalar), PointerAccess.Mut)
+        } else { store.place(Pointee.Scalar(scalar), PointerAccess.Read) },
         interfaces.Target.Product(product) => if contract.shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 {
-            DataType.Place(Pointee.Product(product), PointerAccess.Mut)
-        } else { read_product_type(product, layouts[product.module_index][product.index]) },
+            store.place(Pointee.Product(product), PointerAccess.Mut)
+        } else { read_product_type(store, product, layouts[product.module_index][product.index]) },
         interfaces.Target.Enumeration(id) => {
             if declarations[id.module_index].enumerations[id.index].copyable { DataType.Enumeration(id) }
-            else { DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) }
+            else { store.place(Pointee.Enumeration(id), PointerAccess.Read) }
         }
     }
     let arguments = declarations[owner].interfaces.instance_arguments(instance)
@@ -470,9 +470,9 @@ fn abstract_scalar_signature(read sources: List<SourceModule>, read declarations
         let argument = if slot == arguments.len() { subject_pointee } else { arguments[slot] }
         let param = match argument {
             Pointee.Scalar(Scalar.Never) => DataType.Scalar(Scalar.Never),
-            Pointee.Scalar(scalar) => DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read),
-            Pointee.Product(product) => read_product_type(product, layouts[product.module_index][product.index]),
-            Pointee.Enumeration(id) if !declarations[id.module_index].enumerations[id.index].copyable => DataType.Place(Pointee.Enumeration(id), PointerAccess.Read),
+            Pointee.Scalar(scalar) => store.place(Pointee.Scalar(scalar), PointerAccess.Read),
+            Pointee.Product(product) => read_product_type(store, product, layouts[product.module_index][product.index]),
+            Pointee.Enumeration(id) if !declarations[id.module_index].enumerations[id.index].copyable => store.place(Pointee.Enumeration(id), PointerAccess.Read),
             _ => argument.value_type()
         }
         parameters.push(param)
@@ -485,13 +485,13 @@ fn abstract_scalar_signature(read sources: List<SourceModule>, read declarations
             interfaces.Target.Enumeration(id) => DataType.Enumeration(id)
         }
     } else {
-        try signature_type(sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
+        try signature_type(store, sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
             owner, annotation, true, true, false, true)
     }
     (take parameters, result)
 }
 
-internal fn implement_abstract_scalar(read sources: List<SourceModule>, read declarations: List<Declarations>,
+internal fn implement_abstract_scalar(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     owner: usize, read implementation: interfaces.Implementation,
     read contracts: Map<List<u8>, interfaces.AbstractReadMethod>, mut functions: List<Function>,
@@ -521,7 +521,7 @@ internal fn implement_abstract_scalar(read sources: List<SourceModule>, read dec
             shape.error.is_present() || shape.constraints.is_present() || shape.parameters.len() != contract.parameters.len() {
             throw mismatch
         }
-        let (parameters, expected) = try abstract_scalar_signature(sources, declarations, layouts, mounts, libraries,
+        let (parameters, expected) = try abstract_scalar_signature(store, sources, declarations, layouts, mounts, libraries,
             implementation.definition, implementation.index, implementation.target, contract)
         let param_offset = if contract.shape.receiver_mode as u32 == interfaces.Receiver.Static as u32 { 0usize } else { 1usize }
         for index in 0usize..shape.parameters.len() {
@@ -534,20 +534,20 @@ internal fn implement_abstract_scalar(read sources: List<SourceModule>, read dec
             let ty = node(parsed, child(parsed, parameter, 1u32))
             let actual = if read bytes[ty.span.begin as usize..ty.span.end as usize] == b"Self" { subject_type }
                 else if read bytes[ty.span.begin as usize..ty.span.end as usize] == b"Never" { DataType.Scalar(Scalar.Never) }
-                else { try signature_type(sources, declarations, layouts, module_mounts, libraries, owner, ty, true, false, true, true) }
+                else { try signature_type(store, sources, declarations, layouts, module_mounts, libraries, owner, ty, true, false, true, true) }
             let place = if mode == b"take" {
                 match actual {
-                    DataType.Scalar(scalar) => if scalar.has_scalar_storage() { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read) } else { DataType.Scalar(scalar) },
-                    DataType.Product(product) => read_product_type(product, layouts[product.module_index][product.index]),
+                    DataType.Scalar(scalar) => if scalar.has_scalar_storage() { store.place(Pointee.Scalar(scalar), PointerAccess.Read) } else { DataType.Scalar(scalar) },
+                    DataType.Product(product) => read_product_type(store, product, layouts[product.module_index][product.index]),
                     other => other
                 }
             } else {
                 match actual {
                     DataType.Scalar(Scalar.Never) => DataType.Scalar(Scalar.Never),
-                    DataType.Scalar(scalar) => DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read),
-                    DataType.Product(product) => read_product_type(product, layouts[product.module_index][product.index]),
+                    DataType.Scalar(scalar) => store.place(Pointee.Scalar(scalar), PointerAccess.Read),
+                    DataType.Product(product) => read_product_type(store, product, layouts[product.module_index][product.index]),
                     DataType.ReadByteProduct(product) => DataType.ReadByteProduct(product),
-                    DataType.Enumeration(id) if !declarations[id.module_index].enumerations[id.index].copyable => DataType.Place(Pointee.Enumeration(id), PointerAccess.Read),
+                    DataType.Enumeration(id) if !declarations[id.module_index].enumerations[id.index].copyable => store.place(Pointee.Enumeration(id), PointerAccess.Read),
                     DataType.Enumeration(id) => DataType.Enumeration(id),
                     _ => { throw mismatch }
                 }
@@ -555,7 +555,7 @@ internal fn implement_abstract_scalar(read sources: List<SourceModule>, read dec
             if !parameters[index + param_offset].is(place) { throw mismatch }
         }
         let annotation = node(parsed, shape.result)
-        let result = try signature_type(sources, declarations, layouts, module_mounts, libraries, owner, annotation, true, true, false, true)
+        let result = try signature_type(store, sources, declarations, layouts, module_mounts, libraries, owner, annotation, true, true, false, true)
         let present(body) = shape.body else { throw mismatch }
         if !result.is(expected) { throw mismatch }
         let (hint, tracking) = try function_attributes(bytes, parsed, member, shape.attributes)
@@ -578,7 +578,7 @@ internal fn implement_abstract_scalar(read sources: List<SourceModule>, read dec
     methods
 }
 
-internal fn implement_typed_interface(read sources: List<SourceModule>, read declarations: List<Declarations>,
+internal fn implement_typed_interface(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     owner: usize, read implementation: interfaces.Implementation, read contracts: Map<List<u8>, NodeId>,
     mut functions: List<Function>, mut scopes: List<Map<List<u8>, usize>>, mut defaults: List<InterfaceDefault>
@@ -606,8 +606,8 @@ internal fn implement_typed_interface(read sources: List<SourceModule>, read dec
         let family = try table.family_projection(implementation.definition.index, expected_source.bytes.as_slice(),
             expected_source.syntax, node(expected_source.syntax, expected.result), expected.region_binder)
         let (arguments, result, error, result_source) = if let present(slot) = family {
-            let expected_error = try family_method_error(sources, declarations, layouts, mounts, libraries, expected_owner, expected)
-            let error = try family_method_error(sources, declarations, layouts, mounts, libraries, owner, shape)
+            let expected_error = try family_method_error(store, sources, declarations, layouts, mounts, libraries, expected_owner, expected)
+            let error = try family_method_error(store, sources, declarations, layouts, mounts, libraries, owner, shape)
             if expected_error.is_present() != error.is_present() { throw mismatch }
             if let present(actual) = error, !actual.is(expected_error.or_panic()) { throw mismatch }
             let annotation = node(source.syntax, shape.result)
@@ -615,18 +615,18 @@ internal fn implement_typed_interface(read sources: List<SourceModule>, read dec
             let result = if let present(actual_slot) = try table.family_projection(implementation.definition.index,
                 source.bytes.as_slice(), source.syntax, annotation, shape.region_binder) {
                 interfaces.witness_value(table.associated_type(implementation.index, actual_slot))
-            } else { try signature_type(sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
+            } else { try signature_type(store, sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
                 owner, annotation, true, true, false, true) }
             if !required.is(result) || (error.is_present() && !result.is_effect_payload()) { throw mismatch }
             let parameter = match implementation.target {
                 interfaces.Target.Scalar(scalar) => {
                     if !scalar.has_scalar_storage() { throw unsupported(member.span) }
-                    DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read)
+                    store.place(Pointee.Scalar(scalar), PointerAccess.Read)
                 },
                 interfaces.Target.Product(product) => {
                     let state = read layouts[product.module_index][product.index]
                     if !state.value_eligible && !owned_product_value(declarations, layouts, product) { throw unsupported(member.span) }
-                    DataType.Place(Pointee.Product(product), PointerAccess.Read)
+                    store.place(Pointee.Product(product), PointerAccess.Read)
                 },
                 interfaces.Target.Enumeration(id) => DataType.Enumeration(id)
             }
@@ -643,7 +643,7 @@ internal fn implement_typed_interface(read sources: List<SourceModule>, read dec
                 !shape.parameters.is_empty() || shape.error.is_present() || shape.constraints.is_present() ||
                 shape.region_binder.is_present() { throw mismatch }
             let annotation = node(source.syntax, shape.result)
-            let result = try signature_type(sources, declarations, layouts, module_mounts, libraries, owner,
+            let result = try signature_type(store, sources, declarations, layouts, module_mounts, libraries, owner,
                 annotation, true, true, false, true)
             let Pointee.Product(product) = table.associated_type(implementation.index, slot) else {
                 throw unsupported(annotation.span)
@@ -653,9 +653,9 @@ internal fn implement_typed_interface(read sources: List<SourceModule>, read dec
             (alloc.vec.from_array([DataType.Product(receiver_product)]), result, none, none)
         } else {
             let inst = present((implementation.definition, implementation.index))
-            let (expected_args, expected_result, expected_error, expected_source) = try typed_interface_signature(
+            let (expected_args, expected_result, expected_error, expected_source) = try typed_interface_signature(store, 
                 sources, declarations, layouts, mounts, libraries, expected_owner, present(implementation.target), expected, inst)
-            let (arguments, result, error, result_source) = try typed_interface_signature(
+            let (arguments, result, error, result_source) = try typed_interface_signature(store, 
                 sources, declarations, layouts, mounts, libraries, owner, present(implementation.target), shape, inst)
             let res_ok = expected_result.is(result) ||
                 (if let DataType.ByteSlicePointer(_) = expected_result { true } else { false }) ||
@@ -675,10 +675,10 @@ internal fn implement_typed_interface(read sources: List<SourceModule>, read dec
                 if !expected_args[index].is(arguments[index]) &&
                     !(if let DataType.ByteSlicePointer(_) = expected_args[index] { true } else { false }) &&
                     !(if let DataType.RegionProduct(a, _) = expected_args[index], let DataType.Product(b) = arguments[index] { a.is(b) } else { false }) &&
-                    !(if let DataType.RegionProduct(a, _) = expected_args[index], let DataType.Place(Pointee.Product(b), PointerAccess.Mut) = arguments[index] { a.is(b) } else { false }) &&
-                    !(if let DataType.Place(Pointee.Product(a), PointerAccess.Mut) = expected_args[index], let DataType.RegionProduct(b, _) = arguments[index] { a.is(b) } else { false }) &&
-                    !(if let DataType.Place(Pointee.Product(a), PointerAccess.Mut) = expected_args[index], let DataType.Product(b) = arguments[index] { a.is(b) } else { false }) &&
-                    !(if let DataType.Product(a) = expected_args[index], let DataType.Place(Pointee.Product(b), PointerAccess.Mut) = arguments[index] { a.is(b) } else { false }) { throw mismatch }
+                    !(if let DataType.RegionProduct(a, _) = expected_args[index], let present(b) = store.mut_product_place(arguments[index]) { a.is(b) } else { false }) &&
+                    !(if let present(a) = store.mut_product_place(expected_args[index]), let DataType.RegionProduct(b, _) = arguments[index] { a.is(b) } else { false }) &&
+                    !(if let present(a) = store.mut_product_place(expected_args[index]), let DataType.Product(b) = arguments[index] { a.is(b) } else { false }) &&
+                    !(if let DataType.Product(a) = expected_args[index], let present(b) = store.mut_product_place(arguments[index]) { a.is(b) } else { false }) { throw mismatch }
             }
             (take arguments, result, error, result_source)
         }
@@ -809,13 +809,13 @@ internal fn materialize_regional_witness(read sources: List<SourceModule>, mut d
     var defaults = List<InterfaceDefault>()
     let methods = {
         let present(contracts) = declarations[contract.module_index].interfaces.typed_methods(contract.index) else { throw unsupported(span) }
-        try implement_typed_interface(sources, declarations, layouts, mounts, libraries, owner, implementation,
+        try implement_typed_interface(store, sources, declarations, layouts, mounts, libraries, owner, implementation,
             contracts, mut functions, mut scopes, mut defaults)
     }
     for index in start..functions.len() {
         declarations[owner].parameter_owners.push(first_scope + index - start)
         if let DataType.Optional(mettle_types.CopyPayload.ReadProduct(_)) = functions[index].result,
-            functions[index].parameters.len() == 1usize, functions[index].parameters[0usize].is(DataType.Place(Pointee.Product(product), PointerAccess.Mut)) {
+            functions[index].parameters.len() == 1usize, functions[index].parameters[0usize].is(store.place(Pointee.Product(product), PointerAccess.Mut)) {
             functions[index].result_source = present(0usize)
         }
     }
@@ -823,12 +823,12 @@ internal fn materialize_regional_witness(read sources: List<SourceModule>, mut d
     declarations[owner].parameters = take scopes
     declarations[contract.module_index].interfaces.set_typed_methods(implementation, take methods)
     for request in defaults.as_slice() {
-        try materialize_interface_default(sources, mut declarations, layouts, mounts, libraries, request)
+        try materialize_interface_default(store, sources, mut declarations, layouts, mounts, libraries, request)
     }
     (owner, start)
 }
 
-internal fn materialize_interface_default(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+internal fn materialize_interface_default(read store: mettle_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     request: InterfaceDefault): Unit throws CheckError {
     let owner = request.definition.module_index
@@ -840,11 +840,11 @@ internal fn materialize_interface_default(read sources: List<SourceModule>, mut 
         let table = read declarations[owner].interfaces
         let methods = table.abstract_methods(request.definition.index)
         if let present(method) = methods.get(shape.name) {
-            let (parameters, result) = try abstract_scalar_signature(sources, declarations, layouts, mounts, libraries,
+            let (parameters, result) = try abstract_scalar_signature(store, sources, declarations, layouts, mounts, libraries,
                 request.definition, request.instance, request.target, method)
             (take parameters, result, none, none)
         } else {
-            try typed_interface_signature(sources, declarations, layouts, mounts, libraries, owner,
+            try typed_interface_signature(store, sources, declarations, layouts, mounts, libraries, owner,
                 present(request.target), shape, present((request.definition, request.instance)))
         }
     }
@@ -868,7 +868,7 @@ internal fn materialize_interface_default(read sources: List<SourceModule>, mut 
     declarations[owner].interfaces.add_typed_default(request.instance, take shape.name, target)
 }
 
-internal fn register_generic_implementations_for(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+internal fn register_generic_implementations_for(read store: mettle_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>, product: ProductId): Unit {
     let present(app) = declarations[product.module_index].products[product.index].application.as_view() else { return }
@@ -924,7 +924,7 @@ internal fn register_generic_implementations_for(read sources: List<SourceModule
             }
         }
         for req in pending_defaults.as_slice() {
-            let _ = capture materialize_interface_default(sources, mut declarations, layouts, mounts, libraries, req)
+            let _ = capture materialize_interface_default(store, sources, mut declarations, layouts, mounts, libraries, req)
         }
     }
 }

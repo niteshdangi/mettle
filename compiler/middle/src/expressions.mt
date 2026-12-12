@@ -12,7 +12,7 @@ import super.coercions.{ callee_param_names }
 import super.match_arms.optional_cell_address;
 import super.patterns.{ field_data_type, split_owned_product }
 
-pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, read source: SourceFile,
+pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: List<SourceModule>, read source: SourceFile,
     read expressions: BodyFacts, read signature: frontend.Function,
     read checked: List<CheckedModule>, id: NodeId): Unit throws LoweringError {
     let parsed = read source.syntax
@@ -127,7 +127,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
         if unary_op.1 || unary_op.2 {
             builder.blocks[builder.current].locals.push(LocalEvent.Read(slot_id, span))
             let borrowed = try builder.read_value(owner, span, unary_op.1)
-            if borrowed.root.is_none() && borrowed.value_type.stored_type().is_none() && borrowed.value_type.as_place().is_present() {
+            if borrowed.root.is_none() && checked[0usize].types.stored_type(borrowed.value_type).is_none() && checked[0usize].types.as_place(borrowed.value_type).is_present() {
                 try builder.address(borrowed, span)
             } else {
                 builder.values.push(borrowed)
@@ -159,10 +159,10 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
         if param_idx >= signature.parameters.len() { throw LoweringError.Inconsistent(span) }
         builder.emit_value(Operation.Parameter(param_idx), signature.parameters[param_idx], span)
         let param_val = try builder.pop_value(span)
-        let ptr_ty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
+        let ptr_ty = checked[0usize].types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, ptr_ty, param_val.slot)), ptr_ty, span)
         let ctx_val = try builder.pop_value(span)
-        let DataType.Callable(contract) = try field_data_type(checked[sink_id.module_index].products[sink_id.index].fields[1usize].field_type, span) else {
+        let DataType.Callable(contract) = try field_data_type(checked[0usize].types, checked[sink_id.module_index].products[sink_id.index].fields[1usize].field_type, span) else {
             throw LoweringError.Inconsistent(span)
         }
         builder.emit_value(Operation.FunctionAddress(FunctionId(target.module_index, target.index), contract), DataType.Callable(contract), span)
@@ -265,7 +265,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
         return
     }
     if let present(Binding.BorrowReceiver(operand)) = fact.binding {
-        let writable = if let present(DataType.Place(Pointee.Product(_), PointerAccess.Mut) | DataType.Place(Pointee.Scalar(_), PointerAccess.Mut)) = fact.view { true } else { false }
+        let writable = if let present(view) = fact.view { checked[0usize].types.mut_product_place(view).is_present() || checked[0usize].types.mut_scalar_place(view).is_present() } else { false }
         let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, operand, writable)
         builder.values.push(place)
         return
@@ -275,7 +275,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             builder.emit_value(Operation.FunctionAddress(FunctionId(target.module_index, target.index), contract),
                 DataType.Callable(contract), span)
         } else {
-            let ptr_ty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
+            let ptr_ty = checked[0usize].types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
             builder.emit_value(Operation.Ext(ExtOp(23u8, 0u8, 0u8, Scalar.Unit, target.module_index, target.index, 0usize, 0usize, 0usize)), ptr_ty, span)
         }
         return
@@ -335,7 +335,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
     }
     if let present(Binding.StaticScalar(index)) = fact.binding {
         let present(scalar) = fact.scalar else { throw LoweringError.Inconsistent(span) }
-        builder.emit_value(Operation.StaticAddress(StaticId(index)), DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read), span)
+        builder.emit_value(Operation.StaticAddress(StaticId(index)), checked[0usize].types.place(Pointee.Scalar(scalar), PointerAccess.Read), span)
         let address = try builder.pop_value(span)
         builder.emit(Operation.LoadStorage(address.slot), scalar, span)
         return
@@ -427,7 +427,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                                                 } else { arg_id }
                                                 if expr_id.index == id.index {
                                                     let fi = (ai - args_node.children.begin) as usize
-                                                    if fi < pfields.len(), let success(fdt) = capture field_data_type(pfields[fi].field_type, span) {
+                                                    if fi < pfields.len(), let success(fdt) = capture field_data_type(checked[0usize].types, pfields[fi].field_type, span) {
                                                         inferred = present(fdt)
                                                         matched_field = true
                                                     }
@@ -482,7 +482,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                     if owns_value(checked, ty) { try builder.protect(ty, span) }
                 } else if let present(DataType.ByteSlicePointer(acc)) = inferred {
                     let ptr_ty = mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8))
-                    builder.emit_value(Operation.NullPointer(ptr_ty), DataType.Pointer(ptr_ty), span)
+                    builder.emit_value(Operation.NullPointer(ptr_ty), checked[0usize].types.thin_pointer(ptr_ty), span)
                     let np = try builder.pop_value(span)
                     builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
                     let z = try builder.pop_value(span)
@@ -572,7 +572,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                 }
                 has_pat
             }) {
-                let result = value_type(fact)
+                let result = value_type(checked[0usize].types, fact)
                 let owned = if let present(ty) = result { owns_value(checked, ty) } else { false }
                 let mark = builder.locals.len()
                 let alternative = builder.continuation(none, span)
@@ -627,7 +627,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
         NodeKind.While | NodeKind.Loop => {
             let conditional = item.kind.is(NodeKind.While)
             let header = builder.continuation(none, span)
-            let result = value_type(fact)
+            let result = value_type(checked[0usize].types, fact)
             let exit = if result.is_present() {
                 present(builder.continuation(if conditional { none } else { result }, span))
             } else { none }
@@ -879,7 +879,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             }
             if let present(Binding.NullPointer) = fact.binding {
                 let present(pointer) = fact.pointer else { throw LoweringError.Inconsistent(span) }
-                builder.emit_value(Operation.NullPointer(pointer), DataType.Pointer(pointer), span)
+                builder.emit_value(Operation.NullPointer(pointer), checked[0usize].types.thin_pointer(pointer), span)
                 return
             }
             if let present(Binding.IntegerMethod(method)) = fact.binding {
@@ -1086,7 +1086,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                 let arg_writable = if let present(t) = call_sig_opt,
                     arg_slot < checked[t.module_index].functions[t.index].parameters.len() {
                     let pty = checked[t.module_index].functions[t.index].parameters[arg_slot]
-                    pty.stored_type().is_present() && !pty.is_read_place()
+                    checked[0usize].types.stored_type(pty).is_present() && !checked[0usize].types.is_read_place(pty)
                 } else { false }
                 if let present(borrowed) = expressions.mutable_argument(argument) {
                     let at = parsed.nodes[argument.index as usize].span
@@ -1126,7 +1126,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                         let pty = checked[t.module_index].functions[t.index].parameters[arg_slot]
                         let at = parsed.nodes[argument.index as usize].span
                         let slot_id = if a_param { signature.local_count + a_idx } else { a_idx }
-                        if pty.stored_type().is_present() {
+                        if checked[0usize].types.stored_type(pty).is_present() {
                             builder.work.push(Work.Borrow(if a_param { MutArgument.Parameter(a_idx) } else { MutArgument.Local(slot_id, at) }, at, arg_writable))
                         } else if let DataType.Optional(_) = pty {
                             builder.work.push(Work.CopyOptional(slot_id, at, owns_value(checked, pty)))
@@ -1161,7 +1161,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                 let recv_writable = if let present(t) = call_sig_opt,
                     !checked[t.module_index].functions[t.index].parameters.is_empty() {
                     let pty = checked[t.module_index].functions[t.index].parameters[0usize]
-                    pty.stored_type().is_present() && !pty.is_read_place()
+                    checked[0usize].types.stored_type(pty).is_present() && !checked[0usize].types.is_read_place(pty)
                 } else { false }
                 builder.work.push(Work.Borrow(borrowed, parsed.nodes[base.index as usize].span, recv_writable))
             } else if let present(base) = value_receiver { builder.work.push(Work.Evaluate(base)) }
@@ -1236,7 +1236,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                 schedule_slice_bounds(mut builder, lower, upper)
                 let base_id = child(parsed, item, 0)
                 let base_is_array = if let present(bf) = expressions.expression(base_id),
-                    let present(DataType.Array(_)) = value_type(bf) { true } else { false }
+                    let present(DataType.Array(_)) = value_type(checked[0usize].types, bf) { true } else { false }
                 let writable_range = if let present(DataType.MutableBytes(_) | DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut)) = fact.view { true } else { false }
                 if base_is_array {
                     if let present(place) = expressions.mutable_argument(base_id) {
@@ -1272,8 +1272,8 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                     last_node.kind.is(NodeKind.TypePointer) || last_node.kind.is(NodeKind.TypeArray)) {
                     let pat_id = child(parsed, item, 0usize)
                     let present(pat_fact) = expressions.expression(pat_id) else { throw LoweringError.Inconsistent(span) }
-                    let present(raw_decl_ty) = value_type(pat_fact) else { throw LoweringError.Inconsistent(span) }
-                    let decl_ty = raw_decl_ty.stored_type().or(raw_decl_ty)
+                    let present(raw_decl_ty) = value_type(checked[0usize].types, pat_fact) else { throw LoweringError.Inconsistent(span) }
+                    let decl_ty = checked[0usize].types.stored_type(raw_decl_ty).or(raw_decl_ty)
                     let zero = try emit_zero_value(mut builder, checked, decl_ty, span)
                     let initial = if owns_value(checked, decl_ty) {
                         let root = builder.new_root(decl_ty)
@@ -1346,7 +1346,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             match fact.binding {
                 present(Binding.Parameter(parameter)) => {
                     let value = try parameter_value(mut builder, expressions, signature, parameter, span)
-                    let loaded = if let present(st) = value.value_type.stored_type(), owns_value(checked, st) { value }
+                    let loaded = if let present(st) = checked[0usize].types.stored_type(value.value_type), owns_value(checked, st) { value }
                         else { try builder.load(value, span) }
                     builder.values.push(loaded)
                 },
@@ -1354,8 +1354,8 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                     if expressions.local_is_taken(id) { builder.blocks[builder.current].locals.push(LocalEvent.Read(id, span)) }
                     let position = try builder.local_position(id, span)
                     let value = builder.locals[position].value
-                    let loaded = if let present(DataType.Place(Pointee.Product(_), _)) = fact.view { value }
-                        else if let present(st) = value.value_type.stored_type(), owns_value(checked, st) { value }
+                    let loaded = if let present(view) = fact.view, checked[0usize].types.product_place(view).is_present() { value }
+                        else if let present(st) = checked[0usize].types.stored_type(value.value_type), owns_value(checked, st) { value }
                         else { try builder.load(value, span) }
                     builder.values.push(loaded)
                 },
@@ -1364,8 +1364,8 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
         },
         NodeKind.Field => {
             if let present(Binding.ReadResultField(product, member)) = fact.binding {
-                let present(value) = value_type(fact) else { throw LoweringError.Inconsistent(span) }
-                let ty = if let DataType.Array(array) = value { DataType.Place(Pointee.Array(array), PointerAccess.Read) } else { value }
+                let present(value) = value_type(checked[0usize].types, fact) else { throw LoweringError.Inconsistent(span) }
+                let ty = if let DataType.Array(array) = value { checked[0usize].types.place(Pointee.Array(array), PointerAccess.Read) } else { value }
                 builder.emit_value(Operation.ReadResultField(product, member), ty, span)
                 return
             }
@@ -1391,14 +1391,14 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                 if let present(slot) = root_slot, let present(base) = builder.split_local(slot) {
                     let position = try builder.local_position(base + member, span)
                     let value = builder.locals[position].value
-                    if value.root.is_none() && value.value_type.stored_type().is_none() {
+                    if value.root.is_none() && checked[0usize].types.stored_type(value.value_type).is_none() {
                         builder.values.push(value)
                         return
                     }
                 }
             }
             if let present(Binding.LoadField(product, member)) = fact.binding {
-                let present(result) = value_type(fact) else { throw LoweringError.Inconsistent(span) }
+                let present(result) = value_type(checked[0usize].types, fact) else { throw LoweringError.Inconsistent(span) }
                 let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, base_id)
                 builder.emit_value(Operation.LoadField(product, member, place.slot), result, span)
                 return
@@ -1413,9 +1413,9 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                     if let present(slot) = root_slot, builder.local_indices[slot].is_present() {
                         let position = try builder.local_position(slot, span)
                         let value = builder.locals[position].value
-                        if value.root.is_none() && value.value_type.stored_type().is_none() && value.value_type.is(DataType.Product(product)),
-                            let present(res_ty) = value_type(fact) {
-                            let proj_ty = res_ty.stored_type().or(res_ty)
+                        if value.root.is_none() && checked[0usize].types.stored_type(value.value_type).is_none() && value.value_type.is(DataType.Product(product)),
+                            let present(res_ty) = value_type(checked[0usize].types, fact) {
+                            let proj_ty = checked[0usize].types.stored_type(res_ty).or(res_ty)
                             builder.emit_value(Operation.Project(product, member, value.slot), proj_ty, span)
                             return
                         }
@@ -1428,13 +1428,13 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                     return
                 }
                 let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, id)
-                let loaded = if let present(DataType.Place(Pointee.Product(_), _)) = fact.view { place }
-                    else if let present(st) = place.value_type.stored_type(), owns_value(checked, st) { place }
+                let loaded = if let present(view) = fact.view, checked[0usize].types.product_place(view).is_present() { place }
+                    else if let present(st) = checked[0usize].types.stored_type(place.value_type), owns_value(checked, st) { place }
                     else { try builder.load(place, span) }
                 builder.values.push(loaded)
                 return
             } else if let present(Binding.Project(_, _)) = fact.binding { builder.work.push(Work.Project(id)) }
-            else if value_type(fact).is_present() { throw LoweringError.Inconsistent(span) }
+            else if value_type(checked[0usize].types, fact).is_present() { throw LoweringError.Inconsistent(span) }
             builder.work.push(Work.Evaluate(child(parsed, item, 0usize)))
         },
         NodeKind.GenericApply => {
@@ -1446,7 +1446,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
 
 // Lower an expression the checker coerced to an erased view (frontend ErasedArgument): the erased
 // view it upcasts, or the place it erases, then the erasure itself.
-pub parent fn schedule_erasure(mut builder: Builder, read expressions: BodyFacts, id: NodeId, at: Span): bool {
+pub parent fn schedule_erasure<region r>(mut builder: Builder<region r>, read expressions: BodyFacts, id: NodeId, at: Span): bool {
     let present(erasure) = expressions.erasure(id) else { return false }
     builder.work.push(Work.Erase(id, at))
     if let present(inner) = erasure.upcast { builder.work.push(Work.EvaluateDirect(inner)) }

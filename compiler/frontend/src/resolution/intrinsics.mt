@@ -311,7 +311,7 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
     if adds {
         let index = child(parsed, arguments, 0u32)
         let offset = try expression(context, mut body, index, reachable && base.is_present())
-        try require_type(mut body, offset, ValueType.Concrete(Scalar.Usize), node(parsed, index).span)
+        try require_type(context.types.store, mut body, offset, ValueType.Concrete(Scalar.Usize), node(parsed, index).span)
         if offset.is_none() { return none }
     }
     let target = if casts {
@@ -370,7 +370,7 @@ internal fn pointer_pointee(value: ValueType, require_mut: bool, span: Span): Va
             if require_mut, let PointerAccess.Read = pt.access {
                 throw CheckError(CheckPhase.Type, span, "invalid primitive operation or operand types")
             }
-            ValueType.from_data(pt.pointee.value_type())
+            ValueType.from_value(pt.pointee.value_type())
         },
         ValueType.DoublePointer(acc, inner) => {
             if require_mut, let PointerAccess.Read = acc {
@@ -388,14 +388,14 @@ internal fn pointer_pointee(value: ValueType, require_mut: bool, span: Span): Va
     }
 }
 
-internal fn require_pointer_value_type(mut body: Body, actual: ValueType?, expected: ValueType, span: Span): Unit throws CheckError {
+internal fn require_pointer_value_type(read store: mettle_types.TypeStore, mut body: Body, actual: ValueType?, expected: ValueType, span: Span): Unit throws CheckError {
     if let ValueType.Concrete(Scalar.Usize) = expected, let present(act) = actual {
         match act {
             ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.Callable(_) => { return },
             _ => {}
         }
     }
-    try require_type(mut body, actual, expected, span)
+    try require_type(store, mut body, actual, expected, span)
 }
 
 fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
@@ -443,7 +443,7 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         } else { none }
         let vv = try expression(context, mut body, v_id, reachable && pv.is_present(), false, false, expected_val, false, false, true)
         if let present(exp_v) = expected_val {
-            try require_pointer_value_type(mut body, vv, exp_v, node(parsed, v_id).span)
+            try require_pointer_value_type(context.types.store, mut body, vv, exp_v, node(parsed, v_id).span)
         }
         let res = if vv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
         body.record(id, Fact(res, present(Binding.Ext(6u8, 0u8, p_id, v_id, NodeId(0u32))), none))
@@ -462,11 +462,11 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         if let present(da) = dv {
             let dst_elem = try pointer_pointee(da, true, node(parsed, d_id).span)
             if let present(se) = src_elem {
-                try require_type(mut body, present(se), dst_elem, node(parsed, d_id).span)
+                try require_type(context.types.store, mut body, present(se), dst_elem, node(parsed, d_id).span)
             }
         }
         let cv = try expression(context, mut body, c_id, reachable && dv.is_present(), false, false, present(ValueType.Concrete(Scalar.Usize)))
-        try require_type(mut body, cv, ValueType.Concrete(Scalar.Usize), node(parsed, c_id).span)
+        try require_type(context.types.store, mut body, cv, ValueType.Concrete(Scalar.Usize), node(parsed, c_id).span)
         let res = if cv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
         body.record(id, Fact(res, present(Binding.Ext(7u8, is_ptr_copy_ov as u8, s_id, d_id, c_id)), none))
         return true
@@ -494,9 +494,9 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
             let _ = try pointer_pointee(da, true, node(parsed, d_id).span)
         }
         let vv = try expression(context, mut body, v_id, reachable && dv.is_present(), false, false, present(ValueType.Concrete(Scalar.U8)))
-        try require_type(mut body, vv, ValueType.Concrete(Scalar.U8), node(parsed, v_id).span)
+        try require_type(context.types.store, mut body, vv, ValueType.Concrete(Scalar.U8), node(parsed, v_id).span)
         let cv = try expression(context, mut body, c_id, reachable && vv.is_present(), false, false, present(ValueType.Concrete(Scalar.Usize)))
-        try require_type(mut body, cv, ValueType.Concrete(Scalar.Usize), node(parsed, c_id).span)
+        try require_type(context.types.store, mut body, cv, ValueType.Concrete(Scalar.Usize), node(parsed, c_id).span)
         let res = if cv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
         body.record(id, Fact(res, present(Binding.Ext(7u8, 2u8, d_id, v_id, c_id)), none))
         return true
@@ -527,7 +527,7 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         if let present(ba) = bv {
             let b_elem = try pointer_pointee(ba, true, node(parsed, b_id).span)
             if let present(ae) = a_elem {
-                try require_type(mut body, present(b_elem), ae, node(parsed, b_id).span)
+                try require_type(context.types.store, mut body, present(b_elem), ae, node(parsed, b_id).span)
             }
         }
         let res = if bv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
@@ -544,7 +544,7 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         } else { none }
         let v_val = try expression(context, mut body, v_id, reachable && p_val.is_present(), false, false, expected_val, false, false, true)
         if let present(exp_v) = expected_val {
-            try require_pointer_value_type(mut body, v_val, exp_v, node(parsed, v_id).span)
+            try require_pointer_value_type(context.types.store, mut body, v_val, exp_v, node(parsed, v_id).span)
         }
         let res = if v_val.is_present() {
             if expected_val.is_present() { expected_val } else { v_val }
@@ -561,7 +561,7 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
             let _ = try pointer_pointee(pa, writable_slice, node(parsed, p_id).span)
         }
         let l_val = try expression(context, mut body, l_id, reachable && p_val.is_present(), false, false, present(ValueType.Concrete(Scalar.Usize)))
-        try require_type(mut body, l_val, ValueType.Concrete(Scalar.Usize), node(parsed, l_id).span)
+        try require_type(context.types.store, mut body, l_val, ValueType.Concrete(Scalar.Usize), node(parsed, l_id).span)
         let res = if !l_val.is_present() { none }
             else if writable_slice, let present(ValueType.Pointer(pointer)) = p_val,
                 let Pointee.Scalar(Scalar.U8) = pointer.pointee {
@@ -571,9 +571,9 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
             else if let present(ValueType.ByteSlicePointer(acc)) = expected { present(ValueType.ByteSlicePointer(acc)) }
             else if let present(exp) = expected, exp.is_bytes() { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
             else if let present(exp) = expected, let present((se, _)) = exp.slice() {
-                present(ValueType.from_data(SliceBacking.Anonymous.view(se)))
+                present(ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(se)))
             } else if let present(ValueType.Pointer(pt)) = p_val, let present(se) = SliceElement.from_pointee(pt.pointee) {
-                present(ValueType.from_data(SliceBacking.Anonymous.view(se)))
+                present(ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(se)))
             } else { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
         body.record(id, Fact(res, present(Binding.Ext(8u8, 0u8, p_id, l_id, NodeId(0u32))), none))
         return true
@@ -591,7 +591,7 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
                 Pointee.Scalar(s) => ValueType.Concrete(s),
                 Pointee.Product(p) => ValueType.Product(p),
                 Pointee.Enumeration(e) => ValueType.Enumeration(e),
-                other => ValueType.from_data(other.value_type())
+                other => ValueType.from_data(context.types.store, other.value_type())
             }),
             other => other
         }
@@ -648,7 +648,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
         }
         let order_id = child(parsed, arguments, 0u32)
         let order_val = try expression(context, mut body, order_id, reachable, false, false, present(ValueType.AtomicOrdering))
-        try require_type(mut body, order_val, ValueType.AtomicOrdering, node(parsed, order_id).span)
+        try require_type(context.types.store, mut body, order_val, ValueType.AtomicOrdering, node(parsed, order_id).span)
         if let present(of) = checked_fact(body, ungroup(parsed, order_id)),
             let present(Binding.AtomicOrder(mettle_types.AtomicOrdering.Relaxed)) = of.binding {
             throw CheckError(CheckPhase.Type, node(parsed, order_id).span, "invalid ordering for atomic fence")
@@ -682,7 +682,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                     }
                     let val_id = child(parsed, arguments, 0u32)
                     let val = try expression(context, mut body, val_id, reachable, false, false, present(ValueType.Concrete(sc)))
-                    try require_type(mut body, val, ValueType.Concrete(sc), node(parsed, val_id).span)
+                    try require_type(context.types.store, mut body, val, ValueType.Concrete(sc), node(parsed, val_id).span)
                     let res = if val.is_present() { present(ValueType.Concrete(sc)) } else { none }
                     body.record(id, Fact(res, present(Binding.Ext(54u8, 1u8, val_id, NodeId(0u32), NodeId(0u32))), none))
                     return true
@@ -712,7 +712,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
         }
         let cond_id = child(parsed, arguments, 0u32)
         let cond = try expression(context, mut body, cond_id, reachable, false, false, present(ValueType.Concrete(Scalar.Bool)))
-        try require_type(mut body, cond, ValueType.Concrete(Scalar.Bool), node(parsed, cond_id).span)
+        try require_type(context.types.store, mut body, cond, ValueType.Concrete(Scalar.Bool), node(parsed, cond_id).span)
         if body.required_constant {
             let inner = node(parsed, ungroup(parsed, cond_id))
             if inner.kind.is(NodeKind.Boolean) && bytes[inner.span.begin as usize] == b'f' {
@@ -770,7 +770,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
         let types = node(parsed, child(parsed, callee, 1u32))
         if types.children.end - types.children.begin != 1u32 { throw unsupported(types.span) }
         let target_node = try generic_type_argument(parsed, child(parsed, types, 0u32))
-        let target_dt = try super.super.types.nominal_types.signature_type(context.sources, context.declarations, context.layouts,
+        let target_dt = try super.super.types.nominal_types.signature_type(context.types.store, context.sources, context.declarations, context.layouts,
             context.mounts, context.libraries, context.owner.module_index, target_node, true, true, false, false)
         let operand = child(parsed, arguments, 0u32)
         let value = try expression(context, mut body, operand, reachable, false, false, none, false, false, true)
@@ -787,7 +787,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 throw CheckError(CheckPhase.Type, node(parsed, operand).span, "transmute_copy destination type is larger than source")
             }
         }
-        let res = if value.is_present() { present(ValueType.from_data(target_dt)) } else { none }
+        let res = if value.is_present() { present(ValueType.from_data(context.types.store, target_dt)) } else { none }
         body.record(id, Fact(res, none, none))
         return true
     }
@@ -829,7 +829,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             present(ValueType.Integer(iv)) => {
                 let sc = if let present(ValueType.Pointer(ep)) = expected, let Pointee.Scalar(es) = ep.pointee { es }
                     else { body.integers.known(ValueType.Integer(iv)).or(Scalar.I32) }
-                try require_type(mut body, present(ValueType.Integer(iv)), ValueType.Concrete(sc), inner_span)
+                try require_type(context.types.store, mut body, present(ValueType.Integer(iv)), ValueType.Concrete(sc), inner_span)
                 present(ValueType.Pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(sc))))
             },
             present(ValueType.Product(p) | ValueType.MutReceiverResult(p)) =>
@@ -925,7 +925,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
         let val_id = child(parsed, arguments, 1u32)
         let src_val = try expression(context, mut body, val_id, reachable && owned_dest.is_present(), false, false, owned_dest)
         if let present(exp_dest) = owned_dest {
-            try require_type(mut body, src_val, exp_dest, node(parsed, val_id).span)
+            try require_type(context.types.store, mut body, src_val, exp_dest, node(parsed, val_id).span)
         }
         let result = if src_val.is_present() { owned_dest } else { none }
         body.record(id, Fact(result, present(Binding.Ext(30u8, 1u8, inner, val_id, NodeId(0u32))), none))
@@ -937,7 +937,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
         if (is_wp || is_wpm) && arguments.children.end - arguments.children.begin == 1u32 {
             let arg_id = child(parsed, arguments, 0u32)
             let av = try expression(context, mut body, arg_id, reachable, false, false, present(ValueType.Concrete(Scalar.Usize)))
-            try require_type(mut body, av, ValueType.Concrete(Scalar.Usize), node(parsed, arg_id).span)
+            try require_type(context.types.store, mut body, av, ValueType.Concrete(Scalar.Usize), node(parsed, arg_id).span)
             let types = node(parsed, child(parsed, callee, 1u32))
             if types.children.end - types.children.begin != 1u32 {
                 throw CheckError(CheckPhase.Type, types.span, "without_provenance requires exactly one type argument")
@@ -973,7 +973,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 let av = try expression(context, mut body, a_id, reachable, false, false, expected)
                 let bv = try expression(context, mut body, b_id, reachable && av.is_present(), false, false, av)
                 if let present(a_actual) = av {
-                    try require_type(mut body, bv, a_actual, node(parsed, b_id).span)
+                    try require_type(context.types.store, mut body, bv, a_actual, node(parsed, b_id).span)
                 }
                 let res = if bv.is_present() { av } else { none }
                 let op_flag = if csp == b"min" { 0u8 } else { 1u8 }
@@ -984,16 +984,16 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             let l_id = child(parsed, arguments, 1u32)
             let p_val = try expression(context, mut body, p_id, reachable)
             let l_val = try expression(context, mut body, l_id, reachable && p_val.is_present(), false, false, present(ValueType.Concrete(Scalar.Usize)))
-            try require_type(mut body, l_val, ValueType.Concrete(Scalar.Usize), node(parsed, l_id).span)
+            try require_type(context.types.store, mut body, l_val, ValueType.Concrete(Scalar.Usize), node(parsed, l_id).span)
             let acc = if csp == b"slice_ptr_mut" { PointerAccess.Mut } else { PointerAccess.Read }
             let res = if !l_val.is_present() { none }
                 else if csp == b"slice_ptr" {
                     let fn_res = context.declarations[context.owner.module_index].functions[context.owner.index].result
                     if let present((se, _)) = fn_res.slice() {
-                        present(ValueType.from_data(SliceBacking.Anonymous.view(se)))
+                        present(ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(se)))
                     } else if let present(ValueType.Pointer(pt)) = p_val,
                         let present(se) = SliceElement.from_pointee(pt.pointee) {
-                        present(ValueType.from_data(SliceBacking.Anonymous.view(se)))
+                        present(ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(se)))
                     } else { present(ValueType.ByteSlicePointer(acc)) }
                 } else if csp == b"slice_ptr_mut", let present(ValueType.Pointer(pt)) = p_val,
                     let Pointee.Scalar(Scalar.U8) = pt.pointee {
@@ -1052,7 +1052,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                         ValueType.Concrete(sc) => sc.hosted_layout().size,
                         ValueType.Integer(_) => {
                             let sc = body.integers.known(src_vt).or(Scalar.I32)
-                            try require_type(mut body, value, ValueType.Concrete(sc), node(parsed, operand).span)
+                            try require_type(context.types.store, mut body, value, ValueType.Concrete(sc), node(parsed, operand).span)
                             sc.hosted_layout().size
                         },
                         ValueType.Pointer(_) | ValueType.DoublePointer(_, _) | ValueType.Callable(_) => 8u64,

@@ -33,9 +33,13 @@ pub parent fn product_holds_region_borrow(read program: Program, id: ProductId):
     let present(item) = nominal_product(program, id) else { return false }
     if item.region_field.is_present() { return true }
     for field in item.fields.as_slice() {
+        if let present((_, access)) = program.types.place_of(field) {
+            if let PointerAccess.Read = access { return true }
+            continue
+        }
         let is_borrow = match field {
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => false,
-            DataType.ReadByteProduct(_) | DataType.Place(Pointee.Product(_), PointerAccess.Read) | DataType.Place(Pointee.Scalar(_), PointerAccess.Read) | DataType.Place(Pointee.Enumeration(_), PointerAccess.Read) | DataType.Place(Pointee.Array(_), PointerAccess.Read) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.ByteSlicePointer(_) | DataType.RawBytePointer(_) | DataType.MutableBytes(_) | DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) => true,
+            DataType.ReadByteProduct(_) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.RegionProduct(_, _) | DataType.ByteSlicePointer(_) | DataType.RawBytePointer(_) | DataType.MutableBytes(_) | DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) => true,
             DataType.Store(tid) | DataType.Optional(CopyPayload.Store(tid)) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
             _ => false
         }
@@ -50,9 +54,9 @@ fn is_borrowed_view(read program: Program, ty: DataType): bool {
         DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) | DataType.Optional(CopyPayload.Text) | DataType.Optional(CopyPayload.Erased(_)) => true,
         DataType.Optional(CopyPayload.Store(tid)) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
         DataType.Optional(_) => false,
-        DataType.Erased(_) | DataType.OptionalCell(_, _) | DataType.ByteSlicePointer(_) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) => true,
+        DataType.Erased(_) | DataType.OptionalCell(_, _) | DataType.ByteSlicePointer(_) | DataType.RegionProduct(_, _) | DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) => true,
         DataType.Store(tid) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
-        _ => ty.is_read_place() || ty.stored_type().is_present() || ty.is_receiver_borrow() || ty.is_byte_view() || ty.is_text() || ty.slice().is_present()
+        _ => program.types.is_receiver_borrow(ty) || ty.is_byte_view() || ty.is_text() || ty.slice().is_present()
     }
 }
 
@@ -211,7 +215,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                 Operation.ConstructOptional(payload, operand) => {
                     if let present(slot) = operand {
                         if consumed.contains(slot) { throw InvalidIr(Violation.Ownership, span) }
-                        if is_borrowed_view(program, payload.value_type()) {
+                        if is_borrowed_view(program, program.types.copy_value_type(payload)) {
                             try verify_owned_alias(aliases, state, generations, slot, span)
                             origin = aliases[slot]
                         }
@@ -229,7 +233,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                     let callee = lookup(program, id).or_panic()
                     owned = is_owned(program, callee.result)
                     if let present(error) = callee.error { owned = owned || is_owned(program, error) }
-                    if is_borrowed_view(program, callee.result) && (callee.result_source.is_present() || callee.result.is_receiver_borrow() || callee.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))) {
+                    if is_borrowed_view(program, callee.result) && (callee.result_source.is_present() || program.types.is_receiver_borrow(callee.result) || callee.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))) {
                         let result_source = callee.result_source
                         let source = result_source.or(0usize)
                         if source < arguments.len() { origin = aliases[arguments[source]] }
@@ -292,7 +296,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                 Operation.LoadField(id, field, base) => {
                     try verify_owned_alias(aliases, state, generations, base, span)
                     if let present(product) = nominal_product(program, id),
-                        product.region_field.is_present(), let DataType.Place(Pointee.Product(_), PointerAccess.Mut) = product.fields[field],
+                        product.region_field.is_present(), program.types.mut_product_place(product.fields[field]).is_present(),
                         let present(loan) = aliases[base] {
                         origin = present(OwnedAlias(loan.root, loan.generation, base, field))
                     }
@@ -359,7 +363,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                         let holds_region = match root_ty {
                             DataType.RegionProduct(_, _) => true,
                             DataType.Product(id) => product_holds_region_borrow(program, id),
-                            _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || root_ty.is_receiver_borrow()
+                            _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || program.types.is_receiver_borrow(root_ty)
                         }
                         !holds_region
                     } else { false }
@@ -378,7 +382,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                         let holds_region = match root_ty {
                             DataType.RegionProduct(_, _) => true,
                             DataType.Product(id) => product_holds_region_borrow(program, id),
-                            _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || root_ty.is_receiver_borrow()
+                            _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || program.types.is_receiver_borrow(root_ty)
                         }
                         !holds_region
                     } else { false }
@@ -452,7 +456,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
             },
             Terminator.SwitchOptional(payload, operand, yes, no) => {
                 var fields = List<(usize, OwnedAlias)>()
-                if is_borrowed_view(program, payload.value_type()), let present(loan) = aliases[operand] {
+                if is_borrowed_view(program, program.types.copy_value_type(payload)), let present(loan) = aliases[operand] {
                     try verify_owned_alias(aliases, state, generations, operand, span)
                     fields.push((yes.arguments.len(), OwnedAlias(loan.root, 0usize, loan.source, loan.field)))
                 }

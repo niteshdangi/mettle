@@ -145,6 +145,7 @@ pub fn declare_nominals(read sources: List<SourceModule>, read declarations: Lis
             if header.application.is_present() || header.tuple_fields.is_present() { continue }
             let ty = registry.store.declare_product(canonical_name(sources, owner, header.name.as_slice()), header.copyable)
             { let copied0 = ty; let _ = registry.products.insert((owner, index), copied0) }
+            registry.store.register_native_product(ProductId(owner, index), ty)
             var parameters = List<TypeId>()
             for parameter in header.parameters.as_slice() {
                 parameters.push(registry.store.declare_parameter(parameter.name.as_slice().to_vec(), false, !parameter.unsized))
@@ -158,6 +159,7 @@ pub fn declare_nominals(read sources: List<SourceModule>, read declarations: Lis
             let ty = registry.store.declare_product(canonical_name(sources, owner, header.name.as_slice()), header.copyable,
                 AggregateKind.Enumeration)
             { let copied0 = ty; let _ = registry.enumerations.insert((owner, index), copied0) }
+            registry.store.register_native_enumeration(EnumId(owner, index), ty)
             var parameters = List<TypeId>()
             for parameter in header.parameters.as_slice() {
                 parameters.push(registry.store.declare_parameter(parameter.name.as_slice().to_vec(), false, !parameter.unsized))
@@ -859,6 +861,7 @@ pub fn link_instances(read sources: List<SourceModule>, read declarations: List<
                 }
                 if !complete { waiting = true; continue }
                 let instance = registry.store.instantiate_product(origin, take arguments)
+                registry.store.register_native_product(ProductId(owner, index), { let copied0 = instance; copied0 })
                 let _ = registry.products.insert((owner, index), instance)
                 advanced = true
             }
@@ -876,6 +879,7 @@ pub fn link_instances(read sources: List<SourceModule>, read declarations: List<
                 }
                 if !complete { waiting = true; continue }
                 let instance = registry.store.instantiate_product(origin, take arguments)
+                registry.store.register_native_enumeration(EnumId(owner, index), { let copied0 = instance; copied0 })
                 let _ = registry.enumerations.insert((owner, index), instance)
                 advanced = true
             }
@@ -935,6 +939,7 @@ pub fn link_tuples(read sources: List<SourceModule>, read declarations: List<Dec
                 if !complete { continue }
                 let ty = registry.store.structural(AggregateKind.Tuple, take elements)
                 { let copied0 = ty; let _ = registry.products.insert((owner, index), copied0) }
+            registry.store.register_native_product(ProductId(owner, index), ty)
                 changed = true
             }
         }
@@ -952,4 +957,5 @@ pub fn link_all(read sources: List<SourceModule>, read declarations: List<Declar
         let after = registry.products.len() + registry.enumerations.len()
         if after == before { break }
     }
+    registry.store.intern_native_views()
 }

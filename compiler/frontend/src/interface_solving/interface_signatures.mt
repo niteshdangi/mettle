@@ -123,7 +123,7 @@ internal fn resolve_superinterfaces(read sources: List<SourceModule>, mut declar
     }
 }
 
-internal fn resolve_interface_contracts(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+internal fn resolve_interface_contracts(read store: mettle_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>): Unit throws CheckError {
     for owner in 0usize..sources.len() {
@@ -137,9 +137,9 @@ internal fn resolve_interface_contracts(read sources: List<SourceModule>, mut de
                 if borrowed {
                     let product = try receiver_borrow_product(sources, declarations, layouts, module_mounts,
                         libraries, owner, none, annotation)
-                    products.push(read_product_type(product, layouts[product.module_index][product.index]))
+                    products.push(read_product_type(store, product, layouts[product.module_index][product.index]))
                 } else {
-                    let result = try signature_type(sources, declarations, layouts, module_mounts, libraries, owner, annotation, true, true, false, true)
+                    let result = try signature_type(store, sources, declarations, layouts, module_mounts, libraries, owner, annotation, true, true, false, true)
                     products.push(result)
                 }
             }
@@ -149,25 +149,25 @@ internal fn resolve_interface_contracts(read sources: List<SourceModule>, mut de
     }
 }
 
-fn pointee_interface_type(pointee: Pointee, read declarations: List<Declarations>, read layouts: List<List<ProductState>>, read access: [u8]): DataType {
+fn pointee_interface_type(read store: mettle_types.TypeStore, pointee: Pointee, read declarations: List<Declarations>, read layouts: List<List<ProductState>>, read access: [u8]): DataType {
     match pointee {
         Pointee.Scalar(scalar) => {
-            if read access == b"read" && scalar.has_scalar_storage() { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read) }
-            else if read access == b"mut" && scalar.has_scalar_storage() { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut) }
+            if read access == b"read" && scalar.has_scalar_storage() { store.place(Pointee.Scalar(scalar), PointerAccess.Read) }
+            else if read access == b"mut" && scalar.has_scalar_storage() { store.place(Pointee.Scalar(scalar), PointerAccess.Mut) }
             else { DataType.Scalar(scalar) }
         },
         Pointee.Product(product) => {
             if has_byte_tail(layouts[product.module_index][product.index]) { DataType.ReadByteProduct(product) }
-            else if read access == b"read" { DataType.Place(Pointee.Product(product), PointerAccess.Read) }
-            else if read access == b"mut" { DataType.Place(Pointee.Product(product), PointerAccess.Mut) }
+            else if read access == b"read" { store.place(Pointee.Product(product), PointerAccess.Read) }
+            else if read access == b"mut" { store.place(Pointee.Product(product), PointerAccess.Mut) }
             else { DataType.Product(product) }
         },
-        Pointee.Enumeration(id) if read access == b"read" && !declarations[id.module_index].enumerations[id.index].copyable => DataType.Place(Pointee.Enumeration(id), PointerAccess.Read),
+        Pointee.Enumeration(id) if read access == b"read" && !declarations[id.module_index].enumerations[id.index].copyable => store.place(Pointee.Enumeration(id), PointerAccess.Read),
         _ => pointee.value_type()
     }
 }
 
-fn typed_interface_type(read sources: List<SourceModule>, read declarations: List<Declarations>,
+fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     owner: usize, target: interfaces.Target?, syntax: SyntaxNode, read access: [u8], result: bool,
     instance: (interfaces.InterfaceId, usize)? = none): DataType throws CheckError {
@@ -195,7 +195,7 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
                 }
                 return DataType.ByteSlicePointer(if mode == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
             }
-            return try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, target, inner, mode, false, instance)
+            return try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, inner, mode, false, instance)
         }
     }
     if node_syntax.kind.is(NodeKind.TypeBorrow) && node_syntax.children.end - node_syntax.children.begin == 1u32 {
@@ -206,7 +206,7 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
             if mode == b"read" && byte_slice_annotation(source.bytes.as_slice(), source.syntax, inner) { return DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) }
             return DataType.ByteSlicePointer(if mode == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
         }
-        return try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, target, inner, mode, false, instance)
+        return try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, inner, mode, false, instance)
     }
     if node_syntax.kind.is(NodeKind.TypeSlice) {
         return DataType.ByteSlicePointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
@@ -224,9 +224,9 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
             }
             return DataType.ByteSlicePointer(PointerAccess.Read)
         }
-        let resolved = try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, target, inner, b"", false, instance)
+        let resolved = try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, inner, b"", false, instance)
         if let DataType.ReadByteProduct(id) = resolved { return DataType.Optional(mettle_types.CopyPayload.ReadProduct(id)) }
-        if let present(payload) = resolved.copy_payload() { return DataType.Optional(payload) }
+        if let present(payload) = store.copy_payload(resolved) { return DataType.Optional(payload) }
         return DataType.ByteSlicePointer(PointerAccess.Read)
     }
     if node_syntax.kind.is(NodeKind.TypeOutcome) {
@@ -235,10 +235,10 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
         if arguments.children.end - arguments.children.begin == 2u32 {
             let ok_s = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
             let err_s = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
-            let ok = try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, target, ok_s, b"", false, instance)
-            let err = try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, target, err_s, b"", false, instance)
-            let ok_p = if let present(p) = ok.effect_payload() { p } else { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.U64)) }
-            let err_p = if let present(p) = err.effect_payload() { p } else { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.U64)) }
+            let ok = try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, ok_s, b"", false, instance)
+            let err = try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, err_s, b"", false, instance)
+            let ok_p = if let present(p) = store.effect_payload(ok) { p } else { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.U64)) }
+            let err_p = if let present(p) = store.effect_payload(err) { p } else { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.U64)) }
             return DataType.Outcome(OutcomeType(ok_p, err_p))
         }
     }
@@ -253,21 +253,21 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
                     if !state.value_eligible && !owned_product_value(declarations, layouts, product) &&
                         state.layout.is_none() && !byte_tail { throw unsupported(node_syntax.span) }
                     if byte_tail { DataType.ReadByteProduct(product) }
-                    else if read access == b"read" { DataType.Place(Pointee.Product(product), PointerAccess.Read) }
-                    else if read access == b"mut" { DataType.Place(Pointee.Product(product), PointerAccess.Mut) }
+                    else if read access == b"read" { store.place(Pointee.Product(product), PointerAccess.Read) }
+                    else if read access == b"mut" { store.place(Pointee.Product(product), PointerAccess.Mut) }
                     else { DataType.Product(product) }
                 },
                 interfaces.Target.Scalar(scalar) => {
-                    if read access == b"read" && scalar.has_scalar_storage() { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read) }
-                    else if read access == b"mut" && scalar.has_scalar_storage() { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut) }
+                    if read access == b"read" && scalar.has_scalar_storage() { store.place(Pointee.Scalar(scalar), PointerAccess.Read) }
+                    else if read access == b"mut" && scalar.has_scalar_storage() { store.place(Pointee.Scalar(scalar), PointerAccess.Mut) }
                     else { DataType.Scalar(scalar) }
                 },
-                interfaces.Target.Enumeration(id) => pointee_interface_type(Pointee.Enumeration(id), declarations, layouts, access)
+                interfaces.Target.Enumeration(id) => pointee_interface_type(store, Pointee.Enumeration(id), declarations, layouts, access)
             }
         }
         if let present((def, inst_idx)) = instance,
             let present(pointee) = declarations[def.module_index].interfaces.instance_parameter(def.index, inst_idx, spelling.to_vec()) {
-            return pointee_interface_type(pointee, declarations, layouts, access)
+            return pointee_interface_type(store, pointee, declarations, layouts, access)
         }
     }
     if node_syntax.kind.is(NodeKind.TypeName) && node_syntax.children.end - node_syntax.children.begin == 2u32 {
@@ -275,11 +275,11 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
         if (try name(source.bytes.as_slice(), source.syntax, head)).as_slice() == b"Self" {
             let assoc = try name(source.bytes.as_slice(), source.syntax, node(source.syntax, child(source.syntax, node_syntax, 1u32)))
             if let present((def, inst_idx)) = instance {
-                if let present(view) = declarations[def.module_index].interfaces.instance_associated_read(def.index, inst_idx, assoc) {
+                if let present(view) = declarations[def.module_index].interfaces.instance_associated_read(store, def.index, inst_idx, assoc) {
                     return view
                 }
                 if let present(pointee) = declarations[def.module_index].interfaces.instance_associated(def.index, inst_idx, assoc) {
-                    return pointee_interface_type(pointee, declarations, layouts, access)
+                    return pointee_interface_type(store, pointee, declarations, layouts, access)
                 }
                 if let present(subject) = target {
                     for edge in declarations[def.module_index].interfaces.parents(def.index) {
@@ -287,9 +287,9 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
                         if let interfaces.Target.Product(p) = subject,
                             let success(p_inst) = capture declarations[parent.module_index].interfaces.read_instance(parent.index, p, node_syntax.span) {
                             let parent_table = read declarations[parent.module_index].interfaces
-                            if let present(view) = parent_table.instance_associated_read(parent.index, p_inst, assoc) { return view }
+                            if let present(view) = parent_table.instance_associated_read(store, parent.index, p_inst, assoc) { return view }
                             if let present(pointee) = parent_table.instance_associated(parent.index, p_inst, assoc) {
-                                return pointee_interface_type(pointee, declarations, layouts, access)
+                                return pointee_interface_type(store, pointee, declarations, layouts, access)
                             }
                         }
                     }
@@ -301,11 +301,11 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
     if node_syntax.kind.is(NodeKind.TypeProjection), let present((def, inst_idx)) = instance {
         let last_id = child(source.syntax, node_syntax, node_syntax.children.end - node_syntax.children.begin - 1u32)
         let assoc = try name(source.bytes.as_slice(), source.syntax, node(source.syntax, last_id))
-        if let present(view) = declarations[def.module_index].interfaces.instance_associated_read(def.index, inst_idx, assoc) {
+        if let present(view) = declarations[def.module_index].interfaces.instance_associated_read(store, def.index, inst_idx, assoc) {
             return view
         }
         if let present(pointee) = declarations[def.module_index].interfaces.instance_associated(def.index, inst_idx, assoc) {
-            return pointee_interface_type(pointee, declarations, layouts, access)
+            return pointee_interface_type(store, pointee, declarations, layouts, access)
         }
         if let present(subject) = target {
             for edge in declarations[def.module_index].interfaces.parents(def.index) {
@@ -315,9 +315,9 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
                     _ => { continue }
                 }, node_syntax.span) {
                     let parent_table = read declarations[parent.module_index].interfaces
-                    if let present(view) = parent_table.instance_associated_read(parent.index, p_inst, assoc) { return view }
+                    if let present(view) = parent_table.instance_associated_read(store, parent.index, p_inst, assoc) { return view }
                     if let present(pointee) = parent_table.instance_associated(parent.index, p_inst, assoc) {
-                        return pointee_interface_type(pointee, declarations, layouts, access)
+                        return pointee_interface_type(store, pointee, declarations, layouts, access)
                     }
                 }
             }
@@ -330,23 +330,23 @@ fn typed_interface_type(read sources: List<SourceModule>, read declarations: Lis
         return DataType.ByteSlicePointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
     }
     if node_syntax.kind.is(NodeKind.TypeApply) {
-        if let success(ty) = capture signature_type(sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
+        if let success(ty) = capture signature_type(store, sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
             owner, node_syntax, true, result, read access == b"read" || read access == b"mut", true) {
-            if read access == b"read" { if let present(p) = ty.as_read_place() { return p } }
-            if read access == b"mut" { if let present(p) = ty.as_place() { return p } }
+            if read access == b"read" { if let present(p) = store.as_read_place(ty) { return p } }
+            if read access == b"mut" { if let present(p) = store.as_place(ty) { return p } }
             return ty
         }
         return DataType.ByteSlicePointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
     }
-    let ty = try signature_type(sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
+    let ty = try signature_type(store, sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
         owner, node_syntax, true, result, read access == b"read" || read access == b"mut", true)
     if read access == b"read" {
         if let DataType.Enumeration(id) = ty, declarations[id.module_index].enumerations[id.index].copyable { return ty }
-        if let present(place) = ty.as_read_place() { return place }
+        if let present(place) = store.as_read_place(ty) { return place }
         return ty
     }
     if read access == b"mut" {
-        if let present(place) = ty.as_place() { return place }
+        if let present(place) = store.as_place(ty) { return place }
         return ty
     }
     if read access == b"take" { return ty }
@@ -414,7 +414,7 @@ internal fn consuming_associated_slot(read source: SourceFile, read table: inter
     present(slot)
 }
 
-internal fn typed_interface_signature(read sources: List<SourceModule>, read declarations: List<Declarations>,
+internal fn typed_interface_signature(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     owner: usize, target: interfaces.Target?, read shape: interfaces.MethodShape,
     instance: (interfaces.InterfaceId, usize)? = none
@@ -461,7 +461,7 @@ internal fn typed_interface_signature(read sources: List<SourceModule>, read dec
                 !declarations[concrete.module_index].products[concrete.index].copyable {
                 throw unsupported(receiver_type.span)
             }
-            let place = DataType.Place(Pointee.Product(concrete), PointerAccess.Mut)
+            let place = store.place(Pointee.Product(concrete), PointerAccess.Mut)
             return (alloc.vec.from_array([place]), place, none, present(0usize))
         }
     }
@@ -488,18 +488,18 @@ internal fn typed_interface_signature(read sources: List<SourceModule>, read dec
                             throw unsupported(annotation.span)
                         }
                         if byte_tail { DataType.ReadByteProduct(id) }
-                        else if shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 { DataType.Place(Pointee.Product(id), PointerAccess.Mut) }
+                        else if shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 { store.place(Pointee.Product(id), PointerAccess.Mut) }
                         else if shape.receiver_mode as u32 == interfaces.Receiver.Take as u32 { DataType.Product(id) }
-                        else { DataType.Place(Pointee.Product(id), PointerAccess.Read) }
+                        else { store.place(Pointee.Product(id), PointerAccess.Read) }
                     },
                     interfaces.Target.Scalar(scalar) => {
                         if shape.receiver_mode as u32 == interfaces.Receiver.Take as u32 || !scalar.has_scalar_storage() { DataType.Scalar(scalar) }
-                        else if shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut) }
-                        else { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read) }
+                        else if shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 { store.place(Pointee.Scalar(scalar), PointerAccess.Mut) }
+                        else { store.place(Pointee.Scalar(scalar), PointerAccess.Read) }
                     },
                     interfaces.Target.Enumeration(id) => {
                         if shape.receiver_mode as u32 == interfaces.Receiver.Read as u32 &&
-                            !declarations[id.module_index].enumerations[id.index].copyable { DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) }
+                            !declarations[id.module_index].enumerations[id.index].copyable { store.place(Pointee.Enumeration(id), PointerAccess.Read) }
                         else { DataType.Enumeration(id) }
                     }
                 }
@@ -541,21 +541,21 @@ internal fn typed_interface_signature(read sources: List<SourceModule>, read dec
             region_source = true
             parameters.push(descriptor)
         } else {
-            parameters.push(try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, target,
+            parameters.push(try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target,
                 input, access, false, instance))
         }
         slot += 1usize
     }
-    let result = try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, target, annotation, b"", true, instance)
+    let result = try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, annotation, b"", true, instance)
     let error = if let present(id) = shape.error {
         let effect = node(parsed, id)
-        let ty = try typed_interface_type(sources, declarations, layouts, mounts, libraries, owner, target, effect, b"", true, instance)
+        let ty = try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, effect, b"", true, instance)
         present(ty)
     } else { none }
     (take parameters, result, error, none)
 }
 
-internal fn family_method_error(read sources: List<SourceModule>, read declarations: List<Declarations>,
+internal fn family_method_error(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     owner: usize, read shape: interfaces.MethodShape): DataType? throws CheckError {
     let source = source_file(sources, owner)
@@ -580,7 +580,7 @@ internal fn family_method_error(read sources: List<SourceModule>, read declarati
     }
     if let present(error) = shape.error {
         let effect = node(parsed, error)
-        let ty = try signature_type(sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
+        let ty = try signature_type(store, sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
             owner, effect, true, true, false, true)
         if !ty.is_effect_payload() { throw unsupported(effect.span) }
         return present(ty)

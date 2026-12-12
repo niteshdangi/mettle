@@ -151,8 +151,31 @@ fn append_outcome_type(mut out: String, outcome: OutcomeType): Unit {
     out.push('>')
 }
 
-fn append_data_type(mut out: String, ty: DataType): Unit {
-    match ty {
+fn append_data_type(mut out: String, read types: mettle_types.TypeStore, ty: DataType): Unit {
+    if let present((arr, place_access)) = types.array_place(ty), let PointerAccess.Mut = place_access {
+            let elem = arr.element.spelling()
+            let count = arr.count
+            append_format(mut out, f"mut [{elem}; {count}]")
+        } else if let present((arr, place_access)) = types.array_place(ty), let PointerAccess.Read = place_access {
+            let elem = arr.element.spelling()
+            let count = arr.count
+            append_format(mut out, f"read [{elem}; {count}]")
+        } else if let present(pointer) = types.pointer_of(ty) { append_pointer_type(mut out, pointer) } else if let present((scalar, place_access)) = types.scalar_place(ty), let PointerAccess.Mut = place_access {
+            out.push_str("mut ")
+            out.push_str(scalar.spelling())
+        } else if let present((id, place_access)) = types.product_place(ty), let PointerAccess.Mut = place_access {
+            out.push_str("mut ")
+            append_product_id(mut out, id)
+        } else if let present((scalar, place_access)) = types.scalar_place(ty), let PointerAccess.Read = place_access {
+            out.push_str("read ")
+            out.push_str(scalar.spelling())
+        } else if let present((id, place_access)) = types.product_place(ty), let PointerAccess.Read = place_access {
+            out.push_str("read ")
+            append_product_id(mut out, id)
+        } else if let present((id, place_access)) = types.enumeration_place(ty), let PointerAccess.Read = place_access {
+            out.push_str("read ")
+            append_enum_id(mut out, id)
+        } else if let present((pointee, access)) = types.place_of(ty) { append_pointer_type(mut out, mettle_types.ThinPointer(access, pointee)) } else { match ty {
         DataType.Scalar(scalar) => out.push_str(scalar.spelling()),
         DataType.Product(id) => append_product_id(mut out, id),
         DataType.RegionProduct(id, backing) => {
@@ -172,16 +195,6 @@ fn append_data_type(mut out: String, ty: DataType): Unit {
             let count = arr.count
             append_format(mut out, f"[{elem}; {count}]")
         },
-        DataType.Place(Pointee.Array(arr), PointerAccess.Mut) => {
-            let elem = arr.element.spelling()
-            let count = arr.count
-            append_format(mut out, f"mut [{elem}; {count}]")
-        },
-        DataType.Place(Pointee.Array(arr), PointerAccess.Read) => {
-            let elem = arr.element.spelling()
-            let count = arr.count
-            append_format(mut out, f"read [{elem}; {count}]")
-        },
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => out.push_str("static [u8]"),
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => out.push_str("read [u8]"),
         DataType.MutableBytes(backing) => {
@@ -199,34 +212,12 @@ fn append_data_type(mut out: String, ty: DataType): Unit {
             out.push_str("] from ")
             append_backing(mut out, backing)
         },
-        DataType.Pointer(pointer) => append_pointer_type(mut out, pointer),
         DataType.Callable(id) => append_format(mut out, f"callable#{id}"),
         DataType.Erased(shape) => append_format(mut out, f"erased#{shape}"),
         DataType.Store(id) => {
             let index = id.index
             append_format(mut out, f"store#{index}")
         },
-        DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut) => {
-            out.push_str("mut ")
-            out.push_str(scalar.spelling())
-        },
-        DataType.Place(Pointee.Product(id), PointerAccess.Mut) => {
-            out.push_str("mut ")
-            append_product_id(mut out, id)
-        },
-        DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read) => {
-            out.push_str("read ")
-            out.push_str(scalar.spelling())
-        },
-        DataType.Place(Pointee.Product(id), PointerAccess.Read) => {
-            out.push_str("read ")
-            append_product_id(mut out, id)
-        },
-        DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) => {
-            out.push_str("read ")
-            append_enum_id(mut out, id)
-        },
-        DataType.Place(pointee, access) => append_pointer_type(mut out, mettle_types.ThinPointer(access, pointee)),
         DataType.Outcome(outcome) => append_outcome_type(mut out, outcome),
         DataType.Optional(payload) => {
             append_copy_payload(mut out, payload)
@@ -262,8 +253,8 @@ fn append_data_type(mut out: String, ty: DataType): Unit {
         DataType.OptionalCell(id, PointerAccess.Mut) => {
             out.push_str("cell ")
             append_product_id(mut out, id)
-        }
-    }
+        },
+    } }
 }
 
 fn append_type_identity(mut out: String, identity: TypeIdentity): Unit {
@@ -351,7 +342,7 @@ fn shift_name(op: Shift): read Text from static {
     match op { Shift.Left => "shl", Shift.Right => "shr" }
 }
 
-fn append_operation(mut out: String, read op: Operation): Unit {
+fn append_operation(mut out: String, read types: mettle_types.TypeStore, read op: Operation): Unit {
     match op {
         Operation.Integer(sc, val) => {
             let s = sc.spelling()
@@ -368,7 +359,7 @@ fn append_operation(mut out: String, read op: Operation): Unit {
         Operation.Unit => out.push_str("const Unit"),
         Operation.BlackBox(ty, val) => {
             out.push_str("black_box ")
-            append_data_type(mut out, ty)
+            append_data_type(mut out, types, ty)
             append_format(mut out, f" %{val}")
         },
         Operation.EnumVariant(id, tag) => {
@@ -391,7 +382,7 @@ fn append_operation(mut out: String, read op: Operation): Unit {
         Operation.Parameter(idx) => append_format(mut out, f"param {idx}"),
         Operation.LocalStorage(ty, idx) => {
             out.push_str("local_storage ")
-            append_data_type(mut out, ty)
+            append_data_type(mut out, types, ty)
             append_format(mut out, f" @{idx}")
         },
         Operation.StaticAddress(id) => {
@@ -580,7 +571,7 @@ fn append_operation(mut out: String, read op: Operation): Unit {
             let c = ext.c
             out.push_str("ext#")
             append_format(mut out, f"{k}(flags={fl}, ")
-            append_data_type(mut out, ext.decode_type())
+            append_data_type(mut out, types, ext.decode_type())
             append_format(mut out, f", %{a}, %{b}, %{c})")
         },
         Operation.ByteSliceToRaw(acc, val) => {
@@ -643,7 +634,7 @@ fn append_operation(mut out: String, read op: Operation): Unit {
             out.push_str("; ")
             for i in 0usize..vtypes.len() {
                 if i != 0usize { out.push_str(", ") }
-                append_data_type(mut out, vtypes[i])
+                append_data_type(mut out, types, vtypes[i])
             }
             out.push(')')
         },
@@ -717,14 +708,14 @@ fn append_operation(mut out: String, read op: Operation): Unit {
             let s = sc.spelling()
             let kind = if place { "slice_index_place" } else { "slice_index" }
             append_format(mut out, f"{kind} %{base}[%{idx}: {s}]: ")
-            append_data_type(mut out, ty)
+            append_data_type(mut out, types, ty)
         },
         Operation.SliceRange(base, start, end, inclusive, ty) => {
             let dots = if inclusive { "..=" } else { ".." }
             append_format(mut out, f"slice_range %{base}[%{start}{dots}")
             if let present(e) = end { append_format(mut out, f"%{e}") }
             out.push_str("]: ")
-            append_data_type(mut out, ty)
+            append_data_type(mut out, types, ty)
         },
         Operation.StackSlice(site, id, vals) => {
             append_format(mut out, f"stack_slice temp#{site} ")
@@ -897,6 +888,7 @@ fn append_terminator(mut out: String, read terminator: Terminator): Unit {
 
 pub parent fn format_native_ir(read verified: VerifiedProgram): String {
     let program = verified.program()
+    let types = read program.types
     var out = new()
     if let present(entry) = program.entry {
         out.push_str("entry ")
@@ -934,7 +926,7 @@ pub parent fn format_native_ir(read verified: VerifiedProgram): String {
         append_format(mut out, f"callable#{index}(")
         for p in 0usize..sig.parameters.len() {
             if p != 0usize { out.push_str(", ") }
-            append_data_type(mut out, sig.parameters[p])
+            append_data_type(mut out, types, sig.parameters[p])
         }
         out.push_str("): ")
         if let present(outcome) = sig.outcome { append_outcome_type(mut out, outcome) }
@@ -953,7 +945,7 @@ pub parent fn format_native_ir(read verified: VerifiedProgram): String {
             append_format(mut out, f"type product#{module_index}.{index} {{")
             for f in 0usize..item.fields.len() {
                 if f != 0usize { out.push_str(", ") }
-                append_data_type(mut out, item.fields[f])
+                append_data_type(mut out, types, item.fields[f])
             }
             out.push('}')
             if item.copyable { out.push_str(" copy") }
@@ -977,13 +969,13 @@ pub parent fn format_native_ir(read verified: VerifiedProgram): String {
             for p in 0usize..function.parameters.len() {
                 if p != 0usize { out.push_str(", ") }
                 append_format(mut out, f"p{p}: ")
-                append_data_type(mut out, function.parameters[p])
+                append_data_type(mut out, types, function.parameters[p])
             }
             out.push_str("): ")
-            append_data_type(mut out, function.result)
+            append_data_type(mut out, types, function.result)
             if let present(err) = function.error {
                 out.push_str(" throws ")
-                append_data_type(mut out, err)
+                append_data_type(mut out, types, err)
             }
             if let present(c_sym) = function.c_symbol.as_view() {
                 out.push_str(" extern ")
@@ -1005,7 +997,7 @@ pub parent fn format_native_ir(read verified: VerifiedProgram): String {
             for r in 0usize..function.owned.len() {
                 let root = function.owned[r]
                 append_format(mut out, f"  owned root#{r}: ")
-                append_data_type(mut out, root.value_type)
+                append_data_type(mut out, types, root.value_type)
                 if let present(p) = root.parameter { append_format(mut out, f" = p{p}") }
                 out.push('\n')
             }
@@ -1015,14 +1007,14 @@ pub parent fn format_native_ir(read verified: VerifiedProgram): String {
                 for bp in 0usize..block.parameters.len() {
                     if bp != 0usize { out.push_str(", ") }
                     append_format(mut out, f"%{bp}: ")
-                    append_data_type(mut out, block.parameters[bp])
+                    append_data_type(mut out, types, block.parameters[bp])
                 }
                 out.push_str("):\n")
                 let base = block.parameters.len()
                 for idx in 0usize..block.instructions.len() {
                     let slot = base + idx
                     append_format(mut out, f"    %{slot} = ")
-                    append_operation(mut out, block.instructions[idx].operation)
+                    append_operation(mut out, program.types, block.instructions[idx].operation)
                     out.push('\n')
                 }
                 out.push_str("    ")

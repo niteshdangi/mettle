@@ -71,6 +71,8 @@ pub type TypeStore {
     // Physical (size, alignment) of generated futures, supplied by the backend from their frames
     // (the seed's coroutineLayouts resolver).
     pub coroutine_layouts: Map<u32, (u64, u64)>
+    // Native ProductId/EnumId registrations (see native.mt).
+    pub native: super.super.native.NativeNominals
 }
 
 pub fn type_ids(read values: [TypeId]): List<u32> {
@@ -190,7 +192,7 @@ extend TypeStore {
     pub static fn new(): TypeStore {
         TypeStore(List<Entry>(), List<ProductType>(), List<ViewType>(), List<SliceType>(), RegionStore.new(),
             List<CallableType>(), List<TypeParameter>(), List<ErasedType>(), LookupData.new(), 0u32, 64u32,
-            VaListAbi.SysV64, Map<u32, List<TypeId>>(), 0u32, Map<List<u32>, u32>(), List<u8>(), Map<u32, u32>(), 0u64, 0usize, builtin_names(), Map<u32, (u64, u64)>())
+            VaListAbi.SysV64, Map<u32, List<TypeId>>(), 0u32, Map<List<u32>, u32>(), List<u8>(), Map<u32, u32>(), 0u64, 0usize, builtin_names(), Map<u32, (u64, u64)>(), super.super.native.NativeNominals.new())
     }
 
     pub mut fn fail(message: read [u8] from static): TypeId {

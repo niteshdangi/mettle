@@ -34,24 +34,23 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                     throw InvalidIr(Violation.Product, root_item.span)
                 }
                 if root_item.regional_slice(index).is_none() && !root_item.regional_text(index) {
-                    match root_item.fields[index] {
-                        DataType.Place(Pointee.Product(_), PointerAccess.Read) => {},
-                        DataType.Place(Pointee.Product(_), PointerAccess.Mut) => {
-                            if root_item.copyable { throw InvalidIr(Violation.Ownership, root_item.span) }
-                        },
+                    if let present((_, access)) = program.types.product_place(root_item.fields[index]) {
+                        if let PointerAccess.Mut = access, root_item.copyable { throw InvalidIr(Violation.Ownership, root_item.span) }
+                    } else { match root_item.fields[index] {
                         DataType.Product(nested) => {
                             let present(inner) = nominal_product(program, nested) else {
                                 throw InvalidIr(Violation.Product, root_item.span)
                             }
                             let erased_writer = !inner.copyable && !inner.byte_tail && inner.destructor.is_none() &&
                                 inner.region_field.is_none() && inner.fields.len() == 2usize &&
-                                inner.fields[0usize].is(DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Scalar(Scalar.U8)))) &&
+                                (if let present(pointer) = program.types.pointer_of(inner.fields[0usize]) { pointer.is(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Scalar(Scalar.U8))) } else { false }) &&
                                 (if let DataType.Callable(_) = inner.fields[1usize] { true } else { false })
                             if inner.region_field.is_none() && (!erased_writer || root_item.copyable) {
                                 throw InvalidIr(Violation.Product, root_item.span)
                             }
                         },
                         _ => { throw InvalidIr(Violation.Product, root_item.span) }
+                    }
                     }
                 }
             }
@@ -63,13 +62,13 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                 let present(destructor_fn) = lookup(program, destructor) else { throw InvalidIr(Violation.Ownership, root_item.span) }
                 if root_item.copyable || destructor_fn.c_symbol.is_present() || destructor_fn.track_caller || destructor_fn.result_source.is_present() || destructor_fn.unsafe_call ||
                     destructor_fn.error.is_present() || !destructor_fn.result.is_scalar(Scalar.Unit) || destructor_fn.parameters.len() != 1usize ||
-                    !destructor_fn.parameters[0usize].is(DataType.Place(Pointee.Product(root), PointerAccess.Mut)) {
+                    !(if let present(id) = program.types.mut_product_place(destructor_fn.parameters[0usize]) { id.is(root) } else { false }) {
                     throw InvalidIr(Violation.Ownership, root_item.span)
                 }
             }
             var mutable_regional = false
             for index in 0usize..root_item.fields.len() {
-                if let DataType.Place(Pointee.Product(id), PointerAccess.Mut) = root_item.fields[index], root_item.region_field.is_present() {
+                if let present(id) = program.types.mut_product_place(root_item.fields[index]), root_item.region_field.is_present() {
                     if root_item.copyable || has_byte_tail(program, id) { throw InvalidIr(Violation.Ownership, root_item.span) }
                     mutable_regional = true
                 }
@@ -81,6 +80,24 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                 }
                 let field = root_item.fields[index]
                 if root_item.copyable && is_owned(program, field) { throw InvalidIr(Violation.Ownership, root_item.span) }
+                if let present((pointee, access)) = program.types.place_of(field) {
+                    match pointee {
+                        Pointee.Scalar(_) => {},
+                        Pointee.Enumeration(id) => {
+                            if let PointerAccess.Mut = access { throw InvalidIr(Violation.Product, root_item.span) }
+                            if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, root_item.span) }
+                        },
+                        Pointee.Product(target) => {
+                            if nominal_product(program, target).is_none() { throw InvalidIr(Violation.Product, root_item.span) }
+                        },
+                        _ => { throw InvalidIr(Violation.Product, root_item.span) }
+                    }
+                    continue
+                }
+                if let present(pointer) = program.types.pointer_of(field) {
+                    if module_index == 0usize { try verify_thin_pointer(program, pointer, root_item.span) }
+                    continue
+                }
                 match field {
                     DataType.Scalar(Scalar.Never) => { throw InvalidIr(Violation.Product, root_item.span) },
                     DataType.Erased(shape) => {
@@ -95,14 +112,11 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                             throw InvalidIr(Violation.Ownership, root_item.span)
                         }
                     },
-                    DataType.Scalar(_) | DataType.Array(_) | DataType.Text(SliceBacking.Static) | DataType.ByteSlicePointer(_) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.Place(Pointee.Scalar(_), _) => {},
-                    DataType.Pointer(pointer) => {
-                        if module_index == 0usize { try verify_thin_pointer(program, pointer, root_item.span) }
-                    },
+                    DataType.Scalar(_) | DataType.Array(_) | DataType.Text(SliceBacking.Static) | DataType.ByteSlicePointer(_) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) => {},
                     DataType.Callable(id) => try verify_callable(program, id, root_item.span),
                     DataType.Optional(payload) => try verify_payload(program, payload, root_item.span, !root_item.copyable),
                     DataType.Outcome(outcome) => try verify_outcome(program, outcome, root_item.span),
-                    DataType.Enumeration(id) | DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) => {
+                    DataType.Enumeration(id) => {
                         if enumeration(program, id).is_none() { throw InvalidIr(Violation.Enumeration, root_item.span) }
                     },
                     DataType.Product(target) => {
@@ -114,7 +128,7 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                         }
                         if root_item.copyable && !inner.copyable { throw InvalidIr(Violation.Ownership, root_item.span) }
                     },
-                    DataType.RegionProduct(target, _) | DataType.Place(Pointee.Product(target), _) => {
+                    DataType.RegionProduct(target, _) => {
                         if nominal_product(program, target).is_none() { throw InvalidIr(Violation.Product, root_item.span) }
                     },
                     DataType.ReadByteProduct(target) => {
@@ -131,7 +145,7 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
 }
 
 fn layout_node(read program: Program, field: DataType): (usize, usize)? {
-    let payload = if let DataType.Optional(payload) = field { payload.value_type() } else { field }
+    let payload = if let DataType.Optional(payload) = field { program.types.copy_value_type(payload) } else { field }
     match payload {
         DataType.Product(id) | DataType.RegionProduct(id, _) | DataType.ExclusiveByteDescriptor(id, _) =>
             if id.module_index < program.modules.len() && id.index < program.modules[id.module_index].products.len() {
@@ -165,8 +179,8 @@ pub parent fn verify_value_storage(read program: Program, read layouts: List<Lis
         return
     }
     if let DataType.Outcome(outcome) = value {
-        try verify_value_storage(program, layouts, outcome.ok.value_type(), span)
-        try verify_value_storage(program, layouts, outcome.err.value_type(), span)
+        try verify_value_storage(program, layouts, program.types.effect_value_type(outcome.ok), span)
+        try verify_value_storage(program, layouts, program.types.effect_value_type(outcome.err), span)
         return
     }
     if let present((owner, slot)) = layout_node(program, value),
@@ -179,14 +193,18 @@ pub parent fn verify_value_storage(read program: Program, read layouts: List<Lis
 fn field_object_layout(read program: Program, read layouts: List<List<LayoutFacts?>>,
     field: DataType, span: Span): (ObjectLayout, bool) throws InvalidIr {
     if let DataType.Outcome(outcome) = field {
-        let (ok, ok_addr) = try field_object_layout(program, layouts, outcome.ok.value_type(), span)
-        let (err, err_addr) = try field_object_layout(program, layouts, outcome.err.value_type(), span)
+        let (ok, ok_addr) = try field_object_layout(program, layouts, program.types.effect_value_type(outcome.ok), span)
+        let (err, err_addr) = try field_object_layout(program, layouts, program.types.effect_value_type(outcome.err), span)
         let present(storage) = ok.tagged_outcome(err) else { throw InvalidIr(Violation.Product, span) }
         return (storage, ok_addr || err_addr)
     }
-    let payload = if let DataType.Optional(payload) = field { payload.value_type() } else { field }
+    let payload = if let DataType.Optional(payload) = field { program.types.copy_value_type(payload) } else { field }
     var address_only = false
-    let layout = match payload {
+    let place_layout = if let present((pointee, _)) = program.types.place_of(payload) {
+        let tail = if let Pointee.Product(id) = pointee { has_byte_tail(program, id) } else { false }
+        present(if tail { ObjectLayout(16u64, 8u64) } else { ObjectLayout(8u64, 8u64) })
+    } else if program.types.is_thin_pointer(payload) { present(ObjectLayout(8u64, 8u64)) } else { none }
+    let layout = if let present(found) = place_layout { found } else { match payload {
         DataType.Scalar(scalar) => scalar.hosted_layout(),
         DataType.Array(array) => {
             let present(layout) = array.hosted_layout() else { throw InvalidIr(Violation.Product, span) }
@@ -201,9 +219,7 @@ fn field_object_layout(read program: Program, read layouts: List<List<LayoutFact
             }
             ObjectLayout(stored.size, stored.alignment)
         },
-        DataType.Pointer(_) | DataType.Callable(_) | DataType.Place(Pointee.Scalar(_), _) | DataType.Place(Pointee.Enumeration(_), PointerAccess.Read) | DataType.Place(Pointee.Array(_), _) => ObjectLayout(8u64, 8u64),
-        DataType.Place(Pointee.Product(id), _) =>
-            if has_byte_tail(program, id) { ObjectLayout(16u64, 8u64) } else { ObjectLayout(8u64, 8u64) },
+        DataType.Callable(_) => ObjectLayout(8u64, 8u64),
         DataType.Product(id) | DataType.RegionProduct(id, _) | DataType.ExclusiveByteDescriptor(id, _) => {
             if has_byte_tail(program, id) { ObjectLayout(16u64, 8u64) }
             else {
@@ -219,7 +235,7 @@ fn field_object_layout(read program: Program, read layouts: List<List<LayoutFact
             address_only = layout.address_only
             layout.object
         },
-    }
+    } }
     let present(storage) = (if let DataType.Optional(_) = field { layout.tagged_optional() } else { present(layout) }) else {
         throw InvalidIr(Violation.Product, span)
     }
@@ -285,8 +301,8 @@ pub parent fn verify_layouts(read program: Program): List<List<LayoutFacts?>> th
                         work.push((module_index, index, true))
                         for field in item.fields.as_slice() {
                             if let DataType.Outcome(outcome) = field {
-                                if let present((child, field_slot)) = layout_node(program, outcome.ok.value_type()) { work.push((child, field_slot, false)) }
-                                if let present((child, field_slot)) = layout_node(program, outcome.err.value_type()) { work.push((child, field_slot, false)) }
+                                if let present((child, field_slot)) = layout_node(program, program.types.effect_value_type(outcome.ok)) { work.push((child, field_slot, false)) }
+                                if let present((child, field_slot)) = layout_node(program, program.types.effect_value_type(outcome.err)) { work.push((child, field_slot, false)) }
                             } else if let present((child, field_slot)) = layout_node(program, field) { work.push((child, field_slot, false)) }
                         }
                         continue
@@ -315,8 +331,8 @@ pub parent fn verify_layouts(read program: Program): List<List<LayoutFacts?>> th
                         for variant in item.variants.as_slice() {
                             for field in variant.types.as_slice() {
                                 if let DataType.Outcome(outcome) = field {
-                                    if let present((child, field_slot)) = layout_node(program, outcome.ok.value_type()) { work.push((child, field_slot, false)) }
-                                    if let present((child, field_slot)) = layout_node(program, outcome.err.value_type()) { work.push((child, field_slot, false)) }
+                                    if let present((child, field_slot)) = layout_node(program, program.types.effect_value_type(outcome.ok)) { work.push((child, field_slot, false)) }
+                                    if let present((child, field_slot)) = layout_node(program, program.types.effect_value_type(outcome.err)) { work.push((child, field_slot, false)) }
                                 } else if let present((child, field_slot)) = layout_node(program, field) { work.push((child, field_slot, false)) }
                             }
                         }

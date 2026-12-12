@@ -97,7 +97,7 @@ internal fn constructor_field<region r>(read context: Context<region r>, read bo
     if body.required_constant || !item.kind.is(NodeKind.Field) { return none }
     let signature = read context.declarations[context.owner.module_index].functions[context.owner.index]
     if signature.result_source.is_present() { return none }
-    let DataType.Place(Pointee.Product(product), PointerAccess.Mut) = signature.result else { return none }
+    let present(product) = context.types.store.mut_product_place(signature.result) else { return none }
     let parsed = read context.source.syntax
     let base = node(parsed, ungroup(parsed, child(parsed, item, 0u32)))
     if !base.kind.is(NodeKind.Name) { return none }
@@ -134,8 +134,8 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
         let fn_params = read context.declarations[context.owner.module_index].functions[context.owner.index].parameters
         if root.index >= fn_params.len() { return none }
         let parameter = fn_params[root.index]
-        if let DataType.Place(Pointee.Product(_), PointerAccess.Mut) = parameter { false }
-        else { parameter.is_read_place() || parameter.is_receiver_borrow() || value_is_owned(context, found.scalar) ||
+        if let present(_) = context.types.store.mut_product_place(parameter) { false }
+        else { context.types.store.is_read_place(parameter) || context.types.store.is_receiver_borrow(parameter) || value_is_owned(context, found.scalar) ||
             (if let DataType.ReadAtomicPointer(_) = parameter { true } else { false }) }
     } else if let present(ValueType.Product(id)) = found.scalar,
         !context.layouts[id.module_index][id.index].value_eligible &&
@@ -332,7 +332,7 @@ internal fn ungroup(read parsed: Parsed, id: NodeId): NodeId {
 internal fn cell_payload<region r>(read context: Context<region r>, owner: usize, id: NodeId): ProductId throws CheckError {
     let annotation = node(source_file(context.sources, owner).syntax, id)
     let mounts = read context.package_mounts[context.sources[owner].package_index]
-    let DataType.Product(payload) = try signature_type(context.sources, context.declarations, context.layouts,
+    let DataType.Product(payload) = try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
         mounts, context.libraries, owner, annotation, true, false, false, true) else { throw unsupported(annotation.span) }
     if context.declarations[payload.module_index].products[payload.index].copyable { throw unsupported(annotation.span) }
     payload
@@ -426,7 +426,7 @@ internal fn place_is_borrowed<region r>(read context: Context<region r>, read bo
     if place.borrowed_field { return true }
     if place.path.root.parameter {
         let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[place.path.root.index]
-        return parameter.stored_type().is_present()
+        return context.types.store.stored_type(parameter).is_present()
     }
     let parsed = read context.source.syntax
     var cursor = id
@@ -510,7 +510,7 @@ internal fn take_owned_place<region r>(read context: Context<region r>, mut body
         }
         if key.parameter {
             let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[key.index]
-            if parameter.stored_type().is_present() {
+            if context.types.store.stored_type(parameter).is_present() {
                 throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of a viewed place")
             }
         }

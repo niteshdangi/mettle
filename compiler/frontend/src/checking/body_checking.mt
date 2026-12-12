@@ -79,7 +79,7 @@ internal fn tagged_expression<region r>(read context: Context<region r>, mut bod
         let present(error) = context.declared_error() else {
             throw CheckError(CheckPhase.Effects, item.span, "throw requires an explicit throws contract")
         }
-        let ty = ValueType.from_data(error)
+        let ty = ValueType.from_data(context.types.store, error)
         let operand = child(parsed, item, 0u32)
         let actual = try expression(context, mut body, operand, reachable, false, false, present(ty))
         try require_value_type(context, mut body, actual, ty, node(parsed, operand).span)
@@ -89,7 +89,7 @@ internal fn tagged_expression<region r>(read context: Context<region r>, mut bod
     let payload = if item.kind.is(NodeKind.Success) || item.kind.is(NodeKind.Failure) {
         if let present(ValueType.Outcome(outcome)) = expected {
             let arm = if item.kind.is(NodeKind.Failure) { outcome.err } else { outcome.ok }
-            arm.value_type()
+            context.types.store.effect_value_type(arm)
         } else if let present(ValueType.Store(tid)) = expected,
             let present((ok_tid, err_tid)) = context.types.store.outcome_parts(tid) {
             store_to_data_type(context, if item.kind.is(NodeKind.Failure) { err_tid } else { ok_tid })
@@ -111,7 +111,7 @@ internal fn tagged_expression<region r>(read context: Context<region r>, mut bod
             return if actual.is_present() { expected } else { none }
         }
         if let present(ValueType.Optional(payload)) = expected {
-            payload.value_type()
+            context.types.store.copy_value_type(payload)
         } else if let present(ValueType.Store(tid)) = expected,
             let present(pay_tid) = context.types.store.optional_payload(tid) {
             store_to_data_type(context, pay_tid)
@@ -136,7 +136,7 @@ internal fn tagged_expression<region r>(read context: Context<region r>, mut bod
             return present(ValueType.Optional(cp))
         }
     }
-    let ty = ValueType.from_data(payload)
+    let ty = ValueType.from_data(context.types.store, payload)
     let operand = child(parsed, item, 0u32)
     let actual = if item.kind.is(NodeKind.Present), let DataType.Product(product) = payload,
         ref_cell_payload(context.declarations, context.layouts, product).is_present() {
@@ -429,7 +429,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                 present(ValueType.TrackedSlice(element, _)) => match element {
                     mettle_types.SliceElement.Product(product) =>
                         present(if context.declarations[product.module_index].products[product.index].copyable { ValueType.Product(product) } else { ValueType.ReadProduct(product) }),
-                    _ => present(ValueType.from_data(element.value_type()))
+                    _ => present(ValueType.from_data(context.types.store, element.value_type()))
                 },
                 present(ValueType.ByteSlicePointer(_)) => present(ValueType.Concrete(Scalar.U8)),
                 present(ValueType.Text(_)) => present(ValueType.Concrete(Scalar.Char)),
@@ -447,7 +447,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                                 TypeIdentity.Named(Pointee.Product(p)) =>
                                     present(if is_set && !context.declarations[p.module_index].products[p.index].copyable { ValueType.ReadProduct(p) } else { ValueType.Product(p) }),
                                 TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
-                                TypeIdentity.Named(other) => present(ValueType.from_data(other.value_type())),
+                                TypeIdentity.Named(other) => present(ValueType.from_data(context.types.store, other.value_type())),
                                 TypeIdentity.Optional(p) => present(ValueType.Optional(try copy_payload_from_pointee(p, source.span))),
                                 TypeIdentity.Pointer(acc, p) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, p))),
                                 TypeIdentity.Text => present(ValueType.Text(SliceBacking.Static)),
@@ -469,15 +469,15 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                     }
                     let present(next) = table.witness_method(witness, b"next".to_vec()) else { throw unsupported(source.span) }
                     let method = read context.declarations[next.module_index].functions[next.index]
-                    if method.parameters.len() != 1usize || !method.parameters[0usize].is(DataType.Place(Pointee.Product(product), PointerAccess.Mut)) ||
+                    if method.parameters.len() != 1usize || !method.parameters[0usize].is(context.types.store.place(Pointee.Product(product), PointerAccess.Mut)) ||
                         method.error.is_present() || method.unsafe_call { throw unsupported(source.span) }
                     let DataType.Optional(payload) = method.result else { throw unsupported(source.span) }
                     let slot = try table.associated_index(contract.index, b"Item".to_vec(), source.span)
-                    if !payload.value_type().is(table.associated_value_type(witness, slot)) {
+                    if !context.types.store.copy_value_type(payload).is(table.associated_value_type(context.types.store, witness, slot)) {
                         throw CheckError(CheckPhase.Type, source.span, "iterator result does not match its associated Item type")
                     }
                     iterator = present(next)
-                    present(ValueType.from_data(payload.value_type()))
+                    present(ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload)))
                 },
                 present(ValueType.Product(product) | ValueType.ReadProduct(product)) => {
                     let header = read context.declarations[product.module_index].products[product.index]
@@ -501,7 +501,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                             TypeIdentity.Named(Pointee.Product(p)) =>
                                 present(if is_set && !context.declarations[p.module_index].products[p.index].copyable { ValueType.ReadProduct(p) } else { ValueType.Product(p) }),
                             TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
-                            TypeIdentity.Named(other) => present(ValueType.from_data(other.value_type())),
+                            TypeIdentity.Named(other) => present(ValueType.from_data(context.types.store, other.value_type())),
                             TypeIdentity.Optional(p) => present(ValueType.Optional(try copy_payload_from_pointee(p, source.span))),
                             TypeIdentity.Pointer(acc, p) => present(ValueType.Pointer(mettle_types.ThinPointer(acc, p))),
                             TypeIdentity.Text => present(ValueType.Text(SliceBacking.Static)),
@@ -692,8 +692,8 @@ fn control_expression<region r>(read context: Context<region r>, mut body: Body,
                         present(ValueType.Optional(payload)) =>
                             if cond_projecting, let mettle_types.CopyPayload.Product(p) = payload,
                                 !context.declarations[p.module_index].products[p.index].copyable {
-                                DataType.Place(Pointee.Product(p), PointerAccess.Read)
-                            } else { payload.value_type() },
+                                context.types.store.place(Pointee.Product(p), PointerAccess.Read)
+                            } else { context.types.store.copy_value_type(payload) },
                         present(ValueType.ByteSlicePointer(_)) => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
                         present(ValueType.Store(tid)) => {
                             let (inner_tid, _, _) = store_unwrap_view(context, tid)
@@ -713,7 +713,7 @@ fn control_expression<region r>(read context: Context<region r>, mut body: Body,
                 if tag_bytes == b"success" || tag_bytes == b"failure" {
                     if input.is_none() { return none }
                     let ty = if let present(ValueType.Outcome(outcome)) = input {
-                        if tag_bytes == b"failure" { outcome.err.value_type() } else { outcome.ok.value_type() }
+                        if tag_bytes == b"failure" { context.types.store.effect_value_type(outcome.err) } else { context.types.store.effect_value_type(outcome.ok) }
                     } else if let present(ValueType.Store(tid)) = input,
                         let present((ok_tid, err_tid)) = context.types.store.outcome_parts(store_unwrap_view(context, tid).0) {
                         store_to_data_type(context, if tag_bytes == b"failure" { err_tid } else { ok_tid })
@@ -728,8 +728,8 @@ fn control_expression<region r>(read context: Context<region r>, mut body: Body,
             if alternatives.kind.is(NodeKind.PatternOr), let present(ValueType.Optional(payload)) = input {
                 let or_payload_dt = if cond_projecting, let mettle_types.CopyPayload.Product(p) = payload,
                     !context.declarations[p.module_index].products[p.index].copyable {
-                    DataType.Place(Pointee.Product(p), PointerAccess.Read)
-                } else { payload.value_type() }
+                    context.types.store.place(Pointee.Product(p), PointerAccess.Read)
+                } else { context.types.store.copy_value_type(payload) }
                 for position in alternatives.children.begin..alternatives.children.end {
                     let sub = node(parsed, parsed.children[position as usize])
                     if sub.kind.is(NodeKind.PatternVariant) && sub.children.end - sub.children.begin == 2u32 && position == alternatives.children.begin {
@@ -1057,7 +1057,7 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
                      mettle_types.CopyPayload.Enumeration(b) | mettle_types.CopyPayload.ReadEnumeration(b)) => a.is(b),
                     (mettle_types.CopyPayload.Store(a), mettle_types.CopyPayload.Store(b)) =>
                         store_types_compatible(context.types.store, a, b),
-                    _ => lp.value_type().is(rp.value_type())
+                    _ => context.types.store.copy_value_type(lp).is(context.types.store.copy_value_type(rp))
                 }
             }
             else if eq_only, let ValueType.Enumeration(a) = left, let ValueType.Enumeration(b) = right { a.is(b) }
@@ -1271,7 +1271,7 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
             _ => false
         } }
         if !compatible {
-            if let present(payload) = expected.optional(), store_unify(context, mut body, value, ValueType.from_data(payload.value_type())) {
+            if let present(payload) = expected.optional(), store_unify(context, mut body, value, ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload))) {
                 throw unsupported(span)
             }
             if let ValueType.Store(tid) = expected, let present(pay_tid) = context.types.store.optional_payload(tid),
@@ -1302,9 +1302,9 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
     var integers = take body.integers
     for (span, value) in body.c_varargs.as_slice() {
         let eligible = if let ValueType.Pointer(pointer) = value {
-            DataType.Pointer(pointer).is_c_vararg()
+            context.types.store.thin_pointer(pointer).is_c_vararg()
         } else if let ValueType.DoublePointer(access, _) = value {
-            DataType.Pointer(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))).is_c_vararg()
+            context.types.store.thin_pointer(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))).is_c_vararg()
         } else if let ValueType.Concrete(_) | ValueType.Integer(_) = value {
             DataType.Scalar(integers.known(value).or(Scalar.I32)).is_c_vararg()
         } else if let ValueType.Store(tid) = value {
@@ -1325,14 +1325,14 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
                 present(ValueType.Product(id)) => {
                     if !context.layouts[id.module_index][id.index].value_eligible &&
                         !context.owns_value(present(ValueType.Product(id))) {
-                        (none, none, present(DataType.Place(Pointee.Product(id), PointerAccess.Mut)), none, none)
+                        (none, none, present(context.types.store.place(Pointee.Product(id), PointerAccess.Mut)), none, none)
                     } else { (none, present(id), none, none, none) }
                 },
                 present(ValueType.Closure(_)) => (present(Scalar.Unit), none, none, none, none),
                 present(ValueType.Array(array)) => (none, none, present(DataType.Array(array)), none, none),
                 present(ValueType.RegionProduct(id, backing)) => (none, none, present(DataType.RegionProduct(id, backing)), none, none),
-                present(ValueType.ReadProduct(id)) => (none, none, present(DataType.Place(Pointee.Product(id), PointerAccess.Read)), none, none),
-                present(ValueType.MutReceiverResult(id)) => (none, none, present(DataType.Place(Pointee.Product(id), PointerAccess.Mut)), none, none),
+                present(ValueType.ReadProduct(id)) => (none, none, present(context.types.store.place(Pointee.Product(id), PointerAccess.Read)), none, none),
+                present(ValueType.MutReceiverResult(id)) => (none, none, present(context.types.store.place(Pointee.Product(id), PointerAccess.Mut)), none, none),
                 present(ValueType.ReadByteProduct(id)) => (none, none, present(DataType.ReadByteProduct(id)), none, none),
                 present(ValueType.RawBytePointer(id, _)) => (none, none, present(DataType.RawBytePointer(id)), none, none),
                 present(ValueType.Enumeration(id)) => (none, none, none, none, present(id)),
@@ -1353,7 +1353,7 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
                     (present(sc), none, none, none, none)
                 } else { (none, none, present(DataType.Store(tid)), none, none) },
                 present(ValueType.ScalarView(scalar, mutable)) =>
-                    (none, none, present(if mutable { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut) } else { DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read) }), none, none),
+                    (none, none, present(if mutable { context.types.store.place(Pointee.Scalar(scalar), PointerAccess.Mut) } else { context.types.store.place(Pointee.Scalar(scalar), PointerAccess.Read) }), none, none),
                 present(ValueType.ByteSlicePointer(access)) => (none, none, present(DataType.ByteSlicePointer(access)), none, none),
                 present(ValueType.Outcome(_)) | present(ValueType.Optional(_)) | present(ValueType.Callable(_)) | present(ValueType.ConstantArray(_)) =>
                     (none, none, none, none, none),

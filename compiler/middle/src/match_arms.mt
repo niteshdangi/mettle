@@ -34,11 +34,11 @@ fn arm_has_nested_subpattern(read parsed: Parsed, read expressions: BodyFacts, p
     false
 }
 
-fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, item: SyntaxNode,
+fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, item: SyntaxNode,
     input: Value, joined: usize?, read checked: List<CheckedModule>, temporary: usize?): Unit throws LoweringError {
     let (positive, negative) = match input.value_type {
-        DataType.Outcome(outcome) => (outcome.ok.value_type(), present(outcome.err.value_type())),
-        DataType.Optional(payload) => (payload.value_type(), none),
+        DataType.Outcome(outcome) => (checked[0usize].types.effect_value_type(outcome.ok), present(checked[0usize].types.effect_value_type(outcome.err))),
+        DataType.Optional(payload) => (checked[0usize].types.copy_value_type(payload), none),
         DataType.OptionalCell(payload, PointerAccess.Mut) => {
             var scrut = child(parsed, item, 0usize)
             while parsed.nodes[scrut.index as usize].kind.is(NodeKind.Group) {
@@ -46,7 +46,7 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
             }
             let mut_cell = if let present(sf) = expressions.expression(scrut),
                 let present(CopyPayload.Product(_)) = sf.optional { true } else { false }
-            (if mut_cell { DataType.Place(Pointee.Product(payload), PointerAccess.Mut) } else { DataType.Place(Pointee.Product(payload), PointerAccess.Read) }, none)
+            (if mut_cell { checked[0usize].types.place(Pointee.Product(payload), PointerAccess.Mut) } else { checked[0usize].types.place(Pointee.Product(payload), PointerAccess.Read) }, none)
         },
         DataType.ByteSlicePointer(_) => (DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), none),
         _ => throw LoweringError.Inconsistent(item.span)
@@ -99,9 +99,9 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
             },
             DataType.ByteSlicePointer(access) => {
                 let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
-                builder.emit_value(Operation.Ext(ExtOp.make(25u8, DataType.Pointer(ptr_ty), input.slot)), DataType.Pointer(ptr_ty), item.span)
+                builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), input.slot)), checked[0usize].types.thin_pointer(ptr_ty), item.span)
                 let raw_ptr = try builder.pop_value(item.span)
-                builder.emit_value(Operation.NullPointer(ptr_ty), DataType.Pointer(ptr_ty), item.span)
+                builder.emit_value(Operation.NullPointer(ptr_ty), checked[0usize].types.thin_pointer(ptr_ty), item.span)
                 let null_ptr = try builder.pop_value(item.span)
                 builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, item.span)
                 let is_non_null = try builder.pop_value(item.span)
@@ -420,11 +420,11 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
         let borrowed_result = if let present(join) = joined, builder.blocks[join].result_root.is_none(),
             !builder.blocks[join].parameters.is_empty() {
             let rt = builder.blocks[join].parameters[builder.blocks[join].parameters.len() - 1usize]
-            rt.is_read_place() || rt.stored_type().is_present() || rt.is_byte_view() || rt.is_text() || rt.slice().is_present() ||
-                match rt {
-                    DataType.ReadByteProduct(_) | DataType.ByteSlicePointer(_) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.MutableBytes(_) => true,
-                    _ => false
-                }
+            checked[0usize].types.is_read_place(rt) || checked[0usize].types.stored_type(rt).is_present() || rt.is_byte_view() || rt.is_text() || rt.slice().is_present() ||
+                if let present(_) = checked[0usize].types.pointer_of(rt) { true } else { match rt {
+                    DataType.ReadByteProduct(_) | DataType.ByteSlicePointer(_) | DataType.RegionProduct(_, _) | DataType.MutableBytes(_) => true,
+                    _ => false,
+                } }
         } else { false }
         while let present((branch_id, blk, slots, owned_slots)) = deferred.pop() {
             if let present(join) = joined { builder.work.push(Work.Jump(join)) }
@@ -446,11 +446,11 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
     let borrowed_result = if let present(join) = joined, builder.blocks[join].result_root.is_none(),
         !builder.blocks[join].parameters.is_empty() {
         let rt = builder.blocks[join].parameters[builder.blocks[join].parameters.len() - 1usize]
-        rt.is_read_place() || rt.stored_type().is_present() || rt.is_byte_view() || rt.is_text() || rt.slice().is_present() ||
-            match rt {
-                DataType.ReadByteProduct(_) | DataType.ByteSlicePointer(_) | DataType.RegionProduct(_, _) | DataType.Pointer(_) | DataType.MutableBytes(_) => true,
-                _ => false
-            }
+        checked[0usize].types.is_read_place(rt) || checked[0usize].types.stored_type(rt).is_present() || rt.is_byte_view() || rt.is_text() || rt.slice().is_present() ||
+            if let present(_) = checked[0usize].types.pointer_of(rt) { true } else { match rt {
+                DataType.ReadByteProduct(_) | DataType.ByteSlicePointer(_) | DataType.RegionProduct(_, _) | DataType.MutableBytes(_) => true,
+                _ => false,
+            } }
     } else { false }
     if let present(block) = joined { builder.work.push(Work.Enter(block)) }
     let mark = builder.locals.len()
@@ -514,9 +514,9 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
             builder.close(Terminator.BranchOptionalCell(payload, input.slot, take succeeded, take failed)),
         DataType.ByteSlicePointer(access) => {
             let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
-            builder.emit_value(Operation.Ext(ExtOp.make(25u8, DataType.Pointer(ptr_ty), input.slot)), DataType.Pointer(ptr_ty), item.span)
+            builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), input.slot)), checked[0usize].types.thin_pointer(ptr_ty), item.span)
             let raw_ptr = try builder.pop_value(item.span)
-            builder.emit_value(Operation.NullPointer(ptr_ty), DataType.Pointer(ptr_ty), item.span)
+            builder.emit_value(Operation.NullPointer(ptr_ty), checked[0usize].types.thin_pointer(ptr_ty), item.span)
             let null_ptr = try builder.pop_value(item.span)
             builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, item.span)
             let is_non_null = try builder.pop_value(item.span)
@@ -532,7 +532,7 @@ fn lower_tagged_match(mut builder: Builder, read source: SourceFile, read parsed
     }
 }
 
-pub parent fn optional_cell_address(mut builder: Builder, source: frontend.CellSource, payload: ProductId, span: Span): Unit {
+pub parent fn optional_cell_address<region r>(mut builder: Builder<region r>, source: frontend.CellSource, payload: ProductId, span: Span): Unit {
     let address = match source {
         frontend.CellSource.Static(index) => Operation.StaticAddress(StaticId(index)),
         frontend.CellSource.Parameter(index) => Operation.Parameter(index)
@@ -540,14 +540,14 @@ pub parent fn optional_cell_address(mut builder: Builder, source: frontend.CellS
     builder.emit_value(take address, DataType.OptionalCell(payload, PointerAccess.Read), span)
 }
 
-pub parent fn optional_cell_pointer(mut builder: Builder, source: frontend.CellSource, payload: ProductId, span: Span): Value throws LoweringError {
+pub parent fn optional_cell_pointer<region r>(mut builder: Builder<region r>, source: frontend.CellSource, payload: ProductId, span: Span): Value throws LoweringError {
     optional_cell_address(mut builder, source, payload, span)
     let address = try builder.pop_value(span)
     builder.emit_value(Operation.ProjectOptionalCell(address.slot), DataType.OptionalCell(payload, PointerAccess.Mut), span)
     try builder.pop_value(span)
 }
 
-fn branch_read_enum(mut builder: Builder, read checked: List<CheckedModule>, owner: EnumId,
+fn branch_read_enum<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, owner: EnumId,
     ordinal: usize, operand: usize, take yes: Edge, take no: Edge, span: Span): Unit throws LoweringError {
     let definition = read checked[owner.module_index].enumerations[owner.index]
     if definition.has_payloads {
@@ -559,7 +559,7 @@ fn branch_read_enum(mut builder: Builder, read checked: List<CheckedModule>, own
     }
 }
 
-fn read_arm(mut builder: Builder, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
+fn read_arm<region r>(mut builder: Builder<region r>, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
     owner: EnumId, ordinal: usize, pattern: NodeId, first: u32, span: Span): (usize, usize) throws LoweringError {
     let end = parsed.nodes[pattern.index as usize].children.end
     let vtypes = read checked[owner.module_index].enumerations[owner.index].variants[ordinal].types
@@ -569,28 +569,28 @@ fn read_arm(mut builder: Builder, read parsed: Parsed, read expressions: BodyFac
         let id = parsed.children[position as usize]
         let ty = if fidx < vtypes.len() {
             let ft = vtypes[fidx]
-            if owns_value(checked, ft) { ft.borrowed_field() } else { ft }
-        } else if let present(field) = expressions.expression(id), let present(t) = value_type(field) {
-            if owns_value(checked, t) { t.borrowed_field() } else { t }
+            if owns_value(checked, ft) { checked[0usize].types.borrowed_field(ft) } else { ft }
+        } else if let present(field) = expressions.expression(id), let present(t) = value_type(checked[0usize].types, field) {
+            if owns_value(checked, t) { checked[0usize].types.borrowed_field(t) } else { t }
         } else { throw LoweringError.Inconsistent(span) }
         parameters.push(ty)
     }
     (builder.continuation(none, span, false, take parameters), (end - first) as usize)
 }
 
-fn lower_tuple_match(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts,
+fn lower_tuple_match<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts,
     read checked: List<CheckedModule>, item: SyntaxNode, input: Value, tuple_id: ProductId, joined: usize?): Unit throws LoweringError {
     let fields = read checked[tuple_id.module_index].products[tuple_id.index].fields
     let arity = fields.len()
     let base_vals = builder.values.len()
     for ci in 0usize..arity {
-        let fty = try field_data_type(fields[ci].field_type, item.span)
+        let fty = try field_data_type(checked[0usize].types, fields[ci].field_type, item.span)
         builder.emit_value(Operation.Project(tuple_id, ci, input.slot), fty, item.span)
     }
     try lower_tuple_match_values(mut builder, source, parsed, expressions, checked, item, arity, base_vals, joined)
 }
 
-fn lower_tuple_match_values(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts,
+fn lower_tuple_match_values<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts,
     read checked: List<CheckedModule>, item: SyntaxNode, arity: usize, base_vals: usize, joined: usize?): Unit throws LoweringError {
     let mark = builder.locals.len()
     var arms = List<(NodeId, usize, NodeId?, usize?, List<usize>)>()
@@ -663,7 +663,7 @@ fn lower_tuple_match_values(mut builder: Builder, read source: SourceFile, read 
                         (sp_node.kind.is(NodeKind.PatternVariant) && sp_node.children.end - sp_node.children.begin == 1u32)
                     if is_none {
                         let cont = builder.continuation(none, sp_node.span)
-                        let yes_drop = builder.continuation(present(payload.value_type()), sp_node.span)
+                        let yes_drop = builder.continuation(present(checked[0usize].types.copy_value_type(payload)), sp_node.span)
                         let yes_edge = builder.edge(yes_drop)
                         let no_edge = builder.edge(cont)
                         builder.close(Terminator.SwitchOptional(payload, comp.slot, take yes_edge, take no_edge))
@@ -679,7 +679,7 @@ fn lower_tuple_match_values(mut builder: Builder, read source: SourceFile, read 
                     }
                     if sp_node.kind.is(NodeKind.PatternVariant) && sp_node.children.end - sp_node.children.begin == 2u32 {
                         let inner_id = child(parsed, sp_node, 1usize)
-                        let cont = builder.continuation(present(payload.value_type()), sp_node.span)
+                        let cont = builder.continuation(present(checked[0usize].types.copy_value_type(payload)), sp_node.span)
                         let yes_edge = builder.edge(cont)
                         saved_locals.clear()
                         while builder.locals.len() > mark { saved_locals.push(builder.locals.pop().or_panic()) }
@@ -715,7 +715,7 @@ fn lower_tuple_match_values(mut builder: Builder, read source: SourceFile, read 
                             let fidx = (pp - first0) as usize
                             let cid = parsed.children[pp as usize]
                             if let present(cf) = expressions.expression(cid), let present(Binding.Local(s)) = cf.binding {
-                                let cty = if let present(t) = value_type(cf) { t } else if fidx < vt0.len() { vt0[fidx] } else { throw LoweringError.Inconsistent(sp_node.span) }
+                                let cty = if let present(t) = value_type(checked[0usize].types, cf) { t } else if fidx < vt0.len() { vt0[fidx] } else { throw LoweringError.Inconsistent(sp_node.span) }
                                 or_slots.push(s)
                                 or_types.push(cty)
                             }
@@ -908,7 +908,7 @@ fn lower_tuple_match_values(mut builder: Builder, read source: SourceFile, read 
     }
 }
 
-pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts,
+pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts,
     read signature: frontend.Function, id: NodeId, read checked: List<CheckedModule>): Unit throws LoweringError {
     let item = parsed.nodes[id.index as usize]
     let span = item.span
@@ -921,7 +921,7 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
         for _ in 0usize..arity { comps.push(try builder.pop_value(span)) }
         comps.reverse()
         let base_vals = builder.values.len()
-        let joined = if let present(result) = value_type(fact) {
+        let joined = if let present(result) = value_type(checked[0usize].types, fact) {
             present(builder.continuation(present(result), span, owns_value(checked, result)))
         } else { none }
         for v in comps.as_slice() { builder.values.push(v) }
@@ -932,7 +932,7 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
     let evaluated = if let present(Binding.ReadOptionalCell(storage, payload)) = subject.binding {
         present(try optional_cell_pointer(mut builder, storage, payload, span))
     } else if readonly.is_none() { present(try builder.pop_value(span)) } else { none }
-    let joined = if let present(result) = value_type(fact) {
+    let joined = if let present(result) = value_type(checked[0usize].types, fact) {
         present(builder.continuation(present(result), span, owns_value(checked, result)))
     } else { none }
     var temporary: usize? = none
@@ -959,12 +959,12 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
         return try lower_tuple_match(mut builder, source, parsed, expressions, checked, item, input, tuple_id, joined)
     }
     let is_scalar_or_seq = if let present(input) = input {
-        match input.value_type {
-            DataType.Scalar(_) | DataType.Array(_) | DataType.Place(Pointee.Array(_), _) => true,
+        if let present((_, _)) = checked[0usize].types.array_place(input.value_type) { true } else { match input.value_type {
+            DataType.Scalar(_) | DataType.Array(_) => true,
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.MutableBytes(_) => true,
             DataType.TrackedSlice(_, _) => true,
-            _ => false
-        }
+            _ => false,
+        } }
     } else { false }
     if is_scalar_or_seq, let present(raw_input) = input {
         let subj = if let DataType.Array(_) = raw_input.value_type {
@@ -1190,7 +1190,7 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
             continue
         }
         let input = try builder.pop_value(arm.span)
-        if let DataType.Place(Pointee.Enumeration(_), PointerAccess.Read) = input.value_type {
+        if let present(_) = checked[0usize].types.read_enumeration_place(input.value_type) {
             let alternatives = parsed.nodes[pattern.index as usize]
             let or_pattern = alternatives.kind.is(NodeKind.PatternOr)
             let last_rd = position + 1u32 == item.children.end
@@ -1340,7 +1340,7 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
                 if (guard_id.is_present() || has_nested_arm) && !last && !any_owned_field {
                     builder.emit_value(Operation.BorrowOwned(source_root, false), input.value_type, arm.span)
                     let bv = try builder.pop_value(arm.span)
-                    let rd_ty = DataType.Place(Pointee.Enumeration(owner), PointerAccess.Read)
+                    let rd_ty = checked[0usize].types.place(Pointee.Enumeration(owner), PointerAccess.Read)
                     builder.emit_value(Operation.Ext(ExtOp.make(3u8, rd_ty, bv.slot)), rd_ty, arm.span)
                     let rd_v = try builder.pop_value(arm.span)
                     builder.values.push(input)
@@ -1358,7 +1358,7 @@ pub parent fn lower_match(mut builder: Builder, read source: SourceFile, read pa
                         let fidx = (position - first) as usize
                         let id = parsed.children[position as usize]
                         let ty = if fidx < vtypes.len() { vtypes[fidx] }
-                            else if let present(field) = expressions.expression(id), let present(t) = value_type(field) { t }
+                            else if let present(field) = expressions.expression(id), let present(t) = value_type(checked[0usize].types, field) { t }
                             else { throw LoweringError.Inconsistent(arm.span) }
                         if owns_value(checked, ty) {
                             owned_fields.push(builder.new_root(ty).root)

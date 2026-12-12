@@ -835,10 +835,10 @@ extend Table {
         present(self.instances[instance_index].associated_type(*slot))
     }
 
-    pub fn instance_associated_read(interface_index: usize, instance: usize, read spelling: List<u8>): DataType? {
+    pub fn instance_associated_read(read store: mettle_types.TypeStore, interface_index: usize, instance: usize, read spelling: List<u8>): DataType? {
         let present(slot) = self.declarations[interface_index].associated.get(spelling) else { return none }
         if let present(AssociatedValue.ReadProduct(id)) = self.instances[instance].types[*slot] {
-            present(DataType.Place(Pointee.Product(id), PointerAccess.Read))
+            present(store.place(Pointee.Product(id), PointerAccess.Read))
         } else { none }
     }
 
@@ -1059,7 +1059,7 @@ extend Table {
             else { try scalar_type(bytes, annotation) })
     }
 
-    pub mut fn implement(read bytes: [u8], read parsed: Parsed, read implementation: Implementation, owner: usize,
+    pub mut fn implement(read store: mettle_types.TypeStore, read bytes: [u8], read parsed: Parsed, read implementation: Implementation, owner: usize,
         read implementation_types: Map<u32, DataType>, receiver_type: DataType?,
         mut functions: List<Function>, mut scopes: List<Map<List<u8>, usize>>): Unit throws CheckError {
         let definition = read self.declarations[implementation.definition.index]
@@ -1134,7 +1134,7 @@ extend Table {
                             throw CheckError(CheckPhase.Type, member.span, "method signature does not match the interface")
                         }
                         true
-                    } else { actual.as_read_place().is_present() && (if let DataType.Scalar(_) = actual { false } else { true }) }
+                    } else { store.as_read_place(actual).is_present() && (if let DataType.Scalar(_) = actual { false } else { true }) }
                 } else {
                     if parameter.operation.is_present() {
                         throw CheckError(CheckPhase.Type, member.span, "method signature does not match the interface")
@@ -1145,7 +1145,7 @@ extend Table {
                     throw CheckError(CheckPhase.Type, member.span, "method signature does not match the interface")
                 }
                 if borrowed {
-                    let place = if let present(place) = actual.as_read_place() { place }
+                    let place = if let present(place) = store.as_read_place(actual) { place }
                         else if let DataType.Enumeration(_) | DataType.Scalar(Scalar.Never) = actual { actual }
                         else { throw unsupported(parameter.span) }
                     parameters.push(place)
@@ -1482,9 +1482,9 @@ extend Table {
         self.instances[instance].types[slot] = present(AssociatedValue.BorrowedText)
     }
 
-    pub fn associated_value_type(instance: usize, slot: usize): DataType {
+    pub fn associated_value_type(read store: mettle_types.TypeStore, instance: usize, slot: usize): DataType {
         if let present(AssociatedValue.ReadProduct(id)) = self.instances[instance].types[slot] {
-            DataType.Place(Pointee.Product(id), PointerAccess.Read)
+            store.place(Pointee.Product(id), PointerAccess.Read)
         } else if let present(AssociatedValue.BorrowedText) = self.instances[instance].types[slot] {
             DataType.Text(SliceBacking.Anonymous)
         } else { witness_value(self.associated_type(instance, slot)) }

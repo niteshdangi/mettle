@@ -34,7 +34,7 @@ pub parent type AsyncState {
 fn coro_optional_type(read checked: List<CheckedModule>, ty: DataType): DataType? {
     if !owns_value(checked, ty) { return present(ty) }
     if let DataType.Optional(_) = ty { return present(ty) }
-    if let present(cp) = ty.copy_payload() { return present(DataType.Optional(cp)) }
+    if let present(cp) = checked[0usize].types.copy_payload(ty) { return present(DataType.Optional(cp)) }
     if let DataType.RegionProduct(p, _) = ty { return present(DataType.Optional(CopyPayload.Product(p))) }
     none
 }
@@ -49,7 +49,7 @@ fn append_coro_field_types(read parsed: Parsed, read expressions: BodyFacts, rea
                 let right = parsed.children[(pnode.children.begin + 1u32) as usize]
                 if child_id.index == right.index,
                     let present(lf) = expressions.expression(left),
-                    let present(lt) = value_type(lf) {
+                    let present(lt) = value_type(checked[0usize].types, lf) {
                     stack.push(lt)
                 }
             }
@@ -58,7 +58,7 @@ fn append_coro_field_types(read parsed: Parsed, read expressions: BodyFacts, rea
             for ci in pnode.children.begin..pnode.children.end {
                 let ch = parsed.children[ci as usize]
                 if ch.index == child_id.index { break }
-                if let present(cf) = expressions.expression(ch), let present(ct) = value_type(cf) {
+                if let present(cf) = expressions.expression(ch), let present(ct) = value_type(checked[0usize].types, cf) {
                     stack.push(ct)
                 }
             }
@@ -67,7 +67,7 @@ fn append_coro_field_types(read parsed: Parsed, read expressions: BodyFacts, rea
             for ci in pnode.children.begin..pnode.children.end {
                 let ch = parsed.children[ci as usize]
                 if ch.index == child_id.index { break }
-                if let present(cf) = expressions.expression(ch), let present(ct) = value_type(cf) {
+                if let present(cf) = expressions.expression(ch), let present(ct) = value_type(checked[0usize].types, cf) {
                     stack.push(ct)
                 }
             }
@@ -78,7 +78,7 @@ fn append_coro_field_types(read parsed: Parsed, read expressions: BodyFacts, rea
                 let idx = parsed.children[(pnode.children.begin + 1u32) as usize]
                 if child_id.index == idx.index,
                     let present(bf) = expressions.expression(base),
-                    let present(bt) = value_type(bf) {
+                    let present(bt) = value_type(checked[0usize].types, bf) {
                     stack.push(bt)
                 }
             }
@@ -109,7 +109,7 @@ fn append_coro_field_types(read parsed: Parsed, read expressions: BodyFacts, rea
                                 let actual_arg = if parsed.nodes[ch.index as usize].kind.is(NodeKind.NamedArgument) {
                                     parsed.children[(parsed.nodes[ch.index as usize].children.begin + 1u32) as usize]
                                 } else { ch }
-                                if let present(af) = expressions.expression(actual_arg), let present(at) = value_type(af) {
+                                if let present(af) = expressions.expression(actual_arg), let present(at) = value_type(checked[0usize].types, af) {
                                     stack.push(at)
                                 }
                             }
@@ -118,7 +118,7 @@ fn append_coro_field_types(read parsed: Parsed, read expressions: BodyFacts, rea
                     present(Binding.IntegerMethod(_)) => {
                         if child_id.index == args_id.index {
                             let recv_id = parsed.children[callee.children.begin as usize]
-                            if let present(rf) = expressions.expression(recv_id), let present(rt) = value_type(rf) {
+                            if let present(rf) = expressions.expression(recv_id), let present(rt) = value_type(checked[0usize].types, rf) {
                                 stack.push(rt)
                             }
                         }
@@ -126,7 +126,7 @@ fn append_coro_field_types(read parsed: Parsed, read expressions: BodyFacts, rea
                     present(Binding.PointerAdd) => {
                         if child_id.index == args_id.index {
                             let recv_id = parsed.children[callee.children.begin as usize]
-                            if let present(rf) = expressions.expression(recv_id), let present(rt) = value_type(rf) {
+                            if let present(rf) = expressions.expression(recv_id), let present(rt) = value_type(checked[0usize].types, rf) {
                                 stack.push(rt)
                             }
                         }
@@ -142,7 +142,7 @@ fn append_coro_field_types(read parsed: Parsed, read expressions: BodyFacts, rea
                 let range_n = parsed.nodes[range_id.index as usize]
                 if range_n.kind.is(NodeKind.Range) {
                     let lo_id = parsed.children[range_n.children.begin as usize]
-                    if let present(lf) = expressions.expression(lo_id), let present(lt) = value_type(lf) {
+                    if let present(lf) = expressions.expression(lo_id), let present(lt) = value_type(checked[0usize].types, lf) {
                         let lt2 = lt
                         stack.push(lt)
                         stack.push(lt2)
@@ -155,12 +155,12 @@ fn append_coro_field_types(read parsed: Parsed, read expressions: BodyFacts, rea
                     if let present(sf) = expressions.expression(seq_id),
                         let present(Binding.ByteWindows(base_id, _)) = sf.binding,
                         let present(bf) = expressions.expression(base_id),
-                        let present(bt) = value_type(bf) {
+                        let present(bt) = value_type(checked[0usize].types, bf) {
                         stack.push(DataType.Scalar(Scalar.Usize))
                         stack.push(DataType.Scalar(Scalar.Usize))
                         stack.push(bt)
                         stack.push(DataType.Scalar(Scalar.Usize))
-                    } else if let present(sf) = expressions.expression(range_id), let present(st) = value_type(sf) {
+                    } else if let present(sf) = expressions.expression(range_id), let present(st) = value_type(checked[0usize].types, sf) {
                         stack.push(DataType.Scalar(Scalar.Usize))
                         stack.push(DataType.Scalar(Scalar.Usize))
                         stack.push(st)
@@ -216,12 +216,12 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
                     let item = parsed.nodes[id.index as usize]
                     let ty_opt = if item.kind.is(NodeKind.Binding) {
                         let pat_id = parsed.children[item.children.begin as usize]
-                        let pat_ty = if let present(pat_fact) = expressions.expression(pat_id) { value_type(pat_fact) } else { none }
+                        let pat_ty = if let present(pat_fact) = expressions.expression(pat_id) { value_type(checked[0usize].types, pat_fact) } else { none }
                         if pat_ty.is_present() { pat_ty } else {
                             let init_id = parsed.children[(item.children.end - 1u32) as usize]
-                            if let present(init_fact) = expressions.expression(init_id) { value_type(init_fact) } else { none }
+                            if let present(init_fact) = expressions.expression(init_id) { value_type(checked[0usize].types, init_fact) } else { none }
                         }
-                    } else { value_type(fact) }
+                    } else { value_type(checked[0usize].types, fact) }
                     if let present(ty) = ty_opt, !ty.is_scalar(Scalar.Unit),
                         let present(stored) = coro_optional_type(checked, ty) {
                         let field_idx = fields.len()
@@ -234,7 +234,7 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
             present(Binding.IteratorLoop(next, present(slot))) => {
                 if !local_fields.contains_key(slot),
                     let DataType.Optional(payload) = checked[next.module_index].functions[next.index].result {
-                    let ty = payload.value_type()
+                    let ty = checked[0usize].types.copy_value_type(payload)
                     if !ty.is_scalar(Scalar.Unit),
                         let present(stored) = coro_optional_type(checked, ty) {
                         let field_idx = fields.len()
@@ -248,14 +248,14 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
                 let item = parsed.nodes[id.index as usize]
                 if !local_fields.contains_key(slot), item.kind.is(NodeKind.Condition) {
                     let expr_id = parsed.children[(item.children.begin + 1u32) as usize]
-                    let ty_opt: DataType? = if let present(ef) = expressions.expression(expr_id), let present(et) = value_type(ef) {
+                    let ty_opt: DataType? = if let present(ef) = expressions.expression(expr_id), let present(et) = value_type(checked[0usize].types, ef) {
                         match et {
                             DataType.Optional(payload) => {
                                 if parsed.nodes[expr_id.index as usize].kind.is(NodeKind.Field),
                                     let CopyPayload.Product(p) = payload,
                                     !checked[p.module_index].products[p.index].copyable {
-                                    present(DataType.Place(Pointee.Product(p), PointerAccess.Read))
-                                } else { present(payload.value_type()) }
+                                    present(checked[0usize].types.place(Pointee.Product(p), PointerAccess.Read))
+                                } else { present(checked[0usize].types.copy_value_type(payload)) }
                             },
                             DataType.ByteSlicePointer(_) => present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
                             _ => none
@@ -275,8 +275,8 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
                 if !local_fields.contains_key(slot), item.kind.is(NodeKind.Condition) {
                     let expr_id = parsed.children[(item.children.begin + 1u32) as usize]
                     if let present(ef) = expressions.expression(expr_id),
-                        let present(DataType.Outcome(outcome)) = value_type(ef) {
-                        let ty = if alt { outcome.err.value_type() } else { outcome.ok.value_type() }
+                        let present(DataType.Outcome(outcome)) = value_type(checked[0usize].types, ef) {
+                        let ty = if alt { checked[0usize].types.effect_value_type(outcome.err) } else { checked[0usize].types.effect_value_type(outcome.ok) }
                         if !ty.is_scalar(Scalar.Unit),
                             let present(stored) = coro_optional_type(checked, ty) {
                             let field_idx = fields.len()
@@ -294,19 +294,19 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
                     let init_id = parsed.children[(item.children.end - 2u32) as usize]
                     if let present(pf) = expressions.expression(pat_id),
                         let present(inf) = expressions.expression(init_id),
-                        let present(it) = value_type(inf) {
+                        let present(it) = value_type(checked[0usize].types, inf) {
                         let bound: (usize, DataType)? = match pf.binding {
                             present(Binding.OptionalPattern(present(slot))) | present(Binding.TaggedPattern(false, present(slot))) => {
                                 match it {
-                                    DataType.Optional(payload) => present((slot, payload.value_type())),
-                                    DataType.Outcome(outcome) => present((slot, outcome.ok.value_type())),
+                                    DataType.Optional(payload) => present((slot, checked[0usize].types.copy_value_type(payload))),
+                                    DataType.Outcome(outcome) => present((slot, checked[0usize].types.effect_value_type(outcome.ok))),
                                     DataType.ByteSlicePointer(_) => present((slot, DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))),
                                     _ => none
                                 }
                             },
                             present(Binding.TaggedPattern(true, present(slot))) => {
                                 if let DataType.Outcome(outcome) = it {
-                                    present((slot, outcome.err.value_type()))
+                                    present((slot, checked[0usize].types.effect_value_type(outcome.err)))
                                 } else { none }
                             },
                             _ => none
@@ -360,7 +360,7 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
 pub parent fn lower_async_constructor(read plan: CoroutinePlan, coro_id: ProductId, read signature: frontend.Function,
     read checked: List<CheckedModule>, span: Span): Function throws LoweringError {
     var builder = Builder(List<PendingBlock>(), 0usize, List<Value>(), List<LocalValue>(), List<usize?>(),
-        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), Set<usize>(), Map<usize, usize>(), List<usize>(), none, none, DataType.Scalar(Scalar.Unit))
+        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), Set<usize>(), Map<usize, usize>(), List<usize>(), none, none, DataType.Scalar(Scalar.Unit), read checked[0usize].types)
     let _ = builder.add_block(List<DataType>(), span)
     var args = with_capacity<usize>(plan.fields.len())
     builder.emit(Operation.Integer(Scalar.I32, 0u128), Scalar.I32, span)
@@ -395,7 +395,7 @@ pub parent fn lower_async_constructor(read plan: CoroutinePlan, coro_id: Product
         signature.unsafe_call, none, none, none, take builder.owned)
 }
 
-fn trace_borrow_owned(read builder: Builder, slot: usize): (usize, bool)? {
+fn trace_borrow_owned<region r>(read builder: Builder<region r>, slot: usize): (usize, bool)? {
     let block = read builder.blocks[builder.current]
     let pcount = block.parameters.len()
     var cur = slot
@@ -414,7 +414,7 @@ fn trace_borrow_owned(read builder: Builder, slot: usize): (usize, bool)? {
     none
 }
 
-fn save_owned_to_coro(mut builder: Builder, coro_id: ProductId, field: usize, field_ty: DataType,
+fn save_owned_to_coro<region r>(mut builder: Builder<region r>, coro_id: ProductId, field: usize, field_ty: DataType,
     self_slot: usize, root: usize, val_ty: DataType, at: Span): Unit throws LoweringError {
     builder.emit_value(Operation.MoveOwned(root), val_ty, at)
     let moved = try builder.pop_value(at)
@@ -428,9 +428,9 @@ fn save_owned_to_coro(mut builder: Builder, coro_id: ProductId, field: usize, fi
     }
 }
 
-fn restore_owned_from_coro(mut builder: Builder, coro_id: ProductId, field: usize, field_ty: DataType,
+fn restore_owned_from_coro<region r>(mut builder: Builder<region r>, coro_id: ProductId, field: usize, field_ty: DataType,
     root: usize, val_ty: DataType, carry_ty: DataType?, carry_slot: usize, at: Span): usize throws LoweringError {
-    builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), at)
+    builder.emit_value(Operation.Parameter(0usize), builder.types.place(Pointee.Product(coro_id), PointerAccess.Mut), at)
     let self_v = try builder.pop_value(at)
     if field_ty.is(val_ty) {
         builder.emit_value(Operation.LoadField(coro_id, field, self_v.slot), field_ty, at)
@@ -441,7 +441,7 @@ fn restore_owned_from_coro(mut builder: Builder, coro_id: ProductId, field: usiz
         return carry_slot
     }
     if let DataType.Optional(CopyPayload.Product(p)) = field_ty {
-        builder.emit_value(Operation.BorrowOptionalField(coro_id, field, self_v.slot), DataType.Place(Pointee.Product(p), PointerAccess.Mut), at)
+        builder.emit_value(Operation.BorrowOptionalField(coro_id, field, self_v.slot), builder.types.place(Pointee.Product(p), PointerAccess.Mut), at)
         let place = try builder.pop_value(at)
         builder.emit_value(Operation.Ext(ExtOp.make(5u8, DataType.Product(p), place.slot)), DataType.Product(p), at)
         let loaded = try builder.pop_value(at)
@@ -495,7 +495,7 @@ fn restore_owned_from_coro(mut builder: Builder, coro_id: ProductId, field: usiz
     throw LoweringError.Unsupported(at)
 }
 
-fn is_local_live(read builder: Builder, read expressions: BodyFacts, local_id: usize): bool {
+fn is_local_live<region r>(read builder: Builder<region r>, read expressions: BodyFacts, local_id: usize): bool {
     if !expressions.local_is_taken(local_id) { return true }
     var preds = with_capacity<List<usize>>(builder.blocks.len())
     for _ in 0usize..builder.blocks.len() { preds.push(List<usize>()) }
@@ -532,7 +532,7 @@ fn is_local_live(read builder: Builder, read expressions: BodyFacts, local_id: u
     saw_init
 }
 
-pub parent fn init_async_entry(mut builder: Builder, read expressions: BodyFacts, read signature: frontend.Function,
+pub parent fn init_async_entry<region r>(mut builder: Builder<region r>, read expressions: BodyFacts, read signature: frontend.Function,
     take plan: CoroutinePlan, coro_id: ProductId, poll_enum: EnumId, body_error: DataType?,
     take body_params: List<DataType>, body_result: DataType, span: Span): Unit throws LoweringError {
     let start_block = builder.add_block(List<DataType>(), span)
@@ -543,11 +543,11 @@ pub parent fn init_async_entry(mut builder: Builder, read expressions: BodyFacts
         let _ = await_indices.insert(node_idx, k)
         resumes.push(builder.add_block(List<DataType>(), span))
     }
-    builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), span)
+    builder.emit_value(Operation.Parameter(0usize), builder.types.place(Pointee.Product(coro_id), PointerAccess.Mut), span)
     let self_param = try builder.pop_value(span)
     builder.emit_value(Operation.LoadField(coro_id, 0usize, self_param.slot), DataType.Scalar(Scalar.I32), span)
     var current_state = (try builder.pop_value(span)).slot
-    builder.emit_value(Operation.ProjectStorage(coro_id, 0usize, self_param.slot), DataType.Place(Pointee.Scalar(Scalar.I32), PointerAccess.Mut), span)
+    builder.emit_value(Operation.ProjectStorage(coro_id, 0usize, self_param.slot), builder.types.place(Pointee.Scalar(Scalar.I32), PointerAccess.Mut), span)
     let state_ptr = try builder.pop_value(span)
     builder.emit(Operation.Integer(Scalar.I32, 0xffffffffu128), Scalar.I32, span)
     let running = try builder.pop_value(span)
@@ -580,7 +580,7 @@ pub parent fn init_async_entry(mut builder: Builder, read expressions: BodyFacts
             let _ = try restore_owned_from_coro(mut builder, coro_id, 1usize + p, fty, r, ty, none, 0usize, span)
             try builder.bind(expressions, signature.local_count + p, root_val, span, false)
         } else {
-            builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), span)
+            builder.emit_value(Operation.Parameter(0usize), builder.types.place(Pointee.Product(coro_id), PointerAccess.Mut), span)
             let start_self = try builder.pop_value(span)
             builder.emit_value(Operation.LoadField(coro_id, 1usize + p, start_self.slot), ty, span)
             let val = try builder.pop_value(span)
@@ -591,7 +591,7 @@ pub parent fn init_async_entry(mut builder: Builder, read expressions: BodyFacts
         body_params.len(), signature.local_count, take plan, take await_indices, take resumes))
 }
 
-pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expressions: BodyFacts,
+pub parent fn lower_await<region r>(mut builder: Builder<region r>, read parsed: Parsed, read expressions: BodyFacts,
     read checked: List<CheckedModule>, id: NodeId): Unit throws LoweringError {
     let at = parsed.nodes[id.index as usize].span
     let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
@@ -624,7 +624,7 @@ pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expres
         var pending_vals = List<Value>()
         for pv in builder.values.as_slice() { pending_vals.push(pv) }
         builder.values.clear()
-        builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), at)
+        builder.emit_value(Operation.Parameter(0usize), checked[0usize].types.place(Pointee.Product(coro_id), PointerAccess.Mut), at)
         let stack_self = try builder.pop_value(at)
         var sp_cursor = 0usize
         for pv in pending_vals.as_slice() {
@@ -632,12 +632,12 @@ pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expres
                 saved_stack.push((0usize, pv.value_type, none, none))
                 continue
             }
-            if pv.root.is_none(), let present(st) = pv.value_type.stored_type(), owns_value(checked, st),
+            if pv.root.is_none(), let present(st) = checked[0usize].types.stored_type(pv.value_type), owns_value(checked, st),
                 let present((broot, bwrite)) = trace_borrow_owned(builder, pv.slot) {
                 saved_stack.push((0usize, pv.value_type, none, present((broot, bwrite))))
                 continue
             }
-            let target_stored = if let present(st) = pv.value_type.stored_type() {
+            let target_stored = if let present(st) = checked[0usize].types.stored_type(pv.value_type) {
                 st
             } else { pv.value_type }
             var matched_field: usize? = none
@@ -658,7 +658,7 @@ pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expres
                 saved_stack.push((field, pv.value_type, present(sv_root), none))
             } else {
                 let stored_val = if field_ty.is(pv.value_type) { pv } else { try builder.load(pv, at) }
-                if let present(place_ty) = stored_val.value_type.as_place() {
+                if let present(place_ty) = checked[0usize].types.as_place(stored_val.value_type) {
                     builder.emit_value(Operation.ProjectStorage(coro_id, field, stack_self.slot), place_ty, at)
                     let dst = try builder.pop_value(at)
                     try builder.store(dst, stored_val, at)
@@ -672,7 +672,7 @@ pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expres
         }
     }
     let inner_raw = try builder.take_value(inner_val, at)
-    builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), at)
+    builder.emit_value(Operation.Parameter(0usize), checked[0usize].types.place(Pointee.Product(coro_id), PointerAccess.Mut), at)
     let self_param = try builder.pop_value(at)
     builder.blocks[builder.current].instructions.push(Instruction(
         Operation.StoreOptionalField(coro_id, await_field, self_param.slot, present(inner_raw.slot)), at))
@@ -696,7 +696,7 @@ pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expres
         let stored_val = if field_ty.is(local_val.value_type) { local_val }
             else { try builder.load(local_val, at) }
         if stored_val.value_type.is_scalar(Scalar.Unit) { continue }
-        if let present(place_ty) = stored_val.value_type.as_place() {
+        if let present(place_ty) = checked[0usize].types.as_place(stored_val.value_type) {
             builder.emit_value(Operation.ProjectStorage(coro_id, field, self_param.slot), place_ty, at)
             let dst = try builder.pop_value(at)
             try builder.store(dst, stored_val, at)
@@ -709,10 +709,10 @@ pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expres
     builder.close(Terminator.Jump(Edge(resume_block, List<usize>())))
     builder.current = resume_block
     builder.values.clear()
-    builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), at)
+    builder.emit_value(Operation.Parameter(0usize), checked[0usize].types.place(Pointee.Product(coro_id), PointerAccess.Mut), at)
     let resume_self = try builder.pop_value(at)
     builder.emit_value(Operation.BorrowOptionalField(coro_id, await_field, resume_self.slot),
-        DataType.Place(Pointee.Product(child_fut), PointerAccess.Mut), at)
+        checked[0usize].types.place(Pointee.Product(child_fut), PointerAccess.Mut), at)
     let inner_ptr = try builder.pop_value(at)
     let poll_ty = DataType.Enumeration(child_poll_enum)
     builder.emit_value(Operation.Call(FunctionId(child_poll.module_index, child_poll.index),
@@ -737,9 +737,9 @@ pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expres
         builder.current = pending_block
     }
     builder.values.clear()
-    builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), at)
+    builder.emit_value(Operation.Parameter(0usize), checked[0usize].types.place(Pointee.Product(coro_id), PointerAccess.Mut), at)
     let pend_self = try builder.pop_value(at)
-    builder.emit_value(Operation.ProjectStorage(coro_id, 0usize, pend_self.slot), DataType.Place(Pointee.Scalar(Scalar.I32), PointerAccess.Mut), at)
+    builder.emit_value(Operation.ProjectStorage(coro_id, 0usize, pend_self.slot), checked[0usize].types.place(Pointee.Scalar(Scalar.I32), PointerAccess.Mut), at)
     let pend_state_ptr = try builder.pop_value(at)
     builder.emit(Operation.Integer(Scalar.I32, (await_k + 1usize) as u128), Scalar.I32, at)
     let next_state = try builder.pop_value(at)
@@ -752,7 +752,7 @@ pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expres
     builder.values.clear()
     var ready_slot = 0usize
     let carry_ty = if out_owned { none } else { present(output_ty) }
-    builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), at)
+    builder.emit_value(Operation.Parameter(0usize), checked[0usize].types.place(Pointee.Product(coro_id), PointerAccess.Mut), at)
     let drop_self = try builder.pop_value(at)
     builder.blocks[builder.current].instructions.push(Instruction(
         Operation.DropOptionalField(coro_id, await_field, drop_self.slot), at))
@@ -764,7 +764,7 @@ pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expres
             ready_slot = try restore_owned_from_coro(mut builder, coro_id, sfield, plan_fields[sfield], sroot, sty, carry_ty, ready_slot, at)
         }
     }
-    builder.emit_value(Operation.Parameter(0usize), DataType.Place(Pointee.Product(coro_id), PointerAccess.Mut), at)
+    builder.emit_value(Operation.Parameter(0usize), checked[0usize].types.place(Pointee.Product(coro_id), PointerAccess.Mut), at)
     let ready_self = try builder.pop_value(at)
     for pos in 0usize..builder.locals.len() {
         let local_id = builder.locals[pos].id
@@ -781,7 +781,7 @@ pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expres
             if field_ty.is_scalar(Scalar.Unit) { continue }
             builder.emit_value(Operation.LoadField(coro_id, field, ready_self.slot), field_ty, at)
             builder.locals[pos].value = try builder.pop_value(at)
-        } else if let present(inner_ty) = local_val.value_type.stored_type() {
+        } else if let present(inner_ty) = checked[0usize].types.stored_type(local_val.value_type) {
             if inner_ty.is_scalar(Scalar.Unit) { continue }
             builder.emit_value(Operation.LoadField(coro_id, field, ready_self.slot), inner_ty, at)
             let loaded = try builder.pop_value(at)
@@ -804,7 +804,7 @@ pub parent fn lower_await(mut builder: Builder, read parsed: Parsed, read expres
             let fty = plan_fields[sfield]
             if fty.is(sty) {
                 builder.emit_value(Operation.LoadField(coro_id, sfield, ready_self.slot), fty, at)
-            } else if let present(inner_ty) = sty.stored_type() {
+            } else if let present(inner_ty) = checked[0usize].types.stored_type(sty) {
                 builder.emit_value(Operation.LoadField(coro_id, sfield, ready_self.slot), inner_ty, at)
                 let loaded = try builder.pop_value(at)
                 try builder.address(loaded, at)

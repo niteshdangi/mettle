@@ -206,7 +206,7 @@ internal fn erased_call<region r>(read context: Context<region r>, mut body: Bod
         let operand = child(parsed, arguments, index as u32)
         completes = (try call_argument(context, mut body, operand, reachable && completes, method.parameters[index])) && completes
     }
-    let result = if completes { present(ValueType.from_result(method.result)) } else { none }
+    let result = if completes { present(ValueType.from_result(context.types.store, method.result)) } else { none }
     body.record(id, Fact(result, present(Binding.ErasedCall(shape, owner, slot)), none))
     result
 }

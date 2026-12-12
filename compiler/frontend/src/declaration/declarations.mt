@@ -420,7 +420,7 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
         Map<usize, Map<List<u8>, TypeIdentity>>(), take foreign_statics, Map<usize, List<u8>>(), Map<u32, TypeId>(), Map<u32, usize>(), List<mettle_types.ErasedShape>(), List<(usize, usize)>())
 }
 
-internal fn resolve_defaults(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+internal fn resolve_defaults(read store: mettle_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read layouts: List<List<super.super.ProductState>>): Unit throws CheckError {
     for owner in 0usize..declarations.len() {
         let parsed = read source_file(sources, owner).syntax
@@ -440,16 +440,15 @@ internal fn resolve_defaults(read sources: List<SourceModule>, mut declarations:
                     let parameter = node(parsed, header.parameters[position])
                     let data_type = function.parameters[position + recv_offset]
                     let required = parameter.children.end - parameter.children.begin != parameter_annotation(parsed, parameter) + 2u32
-                    let supported = match data_type {
+                    let supported = if let present((_, place_access)) = store.product_place(data_type), let PointerAccess.Read = place_access { true } else if let present((_, place_access)) = store.product_place(data_type), let PointerAccess.Mut = place_access { required } else if let present(_) = store.pointer_of(data_type) { required } else if let present((_, place_access)) = store.scalar_place(data_type), let PointerAccess.Read = place_access { required } else if let present((_, place_access)) = store.scalar_place(data_type), let PointerAccess.Mut = place_access { required } else { match data_type {
                         DataType.Text(SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.Text(SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => true,
-                        DataType.Place(Pointee.Product(_), PointerAccess.Read) | DataType.Optional(_) | DataType.Product(_) | DataType.Enumeration(_) => true,
+                        DataType.Optional(_) | DataType.Product(_) | DataType.Enumeration(_) => true,
                         DataType.Scalar(_) => parameter.operation.is_none(),
-                        DataType.Place(Pointee.Product(_), PointerAccess.Mut) | DataType.Pointer(_) | DataType.Place(Pointee.Scalar(_), PointerAccess.Read) => required,
-                        DataType.Place(Pointee.Scalar(_), PointerAccess.Mut) | DataType.Array(_) | DataType.ByteSlicePointer(_) => required,
+                        DataType.Array(_) | DataType.ByteSlicePointer(_) => required,
                         DataType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous) | DataType.ReadByteProduct(_) => required,
                         DataType.TrackedSlice(_, SliceBacking.Parameter(_)) => required,
-                        _ => required
-                    }
+                        _ => required,
+                    } }
                     if !supported { throw unsupported(parameter.span) }
                 }
                 var first = true
@@ -468,10 +467,10 @@ internal fn resolve_defaults(read sources: List<SourceModule>, mut declarations:
                             DataType.Product(id) =>
                                 if declarations[id.module_index].products[id.index].copyable { data_type }
                                 else if layouts[id.module_index][id.index].layout.is_none() { DataType.ReadByteProduct(id) }
-                                else { DataType.Place(Pointee.Product(id), PointerAccess.Read) },
+                                else { store.place(Pointee.Product(id), PointerAccess.Read) },
                             DataType.Enumeration(id) =>
                                 if declarations[id.module_index].enumerations[id.index].copyable { data_type }
-                                else { DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) },
+                                else { store.place(Pointee.Enumeration(id), PointerAccess.Read) },
                             DataType.Optional(mettle_types.CopyPayload.Product(id)) =>
                                 if declarations[id.module_index].products[id.index].copyable { data_type }
                                 else { DataType.Optional(mettle_types.CopyPayload.ReadProduct(id)) },
@@ -483,12 +482,11 @@ internal fn resolve_defaults(read sources: List<SourceModule>, mut declarations:
                         earlier.push(take helper_param)
                     }
                     let data_type = function.parameters[position + recv_offset]
-                    let result = match data_type {
+                    let result = if let present((id, place_access)) = store.product_place(data_type), let PointerAccess.Read = place_access { DataType.Product(id) } else { match data_type {
                         DataType.Text(SliceBacking.Anonymous) => DataType.Text(SliceBacking.Static),
                         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
-                        DataType.Place(Pointee.Product(id), PointerAccess.Read) => DataType.Product(id),
-                        _ => data_type
-                    }
+                        _ => data_type,
+                    } }
                     helpers.push((Function(default_node, default_node, result,
                         take earlier, false, 0usize, InlineHint.Default, false, false, none, none, none, none, List<usize>()), index))
                 }

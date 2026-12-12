@@ -314,7 +314,7 @@ fn check_forward_argument(read source: SourceFile, read scope: Declarations, rea
     }
 }
 
-fn check_forwarding_default(read sources: List<SourceModule>, read declarations: List<Declarations>,
+fn check_forwarding_default(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     owner: usize, read contracts: Map<List<u8>, NodeId>, read shape: interfaces.MethodShape,
     read parameters: List<DataType>, result: DataType, error: DataType?): Unit throws CheckError {
@@ -367,7 +367,7 @@ fn check_forwarding_default(read sources: List<SourceModule>, read declarations:
         shape.receiver_mode as u32 != interfaces.Receiver.Mut as u32 {
         throw CheckError(CheckPhase.Ownership, subject.span, "mutable method requires mutable self")
     }
-    let (expected, returned, called_error, result_source) = try typed_interface_signature(sources, declarations, layouts, mounts, libraries,
+    let (expected, returned, called_error, result_source) = try typed_interface_signature(store, sources, declarations, layouts, mounts, libraries,
         owner, none, called)
     if result_source.is_present() { throw unsupported(expression.span) }
     if let present(effect) = called_error {
@@ -393,7 +393,7 @@ fn check_forwarding_default(read sources: List<SourceModule>, read declarations:
     }
 }
 
-internal fn check_safe_typed_contracts(read sources: List<SourceModule>, read declarations: List<Declarations>,
+internal fn check_safe_typed_contracts(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>): Unit throws CheckError {
     for owner in 0usize..declarations.len() {
         let package_index = sources[owner].package_index
@@ -416,7 +416,7 @@ internal fn check_safe_typed_contracts(read sources: List<SourceModule>, read de
                 if (try table.family_projection(index, source.bytes.as_slice(), source.syntax,
                     node(source.syntax, shape.result), shape.region_binder)).is_present() {
                     if shape.body.is_present() { throw unsupported(member.span) }
-                    let _ = try family_method_error(sources, declarations, layouts, mounts, libraries, owner, shape)
+                    let _ = try family_method_error(store, sources, declarations, layouts, mounts, libraries, owner, shape)
                     continue
                 }
                 if shape.receiver_mode as u32 == interfaces.Receiver.Take as u32 {
@@ -428,7 +428,7 @@ internal fn check_safe_typed_contracts(read sources: List<SourceModule>, read de
                     }
                     continue
                 }
-                let (parameters, result, error, result_source) = try typed_interface_signature(sources, declarations, layouts, mounts, libraries,
+                let (parameters, result, error, result_source) = try typed_interface_signature(store, sources, declarations, layouts, mounts, libraries,
                     owner, none, shape)
                 if result_source.is_present() {
                     if let present(body) = shape.body {
@@ -447,7 +447,7 @@ internal fn check_safe_typed_contracts(read sources: List<SourceModule>, read de
                     }
                     continue
                 }
-                try check_forwarding_default(sources, declarations, layouts, mounts, libraries, owner, contracts, shape,
+                try check_forwarding_default(store, sources, declarations, layouts, mounts, libraries, owner, contracts, shape,
                     parameters, result, error)
             }
         }
@@ -523,7 +523,7 @@ fn check_abstract_optional_default(read sources: List<SourceModule>, read declar
     if !succeeded || !failed { throw CheckError(CheckPhase.Type, item.span, "non-exhaustive match") }
 }
 
-internal fn check_abstract_interface_defaults(read sources: List<SourceModule>, read declarations: List<Declarations>,
+internal fn check_abstract_interface_defaults(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>): Unit throws CheckError {
     for owner in 0usize..declarations.len() {
@@ -539,7 +539,7 @@ internal fn check_abstract_interface_defaults(read sources: List<SourceModule>, 
                 let annotation = node(parsed, method.shape.result)
                 if annotation.kind.is(NodeKind.TypeName) &&
                     read bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Self" { continue }
-                let result = try signature_type(sources, declarations, layouts, module_mounts, libraries, owner, annotation, true, true)
+                let result = try signature_type(store, sources, declarations, layouts, module_mounts, libraries, owner, annotation, true, true)
                 if !result.is_scalar(Scalar.Bool) && !result.is_scalar(Scalar.Unit) {
                     let DataType.Optional(mettle_types.CopyPayload.Enumeration(_)) = result else { throw unsupported(annotation.span) }
                 }
@@ -563,7 +563,7 @@ internal fn check_abstract_interface_defaults(read sources: List<SourceModule>, 
                     node(parsed, ungroup(parsed, child(parsed, value, 0u32)))
                 } else { value }
                 let returned = node(parsed, try table.abstract_read_call(index, bytes, parsed, method, call))
-                let ty = try signature_type(sources, declarations, layouts, module_mounts, libraries, owner, returned, true, true)
+                let ty = try signature_type(store, sources, declarations, layouts, module_mounts, libraries, owner, returned, true, true)
                 if matching, let DataType.Optional(mettle_types.CopyPayload.Enumeration(enumeration)) = ty {
                     try check_abstract_optional_default(sources, declarations, owner, enumeration, value)
                 } else if matching || !ty.is_scalar(Scalar.Bool) {

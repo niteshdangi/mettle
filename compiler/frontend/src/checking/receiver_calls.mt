@@ -153,7 +153,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                     }
                     let res = if vv.is_present() {
                         if let present(t) = target_opt {
-                            present(ValueType.from_result(context.declarations[t.module_index].functions[t.index].result))
+                            present(ValueType.from_result(context.types.store, context.declarations[t.module_index].functions[t.index].result))
                         } else if val_expected.is_present() { val_expected } else { vv }
                     } else { none }
                     let bind = if let present(t) = target_opt { present(Binding.Function(t)) } else { none }
@@ -216,7 +216,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
         var completes = true
         for index in 0usize..fields.len() {
             let argument = child(parsed, arguments, index as u32)
-            let expected = ValueType.from_data(fields[index])
+            let expected = ValueType.from_data(context.types.store, fields[index])
             let actual = if value_is_owned(context, present(expected)) {
                 try consuming_operand(context, mut body, argument, reachable && completes, present(expected))
             } else {
@@ -303,16 +303,15 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                     throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
                 }
                 let targ = try super.super.generic_type_argument(parsed, child(parsed, gargs, 0u32))
-                let dt_res = capture super.super.types.nominal_types.signature_type(context.sources, context.declarations, context.layouts,
+                let dt_res = capture super.super.types.nominal_types.signature_type(context.types.store, context.sources, context.declarations, context.layouts,
                     context.mounts, context.libraries, context.owner.module_index, targ, true, true, false, false)
                 let success(dt) = dt_res else {
                     throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
                 }
-                let valid = match dt {
+                let valid = if let present(_) = context.types.store.pointer_of(dt) { true } else { match dt {
                     DataType.Scalar(sc) => !sc.is(Scalar.F32) && !sc.is(Scalar.Bool) && !sc.is(Scalar.Char) &&
                         !sc.is(Scalar.Unit) && !sc.is(Scalar.Never) &&
                         (sc.integer_width() == 0u32 || sc.integer_width() >= 32u32),
-                    DataType.Pointer(_) => true,
                     DataType.Product(p) => context.declarations[p.module_index].products[p.index].c_layout,
                     DataType.Store(tid) => {
                         if let present(sc) = store_scalar(tid) {
@@ -324,12 +323,12 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                             context.declarations[p.module_index].products[p.index].c_layout
                         } else { false }
                     },
-                    _ => false
-                }
+                    _ => false,
+                } }
                 if !valid {
                     throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
                 }
-                let res = present(ValueType.from_data(dt))
+                let res = present(ValueType.from_data(context.types.store, dt))
                 body.record(id, Fact(res, present(Binding.Ext(51u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
                 return ReceiverCall.Checked(res)
             }
@@ -466,7 +465,7 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
             let span = node(parsed, operand).span
             let expected = if exchange && index < 2u32 { ValueType.Pointer(pointer) } else { ValueType.AtomicOrdering }
             let actual = try expression(context, mut body, operand, reachable && completes, false, false, present(expected))
-            try require_type(mut body, actual, expected, span)
+            try require_type(context.types.store, mut body, actual, expected, span)
             if (!exchange || index == 3u32), let present(fact) = checked_fact(body, ungroup(parsed, operand)),
                 let present(Binding.AtomicOrder(mettle_types.AtomicOrdering.Release | mettle_types.AtomicOrdering.AcqRel)) = fact.binding {
                 let message = if exchange { "invalid failure ordering for compare-exchange" } else { "invalid ordering for atomic load" }
@@ -495,7 +494,7 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
             }
             let order_id = child(parsed, arguments, 0u32)
             let order_val = try expression(context, mut body, order_id, reachable, false, false, present(ValueType.AtomicOrdering))
-            try require_type(mut body, order_val, ValueType.AtomicOrdering, node(parsed, order_id).span)
+            try require_type(context.types.store, mut body, order_val, ValueType.AtomicOrdering, node(parsed, order_id).span)
             if let present(of) = checked_fact(body, ungroup(parsed, order_id)),
                 let present(Binding.AtomicOrder(mettle_types.AtomicOrdering.Release | mettle_types.AtomicOrdering.AcqRel)) = of.binding {
                 throw CheckError(CheckPhase.Type, node(parsed, order_id).span, "invalid ordering for atomic load")
@@ -538,7 +537,7 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                 let arg_span = node(parsed, arg_id).span
                 let expected = if index < 2u32 { ValueType.Concrete(sc) } else { ValueType.AtomicOrdering }
                 let actual = try expression(context, mut body, arg_id, reachable && completes, false, false, present(expected))
-                try require_type(mut body, actual, expected, arg_span)
+                try require_type(context.types.store, mut body, actual, expected, arg_span)
                 if index == 3u32, let present(of) = checked_fact(body, ungroup(parsed, arg_id)),
                     let present(Binding.AtomicOrder(mettle_types.AtomicOrdering.Release | mettle_types.AtomicOrdering.AcqRel)) = of.binding {
                     throw CheckError(CheckPhase.Type, arg_span, "invalid failure ordering for compare-exchange")
@@ -569,7 +568,7 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                 return present(ReceiverCall.Checked(result))
             }
             if spelling == b"or_panic" {
-                let result = present(ValueType.from_data(payload.value_type()))
+                let result = present(ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload)))
                 body.record(id, Fact(result, present(Binding.OptionalUnwrap(receiver_id)), none))
                 return present(ReceiverCall.Checked(result))
             }
@@ -643,7 +642,7 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
             }
         }
         if spelling == b"or" && arguments.children.end - arguments.children.begin == 1u32 {
-            let expected_val = ValueType.from_data(payload.value_type())
+            let expected_val = ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload))
             let default_id = child(parsed, arguments, 0u32)
             let arg = try expression(context, mut body, default_id, reachable, false, false, present(expected_val))
             try require_value_type(context, mut body, arg, expected_val, node(parsed, default_id).span)
@@ -759,7 +758,7 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
     if let present(ValueType.Outcome(outcome)) = input,
         arguments.children.begin == arguments.children.end {
         if spelling == b"or_panic" {
-            let result = present(ValueType.from_data(outcome.ok.value_type()))
+            let result = present(ValueType.from_data(context.types.store, context.types.store.effect_value_type(outcome.ok)))
             body.record(id, Fact(result, present(Binding.OutcomeUnwrap(receiver_id)), none))
             return present(ReceiverCall.Checked(result))
         }
@@ -890,7 +889,7 @@ fn check_resize_with_call<region r>(read context: Context<region r>, mut body: B
         throw unsupported(callee_span)
     }
     let push_fn = FunctionId(push_decl.module_index, push_idx)
-    let elem_vt = ValueType.from_data(elem_pt.value_type())
+    let elem_vt = ValueType.from_data(context.types.store, elem_pt.value_type())
     let closure_body = child(parsed, closure, 2u32)
     let res_v = try expression(context, mut body, closure_body, reachable, false, false, present(elem_vt))
     try require_value_type(context, mut body, res_v, elem_vt, node(parsed, closure_body).span)
@@ -918,7 +917,7 @@ fn check_partition_call<region r>(read context: Context<region r>, mut body: Bod
     let identifier = try name(bytes, parsed, node(parsed, parameter))
     body.bind_local(take identifier, super.super.Local(present(value), Binding.Local(slot), false))
     let result = try expression(context, mut body, predicate, reachable, false, false, present(ValueType.Concrete(Scalar.Bool)))
-    try require_type(mut body, result, ValueType.Concrete(Scalar.Bool), node(parsed, predicate).span)
+    try require_type(context.types.store, mut body, result, ValueType.Concrete(Scalar.Bool), node(parsed, predicate).span)
     body.restore_scope(mark)
     let res = present(ValueType.Concrete(Scalar.Usize))
     body.record(id, Fact(res, present(Binding.PartitionPoint(predicate, slot, list)), none))
@@ -1023,7 +1022,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         } else {
             let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
         }
-        let res = present(ValueType.from_data(SliceBacking.Anonymous.view(element)))
+        let res = present(ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(element)))
         body.record(id, Fact(res, present(Binding.Ext(39u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
         return ReceiverCall.Checked(res)
     }
@@ -1445,7 +1444,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         throw unsupported(callee.span)
     }
     let function = read context.declarations[target.module_index].functions[target.index]
-    if returned_view && (function.result_source.is_present() || function.result.is_receiver_borrow() ||
+    if returned_view && (function.result_source.is_present() || context.types.store.is_receiver_borrow(function.result) ||
         function.result.region_parameter().is_present() || function.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))) {
         throw unsupported(callee.span)
     }
@@ -1478,7 +1477,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             value_receiver = true
         }
     } else {
-        let reads = input_type.is_receiver_borrow()
+        let reads = context.types.store.is_receiver_borrow(input_type)
         if !reads, let present(LoanMode.Shared) = explicit {
             throw CheckError(CheckPhase.Ownership, receiver_node.span, "mutable place required for mutable borrow or receiver")
         }
@@ -1540,7 +1539,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             } else { false })) {
         let mid_id = child(parsed, arguments, 0u32)
         let mid_v = try expression(context, mut body, mid_id, reachable, false, false, present(ValueType.Concrete(Scalar.Usize)))
-        try require_type(mut body, mid_v, ValueType.Concrete(Scalar.Usize), node(parsed, mid_id).span)
+        try require_type(context.types.store, mut body, mid_v, ValueType.Concrete(Scalar.Usize), node(parsed, mid_id).span)
         let is_mut = spelling == b"split_at_mut"
         let is_arr = match actual {
             ValueType.Array(_) => true,
@@ -1595,7 +1594,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             let present(fi) = context.declarations[path_mod.index].definition_ids[*fd] {
             let target = FunctionId(path_mod.index, fi)
             let sig = read context.declarations[path_mod.index].functions[fi]
-            let result = present(ValueType.from_result(sig.result))
+            let result = present(ValueType.from_result(context.types.store, sig.result))
             body.record(id, Fact(result, present(Binding.ValueReceiverCall(target)), none))
             return ReceiverCall.Checked(result)
         }
@@ -1610,7 +1609,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))
         } else {
             let backing = actual.region_operand().or_panic().text_backing().or_panic()
-            present(ValueType.from_data(backing.view(SliceElement.Byte)))
+            present(ValueType.from_data(context.types.store, backing.view(SliceElement.Byte)))
         }
         body.record(id, Fact(result, present(Binding.TextBytes(receiver_id)), none))
         return ReceiverCall.Checked(result)
@@ -1885,7 +1884,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                         try require_value_type(context, mut body, av, ValueType.Concrete(Scalar.U8), arg_span)
                     }
                 } else if let present((se, _)) = actual.slice() {
-                    let elem_vt = ValueType.from_data(se.value_type())
+                    let elem_vt = ValueType.from_data(context.types.store, se.value_type())
                     let slice_match = if let present((arg_se, _)) = arg_vt.slice() { se.is(arg_se) }
                         else if let ValueType.Array(a) = arg_vt { se.value_type().is_scalar(a.element) }
                         else if let ValueType.Store(atid) = arg_vt,
@@ -1910,7 +1909,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                     let present((elem_tid, _, _)) = store_index_info(context, store_unwrap_view(context, tid).0) {
                     let elem_vt = store_value_type(context, elem_tid)
                     let slice_match = if let present((arg_se, _)) = arg_vt.slice() {
-                        if let success(_) = capture require_value_type(context, mut body, present(ValueType.from_data(arg_se.value_type())), elem_vt, arg_span) { true } else { false }
+                        if let success(_) = capture require_value_type(context, mut body, present(ValueType.from_data(context.types.store, arg_se.value_type())), elem_vt, arg_span) { true } else { false }
                     } else if let ValueType.Array(a) = arg_vt {
                         if let success(_) = capture require_value_type(context, mut body, present(ValueType.Concrete(a.element)), elem_vt, arg_span) { true } else { false }
                     } else if let ValueType.Store(atid) = arg_vt,
@@ -2006,7 +2005,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                     } else if let present(place) = placed.as_view(), place.read_only {
                         throw CheckError(CheckPhase.Ownership, receiver_node.span, "copy_from_slice requires a mutable destination slice")
                     }
-                    ValueType.from_data(se.value_type())
+                    ValueType.from_data(context.types.store, se.value_type())
                 },
                 ValueType.Store(tid) => {
                     let present((elem_tid, _, is_mut)) = store_index_info(context, tid) else {
@@ -2257,7 +2256,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             let is_sub = ptr_sp == b"sub"
             let expected_off = ValueType.Concrete(if is_sub { Scalar.Usize } else { Scalar.Isize })
             let off_val = try expression(context, mut body, off_id, reachable, false, false, present(expected_off))
-            try require_type(mut body, off_val, expected_off, node(parsed, off_id).span)
+            try require_type(context.types.store, mut body, off_val, expected_off, node(parsed, off_id).span)
             let _ = dp_acc
             let res = if off_val.is_present() { input } else { none }
             body.record(id, Fact(res, present(Binding.Ext(4u8, if is_sub { 1u8 } else { 0u8 }, receiver_id, off_id, NodeId(0u32))), none))
@@ -2275,7 +2274,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             let exp_val = try pointer_pointee(ValueType.DoublePointer(dp_acc, inner_pt), true, receiver_node.span)
             let v_id = child(parsed, arguments, 0u32)
             let vv = try expression(context, mut body, v_id, reachable, false, false, present(exp_val), false, false, true)
-            try require_pointer_value_type(mut body, vv, exp_val, node(parsed, v_id).span)
+            try require_pointer_value_type(context.types.store, mut body, vv, exp_val, node(parsed, v_id).span)
             let res = if vv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
             body.record(id, Fact(res, present(Binding.Ext(6u8, 0u8, receiver_id, v_id, NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
@@ -2306,7 +2305,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                 throw CheckError(CheckPhase.Type, receiver_node.span, "invalid primitive operation or operand types")
             }
             let val_id = child(parsed, arguments, 0u32)
-            let expected = ValueType.from_data(pt.pointee.value_type())
+            let expected = ValueType.from_data(context.types.store, pt.pointee.value_type())
             let actual = try expression(context, mut body, val_id, reachable, false, false, present(expected), false, false, true)
             try require_value_type(context, mut body, actual, expected, node(parsed, val_id).span)
             let res = if actual.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
@@ -2318,7 +2317,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             let expected = try pointer_pointee(ValueType.Pointer(pt), true, receiver_node.span)
             let val_id = child(parsed, arguments, 0u32)
             let actual = try expression(context, mut body, val_id, reachable, false, false, present(expected), false, false, true)
-            try require_pointer_value_type(mut body, actual, expected, node(parsed, val_id).span)
+            try require_pointer_value_type(context.types.store, mut body, actual, expected, node(parsed, val_id).span)
             let res = if actual.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
             body.record(id, Fact(res, present(Binding.Ext(6u8, 1u8, receiver_id, val_id, NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
@@ -2336,7 +2335,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                 Pointee.Product(p) => present(if is_mut { ValueType.Product(p) } else { ValueType.ReadProduct(p) }),
                 Pointee.Enumeration(e) => present(ValueType.Enumeration(e)),
                 Pointee.Store(elem_tid) => present(store_value_type(context, elem_tid)),
-                other => present(ValueType.from_data(other.value_type()))
+                other => present(ValueType.from_data(context.types.store, other.value_type()))
             }
             body.record(id, Fact(res, present(Binding.Ext(5u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
@@ -2347,7 +2346,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             }
             let res = present(match pt.pointee {
                 Pointee.Store(elem_tid) => store_value_type(context, elem_tid),
-                other => ValueType.from_data(other.value_type())
+                other => ValueType.from_data(context.types.store, other.value_type())
             })
             body.record(id, Fact(res, present(Binding.Ext(5u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
@@ -2389,7 +2388,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                 Pointee.Product(p) => ValueType.Product(p),
                 Pointee.Enumeration(e) => ValueType.Enumeration(e),
                 Pointee.Store(elem_tid) => store_value_type(context, elem_tid),
-                other => ValueType.from_data(other.value_type())
+                other => ValueType.from_data(context.types.store, other.value_type())
             })
             body.record(id, Fact(res, present(Binding.Ext(5u8, 1u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
@@ -2399,7 +2398,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             let exp_val = try pointer_pointee(ValueType.Pointer(pt), true, receiver_node.span)
             let v_id = child(parsed, arguments, 0u32)
             let vv = try expression(context, mut body, v_id, reachable, false, false, present(exp_val), false, false, true)
-            try require_pointer_value_type(mut body, vv, exp_val, node(parsed, v_id).span)
+            try require_pointer_value_type(context.types.store, mut body, vv, exp_val, node(parsed, v_id).span)
             let res = if vv.is_present() { present(exp_val) } else { none }
             body.record(id, Fact(res, present(Binding.Ext(30u8, 0u8, receiver_id, v_id, NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
@@ -2479,7 +2478,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             throw CheckError(CheckPhase.Type, callee.span, "invalid primitive operation or operand types")
         }
         let targ = try super.super.generic_type_argument(parsed, child(parsed, gargs, 0u32))
-        let dt_res = capture super.super.types.nominal_types.signature_type(context.sources, context.declarations, context.layouts,
+        let dt_res = capture super.super.types.nominal_types.signature_type(context.types.store, context.sources, context.declarations, context.layouts,
             context.mounts, context.libraries, context.owner.module_index, targ, true, true, false, false)
         let success(dt) = dt_res else {
             throw CheckError(CheckPhase.Type, callee.span, "invalid primitive operation or operand types")

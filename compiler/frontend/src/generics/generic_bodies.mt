@@ -396,7 +396,7 @@ fn same_generic_type(lhs: GenericType, rhs: GenericType): bool {
         (GenericType.ReadByteProduct(left), GenericType.ReadByteProduct(right)) => left.is(right),
         (GenericType.Enumeration(left), GenericType.Enumeration(right)) => left.is(right),
         (GenericType.Outcome(a, left), GenericType.Outcome(b, right)) =>
-            a == b && left.value_type().is(right.value_type()),
+            a == b && left.same_value_type(right),
         (GenericType.CapturedOutcome(a, b), GenericType.CapturedOutcome(x, y)) => a.is(x) && b.is(y),
         (GenericType.Outcome(slot, err), GenericType.CapturedOutcome(ok, problem)) =>
             ok.is(GenericPayload.Parameter(slot)) && problem.is(GenericPayload.Concrete(err)),
@@ -405,7 +405,7 @@ fn same_generic_type(lhs: GenericType, rhs: GenericType): bool {
         (GenericType.StaticText, GenericType.StaticText) => true,
         (GenericType.Bytes, GenericType.Bytes) => true,
         (GenericType.ReadSlice(a), GenericType.ReadSlice(b)) => a.is(b),
-        (GenericType.Optional(a), GenericType.Optional(b)) => a.value_type().is(b.value_type()),
+        (GenericType.Optional(a), GenericType.Optional(b)) => a.same_value_type(b),
         (GenericType.OptionalParameter(a), GenericType.OptionalParameter(b)) => a == b,
         (GenericType.FixedArray(a), GenericType.FixedArray(b)) => DataType.Array(a).is(DataType.Array(b)),
         (GenericType.ConstArray(a, x, _), GenericType.ConstArray(b, y, _)) => a.is(b) && x == y,
@@ -548,8 +548,8 @@ fn check_effect_target<region r>(read context: Context<region r>, read signature
     let present(error) = function.error else {
         throw CheckError(CheckPhase.Effects, span, "try/capture requires a typed throwing expression")
     }
-    let present(ok) = function.result.effect_payload() else { throw unsupported(arguments.span) }
-    let present(err) = error.effect_payload() else { throw unsupported(arguments.span) }
+    let present(ok) = context.types.store.effect_payload(function.result) else { throw unsupported(arguments.span) }
+    let present(err) = context.types.store.effect_payload(error) else { throw unsupported(arguments.span) }
     let args = arguments
     if args.children.end - args.children.begin != function.parameters.len() as u32 {
         throw CheckError(CheckPhase.Type, args.span, "function argument count does not match its parameters")
@@ -559,9 +559,9 @@ fn check_effect_target<region r>(read context: Context<region r>, read signature
         let argument = child(parsed, args, position as u32)
         let span = node(parsed, argument).span
         let param_dt = function.parameters[position]
-        let present(parameter) = concrete_generic_type_data(param_dt) else { throw unsupported(span) }
+        let present(parameter) = concrete_generic_type_data(context.types.store, param_dt) else { throw unsupported(span) }
         let scalar = if let GenericType.Scalar(value) = parameter { present(value) } else { none }
-        let consuming = context.owns_value(present(ValueType.from_data(param_dt)))
+        let consuming = context.owns_value(present(ValueType.from_data(context.types.store, param_dt)))
         let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, consuming, scalar)
         if let GenericType.Scalar(Scalar.Never) = actual {
             if position + 1usize != function.parameters.len() { throw unsupported(span) }
@@ -656,19 +656,18 @@ fn check_typed_plain_target<region r>(read context: Context<region r>, read sign
     if function.error.is_present() || arguments.children.end - arguments.children.begin != function.parameters.len() as u32 {
         return none
     }
-    if function.result.is_receiver_borrow() && function.result_source.is_none() { return none }
-    let output = match function.result {
+    if context.types.store.is_receiver_borrow(function.result) && function.result_source.is_none() { return none }
+    let output = if let present((id, place_access)) = context.types.store.product_place(function.result), let PointerAccess.Read = place_access { GenericType.ReadProduct(id) } else { match function.result {
         DataType.Scalar(scalar) => GenericType.Scalar(scalar),
         DataType.Optional(payload) => GenericType.Optional(payload),
         DataType.Enumeration(id) => GenericType.Enumeration(id),
         DataType.Product(id) => GenericType.Product(id),
         DataType.Text(SliceBacking.Static) => GenericType.StaticText,
-        DataType.Place(Pointee.Product(id), PointerAccess.Read) => GenericType.ReadProduct(id),
         DataType.ReadByteProduct(id) => GenericType.ReadByteProduct(id),
-        _ => { return none }
-    }
+        _ => { return none },
+    } }
     for position in 0usize..function.parameters.len() {
-        if !function.format_parameters.contains(position) && concrete_generic_type_data(function.parameters[position]).is_none() {
+        if !function.format_parameters.contains(position) && concrete_generic_type_data(context.types.store, function.parameters[position]).is_none() {
             return none
         }
     }
@@ -684,9 +683,9 @@ fn check_typed_plain_target<region r>(read context: Context<region r>, read sign
             try check_generic_format_argument(context, signature, parameters, mut moved, argument, message)
             continue
         }
-        let present(required) = concrete_generic_type_data(parameter) else { throw unsupported(at) }
+        let present(required) = concrete_generic_type_data(context.types.store, parameter) else { throw unsupported(at) }
         let scalar = if let GenericType.Scalar(value) = required { present(value) } else { none }
-        let consuming = context.owns_value(present(ValueType.from_data(parameter)))
+        let consuming = context.owns_value(present(ValueType.from_data(context.types.store, parameter)))
         let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, consuming, scalar)
         if let GenericType.Scalar(Scalar.Never) = actual { return present(actual) }
         if function.result_source == present(position),
@@ -1030,19 +1029,18 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
         if let DataType.Scalar(scalar) = result { return GenericType.Scalar(scalar) }
         if contract.borrows_receiver() {
             let root = *slot
-            let product = match result {
-                DataType.Place(Pointee.Product(id), PointerAccess.Read) => id,
+            let product = if let present((id, place_access)) = context.types.store.product_place(result), let PointerAccess.Read = place_access { id } else { match result {
                 DataType.ReadByteProduct(id) => id,
-                _ => { throw unsupported(method.span) }
-            }
+                _ => { throw unsupported(method.span) },
+            } }
             let origin = moved.borrow_origin(root)
             return GenericType.BorrowedProduct(product, origin)
         }
         if projecting {
-            match result {
-                DataType.Place(Pointee.Product(product), PointerAccess.Read) | DataType.ReadByteProduct(product) => { return GenericType.ReadProduct(product) },
-                _ => {}
-            }
+            if let present((product, place_access)) = context.types.store.product_place(result), let PointerAccess.Read = place_access { return GenericType.ReadProduct(product) } else { match result {
+                DataType.ReadByteProduct(product) => { return GenericType.ReadProduct(product) },
+                _ => {},
+            } }
         }
         throw unsupported(item.span)
     }
@@ -1157,7 +1155,7 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
                 throw CheckError(CheckPhase.Effects, item.span, "throwing call requires try or capture")
             }
             if function.parameters.len() != 1usize ||
-                !function.parameters[0usize].is(DataType.Place(Pointee.Product(product), PointerAccess.Mut)) {
+                !function.parameters[0usize].is(context.types.store.place(Pointee.Product(product), PointerAccess.Mut)) {
                 throw CheckError(CheckPhase.Type, actual.span, "argument does not match the parameter type")
             }
             let DataType.Scalar(result) = function.result else { throw unsupported(item.span) }
@@ -1692,10 +1690,10 @@ fn check_generic_variant<region r>(read context: Context<region r>, read signatu
         let at = node(parsed, argument).span
         let field = fields[i]
         let described = if let DataType.Product(product) = field { present(GenericType.Product(product)) }
-            else { concrete_generic_type_data(field) }
+            else { concrete_generic_type_data(context.types.store, field) }
         let present(required) = described else { throw unsupported(at) }
         let expected = if let GenericType.Scalar(scalar) = required { present(scalar) } else { none }
-        let consuming = context.owns_value(present(ValueType.from_data(field)))
+        let consuming = context.owns_value(present(ValueType.from_data(context.types.store, field)))
         let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, consuming, expected)
         if let GenericType.Scalar(Scalar.Never) = actual { return actual }
         try require_generic_type(actual, required, at)
@@ -1762,7 +1760,7 @@ fn check_generic_view_method<region r>(read context: Context<region r>, mut move
     let function = read declarations.functions[index]
     try require_call_safety(function.unsafe_call, moved.unsafe_context, member.span)
     if function.parameters.len() != 1usize || function.error.is_present() ||
-        (!function.parameters[0usize].is(DataType.Place(Pointee.Product(owner), PointerAccess.Read)) &&
+        (!function.parameters[0usize].is(context.types.store.place(Pointee.Product(owner), PointerAccess.Read)) &&
             !function.parameters[0usize].is(DataType.ReadByteProduct(owner))) { throw unsupported(member.span) }
     if let DataType.Scalar(scalar) = function.result { return GenericType.Scalar(scalar) }
     let header = read declarations.function_headers[target.index]
@@ -1770,13 +1768,12 @@ fn check_generic_view_method<region r>(read context: Context<region r>, mut move
     let result = node(source.syntax, header.result)
     if (try receiver_borrow_payload(source.bytes.as_slice(), source.syntax, result)).is_none() { throw unsupported(member.span) }
     let origin = if let GenericType.BorrowedProduct(_, origin) = value { origin } else { moved.borrow_origin(root) }
-    match function.result {
-        DataType.Place(Pointee.Product(product), PointerAccess.Read) => GenericType.BorrowedProduct(product, origin),
+    if let present((product, place_access)) = context.types.store.product_place(function.result), let PointerAccess.Read = place_access { GenericType.BorrowedProduct(product, origin) } else { match function.result {
         DataType.ReadByteProduct(product) => GenericType.BorrowedProduct(product, origin),
         DataType.Text(SliceBacking.Anonymous) => GenericType.BorrowedText(origin),
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => GenericType.BorrowedBytes(origin),
-        _ => { throw unsupported(member.span) }
-    }
+        _ => { throw unsupported(member.span) },
+    } }
 }
 
 fn check_concrete_plain_method<region r>(read context: Context<region r>, read signature: GenericSignature,
@@ -1804,11 +1801,11 @@ fn check_concrete_plain_method<region r>(read context: Context<region r>, read s
         return none
     }
     let function = read context.declarations[target.module_index].functions[target.index]
-    if function.parameters.is_empty() || function.result.is_receiver_borrow() || function.result_source.is_present() { return none }
+    if function.parameters.is_empty() || context.types.store.is_receiver_borrow(function.result) || function.result_source.is_present() { return none }
     if let DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.Text(SliceBacking.Anonymous) = function.result { return none }
     if function.error.is_present() { throw CheckError(CheckPhase.Effects, span, "throwing call requires try or capture") }
     let input = function.parameters[0usize]
-    let mutable = input.is(DataType.Place(Pointee.Product(owner), PointerAccess.Mut))
+    let mutable = input.is(context.types.store.place(Pointee.Product(owner), PointerAccess.Mut))
     let exclusive_root = if mutable {
         if !writable {
             throw CheckError(CheckPhase.Ownership, span, "mutable method requires a mutable place")
@@ -1820,15 +1817,15 @@ fn check_concrete_plain_method<region r>(read context: Context<region r>, read s
         try moved.require_exclusive_view(slot, span)
         slot
     } else {
-        if !input.is(DataType.Place(Pointee.Product(owner), PointerAccess.Read)) && !input.is(DataType.ReadByteProduct(owner)) { return none }
+        if !input.is(context.types.store.place(Pointee.Product(owner), PointerAccess.Read)) && !input.is(DataType.ReadByteProduct(owner)) { return none }
         moved.slots.len()
     }
-    let output = if let DataType.Place(Pointee.Product(product), PointerAccess.Mut) = function.result {
+    let output = if let present(product) = context.types.store.mut_product_place(function.result) {
         if !mutable { return none }
         let origin = moved.borrow_origin(exclusive_root)
         GenericType.BorrowedMutProduct(product, origin)
     } else {
-        let present(value) = concrete_generic_type_data(function.result) else { return none }
+        let present(value) = concrete_generic_type_data(context.types.store, function.result) else { return none }
         value
     }
     if arguments.children.end - arguments.children.begin + 1u32 != function.parameters.len() as u32 {
@@ -1840,9 +1837,9 @@ fn check_concrete_plain_method<region r>(read context: Context<region r>, read s
         let argument = child(parsed, arguments, (position - 1usize) as u32)
         let at = node(parsed, argument).span
         let parameter = function.parameters[position]
-        let present(required) = concrete_generic_type_data(parameter) else { throw unsupported(at) }
+        let present(required) = concrete_generic_type_data(context.types.store, parameter) else { throw unsupported(at) }
         let scalar = if let GenericType.Scalar(value) = required { present(value) } else { none }
-        let consuming = context.owns_value(present(ValueType.from_data(parameter)))
+        let consuming = context.owns_value(present(ValueType.from_data(context.types.store, parameter)))
         let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, consuming, scalar)
         if let GenericType.Scalar(Scalar.Never) = actual { return present(actual) }
         if let GenericType.Bytes = required, let GenericType.BorrowedBytes(origin) = actual,
@@ -1873,31 +1870,28 @@ fn generic_optional_method<region r>(read context: Context<region r>, mut moved:
         return present(GenericType.Scalar(Scalar.Bool))
     }
     if method.as_slice() != b"or_panic" { return none }
-    let concrete = payload.value_type()
-    if context.owns_value(present(ValueType.from_data(concrete))), let present(root) = root {
+    let concrete = context.types.store.copy_value_type(payload)
+    if context.owns_value(present(ValueType.from_data(context.types.store, concrete))), let present(root) = root {
         try moved.require_exclusive_view(root, span)
         moved.slots[root] = true
     }
-    concrete_generic_type_data(concrete)
+    concrete_generic_type_data(context.types.store, concrete)
 }
 
-fn concrete_generic_type_data(value: DataType): GenericType? {
-    match value {
+fn concrete_generic_type_data(read store: mettle_types.TypeStore, value: DataType): GenericType? {
+    if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { present(GenericType.MutProduct(id)) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { present(GenericType.ReadProduct(id)) } else if let present((id, place_access)) = store.enumeration_place(value), let PointerAccess.Read = place_access { present(GenericType.Enumeration(id)) } else if let present(pt) = store.pointer_of(value) { present(GenericType.Pointer(pt)) } else { match value {
         DataType.Scalar(scalar) => present(GenericType.Scalar(scalar)),
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => present(GenericType.Bytes),
         DataType.Text(_) => present(GenericType.StaticText),
         DataType.Product(id) => present(GenericType.Product(id)),
-        DataType.Place(Pointee.Product(id), PointerAccess.Mut) => present(GenericType.MutProduct(id)),
-        DataType.Place(Pointee.Product(id), PointerAccess.Read) => present(GenericType.ReadProduct(id)),
         DataType.ReadByteProduct(id) => present(GenericType.ReadByteProduct(id)),
-        DataType.Enumeration(id) | DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) => present(GenericType.Enumeration(id)),
+        DataType.Enumeration(id) => present(GenericType.Enumeration(id)),
         DataType.Optional(payload) => present(GenericType.Optional(payload)),
-        DataType.Pointer(pt) => present(GenericType.Pointer(pt)),
         DataType.ByteSlicePointer(acc) => present(GenericType.ByteSlicePointer(acc)),
         DataType.TrackedSlice(se, _) => present(GenericType.ReadSlice(se)),
         DataType.Store(id) => present(GenericType.Store(id)),
         _ => none,
-    }
+    } }
 }
 
 fn generic_read_product_matches(actual: GenericType, required: GenericType): bool {
@@ -1930,14 +1924,14 @@ fn check_local_effect_method<region r>(read context: Context<region r>, mut move
         let access = shape.receiver_mode
         if let interfaces.Receiver.Read | interfaces.Receiver.Mut = access {} else { throw unsupported(method.span) }
         try require_call_safety(shape.unsafe_call, moved.unsafe_context, method.span)
-        let (inputs, output, error, source) = try typed_interface_signature(context.sources, context.declarations,
+        let (inputs, output, error, source) = try typed_interface_signature(context.types.store, context.sources, context.declarations,
             context.layouts, context.package_mounts, context.libraries, module_index, present(interfaces.Target.Product(owner)),
             shape, present((interfaces.InterfaceId(module_index, contract_index), instance)))
         if inputs.len() != 1usize || source.is_present() { throw unsupported(method.span) }
         (inputs[0usize], output, error)
     }
-    if output.is_receiver_borrow() { throw unsupported(method.span) }
-    if receiver_type.is(DataType.Place(Pointee.Product(owner), PointerAccess.Mut)) {
+    if context.types.store.is_receiver_borrow(output) { throw unsupported(method.span) }
+    if receiver_type.is(context.types.store.place(Pointee.Product(owner), PointerAccess.Mut)) {
         if !moved.locals[index].writable {
             throw CheckError(CheckPhase.Ownership, span, "mutable method requires a mutable place")
         }
@@ -1946,15 +1940,15 @@ fn check_local_effect_method<region r>(read context: Context<region r>, mut move
         }
         let root = moved.slots.len() - moved.locals.len() + index
         try moved.require_exclusive_view(root, span)
-    } else if !receiver_type.is(DataType.Place(Pointee.Product(owner), PointerAccess.Read)) && !receiver_type.is(DataType.ReadByteProduct(owner)) {
+    } else if !receiver_type.is(context.types.store.place(Pointee.Product(owner), PointerAccess.Read)) && !receiver_type.is(DataType.ReadByteProduct(owner)) {
         throw unsupported(method.span)
     }
     let present(error) = error else {
         throw CheckError(CheckPhase.Effects, span, "try/capture requires a typed throwing expression")
     }
-    if error.is_receiver_borrow() { throw unsupported(method.span) }
-    let present(ok) = output.effect_payload() else { throw unsupported(method.span) }
-    let present(err) = error.effect_payload() else { throw unsupported(method.span) }
+    if context.types.store.is_receiver_borrow(error) { throw unsupported(method.span) }
+    let present(ok) = context.types.store.effect_payload(output) else { throw unsupported(method.span) }
+    let present(err) = context.types.store.effect_payload(error) else { throw unsupported(method.span) }
     GenericType.CapturedOutcome(GenericPayload.Concrete(ok), GenericPayload.Concrete(err))
 }
 
@@ -2068,7 +2062,7 @@ fn check_generic_condition<region r>(read context: Context<region r>, read signa
     if !absent {
         let binding = child(parsed, pattern, 1u32)
         if !node(parsed, binding).kind.is(NodeKind.PatternWildcard) {
-            let present(element) = payload.value_type().effect_payload() else { throw unsupported(pattern.span) }
+            let present(element) = context.types.store.effect_payload(context.types.store.copy_value_type(payload)) else { throw unsupported(pattern.span) }
             try bind_generic_pattern(context, mut moved, binding, try generic_payload(element, pattern.span))
         }
     }
@@ -2792,8 +2786,8 @@ fn generic_capture_payload<region r>(read context: Context<region r>, value: Gen
         let enumeration = read context.declarations[id.module_index].enumerations[id.index]
         if !enumeration.copyable || !enumeration.value_eligible { throw unsupported(span) }
     }
-    let present(ty) = concrete_generic_type(value) else { throw unsupported(span) }
-    let present(payload) = ty.effect_payload() else { throw unsupported(span) }
+    let present(ty) = concrete_generic_type(context.types.store, value) else { throw unsupported(span) }
+    let present(payload) = context.types.store.effect_payload(ty) else { throw unsupported(span) }
     GenericPayload.Concrete(payload)
 }
 
@@ -2880,15 +2874,15 @@ fn check_generic_capture<region r>(read context: Context<region r>, read signatu
     let captured = moved.captures.pop().or_panic()
     let _ = merge_generic_slots(mut moved.slots, captured.slots)
     let ok = if let GenericType.Scalar(Scalar.Never) = value { GenericPayload.Concrete(EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.Unit))) }
-        else { try generic_block_payload(value, block.span) }
-    let err = try generic_block_payload(captured.error.or(GenericType.Scalar(Scalar.Unit)), block.span)
+        else { try generic_block_payload(context.types.store, value, block.span) }
+    let err = try generic_block_payload(context.types.store, captured.error.or(GenericType.Scalar(Scalar.Unit)), block.span)
     GenericType.CapturedOutcome(ok, err)
 }
 
-fn generic_block_payload(value: GenericType, span: Span): GenericPayload throws CheckError {
+fn generic_block_payload(read store: mettle_types.TypeStore, value: GenericType, span: Span): GenericPayload throws CheckError {
     if let GenericType.Parameter(slot) = value { return GenericPayload.Parameter(slot) }
-    let present(ty) = concrete_generic_type(value) else { throw unsupported(span) }
-    let present(payload) = ty.effect_payload() else { throw unsupported(span) }
+    let present(ty) = concrete_generic_type(store, value) else { throw unsupported(span) }
+    let present(payload) = store.effect_payload(ty) else { throw unsupported(span) }
     GenericPayload.Concrete(payload)
 }
 
@@ -3066,11 +3060,11 @@ fn check_bare_call<region r>(read context: Context<region r>, read signature: Ge
     let present(error) = callee.error else {
         throw CheckError(CheckPhase.Effects, span, "try/capture requires a typed throwing expression")
     }
-    let present(output) = concrete_generic_type(callee.result) else { throw unsupported(span) }
-    let present(problem) = concrete_generic_type(error) else { throw unsupported(span) }
-    if output.is_receiver_borrow() || problem.is_receiver_borrow() { throw unsupported(span) }
-    let present(ok) = output.effect_payload() else { throw unsupported(span) }
-    let present(err) = problem.effect_payload() else { throw unsupported(span) }
+    let present(output) = concrete_generic_type(context.types.store, callee.result) else { throw unsupported(span) }
+    let present(problem) = concrete_generic_type(context.types.store, error) else { throw unsupported(span) }
+    if context.types.store.is_receiver_borrow(output) || context.types.store.is_receiver_borrow(problem) { throw unsupported(span) }
+    let present(ok) = context.types.store.effect_payload(output) else { throw unsupported(span) }
+    let present(err) = context.types.store.effect_payload(problem) else { throw unsupported(span) }
     GenericType.CapturedOutcome(GenericPayload.Concrete(ok), GenericPayload.Concrete(err))
 }
 
@@ -3129,11 +3123,11 @@ fn check_generic_present<region r>(read context: Context<region r>, read signatu
     let parsed = read context.source.syntax
     let operand = child(parsed, item, 0u32)
     if tail, let GenericType.Optional(payload) = signature.result {
-        let concrete = payload.value_type()
-        let present(effect) = concrete.effect_payload() else { throw unsupported(item.span) }
+        let concrete = context.types.store.copy_value_type(payload)
+        let present(effect) = context.types.store.effect_payload(concrete) else { throw unsupported(item.span) }
         let required = try generic_payload(effect, item.span)
         let scalar = if let GenericType.Scalar(value) = required { present(value) } else { none }
-        let taking = context.owns_value(present(ValueType.from_data(concrete)))
+        let taking = context.owns_value(present(ValueType.from_data(context.types.store, concrete)))
         let value = try check_generic_value(context, signature, parameters, mut moved, operand, false, taking, scalar)
         if let GenericType.Scalar(Scalar.Never) = value { return value }
         try require_generic_type(value, required, node(parsed, operand).span)
@@ -3149,9 +3143,9 @@ fn check_generic_present<region r>(read context: Context<region r>, read signatu
     }
     let value = try check_generic_value(context, signature, parameters, mut moved, operand, false, false)
     if let GenericType.Scalar(Scalar.Never) = value { return value }
-    let present(concrete) = concrete_generic_type(value) else { throw unsupported(item.span) }
-    let present(payload) = concrete.copy_payload() else { throw unsupported(item.span) }
-    if context.owns_value(present(ValueType.from_data(concrete))) { throw unsupported(item.span) }
+    let present(concrete) = concrete_generic_type(context.types.store, value) else { throw unsupported(item.span) }
+    let present(payload) = context.types.store.copy_payload(concrete) else { throw unsupported(item.span) }
+    if context.owns_value(present(ValueType.from_data(context.types.store, concrete))) { throw unsupported(item.span) }
     GenericType.Optional(payload)
 }
 
@@ -3360,7 +3354,7 @@ fn check_generic_match<region r>(read context: Context<region r>, read signature
                 let ty = match outcome {
                     GenericType.OptionalRefCell(slot, source) => GenericType.ReadRefCell(slot, source),
                     GenericType.Optional(payload) => {
-                        let present(effect) = payload.value_type().effect_payload() else { throw unsupported(binding.span) }
+                        let present(effect) = context.types.store.effect_payload(context.types.store.copy_value_type(payload)) else { throw unsupported(binding.span) }
                         try generic_payload(effect, binding.span)
                     },
                     GenericType.OptionalParameter(slot) => GenericType.Parameter(slot),

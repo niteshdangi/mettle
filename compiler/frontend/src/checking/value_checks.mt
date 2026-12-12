@@ -39,7 +39,7 @@ fn deferred_constant_type<region r>(read context: Context<region r>, constant: C
             let arr = mettle_types.ScalarArray(sc, count)
             return ValueType.Array(arr)
         }
-        let elem_dt = try signature_type(context.sources, context.declarations, context.layouts,
+        let elem_dt = try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
             owner_mounts, context.libraries, owner, elem, true, true, false, true)
         let present(se) = SliceElement.from_data(elem_dt) else { throw unsupported(ann.span) }
         return ValueType.TrackedSlice(se, SliceBacking.Static)
@@ -49,7 +49,7 @@ fn deferred_constant_type<region r>(read context: Context<region r>, constant: C
             return ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)
         }
         let elem = node(parsed, child(parsed, pt, 0u32))
-        let elem_dt = try signature_type(context.sources, context.declarations, context.layouts,
+        let elem_dt = try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
             owner_mounts, context.libraries, owner, elem, true, true, false, true)
         let present(se) = SliceElement.from_data(elem_dt) else { throw unsupported(ann.span) }
         return ValueType.TrackedSlice(se, SliceBacking.Static)
@@ -57,9 +57,9 @@ fn deferred_constant_type<region r>(read context: Context<region r>, constant: C
     if ann.kind.is(NodeKind.TypeTuple) && ann.children.begin == ann.children.end {
         return ValueType.Concrete(Scalar.Unit)
     }
-    let dt = try signature_type(context.sources, context.declarations, context.layouts,
+    let dt = try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
         owner_mounts, context.libraries, owner, ann, true, true, false, true)
-    ValueType.from_data(dt)
+    ValueType.from_data(context.types.store, dt)
 }
 
 internal fn value_expression<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
@@ -115,7 +115,7 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
             } else { (item.children.end - item.children.begin) as usize }
             var element = match expected_value {
                 present(ValueType.Array(array)) => present(ValueType.Concrete(array.element)),
-                present(ValueType.TrackedSlice(se, _)) => present(ValueType.from_data(se.value_type())),
+                present(ValueType.TrackedSlice(se, _)) => present(ValueType.from_data(context.types.store, se.value_type())),
                 present(ValueType.Store(tid)) => {
                     if let present((elem_tid, _, _)) = store_index_info(context, tid) {
                         present(store_value_type(context, elem_tid))
@@ -131,7 +131,7 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                 completes = completes && value.is_present()
                 if let present(ty) = element {
                     if let ValueType.Optional(cp) = ty, let present(av) = value, av.optional().is_none() {
-                        try require_value_type(context, mut body, value, ValueType.from_data(cp.value_type()), node(parsed, operand).span)
+                        try require_value_type(context, mut body, value, ValueType.from_data(context.types.store, context.types.store.copy_value_type(cp)), node(parsed, operand).span)
                     } else if let ValueType.Store(tid) = ty,
                         let present(payload_tid) = context.types.store.optional_payload(tid),
                         let present(av) = value, av.optional().is_none(),
@@ -356,12 +356,12 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
             let c_sig = read context.declarations[0usize].callables[contract]
             let res_ty = if let present(o) = c_sig.outcome {
                 DataType.Outcome(o)
-            } else if let present(rt) = substitute(generic.result, actual_types.as_slice(), context.layouts) { rt }
+            } else if let present(rt) = substitute(context.types.store, generic.result, actual_types.as_slice(), context.layouts) { rt }
             else { DataType.Scalar(c_sig.result) }
             let err_ty = if let present(abstract_err) = generic.error {
-                substitute(abstract_err, actual_types.as_slice(), context.layouts)
+                substitute(context.types.store, abstract_err, actual_types.as_slice(), context.layouts)
             } else if let present(ep) = c_sig.error {
-                present(ep.value_type())
+                present(context.types.store.copy_value_type(ep))
             } else { none }
             body.specializations.push(Specialization(id, declaration,
                 SpecializationArguments.Explicit(take actual_types, res_ty, err_ty, none), SpecializedEffect.Plain))
@@ -380,7 +380,7 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
 
 fn inferred_callable<region r>(read context: Context<region r>, read generic: super.super.GenericSignature,
     read arguments: [GenericArgument], unsafe_call: bool): usize? {
-    let present(DataType.Scalar(result)) = substitute(generic.result, arguments, context.layouts) else { return none }
+    let present(DataType.Scalar(result)) = substitute(context.types.store, generic.result, arguments, context.layouts) else { return none }
     if generic.error.is_present() || !generic.regions.is_empty() { return none }
     let callables = read context.declarations[0usize].callables
     for index in 0usize..callables.len() {
@@ -390,7 +390,7 @@ fn inferred_callable<region r>(read context: Context<region r>, read generic: su
             signature.parameters.len() != generic.parameters.len() { continue }
         var matches = true
         for slot in 0usize..signature.parameters.len() {
-            if let present(parameter) = substitute(generic.parameters[slot], arguments, context.layouts),
+            if let present(parameter) = substitute(context.types.store, generic.parameters[slot], arguments, context.layouts),
                 parameter.is(signature.parameters[slot]) {} else { matches = false; break }
         }
         if matches { return present(index) }
@@ -491,7 +491,7 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
                         Pointee.Scalar(s) => ValueType.Concrete(s),
                         Pointee.Product(p) => ValueType.ReadProduct(p),
                         Pointee.Enumeration(e) => ValueType.Enumeration(e),
-                        other => ValueType.from_data(other.value_type())
+                        other => ValueType.from_data(context.types.store, other.value_type())
                     })
                 }
                 let bind = present(Binding.Ext(26u8, 0u8, operand, NodeId(0u32), NodeId(0u32)))
@@ -696,7 +696,7 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
                     let present(value) = place.target.scalar, !value_is_non_scalar(context, value) {
                     if let Binding.Parameter(index) = place.target.binding {
                         let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[index]
-                        if let DataType.Place(Pointee.Scalar(_), _) = parameter {
+                        if let present((_, _)) = context.types.store.scalar_place(parameter) {
                             throw CheckError(CheckPhase.Ownership, node(parsed, root).span,
                                 "cannot move out of a viewed place; a `take` argument consumes its value, so copy it into a binding first")
                         }
@@ -735,7 +735,7 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
                             Pointee.Product(p) => ValueType.Product(p),
                             Pointee.Enumeration(e) => ValueType.Enumeration(e),
                             Pointee.Store(tid) => store_value_type(context, tid),
-                            other => ValueType.from_data(other.value_type())
+                            other => ValueType.from_data(context.types.store, other.value_type())
                         }), present(Binding.Ext(if let Pointee.Product(_) = thin.pointee { 26u8 } else { 5u8 }, 0u8, operand, NodeId(0u32), NodeId(0u32))))
                     },
                     present(ValueType.ByteSlicePointer(PointerAccess.Mut)) => {
@@ -899,13 +899,13 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                                 if copyable { ValueType.Product(p) } else { ValueType.ReadProduct(p) }
                             },
                             TypeIdentity.Named(Pointee.Enumeration(e)) => ValueType.Enumeration(e),
-                            TypeIdentity.Named(other) => ValueType.from_data(other.value_type()),
+                            TypeIdentity.Named(other) => ValueType.from_data(context.types.store, other.value_type()),
                             TypeIdentity.Optional(p) => ValueType.Optional(try copy_payload_from_pointee(p, item.span)),
                             TypeIdentity.Pointer(acc, p) => ValueType.Pointer(mettle_types.ThinPointer(acc, p)),
                             TypeIdentity.Text => ValueType.Text(SliceBacking.Static),
                             TypeIdentity.Slice(pt) => {
                                 let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(item.span) }
-                                ValueType.from_data(SliceBacking.Anonymous.view(se))
+                                ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(se))
                             },
                             TypeIdentity.Store(id) => ValueType.Store(id),
                             TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(item.span) }
@@ -933,13 +933,13 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                                 if copyable { ValueType.Product(p) } else { ValueType.ReadProduct(p) }
                             },
                             TypeIdentity.Named(Pointee.Enumeration(e)) => ValueType.Enumeration(e),
-                            TypeIdentity.Named(other) => ValueType.from_data(other.value_type()),
+                            TypeIdentity.Named(other) => ValueType.from_data(context.types.store, other.value_type()),
                             TypeIdentity.Optional(p) => ValueType.Optional(try copy_payload_from_pointee(p, item.span)),
                             TypeIdentity.Pointer(acc, p) => ValueType.Pointer(mettle_types.ThinPointer(acc, p)),
                             TypeIdentity.Text => ValueType.Text(SliceBacking.Static),
                             TypeIdentity.Slice(pt) => {
                                 let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(item.span) }
-                                ValueType.from_data(SliceBacking.Anonymous.view(se))
+                                ValueType.from_data(context.types.store, SliceBacking.Anonymous.view(se))
                             },
                             TypeIdentity.Store(id) => ValueType.Store(id),
                             TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(item.span) }
@@ -1156,9 +1156,9 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                 let field_type = context.layouts[product.module_index][product.index].fields[field_index].field_type
                 let value = if let ValueType.RegionProduct(_, backing) = actual {
                     if let FieldType.Text(SliceBacking.Parameter(_)) = field_type, let present(text) = backing.text_view() {
-                        ValueType.from_data(text)
+                        ValueType.from_data(context.types.store, text)
                     } else if let FieldType.Slice(_, SliceBacking.Parameter(_)) = field_type, let present((element, _)) = value.slice() {
-                        ValueType.from_data(backing.view(element))
+                        ValueType.from_data(context.types.store, backing.view(element))
                     } else { value }
                 } else { value }
                 let result = present(value)
@@ -1401,7 +1401,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                 signature.defaults.is_present() { throw unsupported(item.span) }
             let effect_matches = match (signature.error, expected.error) {
                 (none, none) => true,
-                (present(actual), present(error)) => actual.is(error.value_type()),
+                (present(actual), present(error)) => actual.is(context.types.store.copy_value_type(error)),
                 _ => false
             }
             if !effect_matches || !signature.result.is_scalar(expected.result) ||
@@ -1479,14 +1479,14 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
         if !pattern.kind.is(NodeKind.Name) { throw unsupported(pattern.span) }
         let ty = if param.children.end - param.children.begin == 2u32 {
             let syntax = node(parsed, child(parsed, param, 1u32))
-            let data = try signature_type(context.sources, context.declarations, context.layouts, context.mounts,
+            let data = try signature_type(context.types.store, context.sources, context.declarations, context.layouts, context.mounts,
                 context.libraries, owner, syntax, true, false, false, true)
             if let present(index) = contract, !context.declarations[0usize].callables[index].parameters[pos as usize].is(data) {
                 throw CheckError(CheckPhase.Type, param.span, "closure or function is not compatible with the function pointer")
             }
-            ValueType.from_data(data)
+            ValueType.from_data(context.types.store, data)
         } else if let present(index) = contract {
-            ValueType.from_data(context.declarations[0usize].callables[index].parameters[pos as usize])
+            ValueType.from_data(context.types.store, context.declarations[0usize].callables[index].parameters[pos as usize])
         } else if let present(ctid) = store_callable {
             store_value_type(context, context.types.store.callable(ctid).parameters[pos as usize].ty)
         } else { body.integers.fresh() }
@@ -1505,9 +1505,9 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
             let inner = node(parsed, child(parsed, syntax, 0u32))
             if let success(_) = capture scalar_type(bytes, inner) { syntax = inner }
         }
-        let data = try signature_type(context.sources, context.declarations, context.layouts, context.mounts,
+        let data = try signature_type(context.types.store, context.sources, context.declarations, context.layouts, context.mounts,
             context.libraries, owner, syntax, true, true, false, true)
-        present(ValueType.from_result(data))
+        present(ValueType.from_result(context.types.store, data))
     } else if let present(index) = contract {
         present(ValueType.Concrete(context.declarations[0usize].callables[index].result))
     } else if let present(ctid) = store_callable {

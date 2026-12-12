@@ -134,7 +134,7 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
                             ValueType.Concrete(sc) => present(GenericArgument.Named(Pointee.Scalar(sc))),
                             ValueType.Integer(_) => {
                                 let sc = body.integers.known(val).or(Scalar.I32)
-                                try require_type(mut body, actual, ValueType.Concrete(sc), node(parsed, hole_expr).span)
+                                try require_type(context.types.store, mut body, actual, ValueType.Concrete(sc), node(parsed, hole_expr).span)
                                 present(GenericArgument.Named(Pointee.Scalar(sc)))
                             },
                             ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.MutReceiverResult(p) | ValueType.RegionProduct(p, _) => {
@@ -403,7 +403,7 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
             operand = ungroup(parsed, child(parsed, outer, 0u32))
         }
         let actual = try expression(context, mut body, operand, reachable, false, false, none, false, false, true)
-        try require_type(mut body, actual, ValueType.AtomicPlace(expected), span)
+        try require_type(context.types.store, mut body, actual, ValueType.AtomicPlace(expected), span)
         let _ = body.mutable_arguments.insert(argument.index, MutArgument.AtomicPlace(operand))
         return actual.is_present()
     }
@@ -454,7 +454,7 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         let backing = SliceBacking.Temporary(argument.index)
         let view = if let present(id) = descriptor {
             ValueType.ExclusiveByteDescriptor(id, backing)
-        } else { ValueType.from_data(backing.byte_view(exclusive)) }
+        } else { ValueType.from_data(context.types.store, backing.byte_view(exclusive)) }
         let mode = if exclusive { LoanMode.Exclusive } else { LoanMode.Shared }
         let subject = node(parsed, base)
         if subject.kind.is(NodeKind.Name) || subject.kind.is(NodeKind.Field),
@@ -517,10 +517,10 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
     } else { false }
     let actual = if store_view_param {
         try place_argument(context, mut body, argument, reachable, store_view_read,
-            false, present(ValueType.from_data(parameter)))
-    } else if parameter.stored_type().is_present() || parameter.is_receiver_borrow() || raw_mut_place {
-        try place_argument(context, mut body, argument, reachable, parameter.is_read_place() || parameter.is_receiver_borrow(),
-            false, present(ValueType.from_data(parameter)))
+            false, present(ValueType.from_data(context.types.store, parameter)))
+    } else if context.types.store.stored_type(parameter).is_present() || context.types.store.is_receiver_borrow(parameter) || raw_mut_place {
+        try place_argument(context, mut body, argument, reachable, context.types.store.is_read_place(parameter) || context.types.store.is_receiver_borrow(parameter),
+            false, present(ValueType.from_data(context.types.store, parameter)))
     } else {
         let erased_param = parameter.is_byte_view() || parameter.is_text() || match parameter {
             DataType.ByteSlicePointer(PointerAccess.Read) | DataType.Optional(mettle_types.CopyPayload.ReadProduct(_)) | DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(_)) | DataType.TrackedSlice(_, _) => true,
@@ -528,13 +528,19 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
             _ => false
         }
         try expression(context, mut body, argument, reachable, parameter.is_byte_view(),
-            false, present(ValueType.from_data(parameter)), false, false, erased_param, false,
+            false, present(ValueType.from_data(context.types.store, parameter)), false, false, erased_param, false,
             if parameter.is_byte_view() { ArrayOperand.ReadArgument } else { ArrayOperand.None })
     }
     // Product places are looked up first: the reference compiler cannot lower their nested patterns inside this tuple.
-    let product_place = if let DataType.Place(Pointee.Product(id), _) = parameter { present(id) } else { none }
-    let read_product_place = if let DataType.Place(Pointee.Product(id), PointerAccess.Read) = parameter { present(id) } else { none }
-    let matching_read = match (actual, parameter, product_place, read_product_place) {
+    let product_place = if let present((id, _)) = context.types.store.product_place(parameter) { present(id) } else { none }
+    let read_product_place = if let present(id) = context.types.store.read_product_place(parameter) { present(id) } else { none }
+    // A product value passed where a thin pointer to that product is expected.
+    let pointer_read = if let present(pointer) = context.types.store.pointer_of(parameter),
+        let Pointee.Product(expected) = pointer.pointee,
+        let present(ValueType.Product(found) | ValueType.ReadProduct(found)) = actual {
+        found.module_index == expected.module_index && found.index == expected.index
+    } else { false }
+    let matching_read = pointer_read || match (actual, parameter, product_place, read_product_place) {
         (present(ValueType.MutReceiverResult(found)), _, present(expected), _) =>
             found.module_index == expected.module_index && found.index == expected.index,
         (present(ValueType.RegionProduct(found, _)), _, present(expected), _) =>
@@ -557,10 +563,6 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
             if let Pointee.Product(found) = pointer.pointee {
                 found.module_index == expected.module_index && found.index == expected.index
             } else { false },
-        (present(ValueType.Product(found) | ValueType.ReadProduct(found)), DataType.Pointer(pointer), _, _) =>
-            if let Pointee.Product(expected) = pointer.pointee {
-                found.module_index == expected.module_index && found.index == expected.index
-            } else { false },
         (present(ValueType.TrackedSlice(a, _)), DataType.TrackedSlice(b, _), _, _) => a.is(b),
         (present(ValueType.Array(a)), DataType.TrackedSlice(SliceElement.Scalar(s), _), _, _) => a.element.is(s),
         (present(ValueType.Array(a)), DataType.TrackedSlice(SliceElement.Byte, _), _, _) => a.element.is(Scalar.U8),
@@ -577,16 +579,16 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         (present(_), DataType.ByteSlicePointer(PointerAccess.Read), _, _) => true,
         _ => false
     }
-    if let present(value) = actual, !matching_read && !store_unify(context, mut body, value, ValueType.from_data(parameter)),
+    if let present(value) = actual, !matching_read && !store_unify(context, mut body, value, ValueType.from_data(context.types.store, parameter)),
         !(parameter.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) && value.is_byte_view()),
         !(parameter.is(DataType.Text(SliceBacking.Anonymous)) && value.is_text()) {
-        if let DataType.Optional(payload) = parameter, store_unify(context, mut body, value, ValueType.from_data(payload.value_type())) {
+        if let DataType.Optional(payload) = parameter, store_unify(context, mut body, value, ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload))) {
             throw unsupported(span)
         }
         if parameter.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)), let ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = value {
-            try require_type(mut body, actual, ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static), span)
+            try require_type(context.types.store, mut body, actual, ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static), span)
         }
-        super.super.record_type_mismatch(mut body, ValueType.from_data(parameter), value, span)
+        super.super.record_type_mismatch(mut body, ValueType.from_data(context.types.store, parameter), value, span)
         throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
     }
     actual.is_present()
@@ -619,7 +621,7 @@ internal fn raw_witness_call<region r>(read context: Context<region r>, mut body
     if read context.source.bytes[operator.begin as usize..operator.end as usize] != b"*" { return false }
     let caller = read context.declarations[context.owner.module_index].functions[context.owner.index]
     if caller.parameters.len() != 1usize { return false }
-    let DataType.Place(Pointee.Product(owner), PointerAccess.Mut) = caller.parameters[0usize] else { return false }
+    let present(owner) = context.types.store.mut_product_place(caller.parameters[0usize]) else { return false }
     let product = read context.declarations[owner.module_index].products[owner.index]
     let present(destructor) = product.destructor_function else { return false }
     if destructor.module_index != context.owner.module_index || destructor.index != context.owner.index { return false }
@@ -664,7 +666,7 @@ internal fn raw_witness_call<region r>(read context: Context<region r>, mut body
     let function = read context.declarations[target.module_index].functions[target.index]
     if !function.unsafe_call || function.c_symbol.is_present() || function.track_caller || function.error.is_present() ||
         !function.result.is_scalar(Scalar.Unit) || function.parameters.is_empty() ||
-        !function.parameters[0usize].is(DataType.Place(Pointee.Product(pointee), PointerAccess.Mut)) { throw unsupported(member.span) }
+        !function.parameters[0usize].is(context.types.store.place(Pointee.Product(pointee), PointerAccess.Mut)) { throw unsupported(member.span) }
     try require_call_safety(true, body.unsafe_context, operator)
     try body.check_unloaned(place.path.root, place.path.fields.as_slice(), node(parsed, pointer).span, reachable, LoanMode.Shared)
     if function.parameters.len() - 1usize != (arguments.children.end - arguments.children.begin) as usize {

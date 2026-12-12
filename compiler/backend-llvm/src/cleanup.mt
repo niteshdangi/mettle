@@ -12,13 +12,13 @@ fn append_frame_type(mut out: String, id: FunctionId): Unit {
     append_format(mut out, f"%mettle.frame.{owner}.{index}")
 }
 
-pub parent fn append_drop_address(mut out: String, ty: DataType, guarded: bool): Unit {
-    let (owner, index, family) = match ty {
-        DataType.Product(id) | DataType.Place(Pointee.Product(id), PointerAccess.Mut) | DataType.RegionProduct(id, _) => (id.module_index, id.index, "product"),
+pub parent fn append_drop_address(mut out: String, read program: Program, ty: DataType, guarded: bool): Unit {
+    let (owner, index, family) = if let present((id, place_access)) = program.types.product_place(ty), let PointerAccess.Mut = place_access { (id.module_index, id.index, "product") } else { match ty {
+        DataType.Product(id) | DataType.RegionProduct(id, _) => (id.module_index, id.index, "product"),
         DataType.Enumeration(id) => (id.module_index, id.index, "enum"),
         DataType.Store(id) => (0usize, id.index as usize, "store"),
         _ => core.panic.panic("missing verified owned aggregate"),
-    }
+    } }
     if guarded { append_format(mut out, f"@mettle.drop.live.{family}.{owner}.{index}") }
     else { append_format(mut out, f"@mettle.drop.{family}.{owner}.{index}") }
 }
@@ -40,7 +40,7 @@ fn append_tagged_drop_address(mut out: String, id: FunctionId, root: usize): Uni
 }
 
 pub parent fn append_optional_drop(mut out: String, read program: Program, payload: mettle_types.CopyPayload, field: usize): Unit {
-    if !mettle_ir.is_owned(program, payload.value_type()) {
+    if !mettle_ir.is_owned(program, program.types.copy_value_type(payload)) {
         out.push_str("  br label %done\n")
         return
     }
@@ -51,14 +51,14 @@ pub parent fn append_optional_drop(mut out: String, read program: Program, paylo
     out.push_str(", ptr ")
     if field == 0usize { out.push_str("%object") } else { append_format(mut out, f"%payload.{field}") }
     out.push_str(", i32 0, i32 1\n  call void ")
-    append_drop_address(mut out, payload.value_type(), false)
+    append_drop_address(mut out, program, program.types.copy_value_type(payload), false)
     append_format(mut out, f"(ptr %member.{field}, i32 %unwinding)\n  br label %done\n")
 }
 
 fn append_outcome_drop(mut out: String, read program: Program, outcome: mettle_types.OutcomeType): Unit {
     out.push_str("  %failed = load i1, ptr %object\n")
-    let ok = outcome.ok.value_type()
-    let err = outcome.err.value_type()
+    let ok = program.types.effect_value_type(outcome.ok)
+    let err = program.types.effect_value_type(outcome.err)
     let drop_ok = mettle_ir.is_owned(program, ok)
     let drop_err = mettle_ir.is_owned(program, err)
     let ok_label = if drop_ok { "success" } else { "done" }
@@ -75,7 +75,7 @@ fn append_outcome_drop(mut out: String, read program: Program, outcome: mettle_t
         if let DataType.Optional(inner) = payload { append_optional_drop(mut out, program, inner, field) }
         else {
             out.push_str("  call void ")
-            append_drop_address(mut out, payload, false)
+            append_drop_address(mut out, program, payload, false)
             append_format(mut out, f"(ptr %payload.{field}, i32 %unwinding)\n  br label %done\n")
         }
     }
@@ -109,7 +109,7 @@ pub parent fn append_root_drop(mut out: String, read program: Program, id: Funct
     }
     out.push_str("  call void ")
     if let DataType.Outcome(_) | DataType.Optional(_) = ty { append_tagged_drop_address(mut out, id, root) }
-    else { append_drop_address(mut out, ty, true) }
+    else { append_drop_address(mut out, program, ty, true) }
     let mode = unwinding as u32
     append_format(mut out, f"(ptr %root{root}, ptr %live{root}, i32 {mode})\n")
 }
@@ -132,7 +132,7 @@ pub parent fn append_cell_replace(mut out: String, read program: Program, id: Pr
     out.push_str("  store i1 false, ptr %old\n  %dst = load ptr, ptr %ctx\n  %payload = getelementptr ")
     append_data_type(mut out, program, optional)
     out.push_str(", ptr %dst, i32 0, i32 1\n  call void ")
-    append_drop_address(mut out, DataType.Product(id), false)
+    append_drop_address(mut out, program, DataType.Product(id), false)
     out.push_str("(ptr %payload, i32 %unwinding)\n  br label %done\ndone:\n  ret void\n}\n\n")
 
     append_format(mut out, f"define internal void @mettle.cell.install.{owner}.{index}(ptr %ctx) nounwind {{\nentry:\n")
@@ -184,7 +184,7 @@ pub parent fn append_owned_wrapper(mut out: String, read program: Program, id: F
     }
     let never = is_never_type(function.result) && function.error.is_none()
     let returns_value = ((!is_unit_type(function.result) && !never) || function.error.is_present()) &&
-        function.constructed_result().is_none()
+        function.constructed_result(program.types).is_none()
     if returns_value { out.push_str("  %result = invoke ") } else { out.push_str("  invoke ") }
     append_function_result_type(mut out, program, function)
     append_format(mut out, f" @mettle.body.{owner}.{index}(")
@@ -204,12 +204,12 @@ pub parent fn append_owned_wrapper(mut out: String, read program: Program, id: F
     out.push_str("  call void @mettle_rt_unwind_end()\n  resume { ptr, i32 } %exception\n}\n\n")
 }
 
-fn append_guarded_drop(mut out: String, ty: DataType): Unit {
+fn append_guarded_drop(mut out: String, read program: Program, ty: DataType): Unit {
     out.push_str("define internal void ")
-    append_drop_address(mut out, ty, true)
+    append_drop_address(mut out, program, ty, true)
     out.push_str("(ptr %object, ptr %live, i32 %unwinding) uwtable {\nentry:\n  %active = load i1, ptr %live\n")
     out.push_str("  br i1 %active, label %drop, label %done\ndrop:\n  store i1 false, ptr %live\n  call void ")
-    append_drop_address(mut out, ty, false)
+    append_drop_address(mut out, program, ty, false)
     out.push_str("(ptr %object, i32 %unwinding)\n  br label %done\ndone:\n  ret void\n}\n\n")
 }
 
@@ -232,9 +232,9 @@ pub parent fn append_product_drop(mut out: String, read program: Program, id: Pr
             out.push_str("done:\n  ret void\n}\n\n")
         }
     }
-    append_guarded_drop(mut out, DataType.Product(id))
+    append_guarded_drop(mut out, program, DataType.Product(id))
     out.push_str("define internal void ")
-    append_drop_address(mut out, DataType.Product(id), false)
+    append_drop_address(mut out, program, DataType.Product(id), false)
     out.push_str("(ptr %object, i32 %unwinding) uwtable {\nentry:\n")
     if fields.is_empty() && item.destructor.is_none() {
         out.push_str("  ret void\n}\n\n")
@@ -270,7 +270,7 @@ pub parent fn append_product_drop(mut out: String, read program: Program, id: Pr
             append_format(mut out, f", ptr %object, i32 0, i32 {field}\n  call void ")
             if let DataType.Outcome(_) | DataType.Optional(_) = child {
                 append_format(mut out, f"@mettle.drop.product.field.{owner}.{index}.{field}")
-            } else { append_drop_address(mut out, child, false) }
+            } else { append_drop_address(mut out, program, child, false) }
             append_format(mut out, f"(ptr %field{field}, i32 %unwinding)\n")
         }
         if next < count { append_format(mut out, f"  br label %drop{next}\n") }
@@ -301,9 +301,9 @@ pub parent fn append_enum_drop(mut out: String, read program: Program, id: EnumI
             }
         }
     }
-    append_guarded_drop(mut out, ty)
+    append_guarded_drop(mut out, program, ty)
     out.push_str("define internal void ")
-    append_drop_address(mut out, ty, false)
+    append_drop_address(mut out, program, ty, false)
     out.push_str("(ptr %object, i32 %unwinding) uwtable {\nentry:\n")
     if item.variants.is_empty() {
         out.push_str("  ret void\n}\n\n")
@@ -348,7 +348,7 @@ pub parent fn append_enum_drop(mut out: String, read program: Program, id: EnumI
             let child = variant.types[offset]
             if let DataType.Outcome(_) | DataType.Optional(_) = child {
                 append_format(mut out, f"@mettle.drop.enum.field.{owner}.{index}.{field}")
-            } else { append_drop_address(mut out, child, false) }
+            } else { append_drop_address(mut out, program, child, false) }
             append_format(mut out, f"(ptr %field{field}, i32 %unwinding)\n")
             if next < fields.len() { append_format(mut out, f"  br label %drop{ordinal}.{next}\n") }
             else { out.push_str("  br label %done\n") }
@@ -411,8 +411,8 @@ pub parent fn collect_store_drops(read program: Program, ty: DataType, mut seen:
         DataType.Store(id) => collect_store_type_id(program, id, mut seen, mut list),
         DataType.Optional(mettle_types.CopyPayload.Store(id)) => collect_store_type_id(program, id, mut seen, mut list),
         DataType.Outcome(outcome) => {
-            collect_store_drops(program, outcome.ok.value_type(), mut seen, mut list)
-            collect_store_drops(program, outcome.err.value_type(), mut seen, mut list)
+            collect_store_drops(program, program.types.effect_value_type(outcome.ok), mut seen, mut list)
+            collect_store_drops(program, program.types.effect_value_type(outcome.err), mut seen, mut list)
         },
         _ => {}
     }
@@ -432,9 +432,9 @@ fn append_numeric_discriminant(mut out: String, read lit: mettle_types.store.rec
 pub parent fn append_store_drop(mut out: String, read program: Program, id: mettle_types.TypeId): Unit throws EmitError {
     let idx = id.index
     let ty = DataType.Store(id)
-    append_guarded_drop(mut out, ty)
+    append_guarded_drop(mut out, program, ty)
     out.push_str("define internal void ")
-    append_drop_address(mut out, ty, false)
+    append_drop_address(mut out, program, ty, false)
     out.push_str("(ptr %object, i32 %unwinding) uwtable {\nentry:\n")
     if !program.types.contains(id) || !program.types.is_product(id) {
         out.push_str("  ret void\n}\n\n")
@@ -445,7 +445,7 @@ pub parent fn append_store_drop(mut out: String, read program: Program, id: mett
         if !record.fields.is_empty(), program.types.needs_drop(record.fields[0usize].ty) {
             let inner = record.fields[0usize].ty
             out.push_str("  call void ")
-            append_drop_address(mut out, DataType.Store(inner), false)
+            append_drop_address(mut out, program, DataType.Store(inner), false)
             out.push_str("(ptr %object, i32 %unwinding)\n")
         }
         out.push_str("  ret void\n}\n\n")
@@ -496,7 +496,7 @@ pub parent fn append_store_drop(mut out: String, read program: Program, id: mett
             out.push_str("  %object = load ptr, ptr %context\n  %state = getelementptr { ptr, i64 }, ptr %context, i32 0, i32 1\n  br label %loop\nloop:\n")
             append_format(mut out, f"  %cur = load i64, ptr %state\n  %more = icmp ult i64 %cur, {count}\n  br i1 %more, label %step, label %done\nstep:\n")
             append_format(mut out, f"  %next = add i64 %cur, 1\n  store i64 %next, ptr %state\n  %off = mul i64 %cur, {stride}\n  %elem = getelementptr i8, ptr %object, i64 %off\n  call void ")
-            append_drop_address(mut out, DataType.Store(elem), false)
+            append_drop_address(mut out, program, DataType.Store(elem), false)
             out.push_str("(ptr %elem, i32 %unwinding)\n  br label %loop\ndone:\n  ret void\n}\n\n")
             return
         }
@@ -508,7 +508,7 @@ pub parent fn append_store_drop(mut out: String, read program: Program, id: mett
             let offset = stored.fields[1usize]
             out.push_str("  %tag = load i32, ptr %object\n  %present = icmp eq i32 %tag, 1\n  br i1 %present, label %drop, label %done\ndrop:\n")
             append_format(mut out, f"  %payload = getelementptr i8, ptr %object, i64 {offset}\n  call void ")
-            append_drop_address(mut out, DataType.Store(payload), false)
+            append_drop_address(mut out, program, DataType.Store(payload), false)
             out.push_str("(ptr %payload, i32 %unwinding)\n  br label %done\ndone:\n  ret void\n}\n\n")
             return
         }
@@ -527,13 +527,13 @@ pub parent fn append_store_drop(mut out: String, read program: Program, id: mett
                 if drop_ok {
                     let ok_off = stored.fields[1usize]
                     append_format(mut out, f"ok:\n  %okp = getelementptr i8, ptr %object, i64 {ok_off}\n  call void ")
-                    append_drop_address(mut out, DataType.Store(ok), false)
+                    append_drop_address(mut out, program, DataType.Store(ok), false)
                     out.push_str("(ptr %okp, i32 %unwinding)\n  br label %done\n")
                 }
                 if drop_err {
                     let err_off = stored.fields[2usize]
                     append_format(mut out, f"err:\n  %errp = getelementptr i8, ptr %object, i64 {err_off}\n  call void ")
-                    append_drop_address(mut out, DataType.Store(err), false)
+                    append_drop_address(mut out, program, DataType.Store(err), false)
                     out.push_str("(ptr %errp, i32 %unwinding)\n  br label %done\n")
                 }
                 out.push_str("done:\n  ret void\n}\n\n")
@@ -598,7 +598,7 @@ pub parent fn append_store_drop(mut out: String, read program: Program, id: mett
                 let next = step + 1usize
                 let (off, child) = vfields[step]
                 append_format(mut out, f"drop{ordinal}.{step}:\n  store i32 {next}, ptr %state\n  %field{ordinal}.{step} = getelementptr i8, ptr %object, i64 {off}\n  call void ")
-                append_drop_address(mut out, DataType.Store(child), false)
+                append_drop_address(mut out, program, DataType.Store(child), false)
                 append_format(mut out, f"(ptr %field{ordinal}.{step}, i32 %unwinding)\n")
                 if next < vfields.len() { append_format(mut out, f"  br label %drop{ordinal}.{next}\n") }
                 else { out.push_str("  br label %done\n") }
@@ -633,7 +633,7 @@ pub parent fn append_store_drop(mut out: String, read program: Program, id: mett
         let next = step + 1usize
         let (off, child) = fields[step]
         append_format(mut out, f"drop{step}:\n  store i32 {next}, ptr %state\n  %field{step} = getelementptr i8, ptr %object, i64 {off}\n  call void ")
-        append_drop_address(mut out, DataType.Store(child), false)
+        append_drop_address(mut out, program, DataType.Store(child), false)
         append_format(mut out, f"(ptr %field{step}, i32 %unwinding)\n")
         if next < fields.len() { append_format(mut out, f"  br label %drop{next}\n") }
         else { out.push_str("  br label %done\n") }

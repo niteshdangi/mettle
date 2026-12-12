@@ -82,12 +82,12 @@ internal fn value_is_owned<region r>(read context: Context<region r>, value: Val
             let ok_owned = match out.ok {
                 mettle_types.EffectPayload.Value(mettle_types.CopyPayload.Store(tid)) | mettle_types.EffectPayload.Optional(mettle_types.CopyPayload.Store(tid)) =>
                     !context.types.store.is_copy(tid),
-                _ => context.owns_value(present(ValueType.from_data(out.ok.value_type())))
+                _ => context.owns_value(present(ValueType.from_data(context.types.store, context.types.store.effect_value_type(out.ok))))
             }
             let err_owned = match out.err {
                 mettle_types.EffectPayload.Value(mettle_types.CopyPayload.Store(tid)) | mettle_types.EffectPayload.Optional(mettle_types.CopyPayload.Store(tid)) =>
                     !context.types.store.is_copy(tid),
-                _ => context.owns_value(present(ValueType.from_data(out.err.value_type())))
+                _ => context.owns_value(present(ValueType.from_data(context.types.store, context.types.store.effect_value_type(out.err))))
             }
             ok_owned || err_owned
         },
@@ -381,15 +381,15 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
     }
     if store_is_expected, let present(e_pay) = store.optional_payload(tid) {
         if let ValueType.Optional(cp) = legacy {
-            return store_unify(context, mut body, ValueType.from_data(cp.value_type()), ValueType.Store(e_pay))
+            return store_unify(context, mut body, ValueType.from_data(context.types.store, context.types.store.copy_value_type(cp)), ValueType.Store(e_pay))
         }
         if store_unify(context, mut body, legacy, ValueType.Store(e_pay)) { return true }
     }
     if !store_is_expected, let ValueType.Optional(cp) = legacy {
         if let present(a_pay) = store.optional_payload(tid) {
-            return store_unify(context, mut body, ValueType.Store(a_pay), ValueType.from_data(cp.value_type()))
+            return store_unify(context, mut body, ValueType.Store(a_pay), ValueType.from_data(context.types.store, context.types.store.copy_value_type(cp)))
         }
-        if store_unify(context, mut body, ValueType.Store(tid), ValueType.from_data(cp.value_type())) { return true }
+        if store_unify(context, mut body, ValueType.Store(tid), ValueType.from_data(context.types.store, context.types.store.copy_value_type(cp))) { return true }
     }
     match legacy {
         ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.MutReceiverResult(p) | ValueType.RegionProduct(p, _) | ValueType.ReadByteProduct(p) => {
@@ -418,8 +418,8 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
         },
         ValueType.Outcome(out) => {
             if let present((ok_tid, err_tid)) = store.outcome_parts(tid) {
-                let ok_v = ValueType.from_data(out.ok.value_type())
-                let err_v = ValueType.from_data(out.err.value_type())
+                let ok_v = ValueType.from_data(context.types.store, context.types.store.effect_value_type(out.ok))
+                let err_v = ValueType.from_data(context.types.store, context.types.store.effect_value_type(out.err))
                 return if store_is_expected {
                     store_unify(context, mut body, ok_v, ValueType.Store(ok_tid)) &&
                     store_unify(context, mut body, err_v, ValueType.Store(err_tid))
@@ -447,10 +447,10 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
             let tp_mut = if let PointerAccess.Mut = tp.access { true } else { false }
             if store_is_expected {
                 if mode_is_mut(vp.mode) && !tp_mut { return false }
-                return store_unify(context, mut body, ValueType.from_data(tp.pointee.value_type()), ValueType.Store(vp.payload))
+                return store_unify(context, mut body, ValueType.from_data(context.types.store, tp.pointee.value_type()), ValueType.Store(vp.payload))
             } else {
                 if tp_mut && !mode_is_mut(vp.mode) { return false }
-                return store_unify(context, mut body, ValueType.Store(vp.payload), ValueType.from_data(tp.pointee.value_type()))
+                return store_unify(context, mut body, ValueType.Store(vp.payload), ValueType.from_data(context.types.store, tp.pointee.value_type()))
             }
         },
         ValueType.ByteSlicePointer(acc) => {
@@ -470,7 +470,7 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
         ValueType.TrackedSlice(se, _) => {
             let (inner, _, _) = store_unwrap_view(context, tid)
             if let present(el_tid) = store.slice_element(inner) {
-                let se_v = ValueType.from_data(se.value_type())
+                let se_v = ValueType.from_data(context.types.store, se.value_type())
                 return if store_is_expected {
                     store_unify(context, mut body, se_v, ValueType.Store(el_tid))
                 } else {
@@ -491,7 +491,7 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
             let expected_res = if let present(out) = sig.outcome { ValueType.Outcome(out) } else { ValueType.Concrete(sig.result) }
             if !store_unify(context, mut body, expected_res, ValueType.Store(sc.result)) { return false }
             for i in 0usize..sig.parameters.len() {
-                if !store_unify(context, mut body, ValueType.from_data(sig.parameters[i]), ValueType.Store(sc.parameters[i].ty)) {
+                if !store_unify(context, mut body, ValueType.from_data(context.types.store, sig.parameters[i]), ValueType.Store(sc.parameters[i].ty)) {
                     return false
                 }
             }
@@ -527,10 +527,10 @@ internal fn store_unify<region r>(read context: Context<region r>, mut body: Bod
     }
     if let ValueType.Optional(a_cp) = actual, let ValueType.Optional(e_cp) = expected {
         if let mettle_types.CopyPayload.Store(a) = a_cp {
-            return store_unify(context, mut body, ValueType.Store(a), ValueType.from_data(e_cp.value_type()))
+            return store_unify(context, mut body, ValueType.Store(a), ValueType.from_data(context.types.store, context.types.store.copy_value_type(e_cp)))
         }
         if let mettle_types.CopyPayload.Store(e) = e_cp {
-            return store_unify(context, mut body, ValueType.from_data(a_cp.value_type()), ValueType.Store(e))
+            return store_unify(context, mut body, ValueType.from_data(context.types.store, context.types.store.copy_value_type(a_cp)), ValueType.Store(e))
         }
     }
     if let ValueType.Pointer(a_pt) = actual, let ValueType.Pointer(e_pt) = expected {
@@ -538,14 +538,14 @@ internal fn store_unify<region r>(read context: Context<region r>, mut body: Bod
         let e_mut = if let PointerAccess.Mut = e_pt.access { true } else { false }
         if e_mut && !a_mut { return false }
         if !pointee_is_store(a_pt.pointee) && !pointee_is_store(e_pt.pointee) { return false }
-        return store_unify(context, mut body, ValueType.from_data(a_pt.pointee.value_type()), ValueType.from_data(e_pt.pointee.value_type()))
+        return store_unify(context, mut body, ValueType.from_data(context.types.store, a_pt.pointee.value_type()), ValueType.from_data(context.types.store, e_pt.pointee.value_type()))
     }
     if let ValueType.TrackedSlice(a_se, _) = actual, let ValueType.TrackedSlice(e_se, _) = expected {
         if let SliceElement.Store(a) = a_se {
-            return store_unify(context, mut body, ValueType.Store(a), ValueType.from_data(e_se.value_type()))
+            return store_unify(context, mut body, ValueType.Store(a), ValueType.from_data(context.types.store, e_se.value_type()))
         }
         if let SliceElement.Store(e) = e_se {
-            return store_unify(context, mut body, ValueType.from_data(a_se.value_type()), ValueType.Store(e))
+            return store_unify(context, mut body, ValueType.from_data(context.types.store, a_se.value_type()), ValueType.Store(e))
         }
     }
     false
@@ -569,7 +569,7 @@ internal fn require_value_type<region r>(read context: Context<region r>, mut bo
     if involves_store(actual) || involves_store(expected) {
         throw CheckError(CheckPhase.Type, span, "value does not match the expected type")
     }
-    try require_type(mut body, value, expected, span)
+    try require_type(context.types.store, mut body, value, expected, span)
 }
 
 internal fn store_cast_allowed<region r>(read context: Context<region r>, source: TypeId, target: TypeId): bool {

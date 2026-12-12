@@ -117,7 +117,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                     if contract < program.callables.len(), let present(error) = program.callables[contract].error {
                         let sig = read program.callables[contract]
                         let res = if let present(o) = sig.outcome { DataType.Outcome(o) } else { DataType.Scalar(sig.result) }
-                        present((res, error.value_type()))
+                        present((res, program.types.copy_value_type(error)))
                     } else { none }
                 }
             }
@@ -138,7 +138,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                 out.push('\n')
                 Value.SwitchDeref(block_id)
             } else { value_at(block, block_id, base, value) }
-            append_tagged_dispatch(mut out, program, outcome.ok.value_type(), outcome.err.value_type(),
+            append_tagged_dispatch(mut out, program, program.types.effect_value_type(outcome.ok), program.types.effect_value_type(outcome.err),
                 tagged, block_id, present(succeeded.block), failed.block)
         },
         Terminator.SwitchOwnedOutcome(outcome, root, success_root, failure_root, succeeded, failed) => {
@@ -148,7 +148,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             for arm in 0usize..2usize {
                 let is_ok = arm == 0usize
                 let arm_label = if is_ok { "success" } else { "error" }
-                let payload = if is_ok { outcome.ok.value_type() } else { outcome.err.value_type() }
+                let payload = if is_ok { program.types.effect_value_type(outcome.ok) } else { program.types.effect_value_type(outcome.err) }
                 let target = if is_ok { success_root } else { failure_root }
                 let block = if is_ok { succeeded.block } else { failed.block }
                 append_format(mut out, f"owned.{arm_label}.{block_id}:\n")
@@ -175,7 +175,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             append_format(mut out, f"  %owned.payload.success.{block_id} = getelementptr ")
             append_data_type(mut out, program, DataType.Optional(payload))
             append_format(mut out, f", ptr %root{root}, i32 0, i32 1\n  %invoke.success.{block_id} = load ")
-            let ty = payload.value_type()
+            let ty = program.types.copy_value_type(payload)
             append_data_type(mut out, program, ty)
             append_format(mut out, f", ptr %owned.payload.success.{block_id}\n")
             append_edge_owner(mut out, program, ty, true, block_id, destination)
@@ -202,7 +202,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             let no_block = no.block
             append_format(mut out, f"  %optional.present.{block_id} = icmp eq i32 %invoke.tag.{block_id}, 1\n")
             append_format(mut out, f"  br i1 %optional.present.{block_id}, label %optional.ready.{block_id}, label %b{no_block}\noptional.ready.{block_id}:\n")
-            if !is_unit_type(payload.value_type()) {
+            if !is_unit_type(program.types.copy_value_type(payload)) {
                 append_format(mut out, f"  %invoke.success.{block_id} = extractvalue ")
                 append_data_type(mut out, program, optional)
                 out.push_str(" ")
@@ -336,7 +336,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                 if is_unit_type(ty) { continue }
                 let by_ref = if succeeded < signature.blocks.len() && member < signature.blocks[succeeded].parameters.len() {
                     is_llvm_ptr_type(program, signature.blocks[succeeded].parameters[member]) && !is_llvm_ptr_type(program, ty)
-                } else if let present(place_ty) = ty.as_read_place() {
+                } else if let present(place_ty) = program.types.as_read_place(ty) {
                     mettle_ir.is_owned(program, ty) && is_llvm_ptr_type(program, place_ty)
                 } else { false }
                 let name = if by_ref { "field" } else { "address" }
@@ -409,7 +409,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             append_effect_return(mut out, program, result, error, value_at(block, block_id, base, raised), block_id, true)
         },
         Terminator.Return(returned) => {
-            if let present(id) = signature.constructed_result() {
+            if let present(id) = signature.constructed_result(program.types) {
                 if !is_llvm_ptr_slot(program, signature, block, returned) {
                     out.push_str("  store ")
                     append_product_type(mut out, id)

@@ -845,10 +845,16 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
     if k == 19u8 {
         let target_ty = op.decode_type()
         if mettle_ir.is_owned(program, target_ty) {
-            match target_ty {
-                DataType.Product(_) | DataType.Place(Pointee.Product(_), PointerAccess.Mut) | DataType.RegionProduct(_, _) | DataType.Enumeration(_) | DataType.Store(_) => {
+            if let present((_, place_access)) = program.types.product_place(target_ty), let PointerAccess.Mut = place_access {
                     out.push_str("  call void ")
-                    append_drop_address(mut out, target_ty, false)
+                    append_drop_address(mut out, program, target_ty, false)
+                    out.push_str("(ptr ")
+                    append_value(mut out, value_at(block, block_id, base, op.a))
+                    out.push_str(", i32 0)\n")
+                } else { match target_ty {
+                DataType.Product(_) | DataType.RegionProduct(_, _) | DataType.Enumeration(_) | DataType.Store(_) => {
+                    out.push_str("  call void ")
+                    append_drop_address(mut out, program, target_ty, false)
                     out.push_str("(ptr ")
                     append_value(mut out, value_at(block, block_id, base, op.a))
                     out.push_str(", i32 0)\n")
@@ -880,8 +886,8 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
                     append_value(mut out, value_at(block, block_id, base, op.a))
                     out.push_str(", i32 0)\n")
                 },
-                _ => { throw EmitError.InvalidIr(span) }
-            }
+                _ => { throw EmitError.InvalidIr(span) },
+            } }
         }
         return
     }
@@ -938,8 +944,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 append_format(mut out, f", ptr %root{source}, ptr %live{source})\n")
             },
             Operation.AtomicLoad(address, order) => {
-                match slot_data_type(program, signature, block, address) {
-                    DataType.Place(Pointee.Scalar(sc), _) => {
+                if let present((sc, _)) = program.types.scalar_place(slot_data_type(program, signature, block, address)) {
                         let bits = atomic_scalar_bits(sc)
                         if sc.is(Scalar.Bool) {
                             append_format(mut out, f"  %a{index}.r = call i8 @mettle.atomic.load.i8(ptr ")
@@ -953,19 +958,18 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                         if sc.is(Scalar.Bool) {
                             append_format(mut out, f"  %v{index} = trunc i8 %a{index}.r to i1\n")
                         }
-                    },
+                    } else { match slot_data_type(program, signature, block, address) {
                     _ => {
                         append_format(mut out, f"  %v{index} = call ptr @mettle.atomic.load(ptr ")
                         append_value(mut out, value_at(block, block_id, base, address))
                         out.push_str(", i32 ")
                         append_value(mut out, value_at(block, block_id, base, order))
                         out.push_str(")\n")
-                    }
-                }
+                    },
+                } }
             },
             Operation.AtomicCompareExchange(address, expected, desired, success_order, failure_order) => {
-                match slot_data_type(program, signature, block, address) {
-                    DataType.Place(Pointee.Scalar(sc), _) => {
+                if let present((sc, _)) = program.types.scalar_place(slot_data_type(program, signature, block, address)) {
                         let bits = atomic_scalar_bits(sc)
                         if sc.is(Scalar.Bool) {
                             append_format(mut out, f"  %a{index}.e = zext i1 ")
@@ -997,7 +1001,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                             append_value(mut out, value_at(block, block_id, base, failure_order))
                             out.push_str(")\n")
                         }
-                    },
+                    } else { match slot_data_type(program, signature, block, address) {
                     _ => {
                         append_format(mut out, f"  %v{index} = call {{ i1, ptr, ptr }} @mettle.atomic.compare_exchange(ptr ")
                         append_value(mut out, value_at(block, block_id, base, address))
@@ -1010,8 +1014,8 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                         out.push_str(", i32 ")
                         append_value(mut out, value_at(block, block_id, base, failure_order))
                         out.push_str(")\n")
-                    }
-                }
+                    },
+                } }
             },
             Operation.TypeIdentity(identity) => {
                 append_format(mut out, f"  %v{index} = ptrtoint ptr ")
@@ -1097,7 +1101,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                         _ => none
                     }
                 } else { none }
-                if !deref, let DataType.Outcome(out_ty) = root_ty, is_llvm_ptr_type(program, out_ty.ok.value_type()),
+                if !deref, let DataType.Outcome(out_ty) = root_ty, is_llvm_ptr_type(program, program.types.effect_value_type(out_ty.ok)),
                     let present(target) = cap_target,
                     let present(callee) = lookup_function(program, target), let present(err_ty) = callee.error,
                     is_llvm_fat_ptr_type(program, callee.result) {
@@ -1125,7 +1129,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                     append_format(mut out, f" %init.o0.{index}, ptr %init.box.{index}, 1\n  %init.o2.{index} = insertvalue ")
                     append_data_type(mut out, program, root_ty)
                     append_format(mut out, f" %init.o1.{index}, ")
-                    append_data_type(mut out, program, out_ty.err.value_type())
+                    append_data_type(mut out, program, program.types.effect_value_type(out_ty.err))
                     append_format(mut out, f" %init.err.{index}, 2\n  store ")
                     append_data_type(mut out, program, root_ty)
                     append_format(mut out, f" %init.o2.{index}, ptr %root{root}\n  store i1 true, ptr %live{root}\n")
@@ -1165,7 +1169,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 append_value(mut out, value_at(block, block_id, base, place))
                 append_format(mut out, f", i32 0, i32 {member}\n")
                 if let present(value) = operand {
-                    let inner = payload.value_type()
+                    let inner = program.types.copy_value_type(payload)
                     if !is_unit_type(inner) {
                         let deref = needs_place_deref(program, signature, block, inner, value)
                         if deref {
@@ -1414,10 +1418,10 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
             },
             Operation.SliceLength(operand) => {
                 let op_ty = slot_data_type(program, signature, block, operand)
-                let arr_count: usize? = match op_ty {
-                    DataType.Array(arr) | DataType.Place(Pointee.Array(arr), _) => present(arr.count),
-                    _ => store_array_count(program, op_ty)
-                }
+                let arr_count: usize? = if let present((arr, _)) = program.types.array_place(op_ty) { present(arr.count) } else { match op_ty {
+                    DataType.Array(arr) => present(arr.count),
+                    _ => store_array_count(program, op_ty),
+                } }
                 if let present(count) = arr_count {
                     append_format(mut out, f"  %v{index} = add i64 0, {count}\n")
                 } else if is_llvm_ptr_slot(program, signature, block, operand) {
@@ -1455,22 +1459,20 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 append_format(mut out, f" %byte.parts{index}, i64 %byte.len{index}, 1\n")
             },
             Operation.SliceIndex(operand, subscript, scalar, element, writable) => {
-                let by_address = writable || element.is_read_place() ||
+                let by_address = writable || program.types.is_read_place(element) ||
                     (if let DataType.OptionalCell(_, PointerAccess.Mut) = element { true } else { false })
                 let stored = match element {
                     DataType.OptionalCell(product, PointerAccess.Mut) => DataType.Optional(mettle_types.CopyPayload.Product(product)),
-                    other => other.stored_type().or(other)
+                    other => program.types.stored_type(other).or(other)
                 }
                 let raw_bytes = value_at(block, block_id, base, operand)
                 let op_ty = slot_data_type(program, signature, block, operand)
-                let arr_info: (DataType, usize, bool)? = match op_ty {
+                let arr_info: (DataType, usize, bool)? = if let present((arr, place_access)) = program.types.array_place(op_ty), let PointerAccess.Mut = place_access { present((DataType.Array(arr), arr.count, true)) } else if let present((arr, place_access)) = program.types.array_place(op_ty), let PointerAccess.Read = place_access { present((DataType.Array(arr), arr.count, true)) } else { match op_ty {
                     DataType.Array(arr) => present((DataType.Array(arr), arr.count, is_llvm_ptr_slot(program, signature, block, operand))),
-                    DataType.Place(Pointee.Array(arr), PointerAccess.Mut) => present((DataType.Array(arr), arr.count, true)),
-                    DataType.Place(Pointee.Array(arr), PointerAccess.Read) => present((DataType.Array(arr), arr.count, true)),
                     _ => if let present(count) = store_array_count(program, op_ty) {
                         present((op_ty, count, is_llvm_ptr_slot(program, signature, block, operand)))
-                    } else { none }
-                }
+                    } else { none },
+                } }
                 let deref = arr_info.is_none() && is_llvm_ptr_slot(program, signature, block, operand)
                 if let present((arr_ty, _, is_place)) = arr_info {
                     if !is_place {
@@ -1538,14 +1540,12 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
             Operation.SliceRange(operand, lower, upper, inclusive, element) => {
                 let raw_bytes = value_at(block, block_id, base, operand)
                 let op_ty = slot_data_type(program, signature, block, operand)
-                let arr_info: (DataType, usize, bool)? = match op_ty {
+                let arr_info: (DataType, usize, bool)? = if let present((arr, place_access)) = program.types.array_place(op_ty), let PointerAccess.Mut = place_access { present((DataType.Array(arr), arr.count, true)) } else if let present((arr, place_access)) = program.types.array_place(op_ty), let PointerAccess.Read = place_access { present((DataType.Array(arr), arr.count, true)) } else { match op_ty {
                     DataType.Array(arr) => present((DataType.Array(arr), arr.count, is_llvm_ptr_slot(program, signature, block, operand))),
-                    DataType.Place(Pointee.Array(arr), PointerAccess.Mut) => present((DataType.Array(arr), arr.count, true)),
-                    DataType.Place(Pointee.Array(arr), PointerAccess.Read) => present((DataType.Array(arr), arr.count, true)),
                     _ => if let present(count) = store_array_count(program, op_ty) {
                         present((op_ty, count, is_llvm_ptr_slot(program, signature, block, operand)))
-                    } else { none }
-                }
+                    } else { none },
+                } }
                 let deref = arr_info.is_none() && is_llvm_ptr_slot(program, signature, block, operand)
                 if let present((arr_ty, _, is_place)) = arr_info {
                     if !is_place {
@@ -1699,11 +1699,10 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 var effective_source = source
                 var cast_value = value_at(block, block_id, base, operand)
                 let op_ty = slot_data_type(program, signature, block, operand)
-                let enum_id: EnumId? = match op_ty {
+                let enum_id: EnumId? = if let present((eid, place_access)) = program.types.enumeration_place(op_ty), let PointerAccess.Read = place_access { present(eid) } else { match op_ty {
                     DataType.Enumeration(eid) => present(eid),
-                    DataType.Place(Pointee.Enumeration(eid), PointerAccess.Read) => present(eid),
-                    _ => none
-                }
+                    _ => none,
+                } }
                 if let present(eid) = enum_id, let present(item) = enumeration(program, eid), !item.variants.is_empty() {
                     if is_llvm_ptr_slot(program, signature, block, operand) {
                         append_format(mut out, f"  %coerce.{index}.0 = load i32, ptr ")
@@ -2016,8 +2015,8 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 append_format(mut out, f"  %v{index} = insertvalue {{ ptr, i64 }} %sarray.ptr.{index}, i64 {count}, 1\n")
             },
             Operation.ConstructOutcome(outcome, failed, value) => {
-                let ok = outcome.ok.value_type()
-                let err = outcome.err.value_type()
+                let ok = program.types.effect_value_type(outcome.ok)
+                let err = program.types.effect_value_type(outcome.err)
                 let payload = if failed { err } else { ok }
                 if is_unit_type(payload) {
                     let tag = if failed { "true" } else { "false" }
@@ -2072,7 +2071,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
             Operation.ConstructOptional(payload, value) => {
                 if let present(slot) = value {
                     let optional = DataType.Optional(payload)
-                    let data = payload.value_type()
+                    let data = program.types.copy_value_type(payload)
                     let deref = needs_place_deref(program, signature, block, data, slot)
                     let spill = !deref && needs_place_spill(program, signature, block, data, slot)
                     let fat = if !deref && !spill { try check_product_to_fat_ptr(program, signature, block, data, slot, instruction.span) } else { none }
@@ -2135,7 +2134,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 append_format(mut out, f" %site{index}.1, i64 %location{index}.3, 2\n")
             },
             Operation.ConstructStorage(id, arguments) => {
-                if returns_construction(signature, block, block.parameters.len() + offset) {
+                if returns_construction(program, signature, block, block.parameters.len() + offset) {
                     append_format(mut out, f"  %v{index} = getelementptr i8, ptr %result.slot, i64 0\n")
                 }
                 let present(item) = mettle_ir.nominal_product(program, id) else { throw EmitError.InvalidIr(instruction.span) }

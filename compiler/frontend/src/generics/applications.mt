@@ -84,7 +84,9 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
                 } else {
                     let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut applications,
                         substitutions, TypeWork.Target(owner, target, TypeBindings.Outer, depth + 1usize, false))
-                    DataType.Pointer(mettle_types.ThinPointer(access, pointee))
+                    // The store does not exist yet: patched by patch_enum_pointer_fields once it does.
+                    applications.enum_pointer_fields.push((id, ordinal, types.len(), mettle_types.ThinPointer(access, pointee)))
+                    DataType.Scalar(Scalar.Unit)
                 }
             } else if annotation.kind.is(NodeKind.TypeOptional) {
                 let inner = node(parsed, child(parsed, annotation, 0u32))
@@ -111,7 +113,10 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
                     },
                     TypeIdentity.Named(other) => other.value_type(),
                     TypeIdentity.Optional(pointee) => DataType.Optional(try copy_payload_from_pointee(pointee, annotation.span)),
-                    TypeIdentity.Pointer(access, pointee) => DataType.Pointer(mettle_types.ThinPointer(access, pointee)),
+                    TypeIdentity.Pointer(access, pointee) => {
+                        applications.enum_pointer_fields.push((id, ordinal, types.len(), mettle_types.ThinPointer(access, pointee)))
+                        DataType.Scalar(Scalar.Unit)
+                    },
                     TypeIdentity.Store(id) => DataType.Store(id),
                     TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(annotation.span) }
                 }
@@ -610,7 +615,8 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
     read constants: List<Constant>): ProductApplications throws CheckError {
     var applications = ProductApplications(Map<(usize, usize, List<(usize, usize, usize)>), ProductId>(),
         List<List<ProductHeader>>(), Map<List<(usize, usize, usize)>, ProductId>(), List<(ProductId, usize)>(),
-        Map<(usize, usize, List<(usize, usize, usize)>), EnumId>(), List<List<Enumeration>>(), List<(EnumId, usize)>())
+        Map<(usize, usize, List<(usize, usize, usize)>), EnumId>(), List<List<Enumeration>>(), List<(EnumId, usize)>(),
+        List<(EnumId, usize, usize, mettle_types.ThinPointer)>())
     for _ in 0usize..sources.len() {
         applications.pending.push(List<ProductHeader>())
         applications.enum_pending.push(List<Enumeration>())
@@ -906,4 +912,13 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
         }
     }
     take applications
+}
+
+// Gives enum application pointer fields their store types once the store has every nominal.
+internal fn patch_enum_pointer_fields(read store: mettle_types.TypeStore, mut declarations: List<Declarations>,
+    read applications: ProductApplications) {
+    for index in 0usize..applications.enum_pointer_fields.len() {
+        let (id, ordinal, position, pointer) = applications.enum_pointer_fields[index]
+        declarations[id.module_index].enumerations[id.index].variants[ordinal].types[position] = store.thin_pointer(pointer)
+    }
 }

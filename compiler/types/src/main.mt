@@ -1,5 +1,6 @@
 import alloc.vec.List
 pub module store;
+pub module native;
 pub import store.records.TypeId
 pub import store.store.TypeStore
 
@@ -282,9 +283,7 @@ pub copy enum DataType {
     Scalar(Scalar), Product(ProductId), RegionProduct(ProductId, SliceBacking), ExclusiveByteDescriptor(ProductId, SliceBacking), Enumeration(EnumId),
     Array(ScalarArray),
     MutableBytes(SliceBacking), TrackedSlice(SliceElement, SliceBacking),
-    Pointer(ThinPointer), Callable(usize),
-    // A borrowed place of a scalar, product, enumeration or scalar array, read or mutable.
-    Place(Pointee, PointerAccess),
+    Callable(usize),
     Outcome(OutcomeType), Optional(CopyPayload), Text(SliceBacking), ReadByteProduct(ProductId),
     RawBytePointer(ProductId?), ByteSlicePointer(PointerAccess), ReadAtomicPointer(Scalar), AtomicOrdering,
     // A `read T?` parameter place (Read) or the writable cell pointer derived from it (Mut).
@@ -310,14 +309,21 @@ extend CopyPayload {
         match self {
             CopyPayload.Scalar(scalar) => DataType.Scalar(scalar),
             CopyPayload.Product(id) => DataType.Product(id),
-            CopyPayload.ReadProduct(id) => DataType.Place(Pointee.Product(id), PointerAccess.Read),
+            CopyPayload.ReadProduct(_) => panic("read payloads are places: use TypeStore.copy_value_type"),
             CopyPayload.Enumeration(id) => DataType.Enumeration(id),
-            CopyPayload.ReadEnumeration(id) => DataType.Place(Pointee.Enumeration(id), PointerAccess.Read),
+            CopyPayload.ReadEnumeration(_) => panic("read payloads are places: use TypeStore.copy_value_type"),
             CopyPayload.Callable(id) => DataType.Callable(id),
             CopyPayload.Text => DataType.Text(SliceBacking.Anonymous),
             CopyPayload.Erased(shape) => DataType.Erased(shape),
             CopyPayload.Store(id) => DataType.Store(id)
         }
+    }
+    // Whether two payloads have the same value type, without the TypeStore.
+    pub fn same_value_type(other: CopyPayload): bool {
+        if let CopyPayload.ReadProduct(a) = self { return if let CopyPayload.ReadProduct(b) = other { a.is(b) } else { false } }
+        if let CopyPayload.ReadEnumeration(a) = self { return if let CopyPayload.ReadEnumeration(b) = other { a.is(b) } else { false } }
+        if let CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_) = other { return false }
+        self.value_type().is(other.value_type())
     }
     pub fn as_effect(optional: bool = false): EffectPayload {
         if optional { return EffectPayload.Optional(self) }
@@ -330,11 +336,20 @@ extend CopyPayload {
 }
 
 extend EffectPayload {
+    // Whether two payloads have the same value type, without the TypeStore.
+    pub fn same_value_type(other: EffectPayload): bool {
+        if let EffectPayload.Pointer(a) = self { return if let EffectPayload.Pointer(b) = other { a.is(b) } else { false } }
+        if let EffectPayload.Pointer(_) = other { return false }
+        if let EffectPayload.Value(a) = self, let EffectPayload.Value(b) = other { return a.same_value_type(b) }
+        if let EffectPayload.Value(CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_)) = self { return false }
+        if let EffectPayload.Value(CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_)) = other { return false }
+        self.value_type().is(other.value_type())
+    }
     pub fn value_type(): DataType {
         match self {
             EffectPayload.Value(payload) => payload.value_type(),
             EffectPayload.Optional(payload) => DataType.Optional(payload),
-            EffectPayload.Pointer(pointer) => DataType.Pointer(pointer),
+            EffectPayload.Pointer(_) => panic("thin pointers live in the TypeStore: use TypeStore.effect_value_type"),
             EffectPayload.BorrowedBytes => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
             EffectPayload.ByteSlicePointer(access) => DataType.ByteSlicePointer(access)
         }
@@ -380,7 +395,6 @@ extend DataType {
     pub fn is(other: DataType): bool {
         match (self, other) {
             (DataType.Array(left), DataType.Array(right)) => left.is(right),
-            (DataType.Place(left, a), DataType.Place(right, b)) => ThinPointer(a, left).is(ThinPointer(b, right)),
             (DataType.Scalar(left), DataType.Scalar(right)) => left.is(right),
             (DataType.ReadByteProduct(left), DataType.ReadByteProduct(right)) => left.is(right),
             (DataType.RawBytePointer(left), DataType.RawBytePointer(right)) => match (left, right) {
@@ -398,7 +412,6 @@ extend DataType {
             (DataType.Callable(left), DataType.Callable(right)) => left == right,
             (DataType.Erased(left), DataType.Erased(right)) => left == right,
             (DataType.Store(left), DataType.Store(right)) => left.same(right),
-            (DataType.Pointer(left), DataType.Pointer(right)) => left.is(right),
             (DataType.ReadAtomicPointer(left), DataType.ReadAtomicPointer(right)) => left.is(right),
             (DataType.OptionalCell(left, a), DataType.OptionalCell(right, b)) => left.is(right) && a as u32 == b as u32,
             (DataType.AtomicOrdering, DataType.AtomicOrdering) => true,
@@ -496,7 +509,6 @@ extend DataType {
 
     pub fn effect_payload(): EffectPayload? {
         if let DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = self { return present(EffectPayload.BorrowedBytes) }
-        if let DataType.Pointer(pointer) = self { return present(EffectPayload.Pointer(pointer)) }
         if let DataType.ByteSlicePointer(access) = self { return present(EffectPayload.ByteSlicePointer(access)) }
         if let DataType.Optional(payload) = self { return present(payload.as_effect(true)) }
         if let present(payload) = self.copy_payload() { present(payload.as_effect()) } else { none }
@@ -511,63 +523,13 @@ extend DataType {
             DataType.Scalar(Scalar.Never) => none,
             DataType.Scalar(scalar) => present(CopyPayload.Scalar(scalar)),
             DataType.Product(id) | DataType.ReadByteProduct(id) => present(CopyPayload.Product(id)),
-            DataType.Place(Pointee.Product(id), PointerAccess.Read) => present(CopyPayload.ReadProduct(id)),
             DataType.Enumeration(id) => present(CopyPayload.Enumeration(id)),
-            DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) => present(CopyPayload.ReadEnumeration(id)),
             DataType.Callable(id) => present(CopyPayload.Callable(id)),
             DataType.Text(_) => present(CopyPayload.Text),
             DataType.Erased(shape) => present(CopyPayload.Erased(shape)),
             DataType.Store(id) => present(CopyPayload.Store(id)),
             _ => none
         }
-    }
-
-    pub fn as_place(): DataType? {
-        match self {
-            DataType.Array(array) => present(DataType.Place(Pointee.Array(array), PointerAccess.Mut)),
-            DataType.Scalar(scalar) => if scalar.has_scalar_storage() { present(DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut)) } else { none },
-            DataType.Product(id) => present(DataType.Place(Pointee.Product(id), PointerAccess.Mut)),
-            _ => none
-        }
-    }
-
-    pub fn stored_type(): DataType? {
-        match self {
-            DataType.Place(Pointee.Array(array), _) => present(DataType.Array(array)),
-            DataType.Place(Pointee.Scalar(scalar), _) => present(DataType.Scalar(scalar)),
-            DataType.Place(Pointee.Product(id), _) => present(DataType.Product(id)),
-            DataType.Place(Pointee.Enumeration(id), PointerAccess.Read) => present(DataType.Enumeration(id)),
-            _ => none
-        }
-    }
-
-    pub fn is_read_place(): bool {
-        match self {
-            DataType.Place(Pointee.Scalar(_), PointerAccess.Read) | DataType.Place(Pointee.Product(_), PointerAccess.Read) | DataType.Place(Pointee.Enumeration(_), PointerAccess.Read) | DataType.Place(Pointee.Array(_), PointerAccess.Read) => true,
-            _ => false
-        }
-    }
-
-    pub fn is_receiver_borrow(): bool {
-        match self {
-            DataType.Place(Pointee.Product(_), PointerAccess.Read) | DataType.ReadByteProduct(_) => true,
-            _ => false
-        }
-    }
-
-    pub fn as_read_place(): DataType? {
-        match self {
-            DataType.Array(array) => present(DataType.Place(Pointee.Array(array), PointerAccess.Read)),
-            DataType.Scalar(scalar) => if scalar.has_scalar_storage() { present(DataType.Place(Pointee.Scalar(scalar), PointerAccess.Read)) } else { none },
-            DataType.Product(id) => present(DataType.Place(Pointee.Product(id), PointerAccess.Read)),
-            DataType.Enumeration(id) => present(DataType.Place(Pointee.Enumeration(id), PointerAccess.Read)),
-            _ => none
-        }
-    }
-
-    pub fn borrowed_field(): DataType {
-        if let DataType.Optional(CopyPayload.Product(id)) = self { return DataType.OptionalCell(id, PointerAccess.Mut) }
-        if let present(place) = self.as_read_place() { place } else { self }
     }
 
     pub fn is_scalar(expected: Scalar): bool {
@@ -577,7 +539,6 @@ extend DataType {
     pub fn is_c_value(): bool {
         match self {
             DataType.Scalar(scalar) => !scalar.is(Scalar.Char) && scalar.integer_width() != 128u32,
-            DataType.Pointer(pointer) => !pointer.is_scalar_pointee(Scalar.Char),
             _ => false
         }
     }
@@ -585,7 +546,6 @@ extend DataType {
     pub fn is_c_vararg(): bool {
         match self {
             DataType.Scalar(scalar) => self.is_c_value() && scalar.has_scalar_storage(),
-            DataType.Pointer(_) => true,
             _ => false
         }
     }

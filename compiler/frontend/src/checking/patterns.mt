@@ -276,7 +276,7 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
                         ValueType.ReadProduct(product)
                     } else { store_value_type(context, tid) }
                 },
-                _ => ValueType.from_data(ty),
+                _ => ValueType.from_data(context.types.store, ty),
             })
             let slot = if subpattern.kind.is(NodeKind.PatternWildcard) { none }
             else if subpattern.kind.is(NodeKind.PatternArray) {
@@ -296,7 +296,7 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
                     let sub_tag = node(parsed, child(parsed, subpattern, 0u32)).span
                     let sub_alt = try optional_pattern(read bytes[sub_tag.begin as usize..sub_tag.end as usize], sub_arity, subpattern.span)
                     if !sub_alt {
-                        let _ = try bind_variant_payload(context, mut body, subpattern, opt_payload.value_type(), true, false, register_bindings)
+                        let _ = try bind_variant_payload(context, mut body, subpattern, context.types.store.copy_value_type(opt_payload), true, false, register_bindings)
                     }
                 } else if let DataType.Store(tid) = ty {
                     if let present(nested) = store_enum_id(context, tid) {
@@ -495,7 +495,7 @@ internal fn bind_copy_tuple_pattern<region r>(read context: Context<region r>, m
                     let tag = node(parsed, child(parsed, pattern, 0u32)).span
                     let alt = try optional_pattern(read bytes[tag.begin as usize..tag.end as usize], arity, pattern.span)
                     if !alt {
-                        let _ = try bind_variant_payload(context, mut body, pattern, payload.value_type(), true, false, register_bindings)
+                        let _ = try bind_variant_payload(context, mut body, pattern, context.types.store.copy_value_type(payload), true, false, register_bindings)
                     }
                 }
             } else if let TupleComponent.Pointee(Pointee.Store(tid)) = ty {
@@ -576,15 +576,15 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
         return none
     }
     if subpattern.kind.is(NodeKind.PatternArray) {
-        let _ = try check_array_pattern(context, mut body, id, ValueType.from_data(payload), false, register_bindings)
+        let _ = try check_array_pattern(context, mut body, id, ValueType.from_data(context.types.store, payload), false, register_bindings)
         return none
     }
     if subpattern.kind.is(NodeKind.PatternAt) {
-        let _ = try check_subpattern(context, mut body, id, ValueType.from_data(payload), !read_payload, register_bindings)
+        let _ = try check_subpattern(context, mut body, id, ValueType.from_data(context.types.store, payload), !read_payload, register_bindings)
         return none
     }
     if tuple && subpattern.kind.is(NodeKind.PatternTuple) {
-        if let DataType.Place(Pointee.Product(_), PointerAccess.Read) = payload { throw unsupported(subpattern.span) }
+        if let present(_) = context.types.store.read_product_place(payload) { throw unsupported(subpattern.span) }
         if let DataType.Product(product) = payload {
             try bind_copy_tuple_pattern(context, mut body, id, product, register_bindings)
             return none
@@ -612,7 +612,7 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
             let sub_tag = node(parsed, child(parsed, subpattern, 0u32)).span
             let sub_alt = try optional_pattern(read bytes[sub_tag.begin as usize..sub_tag.end as usize], sub_arity, subpattern.span)
             if !sub_alt {
-                let _ = try bind_variant_payload(context, mut body, subpattern, opt_payload.value_type(), true, false,
+                let _ = try bind_variant_payload(context, mut body, subpattern, context.types.store.copy_value_type(opt_payload), true, false,
                     register_bindings, read_payload)
             }
             return none
@@ -673,14 +673,14 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
         let present(product) = store_product_id(context, tid) {
         ValueType.ReadProduct(product)
     } else if writable {
-        match payload {
-            DataType.Place(Pointee.Product(p), _) | DataType.Product(p) => ValueType.Product(p),
+        if let present((p, _)) = context.types.store.product_place(payload) { ValueType.Product(p) } else { match payload {
+            DataType.Product(p) => ValueType.Product(p),
             DataType.Store(tid) => store_value_type(context, tid),
-            _ => ValueType.from_result(payload)
-        }
+            _ => ValueType.from_result(context.types.store, payload),
+        } }
     } else if let DataType.Store(tid) = payload {
         store_value_type(context, tid)
-    } else { ValueType.from_result(payload) }
+    } else { ValueType.from_result(context.types.store, payload) }
     body.bind_local(try name(bytes, parsed, subpattern),
         Local(present(local_val), Binding.Local(index), writable))
     if read_payload, let DataType.Enumeration(enumeration) = payload,
@@ -895,7 +895,7 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
                     let present(Binding.Local(slot)) = fact.binding {
                     body.read_enum_bindings.contains(slot)
                 } else { false }
-            if escaping_read && (read_payload || if let DataType.Place(Pointee.Product(_), PointerAccess.Read) = positive { true } else { false }) {
+            if escaping_read && (read_payload || if let present(_) = context.types.store.read_product_place(positive) { true } else { false }) {
                 if let present(wanted) = expected, value_is_owned(context, present(wanted)) {
                     throw CheckError(CheckPhase.Ownership, node(parsed, branch).span, "a readonly match payload cannot escape its arm")
                 }
@@ -1171,7 +1171,7 @@ internal fn join_tuple_products<region r>(read context: Context<region r>, left:
         if b_ph && !a_ph { l_only = true }
         let ok = match (a, b) {
             (FieldType.Optional(_), FieldType.Optional(_)) => a_ph || b_ph || match (a, b) {
-                (FieldType.Optional(x), FieldType.Optional(y)) => x.value_type().is(y.value_type()),
+                (FieldType.Optional(x), FieldType.Optional(y)) => x.same_value_type(y),
                 _ => false
             },
             (FieldType.Scalar(x), FieldType.Scalar(y)) => x.is(y),
@@ -1511,7 +1511,7 @@ internal fn check_array_pattern<region r>(read context: Context<region r>, mut b
             } else { ValueType.ReadProduct(p) }
             (el, ValueType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous), none)
         },
-        ValueType.TrackedSlice(se, backing) => (ValueType.from_data(se.value_type()), ValueType.TrackedSlice(se, backing), none),
+        ValueType.TrackedSlice(se, backing) => (ValueType.from_data(context.types.store, se.value_type()), ValueType.TrackedSlice(se, backing), none),
         ValueType.Store(tid) => {
             if let present((elem_tid, len_opt, _)) = store_index_info(context, tid) {
                 let slen = if let present(cnt) = len_opt { present(cnt as usize) } else { none }
@@ -1681,7 +1681,7 @@ internal fn check_subpattern<region r>(read context: Context<region r>, mut body
             let tag = node(parsed, child(parsed, pattern, 0u32)).span
             let alt = try optional_pattern(read bytes[tag.begin as usize..tag.end as usize], arity, pattern.span)
             if !alt {
-                let _ = try bind_variant_payload(context, mut body, pattern, payload.value_type(), true, false, register_bindings)
+                let _ = try bind_variant_payload(context, mut body, pattern, context.types.store.copy_value_type(payload), true, false, register_bindings)
             }
             return false
         }
@@ -1737,7 +1737,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             throw CheckError(CheckPhase.Region, item.span, "returned cell payload must come from the declared input source")
         }
         body.record(scrutinee, Fact(none, present(Binding.ReadOptionalCell(storage, payload)), none))
-        return try check_tagged_match(context, mut body, item, DataType.Place(Pointee.Product(payload), PointerAccess.Read), none, reachable, byte_view,
+        return try check_tagged_match(context, mut body, item, context.types.store.place(Pointee.Product(payload), PointerAccess.Read), none, reachable, byte_view,
             expected, source, returning)
     }
     let loan_mark = body.exclusive_loans.mark()
@@ -1809,7 +1809,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                                     let tag = node(parsed, child(parsed, cnode, 0u32)).span
                                     let alt = try optional_pattern(read bytes[tag.begin as usize..tag.end as usize], arity, cnode.span)
                                     if !alt && bind {
-                                        let _ = try bind_variant_payload(context, mut body, cnode, payload.value_type(), true)
+                                        let _ = try bind_variant_payload(context, mut body, cnode, context.types.store.copy_value_type(payload), true)
                                     }
                                 }
                             } else if let ValueType.Store(_) = ety {
@@ -1927,7 +1927,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         }
         let owned = value_is_owned(context, input) && !as_view_call && !is_read_unary
         let read_payload = !taking && owned
-        let res = try check_tagged_match(context, mut body, item, payload.value_type(), none, reachable, byte_view, expected,
+        let res = try check_tagged_match(context, mut body, item, context.types.store.copy_value_type(payload), none, reachable, byte_view, expected,
             none, false, input, read_payload)
         body.exclusive_loans.release_to(loan_mark)
         return res
@@ -2022,7 +2022,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             op.end - op.begin >= 4u32 && read bytes[op.begin as usize..(op.begin as usize + 4usize)] == b"read"
         }
         let owned = value_is_owned(context, input) && !source.kind.is(NodeKind.Capture) && !is_read_unary
-        let res = try check_tagged_match(context, mut body, item, outcome.ok.value_type(), present(outcome.err.value_type()),
+        let res = try check_tagged_match(context, mut body, item, context.types.store.effect_value_type(outcome.ok), present(context.types.store.effect_value_type(outcome.err)),
             reachable, byte_view, expected, none, false, input, !taking && owned)
         if let EffectPayload.BorrowedBytes = outcome.ok, let present(value) = res, value.slice().is_present() {
             throw CheckError(CheckPhase.Region, item.span, "captured receiver slice cannot escape its match")
@@ -2036,7 +2036,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         present(ValueType.Integer(int_ty)) => {
             let iv = ValueType.Integer(int_ty)
             let sc = body.integers.known(iv).or(Scalar.I32)
-            try require_type(mut body, present(iv), ValueType.Concrete(sc), node(parsed, scrutinee).span)
+            try require_type(context.types.store, mut body, present(iv), ValueType.Concrete(sc), node(parsed, scrutinee).span)
             present(sc)
         },
         present(ValueType.Store(tid)) => {

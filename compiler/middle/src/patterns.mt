@@ -7,7 +7,7 @@ import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode, character_value }
 import mettle_types.{ CopyPayload, DataType, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
 import super.{ Builder, LocalValue, LoweringError, Value, Work, child, find_local_slot_in_subtree, owns_value, value_type }
 
-fn lower_let_else(mut builder: Builder, read parsed: Parsed, read expressions: BodyFacts,
+fn lower_let_else<region r>(mut builder: Builder<region r>, read parsed: Parsed, read expressions: BodyFacts,
     read checked: List<CheckedModule>, id: NodeId, value: Value, at: Span, body_root: NodeId): Unit throws LoweringError {
     let item = parsed.nodes[id.index as usize]
     let pattern_id = child(parsed, item, 0usize)
@@ -44,10 +44,10 @@ fn lower_let_else(mut builder: Builder, read parsed: Parsed, read expressions: B
             }
             if let DataType.OptionalCell(prod, PointerAccess.Mut) = value.value_type {
                 let matched_block = if !alternate {
-                    builder.continuation(none, at, false, alloc.vec.from_array([DataType.Place(Pointee.Product(prod), PointerAccess.Read)]))
+                    builder.continuation(none, at, false, alloc.vec.from_array([checked[0usize].types.place(Pointee.Product(prod), PointerAccess.Read)]))
                 } else { builder.continuation(none, at) }
                 let else_target = if alternate {
-                    builder.continuation(none, else_node.span, false, alloc.vec.from_array([DataType.Place(Pointee.Product(prod), PointerAccess.Read)]))
+                    builder.continuation(none, else_node.span, false, alloc.vec.from_array([checked[0usize].types.place(Pointee.Product(prod), PointerAccess.Read)]))
                 } else { builder.continuation(none, else_node.span) }
                 let matched_edge = builder.edge(matched_block)
                 let else_edge = builder.edge(else_target)
@@ -66,9 +66,9 @@ fn lower_let_else(mut builder: Builder, read parsed: Parsed, read expressions: B
             }
             if let DataType.ByteSlicePointer(access) = value.value_type {
                 let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
-                builder.emit_value(Operation.Ext(ExtOp.make(25u8, DataType.Pointer(ptr_ty), value.slot)), DataType.Pointer(ptr_ty), at)
+                builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), value.slot)), checked[0usize].types.thin_pointer(ptr_ty), at)
                 let raw_ptr = try builder.pop_value(at)
-                builder.emit_value(Operation.NullPointer(ptr_ty), DataType.Pointer(ptr_ty), at)
+                builder.emit_value(Operation.NullPointer(ptr_ty), checked[0usize].types.thin_pointer(ptr_ty), at)
                 let null_ptr = try builder.pop_value(at)
                 builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, at)
                 let is_non_null = try builder.pop_value(at)
@@ -99,8 +99,8 @@ fn lower_let_else(mut builder: Builder, read parsed: Parsed, read expressions: B
                 return
             }
             let (positive, negative) = match value.value_type {
-                DataType.Outcome(outcome) => (outcome.ok.value_type(), present(outcome.err.value_type())),
-                DataType.Optional(payload) => (payload.value_type(), none),
+                DataType.Outcome(outcome) => (checked[0usize].types.effect_value_type(outcome.ok), present(checked[0usize].types.effect_value_type(outcome.err))),
+                DataType.Optional(payload) => (checked[0usize].types.copy_value_type(payload), none),
                 _ => throw LoweringError.Inconsistent(at)
             }
             let matched_payload = if alternate { negative } else { present(positive) }
@@ -175,7 +175,7 @@ fn lower_let_else(mut builder: Builder, read parsed: Parsed, read expressions: B
                     let fidx = (position - first) as usize
                     let child_id = parsed.children[position as usize]
                     let ty = if fidx < vtypes.len() { vtypes[fidx] }
-                        else if let present(field) = expressions.expression(child_id), let present(t) = value_type(field) { t }
+                        else if let present(field) = expressions.expression(child_id), let present(t) = value_type(checked[0usize].types, field) { t }
                         else { throw LoweringError.Inconsistent(at) }
                     if owns_value(checked, ty) {
                         owned_fields.push(builder.new_root(ty).root)
@@ -246,7 +246,7 @@ fn can_fail_nested(read parsed: Parsed, read expressions: BodyFacts, first: u32,
     false
 }
 
-pub parent fn lower_pattern_work(mut builder: Builder, task: Work, read source: SourceFile,
+pub parent fn lower_pattern_work<region r>(mut builder: Builder<region r>, task: Work, read source: SourceFile,
     read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
     read signature: frontend.Function): Unit throws LoweringError {
     match task {
@@ -279,7 +279,7 @@ pub parent fn lower_pattern_work(mut builder: Builder, task: Work, read source: 
         },
         Work.BindPayload(id, at) => {
             let payload = try builder.pop_value(at)
-            let stored = if expressions.local_is_addressed(id) && payload.value_type.stored_type().is_none() && payload.value_type.as_place().is_present() {
+            let stored = if expressions.local_is_addressed(id) && checked[0usize].types.stored_type(payload.value_type).is_none() && checked[0usize].types.as_place(payload.value_type).is_present() {
                 try builder.address(payload, at)
                 try builder.pop_value(at)
             } else { payload }
@@ -317,7 +317,7 @@ pub parent fn lower_pattern_work(mut builder: Builder, task: Work, read source: 
                     try builder.bind(expressions, slot, wrapped, at)
                 },
                 present(Binding.Local(slot)) => {
-                    let addressable = value.root.is_none() && value.value_type.as_place().is_present()
+                    let addressable = value.root.is_none() && checked[0usize].types.as_place(value.value_type).is_present()
                     let stored = if expressions.local_is_addressed(slot) && addressable {
                         try builder.address(value, at)
                         try builder.pop_value(at)
@@ -359,7 +359,7 @@ fn enum_test(read expressions: BodyFacts, variant: NodeId, operand: usize, span:
     Operation.EnumTest(owner, bits, operand)
 }
 
-pub parent fn dispatch_pattern(mut builder: Builder, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
+pub parent fn dispatch_pattern<region r>(mut builder: Builder<region r>, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
     pattern: NodeId, matched: usize, missed: usize): Unit throws LoweringError {
     let item = parsed.nodes[pattern.index as usize]
     let count = pattern_count(item)
@@ -400,7 +400,7 @@ pub parent fn dispatch_pattern(mut builder: Builder, read parsed: Parsed, read e
     }
 }
 
-pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
+pub parent fn lower_pattern_test<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
     condition_id: NodeId, span: Span): Unit throws LoweringError {
     let saved_mark = builder.locals.len()
     let condition_node = parsed.nodes[condition_id.index as usize]
@@ -412,7 +412,7 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
         let joined = builder.continuation(present(DataType.Scalar(Scalar.Bool)), span)
         let missed = builder.continuation(none, span)
         if let DataType.OptionalCell(prod, PointerAccess.Mut) = input.value_type {
-            let matched = builder.continuation(none, span, false, alloc.vec.from_array([DataType.Place(Pointee.Product(prod), PointerAccess.Read)]))
+            let matched = builder.continuation(none, span, false, alloc.vec.from_array([checked[0usize].types.place(Pointee.Product(prod), PointerAccess.Read)]))
             let taken = builder.edge(matched)
             let skipped = builder.edge(missed)
             builder.close(Terminator.BranchOptionalCell(prod, input.slot, take taken, take skipped))
@@ -440,9 +440,9 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
         }
         if let DataType.ByteSlicePointer(access) = input.value_type {
             let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
-            builder.emit_value(Operation.Ext(ExtOp.make(25u8, DataType.Pointer(ptr_ty), input.slot)), DataType.Pointer(ptr_ty), span)
+            builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), input.slot)), checked[0usize].types.thin_pointer(ptr_ty), span)
             let raw_ptr = try builder.pop_value(span)
-            builder.emit_value(Operation.NullPointer(ptr_ty), DataType.Pointer(ptr_ty), span)
+            builder.emit_value(Operation.NullPointer(ptr_ty), checked[0usize].types.thin_pointer(ptr_ty), span)
             let null_ptr = try builder.pop_value(span)
             builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, span)
             let is_non_null = try builder.pop_value(span)
@@ -478,7 +478,7 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
         }
         let DataType.Optional(payload) = input.value_type else { throw LoweringError.Inconsistent(span) }
         if let present(src_root) = input.root {
-            let dest = builder.new_root(payload.value_type())
+            let dest = builder.new_root(checked[0usize].types.copy_value_type(payload))
             let present(dest_root) = dest.root else { throw LoweringError.Inconsistent(span) }
             let matched = builder.continuation(none, span)
             let taken = builder.edge(matched)
@@ -507,11 +507,11 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
                     let sub_missed = builder.continuation(none, span)
                     let borrowed = match dest.value_type {
                         DataType.Enumeration(owner) => {
-                            builder.emit_value(Operation.BorrowOwned(dest_root, false), DataType.Place(Pointee.Enumeration(owner), PointerAccess.Read), span)
+                            builder.emit_value(Operation.BorrowOwned(dest_root, false), checked[0usize].types.place(Pointee.Enumeration(owner), PointerAccess.Read), span)
                             try builder.pop_value(span)
                         },
                         DataType.Product(prod) => {
-                            builder.emit_value(Operation.BorrowOwned(dest_root, false), DataType.Place(Pointee.Product(prod), PointerAccess.Read), span)
+                            builder.emit_value(Operation.BorrowOwned(dest_root, false), checked[0usize].types.place(Pointee.Product(prod), PointerAccess.Read), span)
                             try builder.pop_value(span)
                         },
                         _ => dest
@@ -536,7 +536,7 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
             builder.enter(joined)
             return
         }
-        let matched = builder.continuation(present(payload.value_type()), span)
+        let matched = builder.continuation(present(checked[0usize].types.copy_value_type(payload)), span)
         let taken = builder.edge(matched)
         let skipped = builder.edge(missed)
         builder.close(Terminator.SwitchOptional(payload, input.slot, take taken, take skipped))
@@ -584,7 +584,7 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
     if let present(src_root) = input.root {
         match input.value_type {
             DataType.Enumeration(owner) => {
-                builder.emit_value(Operation.BorrowOwned(src_root, false), DataType.Place(Pointee.Enumeration(owner), PointerAccess.Read), span)
+                builder.emit_value(Operation.BorrowOwned(src_root, false), checked[0usize].types.place(Pointee.Enumeration(owner), PointerAccess.Read), span)
                 let borrowed = try builder.pop_value(span)
                 let sub_missed = builder.continuation(none, span)
                 try lower_nested_pattern(mut builder, source, parsed, expressions, checked, pattern, borrowed, present(sub_missed), saved_mark, none)
@@ -599,7 +599,7 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
                 builder.close(Terminator.Jump(take miss_e))
             },
             DataType.Product(prod) => {
-                builder.emit_value(Operation.BorrowOwned(src_root, false), DataType.Place(Pointee.Product(prod), PointerAccess.Read), span)
+                builder.emit_value(Operation.BorrowOwned(src_root, false), checked[0usize].types.place(Pointee.Product(prod), PointerAccess.Read), span)
                 let borrowed = try builder.pop_value(span)
                 let sub_missed = builder.continuation(none, span)
                 try lower_nested_pattern(mut builder, source, parsed, expressions, checked, pattern, borrowed, present(sub_missed), saved_mark, none)
@@ -614,7 +614,7 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
                 builder.close(Terminator.Jump(take miss_e))
             },
             DataType.Optional(payload) if item.kind.is(NodeKind.PatternOr) => {
-                let dest = builder.new_root(payload.value_type())
+                let dest = builder.new_root(checked[0usize].types.copy_value_type(payload))
                 let present(dest_root) = dest.root else { throw LoweringError.Inconsistent(span) }
                 let opt_some = builder.continuation(none, span)
                 let opt_none = builder.continuation(none, span)
@@ -642,11 +642,11 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
                 builder.enter(opt_some)
                 let test_dest = match dest.value_type {
                     DataType.Enumeration(owner) => {
-                        builder.emit_value(Operation.BorrowOwned(dest_root, false), DataType.Place(Pointee.Enumeration(owner), PointerAccess.Read), span)
+                        builder.emit_value(Operation.BorrowOwned(dest_root, false), checked[0usize].types.place(Pointee.Enumeration(owner), PointerAccess.Read), span)
                         try builder.pop_value(span)
                     },
                     DataType.Product(prod) => {
-                        builder.emit_value(Operation.BorrowOwned(dest_root, false), DataType.Place(Pointee.Product(prod), PointerAccess.Read), span)
+                        builder.emit_value(Operation.BorrowOwned(dest_root, false), checked[0usize].types.place(Pointee.Product(prod), PointerAccess.Read), span)
                         try builder.pop_value(span)
                     },
                     _ => dest
@@ -700,7 +700,7 @@ pub parent fn lower_pattern_test(mut builder: Builder, read source: SourceFile, 
     builder.enter(joined)
 }
 
-pub parent fn field_data_type(field: FieldType, span: Span): DataType throws LoweringError {
+pub parent fn field_data_type(read types: mettle_types.TypeStore, field: FieldType, span: Span): DataType throws LoweringError {
     match field {
         FieldType.Scalar(scalar) => DataType.Scalar(scalar),
         FieldType.Array(array) => DataType.Array(array),
@@ -714,36 +714,36 @@ pub parent fn field_data_type(field: FieldType, span: Span): DataType throws Low
             let present(element) = SliceElement.from_pointee(pointee) else { throw LoweringError.Inconsistent(span) }
             SliceBacking.Anonymous.view(element)
         },
-        FieldType.RegionProduct(target, 0usize, PointerAccess.Read) => DataType.Place(Pointee.Product(target), PointerAccess.Read),
-        FieldType.RegionProduct(target, 0usize, PointerAccess.Mut) => DataType.Place(Pointee.Product(target), PointerAccess.Mut),
+        FieldType.RegionProduct(target, 0usize, PointerAccess.Read) => types.place(Pointee.Product(target), PointerAccess.Read),
+        FieldType.RegionProduct(target, 0usize, PointerAccess.Mut) => types.place(Pointee.Product(target), PointerAccess.Mut),
         FieldType.ErasedMutWrite(target, 0usize) => DataType.Product(target),
         FieldType.Optional(payload) => DataType.Optional(payload),
         FieldType.Outcome(outcome) => DataType.Outcome(outcome),
         FieldType.Callable(id) => DataType.Callable(id),
         FieldType.ByteSlicePointer(access) => DataType.ByteSlicePointer(access),
         FieldType.ErasedPointer(_, shape) => DataType.Erased(shape),
-        FieldType.ThinPointer(access, pointee) => DataType.Pointer(mettle_types.ThinPointer(access, pointee)),
+        FieldType.ThinPointer(access, pointee) => types.thin_pointer(mettle_types.ThinPointer(access, pointee)),
         FieldType.Store(id) => DataType.Store(id),
         _ => { throw LoweringError.Inconsistent(span) }
     }
 }
 
-pub parent fn split_owned_product(mut builder: Builder, read checked: List<CheckedModule>, product: ProductId,
+pub parent fn split_owned_product<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, product: ProductId,
     source_root: usize, span: Span, retain_field_drop_order: bool = false): List<Value> throws LoweringError {
     let fields = read checked[product.module_index].products[product.index].fields
     var types = with_capacity<DataType>(fields.len())
     var needs_borrow = false
     var mutable_borrow = false
     for field in fields.as_slice() {
-        let ty = try field_data_type(field.field_type, span)
+        let ty = try field_data_type(checked[0usize].types, field.field_type, span)
         if !owns_value(checked, ty) {
             needs_borrow = true
-            if let DataType.Place(Pointee.Product(_), PointerAccess.Mut) = ty { mutable_borrow = true }
+            if let present(_) = checked[0usize].types.mut_product_place(ty) { mutable_borrow = true }
         }
         types.push(ty)
     }
     let borrowed = if needs_borrow {
-        let place_ty = if mutable_borrow { DataType.Place(Pointee.Product(product), PointerAccess.Mut) } else { DataType.Place(Pointee.Product(product), PointerAccess.Read) }
+        let place_ty = if mutable_borrow { checked[0usize].types.place(Pointee.Product(product), PointerAccess.Mut) } else { checked[0usize].types.place(Pointee.Product(product), PointerAccess.Read) }
         builder.emit_value(Operation.BorrowOwned(source_root, mutable_borrow), place_ty, span)
         present((try builder.pop_value(span)).slot)
     } else { none }
@@ -772,7 +772,7 @@ pub parent fn split_owned_product(mut builder: Builder, read checked: List<Check
     results
 }
 
-pub parent fn nested_miss_edge(mut builder: Builder, missed_blk: usize?, mark: usize, at: Span): Edge {
+pub parent fn nested_miss_edge<region r>(mut builder: Builder<region r>, missed_blk: usize?, mark: usize, at: Span): Edge {
     if let present(mb) = missed_blk {
         var has_owned = false
         for li in mark..builder.locals.len() {
@@ -892,12 +892,12 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
     if let present(pf) = expressions.expression(pat_id) {
         match pf.binding {
             present(Binding.Local(slot)) => {
-                let ty_opt = if let present(t) = value_type(pf) { present(t) } else { expected_ty }
+                let ty_opt = if let present(t) = value_type(checked[0usize].types, pf) { present(t) } else { expected_ty }
                 if let present(ty) = ty_opt {
                     var seen = false
                     for s in slots.as_slice() { if s == slot { seen = true; break } }
                     if !seen {
-                        let stored_ty = if read_mode && owns_value(checked, ty) { ty.borrowed_field() } else { ty }
+                        let stored_ty = if read_mode && owns_value(checked, ty) { checked[0usize].types.borrowed_field(ty) } else { ty }
                         slots.push(slot)
                         types.push(stored_ty)
                     }
@@ -905,19 +905,19 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
                 return
             },
             present(Binding.OptionalPattern(present(slot))) | present(Binding.TaggedPattern(_, present(slot))) => {
-                let ty = if let present(DataType.Optional(payload)) = value_type(pf) {
-                    payload.value_type()
-                } else if let present(DataType.Outcome(outcome)) = value_type(pf) {
-                    if let present(Binding.TaggedPattern(true, _)) = pf.binding { outcome.err.value_type() } else { outcome.ok.value_type() }
-                } else if let present(t) = value_type(pf) { t }
-                else if let present(DataType.Optional(payload)) = expected_ty { payload.value_type() }
+                let ty = if let present(DataType.Optional(payload)) = value_type(checked[0usize].types, pf) {
+                    checked[0usize].types.copy_value_type(payload)
+                } else if let present(DataType.Outcome(outcome)) = value_type(checked[0usize].types, pf) {
+                    if let present(Binding.TaggedPattern(true, _)) = pf.binding { checked[0usize].types.effect_value_type(outcome.err) } else { checked[0usize].types.effect_value_type(outcome.ok) }
+                } else if let present(t) = value_type(checked[0usize].types, pf) { t }
+                else if let present(DataType.Optional(payload)) = expected_ty { checked[0usize].types.copy_value_type(payload) }
                 else if let present(DataType.Outcome(outcome)) = expected_ty {
-                    if let present(Binding.TaggedPattern(true, _)) = pf.binding { outcome.err.value_type() } else { outcome.ok.value_type() }
+                    if let present(Binding.TaggedPattern(true, _)) = pf.binding { checked[0usize].types.effect_value_type(outcome.err) } else { checked[0usize].types.effect_value_type(outcome.ok) }
                 } else if let present(t) = expected_ty { t } else { return }
                 var seen = false
                 for s in slots.as_slice() { if s == slot { seen = true; break } }
                 if !seen {
-                    let stored_ty = if read_mode && owns_value(checked, ty) { ty.borrowed_field() } else { ty }
+                    let stored_ty = if read_mode && owns_value(checked, ty) { checked[0usize].types.borrowed_field(ty) } else { ty }
                     slots.push(slot)
                     types.push(stored_ty)
                 }
@@ -925,9 +925,9 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
             },
             present(Binding.OptionalPattern(none)) | present(Binding.TaggedPattern(_, none)) => {
                 if pnode.children.end - pnode.children.begin >= 2u32 {
-                    let sub_ty: DataType? = if let present(DataType.Optional(payload)) = expected_ty { present(payload.value_type()) }
+                    let sub_ty: DataType? = if let present(DataType.Optional(payload)) = expected_ty { present(checked[0usize].types.copy_value_type(payload)) }
                         else if let present(DataType.Outcome(outcome)) = expected_ty {
-                            if let present(Binding.TaggedPattern(true, _)) = pf.binding { present(outcome.err.value_type()) } else { present(outcome.ok.value_type()) }
+                            if let present(Binding.TaggedPattern(true, _)) = pf.binding { present(checked[0usize].types.effect_value_type(outcome.err)) } else { present(checked[0usize].types.effect_value_type(outcome.ok)) }
                         } else if let present(DataType.ByteSlicePointer(_)) = expected_ty { present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
                         else { none }
                     collect_pattern_bindings(source, parsed, expressions, checked, child(parsed, pnode, 1usize), mut slots, mut types, read_mode, scope_node, sub_ty)
@@ -944,12 +944,12 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
                         present(checked[owner.module_index].enumerations[owner.index].variants[ordinal].types[fidx])
                     } else { none }
                     if let present(cf) = expressions.expression(cid), let present(Binding.Local(slot)) = cf.binding {
-                        let ty_opt = if let present(t) = value_type(cf) { present(t) } else { fty }
+                        let ty_opt = if let present(t) = value_type(checked[0usize].types, cf) { present(t) } else { fty }
                         if let present(ty) = ty_opt {
                             var seen = false
                             for s in slots.as_slice() { if s == slot { seen = true; break } }
                             if !seen {
-                                let stored_ty = if read_mode && owns_value(checked, ty) { ty.borrowed_field() } else { ty }
+                                let stored_ty = if read_mode && owns_value(checked, ty) { checked[0usize].types.borrowed_field(ty) } else { ty }
                                 slots.push(slot)
                                 types.push(stored_ty)
                             }
@@ -965,7 +965,7 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
                 for pos in pnode.children.begin..pnode.children.end {
                     let ci = (pos - pnode.children.begin) as usize
                     let cty: DataType? = if let present(p) = prod_opt, ci < checked[p.module_index].products[p.index].fields.len() {
-                        match capture field_data_type(checked[p.module_index].products[p.index].fields[ci].field_type, pnode.span) {
+                        match capture field_data_type(checked[0usize].types, checked[p.module_index].products[p.index].fields[ci].field_type, pnode.span) {
                             success(dt) => present(dt),
                             failure(_) => none
                         }
@@ -983,7 +983,7 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
             var seen = false
             for s in slots.as_slice() { if s == slot { seen = true; break } }
             if !seen {
-                let stored_ty = if read_mode && owns_value(checked, ty) { ty.borrowed_field() } else { ty }
+                let stored_ty = if read_mode && owns_value(checked, ty) { checked[0usize].types.borrowed_field(ty) } else { ty }
                 slots.push(slot)
                 types.push(stored_ty)
             }
@@ -992,13 +992,13 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
     }
     if pnode.kind.is(NodeKind.PatternVariant) {
         if let present(DataType.Optional(payload)) = expected_ty, pnode.children.end - pnode.children.begin >= 2u32 {
-            collect_pattern_bindings(source, parsed, expressions, checked, child(parsed, pnode, 1usize), mut slots, mut types, read_mode, scope_node, present(payload.value_type()))
+            collect_pattern_bindings(source, parsed, expressions, checked, child(parsed, pnode, 1usize), mut slots, mut types, read_mode, scope_node, present(checked[0usize].types.copy_value_type(payload)))
             return
         }
         if let present(DataType.Outcome(outcome)) = expected_ty, pnode.children.end - pnode.children.begin >= 2u32 {
             let tag = parsed.nodes[child(parsed, pnode, 0usize).index as usize].span
             let is_err = read source.bytes.as_slice()[tag.begin as usize..tag.end as usize] == b"failure"
-            let inner_ty = if is_err { outcome.err.value_type() } else { outcome.ok.value_type() }
+            let inner_ty = if is_err { checked[0usize].types.effect_value_type(outcome.err) } else { checked[0usize].types.effect_value_type(outcome.ok) }
             collect_pattern_bindings(source, parsed, expressions, checked, child(parsed, pnode, 1usize), mut slots, mut types, read_mode, scope_node, present(inner_ty))
             return
         }
@@ -1006,10 +1006,7 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
             collect_pattern_bindings(source, parsed, expressions, checked, child(parsed, pnode, 1usize), mut slots, mut types, read_mode, scope_node, present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)))
             return
         }
-        let enum_owner: EnumId? = match expected_ty {
-            present(DataType.Enumeration(o)) | present(DataType.Place(Pointee.Enumeration(o), PointerAccess.Read)) => present(o),
-            _ => none
-        }
+        let enum_owner: EnumId? = if let present(ty) = expected_ty { checked[0usize].types.enumeration_or_read_place(ty) } else { none }
         if let present(owner) = enum_owner, let present((ord, first)) = resolve_pattern_variant(source, parsed, checked, owner, pnode) {
             let vtypes = read checked[owner.module_index].enumerations[owner.index].variants[ord].types
             for pos in first..pnode.children.end {
@@ -1033,13 +1030,12 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
         return
     }
     if pnode.kind.is(NodeKind.PatternArray) {
-        let elem_ty: DataType? = match expected_ty {
-            present(DataType.Array(a) | DataType.Place(Pointee.Array(a), _)) => present(DataType.Scalar(a.element)),
+        let elem_ty: DataType? = if let present(a) = checked[0usize].types.array_or_place_opt(expected_ty) { present(DataType.Scalar(a.element)) } else { match expected_ty {
             present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.MutableBytes(_)) => present(DataType.Scalar(Scalar.U8)),
-            present(DataType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous)) => present(if checked[p.module_index].products[p.index].copyable { DataType.Product(p) } else { DataType.Place(Pointee.Product(p), PointerAccess.Read) }),
+            present(DataType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous)) => present(if checked[p.module_index].products[p.index].copyable { DataType.Product(p) } else { checked[0usize].types.place(Pointee.Product(p), PointerAccess.Read) }),
             present(DataType.TrackedSlice(se, _)) => present(se.value_type()),
             _ => none
-        }
+        } }
         let total = (pnode.children.end - pnode.children.begin) as usize
         for ci in 0usize..total {
             let cid = child(parsed, pnode, ci)
@@ -1048,11 +1044,9 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
             if cn.kind.is(NodeKind.PatternAt) && cn.children.end - cn.children.begin >= 2u32 &&
                 parsed.nodes[child(parsed, cn, 1usize).index as usize].kind.is(NodeKind.PatternRest) {
                 let name_id = child(parsed, cn, 0usize)
-                let rest_ty: DataType? = match expected_ty {
-                    present(DataType.Array(a) | DataType.Place(Pointee.Array(a), _)) =>
-                        present(DataType.Array(ScalarArray(a.element, a.count - (total - 1usize)))),
-                    _ => expected_ty
-                }
+                let rest_ty: DataType? = if let present(a) = checked[0usize].types.array_or_place_opt(expected_ty) {
+                    present(DataType.Array(ScalarArray(a.element, a.count - (total - 1usize))))
+                } else { expected_ty }
                 collect_pattern_bindings(source, parsed, expressions, checked, name_id, mut slots, mut types, read_mode, scope_node, rest_ty)
                 continue
             }
@@ -1065,7 +1059,7 @@ pub parent fn collect_pattern_bindings(read source: SourceFile, read parsed: Par
         for pos in pnode.children.begin..pnode.children.end {
             let ci = (pos - pnode.children.begin) as usize
             let cty: DataType? = if let present(p) = prod_opt, ci < checked[p.module_index].products[p.index].fields.len() {
-                match capture field_data_type(checked[p.module_index].products[p.index].fields[ci].field_type, pnode.span) {
+                match capture field_data_type(checked[0usize].types, checked[p.module_index].products[p.index].fields[ci].field_type, pnode.span) {
                     success(dt) => present(dt),
                     failure(_) => none
                 }
@@ -1148,7 +1142,7 @@ pub parent fn scalar_pattern_bits(read source: SourceFile, read parsed: Parsed, 
     none
 }
 
-pub parent fn lower_array_pattern(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts,
+pub parent fn lower_array_pattern<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts,
     read checked: List<CheckedModule>, pat_id: NodeId, value: Value, missed_blk: usize?, mark: usize,
     scope_node: NodeId? = none): Unit throws LoweringError {
     let pnode = parsed.nodes[pat_id.index as usize]
@@ -1181,11 +1175,10 @@ pub parent fn lower_array_pattern(mut builder: Builder, read source: SourceFile,
     let prefix_len = rest_pos.or(total_for_prefix)
     let suffix_len = if has_rest { total - 1usize - prefix_len } else { 0usize }
     let min_len = prefix_len + suffix_len
-    let arr_opt: (ScalarArray, bool)? = match value.value_type {
+    let arr_opt: (ScalarArray, bool)? = if let present((a, _)) = checked[0usize].types.array_place(value.value_type) { present((a, true)) } else { match value.value_type {
         DataType.Array(a) => present((a, false)),
-        DataType.Place(Pointee.Array(a), _) => present((a, true)),
-        _ => none
-    }
+        _ => none,
+    } }
     if let present((arr, is_place)) = arr_opt {
         if (!has_rest && arr.count != total) || (has_rest && arr.count < min_len) {
             let no_e = nested_miss_edge(mut builder, missed_blk, mark, at)
@@ -1196,9 +1189,9 @@ pub parent fn lower_array_pattern(mut builder: Builder, read source: SourceFile,
             try builder.address(value, at)
             try builder.pop_value(at)
         }
-        let elem_place_ty = if let DataType.Place(Pointee.Array(_), PointerAccess.Mut) = base_place.value_type {
-            DataType.Place(Pointee.Scalar(arr.element), PointerAccess.Mut)
-        } else { DataType.Place(Pointee.Scalar(arr.element), PointerAccess.Read) }
+        let elem_place_ty = if checked[0usize].types.mut_array_place(base_place.value_type).is_present() {
+            checked[0usize].types.place(Pointee.Scalar(arr.element), PointerAccess.Mut)
+        } else { checked[0usize].types.place(Pointee.Scalar(arr.element), PointerAccess.Read) }
         let saved_base = builder.values.len()
         builder.values.push(base_place)
         for ci in 0usize..total {
@@ -1298,26 +1291,26 @@ pub parent fn lower_array_pattern(mut builder: Builder, read source: SourceFile,
         }
         if let DataType.Product(prod) = elem_dt, owns_value(checked, DataType.Product(prod)) {
             builder.emit_value(Operation.Ext(ExtOp(21u8, 0u8, 1u8, Scalar.Unit,
-                prod.module_index, prod.index, cur_base.slot, idx_slot, 0usize)), DataType.Place(Pointee.Product(prod), PointerAccess.Read), at)
+                prod.module_index, prod.index, cur_base.slot, idx_slot, 0usize)), checked[0usize].types.place(Pointee.Product(prod), PointerAccess.Read), at)
         } else if let DataType.Optional(CopyPayload.Product(prod)) = elem_dt, owns_value(checked, DataType.Product(prod)) {
             builder.emit_value(Operation.Ext(ExtOp(21u8, 1u8, 1u8, Scalar.Unit,
                 prod.module_index, prod.index, cur_base.slot, idx_slot, 0usize)), DataType.OptionalCell(prod, PointerAccess.Mut), at)
         } else if let DataType.Store(id) = elem_dt, owns_value(checked, elem_dt) {
-            let ptr_ty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Store(id)))
+            let ptr_ty = checked[0usize].types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Store(id)))
             builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_ty, cur_base.slot)), ptr_ty, at)
             let base_ptr = try builder.pop_value(at)
             builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_dt, base_ptr.slot, idx_slot)), ptr_ty, at)
             let elem_ptr = try builder.pop_value(at)
             builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem_dt, elem_ptr.slot)), elem_dt, at)
         } else if let DataType.Optional(CopyPayload.Store(id)) = elem_dt, owns_value(checked, elem_dt) {
-            let ptr_ty = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Optional(CopyPayload.Store(id))))
+            let ptr_ty = checked[0usize].types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Optional(CopyPayload.Store(id))))
             builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_ty, cur_base.slot)), ptr_ty, at)
             let base_ptr = try builder.pop_value(at)
             builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_dt, base_ptr.slot, idx_slot)), ptr_ty, at)
             let elem_ptr = try builder.pop_value(at)
             builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem_dt, elem_ptr.slot)), elem_dt, at)
         } else {
-            let res_dt = if owns_value(checked, elem_dt) { elem_dt.borrowed_field() } else { elem_dt }
+            let res_dt = if owns_value(checked, elem_dt) { checked[0usize].types.borrowed_field(elem_dt) } else { elem_dt }
             builder.emit_value(Operation.SliceIndex(cur_base.slot, idx_slot, Scalar.Usize, res_dt, false), res_dt, at)
         }
         let elem_v = try builder.pop_value(at)
@@ -1326,7 +1319,7 @@ pub parent fn lower_array_pattern(mut builder: Builder, read source: SourceFile,
     builder.values.truncate(saved_base)
 }
 
-pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts,
+pub parent fn lower_nested_pattern<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts,
     read checked: List<CheckedModule>, pat_id: NodeId, value: Value, missed_blk: usize?, mark: usize,
     scope_node: NodeId? = none): Unit throws LoweringError {
     let pnode = parsed.nodes[pat_id.index as usize]
@@ -1350,10 +1343,10 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
             find_local_slot_in_subtree(source, parsed, expressions, builder, sid, sp, n_span.end)
         } else { none }
         if let present(slot) = n_slot {
-            let bound_val = if value.root.is_none() && expressions.local_is_addressed(slot) && value.value_type.stored_type().is_none() && value.value_type.as_place().is_present() {
+            let bound_val = if value.root.is_none() && expressions.local_is_addressed(slot) && checked[0usize].types.stored_type(value.value_type).is_none() && checked[0usize].types.as_place(value.value_type).is_present() {
                 try builder.address(value, n_span)
                 try builder.pop_value(n_span)
-            } else if value.root.is_none() && !expressions.local_is_addressed(slot) && value.value_type.stored_type().is_present() && !value.value_type.is_read_place() {
+            } else if value.root.is_none() && !expressions.local_is_addressed(slot) && checked[0usize].types.stored_type(value.value_type).is_present() && !checked[0usize].types.is_read_place(value.value_type) {
                 try builder.load(value, n_span)
             } else { value }
             try builder.bind(expressions, slot, bound_val, n_span)
@@ -1363,7 +1356,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
     }
     if pnode.kind.is(NodeKind.PatternOr) {
         let sub_n = pattern_count(pnode)
-        let read_mode = value.value_type.is_read_place()
+        let read_mode = checked[0usize].types.is_read_place(value.value_type)
         var or_slots = List<usize>()
         var or_types = List<DataType>()
         collect_pattern_bindings(source, parsed, expressions, checked, pat_id, mut or_slots, mut or_types, read_mode, scope_node, present(value.value_type))
@@ -1424,7 +1417,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
             bound_vals.reverse()
             for bi in 0usize..prefix {
                 let bv = bound_vals[bi]
-                let stored = if bv.root.is_none() && expressions.local_is_addressed(param_slots[bi]) && bv.value_type.stored_type().is_none() && bv.value_type.as_place().is_present() {
+                let stored = if bv.root.is_none() && expressions.local_is_addressed(param_slots[bi]) && checked[0usize].types.stored_type(bv.value_type).is_none() && checked[0usize].types.as_place(bv.value_type).is_present() {
                     try builder.address(bv, at)
                     try builder.pop_value(at)
                 } else { bv }
@@ -1439,7 +1432,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
     if let present(pf) = expressions.expression(pat_id) {
         match pf.binding {
             present(Binding.Local(slot)) => {
-                let stored = if value.root.is_none() && expressions.local_is_addressed(slot) && value.value_type.stored_type().is_none() && value.value_type.as_place().is_present() {
+                let stored = if value.root.is_none() && expressions.local_is_addressed(slot) && checked[0usize].types.stored_type(value.value_type).is_none() && checked[0usize].types.as_place(value.value_type).is_present() {
                     try builder.address(value, at)
                     try builder.pop_value(at)
                 } else { value }
@@ -1453,9 +1446,9 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
             present(Binding.OptionalPattern(binding_index)) | present(Binding.TaggedPattern(false, binding_index)) => {
                 if let DataType.ByteSlicePointer(access) = value.value_type {
                     let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
-                    builder.emit_value(Operation.Ext(ExtOp.make(25u8, DataType.Pointer(ptr_ty), value.slot)), DataType.Pointer(ptr_ty), at)
+                    builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), value.slot)), checked[0usize].types.thin_pointer(ptr_ty), at)
                     let raw_ptr = try builder.pop_value(at)
-                    builder.emit_value(Operation.NullPointer(ptr_ty), DataType.Pointer(ptr_ty), at)
+                    builder.emit_value(Operation.NullPointer(ptr_ty), checked[0usize].types.thin_pointer(ptr_ty), at)
                     let null_ptr = try builder.pop_value(at)
                     builder.emit(Operation.PointerEqual(false, raw_ptr.slot, null_ptr.slot), Scalar.Bool, at)
                     let is_non_null = try builder.pop_value(at)
@@ -1476,7 +1469,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
                     return
                 }
                 let DataType.Optional(payload) = value.value_type else { throw LoweringError.Inconsistent(at) }
-                let pay_ty = payload.value_type()
+                let pay_ty = checked[0usize].types.copy_value_type(payload)
                 let no_e = nested_miss_edge(mut builder, missed_blk, mark, at)
                 if let present(src_root) = value.root {
                     let dest = builder.new_root(pay_ty)
@@ -1504,7 +1497,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
             },
             present(Binding.TaggedPattern(true, _)) => {
                 if let DataType.Optional(payload) = value.value_type {
-                    let pay_ty = payload.value_type()
+                    let pay_ty = checked[0usize].types.copy_value_type(payload)
                     let no_blk = builder.continuation(none, at)
                     let no_e = builder.edge(no_blk)
                     if let present(src_root) = value.root {
@@ -1546,16 +1539,16 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
                     builder.enter(matched)
                     return
                 }
-                if let DataType.Place(Pointee.Enumeration(_), PointerAccess.Read) = value.value_type {
+                if let present(_) = checked[0usize].types.read_enumeration_place(value.value_type) {
                     var field_types = with_capacity<DataType>((end - first) as usize)
                     for pos in first..end {
                         let fidx = (pos - first) as usize
                         let cid = parsed.children[pos as usize]
                         let fty = if fidx < vtypes.len() {
                             let ft = vtypes[fidx]
-                            if owns_value(checked, ft) { ft.borrowed_field() } else { ft }
-                        } else if let present(cf) = expressions.expression(cid), let present(t) = value_type(cf) {
-                            if owns_value(checked, t) { t.borrowed_field() } else { t }
+                            if owns_value(checked, ft) { checked[0usize].types.borrowed_field(ft) } else { ft }
+                        } else if let present(cf) = expressions.expression(cid), let present(t) = value_type(checked[0usize].types, cf) {
+                            if owns_value(checked, t) { checked[0usize].types.borrowed_field(t) } else { t }
                         } else { throw LoweringError.Inconsistent(at) }
                         field_types.push(fty)
                     }
@@ -1599,13 +1592,13 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
                         let cid = parsed.children[pos as usize]
                         if fidx < vtypes.len() && owns_value(checked, vtypes[fidx]),
                             let present(cf) = expressions.expression(cid),
-                            let present(t) = value_type(cf), !owns_value(checked, t) {
+                            let present(t) = value_type(checked[0usize].types, cf), !owns_value(checked, t) {
                             any_borrowed = true
                             break
                         }
                     }
                     if any_borrowed {
-                        builder.emit_value(Operation.BorrowOwned(src_root, false), DataType.Place(Pointee.Enumeration(owner), PointerAccess.Read), at)
+                        builder.emit_value(Operation.BorrowOwned(src_root, false), checked[0usize].types.place(Pointee.Enumeration(owner), PointerAccess.Read), at)
                         let borrowed_enum = try builder.pop_value(at)
                         var field_types = with_capacity<DataType>((end - first) as usize)
                         for pos in first..end {
@@ -1613,9 +1606,9 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
                             let cid = parsed.children[pos as usize]
                             let fty = if fidx < vtypes.len() {
                                 let ft = vtypes[fidx]
-                                if owns_value(checked, ft) { ft.borrowed_field() } else { ft }
-                            } else if let present(cf) = expressions.expression(cid), let present(t) = value_type(cf) {
-                                if owns_value(checked, t) { t.borrowed_field() } else { t }
+                                if owns_value(checked, ft) { checked[0usize].types.borrowed_field(ft) } else { ft }
+                            } else if let present(cf) = expressions.expression(cid), let present(t) = value_type(checked[0usize].types, cf) {
+                                if owns_value(checked, t) { checked[0usize].types.borrowed_field(t) } else { t }
                             } else { throw LoweringError.Inconsistent(at) }
                             field_types.push(fty)
                         }
@@ -1659,7 +1652,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
                         let fidx = (pos - first) as usize
                         let cid = parsed.children[pos as usize]
                         let fty = if fidx < vtypes.len() { vtypes[fidx] }
-                            else if let present(cf) = expressions.expression(cid), let present(t) = value_type(cf) { t }
+                            else if let present(cf) = expressions.expression(cid), let present(t) = value_type(checked[0usize].types, cf) { t }
                             else { throw LoweringError.Inconsistent(at) }
                         if owns_value(checked, fty) { owned_fields.push(builder.new_root(fty).root) }
                         else { owned_fields.push(none); builder.blocks[inner_blk].parameters.push(fty) }
@@ -1759,10 +1752,10 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
             find_local_slot_in_subtree(source, parsed, expressions, builder, sid, sp, at.end)
         } else { none }
         if let present(slot) = n_slot {
-            let stored = if value.root.is_none() && expressions.local_is_addressed(slot) && value.value_type.stored_type().is_none() && value.value_type.as_place().is_present() {
+            let stored = if value.root.is_none() && expressions.local_is_addressed(slot) && checked[0usize].types.stored_type(value.value_type).is_none() && checked[0usize].types.as_place(value.value_type).is_present() {
                 try builder.address(value, at)
                 try builder.pop_value(at)
-            } else if value.root.is_none() && !expressions.local_is_addressed(slot) && value.value_type.stored_type().is_present() && !value.value_type.is_read_place() {
+            } else if value.root.is_none() && !expressions.local_is_addressed(slot) && checked[0usize].types.stored_type(value.value_type).is_present() && !checked[0usize].types.is_read_place(value.value_type) {
                 try builder.load(value, at)
             } else { value }
             try builder.bind(expressions, slot, stored, at)
@@ -1770,7 +1763,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
         }
     }
     if pnode.kind.is(NodeKind.PatternRange) {
-        let scalar_v = if let DataType.Place(Pointee.Scalar(_), _) = value.value_type {
+        let scalar_v = if let present((_, _)) = checked[0usize].types.scalar_place(value.value_type) {
             try builder.load(value, at)
         } else { value }
         if let DataType.Scalar(sc) = scalar_v.value_type, pnode.children.end - pnode.children.begin == 2u32 {
@@ -1806,7 +1799,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
         }
     }
     if pnode.kind.is(NodeKind.Boolean) {
-        let scalar_v = if let DataType.Place(Pointee.Scalar(_), _) = value.value_type {
+        let scalar_v = if let present((_, _)) = checked[0usize].types.scalar_place(value.value_type) {
             try builder.load(value, at)
         } else { value }
         if let DataType.Scalar(Scalar.Bool) = scalar_v.value_type {
@@ -1824,7 +1817,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
         }
     }
     if pnode.kind.is(NodeKind.Integer) || pnode.kind.is(NodeKind.Character) || pnode.kind.is(NodeKind.Byte) || pnode.kind.is(NodeKind.PatternLiteral) || pnode.kind.is(NodeKind.Unary) {
-        let scalar_v = if let DataType.Place(Pointee.Scalar(_), _) = value.value_type {
+        let scalar_v = if let present((_, _)) = checked[0usize].types.scalar_place(value.value_type) {
             try builder.load(value, at)
         } else { value }
         if let DataType.Scalar(sc) = scalar_v.value_type,
@@ -1847,9 +1840,9 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
         if let DataType.ByteSlicePointer(access) = value.value_type {
             let is_none_pat = pnode.kind.is(NodeKind.None) || (pnode.children.end - pnode.children.begin == 1u32)
             let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
-            builder.emit_value(Operation.Ext(ExtOp.make(25u8, DataType.Pointer(ptr_ty), value.slot)), DataType.Pointer(ptr_ty), at)
+            builder.emit_value(Operation.Ext(ExtOp.make(25u8, checked[0usize].types.thin_pointer(ptr_ty), value.slot)), checked[0usize].types.thin_pointer(ptr_ty), at)
             let raw_ptr = try builder.pop_value(at)
-            builder.emit_value(Operation.NullPointer(ptr_ty), DataType.Pointer(ptr_ty), at)
+            builder.emit_value(Operation.NullPointer(ptr_ty), checked[0usize].types.thin_pointer(ptr_ty), at)
             let null_ptr = try builder.pop_value(at)
             builder.emit(Operation.PointerEqual(is_none_pat, raw_ptr.slot, null_ptr.slot), Scalar.Bool, at)
             let cond = try builder.pop_value(at)
@@ -1876,7 +1869,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
             return
         }
         if let DataType.Optional(payload) = value.value_type {
-            let pay_ty = payload.value_type()
+            let pay_ty = checked[0usize].types.copy_value_type(payload)
             let is_none_pat = pnode.kind.is(NodeKind.None) || (pnode.children.end - pnode.children.begin == 1u32)
             if is_none_pat {
                 let no_blk = builder.continuation(none, at)
@@ -1927,8 +1920,8 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
         if let DataType.Outcome(outcome) = value.value_type, pnode.children.end - pnode.children.begin >= 2u32 {
             let tag = parsed.nodes[child(parsed, pnode, 0usize).index as usize].span
             let is_err = read source.bytes.as_slice()[tag.begin as usize..tag.end as usize] == b"failure"
-            let ok_ty = outcome.ok.value_type()
-            let err_ty = outcome.err.value_type()
+            let ok_ty = checked[0usize].types.effect_value_type(outcome.ok)
+            let err_ty = checked[0usize].types.effect_value_type(outcome.err)
             let want_ty = if is_err { err_ty } else { ok_ty }
             let drop_ty = if is_err { ok_ty } else { err_ty }
             if let present(src_root) = value.root {
@@ -1973,10 +1966,10 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
             }
             return
         }
-        let enum_owner: EnumId? = match value.value_type {
-            DataType.Enumeration(o) | DataType.Place(Pointee.Enumeration(o), PointerAccess.Read) => present(o),
-            _ => none
-        }
+        let enum_owner: EnumId? = if let present((o, place_access)) = checked[0usize].types.enumeration_place(value.value_type), let PointerAccess.Read = place_access { present(o) } else { match value.value_type {
+            DataType.Enumeration(o) => present(o),
+            _ => none,
+        } }
         if let present(owner) = enum_owner, let present((ordinal, first)) = resolve_pattern_variant(source, parsed, checked, owner, pnode) {
             let end = pnode.children.end
             let vtypes = read checked[owner.module_index].enumerations[owner.index].variants[ordinal].types
@@ -1992,11 +1985,11 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
                 builder.enter(yes_blk)
                 return
             }
-            if let DataType.Place(Pointee.Enumeration(_), PointerAccess.Read) = value.value_type {
+            if let present(_) = checked[0usize].types.read_enumeration_place(value.value_type) {
                 var field_types = with_capacity<DataType>(vtypes.len())
                 for fidx in 0usize..vtypes.len() {
                     let ft = vtypes[fidx]
-                    field_types.push(if owns_value(checked, ft) { ft.borrowed_field() } else { ft })
+                    field_types.push(if owns_value(checked, ft) { checked[0usize].types.borrowed_field(ft) } else { ft })
                 }
                 let fcount = field_types.len()
                 let rd_blk = builder.continuation(none, at, false, take field_types)
@@ -2069,7 +2062,7 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
             } else {
                 for fi in 0usize..field_count {
                     let cid = parsed.children[(first + fi as u32) as usize]
-                    let ft = try field_data_type(checked[prod_id.module_index].products[prod_id.index].fields[fi].field_type, at)
+                    let ft = try field_data_type(checked[0usize].types, checked[prod_id.module_index].products[prod_id.index].fields[fi].field_type, at)
                     builder.emit_value(Operation.Project(prod_id, fi, value.slot), ft, at)
                     let fv = try builder.pop_value(at)
                     try lower_nested_pattern(mut builder, source, parsed, expressions, checked, cid, fv, missed_blk, mark, scope_node)
@@ -2081,19 +2074,18 @@ pub parent fn lower_nested_pattern(mut builder: Builder, read source: SourceFile
     if value.root.is_present() { builder.drop_value(value, at) }
 }
 
-pub parent fn lower_tuple_pattern(mut builder: Builder, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
+pub parent fn lower_tuple_pattern<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
     id: NodeId, input: Value, missed_blk: usize? = none, mark: usize = 0usize, scope_node: NodeId? = none): Unit throws LoweringError {
     let item = parsed.nodes[id.index as usize]
-    let (product, is_place) = match input.value_type {
+    let (product, is_place) = if let present((p, _)) = checked[0usize].types.product_place(input.value_type) { (p, true) } else { match input.value_type {
         DataType.Product(p) => (p, false),
-        DataType.Place(Pointee.Product(p), _) => (p, true),
-        _ => throw LoweringError.Inconsistent(item.span)
-    }
+        _ => throw LoweringError.Inconsistent(item.span),
+    } }
     if let present(pattern) = expressions.expression(id) {
         let present(Binding.TuplePattern) = pattern.binding else { throw LoweringError.Inconsistent(item.span) }
-        if let present(ty) = value_type(pattern) {
+        if let present(ty) = value_type(checked[0usize].types, pattern) {
             let in_ty = input.value_type
-            let actual_ty = if let present(st) = in_ty.stored_type() { st } else { in_ty }
+            let actual_ty = if let present(st) = checked[0usize].types.stored_type(in_ty) { st } else { in_ty }
             if !ty.is(actual_ty) && !ty.is(in_ty) { throw LoweringError.Inconsistent(item.span) }
         }
     }
@@ -2111,7 +2103,7 @@ pub parent fn lower_tuple_pattern(mut builder: Builder, read source: SourceFile,
             if let present(field) = expressions.expression(element) {
                 match field.binding {
                     present(Binding.Local(slot)) => {
-                        let stored = if expressions.local_is_addressed(slot) && value.root.is_none() && value.value_type.stored_type().is_none() && value.value_type.as_place().is_present() {
+                        let stored = if expressions.local_is_addressed(slot) && value.root.is_none() && checked[0usize].types.stored_type(value.value_type).is_none() && checked[0usize].types.as_place(value.value_type).is_present() {
                             try builder.address(value, condition.span)
                             try builder.pop_value(condition.span)
                         } else { value }
@@ -2136,11 +2128,11 @@ pub parent fn lower_tuple_pattern(mut builder: Builder, read source: SourceFile,
         let element = parsed.children[position as usize]
         let condition = parsed.nodes[element.index as usize]
         if condition.kind.is(NodeKind.PatternWildcard) { continue }
-        let elem_ty = if let present(field) = expressions.expression(element), let present(t) = value_type(field) { t }
-            else { try field_data_type(checked[product.module_index].products[product.index].fields[index].field_type, condition.span) }
-        let base_elem = if let present(st) = elem_ty.stored_type() { st } else { elem_ty }
+        let elem_ty = if let present(field) = expressions.expression(element), let present(t) = value_type(checked[0usize].types, field) { t }
+            else { try field_data_type(checked[0usize].types, checked[product.module_index].products[product.index].fields[index].field_type, condition.span) }
+        let base_elem = if let present(st) = checked[0usize].types.stored_type(elem_ty) { st } else { elem_ty }
         if is_place {
-            if owns_value(checked, base_elem), let present(rp) = base_elem.as_read_place() {
+            if owns_value(checked, base_elem), let present(rp) = checked[0usize].types.as_read_place(base_elem) {
                 builder.emit_value(Operation.ProjectStorage(product, index, input.slot), rp, condition.span)
             } else {
                 builder.emit_value(Operation.LoadField(product, index, input.slot), base_elem, condition.span)
@@ -2165,7 +2157,7 @@ pub parent fn lower_tuple_pattern(mut builder: Builder, read source: SourceFile,
         if let present(field) = expressions.expression(element) {
             match field.binding {
                 present(Binding.Local(slot)) => {
-                    let stored = if expressions.local_is_addressed(slot) && value.value_type.stored_type().is_none() && value.value_type.as_place().is_present() {
+                    let stored = if expressions.local_is_addressed(slot) && checked[0usize].types.stored_type(value.value_type).is_none() && checked[0usize].types.as_place(value.value_type).is_present() {
                         try builder.address(value, condition.span)
                         try builder.pop_value(condition.span)
                     } else { value }

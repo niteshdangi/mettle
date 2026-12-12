@@ -681,7 +681,7 @@ fn callable_scalar(read source: SourceFile, item: SyntaxNode): Scalar? {
     primitive_scalar(source.bytes.as_slice()[item.span.begin as usize..item.span.end as usize])
 }
 
-fn callable_signature(read sources: List<SourceModule>, read declarations: List<Declarations>,
+fn callable_signature(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
     owner: usize, item: SyntaxNode): CallableSignature? throws CheckError {
     let source = source_file(sources, owner)
@@ -738,7 +738,7 @@ fn callable_signature(read sources: List<SourceModule>, read declarations: List<
                     present(NominalType.Product(id)) => {
                         let header = read declarations[id.module_index].products[id.index]
                         if header.name.as_slice() == b"Path" || header.name.as_slice() == b"OsStr" { DataType.ReadByteProduct(id) }
-                        else { DataType.Place(Pointee.Product(id), PointerAccess.Read) }
+                        else { store.place(Pointee.Product(id), PointerAccess.Read) }
                     },
                     _ => { return none }
                 }
@@ -748,16 +748,16 @@ fn callable_signature(read sources: List<SourceModule>, read declarations: List<
                     Pointee.Product(id) => {
                         let header = read declarations[id.module_index].products[id.index]
                         if header.c_layout { return none }
-                        DataType.Place(Pointee.Product(id), PointerAccess.Mut)
+                        store.place(Pointee.Product(id), PointerAccess.Mut)
                     },
-                    Pointee.Scalar(scalar) => DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut),
+                    Pointee.Scalar(scalar) => store.place(Pointee.Scalar(scalar), PointerAccess.Mut),
                     _ => { return none }
                 }
             } else { return none }
         } else if annotation.kind.is(NodeKind.TypePointer) {
             let FieldType.ThinPointer(access, pointee) =
                 try product_field_type(sources, declarations, mounts, libraries, owner, none, annotation) else { return none }
-            DataType.Pointer(mettle_types.ThinPointer(access, pointee))
+            store.thin_pointer(mettle_types.ThinPointer(access, pointee))
         } else if let present(scalar) = callable_scalar(source, annotation) {
             DataType.Scalar(scalar)
         } else {
@@ -781,10 +781,8 @@ fn callable_signature(read sources: List<SourceModule>, read declarations: List<
     present(CallableSignature(take parameters, result, error, outcome, is_unsafe))
 }
 
-fn append_callable_key(mut key: List<usize>, value: DataType): Unit {
-    match value {
-        DataType.Scalar(scalar) => { key.push(0usize); key.push(scalar as usize) },
-        DataType.Pointer(pointer) => {
+fn append_callable_key(read store: mettle_types.TypeStore, mut key: List<usize>, value: DataType): Unit {
+    if let present(pointer) = store.pointer_of(value) {
             key.push(1usize)
             key.push(pointer.access as usize)
             match pointer.pointee {
@@ -793,19 +791,17 @@ fn append_callable_key(mut key: List<usize>, value: DataType): Unit {
                 Pointee.Enumeration(e) => { key.push(2usize); key.push(e.module_index); key.push(e.index) },
                 other => { let (a, b, c) = other.identity_key(); key.push(a); key.push(b); key.push(c) }
             }
-        },
+        } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { key.push(3usize); key.push(id.module_index); key.push(id.index) } else if let present((scalar, place_access)) = store.scalar_place(value), let PointerAccess.Mut = place_access { key.push(11usize); key.push(scalar as usize) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { key.push(9usize); key.push(id.module_index); key.push(id.index) } else { match value {
+        DataType.Scalar(scalar) => { key.push(0usize); key.push(scalar as usize) },
         DataType.Text(SliceBacking.Anonymous) => key.push(2usize),
-        DataType.Place(Pointee.Product(id), PointerAccess.Mut) => { key.push(3usize); key.push(id.module_index); key.push(id.index) },
-        DataType.Place(Pointee.Scalar(scalar), PointerAccess.Mut) => { key.push(11usize); key.push(scalar as usize) },
-        DataType.Place(Pointee.Product(id), PointerAccess.Read) => { key.push(9usize); key.push(id.module_index); key.push(id.index) },
         DataType.ReadByteProduct(id) => { key.push(10usize); key.push(id.module_index); key.push(id.index) },
         DataType.Product(id) => { key.push(4usize); key.push(id.module_index); key.push(id.index) },
         DataType.Enumeration(id) => { key.push(5usize); key.push(id.module_index); key.push(id.index) },
-        _ => core.panic.panic("unsupported callable key")
-    }
+        _ => core.panic.panic("unsupported callable key"),
+    } }
 }
 
-internal fn collect_callable_types(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+internal fn collect_callable_types(read store: mettle_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>): Unit {
     var interned = Map<List<usize>, usize>()
     var callables = List<CallableSignature>()
@@ -814,19 +810,19 @@ internal fn collect_callable_types(read sources: List<SourceModule>, mut declara
         let package_index = sources[owner].package_index
         for item in source.syntax.nodes.as_slice() {
             if !item.kind.is(NodeKind.TypeCallable) { continue }
-            let success(present(signature)) = take capture callable_signature(sources, declarations,
+            let success(present(signature)) = take capture callable_signature(store, sources, declarations,
                 mounts[package_index], libraries, owner, item) else { continue }
             var key = List<usize>()
             key.push(signature.result as usize)
             key.push(signature.unsafe_call as usize)
             if let present(o) = signature.outcome {
                 key.push(7usize)
-                append_callable_key(mut key, o.ok.value_type())
-                append_callable_key(mut key, o.err.value_type())
+                append_callable_key(store, mut key, store.effect_value_type(o.ok))
+                append_callable_key(store, mut key, store.effect_value_type(o.err))
             } else { key.push(8usize) }
-            if let present(error) = signature.error { append_callable_key(mut key, error.value_type()) }
+            if let present(error) = signature.error { append_callable_key(store, mut key, store.copy_value_type(error)) }
             else { key.push(6usize) }
-            for parameter in signature.parameters.as_slice() { append_callable_key(mut key, parameter) }
+            for parameter in signature.parameters.as_slice() { append_callable_key(store, mut key, parameter) }
             let id = if let present(id) = interned.get(key) { *id } else {
                 let _ = interned.insert(take key, callables.len())
                 callables.push(take signature)
