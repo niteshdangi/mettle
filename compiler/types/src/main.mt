@@ -1,4 +1,5 @@
 import alloc.vec.List
+pub module store;
 
 pub copy enum Scalar { Unit, Bool, I32, U8, U32, U64, Usize, I8, I16, I64, Isize, U16, Never, U128, I128, Char, F32, F64 }
 
