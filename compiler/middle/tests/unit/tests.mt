@@ -96,6 +96,7 @@ fn lower_partition_point_with_capture(): Unit {
         failure(LoweringError.Invalid(error)) =>
             core.panic.panic_fmt(f"invalid verified partition flow at {error.span.begin}, violation {error.violation as u32}"),
         failure(LoweringError.Inconsistent(span)) => core.panic.panic_fmt(f"inconsistent partition facts at {span.begin}"),
+        failure(LoweringError.DelayedBinding(span, _)) => core.panic.panic_fmt(f"invalid delayed binding at {span.begin}"),
         failure(LoweringError.Uninitialized(span)) => core.panic.panic_fmt(f"uninitialized partition value at {span.begin}"),
         failure(LoweringError.Unsupported(span)) => core.panic.panic_fmt(f"unsupported partition lowering at {span.begin}")
     }
@@ -187,7 +188,7 @@ fn specialized_destructor_cannot_escape_place_authority(): Unit {
         ("type Guard<T> { value: T; drop { self.value = 42 } }\nfn bad(read guard: Guard<i32>): Unit { guard.value = 0 }",
             "cannot write through a read parameter"),
         ("type Guard<T> { value: T; drop { let _ = take self } }\nfn consume(take guard: Guard<i32>): Unit { let _ = take guard }",
-            "cannot move from a borrowed place")
+            "cannot move out of a viewed place")
     ]
     let mounts = alloc.vec.from_array([Map<List<u8>, usize>()])
     for (source, message) in cases {

@@ -6,7 +6,7 @@ import alloc.string.new
 import alloc.vec.List
 import mettle_backend_llvm.{ CallerSite, LinkError, OptLevel, OverflowChecks, caller_spans, compile_object, compile_shared_library, compile_static_library, emit_ir, link_executable }
 import mettle_foundation.Span
-import mettle_pipeline.{ compile_modules, source_file }
+import mettle_pipeline.{ compile_modules_with_detail, source_file }
 import mettle_syntax.macros.Origin
 import super.native_ir.format_native_ir
 import super.report_compile_error
@@ -285,9 +285,10 @@ pub parent fn build_llvm(read loaded: PackageSources, read output: path.Path, ch
         io.eprint("mettle: error[package]: a library entry cannot emit an executable\n")
         return 1
     }
-    let verified = match take capture compile_modules(loaded.sources, loaded.mounts, loaded.executable, loaded.libraries) {
+    var detail = alloc.string.from_text("")
+    let verified = match take capture compile_modules_with_detail(loaded.sources, loaded.mounts, loaded.executable, mut detail, loaded.libraries) {
         success(verified) => take verified,
-        failure(error) => { return try report_compile_error(loaded, error) }
+        failure(error) => { return try report_compile_error(loaded, error, detail.as_text()) }
     }
     if let BuildArtifact.NativeIr = artifact {
         let native_ir = format_native_ir(verified)

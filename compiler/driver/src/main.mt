@@ -12,9 +12,10 @@ import mettle_syntax.macros.Origin
 import mettle_syntax.reference_kind
 import mettle_foundation.{ Phase, Diagnostics, SOURCE_BYTES, Span, invalid_utf8 }
 import mettle_packages.{ ClearError, PackageError, PackageGraph, PackagePhase, ResolveOptions, ResolvedPackage, cache_root, clear_store, resolve_with }
-import mettle_pipeline.{ CheckError, CheckPhase, CompileError, LibraryRoot, LoweringError, ModuleLink, ModuleVisibility, SourceFile, SourceModule, active_items, check_modules, compile_modules, expand_modules, imported_module_candidates, library_references, module_declarations, prepare_test_functions, refresh_inline_items, shadows_library, source_file }
+import mettle_pipeline.{ CheckError, CheckPhase, CompileError, LibraryRoot, LoweringError, ModuleLink, ModuleVisibility, SourceFile, SourceModule, active_items, check_modules, check_modules_with_detail, compile_modules, compile_modules_with_detail, expand_modules, imported_module_candidates, library_references, module_declarations, prepare_test_functions, refresh_inline_items, shadows_library, source_file }
 import mettle_syntax.inspect.{ InspectionError, project, project_recovered }
 
+module diagnostic_names;
 module inspection;
 module harness;
 module native_ir;
@@ -127,6 +128,57 @@ fn write_mapped_issue(mut out: Writer, read display: path.Path, read original: [
     }
 }
 
+fn bytes_equal(read a: [u8], read b: [u8]): bool {
+    if a.len() != b.len() { return false }
+    var i = 0usize
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1usize
+    }
+    true
+}
+
+fn bytes_starts_with(read haystack: [u8], read prefix: [u8]): bool {
+    if prefix.len() > haystack.len() { return false }
+    var i = 0usize
+    while i < prefix.len() {
+        if haystack[i] != prefix[i] { return false }
+        i += 1usize
+    }
+    true
+}
+
+fn bytes_contains(read haystack: [u8], read needle: [u8]): bool {
+    if needle.is_empty() { return true }
+    if needle.len() > haystack.len() { return false }
+    var i = 0usize
+    let limit = haystack.len() - needle.len()
+    while i <= limit {
+        var j = 0usize
+        while j < needle.len() && haystack[i + j] == needle[j] { j += 1usize }
+        if j == needle.len() { return true }
+        i += 1usize
+    }
+    false
+}
+
+fn write_diagnostic_help(mut out: Writer, read message: Text): Unit throws io.Error {
+    let raw = message.as_bytes()
+    if bytes_equal(raw, b"implementation blocks must start with `extend`") {
+        try out.write_line("help: write `extend Type implements Interface`")
+    } else if bytes_equal(raw, b"`let mut` is not valid syntax") {
+        try out.write_line("help: use `var` for a mutable local binding")
+    } else if bytes_equal(raw, b"unresolved or inaccessible type 'HashMap'") {
+        try out.write_line("help: use `Map` for the hash-based key/value collection")
+    } else if bytes_starts_with(raw, b"expected mut ") && bytes_contains(raw, b", found read ") {
+        try out.write_line("help: this position requires a mutable view; pass `mut value`")
+    } else if bytes_contains(raw, b"moves a non-copyable payload out of a viewed scrutinee") {
+        try out.write_line("help: write `match take <expr>` to consume the payload")
+    } else if bytes_equal(raw, b"unsatisfied interface obligation") {
+        try out.write_line("help: add `extend` implementing the required interface")
+    }
+}
+
 fn report_source(read source: path.PathInput, read bytes: [u8], read diagnostics: Diagnostics,
     read origins: [Origin]): i32 throws io.Error {
     if diagnostics.error_count == 0usize { return 0 }
@@ -140,6 +192,7 @@ fn report_source(read source: path.PathInput, read bytes: [u8], read diagnostics
     for issue in diagnostics.issues.as_slice() {
         try write_mapped_issue(mut out, display, bytes, starts, origins, issue.span.begin as usize,
             phase_name(issue.phase), issue.message)
+        try write_diagnostic_help(mut out, issue.message)
     }
     try out.flush()
     1
@@ -212,7 +265,8 @@ fn check_phase_name(phase: CheckPhase): read Text from static {
         CheckPhase.Region => "region",
         CheckPhase.Constant => "constant", CheckPhase.Parse => "parse", CheckPhase.Limit => "limit",
         CheckPhase.Unsafe => "unsafe",
-        CheckPhase.Ownership => "ownership"
+        CheckPhase.Ownership => "ownership",
+        CheckPhase.Assembly => "assembly"
     }
 }
 
@@ -231,6 +285,7 @@ fn report_check_error(read source: path.PathInput, read bytes: [u8], error: Chec
     }
     let message = if detail.is_empty() { error.message } else { read detail }
     try write_mapped_issue(mut out, display, bytes, line_starts(bytes), origins, error.span.begin as usize, phase, message)
+    try write_diagnostic_help(mut out, message)
     try out.flush()
     1
 }
@@ -269,31 +324,27 @@ fn report_module_error(read loaded: PackageSources, index: usize, error: CheckEr
     let path = read loaded.paths[file]
     let origins = path.expansion.origins.as_slice()
     let original = if origins.is_empty() { source_file(loaded.sources, file).bytes.as_slice() } else { path.expansion.bytes.as_slice() }
-    if detail.is_empty() && error.message == "unresolved or inaccessible type" {
-        let unit_bytes = source_file(loaded.sources, index).bytes.as_slice()
-        let begin = error.span.begin as usize
-        let end = error.span.end as usize
-        if begin < end && end <= unit_bytes.len() {
-            var buf = b"unresolved or inaccessible type '".to_vec()
-            buf.extend_from_slice(read unit_bytes[begin..end])
-            buf.push(b'\'')
-            let formatted = String.from_utf8_lossy(buf.as_slice())
-            return try report_check_error(path.source.as_path(), original, error, origins, formatted.as_text())
+    if detail.is_empty() {
+        var description = from_text("")
+        diagnostic_names.describe_name(source_file(loaded.sources, file), error, mut description)
+        if !description.is_empty() {
+            return try report_check_error(path.source.as_path(), original, error, origins, description.as_text())
         }
     }
     try report_check_error(path.source.as_path(), original, error, origins, detail)
 }
 
 fn check_loaded(read loaded: PackageSources, executable: bool): i32 throws io.Error {
-    match take capture check_modules(loaded.sources, loaded.mounts, executable, loaded.libraries) {
-        failure(error) => try report_compile_error(loaded, error),
+    var detail = from_text("")
+    match take capture check_modules_with_detail(loaded.sources, loaded.mounts, executable, mut detail, loaded.libraries) {
+        failure(error) => try report_compile_error(loaded, error, detail.as_text()),
         success(_) => 0
     }
 }
 
-fn report_compile_error(read loaded: PackageSources, error: CompileError): i32 throws io.Error {
+fn report_compile_error(read loaded: PackageSources, error: CompileError, read detail: Text = ""): i32 throws io.Error {
     match error {
-        CompileError.Check(error) => try report_module_error(loaded, error.span.source as usize, error),
+        CompileError.Check(error) => try report_module_error(loaded, error.span.source as usize, error, detail),
         CompileError.Lower(LoweringError.Unsupported(span)) => try report_module_error(loaded, span.source as usize,
             CheckError(CheckPhase.Feature, span, "native lowering does not support this construct yet")),
         CompileError.Lower(LoweringError.Invalid(error)) => {
@@ -312,6 +363,10 @@ fn report_compile_error(read loaded: PackageSources, error: CompileError): i32 t
             let end = span.end
             io.eprint(f"mettle: error[internal]: inconsistent lowering facts at source {source}:{begin}..{end}\n")
             1
+        },
+        CompileError.Lower(LoweringError.DelayedBinding(span, repeated)) => {
+            let message = if repeated { "cannot assign immutable binding more than once" } else { "binding may be uninitialized" }
+            try report_module_error(loaded, span.source as usize, CheckError(CheckPhase.Type, span, message))
         },
         CompileError.Lower(LoweringError.Uninitialized(span)) => {
             let source = span.source

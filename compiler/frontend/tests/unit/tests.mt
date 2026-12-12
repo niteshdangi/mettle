@@ -1544,7 +1544,7 @@ fn fieldless_enum_diagnostics(): Unit {
         ("@layout(u8) enum E { A = -1 }", CheckPhase.Type, "-1", "enum discriminant is outside its representation"),
         ("@layout(u8) enum E { A = 255; B }", CheckPhase.Type, "B", "enum discriminant is outside its representation"),
         ("@layout(i8) enum E { A = 1u8 }", CheckPhase.Type, "1u8", "discriminant suffix does not match the enum representation"),
-        ("@layout(i8) enum E { A }\ncopy type Record { field: E }", CheckPhase.Type, "field: E", "Copy product field is not Copy"),
+        ("@layout(i8) enum E { A }\ncopy type Record { field: E }", CheckPhase.Type, "copy type Record { field: E }", "Copy product field is not Copy"),
         ("@layout(i8) enum E {}", CheckPhase.Attribute, "@layout(i8) enum E {}", "an uninhabited enum cannot specify a tag representation"),
         ("@layout(i8) enum E { A(u8) }", CheckPhase.Feature, "u8", "native semantic checking does not support this construct yet"),
         ("@layout(i8) enum E { A = 1 + 2 }", CheckPhase.Feature, "1 + 2", "native semantic checking does not support this construct yet"),

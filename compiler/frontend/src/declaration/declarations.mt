@@ -303,7 +303,7 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
                     continue
                 }
                 if annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypeApply) {
-                    constants.push(Constant(index, initializer, ConstantType.StaticProduct, visibility, none, true, mutable_static))
+                    constants.push(Constant(index, initializer, ConstantType.StaticProduct(child(parsed, item, offset + 1u32), item.span), visibility, none, true, mutable_static))
                     continue
                 }
                 if annotation.kind.is(NodeKind.TypeTuple) || annotation.kind.is(NodeKind.TypeOptional) ||

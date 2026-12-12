@@ -548,7 +548,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                 let item = read declarations[id.module_index].enumerations[id.index]
                 if item.payload_layout.is_present() { continue }
                 if enum_entered[id.module_index][id.index] {
-                    throw CheckError(CheckPhase.Type, span, "recursive by-value enum has no finite layout")
+                    throw CheckError(CheckPhase.Type, span, "recursive by-value product has no finite layout")
                 }
                 enum_entered[id.module_index][id.index] = true
                 work.push(LayoutWork.FinishEnum(id))
@@ -685,7 +685,9 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                     }
                     if declarations[id.module_index].products[id.index].copyable &&
                         !declarations[target.module_index].products[target.index].copyable {
-                        throw CheckError(CheckPhase.Type, span, "Copy product field is not Copy")
+                        let decl_span = node(source_file(sources, id.module_index).syntax,
+                            declarations[id.module_index].products[id.index].declaration).span
+                        throw CheckError(CheckPhase.Type, decl_span, "Copy product field is not Copy")
                     }
                     if let FieldType.Optional(_) = field_type,
                         declarations[id.module_index].products[id.index].copyable && !target_state.value_eligible {
@@ -716,7 +718,9 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                                 } else {
                                     if declarations[id.module_index].products[id.index].copyable &&
                                         !declarations[target.module_index].products[target.index].copyable {
-                                        throw CheckError(CheckPhase.Type, span, "Copy product field is not Copy")
+                                        let decl_span = node(source_file(sources, id.module_index).syntax,
+                                            declarations[id.module_index].products[id.index].declaration).span
+                                        throw CheckError(CheckPhase.Type, decl_span, "Copy product field is not Copy")
                                     }
                                     if let EffectPayload.OptionalProduct(_) = arm, !target_state.value_eligible {
                                         throw unsupported(span)
@@ -726,7 +730,9 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                             EffectPayload.Enumeration(target) | EffectPayload.OptionalEnumeration(target) => {
                                 let enumeration = read declarations[target.module_index].enumerations[target.index]
                                 if declarations[id.module_index].products[id.index].copyable && !enumeration.copyable {
-                                    throw CheckError(CheckPhase.Type, span, "Copy product field is not Copy")
+                                    let decl_span = node(source_file(sources, id.module_index).syntax,
+                                        declarations[id.module_index].products[id.index].declaration).span
+                                    throw CheckError(CheckPhase.Type, decl_span, "Copy product field is not Copy")
                                 }
                                 if enumeration.has_payloads && enumeration.payload_layout.is_none() {
                                     if !waiting { work.push(LayoutWork.Product(frame)) }
@@ -742,7 +748,9 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                 if let FieldType.Enumeration(target) | FieldType.Optional(mettle_types.CopyPayload.Enumeration(target)) = field_type {
                     let enumeration = read declarations[target.module_index].enumerations[target.index]
                     if declarations[id.module_index].products[id.index].copyable && !enumeration.copyable {
-                        throw CheckError(CheckPhase.Type, span, "Copy product field is not Copy")
+                        let decl_span = node(source_file(sources, id.module_index).syntax,
+                            declarations[id.module_index].products[id.index].declaration).span
+                        throw CheckError(CheckPhase.Type, decl_span, "Copy product field is not Copy")
                     }
                     if enumeration.has_payloads && enumeration.payload_layout.is_none() {
                         work.push(LayoutWork.Product(frame))

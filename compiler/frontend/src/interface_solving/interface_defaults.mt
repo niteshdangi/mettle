@@ -195,7 +195,7 @@ internal fn specialize_consuming_method<region r>(read context: Context<region r
         throw unsupported(receiver_span)
     }
     if !temporary && (try take_owned_place(context, mut body, base, base, reachable, true)).is_none() {
-        throw CheckError(CheckPhase.Ownership, receiver_span, "cannot move from a borrowed place")
+        throw CheckError(CheckPhase.Ownership, receiver_span, "cannot move out of a viewed place")
     }
     let argument = child(parsed, arguments, 0u32)
     let span = node(parsed, argument).span
@@ -520,7 +520,7 @@ fn check_abstract_optional_default(read sources: List<SourceModule>, read declar
         }
         try check_abstract_enum_arm(sources, declarations, owner, enumeration, binding, child(parsed, arm, 1u32))
     }
-    if !succeeded || !failed { throw CheckError(CheckPhase.Type, item.span, "nonexhaustive match") }
+    if !succeeded || !failed { throw CheckError(CheckPhase.Type, item.span, "non-exhaustive match") }
 }
 
 internal fn check_abstract_interface_defaults(read sources: List<SourceModule>, read declarations: List<Declarations>,

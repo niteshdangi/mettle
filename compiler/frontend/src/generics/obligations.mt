@@ -9,7 +9,7 @@ import super.super.interface_solving.interface_conformance.require_interface_pro
 import super.super.interface_solving.interface_signatures.typed_interface_signature;
 import super.super.interface_solving.interfaces;
 import super.super.{ Body, CheckError, CheckPhase, Context, Declarations, GenericArgument, GenericBounds, GenericMoves, GenericObligations,
-    GenericPayload, GenericSignature, GenericType, InterfaceRequirement, LayoutValue, NominalType, ProductDemand, RegionalEquality, SourceModule,
+    GenericPayload, GenericSignature, GenericType, InterfaceRequirement, LayoutValue, NominalType, ProductDemand, ProductState, RegionalEquality, SourceModule,
     child, has_byte_tail, merge_generic_slots, name, node, scalar_type, source_file, unsupported };
 import super.super.types.nominal_types.{ annotation_nominal, product_pointee, sourced_borrow };
 import super.super.declaration.declaration_syntax.{ generic_parameter, parameter_annotation };
@@ -39,7 +39,8 @@ internal fn require_nominal_argument_bounds(read sources: List<SourceModule>, re
         let bound = node(parsed, parsed.children[position as usize])
         let word = read definition.bytes[bound.span.begin as usize..bound.span.end as usize]
         if word == b"unsized" || word == b"Copy" || word == b"Static" || word == b"Sized" ||
-            word == b"Transferable" || word == b"Shareable" { continue }
+            word == b"Transferable" || word == b"Shareable" ||
+            word == b"Thin" || word == b"Unpin" || word == b"Freeze" { continue }
         let TypeIdentity.Named(pointee) = argument else { continue }
         let target = match pointee {
             Pointee.Product(product) => interfaces.Target.Product(product),
@@ -80,7 +81,8 @@ internal fn resolve_generic_obligations(read sources: List<SourceModule>, read d
         if bound.kind.is(NodeKind.TypeName) && bound.children.end - bound.children.begin == 1u32 {
             let word = read bytes[bound.span.begin as usize..bound.span.end as usize]
             if word == b"unsized" || word == b"Sized" || word == b"Static" ||
-                word == b"Copy" || word == b"Transferable" || word == b"Shareable" { continue }
+                word == b"Copy" || word == b"Transferable" || word == b"Shareable" ||
+                word == b"Thin" || word == b"Unpin" || word == b"Freeze" { continue }
         }
         let applied = bound.kind.is(NodeKind.TypeApply)
         let head = if applied { node(parsed, child(parsed, bound, 0u32)) } else { bound }
@@ -606,6 +608,15 @@ internal fn require_concrete_bounds<region r>(read context: Context<region r>, r
         GenericArgument.Named(Pointee.Product(id)) => has_byte_tail(context.layouts[id.module_index][id.index]),
         _ => false
     }
+    if bounds.thin && unsized {
+        throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy Thin")
+    }
+    if bounds.unpin && unpin_denied(context, actual) {
+        throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy Unpin")
+    }
+    if bounds.freeze && freeze_denied(context, actual) {
+        throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy Freeze")
+    }
     try require_generic_bounds(bounds, unsized, bounds.static_bound.is_none() || static_argument(context, actual), span)
     if !has_resolved_obligations(bounds) { return }
     let obligations = generic_obligations(bounds)
@@ -634,6 +645,310 @@ internal fn require_concrete_bounds<region r>(read context: Context<region r>, r
                 },
                 none => {}
             }
+        }
+    }
+}
+
+fn bound_mentions_thread(read bytes: [u8], read parsed: mettle_syntax.Parsed, bound: SyntaxNode): (bool, bool) {
+    var need_transferable = false
+    var need_shareable = false
+    if bound.kind.is(NodeKind.Bounds) {
+        for index in bound.children.begin..bound.children.end {
+            let part = node(parsed, parsed.children[index as usize])
+            let word = read bytes[part.span.begin as usize..part.span.end as usize]
+            if word == b"Transferable" { need_transferable = true }
+            if word == b"Shareable" { need_shareable = true }
+        }
+    } else {
+        let word = read bytes[bound.span.begin as usize..bound.span.end as usize]
+        if word == b"Transferable" { need_transferable = true }
+        if word == b"Shareable" { need_shareable = true }
+    }
+    (need_transferable, need_shareable)
+}
+
+fn thread_denied_identity<region r>(read context: Context<region r>, argument: TypeIdentity, is_shared: bool): bool {
+    match argument {
+        TypeIdentity.Pointer(_, _) => true,
+        TypeIdentity.Named(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
+        TypeIdentity.Slice(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
+        TypeIdentity.Optional(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
+        TypeIdentity.Named(Pointee.OptionalProduct(id)) => thread_denied_product(context, id, is_shared),
+        TypeIdentity.Named(Pointee.OptionalReadProduct(id)) => thread_denied_product(context, id, true),
+        _ => false
+    }
+}
+
+fn thread_declaration_in<region r>(read context: Context<region r>, id: ProductId, origin: ProductId,
+    read extensions: [super.super.ActiveItem], is_shared: bool): bool? {
+    let owner = origin.module_index
+    let source = source_file(context.sources, owner)
+    let bytes = source.bytes.as_slice()
+    let parsed = read source.syntax
+    for ext in extensions {
+        let item = node(parsed, ext.id)
+        let unsafe_impl = interfaces.unsafe_extension(bytes, parsed, ext)
+        let binder_index = ext.offset + (unsafe_impl as u32)
+        let has_binder = item.children.end - item.children.begin > binder_index &&
+            node(parsed, child(parsed, item, binder_index)).kind.is(NodeKind.GenericParameters)
+        let offset = binder_index + (has_binder as u32)
+        if item.children.end - item.children.begin <= offset + 1u32 { continue }
+        let bound = node(parsed, child(parsed, item, offset + 1u32))
+        let marker = read bytes[bound.span.begin as usize..bound.span.end as usize]
+        if is_shared && marker != b"Shareable" { continue }
+        if !is_shared && marker != b"Transferable" { continue }
+        let target = node(parsed, child(parsed, item, offset))
+        let head = if target.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, target, 0u32)) } else { target }
+        if !head.kind.is(NodeKind.TypeName) { continue }
+        let success(present(NominalType.Product(product))) = capture annotation_nominal(context.sources,
+            context.declarations, context.package_mounts[context.sources[owner].package_index], context.libraries, owner, head) else { continue }
+        if !product.is(origin) { continue }
+        if item.kind.is(NodeKind.NegativeExtension) { return present(false) }
+        if has_binder, let present(app) = context.declarations[id.module_index].products[id.index].application.as_view() {
+            let binder = node(parsed, child(parsed, item, binder_index))
+            var type_index = 0usize
+            for param_pos in binder.children.begin..binder.children.end {
+                let param = node(parsed, parsed.children[param_pos as usize])
+                if param.operation.is_present() { continue }
+                if type_index < app.arguments.len() && param.children.end - param.children.begin >= 2u32 {
+                    let param_bound = node(parsed, child(parsed, param, 1u32))
+                    let (need_t, need_s) = bound_mentions_thread(bytes, parsed, param_bound)
+                    if need_t && thread_denied_identity(context, app.arguments[type_index], false) {
+                        return present(false)
+                    }
+                    if need_s && thread_denied_identity(context, app.arguments[type_index], true) {
+                        return present(false)
+                    }
+                }
+                type_index += 1usize
+            }
+        }
+        return present(true)
+    }
+    none
+}
+
+// Structural properties have no witness table. Check the source declaration
+// of each product before descending into its concrete fields.
+fn thread_declaration<region r>(read context: Context<region r>, id: ProductId, origin: ProductId,
+    is_shared: bool): bool? {
+    let scope = read context.declarations[origin.module_index]
+    if let present(result) = thread_declaration_in(context, id, origin, scope.generic_extensions.as_slice(), is_shared) {
+        return present(result)
+    }
+    thread_declaration_in(context, id, origin, scope.nominal_implementations.as_slice(), is_shared)
+}
+
+fn thread_denied_product<region r>(read context: Context<region r>, product: ProductId, initial_shared: bool): bool {
+    var pending = List<(ProductId, bool)>()
+    pending.push((product, initial_shared))
+    var seen = Set<(usize, usize, bool)>()
+    while let present((id, is_shared)) = pending.pop() {
+        if !seen.insert((id.module_index, id.index, is_shared)) { continue }
+        let header = read context.declarations[id.module_index].products[id.index]
+        let origin = if let present(app) = header.application.as_view() { app.origin } else { id }
+        if let present(allowed) = thread_declaration(context, id, origin, is_shared) {
+            if !allowed { return true }
+            continue
+        }
+        if let present(core_root) = context.libraries.get(b"core".to_vec()),
+            let present(cell) = super.super.declared_module(context.sources, *core_root, b"cell".to_vec()),
+            origin.module_index == cell.index {
+            let word = context.declarations[origin.module_index].products[origin.index].name.as_slice()
+            if word == b"Ref" || word == b"RefMut" { return true }
+            if word == b"Cell" || word == b"RefCell" || word == b"UnsafeCell" {
+                if is_shared { return true }
+                if let present(app) = header.application.as_view(), !app.arguments.is_empty() {
+                    if thread_denied_identity(context, app.arguments[0usize], false) { return true }
+                }
+                continue
+            }
+        }
+        let layout = read context.layouts[id.module_index][id.index]
+        for field in layout.fields.as_slice() {
+            match field.field_type {
+                mettle_types.FieldType.ThinPointer(_, _) => { return true },
+                mettle_types.FieldType.ByteSlicePointer(_) => { return true },
+                mettle_types.FieldType.Product(inner) => pending.push((inner, is_shared)),
+                mettle_types.FieldType.Optional(mettle_types.CopyPayload.Product(inner)) => pending.push((inner, is_shared)),
+                mettle_types.FieldType.RegionMutProduct(inner, _) => pending.push((inner, is_shared)),
+                mettle_types.FieldType.RegionReadProduct(inner, _) => pending.push((inner, true)),
+                mettle_types.FieldType.Optional(mettle_types.CopyPayload.ReadProduct(inner)) => pending.push((inner, true)),
+                mettle_types.FieldType.RegionSlice(Pointee.Product(inner), _) => pending.push((inner, true)),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+internal fn thread_denied<region r>(read context: Context<region r>, actual: GenericArgument, is_shared: bool): bool {
+    match actual {
+        GenericArgument.Pointer(_, _) => true,
+        GenericArgument.Named(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
+        GenericArgument.Named(Pointee.OptionalProduct(id)) => thread_denied_product(context, id, is_shared),
+        GenericArgument.Slice(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
+        GenericArgument.Optional(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
+        GenericArgument.Named(Pointee.OptionalReadProduct(id)) => thread_denied_product(context, id, true),
+        _ => false
+    }
+}
+
+fn marker_declaration_in_raw(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    origin: ProductId, read extensions: [super.super.ActiveItem], read expected_marker: [u8]): bool? {
+    let owner = origin.module_index
+    let source = source_file(sources, owner)
+    let bytes = source.bytes.as_slice()
+    let parsed = read source.syntax
+    for ext in extensions {
+        let item = node(parsed, ext.id)
+        let unsafe_impl = interfaces.unsafe_extension(bytes, parsed, ext)
+        let binder_index = ext.offset + (unsafe_impl as u32)
+        let has_binder = item.children.end - item.children.begin > binder_index &&
+            node(parsed, child(parsed, item, binder_index)).kind.is(NodeKind.GenericParameters)
+        let offset = binder_index + (has_binder as u32)
+        if item.children.end - item.children.begin <= offset + 1u32 { continue }
+        let bound = node(parsed, child(parsed, item, offset + 1u32))
+        if read bytes[bound.span.begin as usize..bound.span.end as usize] != expected_marker { continue }
+        let target = node(parsed, child(parsed, item, offset))
+        let head = if target.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, target, 0u32)) } else { target }
+        if !head.kind.is(NodeKind.TypeName) { continue }
+        let success(present(NominalType.Product(product))) = capture annotation_nominal(sources,
+            declarations, mounts[sources[owner].package_index], libraries, owner, head) else { continue }
+        if !product.is(origin) { continue }
+        if item.kind.is(NodeKind.NegativeExtension) { return present(false) }
+        return present(true)
+    }
+    none
+}
+
+fn marker_declaration_raw(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    origin: ProductId, read expected_marker: [u8]): bool? {
+    let scope = read declarations[origin.module_index]
+    if let present(result) = marker_declaration_in_raw(sources, declarations, mounts, libraries, origin, scope.generic_extensions.as_slice(), expected_marker) {
+        return present(result)
+    }
+    marker_declaration_in_raw(sources, declarations, mounts, libraries, origin, scope.nominal_implementations.as_slice(), expected_marker)
+}
+
+internal fn unpin_denied_product_raw(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>, product: ProductId): bool {
+    var pending = List<ProductId>()
+    pending.push(product)
+    var seen = Set<(usize, usize)>()
+    while let present(id) = pending.pop() {
+        if !seen.insert((id.module_index, id.index)) { continue }
+        let header = read declarations[id.module_index].products[id.index]
+        let origin = if let present(app) = header.application.as_view() { app.origin } else { id }
+        if let present(allowed) = marker_declaration_raw(sources, declarations, mounts, libraries, origin, b"Unpin") {
+            if !allowed { return true }
+            continue
+        }
+        if let present(core_root) = libraries.get(b"core".to_vec()),
+            let present(marker) = super.super.declared_module(sources, *core_root, b"marker".to_vec()),
+            origin.module_index == marker.index,
+            declarations[origin.module_index].products[origin.index].name.as_slice() == b"PhantomPinned" {
+            return true
+        }
+        let layout = read layouts[id.module_index][id.index]
+        for field in layout.fields.as_slice() {
+            match field.field_type {
+                mettle_types.FieldType.Product(inner) | mettle_types.FieldType.Optional(mettle_types.CopyPayload.Product(inner)) =>
+                    pending.push(inner),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+internal fn unpin_denied_product<region r>(read context: Context<region r>, product: ProductId): bool {
+    unpin_denied_product_raw(context.sources, context.declarations, context.layouts, context.package_mounts, context.libraries, product)
+}
+
+internal fn unpin_denied<region r>(read context: Context<region r>, actual: GenericArgument): bool {
+    match actual {
+        GenericArgument.Named(Pointee.Product(id)) => unpin_denied_product(context, id),
+        GenericArgument.Named(Pointee.OptionalProduct(id)) => unpin_denied_product(context, id),
+        GenericArgument.Slice(Pointee.Product(id)) => unpin_denied_product(context, id),
+        GenericArgument.Optional(Pointee.Product(id)) => unpin_denied_product(context, id),
+        _ => false
+    }
+}
+
+internal fn freeze_denied_product_raw(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>, product: ProductId): bool {
+    var pending = List<ProductId>()
+    pending.push(product)
+    var seen = Set<(usize, usize)>()
+    while let present(id) = pending.pop() {
+        if !seen.insert((id.module_index, id.index)) { continue }
+        let header = read declarations[id.module_index].products[id.index]
+        let origin = if let present(app) = header.application.as_view() { app.origin } else { id }
+        if let present(allowed) = marker_declaration_raw(sources, declarations, mounts, libraries, origin, b"Freeze") {
+            if !allowed { return true }
+            continue
+        }
+        if let present(core_root) = libraries.get(b"core".to_vec()),
+            let present(cell) = super.super.declared_module(sources, *core_root, b"cell".to_vec()),
+            origin.module_index == cell.index {
+            let word = declarations[origin.module_index].products[origin.index].name.as_slice()
+            if word == b"UnsafeCell" || word == b"Cell" || word == b"RefCell" { return true }
+        }
+        let layout = read layouts[id.module_index][id.index]
+        for field in layout.fields.as_slice() {
+            match field.field_type {
+                mettle_types.FieldType.Product(inner) | mettle_types.FieldType.Optional(mettle_types.CopyPayload.Product(inner)) =>
+                    pending.push(inner),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+internal fn freeze_denied_product<region r>(read context: Context<region r>, product: ProductId): bool {
+    freeze_denied_product_raw(context.sources, context.declarations, context.layouts, context.package_mounts, context.libraries, product)
+}
+
+internal fn freeze_denied<region r>(read context: Context<region r>, actual: GenericArgument): bool {
+    match actual {
+        GenericArgument.Named(Pointee.Product(id)) => freeze_denied_product(context, id),
+        GenericArgument.Named(Pointee.OptionalProduct(id)) => freeze_denied_product(context, id),
+        GenericArgument.Slice(Pointee.Product(id)) => freeze_denied_product(context, id),
+        GenericArgument.Optional(Pointee.Product(id)) => freeze_denied_product(context, id),
+        _ => false
+    }
+}
+
+internal fn check_thread_bounds<region r>(read context: Context<region r>, read generic: GenericSignature,
+    read actual_types: List<GenericArgument>, span: Span): Unit throws CheckError {
+    for i in 0usize..generic.bounds.len() {
+        if i >= actual_types.len() { break }
+        let bound = read generic.bounds[i]
+        if bound.transferable && thread_denied(context, actual_types[i], false) {
+            throw CheckError(CheckPhase.Type, span, "unsatisfied interface bound 'Transferable'")
+        }
+        if bound.shareable && thread_denied(context, actual_types[i], true) {
+            throw CheckError(CheckPhase.Type, span, "unsatisfied interface bound 'Shareable'")
+        }
+        let unsized = match actual_types[i] {
+            GenericArgument.Text | GenericArgument.Slice(_) => true,
+            GenericArgument.Named(Pointee.Product(id)) => has_byte_tail(context.layouts[id.module_index][id.index]),
+            _ => false
+        }
+        if bound.thin && unsized {
+            throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy Thin")
+        }
+        if bound.unpin && unpin_denied(context, actual_types[i]) {
+            throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy Unpin")
+        }
+        if bound.freeze && freeze_denied(context, actual_types[i]) {
+            throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy Freeze")
         }
     }
 }

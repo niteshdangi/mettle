@@ -1814,6 +1814,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
         }
         actual_types.push(actual)
     }
+    try super.super.generics.obligations.check_thread_bounds(context, signature, actual_types, node(parsed, id).span)
     let result = if let GenericType.DependentProduct(origin, slot) = signature.result {
         let present(product) = dependent_product_instance(context.declarations, origin, actual_types[slot]) else {
             body.product_demand = present(ProductDemand.UnaryDefault(origin, actual_types[slot], arguments.span))
@@ -2279,25 +2280,135 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
     }
     let variadic = if let present(symbol) = signature.c_symbol.as_view() { symbol.variadic } else { false }
     try require_call_safety(signature.unsafe_call || variadic, body.unsafe_context, span)
+    let callee_source = source_file(context.sources, target.module_index)
+    let callee_features = super.super.declaration.source_items.function_target_features(
+        callee_source.bytes.as_slice(), callee_source.syntax, node(callee_source.syntax, signature.declaration))
+    if !callee_features.is_empty() {
+        let caller_decl = context.declarations[context.owner.module_index].functions[context.owner.index].declaration
+        let caller_features = super.super.declaration.source_items.function_target_features(
+            context.source.bytes.as_slice(), context.source.syntax, node(context.source.syntax, caller_decl))
+        for required in callee_features.as_slice() {
+            let req = required.as_slice()
+            if super.super.declaration.source_items.baseline_target_feature(req) { continue }
+            var established = false
+            for avail in caller_features.as_slice() {
+                if avail.as_slice() == req { established = true; break }
+                if avail.as_slice() == b"avx2" && (req == b"avx" || req == b"sse4.2" || req == b"sse4.1" || req == b"ssse3" || req == b"sse3") {
+                    established = true; break
+                }
+                if avail.as_slice() == b"avx" && (req == b"sse4.2" || req == b"sse4.1" || req == b"ssse3" || req == b"sse3") {
+                    established = true; break
+                }
+            }
+            if !established {
+                throw CheckError(CheckPhase.Feature, span, "target operation/call requires established target feature availability")
+            }
+        }
+    }
+    let target_scope = read context.declarations[target.module_index]
+    let hdr_idx = target_scope.parameter_owners[target.index]
+    let ctor_product = if hdr_idx < target_scope.function_headers.len() {
+        target_scope.function_headers[hdr_idx].constructor
+    } else { none }
+    let target_params = read target_scope.parameters[hdr_idx]
     let supplied = (arguments.children.end - arguments.children.begin) as usize + first
     let required = if let present(defaults) = signature.defaults { defaults.first_parameter } else { signature.parameters.len() }
-    if !variadic && supplied > signature.parameters.len() && first <= signature.parameters.len() {
-        let excess = child(parsed, arguments, (signature.parameters.len() - first) as u32)
-        throw CheckError(CheckPhase.Type, node(parsed, excess).span, "unknown or excess argument")
+    let arg_count = (arguments.children.end - arguments.children.begin) as usize
+    var seen_named = false
+    var assigned = List<bool>()
+    for _ in 0usize..signature.parameters.len() { assigned.push(false) }
+    for ai in 0usize..first {
+        if ai < assigned.len() { assigned[ai] = true }
     }
-    if supplied < required || (!variadic && supplied > signature.parameters.len()) {
-        throw CheckError(CheckPhase.Type, span, "function argument count does not match its parameters")
+    var resolved_slots = List<usize>()
+    for ai in 0usize..arg_count {
+        let argument = child(parsed, arguments, ai as u32)
+        let arg_span = node(parsed, argument).span
+        if node(parsed, argument).kind.is(NodeKind.NamedArgument) {
+            seen_named = true
+            let nnode = node(parsed, child(parsed, node(parsed, argument), 0u32))
+            let present(slot) = target_params.get(try name(bytes, parsed, nnode)) else {
+                if let present(product) = ctor_product {
+                    let base_id = if let present(app) = context.declarations[product.module_index].products[product.index].application.as_view() {
+                        app.origin
+                    } else { product }
+                    let bname = context.declarations[base_id.module_index].products[base_id.index].name.as_slice()
+                    body.detail = alloc.string.from_text("no constructor of '")
+                    body.detail.push_str(alloc.string.String.from_utf8_lossy(bname).as_text())
+                    body.detail.push_str("' accepts this argument shape")
+                    throw CheckError(CheckPhase.Type, span, "no constructor accepts this argument shape")
+                }
+                throw CheckError(CheckPhase.Type, arg_span, "unknown or excess argument")
+            }
+            if *slot >= signature.parameters.len() || *slot < first {
+                if let present(product) = ctor_product {
+                    let base_id = if let present(app) = context.declarations[product.module_index].products[product.index].application.as_view() {
+                        app.origin
+                    } else { product }
+                    let bname = context.declarations[base_id.module_index].products[base_id.index].name.as_slice()
+                    body.detail = alloc.string.from_text("no constructor of '")
+                    body.detail.push_str(alloc.string.String.from_utf8_lossy(bname).as_text())
+                    body.detail.push_str("' accepts this argument shape")
+                    throw CheckError(CheckPhase.Type, span, "no constructor accepts this argument shape")
+                }
+                throw CheckError(CheckPhase.Type, arg_span, "unknown or excess argument")
+            }
+            if assigned[*slot] {
+                throw CheckError(CheckPhase.Type, arg_span, "duplicate argument")
+            }
+            assigned[*slot] = true
+            resolved_slots.push(*slot)
+        } else {
+            if seen_named {
+                throw CheckError(CheckPhase.Type, arg_span, "positional arguments must precede named arguments")
+            }
+            let slot = first + ai
+            if !variadic && slot >= signature.parameters.len() {
+                if let present(product) = ctor_product {
+                    let base_id = if let present(app) = context.declarations[product.module_index].products[product.index].application.as_view() {
+                        app.origin
+                    } else { product }
+                    let bname = context.declarations[base_id.module_index].products[base_id.index].name.as_slice()
+                    body.detail = alloc.string.from_text("no constructor of '")
+                    body.detail.push_str(alloc.string.String.from_utf8_lossy(bname).as_text())
+                    body.detail.push_str("' accepts this argument shape")
+                    throw CheckError(CheckPhase.Type, span, "no constructor accepts this argument shape")
+                }
+                throw CheckError(CheckPhase.Type, arg_span, "unknown or excess argument")
+            }
+            if slot < assigned.len() { assigned[slot] = true }
+            resolved_slots.push(slot)
+        }
+    }
+    for req in first..required {
+        if req < assigned.len() && !assigned[req] {
+            if let present(product) = ctor_product {
+                let base_id = if let present(app) = context.declarations[product.module_index].products[product.index].application.as_view() {
+                    app.origin
+                } else { product }
+                let bname = context.declarations[base_id.module_index].products[base_id.index].name.as_slice()
+                body.detail = alloc.string.from_text("no constructor of '")
+                body.detail.push_str(alloc.string.String.from_utf8_lossy(bname).as_text())
+                body.detail.push_str("' accepts this argument shape")
+                throw CheckError(CheckPhase.Type, span, "no constructor accepts this argument shape")
+            }
+            for entry in target_params {
+                if entry.value == req {
+                    body.detail = alloc.string.from_text("missing required argument '")
+                    body.detail.push_str(alloc.string.String.from_utf8_lossy(entry.key.as_slice()).as_text())
+                    body.detail.push_str("'")
+                    break
+                }
+            }
+            throw CheckError(CheckPhase.Type, span, "function argument count does not match its parameters")
+        }
     }
     var completes = true
     var format_slot = 0usize
-    let target_params = read context.declarations[target.module_index].parameters[context.declarations[target.module_index].parameter_owners[target.index]]
     for index in first..supplied {
         let argument = child(parsed, arguments, (index - first) as u32)
         let span = node(parsed, argument).span
-        let param_index = if node(parsed, argument).kind.is(NodeKind.NamedArgument) {
-            let nnode = node(parsed, child(parsed, node(parsed, argument), 0u32))
-            if let present(slot) = target_params.get(try name(bytes, parsed, nnode)) { *slot } else { index }
-        } else { index }
+        let param_index = resolved_slots[index - first]
         if param_index >= signature.parameters.len() {
             if node(parsed, argument).kind.is(NodeKind.NamedArgument) {
                 throw CheckError(CheckPhase.Type, span, "unknown or excess argument")

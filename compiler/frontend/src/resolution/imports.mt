@@ -6,7 +6,7 @@ import super.super.{ CheckError, CheckPhase, Constant, Declarations, FunctionDec
 
 internal fn macro_binding(read declarations: List<Declarations>, scope: usize, read spelling: List<u8>): MacroLink? {
     if let present(target) = declarations[scope].macros.get(spelling) {
-        return present(MacroLink(*target, target.exported))
+        return present(MacroLink(*target, target.exported, false, false))
     }
     if let present(binding) = declarations[scope].imports.get(spelling) { return binding.macro_link }
     none
@@ -15,7 +15,7 @@ internal fn macro_binding(read declarations: List<Declarations>, scope: usize, r
 fn macro_target(read sources: List<SourceModule>, read declarations: List<Declarations>,
     scope: usize, from: usize, read spelling: List<u8>): MacroId? {
     let present(link) = macro_binding(declarations, scope, spelling) else { return none }
-    if link.exported || inside_module(sources, from, scope) { present(link.target) } else { none }
+    if !link.denied && (link.exported || inside_module(sources, from, scope)) { present(link.target) } else { none }
 }
 
 internal fn import_scope(read sources: List<SourceModule>, read declarations: List<Declarations>,
@@ -125,8 +125,16 @@ fn import_binding(read sources: List<SourceModule>, mut declarations: List<Decla
         }
     }
     let macro_definition = macro_target(sources, declarations, scope, from, spelling)
+    var denied_macro: MacroLink? = none
     if namespace.is_none() && function.is_none() && nominal.is_none() && constant.is_none() && macro_definition.is_none() {
-        return (false, false)
+        if let present(hidden) = macro_binding(declarations, scope, spelling) {
+            if exported {
+                throw CheckError(CheckPhase.Name, span, "cannot reexport private or restricted item")
+            }
+            denied_macro = present(hidden)
+        } else {
+            return (false, false)
+        }
     }
     if exported, let present(target) = macro_definition, !target.exported {
         throw CheckError(CheckPhase.Name, span, "cannot reexport private or restricted item")
@@ -186,14 +194,30 @@ fn import_binding(read sources: List<SourceModule>, mut declarations: List<Decla
         binding.constant_exported = exported
     }
     if let present(target) = macro_definition {
-        let conflict = if let present(prior) = binding.macro_link {
-            binding.macro_origin != origin || prior.target.module_index != target.module_index ||
-                prior.target.declaration.index != target.declaration.index
-        } else { declarations[from].macros.contains_key(bound) }
-        if conflict { throw CheckError(CheckPhase.Name, span, "duplicate explicit import binding") }
-        changed = changed || binding.macro_link.is_none()
-        binding.macro_origin = origin
-        binding.macro_link = present(MacroLink(target, exported))
+        // Resolve import ambiguity at the use site. Keep the first target
+        // stable across fixed-point iterations, even for conflicting aliases.
+        if declarations[from].macros.contains_key(bound) {
+            throw CheckError(CheckPhase.Name, span, "duplicate explicit import binding")
+        }
+        let inherited = if let present(link) = macro_binding(declarations, scope,
+            try name(source.bytes.as_slice(), source.syntax, selector)) { link.ambiguous } else { false }
+        if let present(prior) = binding.macro_link {
+            if !prior.ambiguous && (inherited || prior.target.module_index != target.module_index ||
+                prior.target.declaration.index != target.declaration.index) {
+                binding.macro_link = present(MacroLink(prior.target, prior.exported, true, prior.denied))
+                changed = true
+            }
+        } else {
+            binding.macro_origin = origin
+            binding.macro_link = present(MacroLink(target, exported, inherited, false))
+            changed = true
+        }
+    } else if let present(hidden) = denied_macro {
+        if binding.macro_link.is_none() {
+            binding.macro_origin = origin
+            binding.macro_link = present(MacroLink(hidden.target, false, hidden.ambiguous, true))
+            changed = true
+        }
     }
     if changed { let _ = declarations[from].imports.insert(take bound, take binding) }
     (true, changed)
@@ -202,13 +226,21 @@ fn import_binding(read sources: List<SourceModule>, mut declarations: List<Decla
 fn resolve_imports(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read constants: List<Constant>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>, from: usize): (bool, Span?) throws CheckError {
-    let parsed = read source_file(sources, from).syntax
+    let source = source_file(sources, from)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
     var changed = false
     var unresolved: Span? = none
     for index in 0usize..declarations[from].import_items.len() {
         let declaration = declarations[from].import_items[index]
         let item = node(parsed, declaration.id)
         let path = node(parsed, child(parsed, item, declaration.offset))
+        if path.children.begin < path.children.end {
+            let head_seg = node(parsed, child(parsed, path, 0u32))
+            if read bytes[head_seg.span.begin as usize..head_seg.span.end as usize] == b"package" {
+                throw CheckError(CheckPhase.Name, head_seg.span, "'package' is not a path head; use the package name `main` instead")
+            }
+        }
         if item.children.end - item.children.begin > declaration.offset + 1u32 {
             let selection = node(parsed, child(parsed, item, declaration.offset + 1u32))
             if selection.kind.is(NodeKind.ImportGroup) {

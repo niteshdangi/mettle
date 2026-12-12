@@ -1276,6 +1276,18 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                         let _ = try builder.pop_value(span)
                         root
                     } else { zero }
+                    if let DataType.Scalar(_) = decl_ty, let present(Binding.Local(slot)) = fact.binding,
+                        let present(op) = item.operation {
+                        // The zero used for backing storage is not a source assignment.
+                        let keyword = parsed.tokens[op as usize].span
+                        let immutable = read source.bytes.as_slice()[keyword.begin as usize..keyword.end as usize] == b"let"
+                        try builder.address(initial, span)
+                        let storage = try builder.pop_value(span)
+                        try builder.bind_raw(slot, storage, span, false)
+                        builder.blocks[builder.current].locals.push(LocalEvent.Declare(slot, immutable))
+                        builder.emit(Operation.Unit, Scalar.Unit, span)
+                        return
+                    }
                     builder.values.push(initial)
                     builder.work.push(Work.Bind(id))
                     return

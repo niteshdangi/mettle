@@ -3,7 +3,7 @@ import alloc.string.String
 import alloc.vec.{ List, with_capacity }
 import core.iter.Iterator
 import mettle_foundation.{ Phase, Span }
-import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
+import mettle_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode }
 import mettle_syntax.macros.{ Edit, Expansion, ExpansionError, Origin }
 import super.super.{ CheckError, CheckPhase, Declarations, MacroId, SourceFile, SourceModule, child, declared_module, implicit_module, imported_module, module_step, name, node, parent_scope, source_file, unsupported, inside_module }
 import super.derives.{ append_derives, append_member_extension }
@@ -19,7 +19,7 @@ copy type LocalMacro {
 
 fn invocation_target(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>, from: usize,
-    invocation: SyntaxNode, builtin: bool): MacroId? throws CheckError {
+    invocation: SyntaxNode, builtin: bool, mut detail: String): MacroId? throws CheckError {
     let source = source_file(sources, from)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
@@ -47,6 +47,7 @@ fn invocation_target(read sources: List<SourceModule>, read declarations: List<D
     let qualified = !components.is_empty()
     let selector = if qualified { components[0usize] } else { head }
     var scope = from
+    var blocked = false
     if qualified {
         let spelling = try name(bytes, parsed, head)
         var relative = false
@@ -69,16 +70,69 @@ fn invocation_target(read sources: List<SourceModule>, read declarations: List<D
                 present(declared)
             } else { imported_module(declarations, scope, spelling) }
             if builtin && link.is_none() { return none }
-            scope = try module_step(sources, scope, from, link, invocation.span)
+            let present(step) = link else {
+                throw CheckError(CheckPhase.Name, invocation.span, "unresolved or inaccessible module")
+            }
+            if !super.super.visible_at(sources, scope, from, step.visibility) { blocked = true }
+            scope = step.index
         }
     }
     let spelling = try name(bytes, parsed, selector)
     let present(link) = macro_binding(declarations, scope, spelling) else {
         if builtin { return none }
+        if !qualified {
+            let word = spelling.as_slice()
+            let arg_tree = node(parsed, child(parsed, invocation, invocation.children.end - invocation.children.begin - 1u32))
+            if word == b"compile_error" {
+                var found_text: Span? = none
+                var non_text = false
+                var count = 0usize
+                if arg_tree.tokens.end > arg_tree.tokens.begin + 1u32 {
+                    for ti in (arg_tree.tokens.begin + 1u32)..(arg_tree.tokens.end - 1u32) {
+                        let tok = parsed.tokens[ti as usize]
+                        if tok.kind.is(Kind.Space) || tok.kind.is(Kind.Comment) || tok.kind.is(Kind.Newline) { continue }
+                        count += 1usize
+                        if tok.kind.is(Kind.Text) && tok.span.end - tok.span.begin >= 2u32 { found_text = present(tok.span) }
+                        else { non_text = true }
+                    }
+                }
+                if count == 1usize && !non_text, let present(span) = found_text {
+                    detail.push_str(String.from_utf8_lossy(read bytes[span.begin as usize + 1usize..span.end as usize - 1usize]).as_text())
+                    throw CheckError(CheckPhase.Macro, invocation.span, "compile_error!")
+                }
+                throw CheckError(CheckPhase.Macro, invocation.span, "compile_error! expects one text argument")
+            }
+            if word == b"concat" {
+                if arg_tree.tokens.end > arg_tree.tokens.begin + 1u32 {
+                    for ti in (arg_tree.tokens.begin + 1u32)..(arg_tree.tokens.end - 1u32) {
+                        let tok = parsed.tokens[ti as usize]
+                        if tok.kind.is(Kind.Space) || tok.kind.is(Kind.Comment) || tok.kind.is(Kind.Newline) ||
+                            tok.kind.is(Kind.Text) || tok.kind.is(Kind.Character) || tok.kind.is(Kind.Byte) ||
+                            tok.kind.is(Kind.Integer) || tok.kind.is(Kind.Floating) { continue }
+                        let raw = read bytes[tok.span.begin as usize..tok.span.end as usize]
+                        if (tok.kind.is(Kind.Symbol) && (raw == b"," || raw == b"-")) || raw == b"true" || raw == b"false" { continue }
+                        throw CheckError(CheckPhase.Macro, invocation.span, "concat! operands must be supported literals")
+                    }
+                }
+            }
+            if word == b"include" || word == b"include_str" || word == b"include_bytes" {
+                throw CheckError(CheckPhase.Macro, invocation.span, "cannot read included file")
+            }
+        }
+        if blocked { throw CheckError(CheckPhase.Name, invocation.span, "module is private") }
         throw CheckError(CheckPhase.Name, invocation.span, "unresolved or inaccessible macro invocation")
     }
-    if !link.exported && !inside_module(sources, from, scope) {
-        throw CheckError(CheckPhase.Name, invocation.span, "unresolved or inaccessible macro invocation")
+    if link.ambiguous || link.denied || blocked || (!link.exported && !inside_module(sources, from, scope)) {
+        let owner = source_file(sources, link.target.module_index)
+        let decl = node(owner.syntax, link.target.declaration)
+        let ident = node(owner.syntax, child(owner.syntax, decl, decl.children.end - decl.children.begin - 2u32))
+        let original = try name(owner.bytes.as_slice(), owner.syntax, ident)
+        if link.ambiguous { detail.push_str("ambiguous macro import for '") }
+        else { detail.push_str("private macro '") }
+        detail.push_str(String.from_utf8_lossy(original.as_slice()).as_text())
+        detail.push_str("'")
+        if !link.ambiguous { detail.push_str(" is not visible from this module") }
+        throw CheckError(CheckPhase.Name, invocation.span, "macro lookup failed")
     }
     present(link.target)
 }
@@ -368,7 +422,7 @@ pub fn expand_modules(read sources: List<SourceModule>, read mounts: List<Map<Li
                 continue
             }
             let present(target) = try invocation_target(sources, scopes, mounts[sources[index].package_index], libraries, index,
-                invocation, builtin.is_present()) else {
+                invocation, builtin.is_present(), mut detail) else {
                 if let present(arguments) = try select_assembly(source, source.bytes.as_slice(), source.syntax, invocation, builtin.or_panic()) {
                     file_assembly[sources[index].file].push(arguments)
                 }

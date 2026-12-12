@@ -162,7 +162,7 @@ fn operand_template(read bytes: [u8], read names: Map<List<u8>, TemplateOperand>
     while position < bytes.len() {
         let byte = bytes[position]
         position += 1usize
-        if byte == 0u8 { throw CheckError(CheckPhase.Type, span, "assembly template contains NUL") }
+        if byte == 0u8 { throw CheckError(CheckPhase.Assembly, span, "assembly template contains NUL") }
         if !raw && (byte == b'{' || byte == b'}') {
             if position < bytes.len() && bytes[position] == byte {
                 position += 1usize
@@ -210,13 +210,13 @@ fn operand_template(read bytes: [u8], read names: Map<List<u8>, TemplateOperand>
                 match operand.kind {
                     TemplateKind.Input(input_idx, reg) => {
                         if !reg.accepts_modifier(modifier) {
-                            throw CheckError(CheckPhase.Feature, span, "unsupported native assembly register modifier")
+                            throw CheckError(CheckPhase.Assembly, span, "unsupported native assembly register modifier")
                         }
                         pieces.push(AssemblyPiece.Operand(AssemblyOperand.Input(input_idx), reg.to_piece_modifier(modifier)))
                     },
                     TemplateKind.Output(output_idx, reg) => {
                         if !reg.accepts_modifier(modifier) {
-                            throw CheckError(CheckPhase.Feature, span, "unsupported native assembly register modifier")
+                            throw CheckError(CheckPhase.Assembly, span, "unsupported native assembly register modifier")
                         }
                         pieces.push(AssemblyPiece.Operand(AssemblyOperand.Output(output_idx), reg.to_piece_modifier(modifier)))
                     },
@@ -273,9 +273,9 @@ fn parse_options(read bytes: [u8], read parsed: Parsed, part: SyntaxNode, mut op
             raw = true
             old
         } else {
-            throw CheckError(CheckPhase.Feature, token.span, "unsupported native assembly option")
+            throw CheckError(CheckPhase.Assembly, token.span, "unsupported assembly option")
         }
-        if duplicate { throw CheckError(CheckPhase.Type, token.span, "duplicate assembly option") }
+        if duplicate { throw CheckError(CheckPhase.Assembly, token.span, "duplicate assembly option") }
     }
 }
 
@@ -331,7 +331,9 @@ pub fn describe(read source: SourceFile, item: SyntaxNode, global_mode: bool = f
             let span = part.span
             templates.push(span)
         } else if part.kind.is(NodeKind.AssemblyOptions) {
-            try parse_options(bytes, parsed, part, mut options, mut readonly, mut noreturn, mut att_syntax, mut raw)
+            if let failure(error) = capture parse_options(bytes, parsed, part, mut options, mut readonly, mut noreturn, mut att_syntax, mut raw) {
+                throw CheckError(error.phase, item.span, error.message)
+            }
             if global_mode && (options.pure || options.nomem || readonly || options.nostack || options.preserves_flags || noreturn) {
                 throw CheckError(CheckPhase.Type, part.span, "global_asm only supports att_syntax and raw options")
             }
@@ -472,12 +474,18 @@ pub fn describe(read source: SourceFile, item: SyntaxNode, global_mode: bool = f
         }
     }
     if options.pure && !options.nomem && !readonly {
-        throw CheckError(CheckPhase.Type, item.span, "pure assembly requires nomem or readonly")
+        throw CheckError(CheckPhase.Assembly, item.span, "pure assembly requires nomem or readonly")
+    }
+    if options.pure && outputs.is_empty() {
+        throw CheckError(CheckPhase.Assembly, item.span, "pure assembly requires an observable output")
     }
     if options.nomem && readonly {
-        throw CheckError(CheckPhase.Type, item.span, "nomem and readonly assembly options are mutually exclusive")
+        throw CheckError(CheckPhase.Assembly, item.span, "nomem and readonly assembly options are mutually exclusive")
     }
-    if templates.is_empty() { throw CheckError(CheckPhase.Type, item.span, "assembly requires at least one template") }
+    if noreturn && !outputs.is_empty() {
+        throw CheckError(CheckPhase.Assembly, item.span, "noreturn assembly cannot declare outputs")
+    }
+    if templates.is_empty() { throw CheckError(CheckPhase.Assembly, item.span, "assembly requires at least one template") }
     var pieces = List<AssemblyPiece>()
     var used = take auto_used
     var next_positional = 0usize
@@ -488,7 +496,7 @@ pub fn describe(read source: SourceFile, item: SyntaxNode, global_mode: bool = f
         let present(contents) = take constant_text(text(bytes, span), span, mut diagnostics, true) else {
             throw CheckError(CheckPhase.Parse, span, "invalid assembly template text")
         }
-        next_positional = try operand_template(contents.as_slice(), names, positional, next_positional, mut used, mut pieces, raw, span)
+        next_positional = try operand_template(contents.as_slice(), names, positional, next_positional, mut used, mut pieces, raw, item.span)
     }
     for used_operand in used.as_slice() {
         if !used_operand { throw CheckError(CheckPhase.Type, item.span, "unused assembly operand") }

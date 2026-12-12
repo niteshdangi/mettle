@@ -1234,7 +1234,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
     if let DataType.Product(_) = input_type {
         if explicit.is_present() { throw unsupported(receiver_node.span) }
         if let present(ValueType.ReadProduct(_)) = input {
-            throw CheckError(CheckPhase.Ownership, receiver_node.span, "cannot move from a borrowed place")
+            throw CheckError(CheckPhase.Ownership, receiver_node.span, "cannot move out of a viewed place")
         }
         if context.owns_value(input) {
             if placed.is_present() {
@@ -1253,7 +1253,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
     } else {
         let reads = input_type.is_receiver_borrow()
         if !reads, let present(LoanMode.Shared) = explicit {
-            throw CheckError(CheckPhase.Ownership, receiver_node.span, "selected mutable receiver is behind a read view")
+            throw CheckError(CheckPhase.Ownership, receiver_node.span, "mutable place required for mutable borrow or receiver")
         }
         if !sized, let present(LoanMode.Exclusive) = explicit {
             throw CheckError(CheckPhase.Ownership, receiver_node.span, "cannot reborrow a readonly byte product as mutable")
@@ -1798,7 +1798,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
     }
     if view_measure {
         if arguments.children.begin != arguments.children.end {
-            throw CheckError(CheckPhase.Type, item.span, "view length operation takes no arguments")
+            throw CheckError(CheckPhase.Type, item.span, "slice len requires no arguments")
         }
         if let present(ValueType.Array(array)) = input {
             let result = present(ValueType.Concrete(if empty { Scalar.Bool } else { Scalar.Usize }))
@@ -1872,7 +1872,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                 throw CheckError(CheckPhase.Unsafe, member.span, "operation requires an unsafe block or unsafe function")
             }
             if let PointerAccess.Read = pt.access {
-                throw CheckError(CheckPhase.Type, receiver_node.span, "cannot write through a read pointer")
+                throw CheckError(CheckPhase.Type, receiver_node.span, "invalid primitive operation or operand types")
             }
             let val_id = child(parsed, arguments, 0u32)
             let expected = ValueType.from_data(pt.pointee.value_type())

@@ -1322,7 +1322,7 @@ pub fn evaluate(read sources: List<SourceModule>, read declarations: List<Consta
     for index in 0usize..declarations.len() {
         if eval_cache[index].as_view().is_present() { continue }
         let declaration = declarations[index]
-        if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct = declaration.ty { continue }
+        if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct(_, _) = declaration.ty { continue }
         let span = node(source_file(sources, declaration.module_index).syntax, declaration.initializer).span
         let _ = try eval_constant(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
             index, span, 0usize, mut steps)

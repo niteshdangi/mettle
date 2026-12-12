@@ -360,19 +360,19 @@ internal fn pointer_pointee(value: ValueType, require_mut: bool, span: Span): Va
     match value {
         ValueType.Pointer(pt) => {
             if require_mut, let PointerAccess.Read = pt.access {
-                throw CheckError(CheckPhase.Type, span, "operation requires a mutable pointer")
+                throw CheckError(CheckPhase.Type, span, "invalid primitive operation or operand types")
             }
             ValueType.from_data(pt.pointee.value_type())
         },
         ValueType.DoublePointer(acc, inner) => {
             if require_mut, let PointerAccess.Read = acc {
-                throw CheckError(CheckPhase.Type, span, "operation requires a mutable pointer")
+                throw CheckError(CheckPhase.Type, span, "invalid primitive operation or operand types")
             }
             ValueType.Pointer(inner)
         },
         ValueType.ByteSlicePointer(acc) => {
             if require_mut, let PointerAccess.Read = acc {
-                throw CheckError(CheckPhase.Type, span, "operation requires a mutable pointer")
+                throw CheckError(CheckPhase.Type, span, "invalid primitive operation or operand types")
             }
             ValueType.Concrete(Scalar.U8)
         },
@@ -1024,10 +1024,10 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                             let lay = try field_layout(context.layouts, context.declarations, FieldType.Outcome(oc), node(parsed, operand).span)
                             lay.size
                         },
-                        _ => throw CheckError(CheckPhase.Type, node(parsed, operand).span, "transmute source and target types must have the same size")
+                        _ => throw CheckError(CheckPhase.Type, node(parsed, id).span, "invalid primitive operation or operand types")
                     }
                     if src_size != target_size {
-                        throw CheckError(CheckPhase.Type, node(parsed, operand).span, "transmute source and target types must have the same size")
+                        throw CheckError(CheckPhase.Type, node(parsed, id).span, "invalid primitive operation or operand types")
                     }
                 }
                 let result = if value.is_present() { present(ValueType.Concrete(s)) } else { none }

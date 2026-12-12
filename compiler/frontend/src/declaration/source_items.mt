@@ -38,10 +38,15 @@ pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<S
                 offset += 1u32
                 continue
             }
+            if item.kind.is(NodeKind.Function) && spelling == b"target_feature" {
+                try target_feature_attribute(bytes, parsed, attribute)
+                offset += 1u32
+                continue
+            }
             if item.kind.is(NodeKind.Function) &&
                 (spelling == b"test" || spelling == b"bench" || spelling == b"ignore" || spelling == b"should_panic" ||
                  spelling == b"inline" || spelling == b"naked" || spelling == b"cold" || spelling == b"link_section" ||
-                 spelling == b"used" || spelling == b"target_feature") {
+                 spelling == b"used") {
                 offset += 1u32
                 continue
             }
@@ -81,6 +86,9 @@ pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<S
         }
         if active {
             if let present(span) = unsupported_attribute { throw unsupported(span) }
+            if item.kind.is(NodeKind.Product) && offset > 0u32 {
+                try check_packed_pinned_product(bytes, parsed, item, offset)
+            }
             if let present(span) = tracking {
                 if item.kind.is(NodeKind.Foreign) { throw tracking_requires_native(span) }
                 if !item.kind.is(NodeKind.Function) {
@@ -88,9 +96,41 @@ pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<S
                 }
             }
             items.push(ActiveItem(id, offset, false))
+        } else if item.kind.is(NodeKind.ModuleDeclaration) && count > 0u32 {
+            let last_id = child(parsed, item, count - 1u32)
+            if node(parsed, last_id).kind.is(NodeKind.ModuleBody) {
+                let _ = try active_items(bytes, parsed, features, debug_assertions, present(last_id))
+            }
+        } else if item.kind.is(NodeKind.ModuleDeclaration) {
+            // Inactive inline modules still have to contain well-formed cfg
+            // predicates. Do not load files or expand their disabled items.
+            let nested = child(parsed, item, count - 1u32)
+            if node(parsed, nested).kind.is(NodeKind.ModuleBody) {
+                try validate_nested_cfg(bytes, parsed, nested, features, debug_assertions)
+            }
         }
     }
     items
+}
+
+fn validate_nested_cfg(read bytes: [u8], read parsed: Parsed, root: NodeId,
+    read features: List<String>, debug_assertions: bool): Unit throws CheckError {
+    var pending = List<NodeId>()
+    pending.push(root)
+    while let present(id) = pending.pop() {
+        let item = node(parsed, id)
+        if item.kind.is(NodeKind.Attribute) {
+            let ident = node(parsed, child(parsed, item, 0u32))
+            if read bytes[ident.span.begin as usize..ident.span.end as usize] == b"cfg" {
+                let _ = try cfg_attribute(bytes, parsed, item, features, debug_assertions)
+            }
+        } else {
+            for i in item.children.begin..item.children.end {
+                let child_id = parsed.children[i as usize]
+                pending.push(child_id)
+            }
+        }
+    }
 }
 
 // The attribute names the seed's expansion accepts (bootstrap/expansion/cfg.cpp knownAttribute).
@@ -136,6 +176,125 @@ fn fast_math_attribute(read bytes: [u8], read parsed: Parsed, attribute: SyntaxN
         if text != b"reassociate" && text != b"contract" && text != b"no_nans" && text != b"no_infinities" &&
             text != b"no_signed_zeros" && text != b"reciprocal" && text != b"approximate_functions" {
             throw CheckError(CheckPhase.Attribute, span, "unknown floating relaxation")
+        }
+    }
+}
+
+pub fn recognized_target_feature(read spelling: [u8]): bool {
+    let name = read spelling[..]
+    name == b"sse" || name == b"sse2" || name == b"sse3" || name == b"ssse3" ||
+    name == b"sse4.1" || name == b"sse4.2" || name == b"avx" || name == b"avx2" ||
+    name == b"fma" || name == b"aes" || name == b"pclmulqdq" || name == b"popcnt" ||
+    name == b"bmi1" || name == b"bmi2" || name == b"lzcnt" || name == b"avx512f" ||
+    name == b"avx512bw" || name == b"avx512vl" || name == b"avx512dq" || name == b"avx512cd" ||
+    name == b"neon" || name == b"sha2" || name == b"crc" || name == b"lse" ||
+    name == b"fp16" || name == b"dotprod" || name == b"rdm"
+}
+
+pub fn baseline_target_feature(read spelling: [u8]): bool {
+    let name = read spelling[..]
+    name == b"sse" || name == b"sse2" || name == b"neon"
+}
+
+pub fn function_target_features(read bytes: [u8], read parsed: Parsed, declaration: SyntaxNode): List<List<u8>> {
+    var result = List<List<u8>>()
+    let count = declaration.children.end - declaration.children.begin
+    var offset = 0u32
+    while offset < count {
+        let attribute = node(parsed, child(parsed, declaration, offset))
+        if !attribute.kind.is(NodeKind.Attribute) { break }
+        let identifier = node(parsed, child(parsed, attribute, 0u32))
+        if read bytes[identifier.span.begin as usize..identifier.span.end as usize] == b"target_feature" &&
+            attribute.children.end - attribute.children.begin == 2u32 {
+            let arguments = node(parsed, child(parsed, attribute, 1u32))
+            for index in (arguments.tokens.begin + 1u32)..(arguments.tokens.end - 1u32) {
+                let token = parsed.tokens[index as usize]
+                if token.kind.is(Kind.Text) && token.span.end - token.span.begin >= 2u32 {
+                    result.push(bytes[token.span.begin as usize + 1usize..token.span.end as usize - 1usize].to_vec())
+                }
+            }
+        }
+        offset += 1u32
+    }
+    result
+}
+
+pub fn item_keyword_span(read parsed: Parsed, item: SyntaxNode, attribute_count: u32): Span {
+    if attribute_count == 0u32 { return item.span }
+    let last_attr = node(parsed, child(parsed, item, attribute_count - 1u32))
+    var ti = last_attr.tokens.end
+    while ti < item.tokens.end {
+        let tok = parsed.tokens[ti as usize]
+        if !tok.kind.is(Kind.Space) && !tok.kind.is(Kind.Comment) && !tok.kind.is(Kind.Newline) {
+            return Span(item.span.source, tok.span.begin, item.span.end)
+        }
+        ti += 1u32
+    }
+    item.span
+}
+
+fn target_feature_attribute(read bytes: [u8], read parsed: Parsed, attribute: SyntaxNode): Unit throws CheckError {
+    var tokens = List<u32>()
+    if attribute.children.end - attribute.children.begin == 2u32 {
+        let arguments = node(parsed, child(parsed, attribute, 1u32))
+        for index in (arguments.tokens.begin + 1u32)..(arguments.tokens.end - 1u32) {
+            let token = parsed.tokens[index as usize]
+            if token.kind.is(Kind.Space) || token.kind.is(Kind.Comment) || token.kind.is(Kind.Newline) { continue }
+            tokens.push(index)
+        }
+    }
+    if tokens.is_empty() || tokens.len() % 2usize == 0usize {
+        throw CheckError(CheckPhase.Attribute, attribute.span, "target_feature requires a list of recognized feature strings")
+    }
+    var seen = List<List<u8>>()
+    for position in 0usize..tokens.len() {
+        let token = parsed.tokens[tokens[position] as usize]
+        let text = read bytes[token.span.begin as usize..token.span.end as usize]
+        if position % 2usize == 1usize {
+            if text != b"," { throw CheckError(CheckPhase.Attribute, token.span, "expected feature separator") }
+            continue
+        }
+        if !token.kind.is(Kind.Text) || token.span.end - token.span.begin < 2u32 {
+            throw CheckError(CheckPhase.Feature, token.span, "unknown target feature")
+        }
+        let feature = read bytes[token.span.begin as usize + 1usize..token.span.end as usize - 1usize]
+        if !recognized_target_feature(feature) {
+            throw CheckError(CheckPhase.Feature, token.span, "unknown target feature")
+        }
+        for previous in seen.as_slice() {
+            if previous.as_slice() == feature {
+                throw CheckError(CheckPhase.Attribute, token.span, "duplicate target feature")
+            }
+        }
+        seen.push(feature.to_vec())
+    }
+}
+
+fn check_packed_pinned_product(read bytes: [u8], read parsed: Parsed, item: SyntaxNode, offset: u32): Unit throws CheckError {
+    var packed = false
+    for ai in 0u32..offset {
+        let attr = node(parsed, child(parsed, item, ai))
+        let ident = node(parsed, child(parsed, attr, 0u32))
+        if read bytes[ident.span.begin as usize..ident.span.end as usize] == b"packed" {
+            packed = true
+            break
+        }
+    }
+    if !packed { return }
+    let count = item.children.end - item.children.begin
+    if count == 0u32 { return }
+    let members = node(parsed, child(parsed, item, count - 1u32))
+    if !members.kind.is(NodeKind.Members) { return }
+    for pos in members.children.begin..members.children.end {
+        let member = node(parsed, parsed.children[pos as usize])
+        for mi in member.children.begin..member.children.end {
+            let ch = node(parsed, parsed.children[mi as usize])
+            if !ch.kind.is(NodeKind.Attribute) { break }
+            let ident = node(parsed, child(parsed, ch, 0u32))
+            if read bytes[ident.span.begin as usize..ident.span.end as usize] == b"pinned" {
+                throw CheckError(CheckPhase.Attribute, item_keyword_span(parsed, item, offset),
+                    "an unaligned packed field cannot be structurally pinned")
+            }
         }
     }
 }

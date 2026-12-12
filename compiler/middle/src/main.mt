@@ -36,7 +36,7 @@ import match_arms.{ lower_match, optional_cell_address, optional_cell_pointer };
 import patterns.{ dispatch_pattern, field_data_type, lower_nested_pattern, lower_pattern_test,
     lower_pattern_work, lower_tuple_pattern, nested_miss_edge,
     pattern_alternative, pattern_count, split_owned_product };
-pub copy enum LoweringError { Inconsistent(Span), Unsupported(Span), Invalid(InvalidIr), Uninitialized(Span) }
+pub copy enum LoweringError { Inconsistent(Span), Unsupported(Span), Invalid(InvalidIr), Uninitialized(Span), DelayedBinding(Span, bool) }
 
 fn child(read parsed: Parsed, parent: SyntaxNode, index: usize): NodeId {
     parsed.children[parent.children.begin as usize + index]
@@ -117,7 +117,10 @@ type PendingBlock {
     result_root: Value?
 }
 
-copy enum LocalEvent { Read(usize, Span), Move(usize), Initialize(usize) }
+copy enum LocalEvent {
+    Read(usize, Span), Move(usize), Initialize(usize),
+    Declare(usize, bool), Assign(usize, Span)
+}
 copy enum Work {
     ClosureParameter(usize, Span),
     Evaluate(NodeId), Binary(NodeId), Negate(Span), Complement(Span), Cast(NodeId), Call(NodeId, usize), Chain(NodeId, u32),
@@ -1869,6 +1872,7 @@ fn report_lowering_error(read sources: List<SourceModule>, error: LoweringError)
         LoweringError.Inconsistent(span) => report_lowering_issue(sources, "inconsistent lowering facts", 0u32, span),
         LoweringError.Unsupported(span) => report_lowering_issue(sources, "unsupported construct", 0u32, span),
         LoweringError.Invalid(issue) => report_lowering_issue(sources, "invalid IR", issue.violation as u32, issue.span),
+        LoweringError.DelayedBinding(span, _) => report_lowering_issue(sources, "invalid delayed initialization", 0u32, span),
         LoweringError.Uninitialized(span) => report_lowering_issue(sources, "uninitialized value", 0u32, span)
     }
 }

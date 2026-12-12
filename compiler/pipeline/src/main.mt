@@ -13,6 +13,12 @@ fn lowering_error(error: LoweringError): CompileError {
     if let LoweringError.Invalid(invalid) = error, let mettle_ir.Violation.UninitializedResult = invalid.violation {
         return CompileError.Check(CheckError(CheckPhase.Type, invalid.span, "constructor field may be uninitialized"))
     }
+    if let LoweringError.DelayedBinding(span, repeated) = error {
+        if repeated {
+            return CompileError.Check(CheckError(CheckPhase.Type, span, "cannot assign immutable binding more than once"))
+        }
+        return CompileError.Check(CheckError(CheckPhase.Type, span, "binding may be uninitialized"))
+    }
     if let LoweringError.Uninitialized(span) = error {
         CompileError.Check(CheckError(CheckPhase.Ownership, span, "binding may have been moved"))
     } else { CompileError.Lower(error) }
@@ -20,7 +26,13 @@ fn lowering_error(error: LoweringError): CompileError {
 
 pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
     executable: bool, read libraries: Map<List<u8>, usize>): Unit throws CompileError {
-    let checked = match take capture frontend.check_modules(sources, mounts, executable, libraries) {
+    var detail = alloc.string.from_text("")
+    try check_modules_with_detail(sources, mounts, executable, mut detail, libraries)
+}
+
+pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
+    executable: bool, mut detail: alloc.string.String, read libraries: Map<List<u8>, usize>): Unit throws CompileError {
+    let checked = match take capture frontend.check_modules_with_detail(sources, mounts, executable, mut detail, libraries) {
         success(checked) => checked,
         failure(error) => throw CompileError.Check(error)
     }
@@ -29,7 +41,13 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
 
 pub fn compile_modules(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
     executable: bool, read libraries: Map<List<u8>, usize>): VerifiedProgram throws CompileError {
-    let checked = match take capture frontend.check_modules(sources, mounts, executable, libraries) {
+    var detail = alloc.string.from_text("")
+    try compile_modules_with_detail(sources, mounts, executable, mut detail, libraries)
+}
+
+pub fn compile_modules_with_detail(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
+    executable: bool, mut detail: alloc.string.String, read libraries: Map<List<u8>, usize>): VerifiedProgram throws CompileError {
+    let checked = match take capture frontend.check_modules_with_detail(sources, mounts, executable, mut detail, libraries) {
         success(checked) => checked,
         failure(error) => throw CompileError.Check(error)
     }
