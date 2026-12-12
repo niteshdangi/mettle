@@ -4,7 +4,7 @@ import core.text.Text
 import mettle_foundation.Span
 import mettle_syntax.{ NodeKind, Parsed, SyntaxNode }
 import mettle_types.{ CallableSignature, DataType, EffectPayload, EnumId, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, TypeIdentity }
-import super.super.{ AliasId, AliasState, CheckError, CheckPhase, Declarations, Local, ModuleVisibility, NominalType, ProductApplications, ProductField, ProductHeader, ProductParameter, ProductState, SourceFile, SourceModule, TupleComponent, all_default_parameters, annotation_nominal, atomic_scalar_field, byte_slice_annotation, child, concrete_nominal, field_effect_payload, generic_type_argument, intern_enum_application, intern_product_application, intern_ref_cell, name, node, primitive_scalar, product_field_type, product_pointee, ref_cell_application, source_file, thin_pointer_access, unsupported }
+import super.super.{ AliasId, AliasState, CheckError, CheckPhase, Declarations, Local, ModuleVisibility, NominalType, ProductApplications, ProductField, ProductHeader, ProductParameter, ProductState, SourceFile, SourceModule, TupleComponent, all_default_parameters, annotation_nominal, atomic_scalar_field, byte_slice_annotation, child, concrete_nominal, field_effect_payload, generic_type_argument, intern_enum_application, intern_product_application, intern_ref_cell, name, node, primitive_scalar, product_field_type, product_pointee, ref_cell_application, scalar_array_annotation, source_file, thin_pointer_access, unsupported }
 
 internal copy enum TypeBindings { Empty, Outer, Local(usize) }
 
@@ -50,7 +50,7 @@ internal fn effect_payload_read_eligible(payload: EffectPayload, read states: Li
 }
 
 internal copy enum TypeWork {
-    EnterAlias(AliasId, usize), LeaveAlias(AliasId),
+    EnterAlias(AliasId, usize), LeaveAlias(AliasId), LeaveAliasBorrow(AliasId, PointerAccess),
     Target(usize, SyntaxNode, TypeBindings, usize, bool), Tuple(usize, SyntaxNode),
     PushTuplePointee, PushTupleOptional(Span), PushTuplePointer(PointerAccess), PushTupleText, PushTupleBorrowedText, FinishTupleOutcome(Span, bool, bool),
     Argument(ApplicationFrame), Bind(ApplicationFrame, TypeIdentity?), BindOptional(ApplicationFrame), BindPointer(ApplicationFrame, PointerAccess), RefCell(usize)
@@ -224,6 +224,18 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                 let parsed = read source_file(sources, id.module_index).syntax
                 match header.state {
                     AliasState.Resolved(value) => { values.push(value) },
+                    AliasState.ResolvedBorrow(acc, value) => {
+                        if !work.is_empty() {
+                            let top = work.len() - 1usize
+                            if let TypeWork.LeaveAlias(outer_id) = work[top] {
+                                work[top] = TypeWork.LeaveAliasBorrow(outer_id, acc)
+                            } else if let TypeWork.LeaveAliasBorrow(outer_id, _outer_acc) = work[top],
+                                let PointerAccess.Read = acc {
+                                work[top] = TypeWork.LeaveAliasBorrow(outer_id, PointerAccess.Read)
+                            }
+                        }
+                        values.push(value)
+                    },
                     AliasState.Visiting => {
                         throw CheckError(CheckPhase.Type, node(parsed, header.declaration).span, "cyclic type alias has no concrete target")
                     },
@@ -238,6 +250,10 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                 let value = values[values.len() - 1usize]
                 declarations[id.module_index].aliases[id.index].state = AliasState.Resolved(value)
             },
+            TypeWork.LeaveAliasBorrow(id, access) => {
+                let value = values[values.len() - 1usize]
+                declarations[id.module_index].aliases[id.index].state = AliasState.ResolvedBorrow(access, value)
+            },
             TypeWork.Target(scope, annotation, bindings, depth, alias_rhs) => {
                 let source = source_file(sources, scope)
                 let parsed = read source.syntax
@@ -247,6 +263,21 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                     work.push(TypeWork.Target(scope, payload, bindings, depth, alias_rhs))
                 } else if annotation.kind.is(NodeKind.TypeGroup) {
                     work.push(TypeWork.Target(scope, node(parsed, child(parsed, annotation, 0u32)), bindings, depth, alias_rhs))
+                } else if alias_rhs && annotation.kind.is(NodeKind.TypeBorrow) && annotation.children.end - annotation.children.begin == 1u32 {
+                    let access = try thin_pointer_access(source.bytes.as_slice(), parsed, annotation)
+                    if !work.is_empty() {
+                        let top = work.len() - 1usize
+                        if let TypeWork.LeaveAlias(id) = work[top] {
+                            work[top] = TypeWork.LeaveAliasBorrow(id, access)
+                        }
+                    }
+                    work.push(TypeWork.Target(scope, node(parsed, child(parsed, annotation, 0u32)), bindings, depth, true))
+                } else if alias_rhs && annotation.kind.is(NodeKind.TypeSources) && annotation.children.end - annotation.children.begin == 2u32 {
+                    let origin = node(parsed, child(parsed, annotation, 1u32))
+                    if read source.bytes[origin.span.begin as usize..origin.span.end as usize] != b"static" {
+                        throw CheckError(CheckPhase.Name, origin.span, "unknown region or view source")
+                    }
+                    work.push(TypeWork.Target(scope, node(parsed, child(parsed, annotation, 0u32)), bindings, depth, true))
                 } else if annotation.kind.is(NodeKind.TypeTuple) {
                     work.push(TypeWork.Tuple(scope, annotation))
                     var position = annotation.children.end
@@ -504,6 +535,9 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                             let pointee = node(parsed, child(parsed, actual, 0u32))
                             if pointee.kind.is(NodeKind.TypeSlice) {
                                 work.push(TypeWork.Bind(frame, present(TypeIdentity.Pointer(access, Pointee.Scalar(Scalar.U8)))))
+                            } else if pointee.kind.is(NodeKind.TypeArray) {
+                                work.push(TypeWork.Bind(frame, present(TypeIdentity.Pointer(access,
+                                    Pointee.Array(try scalar_array_annotation(source.bytes.as_slice(), parsed, pointee))))))
                             } else {
                                 work.push(TypeWork.BindPointer(frame, access))
                                 work.push(TypeWork.Target(frame.scope, pointee, frame.bindings, frame.depth + 1usize, frame.alias_rhs))

@@ -145,7 +145,8 @@ fn append_pointee(mut out: String, pointee: Pointee): Unit {
             out.push('?')
         },
         Pointee.OptionalCallable(id) => append_format(mut out, f"callable#{id}?"),
-        Pointee.OptionalText => out.push_str("Text?")
+        Pointee.OptionalText => out.push_str("Text?"),
+        Pointee.Array(a) => append_format(mut out, f"[{a.element.spelling()}; {a.count}]")
     }
 }
 

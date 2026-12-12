@@ -729,9 +729,17 @@ Canonical `UnwindSafe` and `RefUnwindSafe` bounds on supported plain products
 derive from their fields; a nominal opt-out for either marker blocks that proof
 transitively without creating a witness. Unsupported structural shapes do not
 silently satisfy the bound.
-Raw-pointer parameters and results can substitute a sized type argument or a
-byte slice while preserving access and exact pointee identity. Optional pointees
-retain their tag and payload layout for pointer arithmetic, copies, and drops.
+Raw-pointer parameters and results can substitute a sized type argument, a
+fixed scalar array (`ptr<mut [T; N]>`), or a byte slice while preserving access
+and exact pointee identity. Optional pointees retain their tag and payload layout
+for pointer arithmetic, copies, and drops. Type aliases to `read` or `mut` views
+preserve their access mode, detect cycles and unbound region sources, and
+require a declared region source when stored in a product field. Region-qualified
+scalar and enumeration views (`read T from r`, `mut T from r`), `Never`, and
+standalone `Text` resolve in signatures and pointee positions, and unknown type
+names report `unresolved or inaccessible type '<name>'`. Trait objects
+(`any Interface`), `heap`/`shared`/`weak` owners, opaque `some Interface`
+returns, and C-variadic definitions remain unsupported.
 Borrowing an optional slice element checks the index before computing its
 address and retains the slice's borrow origin. A raw byte-slice
 pointer carries an address and length, not a language loan or the restricted
