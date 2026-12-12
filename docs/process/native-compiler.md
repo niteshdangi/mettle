@@ -326,7 +326,9 @@ readonly view sourced from that parameter. Specialization preserves the
 source index, and IR verification traces each return back to that input.
 Guard acquisition and `from static` results are not supported by this path.
 
-Fixed-signature `extern "C"` definitions with supported scalar and pointer
+Fixed-signature and variadic `extern "C"` definitions with supported scalar,
+C-layout aggregate, and pointer types, including `VaList` (`arg`, `copy`, `end`)
+and cursor liveness checks.
 types go through ordinary body checking, lowering and IR verification. The
 backend exports the C symbol and applies ABI extension attributes to narrow
 integers on definitions and calls. Library builds can emit LLVM IR or an

@@ -1941,6 +1941,7 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
         append_atomic_compare_exchange(mut out)
     }
     if can_abort { out.push_str("declare void @llvm.trap()\n\n") }
+    out.push_str("declare void @llvm.va_start.p0(ptr)\ndeclare void @llvm.va_copy.p0(ptr, ptr)\ndeclare void @llvm.va_end.p0(ptr)\n")
     if has_overflow || (can_panic && (if let OverflowChecks.On = checks { true } else { false })) {
         for scalar in [Scalar.I8, Scalar.I16, Scalar.I32, Scalar.I64, Scalar.I128, Scalar.U8, Scalar.U16, Scalar.U32, Scalar.U64, Scalar.U128] {
             let ty = llvm_type(scalar)

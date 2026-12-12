@@ -11,6 +11,28 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
     let k = op.kind
     let parameters = read function.parameters
     if k == 3u8 || k == 23u8 || k == 24u8 { return }
+    if k == 50u8 {
+        let ptr = value_name(base, op.a)
+        append_format(mut out, f"  call void @llvm.va_start.p0(ptr {ptr})\n")
+        return
+    }
+    if k == 51u8 {
+        let ptr = value_name(base, op.a)
+        let ty = llvm_data_type(program, op.decode_type())
+        append_format(mut out, f"  %v{index} = va_arg ptr {ptr}, {ty}\n")
+        return
+    }
+    if k == 52u8 {
+        let dst = value_name(base, op.a)
+        let src = value_name(base, op.b)
+        append_format(mut out, f"  call void @llvm.va_copy.p0(ptr {dst}, ptr {src})\n")
+        return
+    }
+    if k == 53u8 {
+        let ptr = value_name(base, op.a)
+        append_format(mut out, f"  call void @llvm.va_end.p0(ptr {ptr})\n")
+        return
+    }
     if k == 26u8 {
         let cell_val = value_at(block, block_id, base, op.a)
         append_format(mut out, f"  %optcell.tag.{index} = load i32, ptr ")

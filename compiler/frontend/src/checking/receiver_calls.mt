@@ -234,6 +234,60 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                 found.scalar
             }
             else { try expression(context, mut body, receiver_id, reachable, false, false, none, false, false, true) }
+        if let present(ValueType.VaList) = input {
+            let arg_count = arguments.children.end - arguments.children.begin
+            if let present(place) = placed.as_view() {
+                try body.check_unloaned(place.path.root, place.path.fields.as_slice(), receiver_node.span, reachable, LoanMode.Exclusive)
+                if let Binding.Local(slot) = place.target.binding {
+                    if body.taken_places.contains((false, slot)) || body.maybe_taken_places.contains((false, slot)) {
+                        throw CheckError(CheckPhase.Ownership, receiver_node.span, "value may have been moved")
+                    }
+                    if spelling == b"end" {
+                        if arg_count != 0u32 { throw CheckError(CheckPhase.Type, arguments.span, "invalid primitive operation or operand types") }
+                        let _ = body.taken_places.insert((false, slot))
+                        let unit = present(ValueType.Concrete(Scalar.Unit))
+                        body.record(id, Fact(unit, present(Binding.Ext(53u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+                        return ReceiverCall.Checked(unit)
+                    }
+                }
+            }
+            if spelling == b"copy" || spelling == b"clone" {
+                if arg_count != 0u32 { throw CheckError(CheckPhase.Type, arguments.span, "invalid primitive operation or operand types") }
+                let res = present(ValueType.VaList)
+                body.record(id, Fact(res, present(Binding.Ext(52u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+                return ReceiverCall.Checked(res)
+            }
+            if spelling == b"arg" || spelling == b"next_arg" {
+                if !body.unsafe_context {
+                    throw CheckError(CheckPhase.Unsafe, item.span, "operation requires an unsafe block or unsafe function")
+                }
+                if arg_count != 0u32 || member.kind.is(NodeKind.GenericApply) == false {
+                    throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
+                }
+                let gargs = node(parsed, child(parsed, member, 1u32))
+                if gargs.children.end - gargs.children.begin != 1u32 {
+                    throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
+                }
+                let targ = node(parsed, child(parsed, gargs, 0u32))
+                let dt = try super.super.types.nominal_types.signature_type(context.sources, context.declarations, context.layouts,
+                    context.mounts, context.libraries, context.owner.module_index, targ, true, true, false, false)
+                let valid = match dt {
+                    DataType.Scalar(sc) => !sc.is(Scalar.F32) && !sc.is(Scalar.Bool) && !sc.is(Scalar.Char) &&
+                        !sc.is(Scalar.Unit) && !sc.is(Scalar.Never) &&
+                        (!sc.is_integer() || sc.integer_width() >= 32u32),
+                    DataType.Pointer(_) => true,
+                    DataType.Product(p) => context.declarations[p.module_index].products[p.index].c_layout,
+                    _ => false
+                }
+                if !valid {
+                    throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
+                }
+                let res = present(ValueType.from_data(dt))
+                body.record(id, Fact(res, present(Binding.Ext(51u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+                return ReceiverCall.Checked(res)
+            }
+            throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
+        }
         if let present(result) = try check_intrinsic_receiver(context, mut body, id, base, operand, placed, mark,
             receiver_id, receiver_node.span, member.span, input, arguments, explicit, atomic_method, reachable) {
             return result

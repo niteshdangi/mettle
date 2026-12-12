@@ -333,7 +333,7 @@ internal fn signature_header(read bytes: [u8], read parsed: Parsed,
         }
     } else { none }
     (take identifier, FunctionHeader(declaration.id, body, result, take parameters, visibility, hint, unsafe_call,
-        tracking, none, take generics, error, method_receiver, region_binder, none, asynchronous), take locals)
+        tracking, none, take generics, error, method_receiver, region_binder, none, asynchronous, none), take locals)
 }
 
 internal fn constructor_header(read bytes: [u8], read parsed: Parsed, id: NodeId, has_parent: bool,
@@ -355,7 +355,7 @@ internal fn constructor_header(read bytes: [u8], read parsed: Parsed, id: NodeId
         }
     }
     (FunctionHeader(id, body, body, take parameters, visibility, InlineHint.Default, false,
-        false, none, none, none, none, none, present(product), false), take locals)
+        false, none, none, none, none, none, present(product), false, none), take locals)
 }
 
 fn generic_annotation(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode,
@@ -543,10 +543,23 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
         let count = members.children.end - members.children.begin
         let generic = count > start + 1u32 && node(parsed, child(parsed, members, start + 1u32)).kind.is(NodeKind.GenericParameters)
         let extra = generic as u32
-        if count != start + 4u32 + extra { throw unsupported(members.span) }
-        let body = child(parsed, members, start + 3u32 + extra)
+        let has_result = count == start + 4u32 + extra
+        if !has_result && count != start + 3u32 + extra { throw unsupported(members.span) }
+        let body = child(parsed, members, start + (if has_result { 3u32 } else { 2u32 }) + extra)
         if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported(members.span) }
-        let (identifier, result, ids, locals) = try signature_syntax(bytes, parsed, members, start, extra)
+        let formals = node(parsed, child(parsed, members, start + 1u32 + extra))
+        var variadic_cursor: List<u8>? = none
+        var variadic = false
+        if formals.children.end != formals.children.begin {
+            let last_param = node(parsed, parsed.children[(formals.children.end - 1u32) as usize])
+            if last_param.kind.is(NodeKind.Parameter) && last_param.children.end - last_param.children.begin == 2u32 &&
+                node(parsed, child(parsed, last_param, 1u32)).kind.is(NodeKind.TypeVariadic) {
+                variadic = true
+                variadic_cursor = present(try name(bytes, parsed, node(parsed, child(parsed, last_param, 0u32))))
+            }
+        }
+        let (identifier, parsed_result, ids, locals) = try signature_syntax(bytes, parsed, members, start, extra, variadic: variadic)
+        let result = if has_result { parsed_result } else { body }
         let name_span = node(parsed, child(parsed, members, start)).span
         if !mettle_types.hosted_c_symbol(identifier.as_slice()) { throw unsupported(name_span) }
         for id in ids.as_slice() {
@@ -571,7 +584,7 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
             throw CheckError(CheckPhase.Name, name_span, "duplicate function")
         }
         headers.push(FunctionHeader(declaration.id, body, result, take ids, visibility, hint, unsafe_block || unsafe_call,
-            false, present(CSymbol(take identifier, false)), none, none, none, region_binder, none, false))
+            false, present(CSymbol(take identifier, variadic)), none, none, none, region_binder, none, false, take variadic_cursor))
         parameters.push(take locals)
         return
     }
@@ -651,7 +664,7 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
             throw CheckError(CheckPhase.Name, name_span, "duplicate function")
         }
         headers.push(FunctionHeader(id, id, result, take ids, visibility, InlineHint.Default, unsafe_block || unsafe_call,
-            false, present(CSymbol(take identifier, variadic)), none, none, none, none, none, false))
+            false, present(CSymbol(take identifier, variadic)), none, none, none, none, none, false, none))
         parameters.push(take locals)
     }
 }
