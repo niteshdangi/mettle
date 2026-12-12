@@ -1958,8 +1958,8 @@ fn check_scalar_receiver<region r>(read context: Context<region r>, mut body: Bo
         let av = try expression(context, mut body, arg0, reachable, false, false, present(exp_arg))
         try require_type(mut body, av, exp_arg, node(parsed, arg0).span)
         var key = List<(usize, usize, usize)>()
-        let c0 = TupleComponent.Scalar(sc)
-        let c1 = TupleComponent.Scalar(Scalar.Bool)
+        let c0 = TupleComponent.Pointee(Pointee.Scalar(sc))
+        let c1 = TupleComponent.Pointee(Pointee.Scalar(Scalar.Bool))
         c0.append_key(mut key)
         c1.append_key(mut key)
         let present(tuple_id) = context.tuples.get(key) else {
