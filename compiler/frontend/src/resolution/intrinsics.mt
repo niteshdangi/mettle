@@ -392,7 +392,7 @@ internal fn pointer_pointee(read store: mettle_types.TypeStore, value: ValueType
                 throw CheckError(CheckPhase.Type, span, "invalid primitive operation or operand types")
             }
             if let present(thin) = store.thin_pointer_parts(tid) {
-                ValueType.from_data(store, thin.pointee.value_type())
+                ValueType.from_data(store, store.pointee_value_type(thin.pointee))
             } else {
                 ValueType.Store(ptr.payload)
             }
@@ -623,7 +623,7 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
                     Pointee.Scalar(s) => ValueType.Concrete(s),
                     Pointee.Product(p) => ValueType.Product(p),
                     Pointee.Enumeration(e) => ValueType.Enumeration(e),
-                    other => ValueType.from_data(context.types.store, other.value_type())
+                    other => ValueType.from_data(context.types.store, context.types.store.pointee_value_type(other))
                 })
             } else { present(ValueType.Store(tid)) },
             other => other

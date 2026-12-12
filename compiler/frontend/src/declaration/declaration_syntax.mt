@@ -575,7 +575,7 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
                 if ann.children.end - ann.children.begin == 1u32,
                     let success(resolved_elem) = capture signature_type(store, sources, declarations, layouts, mounts, libraries,
                         owner, node(parsed, child(parsed, ann, 0u32)), true, false, false, true),
-                    let present(se) = SliceElement.from_data(resolved_elem) {
+                    let present(se) = store.slice_element_from_data(resolved_elem) {
                     parameters[index] = GenericType.ReadSlice(se)
                 } else {
                     parameters[index] = GenericType.ByteSlicePointer(PointerAccess.Read)
@@ -586,7 +586,8 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
             } else {
                 match capture signature_type(store, sources, declarations, layouts, mounts, libraries, owner, ann, true, false, mode == b"read", true) {
                     success(dt) if dt.scalar().is_present() => { let sc = dt.scalar().or_panic(); parameters[index] = if mode == b"mut" { GenericType.MutScalar(sc) } else { GenericType.Scalar(sc) } },
-                    success(DataType.Product(p)) => {
+                    success(dt) if store.product_of(dt).is_present() => {
+                        let p = store.product_of(dt).or_panic()
                         parameters[index] = if mode == b"mut" { GenericType.MutProduct(p) }
                             else if mode == b"read" { GenericType.ReadProduct(p) }
                             else { GenericType.Product(p) }
@@ -595,7 +596,7 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
                     success(DataType.ReadByteProduct(p)) => { parameters[index] = GenericType.ReadByteProduct(p) },
                     success(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) => { parameters[index] = GenericType.Bytes },
                     success(DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Static)) => { parameters[index] = GenericType.StaticText },
-                    success(DataType.Enumeration(e)) => { parameters[index] = GenericType.Enumeration(e) },
+                    success(dt) if store.enumeration_of(dt).is_present() => { parameters[index] = GenericType.Enumeration(store.enumeration_of(dt).or_panic()) },
                     success(DataType.Optional(cp)) => { parameters[index] = GenericType.Optional(cp) },
                     success(DataType.Store(tid)) => {
                         if store.is_pointer(tid) { parameters[index] = GenericType.Store(tid) }
@@ -610,10 +611,10 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
     let result = if result_node.kind.is(NodeKind.Block) { GenericType.Scalar(Scalar.Unit) }
         else {
             match capture signature_type(store, sources, declarations, layouts, mounts, libraries, owner, result_node, true, true, false, true) {
-                success(DataType.Product(p)) => GenericType.Product(p),
+                success(dt) if store.product_of(dt).is_present() => GenericType.Product(store.product_of(dt).or_panic()),
                 success(view) if store.read_product_place(view).is_present() => { let p = store.read_product_place(view).or_panic(); GenericType.ReadProduct(p) },
                 success(DataType.ReadByteProduct(p)) => GenericType.ReadByteProduct(p),
-                success(DataType.Enumeration(e)) => GenericType.Enumeration(e),
+                success(dt) if store.enumeration_of(dt).is_present() => GenericType.Enumeration(store.enumeration_of(dt).or_panic()),
                 success(DataType.Optional(payload)) => GenericType.Optional(payload),
                 success(dt) if dt.scalar().is_present() => { let s = dt.scalar().or_panic(); GenericType.Scalar(s) },
                 success(DataType.Store(tid)) => if store.is_pointer(tid) { GenericType.Store(tid) } else { GenericType.Scalar(Scalar.Unit) },
@@ -624,8 +625,8 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
     let error = if let present(id) = header.error {
         let annotation = node(parsed, id)
         match capture signature_type(store, sources, declarations, layouts, mounts, libraries, owner, annotation, true, true, false, true) {
-            success(DataType.Product(product)) => present(GenericType.Product(product)),
-            success(DataType.Enumeration(e)) => present(GenericType.Enumeration(e)),
+            success(dt) if store.product_of(dt).is_present() => present(GenericType.Product(store.product_of(dt).or_panic())),
+            success(dt) if store.enumeration_of(dt).is_present() => present(GenericType.Enumeration(store.enumeration_of(dt).or_panic())),
             success(dt) if dt.scalar().is_present() => { let s = dt.scalar().or_panic(); present(GenericType.Scalar(s)) },
             _ => present(GenericType.DeferredResult(id))
         }

@@ -320,7 +320,7 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                 let poll_fn = FunctionId(method.module_index, fn_idx)
                 let sig = read context.declarations[method.module_index].functions[fn_idx]
                 if sig.parameters.len() == 1usize, sig.parameters[0usize].is(context.types.store.place(Pointee.Product(fut_id), PointerAccess.Mut)),
-                    let DataType.Enumeration(poll_enum) = sig.result {
+                    let present(poll_enum) = context.types.store.enumeration_of(sig.result) {
                     let enum_def = read context.declarations[poll_enum.module_index].enumerations[poll_enum.index]
                     if enum_def.variants.len() == 2usize && enum_def.variants[0usize].types.len() == 1usize &&
                         enum_def.variants[1usize].types.is_empty() {
@@ -374,7 +374,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                 }
                 if decl_ty.is_none() {
                     let sig_res = context.declarations[context.owner.module_index].functions[context.owner.index].result
-                    if let DataType.Product(prod) = sig_res {
+                    if let present(prod) = context.types.store.product_of(sig_res) {
                         decl_ty = present(ValueType.Product(prod))
                     }
                 }
@@ -596,7 +596,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                         let elem = node(parsed, child(parsed, syntax, 0u32))
                         let resolved = try signature_type(context.types.store, context.sources, context.declarations, context.layouts, context.mounts,
                             context.libraries, context.owner.module_index, elem, true, false, false, true)
-                        let present(found) = SliceElement.from_data(resolved) else { throw unsupported(syntax.span) }
+                        let present(found) = context.types.store.slice_element_from_data(resolved) else { throw unsupported(syntax.span) }
                         // A byte element stays `Scalar(u8)`: `TrackedSlice(Byte, Anonymous)` is the plain `read [u8]` view, which accepts arrays.
                         let se = if let SliceElement.Byte = found { SliceElement.Scalar(Scalar.U8) } else { found }
                         present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
@@ -605,7 +605,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
             } else {
                 let value = try signature_type(context.types.store, context.sources, context.declarations, context.layouts, context.mounts,
                     context.libraries, context.owner.module_index, syntax, true, false, false, true)
-                if let DataType.Product(product) = value,
+                if let present(product) = context.types.store.product_of(value),
                     context.layouts[product.module_index][product.index].region_field.is_present() {
                     var backing = SliceBacking.Anonymous
                     if syntax.kind.is(NodeKind.TypeApply) {

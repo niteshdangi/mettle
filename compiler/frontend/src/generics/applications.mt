@@ -5,7 +5,7 @@ import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
 import mettle_types.{ DataType, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking };
 import mettle_types.TypeIdentity;
-import super.super.types.type_registry.{ TypeRegistry, pointer_identity, register_application_enum, register_application_product };
+import super.super.types.type_registry.{ TypeRegistry, pointer_identity, register_application_enum, register_application_product, register_tuple_product };
 import super.super.interface_solving.interface_signatures.consuming_result_origin;
 import super.super.types.type_resolution.{ TypeBindings, TypeWork, copy_payload_from_pointee, resolve_concrete_type };
 import super.super.declaration.constants;
@@ -103,16 +103,16 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
                         let p_copy = if product.index < base { declarations[product.module_index].products[product.index].copyable }
                             else { applications.pending[product.module_index][product.index - base].copyable }
                         copyable = copyable && p_copy
-                        DataType.Product(product)
+                        registry.store.product_data(product)
                     },
                     TypeIdentity.Named(Pointee.Enumeration(enumeration)) => {
                         let base = declarations[enumeration.module_index].enumerations.len()
                         let e_copy = if enumeration.index < base { declarations[enumeration.module_index].enumerations[enumeration.index].copyable }
                             else { applications.enum_pending[enumeration.module_index][enumeration.index - base].copyable }
                         copyable = copyable && e_copy
-                        DataType.Enumeration(enumeration)
+                        registry.store.enumeration_data(enumeration)
                     },
-                    TypeIdentity.Named(other) => other.value_type(),
+                    TypeIdentity.Named(other) => registry.store.pointee_value_type(other),
                     TypeIdentity.Optional(pointee) => DataType.Optional(try copy_payload_from_pointee(pointee, annotation.span)),
                     TypeIdentity.Store(tid) => DataType.Store(tid),
                     TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(annotation.span) }
@@ -127,14 +127,14 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
                         let p_copy = if product.index < base { declarations[product.module_index].products[product.index].copyable }
                             else { applications.pending[product.module_index][product.index - base].copyable }
                         copyable = copyable && p_copy
-                        DataType.Product(product)
+                        registry.store.product_data(product)
                     },
                     Pointee.Enumeration(enumeration) => {
                         let base = declarations[enumeration.module_index].enumerations.len()
                         let e_copy = if enumeration.index < base { declarations[enumeration.module_index].enumerations[enumeration.index].copyable }
                             else { applications.enum_pending[enumeration.module_index][enumeration.index - base].copyable }
                         copyable = copyable && e_copy
-                        DataType.Enumeration(enumeration)
+                        registry.store.enumeration_data(enumeration)
                     },
                     _ => { throw unsupported(annotation.span) }
                 }
@@ -164,13 +164,16 @@ internal fn ref_cell_header(read sources: List<SourceModule>, core: usize, paylo
 }
 
 internal fn intern_ref_cell(read sources: List<SourceModule>, mut declarations: List<Declarations>,
-    mut applications: ProductApplications, core: usize, payload: Pointee): ProductId {
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, mut applications: ProductApplications,
+    core: usize, payload: Pointee): ProductId {
     let key = payload.identity_key()
     if let present(existing) = declarations[core].ref_cells.get(key) { return *existing }
     let id = ProductId(core, declarations[core].products.len() + applications.pending[core].len())
     let entry = id
     let _ = declarations[core].ref_cells.insert(take key, entry)
-    applications.pending[core].push(ref_cell_header(sources, core, payload))
+    var header = ref_cell_header(sources, core, payload)
+    register_tuple_product(sources, declarations, libraries, mut registry, id, header.tuple_fields.as_view().or_panic().as_slice())
+    applications.pending[core].push(take header)
     id
 }
 

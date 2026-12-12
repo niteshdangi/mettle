@@ -308,7 +308,6 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                     throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
                 }
                 let valid = if let present(_) = context.types.store.pointer_of(dt) { true } else { match dt {
-                    DataType.Product(p) => context.declarations[p.module_index].products[p.index].c_layout,
                     DataType.Store(tid) => {
                         if let present(sc) = store_scalar(tid) {
                             !sc.is(Scalar.F32) && !sc.is(Scalar.Bool) && !sc.is(Scalar.Char) &&
@@ -884,7 +883,7 @@ fn check_resize_with_call<region r>(read context: Context<region r>, mut body: B
         throw unsupported(callee_span)
     }
     let push_fn = FunctionId(push_decl.module_index, push_idx)
-    let elem_vt = ValueType.from_data(context.types.store, elem_pt.value_type())
+    let elem_vt = ValueType.from_data(context.types.store, context.types.store.pointee_value_type(elem_pt))
     let closure_body = child(parsed, closure, 2u32)
     let res_v = try expression(context, mut body, closure_body, reachable, false, false, present(elem_vt))
     try require_value_type(context, mut body, res_v, elem_vt, node(parsed, closure_body).span)
@@ -1441,7 +1440,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         throw unsupported(callee.span)
     }
     let input_type = function.parameters[0usize]
-    if let DataType.Product(_) = input_type {
+    if context.types.store.product_of(input_type).is_present() {
         if explicit.is_present() { throw unsupported(receiver_node.span) }
         let is_read_view = match input {
             present(ValueType.ReadProduct(_)) => true,
@@ -1752,7 +1751,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         }
     }
     if !body.required_constant, let present(actual) = input,
-        actual.is_bytes() || actual.is_text() || actual.slice_element().is_present() ||
+        actual.is_bytes() || actual.is_text() || actual.slice_element(context.types.store).is_present() ||
         (if let ValueType.Array(_) | ValueType.ByteSlicePointer(_) = actual { true } else { false }) ||
         (if let ValueType.Store(tid) = actual {
             let (inner, _, _) = store_unwrap_view(context, tid)
@@ -1876,9 +1875,9 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                         try require_value_type(context, mut body, av, ValueType.Concrete(Scalar.U8), arg_span)
                     }
                 } else if let present((se, _)) = actual.slice() {
-                    let elem_vt = ValueType.from_data(context.types.store, se.value_type())
+                    let elem_vt = ValueType.from_data(context.types.store, context.types.store.slice_element_value_type(se))
                     let slice_match = if let present((arg_se, _)) = arg_vt.slice() { se.is(arg_se) }
-                        else if let ValueType.Array(a) = arg_vt { se.value_type().is_scalar(a.element) }
+                        else if let ValueType.Array(a) = arg_vt { context.types.store.slice_element_value_type(se).is_scalar(a.element) }
                         else if let ValueType.Store(atid) = arg_vt,
                             let present((ae, _, _)) = store_index_info(context, store_unwrap_view(context, atid).0) {
                             if let success(_) = capture require_value_type(context, mut body, present(store_value_type(context, ae)), elem_vt, arg_span) { true } else { false }
@@ -1888,7 +1887,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                     }
                 } else if let ValueType.Array(recv_arr) = actual {
                     let elem_vt = ValueType.Concrete(recv_arr.element)
-                    let slice_match = if let present((arg_se, _)) = arg_vt.slice() { arg_se.value_type().is_scalar(recv_arr.element) }
+                    let slice_match = if let present((arg_se, _)) = arg_vt.slice() { context.types.store.slice_element_value_type(arg_se).is_scalar(recv_arr.element) }
                         else if let ValueType.Array(a) = arg_vt { a.element.is(recv_arr.element) }
                         else if let ValueType.Store(atid) = arg_vt,
                             let present((ae, _, _)) = store_index_info(context, store_unwrap_view(context, atid).0),
@@ -1901,7 +1900,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                     let present((elem_tid, _, _)) = store_index_info(context, store_unwrap_view(context, tid).0) {
                     let elem_vt = store_value_type(context, elem_tid)
                     let slice_match = if let present((arg_se, _)) = arg_vt.slice() {
-                        if let success(_) = capture require_value_type(context, mut body, present(ValueType.from_data(context.types.store, arg_se.value_type())), elem_vt, arg_span) { true } else { false }
+                        if let success(_) = capture require_value_type(context, mut body, present(ValueType.from_data(context.types.store, context.types.store.slice_element_value_type(arg_se))), elem_vt, arg_span) { true } else { false }
                     } else if let ValueType.Array(a) = arg_vt {
                         if let success(_) = capture require_value_type(context, mut body, present(ValueType.Concrete(a.element)), elem_vt, arg_span) { true } else { false }
                     } else if let ValueType.Store(atid) = arg_vt,
@@ -1997,7 +1996,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                     } else if let present(place) = placed.as_view(), place.read_only {
                         throw CheckError(CheckPhase.Ownership, receiver_node.span, "copy_from_slice requires a mutable destination slice")
                     }
-                    ValueType.from_data(context.types.store, se.value_type())
+                    ValueType.from_data(context.types.store, context.types.store.slice_element_value_type(se))
                 },
                 ValueType.Store(tid) => {
                     let present((elem_tid, _, is_mut)) = store_index_info(context, tid) else {
@@ -2019,7 +2018,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             let av = try expression(context, mut body, arg0, reachable, true)
             if let present(src_vt) = av {
                 let arg_span = node(parsed, arg0).span
-                if let present(src_elem) = src_vt.slice_element() {
+                if let present(src_elem) = src_vt.slice_element(context.types.store) {
                     try require_value_type(context, mut body, present(src_elem), dest_elem, arg_span)
                 } else if let ValueType.Array(sa) = src_vt {
                     try require_value_type(context, mut body, present(ValueType.Concrete(sa.element)), dest_elem, arg_span)
@@ -2214,7 +2213,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                     store_is_text(context, inner) || store_is_bytes(context, inner) || store_index_info(context, inner).is_present()
                 },
                 ValueType.ByteSlicePointer(_) => true,
-                _ => actual.is_text() || actual.slice_element().is_present()
+                _ => actual.is_text() || actual.slice_element(context.types.store).is_present()
             }
             if !measurable { throw unsupported(callee.span) }
         }
@@ -2296,7 +2295,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                 throw CheckError(CheckPhase.Type, receiver_node.span, "invalid primitive operation or operand types")
             }
             let val_id = child(parsed, arguments, 0u32)
-            let expected = ValueType.from_data(context.types.store, pt.pointee.value_type())
+            let expected = ValueType.from_data(context.types.store, context.types.store.pointee_value_type(pt.pointee))
             let actual = try expression(context, mut body, val_id, reachable, false, false, present(expected), false, false, true)
             try require_value_type(context, mut body, actual, expected, node(parsed, val_id).span)
             let res = if actual.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
@@ -2326,7 +2325,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                 Pointee.Product(p) => present(if is_mut { ValueType.Product(p) } else { ValueType.ReadProduct(p) }),
                 Pointee.Enumeration(e) => present(ValueType.Enumeration(e)),
                 Pointee.Store(elem_tid) => present(store_value_type(context, elem_tid)),
-                other => present(ValueType.from_data(context.types.store, other.value_type()))
+                other => present(ValueType.from_data(context.types.store, context.types.store.pointee_value_type(other)))
             }
             body.record(id, Fact(res, present(Binding.Ext(5u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
@@ -2337,7 +2336,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             }
             let res = present(match pt.pointee {
                 Pointee.Store(elem_tid) => store_value_type(context, elem_tid),
-                other => ValueType.from_data(context.types.store, other.value_type())
+                other => ValueType.from_data(context.types.store, context.types.store.pointee_value_type(other))
             })
             body.record(id, Fact(res, present(Binding.Ext(5u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
@@ -2379,7 +2378,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                 Pointee.Product(p) => ValueType.Product(p),
                 Pointee.Enumeration(e) => ValueType.Enumeration(e),
                 Pointee.Store(elem_tid) => store_value_type(context, elem_tid),
-                other => ValueType.from_data(context.types.store, other.value_type())
+                other => ValueType.from_data(context.types.store, context.types.store.pointee_value_type(other))
             })
             body.record(id, Fact(res, present(Binding.Ext(5u8, 1u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)

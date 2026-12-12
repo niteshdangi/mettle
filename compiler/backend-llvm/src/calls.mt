@@ -89,7 +89,7 @@ pub parent fn append_product_array_type(mut out: String, count: usize, element: 
 pub parent fn append_array_stores(mut out: String, read program: Program, read function: Function, read block: Block, block_id: usize, base: usize,
     index: usize, position: usize, product: ProductId, read values: List<usize>): Unit {
     let count = values.len()
-    let expected = DataType.Product(product)
+    let expected = program.types.product_data(product)
     for element in 0usize..count {
         let slot = values[element]
         let deref = needs_place_deref(program, function, block, expected, slot)

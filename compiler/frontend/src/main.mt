@@ -1052,7 +1052,7 @@ extend ValueType {
     }
 
     static fn from_data(read store: mettle_types.TypeStore, value: DataType): ValueType {
-        if let present((scalar, _)) = store.scalar_place(value) { ValueType.Concrete(scalar) } else if let present((array, _)) = store.array_place(value) { ValueType.Array(array) } else if let present((id, _)) = store.product_place(value) { ValueType.Product(id) } else if let present((id, _)) = store.enumeration_place(value) { ValueType.Enumeration(id) } else if let present((pointee, access)) = store.place_of(value), let present(tid) = store.find_thin_pointer(mettle_types.ThinPointer(access, pointee)) { ValueType.Store(tid) } else { ValueType.from_value(value) }
+        if let present((scalar, _)) = store.scalar_place(value) { ValueType.Concrete(scalar) } else if let present((array, _)) = store.array_place(value) { ValueType.Array(array) } else if let present((id, _)) = store.product_place(value) { ValueType.Product(id) } else if let present((id, _)) = store.enumeration_place(value) { ValueType.Enumeration(id) } else if let present((pointee, access)) = store.place_of(value), let present(tid) = store.find_thin_pointer(mettle_types.ThinPointer(access, pointee)) { ValueType.Store(tid) } else if let present(id) = store.product_of(value) { ValueType.Product(id) } else if let present(id) = store.enumeration_of(value) { ValueType.Enumeration(id) } else { ValueType.from_value(value) }
     }
 
     // A value type for any data type that is not a store place or thin pointer.
@@ -1060,12 +1060,10 @@ extend ValueType {
         if let present(scalar) = value.scalar() { return ValueType.Concrete(scalar) }
         match value {
             DataType.Array(array) => ValueType.Array(array),
-            DataType.Product(id) => ValueType.Product(id),
             DataType.RegionProduct(id, backing) => ValueType.RegionProduct(id, backing),
             DataType.ExclusiveByteDescriptor(id, backing) => ValueType.ExclusiveByteDescriptor(id, backing),
             DataType.ReadByteProduct(id) => ValueType.ReadByteProduct(id),
             DataType.RawBytePointer(id) => ValueType.RawBytePointer(id, none),
-            DataType.Enumeration(id) => ValueType.Enumeration(id),
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
             DataType.MutableBytes(backing) => ValueType.MutableBytes(backing),
@@ -1149,9 +1147,9 @@ extend ValueType {
         match self { ValueType.Text(_) => true, _ => false }
     }
 
-    fn slice_element(): ValueType? {
+    fn slice_element(read store: mettle_types.TypeStore): ValueType? {
         if let ValueType.MutableBytes(_) = self { return present(ValueType.Concrete(Scalar.U8)) }
-        if let present((element, _)) = self.slice() { present(ValueType.from_value(element.value_type())) }
+        if let present((element, _)) = self.slice() { present(ValueType.from_data(store, store.slice_element_value_type(element))) }
         else if self.is_bytes() { present(ValueType.Concrete(Scalar.U8)) }
         else { none }
     }
@@ -2313,7 +2311,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                     ProductDemand.Binary(request) =>
                         capture materialize_binary_product(sources, mut declarations, mut product_states, mounts, libraries, mut registry, mut applications, request),
                     ProductDemand.RefCell(core, payload, span) =>
-                        capture materialize_ref_cell(sources, mut declarations, mut product_states, mounts, libraries, registry.store, core, payload, span),
+                        capture materialize_ref_cell(sources, mut declarations, mut product_states, mounts, libraries, mut registry, core, payload, span),
                     ProductDemand.Tuple(owner, annotation, components) =>
                         capture materialize_tuple(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, owner, annotation, components.as_slice()),
@@ -2705,13 +2703,13 @@ fn check_opaque_results(read store: mettle_types.TypeStore, read sources: List<S
             let target = if let present(scalar) = declarations[owner].functions[index].result.scalar() {
                 if scalar.is(Scalar.Unit) { continue }
                 interfaces.Target.Scalar(scalar)
-            } else {
-                if let present((id, _)) = store.product_place(declarations[owner].functions[index].result) { interfaces.Target.Product(id) } else { match declarations[owner].functions[index].result {
-                    DataType.Product(id) => interfaces.Target.Product(id),
-                    DataType.Enumeration(id) => interfaces.Target.Enumeration(id),
-                    _ => { continue },
-                } }
-            }
+            } else if let present((id, _)) = store.product_place(declarations[owner].functions[index].result) {
+                interfaces.Target.Product(id)
+            } else if let present(id) = store.product_of(declarations[owner].functions[index].result) {
+                interfaces.Target.Product(id)
+            } else if let present(id) = store.enumeration_of(declarations[owner].functions[index].result) {
+                interfaces.Target.Enumeration(id)
+            } else { continue }
             try declarations[contract.module_index].interfaces.require_instance(contract.index, target, Map<usize, Pointee>(), annotation.span)
         }
     }

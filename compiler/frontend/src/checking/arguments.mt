@@ -51,8 +51,9 @@ fn mark_format_choice<region r>(read context: Context<region r>, mut body: Body,
 }
 
 fn format_message_product<region r>(read context: Context<region r>, expected: DataType, span: Span): ProductId throws CheckError {
+    if let present(message) = context.types.store.product_of(expected) { return message }
     match expected {
-        DataType.RegionProduct(message, _) | DataType.Product(message) => message,
+        DataType.RegionProduct(message, _) => message,
         _ => {
             if let present(core_root) = context.libraries.get(b"core".to_vec()),
                 let present(fmt_mod) = declared_module(context.sources, *core_root, b"fmt".to_vec()),
@@ -116,10 +117,10 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
             let present(msg_idx) = functions.definition_ids[*msg_decl_idx] else { throw unsupported(item.span) }
             let present(tf_idx) = functions.definition_ids[*tf_decl_idx] else { throw unsupported(item.span) }
             let present(piece_idx) = functions.definition_ids[*piece_decl_idx] else { throw unsupported(item.span) }
-            let DataType.Product(field_prod) = functions.functions[tf_idx].result else { throw unsupported(item.span) }
+            let present(field_prod) = context.types.store.product_of(functions.functions[tf_idx].result) else { throw unsupported(item.span) }
             let err_ty = if let present(found_err) = functions.type_names.get(b"Error".to_vec()),
                 let NominalType.Product(ep) = *found_err {
-                present(DataType.Product(ep))
+                present(context.types.store.product_data(ep))
             } else { none }
             for index in item.children.begin..item.children.end {
                 let part_id = parsed.children[index as usize]
@@ -540,21 +541,31 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         let present(ValueType.Product(found) | ValueType.ReadProduct(found)) = actual {
         found.module_index == expected.module_index && found.index == expected.index
     } else { false }
+    let param_product = context.types.store.product_of(parameter)
     let actual_ptr_read = if let present(ValueType.Store(atid)) = actual,
         let present(pointer) = context.types.store.thin_pointer_parts(atid),
         let Pointee.Product(found) = pointer.pointee {
-        if let DataType.ReadByteProduct(expected) | DataType.Product(expected) = parameter {
+        if let DataType.ReadByteProduct(expected) = parameter {
+            found.module_index == expected.module_index && found.index == expected.index
+        } else if let present(expected) = param_product {
             found.module_index == expected.module_index && found.index == expected.index
         } else if let present(expected) = read_product_place {
             found.module_index == expected.module_index && found.index == expected.index
         } else { false }
     } else { false }
-    let matching_read = pointer_read || actual_ptr_read || match (actual, parameter, product_place, read_product_place) {
+    let product_value_match = if let present(expected) = param_product {
+        match actual {
+            present(ValueType.ReadProduct(found)) => found.module_index == expected.module_index && found.index == expected.index,
+            present(ValueType.Product(p1)) => p1.is(expected) || coerce_placeholder_value(context, mut body, argument, actual, ValueType.Product(expected)),
+            _ => false
+        }
+    } else { false }
+    let matching_read = pointer_read || actual_ptr_read || product_value_match || match (actual, parameter, product_place, read_product_place) {
         (present(ValueType.MutReceiverResult(found)), _, present(expected), _) =>
             found.module_index == expected.module_index && found.index == expected.index,
         (present(ValueType.RegionProduct(found, _)), _, present(expected), _) =>
             found.module_index == expected.module_index && found.index == expected.index,
-        (present(ValueType.ReadProduct(found)), DataType.Product(expected), _, _) | (present(ValueType.ReadProduct(found)), _, present(expected), _) =>
+        (present(ValueType.ReadProduct(found)), _, present(expected), _) =>
             found.module_index == expected.module_index && found.index == expected.index,
         (present(ValueType.ReadByteProduct(found)), _, _, present(expected)) =>
             found.module_index == expected.module_index && found.index == expected.index,
@@ -575,7 +586,7 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
             let pname = context.declarations[expected.module_index].products[expected.index].name.as_slice()
             (v.is_text() && pname == b"String") || (v.is_bytes() && pname == b"List<u8>")
         },
-        (present(ValueType.Product(p1)), DataType.Product(p2), _, _) | (present(ValueType.Product(p1)), _, present(p2), _) =>
+        (present(ValueType.Product(p1)), _, present(p2), _) =>
             p1.is(p2) || coerce_placeholder_value(context, mut body, argument, actual, ValueType.Product(p2)),
         (present(ValueType.Optional(cp1)), DataType.Optional(cp2), _, _) =>
             (if let mettle_types.CopyPayload.Product(p1) = cp1, let mettle_types.CopyPayload.ReadProduct(p2) = cp2 { p1.is(p2) } else { false }) ||

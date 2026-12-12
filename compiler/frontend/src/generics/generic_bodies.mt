@@ -661,10 +661,8 @@ fn check_typed_plain_target<region r>(read context: Context<region r>, read sign
         return none
     }
     if context.types.store.is_receiver_borrow(function.result) && function.result_source.is_none() { return none }
-    let output = if let present((id, place_access)) = context.types.store.product_place(function.result), let PointerAccess.Read = place_access { GenericType.ReadProduct(id) } else if let present(scalar) = function.result.scalar() { GenericType.Scalar(scalar) } else { match function.result {
+    let output = if let present((id, place_access)) = context.types.store.product_place(function.result), let PointerAccess.Read = place_access { GenericType.ReadProduct(id) } else if let present(scalar) = function.result.scalar() { GenericType.Scalar(scalar) } else if let present(id) = context.types.store.product_of(function.result) { GenericType.Product(id) } else if let present(id) = context.types.store.enumeration_of(function.result) { GenericType.Enumeration(id) } else { match function.result {
         DataType.Optional(payload) => GenericType.Optional(payload),
-        DataType.Enumeration(id) => GenericType.Enumeration(id),
-        DataType.Product(id) => GenericType.Product(id),
         DataType.Text(SliceBacking.Static) => GenericType.StaticText,
         DataType.ReadByteProduct(id) => GenericType.ReadByteProduct(id),
         _ => { return none },
@@ -1692,7 +1690,7 @@ fn check_generic_variant<region r>(read context: Context<region r>, read signatu
         let argument = child(parsed, arguments, i as u32)
         let at = node(parsed, argument).span
         let field = fields[i]
-        let described = if let DataType.Product(product) = field { present(GenericType.Product(product)) }
+        let described = if let present(product) = context.types.store.product_of(field) { present(GenericType.Product(product)) }
             else { concrete_generic_type_data(context.types.store, field) }
         let present(required) = described else { throw unsupported(at) }
         let expected = if let GenericType.Scalar(scalar) = required { present(scalar) } else { none }
@@ -1882,12 +1880,10 @@ fn generic_optional_method<region r>(read context: Context<region r>, mut moved:
 }
 
 fn concrete_generic_type_data(read store: mettle_types.TypeStore, value: DataType): GenericType? {
-    if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { present(GenericType.MutProduct(id)) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { present(GenericType.ReadProduct(id)) } else if let present((id, place_access)) = store.enumeration_place(value), let PointerAccess.Read = place_access { present(GenericType.Enumeration(id)) } else if let present(scalar) = value.scalar() { present(GenericType.Scalar(scalar)) } else { match value {
+    if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { present(GenericType.MutProduct(id)) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { present(GenericType.ReadProduct(id)) } else if let present((id, place_access)) = store.enumeration_place(value), let PointerAccess.Read = place_access { present(GenericType.Enumeration(id)) } else if let present(scalar) = value.scalar() { present(GenericType.Scalar(scalar)) } else if let present(id) = store.product_of(value) { present(GenericType.Product(id)) } else if let present(id) = store.enumeration_of(value) { present(GenericType.Enumeration(id)) } else { match value {
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => present(GenericType.Bytes),
         DataType.Text(_) => present(GenericType.StaticText),
-        DataType.Product(id) => present(GenericType.Product(id)),
         DataType.ReadByteProduct(id) => present(GenericType.ReadByteProduct(id)),
-        DataType.Enumeration(id) => present(GenericType.Enumeration(id)),
         DataType.Optional(payload) => present(GenericType.Optional(payload)),
         DataType.ByteSlicePointer(acc) => present(GenericType.ByteSlicePointer(acc)),
         DataType.TrackedSlice(se, _) => present(GenericType.ReadSlice(se)),

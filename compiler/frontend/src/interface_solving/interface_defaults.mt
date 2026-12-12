@@ -261,12 +261,12 @@ fn default_parameter(read source: SourceFile, read shape: interfaces.MethodShape
     }
 }
 
-fn check_forward_argument(read source: SourceFile, read scope: Declarations, read declarations: List<Declarations>,
+fn check_forward_argument(read store: mettle_types.TypeStore, read source: SourceFile, read scope: Declarations, read declarations: List<Declarations>,
     read shape: interfaces.MethodShape, read parameters: List<DataType>, item: SyntaxNode, expected: DataType): Unit throws CheckError {
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
     if item.kind.is(NodeKind.Name) {
-        if expected.scalar().is_present() || (if let DataType.Enumeration(_) = expected { true } else { false }) {
+        if expected.scalar().is_present() || store.enumeration_of(expected).is_present() {
             try default_parameter(source, shape, parameters, item, expected)
             return
         }
@@ -276,7 +276,7 @@ fn check_forward_argument(read source: SourceFile, read scope: Declarations, rea
         try default_scalar_argument(source, shape, parameters, item, scalar)
         return
     }
-    let DataType.Enumeration(expected_enum) = expected else { throw unsupported(item.span) }
+    let present(expected_enum) = store.enumeration_of(expected) else { throw unsupported(item.span) }
     if !item.kind.is(NodeKind.Call) { throw unsupported(item.span) }
     let callee = node(parsed, child(parsed, item, 0u32))
     if !callee.kind.is(NodeKind.Field) { throw unsupported(callee.span) }
@@ -381,7 +381,7 @@ fn check_forwarding_default(read store: mettle_types.TypeStore, read sources: Li
         throw CheckError(CheckPhase.Type, statement.span, "default body does not match the declared result type")
     }
     if discard {
-        if !returned.scalar().is_present() && !(if let DataType.Enumeration(_) = returned { true } else { false }) {
+        if !returned.scalar().is_present() && store.enumeration_of(returned).is_none() {
             throw unsupported(statement.span)
         }
     }
@@ -390,7 +390,7 @@ fn check_forwarding_default(read store: mettle_types.TypeStore, read sources: Li
         throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
     }
     for index in 0usize..expected.len() {
-        try check_forward_argument(source, declarations[owner], declarations, shape, parameters,
+        try check_forward_argument(store, source, declarations[owner], declarations, shape, parameters,
             node(parsed, child(parsed, arguments, index as u32)), expected[index])
     }
 }

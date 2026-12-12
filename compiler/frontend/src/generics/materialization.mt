@@ -16,7 +16,7 @@ import super.super.{ ActiveItem, BinaryProductDemand, CheckError, CheckPhase, De
     ProductState, SourceModule, TupleComponent, ValueType, child, has_byte_tail, name, node, primitive_scalar, source_file,
     unsupported };
 import super.super.types.nominal_types.{ annotation_nominal, canonical_format_message, signature_type };
-import super.super.types.type_registry.{ TypeRegistry, pointer_identity };
+import super.super.types.type_registry.{ TypeRegistry, pointer_identity, register_tuple_product };
 import super.applications.{ binary_product_key, collect_application_roots, collect_implementation_roots, intern_enum_application,
     intern_product_application, ref_cell_header, resolve_application_fields,
     resolve_enum_application_variants };
@@ -53,15 +53,16 @@ internal fn materialize_binary_product(read sources: List<SourceModule>, mut dec
 
 internal fn materialize_ref_cell(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, read store: TypeStore, owner: usize, payload: Pointee, span: Span): Unit throws CheckError {
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, owner: usize, payload: Pointee, span: Span): Unit throws CheckError {
     var header = ref_cell_header(sources, owner, payload)
     let fields = core.mem.replace(mut header.tuple_fields, none).or_panic()
     let id = ProductId(owner, declarations[owner].products.len())
+    register_tuple_product(sources, declarations, libraries, mut registry, id, fields.as_slice())
     declarations[owner].products.push(take header)
     layouts[owner].push(ProductState(take fields, none, false, false, true, none))
     var work = alloc.vec.from_array([LayoutWork.StartProduct(id, span)])
     var enum_entered = List<List<bool>>()
-    try finish_product_layouts(sources, mut declarations, mounts, libraries, store, mut layouts, mut enum_entered, mut work)
+    try finish_product_layouts(sources, mut declarations, mounts, libraries, registry.store, mut layouts, mut enum_entered, mut work)
     let key = payload.identity_key()
     let _ = declarations[owner].ref_cells.insert(take key, id)
 }
@@ -652,12 +653,12 @@ fn identity_to_data(read store: mettle_types.TypeStore, identity: TypeIdentity, 
             if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) }
             else if read access == b"read" { store.place(Pointee.Product(p), PointerAccess.Read) }
             else if read access == b"mut" { store.place(Pointee.Product(p), PointerAccess.Mut) }
-            else { DataType.Product(p) }
+            else { store.product_data(p) }
         },
         TypeIdentity.Named(Pointee.Enumeration(e)) =>
             if read access == b"read" && !declarations[e.module_index].enumerations[e.index].copyable { store.place(Pointee.Enumeration(e), PointerAccess.Read) }
-            else { DataType.Enumeration(e) },
-        TypeIdentity.Named(other) => other.value_type(),
+            else { store.enumeration_data(e) },
+        TypeIdentity.Named(other) => store.pointee_value_type(other),
         TypeIdentity.Optional(p) => DataType.Optional(try copy_payload_from_pointee(p, span)),
         TypeIdentity.Text => if read access == b"mut" { DataType.ByteSlicePointer(PointerAccess.Mut) } else { DataType.Text(SliceBacking.Anonymous) },
         TypeIdentity.ErasedView(shape) => DataType.Erased(shape),
@@ -738,7 +739,7 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
         let resolved_elem = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
             mut applications, owner, product, substitutions, elem, b"", false)
         if read access == b"mut" { return DataType.ByteSlicePointer(PointerAccess.Mut) }
-        if let present(se) = SliceElement.from_data(resolved_elem) {
+        if let present(se) = registry.store.slice_element_from_data(resolved_elem) {
             return SliceBacking.Anonymous.view(se)
         }
         return DataType.ByteSlicePointer(PointerAccess.Read)
@@ -749,9 +750,7 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
         if pt.kind.is(NodeKind.TypeSlice) { return DataType.ByteSlicePointer(acc) }
         let res = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
             mut applications, owner, product, substitutions, pt, b"", false)
-        return if let present(_) = registry.store.pointer_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.Usize))) } else if let present(s) = res.scalar() { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(s))) } else { match res {
-            DataType.Product(p) => registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Product(p))),
-            DataType.Enumeration(e) => registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Enumeration(e))),
+        return if let present(_) = registry.store.pointer_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.Usize))) } else if let present(s) = res.scalar() { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(s))) } else if let present(p) = registry.store.product_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Product(p))) } else if let present(e) = registry.store.enumeration_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Enumeration(e))) } else { match res {
             DataType.Optional(payload) => registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.from_optional(payload))),
             DataType.Erased(shape) => DataType.Erased(shape),
             DataType.Store(tid) => registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Store(tid))),
@@ -984,7 +983,7 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
     if let present(mr) = header.method_receiver {
         let recv = match mr.access {
             interfaces.Receiver.Mut => registry.store.place(Pointee.Product(product), PointerAccess.Mut),
-            interfaces.Receiver.Take => DataType.Product(product),
+            interfaces.Receiver.Take => registry.store.product_data(product),
             _ => if has_byte_tail(layouts[product.module_index][product.index]) { DataType.ReadByteProduct(product) }
                 else { registry.store.place(Pointee.Product(product), PointerAccess.Read) }
         }

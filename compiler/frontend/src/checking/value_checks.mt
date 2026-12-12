@@ -41,7 +41,7 @@ fn deferred_constant_type<region r>(read context: Context<region r>, constant: C
         }
         let elem_dt = try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
             owner_mounts, context.libraries, owner, elem, true, true, false, true)
-        let present(se) = SliceElement.from_data(elem_dt) else { throw unsupported(ann.span) }
+        let present(se) = context.types.store.slice_element_from_data(elem_dt) else { throw unsupported(ann.span) }
         return ValueType.TrackedSlice(se, SliceBacking.Static)
     }
     if let present(pt) = try static_read_pointee(bytes, parsed, ann), pt.kind.is(NodeKind.TypeSlice) {
@@ -51,7 +51,7 @@ fn deferred_constant_type<region r>(read context: Context<region r>, constant: C
         let elem = node(parsed, child(parsed, pt, 0u32))
         let elem_dt = try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
             owner_mounts, context.libraries, owner, elem, true, true, false, true)
-        let present(se) = SliceElement.from_data(elem_dt) else { throw unsupported(ann.span) }
+        let present(se) = context.types.store.slice_element_from_data(elem_dt) else { throw unsupported(ann.span) }
         return ValueType.TrackedSlice(se, SliceBacking.Static)
     }
     if ann.kind.is(NodeKind.TypeTuple) && ann.children.begin == ann.children.end {
@@ -115,7 +115,7 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
             } else { (item.children.end - item.children.begin) as usize }
             var element = match expected_value {
                 present(ValueType.Array(array)) => present(ValueType.Concrete(array.element)),
-                present(ValueType.TrackedSlice(se, _)) => present(ValueType.from_data(context.types.store, se.value_type())),
+                present(ValueType.TrackedSlice(se, _)) => present(ValueType.from_data(context.types.store, context.types.store.slice_element_value_type(se))),
                 present(ValueType.Store(tid)) => {
                     if let present((elem_tid, _, _)) = store_index_info(context, tid) {
                         present(store_value_type(context, elem_tid))
@@ -502,7 +502,7 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
                             if let present(p) = store_product_id(context, ptid) { ValueType.ReadProduct(p) }
                             else { store_value_type(context, ptid) }
                         },
-                        other => ValueType.from_data(context.types.store, other.value_type())
+                        other => ValueType.from_data(context.types.store, context.types.store.pointee_value_type(other))
                     })
                 }
                 let bind = present(Binding.Ext(26u8, 0u8, operand, NodeId(0u32), NodeId(0u32)))
@@ -767,7 +767,7 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
                                 Pointee.Product(p) => ValueType.Product(p),
                                 Pointee.Enumeration(e) => ValueType.Enumeration(e),
                                 Pointee.Store(ptid) => store_value_type(context, ptid),
-                                other => ValueType.from_data(context.types.store, other.value_type())
+                                other => ValueType.from_data(context.types.store, context.types.store.pointee_value_type(other))
                             }
                             let bind = present(Binding.Ext(if let ValueType.Product(_) = deref_vt { 26u8 } else { 5u8 }, 0u8, operand, NodeId(0u32), NodeId(0u32)))
                             (present(deref_vt), bind)
@@ -888,7 +888,7 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
             let present((elem_tid, _, _)) = store_index_info(context, tid) {
             present(store_value_type(context, elem_tid))
         } else if let present(value) = base {
-            if let present(element) = value.slice_element() {
+            if let present(element) = value.slice_element(context.types.store) {
                 present(element)
             } else if let ValueType.ByteSlicePointer(_) = value {
                 present(ValueType.Concrete(Scalar.U8))
@@ -922,7 +922,7 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                                 if copyable { ValueType.Product(p) } else { ValueType.ReadProduct(p) }
                             },
                             TypeIdentity.Named(Pointee.Enumeration(e)) => ValueType.Enumeration(e),
-                            TypeIdentity.Named(other) => ValueType.from_data(context.types.store, other.value_type()),
+                            TypeIdentity.Named(other) => ValueType.from_data(context.types.store, context.types.store.pointee_value_type(other)),
                             TypeIdentity.Optional(p) => ValueType.Optional(try copy_payload_from_pointee(p, item.span)),
                             TypeIdentity.Text => ValueType.Text(SliceBacking.Static),
                             TypeIdentity.Slice(pt) => {
@@ -954,7 +954,7 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                                 if copyable { ValueType.Product(p) } else { ValueType.ReadProduct(p) }
                             },
                             TypeIdentity.Named(Pointee.Enumeration(e)) => ValueType.Enumeration(e),
-                            TypeIdentity.Named(other) => ValueType.from_data(context.types.store, other.value_type()),
+                            TypeIdentity.Named(other) => ValueType.from_data(context.types.store, context.types.store.pointee_value_type(other)),
                             TypeIdentity.Optional(p) => ValueType.Optional(try copy_payload_from_pointee(p, item.span)),
                             TypeIdentity.Text => ValueType.Text(SliceBacking.Static),
                             TypeIdentity.Slice(pt) => {

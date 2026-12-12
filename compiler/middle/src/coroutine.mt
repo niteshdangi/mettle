@@ -381,7 +381,7 @@ pub parent fn lower_async_constructor(read plan: CoroutinePlan, coro_id: Product
         let zero = try emit_zero_value(mut builder, checked, plan.fields[index], span)
         args.push(zero.slot)
     }
-    builder.emit_value(Operation.Construct(coro_id, take args), DataType.Product(coro_id), span)
+    builder.emit_value(Operation.Construct(coro_id, take args), builder.types.product_data(coro_id), span)
     let constructed = try builder.pop_value(span)
     builder.close(Terminator.Return(constructed.slot))
     var blocks = List<Block>()
@@ -443,7 +443,7 @@ fn restore_owned_from_coro<region r>(mut builder: Builder<region r>, coro_id: Pr
     if let DataType.Optional(CopyPayload.Product(p)) = field_ty {
         builder.emit_value(Operation.BorrowOptionalField(coro_id, field, self_v.slot), builder.types.place(Pointee.Product(p), PointerAccess.Mut), at)
         let place = try builder.pop_value(at)
-        builder.emit_value(Operation.Ext(ExtOp.make(5u8, DataType.Product(p), place.slot)), DataType.Product(p), at)
+        builder.emit_value(Operation.Ext(ExtOp.make(5u8, builder.types.product_data(p), place.slot)), builder.types.product_data(p), at)
         let loaded = try builder.pop_value(at)
         builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(root, loaded.slot), at))
         builder.blocks[builder.current].instructions.push(Instruction(
@@ -598,7 +598,7 @@ pub parent fn lower_await<region r>(mut builder: Builder<region r>, read parsed:
     let present(Binding.Await(child_poll, child_fut)) = fact.binding else {
         throw LoweringError.Inconsistent(at)
     }
-    let DataType.Enumeration(child_poll_enum) = checked[child_poll.module_index].functions[child_poll.index].result else {
+    let present(child_poll_enum) = checked[0usize].types.enumeration_of(checked[child_poll.module_index].functions[child_poll.index].result) else {
         throw LoweringError.Inconsistent(at)
     }
     let output_ty = checked[child_poll_enum.module_index].enumerations[child_poll_enum.index].variants[0usize].types[0usize]
@@ -714,7 +714,7 @@ pub parent fn lower_await<region r>(mut builder: Builder<region r>, read parsed:
     builder.emit_value(Operation.BorrowOptionalField(coro_id, await_field, resume_self.slot),
         checked[0usize].types.place(Pointee.Product(child_fut), PointerAccess.Mut), at)
     let inner_ptr = try builder.pop_value(at)
-    let poll_ty = DataType.Enumeration(child_poll_enum)
+    let poll_ty = checked[0usize].types.enumeration_data(child_poll_enum)
     builder.emit_value(Operation.Call(FunctionId(child_poll.module_index, child_poll.index),
         alloc.vec.from_array([inner_ptr.slot])), poll_ty, at)
     let poll_val = try builder.pop_value(at)
@@ -745,7 +745,7 @@ pub parent fn lower_await<region r>(mut builder: Builder<region r>, read parsed:
     let next_state = try builder.pop_value(at)
     try builder.store(pend_state_ptr, next_state, at)
     builder.emit_value(Operation.ConstructVariant(poll_enum, 1usize, List<usize>()),
-        DataType.Enumeration(poll_enum), at)
+        checked[0usize].types.enumeration_data(poll_enum), at)
     let pending_val = try builder.pop_value(at)
     builder.close(Terminator.Return(pending_val.slot))
     builder.current = ready_block

@@ -138,7 +138,7 @@ internal fn tagged_expression<region r>(read context: Context<region r>, mut bod
     }
     let ty = ValueType.from_data(context.types.store, payload)
     let operand = child(parsed, item, 0u32)
-    let actual = if item.kind.is(NodeKind.Present), let DataType.Product(product) = payload,
+    let actual = if item.kind.is(NodeKind.Present), let present(product) = context.types.store.product_of(payload),
         ref_cell_payload(context.declarations, context.layouts, product).is_present() {
         try consuming_operand(context, mut body, operand, reachable, present(ty))
     } else { try expression(context, mut body, operand, reachable, false, false, present(ty)) }
@@ -428,7 +428,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                 present(ValueType.TrackedSlice(element, _)) => match element {
                     mettle_types.SliceElement.Product(product) =>
                         present(if context.declarations[product.module_index].products[product.index].copyable { ValueType.Product(product) } else { ValueType.ReadProduct(product) }),
-                    _ => present(ValueType.from_data(context.types.store, element.value_type()))
+                    _ => present(ValueType.from_data(context.types.store, context.types.store.slice_element_value_type(element)))
                 },
                 present(ValueType.ByteSlicePointer(_)) => present(ValueType.Concrete(Scalar.U8)),
                 present(ValueType.Text(_)) => present(ValueType.Concrete(Scalar.Char)),
@@ -446,7 +446,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                                 TypeIdentity.Named(Pointee.Product(p)) =>
                                     present(if is_set && !context.declarations[p.module_index].products[p.index].copyable { ValueType.ReadProduct(p) } else { ValueType.Product(p) }),
                                 TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
-                                TypeIdentity.Named(other) => present(ValueType.from_data(context.types.store, other.value_type())),
+                                TypeIdentity.Named(other) => present(ValueType.from_data(context.types.store, context.types.store.pointee_value_type(other))),
                                 TypeIdentity.Optional(p) => present(ValueType.Optional(try copy_payload_from_pointee(p, source.span))),
                                 TypeIdentity.Text => present(ValueType.Text(SliceBacking.Static)),
                                 TypeIdentity.Store(id) => present(ValueType.Store(id)),
@@ -504,7 +504,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                             TypeIdentity.Named(Pointee.Product(p)) =>
                                 present(if is_set && !context.declarations[p.module_index].products[p.index].copyable { ValueType.ReadProduct(p) } else { ValueType.Product(p) }),
                             TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
-                            TypeIdentity.Named(other) => present(ValueType.from_data(context.types.store, other.value_type())),
+                            TypeIdentity.Named(other) => present(ValueType.from_data(context.types.store, context.types.store.pointee_value_type(other))),
                             TypeIdentity.Optional(p) => present(ValueType.Optional(try copy_payload_from_pointee(p, source.span))),
                             TypeIdentity.Text => present(ValueType.Text(SliceBacking.Static)),
                             TypeIdentity.Store(id) => present(ValueType.Store(id)),
@@ -1162,8 +1162,8 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
     match value {
         ValueType.Concrete(scalar) => if scalar.is(Scalar.Unit) { none } else { present(DataType.from_scalar(scalar)) },
         ValueType.Integer(_) => present(DataType.from_scalar(body.integers.known(value).or(Scalar.I32))),
-        ValueType.Product(id) => present(DataType.Product(id)),
-        ValueType.Enumeration(id) => present(DataType.Enumeration(id)),
+        ValueType.Product(id) => present(context.types.store.product_data(id)),
+        ValueType.Enumeration(id) => present(context.types.store.enumeration_data(id)),
         ValueType.Optional(payload) => present(DataType.Optional(payload)),
         ValueType.Outcome(outcome) => present(DataType.Outcome(outcome)),
         ValueType.Array(array) => present(DataType.Array(array)),

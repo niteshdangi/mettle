@@ -35,8 +35,6 @@ extend ExtOp {
     pub static fn encode_type(ty: DataType): (u8, Scalar, usize, usize) {
         if let present(s) = ty.scalar() { return (0u8, s, 0usize, 0usize) }
         match ty {
-            DataType.Product(p) => (1u8, Scalar.Unit, p.module_index, p.index),
-            DataType.Enumeration(e) => (2u8, Scalar.Unit, e.module_index, e.index),
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => (6u8, Scalar.U8, 0usize, 0usize),
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => (46u8, Scalar.U8, 0usize, 0usize),
             DataType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous) => (7u8, Scalar.Unit, p.module_index, p.index),
@@ -88,8 +86,6 @@ extend ExtOp {
     pub fn decode_type(): DataType {
         match self.type_kind {
             0u8 => DataType.from_scalar(self.scalar),
-            1u8 => DataType.Product(ProductId(self.mod_idx, self.type_idx)),
-            2u8 => DataType.Enumeration(EnumId(self.mod_idx, self.type_idx)),
             6u8 => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
             7u8 => DataType.TrackedSlice(SliceElement.Product(ProductId(self.mod_idx, self.type_idx)), SliceBacking.Anonymous),
             8u8 => DataType.TrackedSlice(SliceElement.Scalar(self.scalar), SliceBacking.Anonymous),
@@ -106,7 +102,7 @@ extend ExtOp {
             27u8 => DataType.Optional(CopyPayload.ReadProduct(ProductId(self.mod_idx, self.type_idx))),
             28u8 => DataType.Optional(CopyPayload.Enumeration(EnumId(self.mod_idx, self.type_idx))),
             29u8 => DataType.Optional(CopyPayload.Text),
-            30u8 => DataType.Product(ProductId(self.mod_idx, self.type_idx)),
+            30u8 => DataType.RegionProduct(ProductId(self.mod_idx, self.type_idx), SliceBacking.Anonymous),
             31u8 => DataType.Callable(self.type_idx),
             32u8 => DataType.OptionalCell(ProductId(self.mod_idx, self.type_idx), PointerAccess.Read),
             33u8 => DataType.TrackedSlice(SliceElement.Optional(CopyPayload.Scalar(self.scalar)), SliceBacking.Anonymous),
@@ -333,10 +329,16 @@ pub fn read_variant_field(read program: Program, field: DataType): DataType {
 }
 
 pub fn is_owned(read program: Program, value: DataType): bool {
+    if let present(id) = program.types.product_of(value) {
+        return if let present(item) = nominal_product(program, id) { !item.copyable && !item.byte_tail } else { false }
+    }
+    if let DataType.RegionProduct(id, _) = value {
+        return if let present(item) = nominal_product(program, id) { !item.copyable && !item.byte_tail } else { false }
+    }
+    if let present(id) = program.types.enumeration_of(value) {
+        return if let present(item) = enumeration(program, id) { !item.copyable } else { false }
+    }
     if let DataType.Store(id) = value { return program.types.contains(id) && program.types.needs_drop(id) }
-    if let DataType.Product(id) | DataType.RegionProduct(id, _) = value,
-        let present(item) = nominal_product(program, id) { return !item.copyable && !item.byte_tail }
-    if let DataType.Enumeration(id) = value, let present(item) = enumeration(program, id) { return !item.copyable }
     if let DataType.Optional(payload) = value { return is_owned(program, program.types.copy_value_type(payload)) }
     if let DataType.Outcome(outcome) = value {
         return is_owned(program, program.types.effect_value_type(outcome.ok)) || is_owned(program, program.types.effect_value_type(outcome.err))

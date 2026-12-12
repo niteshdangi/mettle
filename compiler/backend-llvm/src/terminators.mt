@@ -379,7 +379,7 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                 out.push_str(", ptr ")
                 append_value(mut out, address)
                 append_format(mut out, f", i32 0, i32 1\n  %variant.field.{block_id}.0 = load ")
-                append_data_type(mut out, program, DataType.Product(id))
+                append_data_type(mut out, program, program.types.product_data(id))
                 append_format(mut out, f", ptr %variant.address.{block_id}.0\n  br label %b{succeeded}\n")
             }
         },

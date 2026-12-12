@@ -859,9 +859,8 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         if syntax.kind.is(NodeKind.TypeSources) || syntax.kind.is(NodeKind.TypeBorrow) {
             let inner = try signature_type(store, sources, declarations, layouts, mounts, libraries, module_index, syntax, true, false, true, true)
             return if let present((id, _)) = store.product_place(inner) { DataType.Optional(mettle_types.CopyPayload.ReadProduct(id)) } else if let present((id, place_access)) = store.enumeration_place(inner), let PointerAccess.Read = place_access { if declarations[id.module_index].enumerations[id.index].copyable { DataType.Optional(mettle_types.CopyPayload.Enumeration(id)) }
-                    else { DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(id)) } } else if let present(s) = inner.scalar() { DataType.Optional(mettle_types.CopyPayload.Scalar(s)) } else { match inner {
-                DataType.Product(id) | DataType.ReadByteProduct(id) => DataType.Optional(mettle_types.CopyPayload.Product(id)),
-                DataType.Enumeration(id) => DataType.Optional(mettle_types.CopyPayload.Enumeration(id)),
+                    else { DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(id)) } } else if let present(s) = inner.scalar() { DataType.Optional(mettle_types.CopyPayload.Scalar(s)) } else if let present(id) = store.product_of(inner) { DataType.Optional(mettle_types.CopyPayload.Product(id)) } else if let present(id) = store.enumeration_of(inner) { DataType.Optional(mettle_types.CopyPayload.Enumeration(id)) } else { match inner {
+                DataType.ReadByteProduct(id) => DataType.Optional(mettle_types.CopyPayload.Product(id)),
                 DataType.Text(_) => DataType.Optional(mettle_types.CopyPayload.Text),
                 DataType.Erased(shape) => DataType.Optional(mettle_types.CopyPayload.Erased(shape)),
                 _ => DataType.ByteSlicePointer(PointerAccess.Read),
@@ -928,7 +927,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
                     let elem = node(source.syntax, child(source.syntax, inner, 0u32))
                     if let success(resolved) = capture signature_type(store, sources, declarations, layouts, mounts, libraries,
                         module_index, elem, true, false, false, true),
-                        let present(se) = SliceElement.from_data(resolved) {
+                        let present(se) = store.slice_element_from_data(resolved) {
                         return SliceBacking.Anonymous.view(se)
                     }
                 }
@@ -946,7 +945,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
                 return if is_mut { store.place(Pointee.Scalar(s), PointerAccess.Mut) } else { store.place(Pointee.Scalar(s), PointerAccess.Read) }
             }
             if let success(Pointee.Enumeration(e)) = capture product_pointee(sources, declarations, mounts, libraries, module_index, none, inner) {
-                return if is_mut { DataType.Enumeration(e) } else { store.place(Pointee.Enumeration(e), PointerAccess.Read) }
+                return if is_mut { store.enumeration_data(e) } else { store.place(Pointee.Enumeration(e), PointerAccess.Read) }
             }
             return DataType.ByteSlicePointer(if is_mut { PointerAccess.Mut } else { PointerAccess.Read })
         }
@@ -966,7 +965,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         let base = node(source.syntax, child(source.syntax, annotation, 0u32))
         if base.kind.is(NodeKind.TypeName),
             let present(NominalType.Enumeration(origin)) = try annotation_nominal(sources, declarations, mounts, libraries, module_index, base) {
-            return DataType.Enumeration(origin)
+            return store.enumeration_data(origin)
         }
     }
     if permits_aggregate && annotation.kind.is(NodeKind.TypeBorrow) && annotation.children.end - annotation.children.begin == 1u32 {
@@ -979,7 +978,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
                 let elem = node(source.syntax, child(source.syntax, inner, 0u32))
                 if let success(resolved) = capture signature_type(store, sources, declarations, layouts, mounts, libraries,
                     module_index, elem, true, false, false, true),
-                    let present(se) = SliceElement.from_data(resolved) {
+                    let present(se) = store.slice_element_from_data(resolved) {
                     return SliceBacking.Anonymous.view(se)
                 }
             }
@@ -1063,7 +1062,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
                 else if let PointerAccess.Mut = access { store.place(Pointee.Product(p), PointerAccess.Mut) }
                 else { store.place(Pointee.Product(p), PointerAccess.Read) }
             },
-            Pointee.Enumeration(e) => if let PointerAccess.Mut = access { DataType.Enumeration(e) } else { store.place(Pointee.Enumeration(e), PointerAccess.Read) },
+            Pointee.Enumeration(e) => if let PointerAccess.Mut = access { store.enumeration_data(e) } else { store.place(Pointee.Enumeration(e), PointerAccess.Read) },
             _ => { throw unsupported(annotation.span) }
         }
     }
@@ -1082,7 +1081,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
                 else if let PointerAccess.Mut = access { store.place(Pointee.Product(p), PointerAccess.Mut) }
                 else { store.place(Pointee.Product(p), PointerAccess.Read) }
             },
-            Pointee.Enumeration(e) => if let PointerAccess.Mut = access { DataType.Enumeration(e) } else { store.place(Pointee.Enumeration(e), PointerAccess.Read) },
+            Pointee.Enumeration(e) => if let PointerAccess.Mut = access { store.enumeration_data(e) } else { store.place(Pointee.Enumeration(e), PointerAccess.Read) },
             _ => { throw unsupported(annotation.span) }
         }
     }
@@ -1098,7 +1097,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
                 !(allow_owned && (owned_product_value(declarations, layouts, id) || layouts[id.module_index][id.index].layout.is_present()))) {
                 throw unsupported(annotation.span)
             }
-            DataType.Product(id)
+            store.product_data(id)
         },
         Pointee.Enumeration(id) => {
             let enumeration = read declarations[id.module_index].enumerations[id.index]
@@ -1106,9 +1105,9 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
                 (!enumeration.copyable && !(allow_owned && (enumeration.value_eligible || enumeration.payload_layout.is_present()))) {
                 throw unsupported(annotation.span)
             }
-            DataType.Enumeration(id)
+            store.enumeration_data(id)
         },
-        other => other.value_type()
+        other => store.pointee_value_type(other)
     }
 }
 

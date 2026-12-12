@@ -241,13 +241,7 @@ fn data_layout(read program: Program, value_type: DataType, mut layouts: Map<(us
                 core.panic.panic("missing product place metadata in LLVM layout")
             }
             if item.byte_tail { (16u64, 8u64) } else { (8u64, 8u64) }
-        } else if let present(_) = program.types.pointer_of(value_type) { (8u64, 8u64) } else if let present((_, _)) = program.types.place_of(value_type) { (8u64, 8u64) } else { match value_type {
-        DataType.Array(array) => {
-            let element = scalar_layout(array.element)
-            (element.0 * array.count as u64, element.1)
-        },
-        DataType.AtomicOrdering => (4u64, 4u64),
-        DataType.Product(id) | DataType.RegionProduct(id, _) => {
+        } else if let present(_) = program.types.pointer_of(value_type) { (8u64, 8u64) } else if let present((_, _)) = program.types.place_of(value_type) { (8u64, 8u64) } else if let present(id) = program.types.product_of(value_type) {
             let present(item) = mettle_ir.nominal_product(program, id) else {
                 core.panic.panic("missing product metadata in LLVM layout")
             }
@@ -258,8 +252,7 @@ fn data_layout(read program: Program, value_type: DataType, mut layouts: Map<(us
             let result = finish_struct(layout)
             let _ = layouts.insert((0usize, id.module_index, id.index), (result.0, result.1))
             result
-        },
-        DataType.Enumeration(id) => {
+        } else if let present(id) = program.types.enumeration_of(value_type) {
             let present(item) = enumeration(program, id) else {
                 core.panic.panic("missing enumeration metadata in LLVM layout")
             }
@@ -271,6 +264,23 @@ fn data_layout(read program: Program, value_type: DataType, mut layouts: Map<(us
             }
             let (count, align) = enum_storage(program, id, mut layouts)
             (round_up(4u64, align) + count * align, align)
+        } else { match value_type {
+        DataType.Array(array) => {
+            let element = scalar_layout(array.element)
+            (element.0 * array.count as u64, element.1)
+        },
+        DataType.AtomicOrdering => (4u64, 4u64),
+        DataType.RegionProduct(id, _) => {
+            let present(item) = mettle_ir.nominal_product(program, id) else {
+                core.panic.panic("missing product metadata in LLVM layout")
+            }
+            if item.byte_tail { return (16u64, 8u64) }
+            if let present(known) = layouts.get((0usize, id.module_index, id.index)) { return (known.0, known.1) }
+            var layout = (0u64, 1u64)
+            for field in item.fields.as_slice() { layout = add_field(layout, data_layout(program, field, mut layouts)) }
+            let result = finish_struct(layout)
+            let _ = layouts.insert((0usize, id.module_index, id.index), (result.0, result.1))
+            result
         },
         DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.Text(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) => (16u64, 8u64),
         DataType.Erased(_) => (16u64, 8u64),
@@ -321,15 +331,7 @@ fn append_data_type(mut out: String, read program: Program, value_type: DataType
             } else {
                 out.push_str("ptr")
             }
-        } else if let present(_) = program.types.pointer_of(value_type) { out.push_str("ptr") } else if let present((_, _)) = program.types.place_of(value_type) { out.push_str("ptr") } else { match value_type {
-        DataType.Array(array) => {
-            let count = array.count
-            let ty = llvm_type(array.element)
-            append_format(mut out, f"[{count} x {ty}]")
-        },
-        DataType.ReadAtomicPointer(_) | DataType.OptionalCell(_, _) => out.push_str("ptr"),
-        DataType.AtomicOrdering => out.push_str("i32"),
-        DataType.Product(id) | DataType.RegionProduct(id, _) => {
+        } else if let present(_) = program.types.pointer_of(value_type) { out.push_str("ptr") } else if let present((_, _)) = program.types.place_of(value_type) { out.push_str("ptr") } else if let present(id) = program.types.product_of(value_type) {
             let present(item) = mettle_ir.nominal_product(program, id) else {
                 core.panic.panic("missing product metadata in LLVM type emission")
             }
@@ -338,8 +340,7 @@ fn append_data_type(mut out: String, read program: Program, value_type: DataType
             } else {
                 append_product_type(mut out, id)
             }
-        },
-        DataType.Enumeration(id) => {
+        } else if let present(id) = program.types.enumeration_of(value_type) {
             let present(item) = enumeration(program, id) else {
                 core.panic.panic("missing enumeration metadata in LLVM type emission")
             }
@@ -349,6 +350,23 @@ fn append_data_type(mut out: String, read program: Program, value_type: DataType
                 }
                 out.push_str(llvm_type(tag))
             } else { append_enum_type(mut out, id) }
+        } else { match value_type {
+        DataType.Array(array) => {
+            let count = array.count
+            let ty = llvm_type(array.element)
+            append_format(mut out, f"[{count} x {ty}]")
+        },
+        DataType.ReadAtomicPointer(_) | DataType.OptionalCell(_, _) => out.push_str("ptr"),
+        DataType.AtomicOrdering => out.push_str("i32"),
+        DataType.RegionProduct(id, _) => {
+            let present(item) = mettle_ir.nominal_product(program, id) else {
+                core.panic.panic("missing product metadata in LLVM type emission")
+            }
+            if item.byte_tail {
+                out.push_str("{ ptr, i64 }")
+            } else {
+                append_product_type(mut out, id)
+            }
         },
         DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.Text(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) => out.push_str("{ ptr, i64 }"),
         DataType.Erased(_) => out.push_str("{ ptr, ptr }"),
@@ -446,7 +464,7 @@ internal fn store_array_count(read program: Program, ty: DataType): usize? {
 
 fn store_pointee_type(read program: Program, ty: DataType): DataType? {
     if let present(st) = program.types.stored_type(ty) { return present(st) }
-    if let present(pt) = program.types.pointer_of(ty) { return present(pt.pointee.value_type()) }
+    if let present(pt) = program.types.pointer_of(ty) { return present(program.types.pointee_value_type(pt.pointee)) }
     if let DataType.Store(id) = ty {
         let cur = unwrap_store_wrapper(program, id)
         if let present((pointee, _)) = program.types.pointee_of(cur) {
@@ -833,9 +851,9 @@ fn is_llvm_ptr_type(read program: Program, value_type: DataType): bool {
 }
 
 fn is_llvm_fat_ptr_type(read program: Program, value_type: DataType): bool {
-    if let present((id, _)) = program.types.product_place(value_type) { is_byte_tail_product(program, id) } else { match value_type {
+    if let present((id, _)) = program.types.product_place(value_type) { is_byte_tail_product(program, id) } else if let present(id) = program.types.product_of(value_type) { is_byte_tail_product(program, id) } else { match value_type {
         DataType.MutableBytes(_) | DataType.ExclusiveByteDescriptor(_, _) | DataType.TrackedSlice(_, _) | DataType.Text(_) | DataType.ReadByteProduct(_) | DataType.RawBytePointer(_) | DataType.ByteSlicePointer(_) => true,
-        DataType.Product(id) | DataType.RegionProduct(id, _) => is_byte_tail_product(program, id),
+        DataType.RegionProduct(id, _) => is_byte_tail_product(program, id),
         DataType.Store(id) => {
             let cur = unwrap_store_wrapper(program, id)
             (program.types.is_view(cur) || program.types.is_pointer(cur)) &&
@@ -1063,8 +1081,8 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                     _ => core.panic.panic("invalid atomic cmpxchg address in slot_data_type"),
                 } }
             },
-            Operation.EnumVariant(id, _) | Operation.ConstructVariant(id, _, _) => { return DataType.Enumeration(id) },
-            Operation.Construct(id, _) | Operation.CallerLocation(id) | Operation.ByteParts(id, _) => { return DataType.Product(id) },
+            Operation.EnumVariant(id, _) | Operation.ConstructVariant(id, _, _) => { return program.types.enumeration_data(id) },
+            Operation.Construct(id, _) | Operation.CallerLocation(id) | Operation.ByteParts(id, _) => { return program.types.product_data(id) },
             Operation.ConstructStorage(id, _) => { return program.types.place(Pointee.Product(id), PointerAccess.Mut) },
             Operation.LocalStorage(ty, _) => {
                 if let present(place) = program.types.as_place(ty) { return place }
@@ -1268,11 +1286,10 @@ fn check_product_to_fat_ptr(read program: Program, read function: Function, read
         return present(FatPtrConversion.ArrayValue(arr_ty, count))
     }
     if is_llvm_fat_ptr_slot(program, function, block, slot) || is_llvm_ptr_slot(program, function, block, slot) { return none }
-    let root_pid = match actual {
-        DataType.Product(id) => id,
+    let root_pid = if let present(id) = program.types.product_of(actual) { id } else { match actual {
         DataType.RegionProduct(id, _) => id,
         _ => { return none }
-    }
+    } }
     var cur = root_pid
     var depth = 0usize
     while depth < 8usize {
@@ -1286,11 +1303,10 @@ fn check_product_to_fat_ptr(read program: Program, read function: Function, read
             return present(FatPtrConversion.Product(root_pid, depth * 1024usize))
         }
         if item.fields.len() == 1usize {
-            let next_pid = match item.fields[0usize] {
-                DataType.Product(id) => id,
+            let next_pid = if let present(id) = program.types.product_of(item.fields[0usize]) { id } else { match item.fields[0usize] {
                 DataType.RegionProduct(id, _) => id,
                 _ => { throw EmitError.InvalidIr(span) }
-            }
+            } }
             cur = next_pid
             depth += 1usize
         } else {
@@ -1363,7 +1379,7 @@ fn storage_type(read program: Program, read function: Function, read block: Bloc
     if instruction >= block.instructions.len() { core.panic.panic("out-of-range slot in storage_type") }
     match read block.instructions[instruction].operation {
         Operation.LocalStorage(value, _) => value,
-        Operation.ConstructStorage(id, _) => DataType.Product(id),
+        Operation.ConstructStorage(id, _) => program.types.product_data(id),
         Operation.BorrowOwned(root, _) => {
             if root >= function.owned.len() { core.panic.panic("out-of-range owned root in storage_type") }
             function.owned[root].value_type
@@ -1497,10 +1513,10 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                 Operation.EraseView(table, place) => {
                     let place_ty = slot_data_type(program, function, block, place)
                     // Ext(3) changes the place type but aliases the original thin pointer.
-                    let payload = if let present(pointer) = program.types.pointer_of(place_ty) { pointer.pointee.value_type() }
-                        else if let present((p, _)) = program.types.product_place(place_ty) { DataType.Product(p) }
+                    let payload = if let present(pointer) = program.types.pointer_of(place_ty) { program.types.pointee_value_type(pointer.pointee) }
+                        else if let present((p, _)) = program.types.product_place(place_ty) { program.types.product_data(p) }
                         else if let present((s, _)) = program.types.scalar_place(place_ty) { DataType.from_scalar(s) }
-                        else if let present(e) = program.types.read_enumeration_place(place_ty) { DataType.Enumeration(e) }
+                        else if let present(e) = program.types.read_enumeration_place(place_ty) { program.types.enumeration_data(e) }
                         else { match place_ty {
                         DataType.Store(sid) => {
                             let cur = unwrap_store_wrapper(program, sid)
@@ -1535,7 +1551,7 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                 },
                 Operation.ConstructStorage(id, _) => {
                     if !returns_construction(program, function, block, block.parameters.len() + offset) {
-                        storage.push((base + offset, DataType.Product(id)))
+                        storage.push((base + offset, program.types.product_data(id)))
                     }
                     let present(item) = mettle_ir.nominal_product(program, id) else {
                         throw EmitError.InvalidIr(instructions[offset].span)
@@ -1583,12 +1599,12 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                     slice_storage.push((base + offset, operands.len(), element)),
                 Operation.Call(target, _) => {
                     if let present(callee) = lookup_function(program, target), let present(result) = callee.constructed_result(program.types) {
-                        storage.push((base + offset, DataType.Product(result)))
+                        storage.push((base + offset, program.types.product_data(result)))
                     }
                 },
                 Operation.CallWithArrays(target, _, arrays) => {
                     if let present(callee) = lookup_function(program, target), let present(result) = callee.constructed_result(program.types) {
-                        storage.push((base + offset, DataType.Product(result)))
+                        storage.push((base + offset, program.types.product_data(result)))
                     }
                     for array in arrays.as_slice() {
                         array_storage.push((base + offset, array.position, array.values.len(), array.element))
@@ -1673,7 +1689,7 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                         if let present(src_sc) = data_scalar(slot_data_type(program, function, block, ext.a)),
                             src_sc.is_float(),
                             let DataType.Optional(dst_payload) = ext.decode_type(),
-                            let present(dst_sc) = data_scalar(dst_payload.value_type()) {
+                            let present(dst_sc) = data_scalar(program.types.copy_value_type(dst_payload)) {
                             let from = llvm_type(src_sc)
                             let src = llvm_float_name(src_sc)
                             let trunc_key = if src_sc.is(Scalar.F32) { 30001u32 } else { 30002u32 }
@@ -1830,7 +1846,7 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
             for (index, count, element) in slice_storage.as_slice() {
                 let alloc_count = if count == 0usize { 1usize } else { count }
                 append_format(mut out, f"  %sarray.{index} = alloca [{alloc_count} x ")
-                append_data_type(mut out, program, element.value_type())
+                append_data_type(mut out, program, program.types.slice_element_value_type(element))
                 out.push_str("]\n")
             }
             for (index, value) in storage.as_slice() {

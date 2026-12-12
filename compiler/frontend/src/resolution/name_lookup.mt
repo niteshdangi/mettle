@@ -301,8 +301,8 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
                 } else if owner.interface_defaults.contains_key(context.owner.index) {
                     let fn_params = read owner.functions[context.owner.index].parameters
                     if !fn_params.is_empty() {
-                        self_ti = if let present((p, _)) = context.types.store.product_place(fn_params[0usize]) { present(TypeIdentity.Named(Pointee.Product(p))) } else { match fn_params[0usize] {
-                            DataType.Product(p) | DataType.ReadByteProduct(p) => present(TypeIdentity.Named(Pointee.Product(p))),
+                        self_ti = if let present((p, _)) = context.types.store.product_place(fn_params[0usize]) { present(TypeIdentity.Named(Pointee.Product(p))) } else if let present(p) = context.types.store.product_of(fn_params[0usize]) { present(TypeIdentity.Named(Pointee.Product(p))) } else { match fn_params[0usize] {
+                            DataType.ReadByteProduct(p) => present(TypeIdentity.Named(Pointee.Product(p))),
                             _ => none,
                         } }
                     }
@@ -329,8 +329,8 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
         }
         if owner.interface_defaults.contains_key(context.owner.index) {
             let function = read owner.functions[context.owner.index]
-            if !function.parameters.is_empty(), let DataType.Product(_) = function.parameters[0usize],
-                let DataType.Product(result) = function.result,
+            if !function.parameters.is_empty(), context.types.store.product_of(function.parameters[0usize]).is_present(),
+                let present(result) = context.types.store.product_of(function.result),
                 let present(application) = context.declarations[result.module_index].products[result.index].application.as_view(),
                 application.origin.is(target) {
                 id = result
@@ -340,7 +340,7 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
             let header = read owner.function_headers[owner.parameter_owners[context.owner.index]]
             if let present(generic) = header.generics.as_view(),
                 let present((origin, _)) = dependent_product_parts(generic.result), origin.is(target),
-                let DataType.Product(result) = owner.functions[context.owner.index].result {
+                let present(result) = context.types.store.product_of(owner.functions[context.owner.index].result) {
                 id = result
             }
         }

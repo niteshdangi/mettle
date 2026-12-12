@@ -144,8 +144,6 @@ internal fn store_value_type<region r>(read context: Context<region r>, tid: Typ
 
 internal fn store_to_data_type<region r>(read context: Context<region r>, tid: TypeId): DataType {
     if let present(sc) = store_scalar(tid) { return DataType.from_scalar(sc) }
-    if let present(p) = store_product_id(context, tid) { return DataType.Product(p) }
-    if let present(e) = store_enum_id(context, tid) { return DataType.Enumeration(e) }
     DataType.Store(tid)
 }
 
@@ -464,7 +462,7 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
         ValueType.TrackedSlice(se, _) => {
             let (inner, _, _) = store_unwrap_view(context, tid)
             if let present(el_tid) = store.slice_element(inner) {
-                let se_v = ValueType.from_data(context.types.store, se.value_type())
+                let se_v = ValueType.from_data(context.types.store, context.types.store.slice_element_value_type(se))
                 return if store_is_expected {
                     store_unify(context, mut body, se_v, ValueType.Store(el_tid))
                 } else {
@@ -522,10 +520,10 @@ internal fn store_unify<region r>(read context: Context<region r>, mut body: Bod
     }
     if let ValueType.TrackedSlice(a_se, _) = actual, let ValueType.TrackedSlice(e_se, _) = expected {
         if let SliceElement.Store(a) = a_se {
-            return store_unify(context, mut body, ValueType.Store(a), ValueType.from_data(context.types.store, e_se.value_type()))
+            return store_unify(context, mut body, ValueType.Store(a), ValueType.from_data(context.types.store, context.types.store.slice_element_value_type(e_se)))
         }
         if let SliceElement.Store(e) = e_se {
-            return store_unify(context, mut body, ValueType.from_data(context.types.store, a_se.value_type()), ValueType.Store(e))
+            return store_unify(context, mut body, ValueType.from_data(context.types.store, context.types.store.slice_element_value_type(a_se)), ValueType.Store(e))
         }
     }
     false

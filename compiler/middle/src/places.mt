@@ -205,7 +205,8 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
                 let elem_dt = if let present(st) = checked[0usize].types.stored_type(elem_raw) { st } else { elem_raw }
                 builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_dt, ptr_val.slot, idx_val.slot)), ptr_dt, item.span)
                 let elem_ptr = try builder.pop_value(item.span)
-                if let DataType.Store(_) | DataType.Optional(mettle_types.CopyPayload.Store(_)) = elem_dt {
+                if checked[0usize].types.product_of(elem_dt).is_none() && checked[0usize].types.enumeration_of(elem_dt).is_none(),
+                    let DataType.Store(_) | DataType.Optional(mettle_types.CopyPayload.Store(_)) = elem_dt {
                     break elem_ptr
                 }
                 let place_ty = if let DataType.Optional(mettle_types.CopyPayload.Product(p)) = elem_dt {
@@ -234,14 +235,14 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
                         let place_ty = if writable {
                             if let present(s) = elem_copy.scalar() {
                                 checked[0usize].types.place(Pointee.Scalar(s), PointerAccess.Mut)
-                            } else { match elem_copy {
-                                DataType.Product(p) => checked[0usize].types.place(Pointee.Product(p), PointerAccess.Mut),
-                                other => other
-                            } }
+                            } else if let present(p) = checked[0usize].types.product_of(elem_copy) {
+                                checked[0usize].types.place(Pointee.Product(p), PointerAccess.Mut)
+                            } else { elem_copy }
                         } else { checked[0usize].types.as_read_place(elem_ty).or(elem_copy) }
                         builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_ty, ptr_val.slot, idx_val.slot)), ptr_dt, item.span)
                         let elem_ptr = try builder.pop_value(item.span)
-                        if let DataType.Store(_) | DataType.Optional(mettle_types.CopyPayload.Store(_)) = elem_ty {
+                        if checked[0usize].types.product_of(elem_ty).is_none() && checked[0usize].types.enumeration_of(elem_ty).is_none(),
+                            let DataType.Store(_) | DataType.Optional(mettle_types.CopyPayload.Store(_)) = elem_ty {
                             break elem_ptr
                         }
                         builder.emit_value(Operation.Ext(ExtOp.make(3u8, place_ty, elem_ptr.slot)), place_ty, item.span)
@@ -259,11 +260,12 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
                         let p = try storage_place(mut builder, source, parsed, checked, expressions, signature, base_id, false)
                         try builder.load(p, base_node.span)
                     }
-                    if let present(DataType.Product(p)) = slice_val.value_type.slice_element() {
+                    let slice_elem = checked[0usize].types.slice_element_of(slice_val.value_type)
+                    if let present(se) = slice_elem, let present(p) = checked[0usize].types.product_of(se) {
                         let place = checked[0usize].types.place(Pointee.Product(p), PointerAccess.Read)
                         builder.emit_value(Operation.SliceIndex(slice_val.slot, idx_val.slot, try idx_val.scalar(item.span), place, false), place, item.span)
                         break try builder.pop_value(item.span)
-                    } else if let present(DataType.Optional(mettle_types.CopyPayload.Product(p))) = slice_val.value_type.slice_element() {
+                    } else if let present(DataType.Optional(mettle_types.CopyPayload.Product(p))) = slice_elem {
                         let place = DataType.OptionalCell(p, PointerAccess.Mut)
                         builder.emit_value(Operation.SliceIndex(slice_val.slot, idx_val.slot, try idx_val.scalar(item.span), place, false), place, item.span)
                         break try builder.pop_value(item.span)
@@ -274,10 +276,7 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
                     let field_node = parsed.nodes[child(parsed, item, 1usize).index as usize]
                     let fname = read source.bytes.as_slice()[field_node.span.begin as usize..field_node.span.end as usize]
                     let base_place = try storage_place(mut builder, source, parsed, checked, expressions, signature, base_id, writable)
-                    if let present(owner) = if let present((p, _)) = checked[0usize].types.product_place(base_place.value_type) { present(p) } else { match base_place.value_type {
-                        DataType.Product(p) => present(p),
-                        _ => none,
-                    } } {
+                    if let present(owner) = checked[0usize].types.product_or_place(base_place.value_type) {
                         let pfields = read checked[owner.module_index].products[owner.index].fields
                         var matched_idx: usize? = none
                         for fi in 0usize..pfields.len() {
@@ -304,7 +303,7 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
     if let DataType.OptionalCell(_, PointerAccess.Mut) = address.value_type {
         if steps.is_empty() { return address }
     }
-    if steps.is_empty() && address.value_type.slice_element().is_present() { return address }
+    if steps.is_empty() && checked[0usize].types.slice_element_of(address.value_type).is_present() { return address }
     if steps.is_empty() {
         if let present(_) = checked[0usize].types.pointer_of(address.value_type) { return address } else { match address.value_type {
             DataType.ByteSlicePointer(_) | DataType.MutableBytes(_) => { return address },
@@ -319,12 +318,13 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
     if checked[0usize].types.stored_type(address.value_type).is_none() && !checked[0usize].types.is_receiver_borrow(address.value_type) {
         if let DataType.RegionProduct(id, _) = address.value_type {
             if steps.is_empty() { return address }
-            builder.emit_value(Operation.LocalStorage(DataType.Product(id), address.slot), checked[0usize].types.place(Pointee.Product(id), PointerAccess.Mut), span)
+            builder.emit_value(Operation.LocalStorage(checked[0usize].types.product_data(id), address.slot), checked[0usize].types.place(Pointee.Product(id), PointerAccess.Mut), span)
             address = try builder.pop_value(span)
         } else if checked[0usize].types.as_place(address.value_type).is_present() {
             try builder.address(address, span)
             address = try builder.pop_value(span)
-        } else if let DataType.Store(_) = address.value_type {
+        } else if checked[0usize].types.product_of(address.value_type).is_none() && checked[0usize].types.enumeration_of(address.value_type).is_none(),
+            let DataType.Store(_) = address.value_type {
             address = try address_value(mut builder, checked, address, span)
         } else {
             throw LoweringError.Inconsistent(span)
@@ -365,7 +365,7 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
         }
         if !writable && steps.is_empty(),
             let DataType.Optional(mettle_types.CopyPayload.Product(payload)) = base_val,
-            owns_value(checked, DataType.Product(payload)) {
+            owns_value(checked, checked[0usize].types.product_data(payload)) {
             let view = DataType.OptionalCell(payload, PointerAccess.Mut)
             builder.emit_value(Operation.ProjectStorage(owner, member, address.slot), view, at)
             address = try builder.pop_value(at)
@@ -386,25 +386,25 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
 pub parent fn lower_read_slice_element<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, base: Value,
     index: Value, element: DataType, span: Span): Unit throws LoweringError {
     if owns_value(checked, element) {
+        if let present(product) = checked[0usize].types.product_of(element) {
+            builder.emit_value(Operation.Ext(ExtOp(21u8, 0u8, 1u8, Scalar.Unit, product.module_index, product.index,
+                base.slot, index.slot, 0usize)), checked[0usize].types.place(Pointee.Product(product), PointerAccess.Read), span)
+            return
+        }
+        if let present(enumeration) = checked[0usize].types.enumeration_of(element) {
+            let pointer = checked[0usize].types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Enumeration(enumeration)))
+            builder.emit_value(Operation.Ext(ExtOp.make(25u8, pointer, base.slot)), pointer, span)
+            let start = try builder.pop_value(span)
+            builder.emit_value(Operation.Ext(ExtOp.make(4u8, element, start.slot, index.slot)), pointer, span)
+            let address = try builder.pop_value(span)
+            let view = checked[0usize].types.place(Pointee.Enumeration(enumeration), PointerAccess.Read)
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, view, address.slot)), view, span)
+            return
+        }
         match element {
-            DataType.Product(product) => {
-                builder.emit_value(Operation.Ext(ExtOp(21u8, 0u8, 1u8, Scalar.Unit, product.module_index, product.index,
-                    base.slot, index.slot, 0usize)), checked[0usize].types.place(Pointee.Product(product), PointerAccess.Read), span)
-                return
-            },
             DataType.Optional(mettle_types.CopyPayload.Product(product)) => {
                 builder.emit_value(Operation.Ext(ExtOp(21u8, 1u8, 1u8, Scalar.Unit, product.module_index, product.index,
                     base.slot, index.slot, 0usize)), DataType.OptionalCell(product, PointerAccess.Mut), span)
-                return
-            },
-            DataType.Enumeration(enumeration) => {
-                let pointer = checked[0usize].types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Enumeration(enumeration)))
-                builder.emit_value(Operation.Ext(ExtOp.make(25u8, pointer, base.slot)), pointer, span)
-                let start = try builder.pop_value(span)
-                builder.emit_value(Operation.Ext(ExtOp.make(4u8, element, start.slot, index.slot)), pointer, span)
-                let address = try builder.pop_value(span)
-                let view = checked[0usize].types.place(Pointee.Enumeration(enumeration), PointerAccess.Read)
-                builder.emit_value(Operation.Ext(ExtOp.make(3u8, view, address.slot)), view, span)
                 return
             },
             DataType.Store(id) => {
@@ -484,7 +484,7 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                 }
             } else if checked[0usize].types.is_read_place(base.value_type) || base.value_type.is(checked[0usize].types.place(Pointee.Product(product), PointerAccess.Mut)) {
                 if let FieldType.Optional(mettle_types.CopyPayload.Product(payload)) = field,
-                    owns_value(checked, DataType.Product(payload)) {
+                    owns_value(checked, checked[0usize].types.product_data(payload)) {
                     let view = DataType.OptionalCell(payload, PointerAccess.Mut)
                     builder.emit_value(Operation.ProjectStorage(product, member, base.slot), view, span)
                     return
@@ -520,11 +520,12 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
         Work.SliceIndex(span, writable) => {
             let index = try builder.pop_value(span)
             let base = try builder.pop_value(span)
-            let element = if let present(el) = base.value_type.slice_element() { el }
+            let element = if let present(el) = checked[0usize].types.slice_element_of(base.value_type) { el }
                 else if let DataType.ByteSlicePointer(_) = base.value_type { DataType.from_scalar(Scalar.U8) }
                 else { throw LoweringError.Inconsistent(span) }
             if !writable {
                 if owns_value(checked, element),
+                    checked[0usize].types.product_of(element).is_none() && checked[0usize].types.enumeration_of(element).is_none(),
                     (if let DataType.Store(_) | DataType.Optional(mettle_types.CopyPayload.Store(_)) = element { true } else { false }) {
                     try lower_read_slice_element(mut builder, checked, base, index, element, span)
                     return
@@ -575,9 +576,9 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                 }
                 return
             }
-            let slice_base = if base.value_type.slice_element().is_present() { base }
+            let slice_base = if checked[0usize].types.slice_element_of(base.value_type).is_present() { base }
                 else { try builder.load(base, at) }
-            let present(elem_ty) = slice_base.value_type.slice_element() else { throw LoweringError.Inconsistent(at) }
+            let present(elem_ty) = checked[0usize].types.slice_element_of(slice_base.value_type) else { throw LoweringError.Inconsistent(at) }
             if load {
                 builder.emit_value(Operation.SliceIndex(slice_base.slot, subscript.slot, try subscript.scalar(at), elem_ty, false), elem_ty, at)
             } else {
@@ -930,7 +931,7 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                 builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.Text(SliceBacking.Anonymous), sub_bytes.slot)), DataType.Text(SliceBacking.Anonymous), span)
                 return
             }
-            if base.value_type.slice_element().is_none() {
+            if checked[0usize].types.slice_element_of(base.value_type).is_none() {
                 let array_opt = if let present((arr, place_access)) = checked[0usize].types.array_place(base.value_type), let PointerAccess.Mut = place_access { present((arr, true, true)) } else if let present((arr, place_access)) = checked[0usize].types.array_place(base.value_type), let PointerAccess.Read = place_access { present((arr, true, false)) } else { match base.value_type {
                     DataType.Array(arr) => present((arr, false, false)),
                     _ => none,
@@ -988,7 +989,7 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                     }
                 }
             }
-            let present(element) = base.value_type.slice_element() else { throw LoweringError.Inconsistent(span) }
+            let present(element) = checked[0usize].types.slice_element_of(base.value_type) else { throw LoweringError.Inconsistent(span) }
             builder.emit_value(Operation.SliceRange(base.slot, lower.slot, upper, inclusive, element), base.value_type, span)
         },
         _ => { throw LoweringError.Inconsistent(Span(0, 0, 0)) }

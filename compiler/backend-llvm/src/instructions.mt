@@ -213,7 +213,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
         let present(src_sc) = data_scalar(slot_data_type(program, function, block, op.a)) else { throw EmitError.InvalidIr(span) }
         let res_ty = op.decode_type()
         let DataType.Optional(dst_payload) = res_ty else { throw EmitError.InvalidIr(span) }
-        let present(dst_sc) = data_scalar(dst_payload.value_type()) else { throw EmitError.InvalidIr(span) }
+        let present(dst_sc) = data_scalar(program.types.copy_value_type(dst_payload)) else { throw EmitError.InvalidIr(span) }
         let dst_w = dst_sc.integer_width()
         let src_ty = llvm_type(src_sc)
         let dst_ty = llvm_type(dst_sc)
@@ -656,12 +656,11 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
     if k >= 9u8 && k <= 11u8 {
         if op.flags == 1u8 {
             let res_ty = op.decode_type()
-            let ovf_sc = match res_ty {
-                DataType.Product(pid) => {
-                    let present(prod) = mettle_ir.nominal_product(program, pid) else { throw EmitError.InvalidIr(span) }
-                    let present(sc) = data_scalar(prod.fields[0usize]) else { throw EmitError.InvalidIr(span) }
-                    sc
-                },
+            let ovf_sc = if let present(pid) = program.types.product_of(res_ty) {
+                let present(prod) = mettle_ir.nominal_product(program, pid) else { throw EmitError.InvalidIr(span) }
+                let present(sc) = data_scalar(prod.fields[0usize]) else { throw EmitError.InvalidIr(span) }
+                sc
+            } else { match res_ty {
                 DataType.Store(tid) => {
                     if !program.types.contains(tid) || !program.types.is_product(tid) || program.types.product(tid).fields.is_empty() {
                         throw EmitError.InvalidIr(span)
@@ -670,7 +669,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
                     sc
                 },
                 _ => { throw EmitError.InvalidIr(span) }
-            }
+            } }
             let oty = llvm_type(ovf_sc)
             let osign = if ovf_sc.is_signed() { "s" } else { "u" }
             let oname = if k == 9u8 { "add" } else if k == 10u8 { "sub" } else { "mul" }
@@ -852,7 +851,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
                     append_value(mut out, value_at(block, block_id, base, op.a))
                     out.push_str(", i32 0)\n")
                 } else { match target_ty {
-                DataType.Product(_) | DataType.RegionProduct(_, _) | DataType.Enumeration(_) | DataType.Store(_) => {
+                DataType.RegionProduct(_, _) | DataType.Store(_) => {
                     out.push_str("  call void ")
                     append_drop_address(mut out, program, target_ty, false)
                     out.push_str("(ptr ")
@@ -1699,10 +1698,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 var effective_source = source
                 var cast_value = value_at(block, block_id, base, operand)
                 let op_ty = slot_data_type(program, signature, block, operand)
-                let enum_id: EnumId? = if let present((eid, place_access)) = program.types.enumeration_place(op_ty), let PointerAccess.Read = place_access { present(eid) } else { match op_ty {
-                    DataType.Enumeration(eid) => present(eid),
-                    _ => none,
-                } }
+                let enum_id: EnumId? = if let present((eid, place_access)) = program.types.enumeration_place(op_ty), let PointerAccess.Read = place_access { present(eid) } else { program.types.enumeration_of(op_ty) }
                 if let present(eid) = enum_id, let present(item) = enumeration(program, eid), !item.variants.is_empty() {
                     if is_llvm_ptr_slot(program, signature, block, operand) {
                         append_format(mut out, f"  %coerce.{index}.0 = load i32, ptr ")
@@ -1991,7 +1987,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
             Operation.SliceLiteral(element, operands) => {
                 let count = operands.len()
                 let alloc_count = if count == 0usize { 1usize } else { count }
-                let elem_ty = element.value_type()
+                let elem_ty = program.types.slice_element_value_type(element)
                 for pos in 0usize..count {
                     let deref = needs_place_deref(program, signature, block, elem_ty, operands[pos])
                     if deref {

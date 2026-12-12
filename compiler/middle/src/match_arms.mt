@@ -482,7 +482,7 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                 if let present(index) = root { builder.work.push(Work.BindOwnedTuplePattern(subpattern, index)) }
                 else { builder.work.push(Work.BindTuplePattern(subpattern)) }
             } else if nested {
-                if let present(index) = root, let DataType.Enumeration(_) = payload.or_panic(),
+                if let present(index) = root, checked[0usize].types.enumeration_of(payload.or_panic()).is_present(),
                     parsed.nodes[subpattern.index as usize].kind.is(NodeKind.PatternVariant) {
                     builder.work.push(Work.DropRoot(index, arm.span))
                 }
@@ -938,7 +938,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
     var temporary: usize? = none
     let input = if item.operation.is_none(), let present(owner) = evaluated, let present(root) = owner.root {
         var candidate: Value? = none
-        if let DataType.Enumeration(_) = owner.value_type {
+        if checked[0usize].types.enumeration_of(owner.value_type).is_present() {
             candidate = present(try builder.read_value(owner, span))
         } else if let DataType.Optional(CopyPayload.Product(_)) = owner.value_type, owns_value(checked, owner.value_type) {
             try builder.borrow_owned_optional(owner, span)
@@ -955,7 +955,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
     if let present(input) = input, let DataType.Outcome(_) | DataType.Optional(_) | DataType.OptionalCell(_, PointerAccess.Mut) | DataType.ByteSlicePointer(_) = input.value_type {
         return try lower_tagged_match(mut builder, source, parsed, expressions, item, input, joined, checked, temporary)
     }
-    if let present(input) = input, let DataType.Product(tuple_id) = input.value_type, input.root.is_none() {
+    if let present(input) = input, let present(tuple_id) = checked[0usize].types.product_of(input.value_type), input.root.is_none() {
         return try lower_tuple_match(mut builder, source, parsed, expressions, checked, item, input, tuple_id, joined)
     }
     let is_scalar_or_seq = if let present(input) = input {
@@ -1381,11 +1381,11 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                 let can_miss = (guard_id.is_present() || has_nested_arm) && !last
                 if can_miss {
                     builder.values.push(input)
-                    builder.blocks[matched].parameters.push(DataType.Enumeration(owner))
+                    builder.blocks[matched].parameters.push(checked[0usize].types.enumeration_data(owner))
                 }
                 let yes = builder.edge(matched)
                 for field in vtypes.as_slice() { builder.blocks[matched].parameters.push(field) }
-                if !can_miss && !last { builder.values.push(Value(operand, DataType.Enumeration(owner), none)) }
+                if !can_miss && !last { builder.values.push(Value(operand, checked[0usize].types.enumeration_data(owner), none)) }
                 let missed = builder.continuation(none, arm.span)
                 let no = builder.edge(missed)
                 builder.close(Terminator.BranchVariant(owner, ordinal, operand, take yes, take no))
@@ -1394,7 +1394,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                 if last { builder.close(Terminator.Abort) }
             }
         } else if input.root.is_none(), parsed.nodes[pattern.index as usize].kind.is(NodeKind.PatternOr) || parsed.nodes[pattern.index as usize].kind.is(NodeKind.PatternAt),
-            let DataType.Enumeration(owner) = input.value_type {
+            let present(owner) = checked[0usize].types.enumeration_of(input.value_type) {
             var bound_slots = List<usize>()
             var bound_types = List<DataType>()
             collect_pattern_bindings(source, parsed, expressions, checked, pattern, mut bound_slots, mut bound_types, false, present(arm_id), present(input.value_type))

@@ -37,18 +37,21 @@ pub parent fn product_holds_region_borrow(read program: Program, id: ProductId):
             if let PointerAccess.Read = access { return true }
             continue
         }
-        let is_borrow = match field {
+        let is_borrow = if program.types.product_of(field).is_present() || program.types.enumeration_of(field).is_present() {
+            false
+        } else { match field {
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => false,
             DataType.ReadByteProduct(_) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.RegionProduct(_, _) | DataType.ByteSlicePointer(_) | DataType.RawBytePointer(_) | DataType.MutableBytes(_) | DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) => true,
             DataType.Store(tid) | DataType.Optional(CopyPayload.Store(tid)) => program.types.contains(tid) && (program.types.is_view(tid) || program.types.is_pointer(tid) || program.types.contains_views(tid, true)),
             _ => false
-        }
+        } }
         if is_borrow { return true }
     }
     false
 }
 
 fn is_borrowed_view(read program: Program, ty: DataType): bool {
+    if program.types.product_of(ty).is_present() || program.types.enumeration_of(ty).is_present() { return false }
     match ty {
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | DataType.Text(SliceBacking.Static) => false,
         DataType.Optional(CopyPayload.ReadProduct(_)) | DataType.Optional(CopyPayload.ReadEnumeration(_)) | DataType.Optional(CopyPayload.Text) | DataType.Optional(CopyPayload.Erased(_)) => true,
@@ -196,13 +199,13 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                         try verify_owned_alias(aliases, state, generations, argument, span)
                         if origin.is_none() { origin = aliases[argument] }
                     }
-                    owned = is_owned(program, DataType.Product(id))
+                    owned = is_owned(program, program.types.product_data(id))
                 },
                 Operation.ConstructVariant(id, _, arguments) => {
                     try consume_owned_arguments(mut values, mut consumed, arguments, span)
-                    owned = is_owned(program, DataType.Enumeration(id))
+                    owned = is_owned(program, program.types.enumeration_data(id))
                 },
-                Operation.EnumVariant(id, _) => { owned = is_owned(program, DataType.Enumeration(id)) },
+                Operation.EnumVariant(id, _) => { owned = is_owned(program, program.types.enumeration_data(id)) },
                 Operation.EnumTest(_, _, operand) | Operation.Cast(_, _, operand) => {
                     if consumed.contains(operand) { throw InvalidIr(Violation.Ownership, span) }
                     try verify_owned_alias(aliases, state, generations, operand, span)
@@ -360,11 +363,12 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                 let local_escape = if is_borrowed_view(program, function.result), let present(loan) = aliases[value] {
                     if loan.root < state.len() && function.owned[loan.root].parameter.is_none() {
                         let root_ty = function.owned[loan.root].value_type
-                        let holds_region = match root_ty {
+                        let holds_region = if let present(id) = program.types.product_of(root_ty) {
+                            product_holds_region_borrow(program, id)
+                        } else { match root_ty {
                             DataType.RegionProduct(_, _) => true,
-                            DataType.Product(id) => product_holds_region_borrow(program, id),
                             _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || program.types.is_receiver_borrow(root_ty)
-                        }
+                        } }
                         !holds_region
                     } else { false }
                 } else { false }
@@ -379,11 +383,12 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                 let local_escape = if err_borrowed, let present(loan) = aliases[value] {
                     if loan.root < state.len() && function.owned[loan.root].parameter.is_none() {
                         let root_ty = function.owned[loan.root].value_type
-                        let holds_region = match root_ty {
+                        let holds_region = if let present(id) = program.types.product_of(root_ty) {
+                            product_holds_region_borrow(program, id)
+                        } else { match root_ty {
                             DataType.RegionProduct(_, _) => true,
-                            DataType.Product(id) => product_holds_region_borrow(program, id),
                             _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || program.types.is_receiver_borrow(root_ty)
-                        }
+                        } }
                         !holds_region
                     } else { false }
                 } else { false }

@@ -160,10 +160,10 @@ fn pointee_interface_type(read store: mettle_types.TypeStore, pointee: Pointee, 
             if has_byte_tail(layouts[product.module_index][product.index]) { DataType.ReadByteProduct(product) }
             else if read access == b"read" { store.place(Pointee.Product(product), PointerAccess.Read) }
             else if read access == b"mut" { store.place(Pointee.Product(product), PointerAccess.Mut) }
-            else { DataType.Product(product) }
+            else { store.product_data(product) }
         },
         Pointee.Enumeration(id) if read access == b"read" && !declarations[id.module_index].enumerations[id.index].copyable => store.place(Pointee.Enumeration(id), PointerAccess.Read),
-        _ => pointee.value_type()
+        _ => store.pointee_value_type(pointee)
     }
 }
 
@@ -255,7 +255,7 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
                     if byte_tail { DataType.ReadByteProduct(product) }
                     else if read access == b"read" { store.place(Pointee.Product(product), PointerAccess.Read) }
                     else if read access == b"mut" { store.place(Pointee.Product(product), PointerAccess.Mut) }
-                    else { DataType.Product(product) }
+                    else { store.product_data(product) }
                 },
                 interfaces.Target.Scalar(scalar) => {
                     if read access == b"read" && scalar.has_scalar_storage() { store.place(Pointee.Scalar(scalar), PointerAccess.Read) }
@@ -341,7 +341,7 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
     let ty = try signature_type(store, sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
         owner, node_syntax, true, result, read access == b"read" || read access == b"mut", true)
     if read access == b"read" {
-        if let DataType.Enumeration(id) = ty, declarations[id.module_index].enumerations[id.index].copyable { return ty }
+        if let present(id) = store.enumeration_of(ty), declarations[id.module_index].enumerations[id.index].copyable { return ty }
         if let present(place) = store.as_read_place(ty) { return place }
         return ty
     }
@@ -431,7 +431,7 @@ internal fn typed_interface_signature(read store: mettle_types.TypeStore, read s
             if let present(result) = declarations[origin.module_index].unary_product_instances.get(key),
                 !declarations[id.module_index].products[id.index].application.is_present() &&
                 owned_product_value(declarations, layouts, id) && owned_product_value(declarations, layouts, *result) {
-                return (alloc.vec.from_array([DataType.Product(id)]), DataType.Product(*result), none, none)
+                return (alloc.vec.from_array([store.product_data(id)]), store.product_data(*result), none, none)
             }
         }
     }
@@ -489,7 +489,7 @@ internal fn typed_interface_signature(read store: mettle_types.TypeStore, read s
                         }
                         if byte_tail { DataType.ReadByteProduct(id) }
                         else if shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 { store.place(Pointee.Product(id), PointerAccess.Mut) }
-                        else if shape.receiver_mode as u32 == interfaces.Receiver.Take as u32 { DataType.Product(id) }
+                        else if shape.receiver_mode as u32 == interfaces.Receiver.Take as u32 { store.product_data(id) }
                         else { store.place(Pointee.Product(id), PointerAccess.Read) }
                     },
                     interfaces.Target.Scalar(scalar) => {
@@ -500,7 +500,7 @@ internal fn typed_interface_signature(read store: mettle_types.TypeStore, read s
                     interfaces.Target.Enumeration(id) => {
                         if shape.receiver_mode as u32 == interfaces.Receiver.Read as u32 &&
                             !declarations[id.module_index].enumerations[id.index].copyable { store.place(Pointee.Enumeration(id), PointerAccess.Read) }
-                        else { DataType.Enumeration(id) }
+                        else { store.enumeration_data(id) }
                     }
                 }
                 parameters.push(param)

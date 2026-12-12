@@ -170,7 +170,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
         var sink_args = List<usize>()
         sink_args.push(ctx_val.slot)
         sink_args.push(fn_val.slot)
-        builder.emit_value(Operation.Construct(sink_id, take sink_args), DataType.Product(sink_id), span)
+        builder.emit_value(Operation.Construct(sink_id, take sink_args), checked[0usize].types.product_data(sink_id), span)
         return
     }
     if let present(Binding.FormatRecipe(_, _, _, _)) = fact.binding {
@@ -281,7 +281,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
         return
     }
     if let present(Binding.CallerLocation(product)) = fact.binding {
-        builder.emit_value(Operation.CallerLocation(product), DataType.Product(product), span)
+        builder.emit_value(Operation.CallerLocation(product), checked[0usize].types.product_data(product), span)
         return
     }
     if let present(Binding.TypeIdentity(identity)) = fact.binding {
@@ -304,11 +304,11 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
             for vi in 0usize..enum_def.variants.len() {
                 if enum_def.variants[vi].discriminant_bits == bits { ordinal = vi; break }
             }
-            let ty = DataType.Enumeration(id)
+            let ty = checked[0usize].types.enumeration_data(id)
             builder.emit_value(Operation.ConstructVariant(id, ordinal, List<usize>()), ty, span)
             if owns_value(checked, ty) { try builder.protect(ty, span) }
         } else {
-            let ty = DataType.Enumeration(id)
+            let ty = checked[0usize].types.enumeration_data(id)
             builder.emit_value(Operation.EnumVariant(id, bits), ty, span)
             if owns_value(checked, ty) { try builder.protect(ty, span) }
         }
@@ -316,7 +316,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
     }
     if item.kind.is(NodeKind.Field), let present(Binding.ConstructVariant(ordinal)) = fact.binding {
         let present(owner) = fact.enumeration else { throw LoweringError.Inconsistent(span) }
-        let ty = DataType.Enumeration(owner)
+        let ty = checked[0usize].types.enumeration_data(owner)
         builder.emit_value(Operation.ConstructVariant(owner, ordinal, List<usize>()), ty, span)
         if owns_value(checked, ty) { try builder.protect(ty, span) }
         return
@@ -1413,7 +1413,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                     if let present(slot) = root_slot, builder.local_indices[slot].is_present() {
                         let position = try builder.local_position(slot, span)
                         let value = builder.locals[position].value
-                        if value.root.is_none() && checked[0usize].types.stored_type(value.value_type).is_none() && value.value_type.is(DataType.Product(product)),
+                        if value.root.is_none() && checked[0usize].types.stored_type(value.value_type).is_none() && value.value_type.is(checked[0usize].types.product_data(product)),
                             let present(res_ty) = value_type(checked[0usize].types, fact) {
                             let proj_ty = checked[0usize].types.stored_type(res_ty).or(res_ty)
                             builder.emit_value(Operation.Project(product, member, value.slot), proj_ty, span)

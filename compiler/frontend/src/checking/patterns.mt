@@ -261,12 +261,6 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
                 continue
             }
             let value = present(match ty {
-                DataType.Product(product) => {
-                    if read_payload && !context.declarations[product.module_index].products[product.index].copyable {
-                        ValueType.ReadProduct(product)
-                    } else { ValueType.Product(product) }
-                },
-                DataType.Enumeration(nested) => ValueType.Enumeration(nested),
                 DataType.Store(tid) => {
                     if read_payload && !context.types.store.is_copy(tid), let present(product) = store_product_id(context, tid) {
                         ValueType.ReadProduct(product)
@@ -284,9 +278,7 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
                 let _ = try check_subpattern(context, mut body, child_id, vt, bind_payload && !read_payload, register_bindings)
                 none
             } else if subpattern.kind.is(NodeKind.PatternVariant) {
-                if let DataType.Enumeration(nested) = ty {
-                    let _ = try pattern_variant(context, mut body, child_id, nested, bind_payload, read_payload, register_bindings)
-                } else if let DataType.Optional(opt_payload) = ty {
+                if let DataType.Optional(opt_payload) = ty {
                     let sub_arity = subpattern.children.end - subpattern.children.begin
                     if sub_arity == 0u32 { throw unsupported(subpattern.span) }
                     let sub_tag = node(parsed, child(parsed, subpattern, 0u32)).span
@@ -311,11 +303,7 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
                 } else { throw unsupported(subpattern.span) }
                 none
             } else if subpattern.kind.is(NodeKind.PatternOr) {
-                if let DataType.Enumeration(nested) = ty {
-                    for oi in subpattern.children.begin..subpattern.children.end {
-                        let _ = try pattern_variant(context, mut body, parsed.children[oi as usize], nested, bind_payload, read_payload, register_bindings && oi == subpattern.children.begin)
-                    }
-                } else if let DataType.Store(tid) = ty {
+                if let DataType.Store(tid) = ty {
                     if let present(nested) = store_enum_id(context, tid) {
                         for oi in subpattern.children.begin..subpattern.children.end {
                             let _ = try pattern_variant(context, mut body, parsed.children[oi as usize], nested, bind_payload, read_payload, register_bindings && oi == subpattern.children.begin)
@@ -327,9 +315,7 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
                 }
                 none
             } else if subpattern.kind.is(NodeKind.PatternTuple) {
-                if let DataType.Product(tuple_prod) = ty {
-                    try bind_copy_tuple_pattern(context, mut body, child_id, tuple_prod, register_bindings)
-                } else if let DataType.Store(tid) = ty {
+                if let DataType.Store(tid) = ty {
                     if let present(tuple_prod) = store_product_id(context, tid) {
                         try bind_copy_tuple_pattern(context, mut body, child_id, tuple_prod, register_bindings)
                     } else if let present(elems) = store_tuple_components(context, tid) {
@@ -576,10 +562,6 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
     }
     if tuple && subpattern.kind.is(NodeKind.PatternTuple) {
         if let present(_) = context.types.store.read_product_place(payload) { throw unsupported(subpattern.span) }
-        if let DataType.Product(product) = payload {
-            try bind_copy_tuple_pattern(context, mut body, id, product, register_bindings)
-            return none
-        }
         if let DataType.Store(tid) = payload {
             if let present(product) = store_product_id(context, tid) {
                 try bind_copy_tuple_pattern(context, mut body, id, product, register_bindings)
@@ -593,10 +575,6 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
         throw CheckError(CheckPhase.Type, subpattern.span, "tuple pattern requires a tuple value")
     }
     if subpattern.kind.is(NodeKind.PatternVariant) {
-        if let DataType.Enumeration(nested) = payload {
-            let _ = try pattern_variant(context, mut body, id, nested, true, read_payload, register_bindings)
-            return none
-        }
         if let DataType.Optional(opt_payload) = payload {
             let sub_arity = subpattern.children.end - subpattern.children.begin
             if sub_arity == 0u32 { throw unsupported(subpattern.span) }
@@ -631,13 +609,6 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
         }
     }
     if subpattern.kind.is(NodeKind.PatternOr) {
-        if let DataType.Enumeration(nested) = payload {
-            for oi in subpattern.children.begin..subpattern.children.end {
-                let _ = try pattern_variant(context, mut body, parsed.children[oi as usize], nested, true, read_payload,
-                        register_bindings && oi == subpattern.children.begin)
-            }
-            return none
-        }
         if let DataType.Store(tid) = payload, let present(nested) = store_enum_id(context, tid) {
             for oi in subpattern.children.begin..subpattern.children.end {
                 let _ = try pattern_variant(context, mut body, parsed.children[oi as usize], nested, true, read_payload,
@@ -658,14 +629,11 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
     }
     let index = body.local_count
     body.local_count += 1usize
-    let local_val = if read_payload, let DataType.Product(product) = payload {
-        ValueType.ReadProduct(product)
-    } else if read_payload, let DataType.Store(tid) = payload, !context.types.store.is_copy(tid),
+    let local_val = if read_payload, let DataType.Store(tid) = payload, !context.types.store.is_copy(tid),
         let present(product) = store_product_id(context, tid) {
         ValueType.ReadProduct(product)
     } else if writable {
         if let present((p, _)) = context.types.store.product_place(payload) { ValueType.Product(p) } else { match payload {
-            DataType.Product(p) => ValueType.Product(p),
             DataType.Store(tid) => store_value_type(context, tid),
             _ => ValueType.from_result(context.types.store, payload),
         } }
@@ -674,7 +642,7 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
     } else { ValueType.from_result(context.types.store, payload) }
     body.bind_local(try name(bytes, parsed, subpattern),
         Local(present(local_val), Binding.Local(index), writable))
-    if read_payload, let DataType.Enumeration(enumeration) = payload,
+    if read_payload, let present(enumeration) = context.types.store.enumeration_of(payload),
         !context.declarations[enumeration.module_index].enumerations[enumeration.index].copyable {
         let key = index
         let _ = body.read_enum_bindings.insert(key)
@@ -697,9 +665,7 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
     var nested_ok = 0usize
     var nested_err = 0usize
     var covered_errors = Set<usize>()
-    let owned_error = if let present(DataType.Enumeration(owner)) = negative,
-        !context.declarations[owner.module_index].enumerations[owner.index].copyable { present(owner) }
-        else if let present(DataType.Store(tid)) = negative, !context.types.store.is_copy(tid),
+    let owned_error = if let present(DataType.Store(tid)) = negative, !context.types.store.is_copy(tid),
             let present(owner) = store_enum_id(context, tid) { present(owner) }
         else { none }
     var result: ValueType? = none
@@ -1101,7 +1067,7 @@ internal fn coerce_placeholder_value<region r>(read context: Context<region r>, 
             false
         },
         (ValueType.Optional(cp1), ValueType.Optional(cp2)) => {
-            if cp1.value_type().is(cp2.value_type()) { return false }
+            if context.types.store.copy_value_type(cp1).is(context.types.store.copy_value_type(cp2)) { return false }
             let ok = match (cp1, cp2) {
                 (mettle_types.CopyPayload.Scalar(Scalar.Usize), _) => true,
                 (mettle_types.CopyPayload.Product(p1), mettle_types.CopyPayload.Product(p2)) =>
@@ -1499,7 +1465,7 @@ internal fn check_array_pattern<region r>(read context: Context<region r>, mut b
             } else { ValueType.ReadProduct(p) }
             (el, ValueType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous), none)
         },
-        ValueType.TrackedSlice(se, backing) => (ValueType.from_data(context.types.store, se.value_type()), ValueType.TrackedSlice(se, backing), none),
+        ValueType.TrackedSlice(se, backing) => (ValueType.from_data(context.types.store, context.types.store.slice_element_value_type(se)), ValueType.TrackedSlice(se, backing), none),
         ValueType.Store(tid) => {
             if let present((elem_tid, len_opt, _)) = store_index_info(context, tid) {
                 let slen = if let present(cnt) = len_opt { present(cnt as usize) } else { none }

@@ -514,7 +514,7 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
             },
             TypeWork.RefCell(core) => {
                 let payload = values.pop().or_panic()
-                values.push(Pointee.Product(intern_ref_cell(sources, mut declarations, mut applications, core, payload)))
+                values.push(Pointee.Product(intern_ref_cell(sources, mut declarations, libraries, mut registry, mut applications, core, payload)))
             },
             TypeWork.Argument(frame) => {
                 let parameters = if frame.is_enum {
@@ -773,11 +773,11 @@ fn callable_signature(read store: mettle_types.TypeStore, read sources: List<Sou
                 Pointee.Product(id) => {
                     let header = read declarations[id.module_index].products[id.index]
                     if !header.copyable || header.c_layout || !header.regions.is_empty() { return none }
-                    DataType.Product(id)
+                    store.product_data(id)
                 },
                 Pointee.Enumeration(id) => {
                     if !declarations[id.module_index].enumerations[id.index].copyable { return none }
-                    DataType.Enumeration(id)
+                    store.enumeration_data(id)
                 },
                 _ => { return none }
             }
@@ -797,11 +797,9 @@ fn append_callable_key(read store: mettle_types.TypeStore, mut key: List<usize>,
                 Pointee.Enumeration(e) => { key.push(2usize); key.push(e.module_index); key.push(e.index) },
                 other => { let (a, b, c) = other.identity_key(); key.push(a); key.push(b); key.push(c) }
             }
-        } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { key.push(3usize); key.push(id.module_index); key.push(id.index)         } else if let present((scalar, place_access)) = store.scalar_place(value), let PointerAccess.Mut = place_access { key.push(11usize); key.push(scalar as usize) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { key.push(9usize); key.push(id.module_index); key.push(id.index) } else if let present(scalar) = value.scalar() { key.push(0usize); key.push(scalar as usize) } else { match value {
+        } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { key.push(3usize); key.push(id.module_index); key.push(id.index)         } else if let present((scalar, place_access)) = store.scalar_place(value), let PointerAccess.Mut = place_access { key.push(11usize); key.push(scalar as usize) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { key.push(9usize); key.push(id.module_index); key.push(id.index) } else if let present(scalar) = value.scalar() { key.push(0usize); key.push(scalar as usize) } else if let present(id) = store.product_of(value) { key.push(4usize); key.push(id.module_index); key.push(id.index) } else if let present(id) = store.enumeration_of(value) { key.push(5usize); key.push(id.module_index); key.push(id.index) } else { match value {
         DataType.Text(SliceBacking.Anonymous) => key.push(2usize),
         DataType.ReadByteProduct(id) => { key.push(10usize); key.push(id.module_index); key.push(id.index) },
-        DataType.Product(id) => { key.push(4usize); key.push(id.module_index); key.push(id.index) },
-        DataType.Enumeration(id) => { key.push(5usize); key.push(id.module_index); key.push(id.index) },
         _ => core.panic.panic("unsupported callable key"),
     } }
 }

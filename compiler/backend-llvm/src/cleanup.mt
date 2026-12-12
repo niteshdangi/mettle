@@ -13,9 +13,8 @@ fn append_frame_type(mut out: String, id: FunctionId): Unit {
 }
 
 pub parent fn append_drop_address(mut out: String, read program: Program, ty: DataType, guarded: bool): Unit {
-    let (owner, index, family) = if let present((id, place_access)) = program.types.product_place(ty), let PointerAccess.Mut = place_access { (id.module_index, id.index, "product") } else { match ty {
-        DataType.Product(id) | DataType.RegionProduct(id, _) => (id.module_index, id.index, "product"),
-        DataType.Enumeration(id) => (id.module_index, id.index, "enum"),
+    let (owner, index, family) = if let present((id, place_access)) = program.types.product_place(ty), let PointerAccess.Mut = place_access { (id.module_index, id.index, "product") } else if let present(id) = program.types.product_of(ty) { (id.module_index, id.index, "product") } else if let present(id) = program.types.enumeration_of(ty) { (id.module_index, id.index, "enum") } else { match ty {
+        DataType.RegionProduct(id, _) => (id.module_index, id.index, "product"),
         DataType.Store(id) => (0usize, id.index as usize, "store"),
         _ => core.panic.panic("missing verified owned aggregate"),
     } }
@@ -132,7 +131,7 @@ pub parent fn append_cell_replace(mut out: String, read program: Program, id: Pr
     out.push_str("  store i1 false, ptr %old\n  %dst = load ptr, ptr %ctx\n  %payload = getelementptr ")
     append_data_type(mut out, program, optional)
     out.push_str(", ptr %dst, i32 0, i32 1\n  call void ")
-    append_drop_address(mut out, program, DataType.Product(id), false)
+    append_drop_address(mut out, program, program.types.product_data(id), false)
     out.push_str("(ptr %payload, i32 %unwinding)\n  br label %done\ndone:\n  ret void\n}\n\n")
 
     append_format(mut out, f"define internal void @mettle.cell.install.{owner}.{index}(ptr %ctx) nounwind {{\nentry:\n")
@@ -232,9 +231,9 @@ pub parent fn append_product_drop(mut out: String, read program: Program, id: Pr
             out.push_str("done:\n  ret void\n}\n\n")
         }
     }
-    append_guarded_drop(mut out, program, DataType.Product(id))
+    append_guarded_drop(mut out, program, program.types.product_data(id))
     out.push_str("define internal void ")
-    append_drop_address(mut out, program, DataType.Product(id), false)
+    append_drop_address(mut out, program, program.types.product_data(id), false)
     out.push_str("(ptr %object, i32 %unwinding) uwtable {\nentry:\n")
     if fields.is_empty() && item.destructor.is_none() {
         out.push_str("  ret void\n}\n\n")
@@ -282,7 +281,7 @@ pub parent fn append_product_drop(mut out: String, read program: Program, id: Pr
 pub parent fn append_enum_drop(mut out: String, read program: Program, id: EnumId): Unit throws EmitError {
     let owner = id.module_index
     let index = id.index
-    let ty = DataType.Enumeration(id)
+    let ty = program.types.enumeration_data(id)
     let present(item) = enumeration(program, id) else { throw EmitError.InvalidIr(Span(0, 0, 0)) }
     for ordinal in 0usize..item.variants.len() {
         let variant = read item.variants[ordinal]
@@ -407,6 +406,7 @@ fn collect_store_type_id(read program: Program, id: mettle_types.TypeId, mut see
 }
 
 pub parent fn collect_store_drops(read program: Program, ty: DataType, mut seen: Set<u32>, mut list: List<mettle_types.TypeId>): Unit {
+    if program.types.product_of(ty).is_present() || program.types.enumeration_of(ty).is_present() { return }
     match ty {
         DataType.Store(id) => collect_store_type_id(program, id, mut seen, mut list),
         DataType.Optional(mettle_types.CopyPayload.Store(id)) => collect_store_type_id(program, id, mut seen, mut list),

@@ -3,7 +3,7 @@
 // thin pointers are `ptr<read T>`/`ptr<mut T>` store pointers, as in the seed's TypeStore.
 import alloc.hash_map.Map
 import alloc.vec.List
-import super.{ CopyPayload, DataType, EffectPayload, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, ThinPointer }
+import super.{ CopyPayload, DataType, EffectPayload, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceElement, ThinPointer }
 pub import super.{ id_scalar, scalar_id }
 import super.store.records.{ AggregateKind, BUILTIN_TYPE_COUNT, ParameterMode, TypeId }
 import super.store.store.{ EntryKind, TypeStore, entry_ordinal }
@@ -304,9 +304,54 @@ extend TypeStore {
         let present((array, access)) = self.array_place(value) else { return none }
         if let PointerAccess.Mut = access { present(array) } else { none }
     }
+    pub fn product_data(id: ProductId): DataType {
+        let present(ty) = self.product_id_type(id) else { panic("product was not registered") }
+        DataType.Store(ty)
+    }
+
+    pub fn enumeration_data(id: EnumId): DataType {
+        let present(ty) = self.enumeration_id_type(id) else { panic("enumeration was not registered") }
+        DataType.Store(ty)
+    }
+
+    pub fn product_of(value: DataType): ProductId? {
+        if let DataType.Store(ty) = value { self.native_product(ty) } else { none }
+    }
+
+    pub fn enumeration_of(value: DataType): EnumId? {
+        if let DataType.Store(ty) = value { self.native_enumeration(ty) } else { none }
+    }
+
+    pub fn slice_element_from_data(ty: DataType): SliceElement? {
+        if let present(id) = self.product_of(ty) { return present(SliceElement.Product(id)) }
+        if let present(id) = self.enumeration_of(ty) { return present(SliceElement.Enumeration(id)) }
+        SliceElement.from_data(ty)
+    }
+
+    pub fn pointee_value_type(pointee: Pointee): DataType {
+        match pointee {
+            Pointee.Product(id) => self.product_data(id),
+            Pointee.Enumeration(id) => self.enumeration_data(id),
+            _ => pointee.value_type()
+        }
+    }
+
+    pub fn slice_element_value_type(element: SliceElement): DataType {
+        match element {
+            SliceElement.Product(id) => self.product_data(id),
+            SliceElement.Enumeration(id) => self.enumeration_data(id),
+            _ => element.value_type()
+        }
+    }
+
+    pub fn slice_element_of(ty: DataType): DataType? {
+        if let DataType.MutableBytes(_) = ty { return present(DataType.from_scalar(Scalar.U8)) }
+        if let present((element, _)) = ty.slice() { present(self.slice_element_value_type(element)) } else { none }
+    }
+
     // A product by value or through any place.
     pub fn product_or_place(value: DataType): ProductId? {
-        if let DataType.Product(id) = value { return present(id) }
+        if let present(id) = self.product_of(value) { return present(id) }
         let present((id, _)) = self.product_place(value) else { return none }
         present(id)
     }
@@ -326,7 +371,7 @@ extend TypeStore {
     }
     // An enumeration by value or through a read place.
     pub fn enumeration_or_read_place(value: DataType): EnumId? {
-        if let DataType.Enumeration(id) = value { return present(id) }
+        if let present(id) = self.enumeration_of(value) { return present(id) }
         self.read_enumeration_place(value)
     }
     pub fn mut_product_place(value: DataType): ProductId? {
@@ -336,7 +381,9 @@ extend TypeStore {
 
     pub fn copy_value_type(payload: CopyPayload): DataType {
         match payload {
+            CopyPayload.Product(id) => self.product_data(id),
             CopyPayload.ReadProduct(id) => self.place(Pointee.Product(id), PointerAccess.Read),
+            CopyPayload.Enumeration(id) => self.enumeration_data(id),
             CopyPayload.ReadEnumeration(id) => self.place(Pointee.Enumeration(id), PointerAccess.Read),
             _ => payload.value_type()
         }
@@ -352,6 +399,8 @@ extend TypeStore {
     pub fn copy_payload(value: DataType): CopyPayload? {
         if let present(id) = self.read_product_place(value) { return present(CopyPayload.ReadProduct(id)) }
         if let present((id, access)) = self.enumeration_place(value), let PointerAccess.Read = access { return present(CopyPayload.ReadEnumeration(id)) }
+        if let present(id) = self.product_of(value) { return present(CopyPayload.Product(id)) }
+        if let present(id) = self.enumeration_of(value) { return present(CopyPayload.Enumeration(id)) }
         if self.is_place(value) || self.is_thin_pointer(value) { return none }
         value.copy_payload()
     }
@@ -371,9 +420,11 @@ extend TypeStore {
         if let present(scalar) = value.scalar() {
             return if scalar.has_scalar_storage() { present(self.place(Pointee.Scalar(scalar), PointerAccess.Mut)) } else { none }
         }
+        if let present(id) = self.product_of(value) {
+            return present(self.place(Pointee.Product(id), PointerAccess.Mut))
+        }
         match value {
             DataType.Array(array) => present(self.place(Pointee.Array(array), PointerAccess.Mut)),
-            DataType.Product(id) => present(self.place(Pointee.Product(id), PointerAccess.Mut)),
             _ => none
         }
     }
@@ -382,10 +433,14 @@ extend TypeStore {
         if let present(scalar) = value.scalar() {
             return if scalar.has_scalar_storage() { present(self.place(Pointee.Scalar(scalar), PointerAccess.Read)) } else { none }
         }
+        if let present(id) = self.product_of(value) {
+            return present(self.place(Pointee.Product(id), PointerAccess.Read))
+        }
+        if let present(id) = self.enumeration_of(value) {
+            return present(self.place(Pointee.Enumeration(id), PointerAccess.Read))
+        }
         match value {
             DataType.Array(array) => present(self.place(Pointee.Array(array), PointerAccess.Read)),
-            DataType.Product(id) => present(self.place(Pointee.Product(id), PointerAccess.Read)),
-            DataType.Enumeration(id) => present(self.place(Pointee.Enumeration(id), PointerAccess.Read)),
             _ => none
         }
     }
@@ -396,8 +451,8 @@ extend TypeStore {
         match pointee {
             Pointee.Array(array) => present(DataType.Array(array)),
             Pointee.Scalar(scalar) => present(DataType.from_scalar(scalar)),
-            Pointee.Product(id) => present(DataType.Product(id)),
-            Pointee.Enumeration(id) => if let PointerAccess.Read = access { present(DataType.Enumeration(id)) } else { none },
+            Pointee.Product(id) => present(self.product_data(id)),
+            Pointee.Enumeration(id) => if let PointerAccess.Read = access { present(self.enumeration_data(id)) } else { none },
             _ => none
         }
     }

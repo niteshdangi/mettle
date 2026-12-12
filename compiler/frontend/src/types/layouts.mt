@@ -151,24 +151,22 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
             layout = ProductLayout.new()
             var types = with_capacity<DataType>(variant.types.len())
             for field in variant.types.as_slice() {
-                let field_type = if let present(scalar) = field.scalar() { FieldType.Scalar(scalar) } else { match field {
-                    DataType.Product(target) => {
-                        if item.copyable && !declarations[target.module_index].products[target.index].copyable {
-                            throw CheckError(CheckPhase.Type, span, "Copy enum payload is not Copy")
-                        }
-                        if item.copyable && !layouts[target.module_index][target.index].value_eligible {
-                            throw unsupported(span)
-                        }
-                        FieldType.Product(target)
-                    },
-                    DataType.Enumeration(target) => {
-                        let payload = read declarations[target.module_index].enumerations[target.index]
-                        if item.copyable && !payload.copyable {
-                            throw CheckError(CheckPhase.Type, span, "Copy enum payload is not Copy")
-                        }
-                        if payload.variants.is_empty() { throw unsupported(span) }
-                        FieldType.Enumeration(target)
-                    },
+                let field_type = if let present(scalar) = field.scalar() { FieldType.Scalar(scalar) } else if let present(target) = store.product_of(field) {
+                    if item.copyable && !declarations[target.module_index].products[target.index].copyable {
+                        throw CheckError(CheckPhase.Type, span, "Copy enum payload is not Copy")
+                    }
+                    if item.copyable && !layouts[target.module_index][target.index].value_eligible {
+                        throw unsupported(span)
+                    }
+                    FieldType.Product(target)
+                } else if let present(target) = store.enumeration_of(field) {
+                    let payload = read declarations[target.module_index].enumerations[target.index]
+                    if item.copyable && !payload.copyable {
+                        throw CheckError(CheckPhase.Type, span, "Copy enum payload is not Copy")
+                    }
+                    if payload.variants.is_empty() { throw unsupported(span) }
+                    FieldType.Enumeration(target)
+                } else { match field {
                     DataType.ByteSlicePointer(access) => FieldType.ByteSlicePointer(access),
                     DataType.Optional(payload) => FieldType.Optional(payload),
                     DataType.Array(array) => FieldType.Array(array),
@@ -245,7 +243,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                         throw CheckError(CheckPhase.Type, annotation.span, "Copy enum payload is not Copy")
                     }
                     if payload.variants.is_empty() { throw unsupported(annotation.span) }
-                    DataType.Enumeration(target)
+                    store.enumeration_data(target)
                 },
                 FieldType.Product(target) => {
                     if item.copyable && !declarations[target.module_index].products[target.index].copyable {
@@ -254,7 +252,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                     if item.copyable && !layouts[target.module_index][target.index].value_eligible {
                         throw unsupported(annotation.span)
                     }
-                    DataType.Product(target)
+                    store.product_data(target)
                 },
                 FieldType.Optional(payload) => {
                     if let mettle_types.CopyPayload.Product(target) = payload,
@@ -428,12 +426,18 @@ fn prune_product_storage(read store: mettle_types.TypeStore, mut states: List<Li
             let user = StorageUser.Enumeration(EnumId(owner, index))
             for variant in item.variants.as_slice() {
                 for field in variant.types.as_slice() {
-                    let gate = match field {
-                        DataType.Product(target) | DataType.Optional(mettle_types.CopyPayload.Product(target)) => StorageGate.Read(target),
-                        DataType.Enumeration(target) | DataType.Optional(mettle_types.CopyPayload.Enumeration(target)) => StorageGate.Enumeration(target),
-                        _ => { continue }
+                    if let present(target) = store.product_of(field) {
+                        add_storage_dependency(mut users, StorageGate.Read(target), user, states, declarations)
+                    } else if let present(target) = store.enumeration_of(field) {
+                        add_storage_dependency(mut users, StorageGate.Enumeration(target), user, states, declarations)
+                    } else {
+                        let gate = match field {
+                            DataType.Optional(mettle_types.CopyPayload.Product(target)) => StorageGate.Read(target),
+                            DataType.Optional(mettle_types.CopyPayload.Enumeration(target)) => StorageGate.Enumeration(target),
+                            _ => { continue }
+                        }
+                        add_storage_dependency(mut users, gate, user, states, declarations)
                     }
-                    add_storage_dependency(mut users, gate, user, states, declarations)
                 }
             }
         }
@@ -571,16 +575,22 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                 if item.application.is_present() {
                     for variant in item.variants.as_slice() {
                         for field in variant.types.as_slice() {
-                            match field {
-                                DataType.Product(target) | DataType.Optional(mettle_types.CopyPayload.Product(target)) =>
+                            if let present(target) = store.product_of(field) {
+                                work.push(LayoutWork.StartProduct(target, span))
+                            } else if let present(target) = store.enumeration_of(field) {
+                                if declarations[target.module_index].enumerations[target.index].has_payloads {
+                                    work.push(LayoutWork.StartEnum(target, span))
+                                }
+                            } else { match field {
+                                DataType.Optional(mettle_types.CopyPayload.Product(target)) =>
                                     work.push(LayoutWork.StartProduct(target, span)),
-                                DataType.Enumeration(target) | DataType.Optional(mettle_types.CopyPayload.Enumeration(target)) => {
+                                DataType.Optional(mettle_types.CopyPayload.Enumeration(target)) => {
                                     if declarations[target.module_index].enumerations[target.index].has_payloads {
                                         work.push(LayoutWork.StartEnum(target, span))
                                     }
                                 },
                                 _ => {}
-                            }
+                            } }
                         }
                     }
                     continue
@@ -623,12 +633,19 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                 var eligible = declarations[id.module_index].enumerations[id.index].regions.is_empty()
                 for types in variants.as_slice() {
                     for field in types.as_slice() {
-                        if let DataType.Product(target) | DataType.Optional(mettle_types.CopyPayload.Product(target)) = field {
+                        if let present(target) = store.product_of(field) {
                             let state = read states[target.module_index][target.index]
                             if !state.read_eligible || state.layout.is_none() { eligible = false }
+                        } else if let present(target) = store.enumeration_of(field) {
+                            if !declarations[target.module_index].enumerations[target.index].value_eligible { eligible = false }
+                        } else {
+                            if let DataType.Optional(mettle_types.CopyPayload.Product(target)) = field {
+                                let state = read states[target.module_index][target.index]
+                                if !state.read_eligible || state.layout.is_none() { eligible = false }
+                            }
+                            if let DataType.Optional(mettle_types.CopyPayload.Enumeration(target)) = field,
+                                !declarations[target.module_index].enumerations[target.index].value_eligible { eligible = false }
                         }
-                        if let DataType.Enumeration(target) | DataType.Optional(mettle_types.CopyPayload.Enumeration(target)) = field,
-                            !declarations[target.module_index].enumerations[target.index].value_eligible { eligible = false }
                     }
                 }
                 declarations[id.module_index].enumerations[id.index].value_eligible = eligible

@@ -440,9 +440,9 @@ internal fn resolve_defaults(read store: mettle_types.TypeStore, read sources: L
                     let parameter = node(parsed, header.parameters[position])
                     let data_type = function.parameters[position + recv_offset]
                     let required = parameter.children.end - parameter.children.begin != parameter_annotation(parsed, parameter) + 2u32
-                    let supported = if let present((_, place_access)) = store.product_place(data_type), let PointerAccess.Read = place_access { true } else if let present((_, place_access)) = store.product_place(data_type), let PointerAccess.Mut = place_access { required } else if let present(_) = store.pointer_of(data_type) { required } else if let present((_, place_access)) = store.scalar_place(data_type), let PointerAccess.Read = place_access { required } else if let present((_, place_access)) = store.scalar_place(data_type), let PointerAccess.Mut = place_access { required } else if data_type.scalar().is_present() { parameter.operation.is_none() } else { match data_type {
+                    let supported = if let present((_, place_access)) = store.product_place(data_type), let PointerAccess.Read = place_access { true } else if let present((_, place_access)) = store.product_place(data_type), let PointerAccess.Mut = place_access { required } else if let present(_) = store.pointer_of(data_type) { required } else if let present((_, place_access)) = store.scalar_place(data_type), let PointerAccess.Read = place_access { required } else if let present((_, place_access)) = store.scalar_place(data_type), let PointerAccess.Mut = place_access { required } else if data_type.scalar().is_present() { parameter.operation.is_none() } else if store.product_of(data_type).is_present() || store.enumeration_of(data_type).is_present() { true } else { match data_type {
                         DataType.Text(SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.Text(SliceBacking.Static) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => true,
-                        DataType.Optional(_) | DataType.Product(_) | DataType.Enumeration(_) => true,
+                        DataType.Optional(_) => true,
                         DataType.Array(_) | DataType.ByteSlicePointer(_) => required,
                         DataType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous) | DataType.ReadByteProduct(_) => required,
                         DataType.TrackedSlice(_, SliceBacking.Parameter(_)) => required,
@@ -462,14 +462,14 @@ internal fn resolve_defaults(read store: mettle_types.TypeStore, read sources: L
                     var earlier = with_capacity<DataType>(position + recv_offset)
                     for p in 0usize..(position + recv_offset) {
                         let data_type = function.parameters[p]
-                        let helper_param = match data_type {
-                            DataType.Product(id) =>
-                                if declarations[id.module_index].products[id.index].copyable { data_type }
-                                else if layouts[id.module_index][id.index].layout.is_none() { DataType.ReadByteProduct(id) }
-                                else { store.place(Pointee.Product(id), PointerAccess.Read) },
-                            DataType.Enumeration(id) =>
-                                if declarations[id.module_index].enumerations[id.index].copyable { data_type }
-                                else { store.place(Pointee.Enumeration(id), PointerAccess.Read) },
+                        let helper_param = if let present(id) = store.product_of(data_type) {
+                            if declarations[id.module_index].products[id.index].copyable { data_type }
+                            else if layouts[id.module_index][id.index].layout.is_none() { DataType.ReadByteProduct(id) }
+                            else { store.place(Pointee.Product(id), PointerAccess.Read) }
+                        } else if let present(id) = store.enumeration_of(data_type) {
+                            if declarations[id.module_index].enumerations[id.index].copyable { data_type }
+                            else { store.place(Pointee.Enumeration(id), PointerAccess.Read) }
+                        } else { match data_type {
                             DataType.Optional(mettle_types.CopyPayload.Product(id)) =>
                                 if declarations[id.module_index].products[id.index].copyable { data_type }
                                 else { DataType.Optional(mettle_types.CopyPayload.ReadProduct(id)) },
@@ -477,11 +477,11 @@ internal fn resolve_defaults(read store: mettle_types.TypeStore, read sources: L
                                 if declarations[id.module_index].enumerations[id.index].copyable { data_type }
                                 else { DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(id)) },
                             _ => data_type
-                        }
+                        } }
                         earlier.push(take helper_param)
                     }
                     let data_type = function.parameters[position + recv_offset]
-                    let result = if let present((id, place_access)) = store.product_place(data_type), let PointerAccess.Read = place_access { DataType.Product(id) } else { match data_type {
+                    let result = if let present((id, place_access)) = store.product_place(data_type), let PointerAccess.Read = place_access { store.product_data(id) } else { match data_type {
                         DataType.Text(SliceBacking.Anonymous) => DataType.Text(SliceBacking.Static),
                         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
                         _ => data_type,

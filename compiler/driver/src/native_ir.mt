@@ -174,8 +174,7 @@ fn append_data_type(mut out: String, read types: mettle_types.TypeStore, ty: Dat
         } else if let present((id, place_access)) = types.enumeration_place(ty), let PointerAccess.Read = place_access {
             out.push_str("read ")
             append_enum_id(mut out, id)
-        } else if let present((pointee, access)) = types.place_of(ty) { append_pointer_type(mut out, mettle_types.ThinPointer(access, pointee)) } else if let present(scalar) = ty.scalar() { out.push_str(scalar.spelling()) } else { match ty {
-        DataType.Product(id) => append_product_id(mut out, id),
+        } else if let present((pointee, access)) = types.place_of(ty) { append_pointer_type(mut out, mettle_types.ThinPointer(access, pointee)) } else if let present(scalar) = ty.scalar() { out.push_str(scalar.spelling()) } else if let present(id) = types.product_of(ty) { append_product_id(mut out, id) } else if let present(id) = types.enumeration_of(ty) { append_enum_id(mut out, id) } else { match ty {
         DataType.RegionProduct(id, backing) => {
             append_product_id(mut out, id)
             out.push_str(" from ")
@@ -187,7 +186,6 @@ fn append_data_type(mut out: String, read types: mettle_types.TypeStore, ty: Dat
             out.push_str(" from ")
             append_backing(mut out, backing)
         },
-        DataType.Enumeration(id) => append_enum_id(mut out, id),
         DataType.Array(arr) => {
             let elem = arr.element.spelling()
             let count = arr.count

@@ -459,7 +459,7 @@ fn abstract_scalar_signature(read store: mettle_types.TypeStore, read sources: L
             store.place(Pointee.Product(product), PointerAccess.Mut)
         } else { read_product_type(store, product, layouts[product.module_index][product.index]) },
         interfaces.Target.Enumeration(id) => {
-            if declarations[id.module_index].enumerations[id.index].copyable { DataType.Enumeration(id) }
+            if declarations[id.module_index].enumerations[id.index].copyable { store.enumeration_data(id) }
             else { store.place(Pointee.Enumeration(id), PointerAccess.Read) }
         }
     }
@@ -474,7 +474,7 @@ fn abstract_scalar_signature(read store: mettle_types.TypeStore, read sources: L
             Pointee.Scalar(scalar) => store.place(Pointee.Scalar(scalar), PointerAccess.Read),
             Pointee.Product(product) => read_product_type(store, product, layouts[product.module_index][product.index]),
             Pointee.Enumeration(id) if !declarations[id.module_index].enumerations[id.index].copyable => store.place(Pointee.Enumeration(id), PointerAccess.Read),
-            _ => argument.value_type()
+            _ => store.pointee_value_type(argument)
         }
         parameters.push(param)
     }
@@ -482,8 +482,8 @@ fn abstract_scalar_signature(read store: mettle_types.TypeStore, read sources: L
         read source.bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Self" {
         match target {
             interfaces.Target.Scalar(scalar) => DataType.from_scalar(scalar),
-            interfaces.Target.Product(product) => DataType.Product(product),
-            interfaces.Target.Enumeration(id) => DataType.Enumeration(id)
+            interfaces.Target.Product(product) => store.product_data(product),
+            interfaces.Target.Enumeration(id) => store.enumeration_data(id)
         }
     } else {
         try signature_type(store, sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
@@ -504,8 +504,8 @@ internal fn implement_abstract_scalar(read store: mettle_types.TypeStore, read s
     let module_mounts = read mounts[sources[owner].package_index]
     let subject_type = match implementation.target {
         interfaces.Target.Scalar(scalar) => DataType.from_scalar(scalar),
-        interfaces.Target.Product(product) => DataType.Product(product),
-        interfaces.Target.Enumeration(id) => DataType.Enumeration(id)
+        interfaces.Target.Product(product) => store.product_data(product),
+        interfaces.Target.Enumeration(id) => store.enumeration_data(id)
     }
     var methods = Map<List<u8>, FunctionId>()
     for position in implementation.members.children.begin..implementation.members.children.end {
@@ -539,18 +539,19 @@ internal fn implement_abstract_scalar(read store: mettle_types.TypeStore, read s
             let place = if mode == b"take" {
                 if let present(scalar) = actual.scalar() {
                     if scalar.has_scalar_storage() { store.place(Pointee.Scalar(scalar), PointerAccess.Read) } else { actual }
-                } else { match actual {
-                    DataType.Product(product) => read_product_type(store, product, layouts[product.module_index][product.index]),
-                    other => other
-                } }
+                } else if let present(product) = store.product_of(actual) {
+                    read_product_type(store, product, layouts[product.module_index][product.index])
+                } else { actual }
             } else {
                 if let present(scalar) = actual.scalar() {
                     if scalar.is(Scalar.Never) { actual } else { store.place(Pointee.Scalar(scalar), PointerAccess.Read) }
+                } else if let present(product) = store.product_of(actual) {
+                    read_product_type(store, product, layouts[product.module_index][product.index])
+                } else if let present(id) = store.enumeration_of(actual) {
+                    if !declarations[id.module_index].enumerations[id.index].copyable { store.place(Pointee.Enumeration(id), PointerAccess.Read) }
+                    else { actual }
                 } else { match actual {
-                    DataType.Product(product) => read_product_type(store, product, layouts[product.module_index][product.index]),
                     DataType.ReadByteProduct(product) => DataType.ReadByteProduct(product),
-                    DataType.Enumeration(id) if !declarations[id.module_index].enumerations[id.index].copyable => store.place(Pointee.Enumeration(id), PointerAccess.Read),
-                    DataType.Enumeration(id) => DataType.Enumeration(id),
                     _ => { throw mismatch }
                 } }
             }
@@ -613,10 +614,10 @@ internal fn implement_typed_interface(read store: mettle_types.TypeStore, read s
             if expected_error.is_present() != error.is_present() { throw mismatch }
             if let present(actual) = error, !actual.is(expected_error.or_panic()) { throw mismatch }
             let annotation = node(source.syntax, shape.result)
-            let required = interfaces.witness_value(table.associated_type(implementation.index, slot))
+            let required = interfaces.witness_value(store, table.associated_type(implementation.index, slot))
             let result = if let present(actual_slot) = try table.family_projection(implementation.definition.index,
                 source.bytes.as_slice(), source.syntax, annotation, shape.region_binder) {
-                interfaces.witness_value(table.associated_type(implementation.index, actual_slot))
+                interfaces.witness_value(store, table.associated_type(implementation.index, actual_slot))
             } else { try signature_type(store, sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
                 owner, annotation, true, true, false, true) }
             if !required.is(result) || (error.is_present() && !result.is_effect_payload()) { throw mismatch }
@@ -630,7 +631,7 @@ internal fn implement_typed_interface(read store: mettle_types.TypeStore, read s
                     if !state.value_eligible && !owned_product_value(declarations, layouts, product) { throw unsupported(member.span) }
                     store.place(Pointee.Product(product), PointerAccess.Read)
                 },
-                interfaces.Target.Enumeration(id) => DataType.Enumeration(id)
+                interfaces.Target.Enumeration(id) => store.enumeration_data(id)
             }
             (alloc.vec.from_array([parameter]), result, error, none)
         } else if let interfaces.Receiver.Take = expected.receiver_mode,
@@ -650,9 +651,9 @@ internal fn implement_typed_interface(read store: mettle_types.TypeStore, read s
             let Pointee.Product(product) = table.associated_type(implementation.index, slot) else {
                 throw unsupported(annotation.span)
             }
-            if !result.is(DataType.Product(product)) { throw mismatch }
+            if !result.is(store.product_data(product)) { throw mismatch }
             if !owned_product_value(declarations, layouts, receiver_product) { throw unsupported(receiver_annotation.span) }
-            (alloc.vec.from_array([DataType.Product(receiver_product)]), result, none, none)
+            (alloc.vec.from_array([store.product_data(receiver_product)]), result, none, none)
         } else {
             let inst = present((implementation.definition, implementation.index))
             let (expected_args, expected_result, expected_error, expected_source) = try typed_interface_signature(store, 
@@ -664,7 +665,7 @@ internal fn implement_typed_interface(read store: mettle_types.TypeStore, read s
                 (if let DataType.ByteSlicePointer(_) = result { true } else { false }) ||
                 (if let DataType.Optional(_) = expected_result, let DataType.Optional(_) = result { true } else { false }) ||
                 (if expected_result.is_scalar(Scalar.Unit), let DataType.Optional(_) = result { true } else { false }) ||
-                (if let DataType.Enumeration(a) = expected_result, let DataType.Enumeration(b) = result {
+                (if let present(a) = store.enumeration_of(expected_result), let present(b) = store.enumeration_of(result) {
                     declarations[b.module_index].enumerations[b.index].application.is_present() ||
                     !declarations[a.module_index].enumerations[a.index].parameters.is_empty()
                 } else { false })
@@ -676,11 +677,11 @@ internal fn implement_typed_interface(read store: mettle_types.TypeStore, read s
             for index in 0usize..arguments.len() {
                 if !expected_args[index].is(arguments[index]) &&
                     !(if let DataType.ByteSlicePointer(_) = expected_args[index] { true } else { false }) &&
-                    !(if let DataType.RegionProduct(a, _) = expected_args[index], let DataType.Product(b) = arguments[index] { a.is(b) } else { false }) &&
+                    !(if let DataType.RegionProduct(a, _) = expected_args[index], let present(b) = store.product_of(arguments[index]) { a.is(b) } else { false }) &&
                     !(if let DataType.RegionProduct(a, _) = expected_args[index], let present(b) = store.mut_product_place(arguments[index]) { a.is(b) } else { false }) &&
                     !(if let present(a) = store.mut_product_place(expected_args[index]), let DataType.RegionProduct(b, _) = arguments[index] { a.is(b) } else { false }) &&
-                    !(if let present(a) = store.mut_product_place(expected_args[index]), let DataType.Product(b) = arguments[index] { a.is(b) } else { false }) &&
-                    !(if let DataType.Product(a) = expected_args[index], let present(b) = store.mut_product_place(arguments[index]) { a.is(b) } else { false }) { throw mismatch }
+                    !(if let present(a) = store.mut_product_place(expected_args[index]), let present(b) = store.product_of(arguments[index]) { a.is(b) } else { false }) &&
+                    !(if let present(a) = store.product_of(expected_args[index]), let present(b) = store.mut_product_place(arguments[index]) { a.is(b) } else { false }) { throw mismatch }
             }
             (take arguments, result, error, result_source)
         }

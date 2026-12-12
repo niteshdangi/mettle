@@ -60,7 +60,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                 actual.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || actual.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) {
             } else if let DataType.TrackedSlice(SliceElement.Product(ep), SliceBacking.Parameter(_)) = function.result,
                 let DataType.TrackedSlice(SliceElement.Product(ap), SliceBacking.Anonymous) = actual, ep.is(ap) {
-            } else if let present(ep) = program.types.mut_product_place(function.result), let DataType.Product(ap) = actual, ep.is(ap) {
+            } else if let present(ep) = program.types.mut_product_place(function.result), let present(ap) = program.types.product_of(actual), ep.is(ap) {
             } else if function.unsafe_call && function.result.is_text() && actual.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) {
             } else if !compatible_operand(program, function.result, actual) { throw InvalidIr(Violation.Return, block.span) }
             let slice_result = function.result.is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) || function.result.slice().is_present()
@@ -100,11 +100,12 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                         Operation.BorrowOwned(root, _) => {
                             if root >= function.owned.len() { throw InvalidIr(Violation.Return, block.span) }
                             let root_ty = function.owned[root].value_type
-                            let has_region = match root_ty {
+                            let has_region = if let present(id) = program.types.product_of(root_ty) {
+                                product_holds_region_borrow(program, id)
+                            } else { match root_ty {
                                 DataType.RegionProduct(_, _) => true,
-                                DataType.Product(id) => product_holds_region_borrow(program, id),
                                 _ => root_ty.is_byte_view() || root_ty.is_text() || root_ty.slice().is_present() || program.types.is_receiver_borrow(root_ty)
-                            }
+                            } }
                             if function.owned[root].parameter != present(source.or(0usize)) && !has_region {
                                 throw InvalidIr(Violation.Return, block.span)
                             }
@@ -117,7 +118,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                         },
                         Operation.RawToByteSlice(base) => {
                             if function.unsafe_call && slice_result && source.is_present() {
-                                if let DataType.Product(_) = values[base] { break }
+                                if program.types.product_of(values[base]).is_present() { break }
                                 if base >= block.parameters.len(), let DataType.ByteSlicePointer(_) = values[base] {
                                     match read block.instructions[base - block.parameters.len()].operation {
                                         Operation.Ext(raw) => { if raw.kind == 8u8 && raw.flags == 1u8 { break } },
@@ -259,9 +260,10 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
             try verify_edge(program, function, values, live, no, block.span)
         },
         Terminator.BranchVariant(id, variant, value, yes, no) => {
-            if is_owned(program, DataType.Enumeration(id)) { throw InvalidIr(Violation.Ownership, block.span) }
             let present(item) = enumeration(program, id) else { throw InvalidIr(Violation.Enumeration, block.span) }
-            if variant >= item.variants.len() || value >= values.len() || !compatible_operand(program, DataType.Enumeration(id), values[value]) {
+            let enum_ty = program.types.enumeration_data(id)
+            if is_owned(program, enum_ty) { throw InvalidIr(Violation.Ownership, block.span) }
+            if variant >= item.variants.len() || value >= values.len() || !compatible_operand(program, enum_ty, values[value]) {
                 throw InvalidIr(Violation.Operand, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
@@ -269,12 +271,13 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
             try verify_edge(program, function, values, live, no, block.span)
         },
         Terminator.BranchOwnedVariant(id, variant, source, fields, yes, no) => {
-            if !is_owned(program, DataType.Enumeration(id)) { throw InvalidIr(Violation.Ownership, block.span) }
             let present(item) = enumeration(program, id) else { throw InvalidIr(Violation.Enumeration, block.span) }
+            let enum_ty = program.types.enumeration_data(id)
+            if !is_owned(program, enum_ty) { throw InvalidIr(Violation.Ownership, block.span) }
             if variant >= item.variants.len() || fields.len() != item.variants[variant].types.len() {
                 throw InvalidIr(Violation.Operand, block.span)
             }
-            if !(try owned_root(function, source, block.span)).is(DataType.Enumeration(id)) {
+            if !(try owned_root(function, source, block.span)).is(enum_ty) {
                 throw InvalidIr(Violation.Ownership, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }

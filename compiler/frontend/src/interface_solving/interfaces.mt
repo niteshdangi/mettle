@@ -51,8 +51,8 @@ extend ContractType {
 
 pub copy enum ContractParameter { Value(Scalar), Read(Scalar), ReadSelf, ValueSelf, ReadArgument(usize), ImplicitArgument(usize), ReadAssociated(usize), ImplicitAssociated(usize) }
 
-pub fn witness_value(ty: Pointee): DataType {
-    ty.value_type()
+pub fn witness_value(read store: mettle_types.TypeStore, ty: Pointee): DataType {
+    store.pointee_value_type(ty)
 }
 
 pub type Contract {
@@ -1044,15 +1044,15 @@ extend Table {
         self.instances.push(Instance(take arguments, take types, Map<List<u8>, FunctionId>()))
     }
 
-    fn implementation_type(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode,
+    fn implementation_type(read store: mettle_types.TypeStore, read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode,
         target: Target, read definition: Interface, read instance: Instance, same_module: bool): DataType throws CheckError {
         if let present(index) = try self_associated(bytes, parsed, annotation, definition.associated) {
-            return witness_value(instance.associated_type(index))
+            return witness_value(store, instance.associated_type(index))
         }
         if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32 {
             let identifier = node(parsed, child(parsed, annotation, 0u32))
             if (try name(bytes, parsed, identifier)).as_slice() == b"Self" {
-                return witness_value(target.pointee())
+                return witness_value(store, target.pointee())
             }
         }
         DataType.from_scalar(if same_module { try self.scalar_annotation(bytes, parsed, annotation) }
@@ -1085,9 +1085,9 @@ extend Table {
             let result_type = match contract.result {
                 ContractResult.Value(expected) => {
                     let actual = if let present(ty) = implementation_types.get(result.index) { *ty }
-                        else { try self.implementation_type(bytes, parsed, node(parsed, result),
+                        else { try self.implementation_type(store, bytes, parsed, node(parsed, result),
                             implementation.target, definition, selected, same_module) }
-                    if !witness_value(expected.instantiate(selected)).is(actual) {
+                    if !witness_value(store, expected.instantiate(selected)).is(actual) {
                         throw CheckError(CheckPhase.Type, member.span, "method signature does not match the interface")
                     }
                     actual
@@ -1095,7 +1095,7 @@ extend Table {
                 ContractResult.ReceiverBorrow(slot) | ContractResult.Nominal(slot) => {
                     let expected = self.nominal_results[slot]
                     let actual = if let present(actual) = implementation_types.get(result.index) { *actual }
-                        else { try self.implementation_type(bytes, parsed, node(parsed, result),
+                        else { try self.implementation_type(store, bytes, parsed, node(parsed, result),
                             implementation.target, definition, selected, same_module) }
                     if actual.is(expected) { expected }
                     else { throw CheckError(CheckPhase.Type, member.span, "method signature does not match the interface") }
@@ -1120,7 +1120,7 @@ extend Table {
                 }
                 let annotation = child(parsed, parameter, 1u32)
                 let actual = if let present(ty) = implementation_types.get(annotation.index) { *ty }
-                    else { try self.implementation_type(bytes, parsed, node(parsed, annotation),
+                    else { try self.implementation_type(store, bytes, parsed, node(parsed, annotation),
                         implementation.target, definition, selected, same_module) }
                 let borrowed = if explicit_borrow {
                     if !parameter.operation.is_present() {
@@ -1141,12 +1141,12 @@ extend Table {
                     }
                     false
                 }
-                if !witness_value(expected).is(actual) {
+                if !witness_value(store, expected).is(actual) {
                     throw CheckError(CheckPhase.Type, member.span, "method signature does not match the interface")
                 }
                 if borrowed {
                     let place = if let present(place) = store.as_read_place(actual) { place }
-                        else if actual.is_scalar(Scalar.Never) || (if let DataType.Enumeration(_) = actual { true } else { false }) { actual }
+                        else if actual.is_scalar(Scalar.Never) || store.enumeration_of(actual).is_present() { actual }
                         else { throw unsupported(parameter.span) }
                     parameters.push(place)
                 } else { parameters.push(actual) }
@@ -1487,7 +1487,7 @@ extend Table {
             store.place(Pointee.Product(id), PointerAccess.Read)
         } else if let present(AssociatedValue.BorrowedText) = self.instances[instance].types[slot] {
             DataType.Text(SliceBacking.Anonymous)
-        } else { witness_value(self.associated_type(instance, slot)) }
+        } else { witness_value(store, self.associated_type(instance, slot)) }
     }
 
     pub fn associated_type(instance: usize, slot: usize): Pointee { self.instances[instance].associated_type(slot) }

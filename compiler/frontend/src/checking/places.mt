@@ -340,8 +340,8 @@ internal fn ungroup(read parsed: Parsed, id: NodeId): NodeId {
 internal fn cell_payload<region r>(read context: Context<region r>, owner: usize, id: NodeId): ProductId throws CheckError {
     let annotation = node(source_file(context.sources, owner).syntax, id)
     let mounts = read context.package_mounts[context.sources[owner].package_index]
-    let DataType.Product(payload) = try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
-        mounts, context.libraries, owner, annotation, true, false, false, true) else { throw unsupported(annotation.span) }
+    let present(payload) = context.types.store.product_of(try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
+        mounts, context.libraries, owner, annotation, true, false, false, true)) else { throw unsupported(annotation.span) }
     if context.declarations[payload.module_index].products[payload.index].copyable { throw unsupported(annotation.span) }
     payload
 }
