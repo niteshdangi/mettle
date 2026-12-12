@@ -807,6 +807,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
                 }
                 return
             }
+            if let present(Binding.ClosureCall(closure)) = fact.binding {
                 let syntax = parsed.nodes[closure.index as usize]
                 let offset = parsed.nodes[child(parsed, syntax, 0usize).index as usize].kind.is(NodeKind.Modifier) as usize
                 let parameters = parsed.nodes[child(parsed, syntax, offset).index as usize]
