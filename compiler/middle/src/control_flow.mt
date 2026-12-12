@@ -613,7 +613,7 @@ pub parent fn lower_if_optional<region r>(mut builder: Builder<region r>, read s
         let present(owner) = sf.enumeration { present((sub, owner, ordinal, first)) } else { none }
     let alternative = builder.continuation(none, at)
     var owned_dest: Value? = none
-    let consequent = if let DataType.OptionalCell(prod, PointerAccess.Mut) = input.value_type {
+    let consequent = if let present((prod, acc)) = checked[0usize].types.optional_cell_of(input.value_type), let PointerAccess.Mut = acc {
         let block = builder.continuation(none, at, false, alloc.vec.from_array([checked[0usize].types.place(Pointee.Product(prod), PointerAccess.Read)]))
         let taken = builder.edge(block)
         let skipped = builder.edge(alternative)
@@ -669,7 +669,7 @@ pub parent fn lower_if_optional<region r>(mut builder: Builder<region r>, read s
     if let present(block) = joined { builder.work.push(Work.Jump(block)) }
     builder.work.push(Work.LeaveScope(mark, at))
     builder.work.push(Work.Evaluate(child(parsed, item, 1)))
-    if (if let DataType.OptionalCell(_, PointerAccess.Mut) = input.value_type { true } else { false }) ||
+    if (if let present((_, acc)) = checked[0usize].types.optional_cell_of(input.value_type), let PointerAccess.Mut = acc { true } else { false }) ||
         checked[0usize].types.byte_slice_pointer_of(input.value_type).is_present() { builder.enter(consequent, 1usize) }
     else { builder.enter(consequent) }
     let data = if let present(od) = owned_dest { od } else { try builder.pop_value(at) }
@@ -939,7 +939,7 @@ pub parent fn lower_if_guard<region r>(mut builder: Builder<region r>, read sour
             if parsed.nodes[sub.index as usize].kind.is(NodeKind.PatternTuple) ||
                 (if let present(sf) = expressions.expression(sub), let present(Binding.TuplePattern) = sf.binding { true } else { false }) { present(sub) } else { none }
         } else { none }
-        if let DataType.OptionalCell(prod, PointerAccess.Mut) = value.value_type {
+        if let present((prod, acc)) = checked[0usize].types.optional_cell_of(value.value_type), let PointerAccess.Mut = acc {
             let matched = builder.continuation(none, at, false, alloc.vec.from_array([checked[0usize].types.place(Pointee.Product(prod), PointerAccess.Read)]))
             let taken = builder.edge(matched)
             builder.close(Terminator.BranchOptionalCell(prod, value.slot, take taken, take missed))
@@ -1440,11 +1440,12 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                         builder.emit_value(Operation.Project(iter_id, 0usize, base.slot), p_dt, at)
                         try builder.pop_value(at)
                     }
-                    if let DataType.ReadByteProduct(os_id) = p_val.value_type {
+                    if let present(os_id) = checked[0usize].types.read_byte_product_of(p_val.value_type) {
                         builder.emit_value(Operation.ProjectByteTail(os_id, p_val.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
                         try builder.pop_value(at)
                     } else if let present(pt) = checked[0usize].types.pointer_of(p_val.value_type), let Pointee.Product(os_id) = pt.pointee {
-                        builder.emit_value(Operation.Ext(ExtOp.make(5u8, DataType.ReadByteProduct(os_id), p_val.slot)), DataType.ReadByteProduct(os_id), at)
+                        let rbp_ty = checked[0usize].types.read_byte_product(os_id)
+                        builder.emit_value(Operation.Ext(ExtOp.make(5u8, rbp_ty, p_val.slot)), rbp_ty, at)
                         let rbp = try builder.pop_value(at)
                         builder.emit_value(Operation.ProjectByteTail(os_id, rbp.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
                         try builder.pop_value(at)
@@ -1471,11 +1472,12 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                     let p_dt = try field_data_type(checked[0usize].types, checked[comp_id.module_index].products[comp_id.index].fields[0usize].field_type, at)
                     builder.emit_value(Operation.Project(comp_id, 0usize, comp_v.slot), p_dt, at)
                     let path_v = try builder.pop_value(at)
-                    if let DataType.ReadByteProduct(path_id) = path_v.value_type {
+                    if let present(path_id) = checked[0usize].types.read_byte_product_of(path_v.value_type) {
                         builder.emit_value(Operation.ProjectByteTail(path_id, path_v.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
                         try builder.pop_value(at)
                     } else if let present(pt) = checked[0usize].types.pointer_of(path_v.value_type), let Pointee.Product(path_id) = pt.pointee {
-                        builder.emit_value(Operation.Ext(ExtOp.make(5u8, DataType.ReadByteProduct(path_id), path_v.slot)), DataType.ReadByteProduct(path_id), at)
+                        let rbp_ty = checked[0usize].types.read_byte_product(path_id)
+                        builder.emit_value(Operation.Ext(ExtOp.make(5u8, rbp_ty, path_v.slot)), rbp_ty, at)
                         let rbp = try builder.pop_value(at)
                         builder.emit_value(Operation.ProjectByteTail(path_id, rbp.slot), DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), at)
                         try builder.pop_value(at)
@@ -1613,7 +1615,8 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                             throw LoweringError.Inconsistent(at)
                         }
                     } else {
-                        builder.emit_value(Operation.Ext(ExtOp.make(3u8, DataType.ReadByteProduct(tp), seg_in.slot)), DataType.ReadByteProduct(tp), at)
+                        let rbp_ty = checked[0usize].types.read_byte_product(tp)
+                        builder.emit_value(Operation.Ext(ExtOp.make(3u8, rbp_ty, seg_in.slot)), rbp_ty, at)
                         try builder.pop_value(at)
                     }
                 } else { seg_in }

@@ -866,7 +866,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                                 module_index, present(product), annotation) else { throw unsupported(annotation.span) }
                             if !owner.is(product) { throw unsupported(annotation.span) }
                         }
-                        if byte_tail { DataType.ReadByteProduct(product) }
+                        if byte_tail { store.read_byte_product(product) }
                         else if taking { store.product_data(product) }
                         else if writable { store.place(Pointee.Product(product), PointerAccess.Mut) }
                         else { store.place(Pointee.Product(product), PointerAccess.Read) }
@@ -939,7 +939,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                     let present(product) = store.product_of(try signature_type(store, sources, declarations, layouts, module_mounts,
                         libraries, module_index, annotation, true, false, false, true)) else { throw unsupported(annotation.span) }
                     if declarations[product.module_index].products[product.index].copyable { throw unsupported(annotation.span) }
-                    parameters.push(DataType.OptionalCell(product, PointerAccess.Read))
+                    parameters.push(store.optional_cell(product, PointerAccess.Read))
                     continue
                 }
                 if borrowed_slice, let present(view) = byte_slice_parameter(bytes, parsed, annotation, access) {
@@ -1028,7 +1028,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                         if access == b"take" {
                             throw CheckError(CheckPhase.Type, annotation.span, "unsized product requires a readonly view")
                         }
-                        parameters.push(DataType.ReadByteProduct(id))
+                        parameters.push(store.read_byte_product(id))
                         continue
                     }
                     if access == b"read", let present(NominalType.Product(id)) = nominal,
@@ -1165,7 +1165,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                         throw CheckError(CheckPhase.Region, lifetime.span, "unknown return borrow source")
                     }
                     let inner = node(parsed, payload)
-                    if let DataType.OptionalCell(product, PointerAccess.Read) = parameters[index] {
+                    if let present((product, cell_access)) = store.optional_cell_of(parameters[index]), let PointerAccess.Read = cell_access {
                         let Pointee.Product(id) = try product_pointee(sources, declarations, module_mounts, libraries,
                             module_index, none, inner) else { throw unsupported(inner.span) }
                         if !id.is(product) {
@@ -1187,7 +1187,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                         let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, inner) {
                         present(DataType.Text(SliceBacking.Anonymous))
                     } else if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, inner) {
-                        present(if has_byte_tail(layouts[id.module_index][id.index]) { DataType.ReadByteProduct(id) } else { store.place(Pointee.Product(id), PointerAccess.Read) })
+                        present(if has_byte_tail(layouts[id.module_index][id.index]) { store.read_byte_product(id) } else { store.place(Pointee.Product(id), PointerAccess.Read) })
                     } else {
                         present(store.byte_slice_pointer(PointerAccess.Read))
                     }
@@ -1214,12 +1214,12 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                         let AliasState.ResolvedBorrow(access, pt) = declarations[id.module_index].aliases[id.index].state {
                         present(match pt {
                             Pointee.Scalar(s) => if let PointerAccess.Mut = access { store.place(Pointee.Scalar(s), PointerAccess.Mut) } else { store.place(Pointee.Scalar(s), PointerAccess.Read) },
-                            Pointee.Product(p) => if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) } else if let PointerAccess.Mut = access { store.place(Pointee.Product(p), PointerAccess.Mut) } else { store.place(Pointee.Product(p), PointerAccess.Read) },
+                            Pointee.Product(p) => if has_byte_tail(layouts[p.module_index][p.index]) { store.read_byte_product(p) } else if let PointerAccess.Mut = access { store.place(Pointee.Product(p), PointerAccess.Mut) } else { store.place(Pointee.Product(p), PointerAccess.Read) },
                             Pointee.Enumeration(e) => if let PointerAccess.Mut = access { store.enumeration_data(e) } else { store.place(Pointee.Enumeration(e), PointerAccess.Read) },
                             _ => store.byte_slice_pointer(access)
                         })
                     } else if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, view) {
-                        present(if has_byte_tail(layouts[id.module_index][id.index]) { DataType.ReadByteProduct(id) } else { store.place(Pointee.Product(id), PointerAccess.Read) })
+                        present(if has_byte_tail(layouts[id.module_index][id.index]) { store.read_byte_product(id) } else { store.place(Pointee.Product(id), PointerAccess.Read) })
                     } else { present(store.byte_slice_pointer(PointerAccess.Read)) }
                 } else if let present(binder) = header.region_binder, let present(source) = region_source,
                     annotation.kind.is(NodeKind.TypeSources) && annotation.children.end - annotation.children.begin == 2u32,
@@ -1231,7 +1231,7 @@ internal fn resolve_signatures(read store: mettle_types.TypeStore, read sources:
                     let AliasState.ResolvedBorrow(access, pt) = declarations[id.module_index].aliases[id.index].state {
                     present(match pt {
                         Pointee.Scalar(s) => if let PointerAccess.Mut = access { store.place(Pointee.Scalar(s), PointerAccess.Mut) } else { store.place(Pointee.Scalar(s), PointerAccess.Read) },
-                        Pointee.Product(p) => if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) } else if let PointerAccess.Mut = access { store.place(Pointee.Product(p), PointerAccess.Mut) } else { store.place(Pointee.Product(p), PointerAccess.Read) },
+                        Pointee.Product(p) => if has_byte_tail(layouts[p.module_index][p.index]) { store.read_byte_product(p) } else if let PointerAccess.Mut = access { store.place(Pointee.Product(p), PointerAccess.Mut) } else { store.place(Pointee.Product(p), PointerAccess.Read) },
                         Pointee.Enumeration(e) => if let PointerAccess.Mut = access { store.enumeration_data(e) } else { store.place(Pointee.Enumeration(e), PointerAccess.Read) },
                         _ => store.byte_slice_pointer(access)
                     })

@@ -1020,7 +1020,7 @@ copy enum ValueType {
     RawBytePointer(ProductId?, usize?), Callable(usize), RegionProduct(ProductId, SliceBacking),
     ExclusiveByteDescriptor(ProductId, SliceBacking), TrackedSlice(SliceElement, SliceBacking),
     AtomicPlace(Scalar), AtomicOrdering, VaList,
-    // A view of an erased (`any I`) value: its erased shape (DataType.Erased).
+    // A view of an erased (`any I`) value: its erased shape.
     Erased(usize), ErasedPointer(PointerAccess, usize),
     // The expected result of a body whose declared result is a scalar view (`read S from self`,
     // `mut S from self`): the result expression must yield the place, not a loaded copy.
@@ -1052,7 +1052,7 @@ extend ValueType {
     }
 
     static fn from_data(read store: mettle_types.TypeStore, value: DataType): ValueType {
-        if let present((scalar, _)) = store.scalar_place(value) { ValueType.Concrete(scalar) } else if let present((array, _)) = store.array_place(value) { ValueType.Array(array) } else if let present((id, _)) = store.product_place(value) { ValueType.Product(id) } else if let present((id, _)) = store.enumeration_place(value) { ValueType.Enumeration(id) } else if let present((pointee, access)) = store.place_of(value), let present(tid) = store.find_thin_pointer(mettle_types.ThinPointer(access, pointee)) { ValueType.Store(tid) } else if let present(id) = store.product_of(value) { ValueType.Product(id) } else if let present(id) = store.enumeration_of(value) { ValueType.Enumeration(id) } else if store.is_ordering(value) { ValueType.AtomicOrdering } else if let present(sc) = store.read_atomic_of(value) { ValueType.AtomicPlace(sc) } else if let present(acc) = store.byte_slice_pointer_of(value) { ValueType.ByteSlicePointer(acc) } else { ValueType.from_value(value) }
+        if let present((scalar, _)) = store.scalar_place(value) { ValueType.Concrete(scalar) } else if let present((array, _)) = store.array_place(value) { ValueType.Array(array) } else if let present((id, _)) = store.product_place(value) { ValueType.Product(id) } else if let present((id, _)) = store.enumeration_place(value) { ValueType.Enumeration(id) } else if let present((pointee, access)) = store.place_of(value), let present(tid) = store.find_thin_pointer(mettle_types.ThinPointer(access, pointee)) { ValueType.Store(tid) } else if let present(id) = store.product_of(value) { ValueType.Product(id) } else if let present(id) = store.enumeration_of(value) { ValueType.Enumeration(id) } else if store.is_ordering(value) { ValueType.AtomicOrdering } else if let present(sc) = store.read_atomic_of(value) { ValueType.AtomicPlace(sc) } else if let present(acc) = store.byte_slice_pointer_of(value) { ValueType.ByteSlicePointer(acc) } else if let present(id) = store.read_byte_product_of(value) { ValueType.ReadByteProduct(id) } else if let present(id) = store.raw_byte_pointer_product(value) { ValueType.RawBytePointer(present(id), none) } else if store.is_raw_byte_pointer(value) { ValueType.RawBytePointer(none, none) } else if let present(id) = store.callable_of(value) { ValueType.Callable(id) } else if let present(shape) = store.erased_of(value) { ValueType.Erased(shape) } else if store.optional_cell_of(value).is_present() { panic("owned optional cell is an internal storage operand") } else { ValueType.from_value(value) }
     }
 
     // A value type for any data type that is not a store place or thin pointer.
@@ -1062,8 +1062,6 @@ extend ValueType {
             DataType.Array(array) => ValueType.Array(array),
             DataType.RegionProduct(id, backing) => ValueType.RegionProduct(id, backing),
             DataType.ExclusiveByteDescriptor(id, backing) => ValueType.ExclusiveByteDescriptor(id, backing),
-            DataType.ReadByteProduct(id) => ValueType.ReadByteProduct(id),
-            DataType.RawBytePointer(id) => ValueType.RawBytePointer(id, none),
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous),
             DataType.MutableBytes(backing) => ValueType.MutableBytes(backing),
@@ -1073,11 +1071,8 @@ extend ValueType {
             DataType.Text(SliceBacking.Anonymous) => ValueType.Text(SliceBacking.Anonymous),
             DataType.Text(SliceBacking.Parameter(index)) => ValueType.Text(SliceBacking.Parameter(index)),
             DataType.Text(SliceBacking.Temporary(_)) => ValueType.Text(SliceBacking.Anonymous),
-            DataType.Callable(id) => ValueType.Callable(id),
-            DataType.Erased(shape) => ValueType.Erased(shape),
             DataType.Outcome(outcome) => ValueType.Outcome(outcome),
             DataType.Optional(payload) => ValueType.Optional(payload),
-            DataType.OptionalCell(_, _) => panic("owned optional cell is an internal storage operand"),
             DataType.Store(id) => ValueType.Store(id)
         }
     }
@@ -1488,7 +1483,7 @@ extend<region r> Context<region r> {
             if index >= parameters.len() { return none }
             parameters[index]
         }
-        if let DataType.OptionalCell(payload, PointerAccess.Read) = parameter {
+        if let present((payload, cell_access)) = self.types.store.optional_cell_of(parameter), let PointerAccess.Read = cell_access {
             return present(Local(none, Binding.OptionalCellParameter(index, payload), false))
         }
         let exclusive_descriptor = if let DataType.ExclusiveByteDescriptor(_, _) = parameter { true } else { false }
@@ -2107,8 +2102,11 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     link_all(sources, declarations, libraries, mut registry)
     try define_nominals(sources, declarations, mounts, libraries, mut registry)
     try annotate_modules(sources, declarations, mounts, libraries, mut registry)
+    for shape in 0usize..declarations[0usize].erased_shapes.len() {
+        let _ = registry.store.register_native_erased(shape)
+    }
     registry.store.intern_native_views()
-    collect_callable_types(registry.store, sources, mut declarations, mounts, libraries)
+    collect_callable_types(mut registry.store, sources, mut declarations, mounts, libraries)
     for owner in 0usize..declarations.len() {
         declarations[owner].typed_annotations = core.mem.replace(mut registry.annotations[owner], Map<u32, TypeId>())
     }

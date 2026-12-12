@@ -133,6 +133,12 @@ internal fn store_value_type<region r>(read context: Context<region r>, tid: Typ
     if store.is_ordering(DataType.Store(tid)) { return ValueType.AtomicOrdering }
     if let present(sc) = store.read_atomic_of(DataType.Store(tid)) { return ValueType.AtomicPlace(sc) }
     if let present(acc) = store.byte_slice_pointer_of(DataType.Store(tid)) { return ValueType.ByteSlicePointer(acc) }
+    if let present(id) = store.read_byte_product_of(DataType.Store(tid)) { return ValueType.ReadByteProduct(id) }
+    if let present(id) = store.raw_byte_pointer_product(DataType.Store(tid)) { return ValueType.RawBytePointer(present(id), none) }
+    if store.is_raw_byte_pointer(DataType.Store(tid)) { return ValueType.RawBytePointer(none, none) }
+    if let present(id) = store.callable_of(DataType.Store(tid)) { return ValueType.Callable(id) }
+    if let present(shape) = store.erased_of(DataType.Store(tid)) { return ValueType.Erased(shape) }
+    if store.optional_cell_of(DataType.Store(tid)).is_present() { panic("owned optional cell is an internal storage operand") }
     if let present(sc) = store_scalar(tid) { return ValueType.Concrete(sc) }
     if let present(p) = store_product_id(context, tid) { return ValueType.Product(p) }
     if let present(e) = store_enum_id(context, tid) { return ValueType.Enumeration(e) }

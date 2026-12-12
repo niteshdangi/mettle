@@ -593,7 +593,7 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
                             else { GenericType.Product(p) }
                     },
                     success(view) if store.read_product_place(view).is_present() => { let p = store.read_product_place(view).or_panic(); parameters[index] = GenericType.ReadProduct(p) },
-                    success(DataType.ReadByteProduct(p)) => { parameters[index] = GenericType.ReadByteProduct(p) },
+                    success(dt) if store.read_byte_product_of(dt).is_present() => { parameters[index] = GenericType.ReadByteProduct(store.read_byte_product_of(dt).or_panic()) },
                     success(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) => { parameters[index] = GenericType.Bytes },
                     success(DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Static)) => { parameters[index] = GenericType.StaticText },
                     success(dt) if store.enumeration_of(dt).is_present() => { parameters[index] = GenericType.Enumeration(store.enumeration_of(dt).or_panic()) },
@@ -614,7 +614,7 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
             match capture signature_type(store, sources, declarations, layouts, mounts, libraries, owner, result_node, true, true, false, true) {
                 success(dt) if store.product_of(dt).is_present() => GenericType.Product(store.product_of(dt).or_panic()),
                 success(view) if store.read_product_place(view).is_present() => { let p = store.read_product_place(view).or_panic(); GenericType.ReadProduct(p) },
-                success(DataType.ReadByteProduct(p)) => GenericType.ReadByteProduct(p),
+                success(dt) if store.read_byte_product_of(dt).is_present() => GenericType.ReadByteProduct(store.read_byte_product_of(dt).or_panic()),
                 success(dt) if store.enumeration_of(dt).is_present() => GenericType.Enumeration(store.enumeration_of(dt).or_panic()),
                 success(DataType.Optional(payload)) => GenericType.Optional(payload),
                 success(dt) if dt.scalar().is_present() => { let s = dt.scalar().or_panic(); GenericType.Scalar(s) },

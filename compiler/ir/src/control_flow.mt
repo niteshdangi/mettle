@@ -88,7 +88,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                 }
             } else if (program.types.is_receiver_borrow(function.result) || slice_result) && cell_result_source(program, function).is_none() {
                 let source = function.result_source
-                let byte_receiver = if let DataType.ReadByteProduct(_) = function.result { source.is_none() } else { slice_result || function.result.is_text() }
+                let byte_receiver = if program.types.read_byte_product_of(function.result).is_present() { source.is_none() } else { slice_result || function.result.is_text() }
                 var place = value
                 loop {
                     if place < block.parameters.len() { break }
@@ -313,7 +313,7 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
             try verify_edge(program, function, values, live, no, block.span)
         },
         Terminator.BranchOptionalCell(payload, pointer, yes, no) => {
-            if pointer >= values.len() || !values[pointer].is(DataType.OptionalCell(payload, PointerAccess.Mut)) {
+            if pointer >= values.len() || !values[pointer].is(program.types.optional_cell(payload, PointerAccess.Mut)) {
                 throw InvalidIr(Violation.Operand, block.span)
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }

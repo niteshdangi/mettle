@@ -1459,11 +1459,10 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
             },
             Operation.SliceIndex(operand, subscript, scalar, element, writable) => {
                 let by_address = writable || program.types.is_read_place(element) ||
-                    (if let DataType.OptionalCell(_, PointerAccess.Mut) = element { true } else { false })
-                let stored = match element {
-                    DataType.OptionalCell(product, PointerAccess.Mut) => DataType.Optional(mettle_types.CopyPayload.Product(product)),
-                    other => program.types.stored_type(other).or(other)
-                }
+                    (if let present((_, PointerAccess.Mut)) = program.types.optional_cell_of(element) { true } else { false })
+                let stored = if let present((product, PointerAccess.Mut)) = program.types.optional_cell_of(element) {
+                    DataType.Optional(mettle_types.CopyPayload.Product(product))
+                } else { program.types.stored_type(element).or(element) }
                 let raw_bytes = value_at(block, block_id, base, operand)
                 let op_ty = slot_data_type(program, signature, block, operand)
                 let arr_info: (DataType, usize, bool)? = if let present((arr, place_access)) = program.types.array_place(op_ty), let PointerAccess.Mut = place_access { present((DataType.Array(arr), arr.count, true)) } else if let present((arr, place_access)) = program.types.array_place(op_ty), let PointerAccess.Read = place_access { present((DataType.Array(arr), arr.count, true)) } else { match op_ty {
@@ -1937,7 +1936,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 out.push_str(", 0\n")
             },
             Operation.ErasedSize(subject) | Operation.ErasedAlign(subject) | Operation.ErasedDrop(subject) => {
-                let DataType.Erased(shape) = slot_data_type(program, signature, block, subject) else { throw EmitError.InvalidIr(instruction.span) }
+                let present(shape) = program.types.erased_of(slot_data_type(program, signature, block, subject)) else { throw EmitError.InvalidIr(instruction.span) }
                 let offset = match read instruction.operation {
                     Operation.ErasedSize(_) => 1usize,
                     Operation.ErasedAlign(_) => 2usize,
@@ -1956,11 +1955,11 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 }
             },
             Operation.ErasedCall(subject, method, arguments) => {
-                let DataType.Erased(shape) = slot_data_type(program, signature, block, subject) else { throw EmitError.InvalidIr(instruction.span) }
+                let present(shape) = program.types.erased_of(slot_data_type(program, signature, block, subject)) else { throw EmitError.InvalidIr(instruction.span) }
                 append_erased_call(mut out, program, signature, block, block_id, base, subject, shape, method, arguments, index)
             },
             Operation.ErasedUpcast(subject, parent) => {
-                let DataType.Erased(shape) = slot_data_type(program, signature, block, subject) else { throw EmitError.InvalidIr(instruction.span) }
+                let present(shape) = program.types.erased_of(slot_data_type(program, signature, block, subject)) else { throw EmitError.InvalidIr(instruction.span) }
                 let slot = program.erased[shape].methods.len() + parent
                 append_format(mut out, f"  %upcast.table.{index} = extractvalue {{ ptr, ptr }} ")
                 append_value(mut out, value_at(block, block_id, base, subject))

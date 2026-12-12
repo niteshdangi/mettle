@@ -35,7 +35,7 @@ internal fn concrete_generic_type(read store: mettle_types.TypeStore, value: Gen
         GenericType.ReadSlice(se) => present(SliceBacking.Anonymous.view(se)),
         GenericType.MutProduct(id) => present(store.place(Pointee.Product(id), PointerAccess.Mut)),
         GenericType.MutScalar(scalar) => present(store.place(Pointee.Scalar(scalar), PointerAccess.Mut)),
-        GenericType.ReadByteProduct(id) => present(DataType.ReadByteProduct(id)),
+        GenericType.ReadByteProduct(id) => present(store.read_byte_product(id)),
         GenericType.Enumeration(id) => present(store.enumeration_data(id)),
         GenericType.Optional(payload) => present(DataType.Optional(payload)),
         GenericType.FixedArray(array) => present(DataType.Array(array)),
@@ -210,7 +210,7 @@ fn generic_value_argument(read store: mettle_types.TypeStore, argument: GenericA
             Pointee.Optional(payload) => present(DataType.Optional(payload)),
             _ => none
         },
-        GenericArgument.Erased(shape) => present(DataType.Erased(shape)),
+        GenericArgument.Erased(shape) => present(store.erased_data(shape)),
         GenericArgument.Text => present(DataType.Text(SliceBacking.Anonymous)),
         GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
         GenericArgument.Slice(pt) => if let present(se) = SliceElement.from_pointee(pt) {
@@ -247,7 +247,7 @@ fn outcome_success_identity(payload: EffectPayload, span: Span): GenericArgument
 
 fn readonly_generic_type(read store: mettle_types.TypeStore, argument: GenericArgument, read layouts: List<List<ProductState>>): DataType? {
     match argument {
-        GenericArgument.Erased(shape) => present(DataType.Erased(shape)),
+        GenericArgument.Erased(shape) => present(store.erased_data(shape)),
         GenericArgument.Text => present(DataType.Text(SliceBacking.Anonymous)),
         GenericArgument.Slice(pointee) => {
             let present(element) = SliceElement.from_pointee(pointee) else { return none }
@@ -869,14 +869,13 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
         if let GenericType.DirectCallback(slot, bound) = parameter {
             let target = try direct_callback_argument(context, mut body, argument, declaration.module_index, bound)
             let result = context.declarations[target.module_index].functions[target.index].result
-            let identity = if let present(scalar) = result.scalar() { GenericArgument.Named(Pointee.Scalar(scalar)) } else if let present(product) = context.types.store.product_of(result) { GenericArgument.Named(Pointee.Product(product)) } else if let present(enum_id) = context.types.store.enumeration_of(result) { GenericArgument.Named(Pointee.Enumeration(enum_id)) } else if context.types.store.is_ordering(result) || context.types.store.read_atomic_of(result).is_present() || context.types.store.byte_slice_pointer_of(result).is_present() { throw unsupported(span) } else { match result {
+            let identity = if let present(scalar) = result.scalar() { GenericArgument.Named(Pointee.Scalar(scalar)) } else if let present(product) = context.types.store.product_of(result) { GenericArgument.Named(Pointee.Product(product)) } else if let present(enum_id) = context.types.store.enumeration_of(result) { GenericArgument.Named(Pointee.Enumeration(enum_id)) } else if context.types.store.is_ordering(result) || context.types.store.read_atomic_of(result).is_present() || context.types.store.byte_slice_pointer_of(result).is_present() { throw unsupported(span) } else if let present(shape) = context.types.store.erased_of(result) { GenericArgument.Erased(shape) } else { match result {
                 DataType.Optional(cp) => match cp {
                     mettle_types.CopyPayload.Scalar(s) => GenericArgument.Optional(Pointee.Scalar(s)),
                     mettle_types.CopyPayload.Product(p) | mettle_types.CopyPayload.ReadProduct(p) => GenericArgument.Optional(Pointee.Product(p)),
                     mettle_types.CopyPayload.Enumeration(e) | mettle_types.CopyPayload.ReadEnumeration(e) => GenericArgument.Optional(Pointee.Enumeration(e)),
                     _ => GenericArgument.Named(Pointee.Scalar(Scalar.Unit))
                 },
-                DataType.Erased(shape) => GenericArgument.Erased(shape),
                 DataType.Text(_) => GenericArgument.Text,
                 DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => GenericArgument.Slice(Pointee.Scalar(Scalar.U8)),
                 DataType.Store(id) => GenericArgument.Store(id),
@@ -1570,7 +1569,7 @@ internal fn specialize_read_call<region r>(read context: Context<region r>, mut 
         GenericType.Scalar(s) => DataType.from_scalar(s),
         GenericType.Product(p) => context.types.store.product_data(p),
         GenericType.ReadProduct(p) => context.types.store.place(Pointee.Product(p), PointerAccess.Read),
-        GenericType.ReadByteProduct(p) => DataType.ReadByteProduct(p),
+        GenericType.ReadByteProduct(p) => context.types.store.read_byte_product(p),
         GenericType.Enumeration(e) => context.types.store.enumeration_data(e),
         GenericType.Optional(payload) => DataType.Optional(payload),
         GenericType.Store(id) => DataType.Store(id),
@@ -1714,7 +1713,7 @@ internal fn intern_specialization(read store: mettle_types.TypeStore, take reque
                 GenericType.Scalar(s) => DataType.from_scalar(s),
                 GenericType.Product(p) => store.product_data(p),
                 GenericType.ReadProduct(p) => store.place(Pointee.Product(p), PointerAccess.Read),
-                GenericType.ReadByteProduct(p) => DataType.ReadByteProduct(p),
+                GenericType.ReadByteProduct(p) => store.read_byte_product(p),
                 GenericType.Enumeration(e) => store.enumeration_data(e),
                 GenericType.Optional(payload) => DataType.Optional(payload),
                 GenericType.Store(id) => DataType.Store(id),
@@ -1754,8 +1753,7 @@ internal fn intern_specialization(read store: mettle_types.TypeStore, take reque
         types.push(argument.key())
     }
     for dt in read_types.as_slice() {
-        let dk = if let present((p, place_access)) = store.product_place(dt), let PointerAccess.Read = place_access { Pointee.Product(p).identity_key() } else if let present(p) = store.product_of(dt) { Pointee.Product(p).identity_key() } else { match dt {
-            DataType.ReadByteProduct(p) => Pointee.Product(p).identity_key(),
+        let dk = if let present((p, place_access)) = store.product_place(dt), let PointerAccess.Read = place_access { Pointee.Product(p).identity_key() } else if let present(p) = store.product_of(dt) { Pointee.Product(p).identity_key() } else if let present(p) = store.read_byte_product_of(dt) { Pointee.Product(p).identity_key() } else { match dt {
             DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Static) => (991usize, 0usize, 0usize),
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => (992usize, 0usize, 0usize),
             _ => (993usize, 0usize, 0usize),
@@ -1792,7 +1790,7 @@ internal fn intern_specialization(read store: mettle_types.TypeStore, take reque
                 let product = dependent_product_instance(declarations, origin, arguments[slot]).or_panic()
                 parameters.push(store.place(Pointee.Product(product), PointerAccess.Mut))
             } else if let GenericType.ReadByteProduct(p) = value {
-                parameters.push(DataType.ReadByteProduct(p))
+                parameters.push(store.read_byte_product(p))
             } else if let GenericType.Bytes = value {
                 parameters.push(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))
             } else if let GenericType.ReadSlice(se) = value {
@@ -1808,7 +1806,7 @@ internal fn intern_specialization(read store: mettle_types.TypeStore, take reque
                 parameters.push(SliceBacking.Parameter(parameters.len()).view(se))
             } else if let GenericType.RefCellParameter(core, slot) = value {
                 let present(rc) = ref_cell_instance(declarations, core, arguments[slot]) else { throw unsupported(Span(0, 0, 0)) }
-                parameters.push(DataType.OptionalCell(rc, PointerAccess.Read))
+                parameters.push(store.optional_cell(rc, PointerAccess.Read))
             } else if let GenericType.FormatMessage(product) = value {
                 format_parameters.push(parameters.len())
                 let slot = parameters.len()

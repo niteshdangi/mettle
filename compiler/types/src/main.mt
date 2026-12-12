@@ -315,13 +315,7 @@ pub copy enum DataType {
     RegionProduct(ProductId, SliceBacking), ExclusiveByteDescriptor(ProductId, SliceBacking),
     Array(ScalarArray),
     MutableBytes(SliceBacking), TrackedSlice(SliceElement, SliceBacking),
-    Callable(usize),
-    Outcome(OutcomeType), Optional(CopyPayload), Text(SliceBacking), ReadByteProduct(ProductId),
-    RawBytePointer(ProductId?),
-    // A `read T?` parameter place (Read) or the writable cell pointer derived from it (Mut).
-    OptionalCell(ProductId, PointerAccess),
-    // A view of an erased (`any I`) value: its data pointer and the method table of an ErasedShape.
-    Erased(usize),
+    Outcome(OutcomeType), Optional(CopyPayload), Text(SliceBacking),
     // A type represented directly in the compilation's TypeStore (strangler migration to TypeId).
     Store(TypeId)
 }
@@ -343,9 +337,9 @@ extend CopyPayload {
             CopyPayload.ReadProduct(_) => panic("read payloads are places: use TypeStore.copy_value_type"),
             CopyPayload.Enumeration(_) => panic("enumerations are store types: use TypeStore.copy_value_type"),
             CopyPayload.ReadEnumeration(_) => panic("read payloads are places: use TypeStore.copy_value_type"),
-            CopyPayload.Callable(id) => DataType.Callable(id),
+            CopyPayload.Callable(_) => panic("callables are store types: use TypeStore.copy_value_type"),
             CopyPayload.Text => DataType.Text(SliceBacking.Anonymous),
-            CopyPayload.Erased(shape) => DataType.Erased(shape),
+            CopyPayload.Erased(_) => panic("erased views are store types: use TypeStore.copy_value_type"),
             CopyPayload.Store(id) => DataType.Store(id)
         }
     }
@@ -355,7 +349,9 @@ extend CopyPayload {
         if let CopyPayload.ReadEnumeration(a) = self { return if let CopyPayload.ReadEnumeration(b) = other { a.is(b) } else { false } }
         if let CopyPayload.Product(a) = self { return if let CopyPayload.Product(b) = other { a.is(b) } else { false } }
         if let CopyPayload.Enumeration(a) = self { return if let CopyPayload.Enumeration(b) = other { a.is(b) } else { false } }
-        if let CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_) | CopyPayload.Product(_) | CopyPayload.Enumeration(_) = other { return false }
+        if let CopyPayload.Callable(a) = self { return if let CopyPayload.Callable(b) = other { a == b } else { false } }
+        if let CopyPayload.Erased(a) = self { return if let CopyPayload.Erased(b) = other { a == b } else { false } }
+        if let CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_) | CopyPayload.Product(_) | CopyPayload.Enumeration(_) | CopyPayload.Callable(_) | CopyPayload.Erased(_) = other { return false }
         self.value_type().is(other.value_type())
     }
     pub fn as_effect(optional: bool = false): EffectPayload {
@@ -374,8 +370,8 @@ extend EffectPayload {
         if let EffectPayload.Value(a) = self, let EffectPayload.Value(b) = other { return a.same_value_type(b) }
         if let EffectPayload.ByteSlicePointer(a) = self { return if let EffectPayload.ByteSlicePointer(b) = other { a as u32 == b as u32 } else { false } }
         if let EffectPayload.ByteSlicePointer(_) = other { return false }
-        if let EffectPayload.Value(CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_)) = self { return false }
-        if let EffectPayload.Value(CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_)) = other { return false }
+        if let EffectPayload.Value(CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_) | CopyPayload.Callable(_) | CopyPayload.Erased(_)) = self { return false }
+        if let EffectPayload.Value(CopyPayload.ReadProduct(_) | CopyPayload.ReadEnumeration(_) | CopyPayload.Callable(_) | CopyPayload.Erased(_)) = other { return false }
         self.value_type().is(other.value_type())
     }
     pub fn value_type(): DataType {
@@ -423,21 +419,12 @@ extend DataType {
     pub fn is(other: DataType): bool {
         match (self, other) {
             (DataType.Array(left), DataType.Array(right)) => left.is(right),
-            (DataType.ReadByteProduct(left), DataType.ReadByteProduct(right)) => left.is(right),
-            (DataType.RawBytePointer(left), DataType.RawBytePointer(right)) => match (left, right) {
-                (none, none) => true,
-                (present(a), present(b)) => a.is(b),
-                _ => false
-            },
             (DataType.RegionProduct(left, a), DataType.RegionProduct(right, b)) => left.is(right) && a.is(b),
             (DataType.ExclusiveByteDescriptor(left, a), DataType.ExclusiveByteDescriptor(right, b)) => left.is(right) && a.is(b),
             (DataType.TrackedSlice(left, a), DataType.TrackedSlice(right, b)) => left.is(right) && a.is(b),
             (DataType.MutableBytes(left), DataType.MutableBytes(right)) => left.is(right),
             (DataType.Text(left), DataType.Text(right)) => left.is(right),
-            (DataType.Callable(left), DataType.Callable(right)) => left == right,
-            (DataType.Erased(left), DataType.Erased(right)) => left == right,
             (DataType.Store(left), DataType.Store(right)) => left.same(right),
-            (DataType.OptionalCell(left, a), DataType.OptionalCell(right, b)) => left.is(right) && a as u32 == b as u32,
             (DataType.Outcome(left), DataType.Outcome(right)) => left.is(right),
             (DataType.Optional(left), DataType.Optional(right)) => left.same_value_type(right),
             _ => false
@@ -546,10 +533,7 @@ extend DataType {
             return if scalar.is(Scalar.Never) { none } else { present(CopyPayload.Scalar(scalar)) }
         }
         match self {
-            DataType.ReadByteProduct(id) => present(CopyPayload.Product(id)),
-            DataType.Callable(id) => present(CopyPayload.Callable(id)),
             DataType.Text(_) => present(CopyPayload.Text),
-            DataType.Erased(shape) => present(CopyPayload.Erased(shape)),
             DataType.Store(id) => present(CopyPayload.Store(id)),
             _ => none
         }

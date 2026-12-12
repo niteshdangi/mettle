@@ -5,8 +5,8 @@ import alloc.hash_map.Map
 import alloc.vec.List
 import super.{ CopyPayload, DataType, EffectPayload, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceElement, ThinPointer }
 pub import super.{ id_scalar, scalar_id }
-import super.store.records.{ AggregateKind, BUILTIN_TYPE_COUNT, ParameterMode, TypeId }
-import super.store.store.{ EntryKind, TypeStore, entry_ordinal }
+import super.store.records.{ AggregateKind, BUILTIN_TYPE_COUNT, CallableType, ParameterMode, TypeField, TypeId }
+import super.store.store.{ Entry, EntryKind, TypeStore, entry_ordinal }
 
 pub fn access_mode(access: PointerAccess): ParameterMode {
     match access { PointerAccess.Read => ParameterMode.Read, PointerAccess.Mut => ParameterMode.Mut }
@@ -31,12 +31,27 @@ pub type NativeNominals {
     pub read_atomic_of: Map<u32, Scalar>
     pub byte_slice_read: TypeId
     pub byte_slice_mut: TypeId
+    pub callables: Map<usize, TypeId>
+    pub callable_of: Map<u32, usize>
+    pub erasures: Map<usize, TypeId>
+    pub erased_of: Map<u32, usize>
+    pub read_byte_products: Map<(usize, usize), TypeId>
+    pub read_byte_product_of: Map<u32, ProductId>
+    pub optional_cells: Map<(usize, usize, u8), TypeId>
+    pub optional_cell_of: Map<u32, (ProductId, PointerAccess)>
+    pub raw_byte_none: TypeId
+    pub raw_byte_products: Map<(usize, usize), TypeId>
+    pub raw_byte_product_of: Map<u32, ProductId>
 }
 
 extend NativeNominals {
     pub static fn new(): NativeNominals {
         NativeNominals(Map<(usize, usize), TypeId>(), Map<(usize, usize), TypeId>(), Map<u32, ProductId>(), Map<u32, EnumId>(),
-            TypeId.unknown(), Map<usize, TypeId>(), Map<u32, Scalar>(), TypeId.unknown(), TypeId.unknown())
+            TypeId.unknown(), Map<usize, TypeId>(), Map<u32, Scalar>(), TypeId.unknown(), TypeId.unknown(),
+            Map<usize, TypeId>(), Map<u32, usize>(), Map<usize, TypeId>(), Map<u32, usize>(),
+            Map<(usize, usize), TypeId>(), Map<u32, ProductId>(),
+            Map<(usize, usize, u8), TypeId>(), Map<u32, (ProductId, PointerAccess)>(),
+            TypeId.unknown(), Map<(usize, usize), TypeId>(), Map<u32, ProductId>())
     }
 }
 
@@ -185,8 +200,33 @@ extend TypeStore {
         self.find_view_entry(EntryKind.View, payload, access_mode(access))
     }
 
+    pub mut fn register_native_callable(id: usize): TypeId {
+        if let present(found) = self.native.callables.get(id) { return *found }
+        let result = self.next_type_id()
+        self.entries.push(Entry(EntryKind.Callable, self.callables.len()))
+        self.callables.push(CallableType.new())
+        let key = result.index
+        { let k = id; let v = result; let _ = self.native.callables.insert(k, v) }
+        { let k = key; let v = id; let _ = self.native.callable_of.insert(k, v) }
+        result
+    }
+
+    pub mut fn register_native_erased(shape: usize): TypeId {
+        if let present(found) = self.native.erasures.get(shape) { return *found }
+        let ptr_u8 = self.pointer_type(TypeId.u8(), ParameterMode.Read)
+        let result = self.declare_product(b"<erased>".to_vec(), true)
+        var fields = List<TypeField>()
+        { let p = ptr_u8; fields.push(TypeField.named(b"data", p)) }
+        { let p = ptr_u8; fields.push(TypeField.named(b"table", p)) }
+        self.define_product(result, take fields)
+        let key = result.index
+        { let k = shape; let v = result; let _ = self.native.erasures.insert(k, v) }
+        { let k = key; let v = shape; let _ = self.native.erased_of.insert(k, v) }
+        result
+    }
+
     pub fn place_parts(ty: TypeId): (Pointee, PointerAccess)? {
-        if self.native.read_atomic_of.contains_key(ty.index) { return none }
+        if self.native.read_atomic_of.contains_key(ty.index) || self.native.optional_cell_of.contains_key(ty.index) { return none }
         let present((payload, mode)) = self.view_parts(ty) else { return none }
         let present(access) = mode_access(mode) else { return none }
         present((self.pointee_form(payload), access))
@@ -238,6 +278,15 @@ extend TypeStore {
             self.native.byte_slice_read = self.pointer_type(byte_slice, ParameterMode.Read)
             self.native.byte_slice_mut = self.pointer_type(byte_slice, ParameterMode.Mut)
         }
+        let ptr_u8 = self.pointer_type(TypeId.u8(), ParameterMode.Read)
+        if self.native.raw_byte_none.is_unknown() {
+            let raw = self.declare_product(b"<raw_bytes>".to_vec(), true)
+            var fields = List<TypeField>()
+            { let copied0 = ptr_u8; fields.push(TypeField.named(b"data", copied0)) }
+            fields.push(TypeField.named(b"len", TypeId.usize()))
+            self.define_product(raw, take fields)
+            self.native.raw_byte_none = raw
+        }
         var payloads = List<TypeId>()
         for index in 1u32..19u32 { payloads.push(TypeId(index)) }
         let stored = self.entries.len()
@@ -245,7 +294,43 @@ extend TypeStore {
             let ty = self.type_at(index)
             if self.native_product(ty).is_present() || self.native_enumeration(ty).is_present() || self.is_array(ty) ||
                 self.is_optional(ty) || self.is_product(ty) || self.is_pointer(ty) || self.is_slice(ty) || self.is_erased(ty) {
-                payloads.push(ty)
+                { let copied0 = ty; payloads.push(copied0) }
+            }
+            if let present(id) = self.native_product(ty) {
+                let pkey = (id.module_index, id.index)
+                if !self.native.read_byte_products.contains_key(pkey) {
+                    let rb = self.declare_product(b"<read_bytes>".to_vec(), true)
+                    var rfields = List<TypeField>()
+                    { let copied0 = ptr_u8; rfields.push(TypeField.named(b"data", copied0)) }
+                    rfields.push(TypeField.named(b"len", TypeId.usize()))
+                    self.define_product(rb, take rfields)
+                    let rkey = rb.index
+                    { let k = pkey; let v = rb; let _ = self.native.read_byte_products.insert(k, v) }
+                    { let k = rkey; let v = id; let _ = self.native.read_byte_product_of.insert(k, v) }
+                }
+                if !self.native.raw_byte_products.contains_key(pkey) {
+                    let raw = self.declare_product(b"<raw_bytes>".to_vec(), true)
+                    var bfields = List<TypeField>()
+                    { let copied0 = ptr_u8; bfields.push(TypeField.named(b"data", copied0)) }
+                    bfields.push(TypeField.named(b"len", TypeId.usize()))
+                    self.define_product(raw, take bfields)
+                    let bkey = raw.index
+                    { let k = pkey; let v = raw; let _ = self.native.raw_byte_products.insert(k, v) }
+                    { let k = bkey; let v = id; let _ = self.native.raw_byte_product_of.insert(k, v) }
+                }
+                if !self.native.optional_cells.contains_key((id.module_index, id.index, 0u8)) {
+                    var comps = List<TypeId>()
+                    { let copied0 = ty; comps.push(copied0) }
+                    let opt = self.structural(AggregateKind.Optional, take comps)
+                    let rview = self.view_type(opt, ParameterMode.Read)
+                    let mview = self.view_type(opt, ParameterMode.Mut)
+                    let rkey = rview.index
+                    let mkey = mview.index
+                    { let k = (id.module_index, id.index, 0u8); let v = rview; let _ = self.native.optional_cells.insert(k, v) }
+                    { let k = (id.module_index, id.index, 1u8); let v = mview; let _ = self.native.optional_cells.insert(k, v) }
+                    { let k = rkey; let v = (id, PointerAccess.Read); let _ = self.native.optional_cell_of.insert(k, v) }
+                    { let k = mkey; let v = (id, PointerAccess.Mut); let _ = self.native.optional_cell_of.insert(k, v) }
+                }
             }
         }
         for payload in payloads.as_slice() {
@@ -409,6 +494,63 @@ extend TypeStore {
         none
     }
 
+    pub fn callable_data(id: usize): DataType {
+        let present(found) = self.native.callables.get(id) else { panic("callable type was not registered") }
+        DataType.Store(*found)
+    }
+
+    pub fn callable_of(value: DataType): usize? {
+        if let DataType.Store(ty) = value, let present(found) = self.native.callable_of.get(ty.index) { present(*found) } else { none }
+    }
+
+    pub fn erased_data(shape: usize): DataType {
+        let present(found) = self.native.erasures.get(shape) else { panic("erased shape was not registered") }
+        DataType.Store(*found)
+    }
+
+    pub fn erased_of(value: DataType): usize? {
+        if let DataType.Store(ty) = value, let present(found) = self.native.erased_of.get(ty.index) { present(*found) } else { none }
+    }
+
+    pub fn read_byte_product(id: ProductId): DataType {
+        let present(found) = self.native.read_byte_products.get((id.module_index, id.index)) else { panic("read byte product was not interned") }
+        DataType.Store(*found)
+    }
+
+    pub fn read_byte_product_of(value: DataType): ProductId? {
+        if let DataType.Store(ty) = value, let present(found) = self.native.read_byte_product_of.get(ty.index) { present(*found) } else { none }
+    }
+
+    pub fn optional_cell(id: ProductId, access: PointerAccess): DataType {
+        let tag = if let PointerAccess.Mut = access { 1u8 } else { 0u8 }
+        let present(found) = self.native.optional_cells.get((id.module_index, id.index, tag)) else { panic("optional cell was not interned") }
+        DataType.Store(*found)
+    }
+
+    pub fn optional_cell_of(value: DataType): (ProductId, PointerAccess)? {
+        if let DataType.Store(ty) = value, let present(found) = self.native.optional_cell_of.get(ty.index) { present(*found) } else { none }
+    }
+
+    pub fn raw_byte_pointer(id: ProductId?): DataType {
+        if let present(product) = id {
+            let present(found) = self.native.raw_byte_products.get((product.module_index, product.index)) else { panic("raw byte product was not interned") }
+            DataType.Store(*found)
+        } else {
+            if self.native.raw_byte_none.is_unknown() { panic("raw byte pointer was not interned") }
+            DataType.Store(self.native.raw_byte_none)
+        }
+    }
+
+    pub fn is_raw_byte_pointer(value: DataType): bool {
+        let DataType.Store(ty) = value else { return false }
+        (!self.native.raw_byte_none.is_unknown() && ty.same(self.native.raw_byte_none)) ||
+            self.native.raw_byte_product_of.contains_key(ty.index)
+    }
+
+    pub fn raw_byte_pointer_product(value: DataType): ProductId? {
+        if let DataType.Store(ty) = value, let present(found) = self.native.raw_byte_product_of.get(ty.index) { present(*found) } else { none }
+    }
+
     // A product by value or through any place.
     pub fn product_or_place(value: DataType): ProductId? {
         if let present(id) = self.product_of(value) { return present(id) }
@@ -445,6 +587,8 @@ extend TypeStore {
             CopyPayload.ReadProduct(id) => self.place(Pointee.Product(id), PointerAccess.Read),
             CopyPayload.Enumeration(id) => self.enumeration_data(id),
             CopyPayload.ReadEnumeration(id) => self.place(Pointee.Enumeration(id), PointerAccess.Read),
+            CopyPayload.Callable(id) => self.callable_data(id),
+            CopyPayload.Erased(shape) => self.erased_data(shape),
             _ => payload.value_type()
         }
     }
@@ -462,8 +606,12 @@ extend TypeStore {
         if let present((id, access)) = self.enumeration_place(value), let PointerAccess.Read = access { return present(CopyPayload.ReadEnumeration(id)) }
         if let present(id) = self.product_of(value) { return present(CopyPayload.Product(id)) }
         if let present(id) = self.enumeration_of(value) { return present(CopyPayload.Enumeration(id)) }
+        if let present(id) = self.read_byte_product_of(value) { return present(CopyPayload.Product(id)) }
+        if let present(id) = self.callable_of(value) { return present(CopyPayload.Callable(id)) }
+        if let present(shape) = self.erased_of(value) { return present(CopyPayload.Erased(shape)) }
         if self.is_place(value) || self.is_thin_pointer(value) || self.is_ordering(value) ||
-            self.read_atomic_of(value).is_present() || self.byte_slice_pointer_of(value).is_present() { return none }
+            self.read_atomic_of(value).is_present() || self.byte_slice_pointer_of(value).is_present() ||
+            self.optional_cell_of(value).is_present() || self.is_raw_byte_pointer(value) { return none }
         value.copy_payload()
     }
 
@@ -527,12 +675,12 @@ extend TypeStore {
     }
 
     pub fn is_receiver_borrow(value: DataType): bool {
-        if let DataType.ReadByteProduct(_) = value { return true }
+        if self.read_byte_product_of(value).is_present() { return true }
         self.read_product_place(value).is_present()
     }
 
     pub fn borrowed_field(value: DataType): DataType {
-        if let DataType.Optional(CopyPayload.Product(id)) = value { return DataType.OptionalCell(id, PointerAccess.Mut) }
+        if let DataType.Optional(CopyPayload.Product(id)) = value { return self.optional_cell(id, PointerAccess.Mut) }
         if let present(place) = self.as_read_place(value) { place } else { value }
     }
 

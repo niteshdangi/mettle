@@ -493,10 +493,9 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
             }
             continue
         }
-        let (required, scalar) = if let present((id, place_access)) = context.types.store.product_place(inputs[position]), let PointerAccess.Read = place_access { (GenericType.ReadProduct(id), none) } else if let present(scalar) = inputs[position].scalar() { (GenericType.Scalar(scalar), present(scalar)) } else { match inputs[position] {
+        let (required, scalar) = if let present((id, place_access)) = context.types.store.product_place(inputs[position]), let PointerAccess.Read = place_access { (GenericType.ReadProduct(id), none) } else if let present(scalar) = inputs[position].scalar() { (GenericType.Scalar(scalar), present(scalar)) } else if let present(id) = context.types.store.read_byte_product_of(inputs[position]) { (GenericType.ReadByteProduct(id), none) } else { match inputs[position] {
             DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => (GenericType.Bytes, none),
             DataType.Text(SliceBacking.Anonymous) => (GenericType.StaticText, none),
-            DataType.ReadByteProduct(id) => (GenericType.ReadByteProduct(id), none),
             _ => { throw unsupported(span) },
         } }
         let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, false, scalar)

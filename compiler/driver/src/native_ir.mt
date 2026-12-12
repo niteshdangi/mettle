@@ -183,6 +183,21 @@ fn append_data_type(mut out: String, read types: mettle_types.TypeStore, ty: Dat
                 out.push_str("ptr<")
                 append_access(mut out, access)
                 out.push_str(" [u8]>")
+            } else if let present(id) = types.callable_of(ty) {
+                append_format(mut out, f"callable#{id}")
+            } else if let present(shape) = types.erased_of(ty) {
+                append_format(mut out, f"erased#{shape}")
+            } else if let present(id) = types.read_byte_product_of(ty) {
+                out.push_str("read bytes ")
+                append_product_id(mut out, id)
+            } else if types.is_raw_byte_pointer(ty) {
+                if let present(id) = types.raw_byte_pointer_product(ty) {
+                    out.push_str("raw-bytes ")
+                    append_product_id(mut out, id)
+                } else { out.push_str("raw-bytes") }
+            } else if let present((id, access)) = types.optional_cell_of(ty) {
+                if let PointerAccess.Read = access { out.push_str("read cell ") } else { out.push_str("cell ") }
+                append_product_id(mut out, id)
             } else if let present(id) = types.product_of(ty) { append_product_id(mut out, id) } else if let present(id) = types.enumeration_of(ty) { append_enum_id(mut out, id) } else { match ty {
         DataType.RegionProduct(id, backing) => {
             append_product_id(mut out, id)
@@ -217,8 +232,6 @@ fn append_data_type(mut out: String, read types: mettle_types.TypeStore, ty: Dat
             out.push_str("] from ")
             append_backing(mut out, backing)
         },
-        DataType.Callable(id) => append_format(mut out, f"callable#{id}"),
-        DataType.Erased(shape) => append_format(mut out, f"erased#{shape}"),
         DataType.Store(id) => {
             let index = id.index
             append_format(mut out, f"store#{index}")
@@ -232,23 +245,6 @@ fn append_data_type(mut out: String, read types: mettle_types.TypeStore, ty: Dat
         DataType.Text(SliceBacking.Anonymous) => out.push_str("read Text"),
         DataType.Text(SliceBacking.Parameter(index)) => append_format(mut out, f"Text from param#{index}"),
         DataType.Text(SliceBacking.Temporary(site)) => append_format(mut out, f"Text from temp#{site}"),
-        DataType.ReadByteProduct(id) => {
-            out.push_str("read bytes ")
-            append_product_id(mut out, id)
-        },
-        DataType.RawBytePointer(present(id)) => {
-            out.push_str("raw-bytes ")
-            append_product_id(mut out, id)
-        },
-        DataType.RawBytePointer(none) => out.push_str("raw-bytes"),
-        DataType.OptionalCell(id, PointerAccess.Read) => {
-            out.push_str("read cell ")
-            append_product_id(mut out, id)
-        },
-        DataType.OptionalCell(id, PointerAccess.Mut) => {
-            out.push_str("cell ")
-            append_product_id(mut out, id)
-        },
     } }
 }
 

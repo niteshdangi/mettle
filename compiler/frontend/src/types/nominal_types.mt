@@ -763,7 +763,7 @@ internal fn check_template_field(read sources: List<SourceModule>, read declarat
 }
 
 internal fn read_product_type(read store: mettle_types.TypeStore, id: ProductId, read state: ProductState): DataType {
-    if has_byte_tail(state) { DataType.ReadByteProduct(id) } else { store.place(Pointee.Product(id), PointerAccess.Read) }
+    if has_byte_tail(state) { store.read_byte_product(id) } else { store.place(Pointee.Product(id), PointerAccess.Read) }
 }
 
 internal fn canonical_format_message(read sources: List<SourceModule>, read declarations: List<Declarations>,
@@ -843,13 +843,13 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         return store.ordering_data()
     }
     if let present(shape) = erased_view(declarations, source.syntax, module_index, annotation) {
-        return DataType.Erased(shape)
+        return store.erased_data(shape)
     }
     // `some I` results hide a concrete type inferred from the body (main.mt infer_results).
     if result && annotation.kind.is(NodeKind.TypeOpaque) { return DataType.from_scalar(Scalar.Unit) }
     if annotation.kind.is(NodeKind.TypeCallable) {
         if permits_aggregate, let present(id) = declarations[module_index].callable_types.get(annotation.span.begin) {
-            return DataType.Callable(*id)
+            return store.callable_data(*id)
         }
         return store.thin_pointer(mettle_types.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
     }
@@ -859,10 +859,8 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         if syntax.kind.is(NodeKind.TypeSources) || syntax.kind.is(NodeKind.TypeBorrow) {
             let inner = try signature_type(store, sources, declarations, layouts, mounts, libraries, module_index, syntax, true, false, true, true)
             return if let present((id, _)) = store.product_place(inner) { DataType.Optional(mettle_types.CopyPayload.ReadProduct(id)) } else if let present((id, place_access)) = store.enumeration_place(inner), let PointerAccess.Read = place_access { if declarations[id.module_index].enumerations[id.index].copyable { DataType.Optional(mettle_types.CopyPayload.Enumeration(id)) }
-                    else { DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(id)) } } else if let present(s) = inner.scalar() { DataType.Optional(mettle_types.CopyPayload.Scalar(s)) } else if let present(id) = store.product_of(inner) { DataType.Optional(mettle_types.CopyPayload.Product(id)) } else if let present(id) = store.enumeration_of(inner) { DataType.Optional(mettle_types.CopyPayload.Enumeration(id)) } else { match inner {
-                DataType.ReadByteProduct(id) => DataType.Optional(mettle_types.CopyPayload.Product(id)),
+                    else { DataType.Optional(mettle_types.CopyPayload.ReadEnumeration(id)) } } else if let present(s) = inner.scalar() { DataType.Optional(mettle_types.CopyPayload.Scalar(s)) } else if let present(id) = store.product_of(inner) { DataType.Optional(mettle_types.CopyPayload.Product(id)) } else if let present(id) = store.enumeration_of(inner) { DataType.Optional(mettle_types.CopyPayload.Enumeration(id)) } else if let present(id) = store.read_byte_product_of(inner) { DataType.Optional(mettle_types.CopyPayload.Product(id)) } else if let present(shape) = store.erased_of(inner) { DataType.Optional(mettle_types.CopyPayload.Erased(shape)) } else { match inner {
                 DataType.Text(_) => DataType.Optional(mettle_types.CopyPayload.Text),
-                DataType.Erased(shape) => DataType.Optional(mettle_types.CopyPayload.Erased(shape)),
                 _ => store.byte_slice_pointer(PointerAccess.Read),
             } }
         }
@@ -938,7 +936,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
                 return if is_mut { store.byte_slice_pointer(PointerAccess.Mut) } else { DataType.Text(SliceBacking.Anonymous) }
             }
             if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, mounts, libraries, module_index, none, inner) {
-                if has_byte_tail(layouts[id.module_index][id.index]) { return DataType.ReadByteProduct(id) }
+                if has_byte_tail(layouts[id.module_index][id.index]) { return store.read_byte_product(id) }
                 return if is_mut { store.place(Pointee.Product(id), PointerAccess.Mut) } else { store.place(Pointee.Product(id), PointerAccess.Read) }
             }
             if let success(Pointee.Scalar(s)) = capture product_pointee(sources, declarations, mounts, libraries, module_index, none, inner) {
@@ -989,7 +987,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
             return if is_mut { store.byte_slice_pointer(PointerAccess.Mut) } else { DataType.Text(SliceBacking.Anonymous) }
         }
         if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, mounts, libraries, module_index, none, inner) {
-            if has_byte_tail(layouts[id.module_index][id.index]) { return DataType.ReadByteProduct(id) }
+            if has_byte_tail(layouts[id.module_index][id.index]) { return store.read_byte_product(id) }
             return if is_mut { store.place(Pointee.Product(id), PointerAccess.Mut) } else { store.place(Pointee.Product(id), PointerAccess.Read) }
         }
         return store.byte_slice_pointer(if is_mut { PointerAccess.Mut } else { PointerAccess.Read })
@@ -1001,7 +999,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         if pointee.kind.is(NodeKind.TypeSlice) { return store.byte_slice_pointer(access) }
         if pointee.kind.is(NodeKind.TypeErased) {
             if let present(shape) = erased_view(declarations, parsed, module_index, pointee) {
-                return DataType.Erased(shape)
+                return store.erased_data(shape)
             }
             return store.byte_slice_pointer(access)
         }
@@ -1058,7 +1056,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         return match pointee {
             Pointee.Scalar(s) => if let PointerAccess.Mut = access { store.place(Pointee.Scalar(s), PointerAccess.Mut) } else { store.place(Pointee.Scalar(s), PointerAccess.Read) },
             Pointee.Product(p) => {
-                if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) }
+                if has_byte_tail(layouts[p.module_index][p.index]) { store.read_byte_product(p) }
                 else if let PointerAccess.Mut = access { store.place(Pointee.Product(p), PointerAccess.Mut) }
                 else { store.place(Pointee.Product(p), PointerAccess.Read) }
             },
@@ -1077,7 +1075,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         return match target {
             Pointee.Scalar(s) => if let PointerAccess.Mut = access { store.place(Pointee.Scalar(s), PointerAccess.Mut) } else { store.place(Pointee.Scalar(s), PointerAccess.Read) },
             Pointee.Product(p) => {
-                if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) }
+                if has_byte_tail(layouts[p.module_index][p.index]) { store.read_byte_product(p) }
                 else if let PointerAccess.Mut = access { store.place(Pointee.Product(p), PointerAccess.Mut) }
                 else { store.place(Pointee.Product(p), PointerAccess.Read) }
             },
@@ -1090,7 +1088,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         Pointee.Scalar(scalar) => DataType.from_scalar(scalar),
         Pointee.Product(id) => {
             if has_byte_tail(layouts[id.module_index][id.index]) {
-                if implicit_read { return DataType.ReadByteProduct(id) }
+                if implicit_read { return store.read_byte_product(id) }
                 throw CheckError(CheckPhase.Type, annotation.span, "unsized product requires a readonly view")
             }
             if !permits_aggregate || (!layouts[id.module_index][id.index].value_eligible &&

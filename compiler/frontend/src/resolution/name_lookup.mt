@@ -301,10 +301,7 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
                 } else if owner.interface_defaults.contains_key(context.owner.index) {
                     let fn_params = read owner.functions[context.owner.index].parameters
                     if !fn_params.is_empty() {
-                        self_ti = if let present((p, _)) = context.types.store.product_place(fn_params[0usize]) { present(TypeIdentity.Named(Pointee.Product(p))) } else if let present(p) = context.types.store.product_of(fn_params[0usize]) { present(TypeIdentity.Named(Pointee.Product(p))) } else { match fn_params[0usize] {
-                            DataType.ReadByteProduct(p) => present(TypeIdentity.Named(Pointee.Product(p))),
-                            _ => none,
-                        } }
+                        self_ti = if let present((p, _)) = context.types.store.product_place(fn_params[0usize]) { present(TypeIdentity.Named(Pointee.Product(p))) } else if let present(p) = context.types.store.product_of(fn_params[0usize]) { present(TypeIdentity.Named(Pointee.Product(p))) } else if let present(p) = context.types.store.read_byte_product_of(fn_params[0usize]) { present(TypeIdentity.Named(Pointee.Product(p))) } else { none }
                     }
                 }
                 if let present(st) = self_ti {

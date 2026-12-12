@@ -380,13 +380,13 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         child(parsed, node(parsed, argument), 1u32)
     } else { argument }
     let span = node(parsed, argument).span
-    if let DataType.Erased(shape) = parameter {
+    if let present(shape) = context.types.store.erased_of(parameter) {
         return try erased_argument(context, mut body, argument, reachable, shape)
     }
     if let DataType.Store(tid) = parameter, let present(shape) = store_erased_shape(context, tid) {
         return try erased_argument(context, mut body, argument, reachable, shape)
     }
-    if let DataType.OptionalCell(expected, PointerAccess.Read) = parameter {
+    if let present((expected, cell_access)) = context.types.store.optional_cell_of(parameter), let PointerAccess.Read = cell_access {
         let (source, payload) = try optional_cell_argument(context, body, argument)
         if !payload.is(expected) { throw CheckError(CheckPhase.Type, span, "cell payload does not match the parameter type") }
         body.record(argument, Fact(none, present(Binding.OptionalCellArgument(source, payload)), none))
@@ -547,7 +547,7 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
     let actual_ptr_read = if let present(ValueType.Store(atid)) = actual,
         let present(pointer) = context.types.store.thin_pointer_parts(atid),
         let Pointee.Product(found) = pointer.pointee {
-        if let DataType.ReadByteProduct(expected) = parameter {
+        if let present(expected) = context.types.store.read_byte_product_of(parameter) {
             found.module_index == expected.module_index && found.index == expected.index
         } else if let present(expected) = param_product {
             found.module_index == expected.module_index && found.index == expected.index
@@ -571,7 +571,17 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         }
     } else { false }
     let read_byte_slice_match = (if let present(PointerAccess.Read) = byte_slice_access { true } else { false }) && actual.is_present()
-    let matching_read = pointer_read || actual_ptr_read || product_value_match || mut_byte_slice_match || read_byte_slice_match || match (actual, parameter, product_place, read_product_place) {
+    let read_byte_product_match = if let present(expected) = context.types.store.read_byte_product_of(parameter),
+        let present(ValueType.Product(found) | ValueType.ReadProduct(found)) = actual {
+        found.module_index == expected.module_index && found.index == expected.index || {
+            let fname = context.declarations[found.module_index].products[found.index].name.as_slice()
+            let ename = context.declarations[expected.module_index].products[expected.index].name.as_slice()
+            (fname == b"PathBuf" && (ename == b"Path" || ename == b"OsStr")) ||
+            (fname == b"OsString" && (ename == b"OsStr" || ename == b"Path")) ||
+            (fname == b"String" && (ename == b"Path" || ename == b"OsStr"))
+        }
+    } else { false }
+    let matching_read = pointer_read || actual_ptr_read || product_value_match || mut_byte_slice_match || read_byte_slice_match || read_byte_product_match || match (actual, parameter, product_place, read_product_place) {
         (present(ValueType.MutReceiverResult(found)), _, present(expected), _) =>
             found.module_index == expected.module_index && found.index == expected.index,
         (present(ValueType.RegionProduct(found, _)), _, present(expected), _) =>
@@ -580,14 +590,6 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
             found.module_index == expected.module_index && found.index == expected.index,
         (present(ValueType.ReadByteProduct(found)), _, _, present(expected)) =>
             found.module_index == expected.module_index && found.index == expected.index,
-        (present(ValueType.Product(found) | ValueType.ReadProduct(found)), DataType.ReadByteProduct(expected), _, _) =>
-            found.module_index == expected.module_index && found.index == expected.index || {
-                let fname = context.declarations[found.module_index].products[found.index].name.as_slice()
-                let ename = context.declarations[expected.module_index].products[expected.index].name.as_slice()
-                (fname == b"PathBuf" && (ename == b"Path" || ename == b"OsStr")) ||
-                (fname == b"OsString" && (ename == b"OsStr" || ename == b"Path")) ||
-                (fname == b"String" && (ename == b"Path" || ename == b"OsStr"))
-            },
         (present(ValueType.Array(a)), DataType.MutableBytes(_), _, _) => a.element.is(Scalar.U8),
         (present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)), DataType.MutableBytes(_), _, _) => true,
         (present(ValueType.TrackedSlice(a, _)), DataType.TrackedSlice(b, _), _, _) => a.is(b),

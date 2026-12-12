@@ -168,13 +168,17 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                     FieldType.Enumeration(target)
                 } else if let present(access) = store.byte_slice_pointer_of(field) {
                     FieldType.ByteSlicePointer(access)
+                } else if let present(id) = store.callable_of(field) {
+                    FieldType.Callable(id)
+                } else if store.erased_of(field).is_present() || store.read_byte_product_of(field).is_present() ||
+                    store.optional_cell_of(field).is_present() || store.is_raw_byte_pointer(field) {
+                    throw unsupported(span)
                 } else { match field {
                     DataType.Optional(payload) => FieldType.Optional(payload),
                     DataType.Array(array) => FieldType.Array(array),
                     DataType.Outcome(outcome) => FieldType.Outcome(outcome),
                     DataType.Text(SliceBacking.Static) => FieldType.Text(SliceBacking.Static),
                     DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static),
-                    DataType.Callable(id) => FieldType.Callable(id),
                     DataType.Store(id) => {
                         if item.copyable && !store.is_copy(id) {
                             throw CheckError(CheckPhase.Type, span, "Copy enum payload is not Copy")
@@ -229,7 +233,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 let present(_) = layout.append(ObjectLayout(if fat { 16u64 } else { 8u64 }, 8u64)) else {
                     throw CheckError(CheckPhase.Type, annotation.span, "enum size exceeds target address space")
                 }
-                types.push(if fat { DataType.ReadByteProduct(product) } else { store.place(Pointee.Product(product), PointerAccess.Read) })
+                types.push(if fat { store.read_byte_product(product) } else { store.place(Pointee.Product(product), PointerAccess.Read) })
                 continue
             }
             let ty = try product_field_type(store, sources, declarations, package_mounts, libraries, id.module_index, none, annotation, !item.copyable)
@@ -264,10 +268,10 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 FieldType.Text(SliceBacking.Anonymous) => DataType.Text(SliceBacking.Anonymous),
                 FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) => DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static),
                 FieldType.ByteSlicePointer(access) => store.byte_slice_pointer(access),
-                FieldType.ErasedPointer(_, shape) => DataType.Erased(shape),
+                FieldType.ErasedPointer(_, shape) => store.erased_data(shape),
                 FieldType.Array(array) => DataType.Array(array),
                 FieldType.Outcome(outcome) => DataType.Outcome(outcome),
-                FieldType.Callable(callable_id) => DataType.Callable(callable_id),
+                FieldType.Callable(callable_id) => store.callable_data(callable_id),
                 FieldType.Store(id) => {
                     if item.copyable && !store.is_copy(id) {
                         throw CheckError(CheckPhase.Type, annotation.span, "Copy enum payload is not Copy")

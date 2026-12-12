@@ -164,7 +164,8 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
             }
             let expected = context.declared_result()
             let cell_source = if let present(source) = signature.result_source,
-                let DataType.OptionalCell(_, PointerAccess.Read) = signature.parameters[source] { present(source) } else { none }
+                let present((_, cell_access)) = context.types.store.optional_cell_of(signature.parameters[source]),
+                let PointerAccess.Read = cell_access { present(source) } else { none }
             let outer_match = body.cell_return_match
             let actual = if item.children.begin == item.children.end {
                 present(ValueType.Concrete(Scalar.Unit))
@@ -185,8 +186,10 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                             if let present(source) = cell_source {
                                 try require_cell_result_source(parsed, body, child(parsed, item, 0u32), source)
                             }
+                        } else if context.types.store.read_byte_product_of(expected).is_present() {
+                            try require_byte_result_source(context, body, child(parsed, item, 0u32), signature.result_source)
                         } else { match expected {
-                        DataType.ReadByteProduct(_) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => try require_byte_result_source(context, body, child(parsed, item, 0u32), signature.result_source),
+                        DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => try require_byte_result_source(context, body, child(parsed, item, 0u32), signature.result_source),
                         _ => {},
                     } }
                 }

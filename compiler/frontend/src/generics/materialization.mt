@@ -650,7 +650,7 @@ fn identity_to_data(read store: mettle_types.TypeStore, identity: TypeIdentity, 
             else { DataType.from_scalar(s) }
         },
         TypeIdentity.Named(Pointee.Product(p)) => {
-            if has_byte_tail(layouts[p.module_index][p.index]) { DataType.ReadByteProduct(p) }
+            if has_byte_tail(layouts[p.module_index][p.index]) { store.read_byte_product(p) }
             else if read access == b"read" { store.place(Pointee.Product(p), PointerAccess.Read) }
             else if read access == b"mut" { store.place(Pointee.Product(p), PointerAccess.Mut) }
             else { store.product_data(p) }
@@ -661,7 +661,7 @@ fn identity_to_data(read store: mettle_types.TypeStore, identity: TypeIdentity, 
         TypeIdentity.Named(other) => store.pointee_value_type(other),
         TypeIdentity.Optional(p) => DataType.Optional(try copy_payload_from_pointee(p, span)),
         TypeIdentity.Text => if read access == b"mut" { store.byte_slice_pointer(PointerAccess.Mut) } else { DataType.Text(SliceBacking.Anonymous) },
-        TypeIdentity.ErasedView(shape) => DataType.Erased(shape),
+        TypeIdentity.ErasedView(shape) => store.erased_data(shape),
         TypeIdentity.Store(id) => DataType.Store(id),
         TypeIdentity.Slice(pt) => {
             if read access != b"mut", let present(se) = SliceElement.from_pointee(pt) {
@@ -750,9 +750,8 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
         if pt.kind.is(NodeKind.TypeSlice) { return registry.store.byte_slice_pointer(acc) }
         let res = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
             mut applications, owner, product, substitutions, pt, b"", false)
-        return if let present(_) = registry.store.pointer_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.Usize))) } else if let present(s) = res.scalar() { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(s))) } else if let present(p) = registry.store.product_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Product(p))) } else if let present(e) = registry.store.enumeration_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Enumeration(e))) } else { match res {
+        return if let present(_) = registry.store.pointer_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.Usize))) } else if let present(s) = res.scalar() { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(s))) } else if let present(p) = registry.store.product_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Product(p))) } else if let present(e) = registry.store.enumeration_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Enumeration(e))) } else if let present(shape) = registry.store.erased_of(res) { registry.store.erased_data(shape) } else { match res {
             DataType.Optional(payload) => registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.from_optional(payload))),
-            DataType.Erased(shape) => DataType.Erased(shape),
             DataType.Store(tid) => registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Store(tid))),
             _ => {
                 if let present(tid) = declarations[owner].typed_annotations.get(pt.span.begin) {
@@ -984,7 +983,7 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
         let recv = match mr.access {
             interfaces.Receiver.Mut => registry.store.place(Pointee.Product(product), PointerAccess.Mut),
             interfaces.Receiver.Take => registry.store.product_data(product),
-            _ => if has_byte_tail(layouts[product.module_index][product.index]) { DataType.ReadByteProduct(product) }
+            _ => if has_byte_tail(layouts[product.module_index][product.index]) { registry.store.read_byte_product(product) }
                 else { registry.store.place(Pointee.Product(product), PointerAccess.Read) }
         }
         params.push(recv)
@@ -1010,7 +1009,7 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
                     }
                 }
                 if let present(index) = contract {
-                    params.push(DataType.Callable(index))
+                    params.push(registry.store.callable_data(index))
                     continue
                 }
             }

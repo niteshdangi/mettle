@@ -743,7 +743,7 @@ fn callable_signature(read store: mettle_types.TypeStore, read sources: List<Sou
                     present(NominalType.Text) => DataType.Text(SliceBacking.Anonymous),
                     present(NominalType.Product(id)) => {
                         let header = read declarations[id.module_index].products[id.index]
-                        if header.name.as_slice() == b"Path" || header.name.as_slice() == b"OsStr" { DataType.ReadByteProduct(id) }
+                        if header.name.as_slice() == b"Path" || header.name.as_slice() == b"OsStr" { store.read_byte_product(id) }
                         else { store.place(Pointee.Product(id), PointerAccess.Read) }
                     },
                     _ => { return none }
@@ -797,14 +797,13 @@ fn append_callable_key(read store: mettle_types.TypeStore, mut key: List<usize>,
                 Pointee.Enumeration(e) => { key.push(2usize); key.push(e.module_index); key.push(e.index) },
                 other => { let (a, b, c) = other.identity_key(); key.push(a); key.push(b); key.push(c) }
             }
-        } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { key.push(3usize); key.push(id.module_index); key.push(id.index)         } else if let present((scalar, place_access)) = store.scalar_place(value), let PointerAccess.Mut = place_access { key.push(11usize); key.push(scalar as usize) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { key.push(9usize); key.push(id.module_index); key.push(id.index) } else if let present(scalar) = value.scalar() { key.push(0usize); key.push(scalar as usize) } else if let present(id) = store.product_of(value) { key.push(4usize); key.push(id.module_index); key.push(id.index) } else if let present(id) = store.enumeration_of(value) { key.push(5usize); key.push(id.module_index); key.push(id.index) } else { match value {
+        } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { key.push(3usize); key.push(id.module_index); key.push(id.index)         } else if let present((scalar, place_access)) = store.scalar_place(value), let PointerAccess.Mut = place_access { key.push(11usize); key.push(scalar as usize) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { key.push(9usize); key.push(id.module_index); key.push(id.index) } else if let present(scalar) = value.scalar() { key.push(0usize); key.push(scalar as usize) } else if let present(id) = store.product_of(value) { key.push(4usize); key.push(id.module_index); key.push(id.index) } else if let present(id) = store.enumeration_of(value) { key.push(5usize); key.push(id.module_index); key.push(id.index) } else if let present(id) = store.read_byte_product_of(value) { key.push(10usize); key.push(id.module_index); key.push(id.index) } else { match value {
         DataType.Text(SliceBacking.Anonymous) => key.push(2usize),
-        DataType.ReadByteProduct(id) => { key.push(10usize); key.push(id.module_index); key.push(id.index) },
         _ => core.panic.panic("unsupported callable key"),
     } }
 }
 
-internal fn collect_callable_types(read store: mettle_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
+internal fn collect_callable_types(mut store: mettle_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>): Unit {
     var interned = Map<List<usize>, usize>()
     var callables = List<CallableSignature>()
@@ -835,6 +834,9 @@ internal fn collect_callable_types(read store: mettle_types.TypeStore, read sour
         }
     }
     declarations[0usize].callables = take callables
+    for id in 0usize..declarations[0usize].callables.len() {
+        let _ = store.register_native_callable(id)
+    }
 }
 
 // Port of the erased-type interning of bootstrap/types/erasure.cpp: every `any I` over a bare

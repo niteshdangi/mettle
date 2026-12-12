@@ -43,7 +43,7 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                         let erased_writer = !inner.copyable && !inner.byte_tail && inner.destructor.is_none() &&
                             inner.region_field.is_none() && inner.fields.len() == 2usize &&
                             (if let present(pointer) = program.types.pointer_of(inner.fields[0usize]) { pointer.is(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, mettle_types.Pointee.Scalar(Scalar.U8))) } else { false }) &&
-                            (if let DataType.Callable(_) = inner.fields[1usize] { true } else { false })
+                            program.types.callable_of(inner.fields[1usize]).is_present()
                         if inner.region_field.is_none() && (!erased_writer || root_item.copyable) {
                             throw InvalidIr(Violation.Product, root_item.span)
                         }
@@ -111,10 +111,15 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                         throw InvalidIr(Violation.Product, root_item.span)
                     }
                     if root_item.copyable && !inner.copyable { throw InvalidIr(Violation.Ownership, root_item.span) }
+                } else if program.types.is_raw_byte_pointer(field) || program.types.optional_cell_of(field).is_present() {
+                    throw InvalidIr(Violation.Product, root_item.span)
+                } else if let present(target) = program.types.read_byte_product_of(field) {
+                    if !has_byte_tail(program, target) { throw InvalidIr(Violation.Product, root_item.span) }
+                } else if let present(id) = program.types.callable_of(field) {
+                    try verify_callable(program, id, root_item.span)
+                } else if let present(shape) = program.types.erased_of(field) {
+                    if shape >= program.erased.len() { throw InvalidIr(Violation.Product, root_item.span) }
                 } else { match field {
-                    DataType.Erased(shape) => {
-                        if shape >= program.erased.len() { throw InvalidIr(Violation.Product, root_item.span) }
-                    },
                     DataType.Store(id) => {
                         if !program.types.contains(id) { throw InvalidIr(Violation.Product, root_item.span) }
                         if mettle_types.store.layout.object_layout(program.types, id).is_none() {
@@ -125,14 +130,10 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                         }
                     },
                     DataType.Array(_) | DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) => {},
-                    DataType.Callable(id) => try verify_callable(program, id, root_item.span),
                     DataType.Optional(payload) => try verify_payload(program, payload, root_item.span, !root_item.copyable),
                     DataType.Outcome(outcome) => try verify_outcome(program, outcome, root_item.span),
                     DataType.RegionProduct(target, _) => {
                         if nominal_product(program, target).is_none() { throw InvalidIr(Violation.Product, root_item.span) }
-                    },
-                    DataType.ReadByteProduct(target) => {
-                        if !has_byte_tail(program, target) { throw InvalidIr(Violation.Product, root_item.span) }
                     },
                     _ => { throw InvalidIr(Violation.Product, root_item.span) }
                 } }
@@ -173,9 +174,9 @@ pub parent copy type LayoutFacts {
 
 pub parent fn verify_value_storage(read program: Program, read layouts: List<List<LayoutFacts?>>,
     value: DataType, span: Span): Unit throws InvalidIr {
-    if let DataType.OptionalCell(id, _) = value {
+    if let present((id, access)) = program.types.optional_cell_of(value) {
         if nominal_product(program, id).is_none() { throw InvalidIr(Violation.Product, span) }
-        if let DataType.OptionalCell(_, PointerAccess.Read) = value, !is_owned(program, program.types.product_data(id)) {
+        if let PointerAccess.Read = access, !is_owned(program, program.types.product_data(id)) {
             throw InvalidIr(Violation.Ownership, span)
         }
         if has_byte_tail(program, id) { return }
@@ -228,7 +229,7 @@ fn field_object_layout(read program: Program, read layouts: List<List<LayoutFact
             address_only = true
             layout
         },
-        DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) | DataType.Erased(_) | DataType.ReadByteProduct(_) =>
+        DataType.Text(SliceBacking.Static) | DataType.Text(SliceBacking.Anonymous) | DataType.Text(SliceBacking.Parameter(_)) | DataType.TrackedSlice(_, _) | DataType.MutableBytes(_) =>
             ObjectLayout(16u64, 8u64),
         DataType.Store(id) => {
             let present(stored) = mettle_types.store.layout.object_layout(program.types, id) else {
@@ -236,7 +237,6 @@ fn field_object_layout(read program: Program, read layouts: List<List<LayoutFact
             }
             ObjectLayout(stored.size, stored.alignment)
         },
-        DataType.Callable(_) => ObjectLayout(8u64, 8u64),
         DataType.RegionProduct(id, _) | DataType.ExclusiveByteDescriptor(id, _) => {
             if has_byte_tail(program, id) { ObjectLayout(16u64, 8u64) }
             else {

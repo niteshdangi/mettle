@@ -661,10 +661,9 @@ fn check_typed_plain_target<region r>(read context: Context<region r>, read sign
         return none
     }
     if context.types.store.is_receiver_borrow(function.result) && function.result_source.is_none() { return none }
-    let output = if let present((id, place_access)) = context.types.store.product_place(function.result), let PointerAccess.Read = place_access { GenericType.ReadProduct(id) } else if let present(scalar) = function.result.scalar() { GenericType.Scalar(scalar) } else if let present(id) = context.types.store.product_of(function.result) { GenericType.Product(id) } else if let present(id) = context.types.store.enumeration_of(function.result) { GenericType.Enumeration(id) } else { match function.result {
+    let output = if let present((id, place_access)) = context.types.store.product_place(function.result), let PointerAccess.Read = place_access { GenericType.ReadProduct(id) } else if let present(scalar) = function.result.scalar() { GenericType.Scalar(scalar) } else if let present(id) = context.types.store.product_of(function.result) { GenericType.Product(id) } else if let present(id) = context.types.store.enumeration_of(function.result) { GenericType.Enumeration(id) } else if let present(id) = context.types.store.read_byte_product_of(function.result) { GenericType.ReadByteProduct(id) } else { match function.result {
         DataType.Optional(payload) => GenericType.Optional(payload),
         DataType.Text(SliceBacking.Static) => GenericType.StaticText,
-        DataType.ReadByteProduct(id) => GenericType.ReadByteProduct(id),
         _ => { return none },
     } }
     for position in 0usize..function.parameters.len() {
@@ -1030,18 +1029,12 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
         if let present(scalar) = result.scalar() { return GenericType.Scalar(scalar) }
         if contract.borrows_receiver() {
             let root = *slot
-            let product = if let present((id, place_access)) = context.types.store.product_place(result), let PointerAccess.Read = place_access { id } else { match result {
-                DataType.ReadByteProduct(id) => id,
-                _ => { throw unsupported(method.span) },
-            } }
+            let product = if let present((id, place_access)) = context.types.store.product_place(result), let PointerAccess.Read = place_access { id } else if let present(id) = context.types.store.read_byte_product_of(result) { id } else { throw unsupported(method.span) }
             let origin = moved.borrow_origin(root)
             return GenericType.BorrowedProduct(product, origin)
         }
         if projecting {
-            if let present((product, place_access)) = context.types.store.product_place(result), let PointerAccess.Read = place_access { return GenericType.ReadProduct(product) } else { match result {
-                DataType.ReadByteProduct(product) => { return GenericType.ReadProduct(product) },
-                _ => {},
-            } }
+            if let present((product, place_access)) = context.types.store.product_place(result), let PointerAccess.Read = place_access { return GenericType.ReadProduct(product) } else if let present(product) = context.types.store.read_byte_product_of(result) { return GenericType.ReadProduct(product) }
         }
         throw unsupported(item.span)
     }
@@ -1762,15 +1755,14 @@ fn check_generic_view_method<region r>(read context: Context<region r>, mut move
     try require_call_safety(function.unsafe_call, moved.unsafe_context, member.span)
     if function.parameters.len() != 1usize || function.error.is_present() ||
         (!function.parameters[0usize].is(context.types.store.place(Pointee.Product(owner), PointerAccess.Read)) &&
-            !function.parameters[0usize].is(DataType.ReadByteProduct(owner))) { throw unsupported(member.span) }
+            !function.parameters[0usize].is(context.types.store.read_byte_product(owner))) { throw unsupported(member.span) }
     if let present(scalar) = function.result.scalar() { return GenericType.Scalar(scalar) }
     let header = read declarations.function_headers[target.index]
     let source = source_file(context.sources, target.module_index)
     let result = node(source.syntax, header.result)
     if (try receiver_borrow_payload(source.bytes.as_slice(), source.syntax, result)).is_none() { throw unsupported(member.span) }
     let origin = if let GenericType.BorrowedProduct(_, origin) = value { origin } else { moved.borrow_origin(root) }
-    if let present((product, place_access)) = context.types.store.product_place(function.result), let PointerAccess.Read = place_access { GenericType.BorrowedProduct(product, origin) } else { match function.result {
-        DataType.ReadByteProduct(product) => GenericType.BorrowedProduct(product, origin),
+    if let present((product, place_access)) = context.types.store.product_place(function.result), let PointerAccess.Read = place_access { GenericType.BorrowedProduct(product, origin) } else if let present(product) = context.types.store.read_byte_product_of(function.result) { GenericType.BorrowedProduct(product, origin) } else { match function.result {
         DataType.Text(SliceBacking.Anonymous) => GenericType.BorrowedText(origin),
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => GenericType.BorrowedBytes(origin),
         _ => { throw unsupported(member.span) },
@@ -1818,7 +1810,7 @@ fn check_concrete_plain_method<region r>(read context: Context<region r>, read s
         try moved.require_exclusive_view(slot, span)
         slot
     } else {
-        if !input.is(context.types.store.place(Pointee.Product(owner), PointerAccess.Read)) && !input.is(DataType.ReadByteProduct(owner)) { return none }
+        if !input.is(context.types.store.place(Pointee.Product(owner), PointerAccess.Read)) && !input.is(context.types.store.read_byte_product(owner)) { return none }
         moved.slots.len()
     }
     let output = if let present(product) = context.types.store.mut_product_place(function.result) {
@@ -1880,10 +1872,9 @@ fn generic_optional_method<region r>(read context: Context<region r>, mut moved:
 }
 
 fn concrete_generic_type_data(read store: mettle_types.TypeStore, value: DataType): GenericType? {
-    if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { present(GenericType.MutProduct(id)) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { present(GenericType.ReadProduct(id)) } else if let present((id, place_access)) = store.enumeration_place(value), let PointerAccess.Read = place_access { present(GenericType.Enumeration(id)) } else if let present(scalar) = value.scalar() { present(GenericType.Scalar(scalar)) } else if let present(id) = store.product_of(value) { present(GenericType.Product(id)) } else if let present(id) = store.enumeration_of(value) { present(GenericType.Enumeration(id)) } else if let present(acc) = store.byte_slice_pointer_of(value) { present(GenericType.ByteSlicePointer(acc)) } else { match value {
+    if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { present(GenericType.MutProduct(id)) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { present(GenericType.ReadProduct(id)) } else if let present((id, place_access)) = store.enumeration_place(value), let PointerAccess.Read = place_access { present(GenericType.Enumeration(id)) } else if let present(scalar) = value.scalar() { present(GenericType.Scalar(scalar)) } else if let present(id) = store.product_of(value) { present(GenericType.Product(id)) } else if let present(id) = store.enumeration_of(value) { present(GenericType.Enumeration(id)) } else if let present(acc) = store.byte_slice_pointer_of(value) { present(GenericType.ByteSlicePointer(acc)) } else if let present(id) = store.read_byte_product_of(value) { present(GenericType.ReadByteProduct(id)) } else if store.erased_of(value).is_present() || store.callable_of(value).is_present() || store.optional_cell_of(value).is_present() || store.is_raw_byte_pointer(value) { none } else { match value {
         DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => present(GenericType.Bytes),
         DataType.Text(_) => present(GenericType.StaticText),
-        DataType.ReadByteProduct(id) => present(GenericType.ReadByteProduct(id)),
         DataType.Optional(payload) => present(GenericType.Optional(payload)),
         DataType.TrackedSlice(se, _) => present(GenericType.ReadSlice(se)),
         DataType.Store(id) => present(GenericType.Store(id)),
@@ -1937,7 +1928,7 @@ fn check_local_effect_method<region r>(read context: Context<region r>, mut move
         }
         let root = moved.slots.len() - moved.locals.len() + index
         try moved.require_exclusive_view(root, span)
-    } else if !receiver_type.is(context.types.store.place(Pointee.Product(owner), PointerAccess.Read)) && !receiver_type.is(DataType.ReadByteProduct(owner)) {
+    } else if !receiver_type.is(context.types.store.place(Pointee.Product(owner), PointerAccess.Read)) && !receiver_type.is(context.types.store.read_byte_product(owner)) {
         throw unsupported(method.span)
     }
     let present(error) = error else {

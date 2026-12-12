@@ -529,7 +529,8 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
         if let present(place) = try checked_place(context, mut body, operand) {
             let function = read context.declarations[context.owner.module_index].functions[context.owner.index]
             if let present(source) = function.result_source,
-                let DataType.OptionalCell(_, PointerAccess.Read) = function.parameters[source] {
+                let present((_, cell_access)) = context.types.store.optional_cell_of(function.parameters[source]),
+                let PointerAccess.Read = cell_access {
                 let root = place.path.root
                 let origin = if let present(index) = body.cell_arm_sources.get(root.index) { present(*index) } else { none }
                 if !place.read_only || root.parameter || !place.path.fields.is_empty() || origin != present(source) {

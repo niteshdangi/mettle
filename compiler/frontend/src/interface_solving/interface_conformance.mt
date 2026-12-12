@@ -550,10 +550,9 @@ internal fn implement_abstract_scalar(read store: mettle_types.TypeStore, read s
                 } else if let present(id) = store.enumeration_of(actual) {
                     if !declarations[id.module_index].enumerations[id.index].copyable { store.place(Pointee.Enumeration(id), PointerAccess.Read) }
                     else { actual }
-                } else { match actual {
-                    DataType.ReadByteProduct(product) => DataType.ReadByteProduct(product),
-                    _ => { throw mismatch }
-                } }
+                } else if let present(product) = store.read_byte_product_of(actual) {
+                    store.read_byte_product(product)
+                } else { throw mismatch }
             }
             if !parameters[index + param_offset].is(place) { throw mismatch }
         }

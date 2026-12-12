@@ -162,10 +162,10 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
         let ptr_ty = checked[0usize].types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, ptr_ty, param_val.slot)), ptr_ty, span)
         let ctx_val = try builder.pop_value(span)
-        let DataType.Callable(contract) = try field_data_type(checked[0usize].types, checked[sink_id.module_index].products[sink_id.index].fields[1usize].field_type, span) else {
+        let present(contract) = checked[0usize].types.callable_of(try field_data_type(checked[0usize].types, checked[sink_id.module_index].products[sink_id.index].fields[1usize].field_type, span)) else {
             throw LoweringError.Inconsistent(span)
         }
-        builder.emit_value(Operation.FunctionAddress(FunctionId(target.module_index, target.index), contract), DataType.Callable(contract), span)
+        builder.emit_value(Operation.FunctionAddress(FunctionId(target.module_index, target.index), contract), checked[0usize].types.callable_data(contract), span)
         let fn_val = try builder.pop_value(span)
         var sink_args = List<usize>()
         sink_args.push(ctx_val.slot)
@@ -273,7 +273,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
     if let present(Binding.FunctionAddress(target)) = fact.binding {
         if let present(contract) = fact.callable {
             builder.emit_value(Operation.FunctionAddress(FunctionId(target.module_index, target.index), contract),
-                DataType.Callable(contract), span)
+                checked[0usize].types.callable_data(contract), span)
         } else {
             let ptr_ty = checked[0usize].types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
             builder.emit_value(Operation.Ext(ExtOp(23u8, 0u8, 0u8, Scalar.Unit, target.module_index, target.index, 0usize, 0usize, 0usize)), ptr_ty, span)

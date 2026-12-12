@@ -42,7 +42,7 @@ fn lower_let_else<region r>(mut builder: Builder<region r>, read parsed: Parsed,
                 present(Binding.OptionalPattern(bi)) => (false, bi),
                 _ => (false, none)
             }
-            if let DataType.OptionalCell(prod, PointerAccess.Mut) = value.value_type {
+            if let present((prod, access)) = checked[0usize].types.optional_cell_of(value.value_type), let PointerAccess.Mut = access {
                 let matched_block = if !alternate {
                     builder.continuation(none, at, false, alloc.vec.from_array([checked[0usize].types.place(Pointee.Product(prod), PointerAccess.Read)]))
                 } else { builder.continuation(none, at) }
@@ -411,7 +411,7 @@ pub parent fn lower_pattern_test<region r>(mut builder: Builder<region r>, read 
         let present(Binding.OptionalPattern(binding_index)) = cond_fact.binding {
         let joined = builder.continuation(present(DataType.from_scalar(Scalar.Bool)), span)
         let missed = builder.continuation(none, span)
-        if let DataType.OptionalCell(prod, PointerAccess.Mut) = input.value_type {
+        if let present((prod, access)) = checked[0usize].types.optional_cell_of(input.value_type), let PointerAccess.Mut = access {
             let matched = builder.continuation(none, span, false, alloc.vec.from_array([checked[0usize].types.place(Pointee.Product(prod), PointerAccess.Read)]))
             let taken = builder.edge(matched)
             let skipped = builder.edge(missed)
@@ -709,9 +709,9 @@ pub parent fn field_data_type(read types: mettle_types.TypeStore, field: FieldTy
         FieldType.ErasedMutWrite(target, 0usize) => types.product_data(target),
         FieldType.Optional(payload) => DataType.Optional(payload),
         FieldType.Outcome(outcome) => DataType.Outcome(outcome),
-        FieldType.Callable(id) => DataType.Callable(id),
+        FieldType.Callable(id) => types.callable_data(id),
         FieldType.ByteSlicePointer(access) => types.byte_slice_pointer(access),
-        FieldType.ErasedPointer(_, shape) => DataType.Erased(shape),
+        FieldType.ErasedPointer(_, shape) => types.erased_data(shape),
         FieldType.Store(id) => DataType.Store(id),
         _ => { throw LoweringError.Inconsistent(span) }
     }
@@ -1283,8 +1283,12 @@ pub parent fn lower_array_pattern<region r>(mut builder: Builder<region r>, read
                 prod.module_index, prod.index, cur_base.slot, idx_slot, 0usize)), checked[0usize].types.place(Pointee.Product(prod), PointerAccess.Read), at)
         } else if let DataType.Optional(CopyPayload.Product(prod)) = elem_dt, owns_value(checked, checked[0usize].types.product_data(prod)) {
             builder.emit_value(Operation.Ext(ExtOp(21u8, 1u8, 1u8, Scalar.Unit,
-                prod.module_index, prod.index, cur_base.slot, idx_slot, 0usize)), DataType.OptionalCell(prod, PointerAccess.Mut), at)
-        } else if checked[0usize].types.enumeration_of(elem_dt).is_none(), let DataType.Store(id) = elem_dt, owns_value(checked, elem_dt) {
+                prod.module_index, prod.index, cur_base.slot, idx_slot, 0usize)), checked[0usize].types.optional_cell(prod, PointerAccess.Mut), at)
+        } else if checked[0usize].types.enumeration_of(elem_dt).is_none() &&
+            checked[0usize].types.callable_of(elem_dt).is_none() && checked[0usize].types.erased_of(elem_dt).is_none() &&
+            checked[0usize].types.read_byte_product_of(elem_dt).is_none() && checked[0usize].types.optional_cell_of(elem_dt).is_none() &&
+            !checked[0usize].types.is_raw_byte_pointer(elem_dt),
+            let DataType.Store(id) = elem_dt, owns_value(checked, elem_dt) {
             let ptr_ty = checked[0usize].types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Store(id)))
             builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_ty, cur_base.slot)), ptr_ty, at)
             let base_ptr = try builder.pop_value(at)

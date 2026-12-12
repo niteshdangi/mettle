@@ -157,7 +157,7 @@ fn pointee_interface_type(read store: mettle_types.TypeStore, pointee: Pointee, 
             else { DataType.from_scalar(scalar) }
         },
         Pointee.Product(product) => {
-            if has_byte_tail(layouts[product.module_index][product.index]) { DataType.ReadByteProduct(product) }
+            if has_byte_tail(layouts[product.module_index][product.index]) { store.read_byte_product(product) }
             else if read access == b"read" { store.place(Pointee.Product(product), PointerAccess.Read) }
             else if read access == b"mut" { store.place(Pointee.Product(product), PointerAccess.Mut) }
             else { store.product_data(product) }
@@ -191,7 +191,7 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
             }
             if inner.kind.is(NodeKind.TypeErased) {
                 if let present(shape) = erased_view(declarations, source.syntax, owner, inner) {
-                    return DataType.Erased(shape)
+                    return store.erased_data(shape)
                 }
                 return store.byte_slice_pointer(if mode == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
             }
@@ -225,7 +225,7 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
             return store.byte_slice_pointer(PointerAccess.Read)
         }
         let resolved = try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, inner, b"", false, instance)
-        if let DataType.ReadByteProduct(id) = resolved { return DataType.Optional(mettle_types.CopyPayload.ReadProduct(id)) }
+        if let present(id) = store.read_byte_product_of(resolved) { return DataType.Optional(mettle_types.CopyPayload.ReadProduct(id)) }
         if let present(payload) = store.copy_payload(resolved) { return DataType.Optional(payload) }
         return store.byte_slice_pointer(PointerAccess.Read)
     }
@@ -252,7 +252,7 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
                     let byte_tail = has_byte_tail(state)
                     if !state.value_eligible && !owned_product_value(declarations, layouts, product) &&
                         state.layout.is_none() && !byte_tail { throw unsupported(node_syntax.span) }
-                    if byte_tail { DataType.ReadByteProduct(product) }
+                    if byte_tail { store.read_byte_product(product) }
                     else if read access == b"read" { store.place(Pointee.Product(product), PointerAccess.Read) }
                     else if read access == b"mut" { store.place(Pointee.Product(product), PointerAccess.Mut) }
                     else { store.product_data(product) }
@@ -487,7 +487,7 @@ internal fn typed_interface_signature(read store: mettle_types.TypeStore, read s
                             state.layout.is_none() && !byte_tail {
                             throw unsupported(annotation.span)
                         }
-                        if byte_tail { DataType.ReadByteProduct(id) }
+                        if byte_tail { store.read_byte_product(id) }
                         else if shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 { store.place(Pointee.Product(id), PointerAccess.Mut) }
                         else if shape.receiver_mode as u32 == interfaces.Receiver.Take as u32 { store.product_data(id) }
                         else { store.place(Pointee.Product(id), PointerAccess.Read) }

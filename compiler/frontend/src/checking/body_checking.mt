@@ -1200,7 +1200,8 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
     let slice_result = if let ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = expected { true } else { false }
     let byte_result = if let ValueType.ReadByteProduct(_) = expected { true } else { slice_result }
     let cell_result = if let present(source) = result_source {
-        if let DataType.OptionalCell(_, PointerAccess.Read) = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[source] { true }
+        if let present((_, cell_access)) = context.types.store.optional_cell_of(context.declarations[context.owner.module_index].functions[context.owner.index].parameters[source]),
+            let PointerAccess.Read = cell_access { true }
         else { false }
     } else { false }
     let cell_return_match = if cell_result { cell_result_match(parsed, root) } else { none }
@@ -1335,8 +1336,8 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
                 present(ValueType.RegionProduct(id, backing)) => (none, none, present(DataType.RegionProduct(id, backing)), none, none),
                 present(ValueType.ReadProduct(id)) => (none, none, present(context.types.store.place(Pointee.Product(id), PointerAccess.Read)), none, none),
                 present(ValueType.MutReceiverResult(id)) => (none, none, present(context.types.store.place(Pointee.Product(id), PointerAccess.Mut)), none, none),
-                present(ValueType.ReadByteProduct(id)) => (none, none, present(DataType.ReadByteProduct(id)), none, none),
-                present(ValueType.RawBytePointer(id, _)) => (none, none, present(DataType.RawBytePointer(id)), none, none),
+                present(ValueType.ReadByteProduct(id)) => (none, none, present(context.types.store.read_byte_product(id)), none, none),
+                present(ValueType.RawBytePointer(id, _)) => (none, none, present(context.types.store.raw_byte_pointer(id)), none, none),
                 present(ValueType.Enumeration(id)) => (none, none, none, none, present(id)),
                 present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) | present(ValueType.ByteArray(_)) => (none, none, present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)), none, none),
                 present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) => (none, none, present(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)), none, none),
@@ -1349,7 +1350,7 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
                 present(ValueType.DoublePointer(access, _)) => (none, none, none, present(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))), none),
                 present(ValueType.AtomicPlace(scalar)) => (none, none, present(context.types.store.read_atomic_pointer(scalar)), none, none),
                 present(ValueType.AtomicOrdering) => (none, none, present(context.types.store.ordering_data()), none, none),
-                present(ValueType.Erased(shape) | ValueType.ErasedPointer(_, shape)) => (none, none, present(DataType.Erased(shape)), none, none),
+                present(ValueType.Erased(shape) | ValueType.ErasedPointer(_, shape)) => (none, none, present(context.types.store.erased_data(shape)), none, none),
                 present(ValueType.Store(tid)) => if let present(sc) = store_scalar(tid) {
                     (present(sc), none, none, none, none)
                 } else { (none, none, present(DataType.Store(tid)), none, none) },
