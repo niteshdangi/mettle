@@ -1550,9 +1550,9 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 try lower_place_work(mut builder, task, source, parsed, expressions, checked, signature, arrays),
             Work.PartitionPoint(_, _, _, _) | Work.PartitionStep(_, _, _, _, _) =>
                 try control_flow.lower_partition(mut builder, checked, task),
-            Work.SortSlice(_, _, _, _, _, _) | Work.SortKeyFirst(_, _, _, _, _, _, _, _) | Work.SortFinishCompare(_, _, _, _, _, _, _) |
-            Work.RetainCollection(_, _, _, _, _, _) | Work.RetainStep(_, _, _, _, _, _) |
-            Work.ResizeWith(_, _, _, _, _) | Work.ResizeGrowStep(_, _, _, _, _, _) =>
+            Work.SortSlice(_, _, _, _, _, _) | Work.SortKeyFirst(_, _, _, _, _, _, _, _) | Work.SortFinishCompare(_, _, _, _, _, _, _) =>
+                try control_flow.lower_partition(mut builder, checked, task),
+            Work.RetainCollection(_, _, _, _, _, _) | Work.RetainStep(_, _, _, _, _, _) | Work.ResizeWith(_, _, _, _, _) | Work.ResizeGrowStep(_, _, _, _, _, _) =>
                 try control_flow.lower_partition(mut builder, checked, task),
             Work.StaticArrayIndex(_, _) | Work.StaticArrayView(_, _) =>
                 try lower_place_work(mut builder, task, source, parsed, expressions, checked, signature, arrays),

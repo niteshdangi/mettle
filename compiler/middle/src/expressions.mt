@@ -803,7 +803,7 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
             if let present(Binding.ResizeWith(n_arg, body_expr, prod, elem_pt, push_fn)) = fact.binding {
                 let callee = parsed.nodes[child(parsed, item, 0usize).index as usize]
                 let recv = child(parsed, callee, 0usize)
-                builder.work.push(Work.ResizeWith(body_expr, prod, elem_pt, push_fn, span))
+                builder.work.push(Work.ResizeWith(body_expr, prod, elem_pt, FunctionId(push_fn.module_index, push_fn.index), span))
                 builder.work.push(Work.Evaluate(n_arg))
                 if let present(borrowed) = expressions.mutable_argument(recv) {
                     builder.work.push(Work.Borrow(borrowed, parsed.nodes[recv.index as usize].span, true))

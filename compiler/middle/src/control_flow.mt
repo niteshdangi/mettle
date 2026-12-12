@@ -276,8 +276,8 @@ pub parent fn lower_partition(mut builder: Builder, read checked: List<CheckedMo
                         try builder.pop_value(span)
                     },
                     Pointee.Enumeration(e) => {
-                        let ep_ty = DataType.EnumPlace(e)
-                        builder.emit_value(Operation.Ext(ExtOp.make(3u8, ep_ty, ep.slot)), ep_ty, span)
+                        let ety = DataType.Enumeration(e)
+                        builder.emit_value(Operation.Ext(ExtOp.make(5u8, ety, ep.slot)), ety, span)
                         try builder.pop_value(span)
                     },
                     Pointee.Scalar(s) => {

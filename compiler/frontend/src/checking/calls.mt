@@ -12,6 +12,7 @@ import super.super.generics.obligations.{ dependent_copy_product, dependent_enum
 import super.patterns.coerce_placeholder_value
 import super.arguments.place_argument
 import super.receiver_calls.{ ReceiverCall, check_receiver_call, check_sort_call }
+import super.super.interface_solving.interfaces
 import super.super.resolution.name_lookup.same_type_identity
 import super.loans.LoanMode
 
