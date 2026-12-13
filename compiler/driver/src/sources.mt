@@ -307,52 +307,59 @@ fn expand_loaded(mut loaded: PackageSources, read packages: [ResolvedPackage],
         for package in packages { feature_sets.push(package.features.clone()) }
     }
     if harness_build { loaded.root_features = feature_sets[0usize].clone() }
-    var detail = from_text("")
-    let expansions = match take capture expand_modules(loaded.sources, loaded.mounts, loaded.libraries,
-        feature_sets, debug_assertions, mut detail) {
-        success(result) => take result,
-        failure(error) => {
-            let _ = try report_module_error(loaded, error.span.source as usize, error, detail.as_text())
-            return false
-        }
-    }
     let no_features = List<String>()
-    var index = 0usize
-    for candidate in take expansions {
-        let current = index
-        index += 1usize
-        let present((expansion, references)) = take candidate else { continue }
-        let package_index = loaded.sources[current].package_index
-        let features = if package_index < feature_sets.len() { read feature_sets[package_index] } else { read no_features }
-        let syntax = parse_expanded(expansion.bytes.as_slice(), current as u32, expansion.assemblies.as_slice())
-        if syntax.diagnostics.error_count != 0usize {
-            let original = source_file(loaded.sources, current).bytes.as_slice()
-            let source = loaded.paths[current].source.as_path()
-            let _ = try report_source(source, original, syntax.diagnostics, expansion.origins.as_slice())
-            return false
-        }
-        let items = match take capture active_items(expansion.bytes.as_slice(), syntax, features, debug_assertions) {
-            success(items) => take items,
+    for _pass in 0usize..32usize {
+        var detail = from_text("")
+        let expansions = match take capture expand_modules(loaded.sources, loaded.mounts, loaded.libraries,
+            feature_sets, debug_assertions, mut detail) {
+            success(result) => take result,
             failure(error) => {
-                let original = source_file(loaded.sources, current).bytes.as_slice()
-                let source = loaded.paths[current].source.as_path()
-                let _ = try report_check_error(source, original, error, expansion.origins.as_slice())
+                let _ = try report_module_error(loaded, error.span.source as usize, error, detail.as_text())
                 return false
             }
         }
-        let previous_bytes = {
-            let current_source = mut loaded.sources[current]
-            current_source.items = take items
-            let previous = core.mem.replace(mut current_source.content,
-                present(SourceFile(take expansion.bytes, take syntax, take references))).or_panic()
-            take previous.bytes
+        var changed = false
+        var index = 0usize
+        for candidate in take expansions {
+            let current = index
+            index += 1usize
+            let present((expansion, references)) = take candidate else { continue }
+            changed = true
+            let package_index = loaded.sources[current].package_index
+            let features = if package_index < feature_sets.len() { read feature_sets[package_index] } else { read no_features }
+            let syntax = parse_expanded(expansion.bytes.as_slice(), current as u32, expansion.assemblies.as_slice())
+            if syntax.diagnostics.error_count != 0usize {
+                let original = source_file(loaded.sources, current).bytes.as_slice()
+                let source = loaded.paths[current].source.as_path()
+                let _ = try report_source(source, original, syntax.diagnostics, expansion.origins.as_slice())
+                return false
+            }
+            let items = match take capture active_items(expansion.bytes.as_slice(), syntax, features, debug_assertions) {
+                success(items) => take items,
+                failure(error) => {
+                    let original = source_file(loaded.sources, current).bytes.as_slice()
+                    let source = loaded.paths[current].source.as_path()
+                    let _ = try report_check_error(source, original, error, expansion.origins.as_slice())
+                    return false
+                }
+            }
+            let previous_bytes = {
+                let current_source = mut loaded.sources[current]
+                current_source.items = take items
+                let previous = core.mem.replace(mut current_source.content,
+                    present(SourceFile(take expansion.bytes, take syntax, take references))).or_panic()
+                take previous.bytes
+            }
+            if loaded.paths[current].expansion.origins.is_empty() {
+                loaded.paths[current].expansion = MacroSource(take previous_bytes, take expansion.origins)
+            }
+            if current == 0usize && harness_build { loaded.root_assemblies = take expansion.assemblies }
+            if let failure(error) = capture refresh_inline_items(mut loaded.sources, current, features, debug_assertions) {
+                let _ = try report_module_error(loaded, current, error)
+                return false
+            }
         }
-        loaded.paths[current].expansion = MacroSource(take previous_bytes, take expansion.origins)
-        if current == 0usize && harness_build { loaded.root_assemblies = take expansion.assemblies }
-        if let failure(error) = capture refresh_inline_items(mut loaded.sources, current, features, debug_assertions) {
-            let _ = try report_module_error(loaded, current, error)
-            return false
-        }
+        if !changed { break }
     }
     true
 }

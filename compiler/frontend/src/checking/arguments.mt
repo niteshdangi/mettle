@@ -344,6 +344,11 @@ internal fn place_argument<region r>(read context: Context<region r>, mut body: 
         record_read_wrappers(mut body, parsed, id, operand, actual)
         return actual
     }
+    if !projecting, let present(fact) = checked_fact(body, operand),
+        let present(Binding.ArrayIndex(_) | Binding.MutableSliceIndex | Binding.ListIndex(_)) = fact.binding {
+        let _ = body.mutable_arguments.insert(id.index, MutArgument.Projected(operand))
+        return actual
+    }
     let _ = body.mutable_arguments.insert(id.index, MutArgument.Temporary(operand))
     actual
 }

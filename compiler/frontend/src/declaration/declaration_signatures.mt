@@ -3,7 +3,9 @@ import alloc.vec.{ List, with_capacity }
 import mettle_foundation.Span
 import mettle_syntax.{ IndexRange, Kind, NodeId, NodeKind, Parsed }
 import mettle_types.{ DataType, EffectPayload, EnumId, EnumRepresentation, FieldType, InlineHint, ObjectLayout, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
-import super.super.{ ActiveItem, AliasState, AsyncKind, CheckError, CheckPhase, Declarations, EnumVariant, Enumeration, Function, FunctionDeclaration, FunctionId, GenericObligations, GenericType, InherentOwner, ModuleVisibility, NominalType, ProductField, ProductHeader, ProductParameter, ProductState, SourceModule, annotation_nominal, atomic_annotation, atomic_scalar_field, bare_signature, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, constructor_header, dependent_enum_type, dependent_product_type, enumeration, generic_parameter, generic_type_argument, has_byte_tail, imported_module, name, node, optional_cell_annotation, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, receiver_borrow_payload, receiver_borrow_product, ref_cell_application, region_product_type, require_nominal_argument_bounds, resolve_generic_obligations, scalar_array_annotation, signature_header, signature_type, single_read_payload, source_file, sourced_borrow, unsupported }
+import super.super.{ ActiveItem, AliasState, AsyncKind, CheckError, CheckPhase, Constant, ConstantType, Declarations, EnumVariant, Enumeration, Function, FunctionDeclaration, FunctionId, GenericObligations, GenericType, InherentOwner, ModuleVisibility, NominalType, ProductField, ProductHeader, ProductParameter, ProductState, SourceModule, annotation_nominal, atomic_annotation, atomic_scalar_field, bare_signature, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, constructor_header, dependent_enum_type, dependent_product_type, enumeration, generic_parameter, generic_type_argument, has_byte_tail, imported_module, name, node, optional_cell_annotation, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, receiver_borrow_payload, receiver_borrow_product, ref_cell_application, region_product_type, require_nominal_argument_bounds, resolve_generic_obligations, scalar_array_annotation, scalar_type, signature_header, signature_type, single_read_payload, source_file, sourced_borrow, unsupported }
+import super.declaration_syntax.item_visibility
+import super.super.types.nominal_types.static_read_pointee
 import super.super.interface_solving.interfaces
 import super.super.interface_solving.interface_signatures.{ resolve_interface_contracts, resolve_superinterfaces }
 import super.super.interface_solving.interface_conformance.{ InterfaceDefault, check_associated_bounds, check_implementation_coherence, implement_abstract_scalar, implement_typed_interface, materialize_interface_default, register_generic_implementations, register_nominal_implementations }
@@ -241,7 +243,7 @@ fn check_overlapping_constructors(read sources: List<SourceModule>, read declara
 }
 
 internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
-    mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
+    mut constants: List<Constant>, mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>): Unit throws CheckError {
     try resolve_interface_contracts(store, sources, mut declarations, layouts, mounts, libraries)
     try resolve_superinterfaces(sources, mut declarations, mounts, libraries)
@@ -417,6 +419,119 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                 (try name(bytes, parsed, node(parsed, parameter_id))) { continue }
             inherent.push((ActiveItem(extension.id, offset + 1u32, extension.test_entry), present(parameter_id)))
         }
+        // Also register associated constants declared inside generic inherent extensions
+        // (e.g. `extend<T> Scalar<T> { const LENGTH: usize = 2usize }`).
+        for ext_i in 0usize..declarations[module_index].generic_extensions.len() {
+            let extension = declarations[module_index].generic_extensions[ext_i]
+            let item = node(parsed, extension.id)
+            let offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
+            if !item.kind.is(NodeKind.Extension) { continue }
+            let total = item.children.end - item.children.begin
+            var off = offset
+            if off < total && node(parsed, child(parsed, item, off)).kind.is(NodeKind.GenericParameters) { off += 1u32 }
+            if total != off + 2u32 { continue }
+            let target = node(parsed, child(parsed, item, off))
+            let members = node(parsed, child(parsed, item, off + 1u32))
+            if !members.kind.is(NodeKind.Members) { continue }
+            var generic_param_names = List<List<u8>>()
+            if off > offset {
+                let gparams = node(parsed, child(parsed, item, offset))
+                for gp in gparams.children.begin..gparams.children.end {
+                    let gnode = node(parsed, parsed.children[gp as usize])
+                    if gnode.children.end > gnode.children.begin,
+                        let success(gname) = capture name(bytes, parsed, node(parsed, child(parsed, gnode, 0u32))) {
+                        generic_param_names.push(gname.as_slice().to_vec())
+                    }
+                }
+            }
+            let base = if target.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, target, 0u32)) } else { target }
+            let owner_opt: InherentOwner? = match capture annotation_nominal(sources, declarations,
+                mounts[package_index], libraries, module_index, base) {
+                success(present(NominalType.Product(id))) => present(InherentOwner.Product(id)),
+                success(present(NominalType.Enumeration(id))) => present(InherentOwner.Enumeration(id)),
+                _ => none
+            }
+            let present(owner) = owner_opt else { continue }
+            let (owner_module, owner_kind, owner_index) = owner.identity()
+            let target_module = if owner_kind >= 2u8 { 0usize } else { owner_module }
+            for position in members.children.begin..members.children.end {
+                let id = parsed.children[position as usize]
+                let member_node = node(parsed, id)
+                if !member_node.kind.is(NodeKind.Constant) { continue }
+                var c_offset = 0u32
+                let c_children = member_node.children.end - member_node.children.begin
+                var vis_node: NodeId? = none
+                while c_offset < c_children {
+                    let cid = child(parsed, member_node, c_offset)
+                    let part = node(parsed, cid)
+                    if part.kind.is(NodeKind.Visibility) { vis_node = present(cid) }
+                    else if !part.kind.is(NodeKind.Attribute) && !part.kind.is(NodeKind.Modifier) { break }
+                    c_offset += 1u32
+                }
+                if c_offset + 2u32 < c_children {
+                    let member_span = member_node.span
+                    let visibility = if let present(vn) = vis_node {
+                        try item_visibility(bytes, parsed, node(parsed, vn), sources[module_index].parent.is_present(), member_span)
+                    } else { ModuleVisibility.Private }
+                    let const_name = try name(bytes, parsed, node(parsed, child(parsed, member_node, c_offset)))
+                    if declarations[target_module].inherent_constants.contains_key((owner_kind, owner_index, const_name.as_slice().to_vec())) {
+                        continue
+                    }
+                    let annotation = node(parsed, child(parsed, member_node, c_offset + 1u32))
+                    let initializer = child(parsed, member_node, c_offset + 2u32)
+                    let init_node = node(parsed, initializer)
+                    // Skip constants whose type or initializer mentions a generic type parameter of `extend<...>`.
+                    var mentions_generic = false
+                    if !generic_param_names.is_empty() {
+                        let span_text = read bytes[annotation.span.begin as usize..init_node.span.end as usize]
+                        for gp in generic_param_names.as_slice() {
+                            let glen = gp.len()
+                            if glen > 0usize && span_text.len() >= glen {
+                                var pos = 0usize
+                                while pos + glen <= span_text.len() {
+                                    if read span_text[pos..pos + glen] == gp.as_slice() {
+                                        let left_ok = pos == 0usize || !((span_text[pos - 1usize] >= 65u8 && span_text[pos - 1usize] <= 90u8) ||
+                                            (span_text[pos - 1usize] >= 97u8 && span_text[pos - 1usize] <= 122u8) ||
+                                            (span_text[pos - 1usize] >= 48u8 && span_text[pos - 1usize] <= 57u8) ||
+                                            span_text[pos - 1usize] == 95u8)
+                                        let right_ok = pos + glen == span_text.len() || !((span_text[pos + glen] >= 65u8 && span_text[pos + glen] <= 90u8) ||
+                                            (span_text[pos + glen] >= 97u8 && span_text[pos + glen] <= 122u8) ||
+                                            (span_text[pos + glen] >= 48u8 && span_text[pos + glen] <= 57u8) ||
+                                            span_text[pos + glen] == 95u8)
+                                        if left_ok && right_ok {
+                                            mentions_generic = true
+                                            break
+                                        }
+                                    }
+                                    pos += 1usize
+                                }
+                            }
+                            if mentions_generic { break }
+                        }
+                    }
+                    if mentions_generic { continue }
+                    let const_ty = if let present(pointee) = try static_read_pointee(bytes, parsed, annotation) {
+                        if pointee.kind.is(NodeKind.TypeName) &&
+                            read bytes[pointee.span.begin as usize..pointee.span.end as usize] == b"Text" {
+                            ConstantType.StaticText(child(parsed, member_node, c_offset + 1u32))
+                        } else {
+                            ConstantType.Deferred(child(parsed, member_node, c_offset + 1u32))
+                        }
+                    } else if annotation.kind.is(NodeKind.TypeTuple) || annotation.kind.is(NodeKind.TypeOptional) ||
+                        annotation.kind.is(NodeKind.TypeOutcome) || annotation.kind.is(NodeKind.TypePointer) ||
+                        annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypeBorrow) ||
+                        annotation.kind.is(NodeKind.TypeArray) || annotation.kind.is(NodeKind.TypeApply) ||
+                        (annotation.kind.is(NodeKind.TypeName) && primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]).is_none()) {
+                        ConstantType.Deferred(child(parsed, member_node, c_offset + 1u32))
+                    } else {
+                        ConstantType.Scalar(try scalar_type(bytes, annotation))
+                    }
+                    let const_idx = constants.len()
+                    constants.push(Constant(module_index, initializer, const_ty, visibility, none, false, false))
+                    let _ = declarations[target_module].inherent_constants.insert((owner_kind, owner_index, take const_name), const_idx)
+                }
+            }
+        }
         for (extension, region_binder) in inherent.as_slice() {
             let item = node(parsed, extension.id)
             let annotation = node(parsed, child(parsed, item, extension.offset))
@@ -504,13 +619,18 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                 if member_node.kind.is(NodeKind.Constant) {
                     var c_offset = 0u32
                     let c_children = member_node.children.end - member_node.children.begin
+                    var vis_node: mettle_syntax.SyntaxNode? = none
                     while c_offset < c_children {
                         let part = node(parsed, child(parsed, member_node, c_offset))
-                        if !part.kind.is(NodeKind.Attribute) && !part.kind.is(NodeKind.Visibility) && !part.kind.is(NodeKind.Modifier) { break }
+                        if part.kind.is(NodeKind.Visibility) { vis_node = present(part) }
+                        else if !part.kind.is(NodeKind.Attribute) && !part.kind.is(NodeKind.Modifier) { break }
                         c_offset += 1u32
                     }
-                    if c_offset < c_children {
+                    if c_offset + 2u32 < c_children {
                         let member_span = member_node.span
+                        let visibility = if let present(vn) = vis_node {
+                            try item_visibility(bytes, parsed, vn, sources[module_index].parent.is_present(), member_span)
+                        } else { ModuleVisibility.Private }
                         let const_name = try name(bytes, parsed, node(parsed, child(parsed, member_node, c_offset)))
                         if let InherentOwner.Enumeration(e) = owner {
                             if declarations[e.module_index].enumerations[e.index].variant_indices.contains_key(const_name) {
@@ -520,9 +640,30 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                         if declarations[target_module].inherent_methods.contains_key((owner_kind, owner_index, const_name.as_slice().to_vec())) {
                             throw CheckError(CheckPhase.Name, member_span, "duplicate associated item")
                         }
-                        if inherent_consts.insert((owner_kind, target_module, owner_index, take const_name), member_span).is_present() {
+                        if inherent_consts.insert((owner_kind, target_module, owner_index, const_name.as_slice().to_vec()), member_span).is_present() {
                             throw CheckError(CheckPhase.Name, member_node.span, "duplicate associated constant")
                         }
+                        let annotation = node(parsed, child(parsed, member_node, c_offset + 1u32))
+                        let initializer = child(parsed, member_node, c_offset + 2u32)
+                        let const_ty = if let present(pointee) = try static_read_pointee(bytes, parsed, annotation) {
+                            if pointee.kind.is(NodeKind.TypeName) &&
+                                read bytes[pointee.span.begin as usize..pointee.span.end as usize] == b"Text" {
+                                ConstantType.StaticText(child(parsed, member_node, c_offset + 1u32))
+                            } else {
+                                ConstantType.Deferred(child(parsed, member_node, c_offset + 1u32))
+                            }
+                        } else if annotation.kind.is(NodeKind.TypeTuple) || annotation.kind.is(NodeKind.TypeOptional) ||
+                            annotation.kind.is(NodeKind.TypeOutcome) || annotation.kind.is(NodeKind.TypePointer) ||
+                            annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypeBorrow) ||
+                            annotation.kind.is(NodeKind.TypeArray) || annotation.kind.is(NodeKind.TypeApply) ||
+                            (annotation.kind.is(NodeKind.TypeName) && primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]).is_none()) {
+                            ConstantType.Deferred(child(parsed, member_node, c_offset + 1u32))
+                        } else {
+                            ConstantType.Scalar(try scalar_type(bytes, annotation))
+                        }
+                        let const_idx = constants.len()
+                        constants.push(Constant(module_index, initializer, const_ty, visibility, none, false, false))
+                        let _ = declarations[target_module].inherent_constants.insert((owner_kind, owner_index, take const_name), const_idx)
                     }
                     continue
                 }

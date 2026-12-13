@@ -303,6 +303,12 @@ internal fn field_value_base<region r>(read context: Context<region r>, read bod
     let spelling = try name(context.source.bytes.as_slice(), parsed, root)
     if context.resolve(body, spelling).is_present() { return true }
     if base.kind.is(NodeKind.Field) && primitive_scalar(spelling.as_slice()).is_present() { return true }
+    if base.kind.is(NodeKind.Field) {
+        if let success(present(_)) = capture super.super.resolution.name_lookup.associated_constant_target(context, body,
+            node(parsed, child(parsed, base, 0u32)), node(parsed, child(parsed, base, 1u32)), base.span) {
+            return true
+        }
+    }
     (try constant_target(context, context.owner.module_index, spelling, root.span)).is_present()
 }
 

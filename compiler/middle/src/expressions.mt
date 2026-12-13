@@ -68,6 +68,14 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                     builder.work.push(Work.Borrow(if a_param { MutArgument.Parameter(a_idx) } else { MutArgument.Local(slot_id, parsed.nodes[inner.index as usize].span) }, parsed.nodes[inner.index as usize].span, sp == b"mut"))
                     return
                 }
+                if (sp == b"mut" || sp == b"read"), parsed.nodes[inner.index as usize].kind.is(NodeKind.Index),
+                    let present(inf) = expressions.expression(inner), inf.binding.is_none() {
+                    let idx_node = parsed.nodes[inner.index as usize]
+                    builder.work.push(Work.SliceIndex(idx_node.span, sp == b"mut"))
+                    builder.work.push(Work.Evaluate(child(parsed, idx_node, 1usize)))
+                    builder.work.push(Work.Evaluate(child(parsed, idx_node, 0usize)))
+                    return
+                }
                 if sp == b"take", parsed.nodes[inner.index as usize].kind.is(NodeKind.Field),
                     let present(ff) = expressions.expression(inner),
                     let present(Binding.ProjectPlace(_, member) | Binding.Project(_, member)) = ff.binding {
@@ -326,19 +334,27 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
         if owns_value(checked, builder.types, ty) { try builder.protect(ty, span) }
         return
     }
-    if let present(Binding.Constant(_)) = fact.binding {
-        let present(scalar) = fact.scalar else { throw LoweringError.Inconsistent(span) }
-        let present(bits) = fact.integer else { throw LoweringError.Inconsistent(span) }
-        if scalar.is(Scalar.Bool) {
-            builder.emit(Operation.Boolean(bits != 0u128), scalar, span)
-        } else if scalar.is_float() {
-            builder.emit(Operation.Float(scalar, bits as u64), scalar, span)
-        } else {
-            builder.emit(Operation.Integer(scalar, bits), scalar, span)
+    if let present(Binding.Constant(cidx)) = fact.binding {
+        if let present(scalar) = fact.scalar, let present(bits) = fact.integer {
+            if scalar.is(Scalar.Bool) {
+                builder.emit(Operation.Boolean(bits != 0u128), scalar, span)
+            } else if scalar.is_float() {
+                builder.emit(Operation.Float(scalar, bits as u64), scalar, span)
+            } else {
+                builder.emit(Operation.Integer(scalar, bits), scalar, span)
+            }
+            return
         }
-        return
+        if !checked.is_empty(), let present(helper) = checked[0usize].constant_helpers.get(cidx) {
+            let target = *helper
+            let res = checked[target.module_index].functions[target.index].result
+            builder.emit_value(Operation.Call(FunctionId(target.module_index, target.index), List<usize>()), res, span)
+            if owns_value(checked, builder.types, res) { try builder.protect(res, span) }
+            return
+        }
+        throw LoweringError.Inconsistent(span)
     }
-    if let present(Binding.StaticScalar(index)) = fact.binding {
+    if !item.kind.is(NodeKind.Assign), let present(Binding.StaticScalar(index)) = fact.binding {
         let present(scalar) = fact.scalar else { throw LoweringError.Inconsistent(span) }
         builder.emit_value(Operation.StaticAddress(StaticId(index)), builder.types.place(Pointee.Scalar(scalar), PointerAccess.Read), span)
         let address = try builder.pop_value(span)
@@ -664,8 +680,9 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                 if clauses.kind.is(NodeKind.Conditions) {
                     for position in clauses.children.begin..clauses.children.end {
                         let clause = parsed.children[position as usize]
-                        let present(condition_fact) = expressions.expression(clause) else { throw LoweringError.Inconsistent(span) }
-                        if let present(Binding.OptionalPattern(_)) = condition_fact.binding {
+                        let is_opt = if let present(condition_fact) = expressions.expression(clause),
+                            let present(Binding.OptionalPattern(_)) = condition_fact.binding { true } else { false }
+                        if is_opt || parsed.nodes[clause.index as usize].kind.is(NodeKind.Condition) {
                             builder.work.push(Work.ContinueLoop(span))
                             builder.work.push(Work.LeaveScope(builder.locals.len(), span))
                             builder.work.push(Work.WhileClause(id, clauses.children.begin, clauses.children.end))
@@ -1198,6 +1215,20 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                     builder.work.push(Work.Borrow(if a_param { MutArgument.Parameter(a_idx) } else { MutArgument.Local(slot_id, parsed.nodes[inner.index as usize].span) }, parsed.nodes[inner.index as usize].span, spelling == b"mut"))
                     return
                 }
+                else if (spelling == b"mut" || spelling == b"read"), parsed.nodes[inner.index as usize].kind.is(NodeKind.Index),
+                    let present(inf) = expressions.expression(inner) {
+                    if let present(Binding.ArrayIndex(addressed)) = inf.binding {
+                        try schedule_array_index(mut builder, source, parsed, checked, expressions, signature, inner, addressed, false)
+                        return
+                    }
+                    if inf.binding.is_none() {
+                        let idx_node = parsed.nodes[inner.index as usize]
+                        builder.work.push(Work.SliceIndex(idx_node.span, spelling == b"mut"))
+                        builder.work.push(Work.Evaluate(child(parsed, idx_node, 1usize)))
+                        builder.work.push(Work.Evaluate(child(parsed, idx_node, 0usize)))
+                        return
+                    }
+                }
                 else if spelling != b"take" && spelling != b"read" && spelling != b"mut" && spelling != b"*" { throw LoweringError.Inconsistent(span) }
                 if spelling == b"*" { builder.work.push(Work.LoadView(span)) }
                 builder.work.push(Work.Evaluate(inner))
@@ -1266,7 +1297,8 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                     return
                 }
             } else {
-                builder.work.push(Work.SliceIndex(span, false))
+                let writable_idx = if let present(Binding.MutableSliceIndex) = fact.binding { true } else { false }
+                builder.work.push(Work.SliceIndex(span, writable_idx))
                 builder.work.push(Work.Evaluate(child(parsed, item, 1)))
             }
             builder.work.push(Work.Evaluate(child(parsed, item, 0)))
@@ -1370,7 +1402,9 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                     if expressions.local_is_taken(id) { builder.blocks[builder.current].locals.push(LocalEvent.Read(id, span)) }
                     let position = try builder.local_position(id, span)
                     let value = builder.locals[position].value
-                    let loaded = if let present(view) = fact.view, builder.types.product_place(view).is_present() { value }
+                    let loaded = if fact.pointer.is_present() { value }
+                        else if !expressions.local_is_addressed(id), let present((_, PointerAccess.Mut)) = builder.types.scalar_place(value.value_type) { value }
+                        else if let present(view) = fact.view, builder.types.is_place(view) || builder.types.pointer_of(view).is_present() { value }
                         else if let present(st) = builder.types.stored_type(value.value_type), owns_value(checked, builder.types, st) { value }
                         else { try builder.load(value, span) }
                     builder.values.push(loaded)

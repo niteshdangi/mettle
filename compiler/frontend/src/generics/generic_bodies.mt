@@ -15,7 +15,7 @@ import super.super.types.nominal_types.{ byte_slice_annotation, inherited_read_c
     thin_pointee };
 import super.super.declaration.declaration_syntax.{ const_array_count, contains_generic_parameter, dependent_pointer, enumeration, generic_parameter, parameter_annotation,
     required_parameter_count, thin_pointer_access };
-import super.super.resolution.name_lookup.{ constant_target, constructor_target, declared_module, function_target, generated_constructor, inherent_instance_target, inherent_method_declaration, inside_module, module_path_target, ref_cell_new_root,
+import super.super.resolution.name_lookup.{ constant_target, constructor_target, declared_module, function_target, generated_constructor, inherent_constant_lookup, inherent_instance_target, inherent_method_declaration, inside_module, module_path_target, ref_cell_new_root,
     static_method_declaration, visible_nominal };
 import super.super.resolution.intrinsics.{ core_ptr_fn, intrinsic_root, macro_reference_scope, operator_span, type_query, unshadowed_core_module };
 import super.obligations.{ check_generic_format_argument, check_generic_mut_method, dependent_product_instance, generic_obligations, has_resolved_obligations, nominal_bound, require_abstract_interface,
@@ -834,10 +834,28 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
             if moved.find_local(spelling.as_slice()).is_none() && !parameters.contains_key(spelling) {
                 components.push(head)
                 components.reverse()
+                let member = node(parsed, child(parsed, application, 1u32))
+                let member_sp = try name(bytes, parsed, member)
+                let arguments = node(parsed, child(parsed, item, 1u32))
+                if components.len() == 2usize,
+                    let success(c0) = capture name(bytes, parsed, components[0usize]),
+                    let success(c1) = capture name(bytes, parsed, components[1usize]) {
+                    if c0.as_slice() == b"core" && c1.as_slice() == b"pin" &&
+                        member_sp.as_slice() == b"pin" &&
+                        arguments.children.end - arguments.children.begin == 1u32 {
+                        return try check_generic_value(context, signature, parameters, mut moved,
+                            child(parsed, arguments, 0u32), true, false)
+                    }
+                    if c0.as_slice() == b"core" && c1.as_slice() == b"intrinsics" &&
+                        member_sp.as_slice() == b"fn_addr" &&
+                        arguments.children.end - arguments.children.begin == 1u32 {
+                        let _ = try check_generic_value(context, signature, parameters, mut moved,
+                            child(parsed, arguments, 0u32), false, false)
+                        return GenericType.Store(scalar_to_store(Scalar.Usize))
+                    }
+                }
                 if let success(scope) = capture module_path_target(context, components.as_slice(), application.span) {
-                    let member = node(parsed, child(parsed, application, 1u32))
-                    let target = try function_target(context, scope, try name(bytes, parsed, member), member.span)
-                    let arguments = node(parsed, child(parsed, item, 1u32))
+                    let target = try function_target(context, scope, member_sp, member.span)
                     if let present(at) = capturing {
                         return try check_effect_target(context, signature, parameters, mut moved, target, arguments, at)
                     }
@@ -877,12 +895,17 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
         throw unsupported(span)
     }
     if application.kind.is(NodeKind.Field) && (signature.implicit_read ||
+        node(parsed, child(parsed, application, 0u32)).kind.is(NodeKind.Call) ||
         (try generic_place_root(context, signature, parameters, moved,
             node(parsed, child(parsed, application, 0u32)))).is_present()) {
         let base = node(parsed, child(parsed, application, 0u32))
         let method = node(parsed, child(parsed, application, 1u32))
         let method_name = try name(bytes, parsed, method)
         let args = node(parsed, child(parsed, item, 1u32))
+        if method_name.as_slice() == b"as_mut" && args.children.begin == args.children.end && capturing.is_none() {
+            return try check_generic_value(context, signature, parameters, mut moved,
+                child(parsed, application, 0u32), false, false, none, true)
+        }
         if method_name.as_slice() == b"is" && base.kind.is(NodeKind.Field) &&
             args.children.end - args.children.begin == 1u32 && capturing.is_none() {
             let actual = try check_generic_value(context, signature, parameters, mut moved,
@@ -946,9 +969,13 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
             return GenericType.Store(scalar_to_store(Scalar.Usize))
         }
         if !base.kind.is(NodeKind.Name) {
-            if args.children.begin != args.children.end || capturing.is_present() { throw unsupported(item.span) }
+            if capturing.is_present() { throw unsupported(item.span) }
             let value = try check_generic_value(context, signature, parameters, mut moved,
                 child(parsed, application, 0u32), false, false, none, true)
+            if let GenericType.Parameter(index) | GenericType.MutParameter(index) = value {
+                return try check_generic_mut_method(context, signature, parameters, mut moved, index, method, args, capturing)
+            }
+            if args.children.begin != args.children.end { throw unsupported(item.span) }
             if let present(result) = try generic_optional_method(context, mut moved, value, method_name, method.span, none) {
                 return result
             }
@@ -1228,14 +1255,22 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
             if moved.find_local(root_name.as_slice()).is_none() && !parameters.contains_key(root_name) {
                 components.push(head)
                 components.reverse()
-                if components.len() == 2usize &&
-                    read bytes[components[0usize].span.begin as usize..components[0usize].span.end as usize] == b"core" &&
-                    read bytes[components[1usize].span.begin as usize..components[1usize].span.end as usize] == b"intrinsics" &&
-                    member_name.as_slice() == b"fn_addr" &&
-                    args.children.end - args.children.begin == 1u32 {
-                    let _ = try check_generic_value(context, signature, parameters, mut moved,
-                        child(parsed, args, 0u32), false, false)
-                    return GenericType.Store(mettle_types.store.records.TypeId.usize())
+                if components.len() == 2usize,
+                    let success(c0) = capture name(bytes, parsed, components[0usize]),
+                    let success(c1) = capture name(bytes, parsed, components[1usize]) {
+                    if c0.as_slice() == b"core" && c1.as_slice() == b"pin" &&
+                        member_name.as_slice() == b"pin" &&
+                        args.children.end - args.children.begin == 1u32 {
+                        return try check_generic_value(context, signature, parameters, mut moved,
+                            child(parsed, args, 0u32), true, false)
+                    }
+                    if c0.as_slice() == b"core" && c1.as_slice() == b"intrinsics" &&
+                        member_name.as_slice() == b"fn_addr" &&
+                        args.children.end - args.children.begin == 1u32 {
+                        let _ = try check_generic_value(context, signature, parameters, mut moved,
+                            child(parsed, args, 0u32), false, false)
+                        return GenericType.Store(mettle_types.store.records.TypeId.usize())
+                    }
                 }
                 if let success(target_module) = capture module_path_target(context, components.as_slice(), base.span) {
                     if let success(target) = capture function_target(context, target_module, member_name, member.span) {
@@ -1379,6 +1414,16 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
         }
         let member = node(parsed, child(parsed, callee, 1u32))
         let present(method) = try static_method_declaration(context, scope, spelling, owner.span, member) else {
+            let msp = try name(bytes, parsed, member)
+            if let success(present(NominalType.Product(prod))) = capture visible_nominal(context, scope, spelling, owner.span),
+                has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
+                    context.libraries, prod, msp, false) {
+                let args = node(parsed, child(parsed, item, 1u32))
+                for ai in 0u32..(args.children.end - args.children.begin) {
+                    let _ = try check_generic_value(context, signature, parameters, mut moved, child(parsed, args, ai), false, false)
+                }
+                return GenericType.DeferredResult(child(parsed, callee, 0u32))
+            }
             throw unsupported(callee.span)
         }
         method
@@ -1647,7 +1692,15 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
             if has_receiver {
                 let recv_op = child(parsed, arguments, 0u32)
                 let recv_actual = try check_generic_value(context, signature, parameters, mut moved, recv_op, false, take_receiver)
-                try require_generic_type(recv_actual, GenericType.Parameter(slot), node(parsed, recv_op).span)
+                let expected_recv = match shape.receiver_mode {
+                    interfaces.Receiver.Read => if let GenericType.ReadParameter(s) = recv_actual, s == slot { GenericType.ReadParameter(slot) }
+                        else if let GenericType.MutParameter(s) = recv_actual, s == slot { GenericType.MutParameter(slot) }
+                        else { GenericType.Parameter(slot) },
+                    interfaces.Receiver.Mut => if let GenericType.MutParameter(s) = recv_actual, s == slot { GenericType.MutParameter(slot) }
+                        else { GenericType.Parameter(slot) },
+                    _ => GenericType.Parameter(slot)
+                }
+                try require_generic_type(recv_actual, expected_recv, node(parsed, recv_op).span)
             }
             for position in 0usize..shape.parameters.len() {
                 let formal = node(source.syntax, shape.parameters[position])
@@ -1908,6 +1961,12 @@ fn check_concrete_plain_method<region r>(read context: Context<region r>, read s
 
 fn generic_optional_method<region r>(read context: Context<region r>, mut moved: GenericMoves, value: GenericType,
     read method: List<u8>, span: Span, root: usize?): GenericType? throws CheckError {
+    if let GenericType.OptionalParameter(_) | GenericType.DeferredResult(_) = value {
+        if method.as_slice() == b"is_none" || method.as_slice() == b"is_present" {
+            return present(GenericType.Store(scalar_to_store(Scalar.Bool)))
+        }
+        return none
+    }
     let present(payload) = gt_optional(context.types.store, value) else { return none }
     if method.as_slice() == b"is_none" || method.as_slice() == b"is_present" {
         return present(GenericType.Store(scalar_to_store(Scalar.Bool)))
@@ -2228,6 +2287,29 @@ fn check_generic_field<region r>(read context: Context<region r>, read signature
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let base = node(parsed, child(parsed, item, 0u32))
+    if base.kind.is(NodeKind.GenericApply) {
+        let gbase = node(parsed, child(parsed, base, 0u32))
+        if gbase.kind.is(NodeKind.Name) {
+            let osp = try name(bytes, parsed, gbase)
+            if let present(nom) = try visible_nominal(context, context.owner.module_index, osp, gbase.span) {
+                let owner_opt: InherentOwner? = match nom {
+                    NominalType.Product(p) => present(InherentOwner.Product(p)),
+                    NominalType.Enumeration(e) => present(InherentOwner.Enumeration(e)),
+                    NominalType.Text => present(InherentOwner.Text),
+                    _ => none
+                }
+                if let present(owner) = owner_opt {
+                    let member = node(parsed, child(parsed, item, 1u32))
+                    let msp = try name(bytes, parsed, member)
+                    if let present(cidx) = try inherent_constant_lookup(context, owner, msp, item.span) {
+                        if let ConstantType.Scalar(sc) = context.constants[cidx].ty {
+                            return GenericType.Store(scalar_to_store(sc))
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let present(id) = try generic_enum_owner(context, signature, parameters, moved, base) {
         let member = node(parsed, child(parsed, item, 1u32))
         let enumeration = read context.declarations[id.module_index].enumerations[id.index]
@@ -2241,6 +2323,31 @@ fn check_generic_field<region r>(read context: Context<region r>, read signature
         let present(slot) = parameters.get(try name(bytes, parsed, base)),
         let GenericType.ReadInterface(_) = signature.parameters[*slot] {
         throw CheckError(CheckPhase.Type, item.span, "field access requires a product value")
+    }
+    if base.kind.is(NodeKind.Name) {
+        let base_sp = try name(bytes, parsed, base)
+        let dep_info: (ProductId, usize)? = if let present(index) = moved.find_local(base_sp.as_slice()) {
+            dependent_product_parts(moved.locals[index].value)
+        } else if let present(slot) = parameters.get(base_sp) {
+            dependent_product_parts(signature.parameters[*slot])
+        } else { none }
+        if let present((template, _)) = dep_info {
+            let member = node(parsed, child(parsed, item, 1u32))
+            let field_name = try name(bytes, parsed, member)
+            let tpl_src = source_file(context.sources, template.module_index)
+            let tpl_header = read context.declarations[template.module_index].products[template.index]
+            for pos in tpl_header.members.children.begin..tpl_header.members.children.end {
+                let fnode = node(tpl_src.syntax, tpl_src.syntax.children[pos as usize])
+                if fnode.kind.is(NodeKind.Destructor) || fnode.kind.is(NodeKind.Function) { continue }
+                let (fname, fann, _) = try product_member(tpl_src.bytes.as_slice(), tpl_src.syntax, fnode)
+                if fname.as_slice() == field_name.as_slice() {
+                    if let success(sc) = capture scalar_type(tpl_src.bytes.as_slice(), fann) {
+                        return GenericType.Store(scalar_to_store(sc))
+                    }
+                    break
+                }
+            }
+        }
     }
     let actual = try check_generic_value(context, signature, parameters, mut moved,
         child(parsed, item, 0u32), false, false, none, true)
@@ -3372,6 +3479,48 @@ fn check_generic_match<region r>(read context: Context<region r>, read signature
         let access = parsed.tokens[token as usize].span
         if read bytes[access.begin as usize..access.end as usize] != b"take" { throw unsupported(access) }
         let value = try check_generic_value(context, signature, parameters, mut moved, source, false, true)
+        if let GenericType.DeferredResult(_) = value {
+            let before = moved.slots.as_slice().to_vec()
+            var joined = before.as_slice().to_vec()
+            var arm_result = GenericType.Store(scalar_to_store(Scalar.Never))
+            for position in (item.children.begin + 1u32)..item.children.end {
+                let arm = node(parsed, parsed.children[position as usize])
+                let pattern = node(parsed, child(parsed, arm, 0u32))
+                let body_id = child(parsed, arm, (arm.children.end - arm.children.begin) - 1u32)
+                moved.slots = before.as_slice().to_vec()
+                let scope = moved.locals.len()
+                // Bind single payload identifier for enum variant patterns like `Poll.Ready(value)`.
+                if pattern.kind.is(NodeKind.Call) && pattern.children.end - pattern.children.begin == 2u32 {
+                    let pargs = node(parsed, child(parsed, pattern, 1u32))
+                    if pargs.children.end - pargs.children.begin == 1u32 {
+                        let p0 = node(parsed, child(parsed, pargs, 0u32))
+                        if p0.kind.is(NodeKind.Name) {
+                            let bname = try name(bytes, parsed, p0)
+                            if bname.as_slice() != b"_" {
+                                let payload_ty = match signature.result {
+                                    GenericType.Store(tid) => GenericType.Store(tid),
+                                    GenericType.TupleResult(tid) => {
+                                        let tnode = node(parsed, tid)
+                                        if tnode.children.end > tnode.children.begin,
+                                            let success(sc) = capture scalar_type(bytes, node(parsed, child(parsed, tnode, 0u32))) {
+                                            GenericType.Store(scalar_to_store(sc))
+                                        } else { GenericType.Store(scalar_to_store(Scalar.I32)) }
+                                    },
+                                    _ => signature.result
+                                }
+                                moved.bind(take bname, payload_ty)
+                            }
+                        }
+                    }
+                }
+                let ty = try check_generic_value(context, signature, parameters, mut moved, body_id, tail, false, expected)
+                moved.restore(scope)
+                for idx in 0usize..joined.len() { joined[idx] = joined[idx] || moved.slots[idx] }
+                if let present(Scalar.Never) = gt_scalar(arm_result) { arm_result = ty }
+            }
+            moved.slots = take joined
+            return arm_result
+        }
         if let GenericType.Outcome(_, _) | GenericType.CapturedOutcome(_, _) = value {}
         else { throw unsupported(node(parsed, source).span) }
         value

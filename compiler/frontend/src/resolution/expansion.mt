@@ -73,7 +73,7 @@ fn invocation_target(read sources: List<SourceModule>, read declarations: List<D
             let present(step) = link else {
                 throw CheckError(CheckPhase.Name, invocation.span, "unresolved or inaccessible module")
             }
-            if !super.super.visible_at(sources, scope, from, step.visibility) { blocked = true }
+            if !super.super.visible_at(sources, scope, from, step.visibility) && !inside_module(sources, scope, from) { blocked = true }
             scope = step.index
         }
     }

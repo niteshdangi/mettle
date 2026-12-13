@@ -89,6 +89,18 @@ fn format_product_name<region r>(read context: Context<region r>, id: ProductId,
     let header = read context.declarations[id.module_index].products[id.index]
     if let present(app) = header.application.as_view() {
         let origin = read context.declarations[app.origin.module_index].products[app.origin.index]
+        if origin.name == b"Heap" && app.arguments.len() >= 1usize {
+            let is_global = app.arguments.len() == 1usize || (app.arguments.len() == 2usize && {
+                if let present(Pointee.Product(alloc_id)) = context.types.store.identity_pointee(app.arguments[1usize]) {
+                    context.declarations[alloc_id.module_index].products[alloc_id.index].name == b"Global"
+                } else { false }
+            })
+            if is_global {
+                out.push_str("heap ")
+                format_type_identity(context, app.arguments[0usize], mut out)
+                return
+            }
+        }
         out.push_str(String.from_utf8_lossy(origin.name.as_slice()).as_text())
         if !app.arguments.is_empty() {
             out.push_str("<")
@@ -650,7 +662,7 @@ extend BodyFacts {
     mut fn resolve_constants(read values: List<constants.Value?>): Unit {
         for index in 0usize..self.expressions.len() {
             if let present(fact) = self.expressions[index], let present(Binding.Constant(target)) = fact.binding {
-                let present(value) = values[target] else { panic("missing evaluated constant") }
+                let present(value) = values[target] else { continue }
                 let (binding, bits) = match value {
                     constants.Value.Bits(bits) => (fact.binding, present(bits)),
                     constants.Value.Identity(identity) => (present(Binding.TypeIdentity(identity)), none),
@@ -728,7 +740,7 @@ pub type Product {
 pub type EnumVariant {
     pub name: List<u8>
     pub discriminant_bits: u128
-    fields: IndexRange
+    pub fields: IndexRange
     pub types: List<DataType>
 }
 
@@ -775,6 +787,7 @@ pub type CheckedModule {
     pub entry: usize?
     pub erased_shapes: List<mettle_types.ErasedShape>
     pub types: mettle_types.TypeStore
+    pub constant_helpers: Map<usize, FunctionId>
 }
 
 pub type SourceFile {
@@ -981,6 +994,7 @@ type Declarations {
     inherent_extensions: List<ActiveItem>
     generic_extensions: List<ActiveItem>
     inherent_methods: Map<(u8, usize, List<u8>), FunctionDeclaration>
+    inherent_constants: Map<(u8, usize, List<u8>), usize>
     constructors: Map<usize, FunctionDeclaration>
     interface_defaults: Map<usize, (interfaces.InterfaceId, usize)>
     coroutines: Map<usize, (FunctionId, EnumId, DataType)>
@@ -1188,6 +1202,7 @@ type Body {
     propagating: bool
     effect: DataType?
     asynchronous: bool
+    inferring_result: bool
     detail: String
     mismatch: TypeMismatch?
 }
@@ -1500,7 +1515,7 @@ fn root_node(read parsed: Parsed): SyntaxNode throws CheckError {
     root
 }
 
-fn scalar_type(read bytes: [u8], annotation: SyntaxNode): Scalar throws CheckError {
+internal fn scalar_type(read bytes: [u8], annotation: SyntaxNode): Scalar throws CheckError {
     if !annotation.kind.is(NodeKind.TypeName) || annotation.children.end - annotation.children.begin != 1u32 {
         throw unsupported(annotation.span)
     }
@@ -2130,9 +2145,10 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     executable: bool, mut detail: String, read libraries: Map<List<u8>, usize> = Map<List<u8>, usize>()): List<CheckedModule> throws CheckError {
     if sources.is_empty() { throw unsupported(Span(0, 0, 0)) }
     var clock = std.time.now()
-    let (scopes, constant_items) = try collect_scopes(sources, mounts, libraries, false)
+    let (scopes, raw_constant_items) = try collect_scopes(sources, mounts, libraries, false)
     phase_time("scopes", mut clock)
     var declarations = take scopes
+    var constant_items = take raw_constant_items
     // Erased shapes first: owner applications over `any I` (`heap any I`) carry their shape.
     collect_erased_types(sources, mut declarations, mounts, libraries)
     var registry = TypeRegistry.new(sources.len())
@@ -2155,7 +2171,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     }
     var product_states = try layout_products(sources, mut declarations, mounts, libraries, mut registry.store)
     phase_time("types and layouts", mut clock)
-    try resolve_signatures(mut registry.store, sources, mut declarations, mut product_states, mounts, libraries)
+    try resolve_signatures(mut registry.store, sources, mut declarations, mut constant_items, mut product_states, mounts, libraries)
     phase_time("signatures", mut clock)
     match capture resolve_defaults(mut registry.store, sources, mut declarations, product_states) {
         success(_) => {},
@@ -2222,7 +2238,8 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                         try materialize_generic_apply_product(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, scope, callee_id, span, empty_env)
                         link_all(sources, declarations, libraries, mut registry)
-                        if !declarations[scope].product_applications.contains_key(span.begin) { throw unsupported(span) }
+                        if !declarations[scope].product_applications.contains_key(span.begin) &&
+                            !declarations[scope].enum_applications.contains_key(span.begin) { throw unsupported(span) }
                     },
                     present(_) => { panic("invalid generic body product demand") }
                 }
@@ -2238,7 +2255,58 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     }
     let no_type_arguments = List<GenericArgument>()
     var initializers = with_capacity<BodyFacts>(constant_items.len())
-    for constant in constant_items.as_slice() {
+    var deferred_helpers = List<(usize, usize, DataType, NodeId, usize)>()
+    for cidx in 0usize..constant_items.len() {
+        let constant = constant_items[cidx]
+        if let ConstantType.StaticProduct(ann_id, _) | ConstantType.Deferred(ann_id) = constant.ty, !constant.elements.is_present() {
+            let owner = constant.module_index
+            let annotation = node(source_file(sources, owner).syntax, ann_id)
+            if let success(dt) = capture signature_type(registry.store, sources, declarations, product_states,
+                mounts[sources[owner].package_index], libraries, owner, annotation, true, true) {
+                let expected_vt = ValueType.from_data(registry.store, dt)
+                let context = Context(source_file(sources, owner), read sources, FunctionId(owner, 0usize), read declarations,
+                    read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
+                    no_type_arguments.as_slice(), read applications.tuples, read registry)
+                match take capture check_body_with_detail(context, constant.initializer, expected_vt, true, false, false, mut detail) {
+                    success(definition) => {
+                        match take definition {
+                            CheckedDefinition.Body(facts, locals, _) => {
+                                deferred_helpers.push((cidx, owner, dt, constant.initializer, locals))
+                                initializers.push(take facts)
+                                continue
+                            },
+                            _ => {}
+                        }
+                    },
+                    failure(error) => {
+                        if let CheckPhase.Type = error.phase {
+                            throw error
+                        }
+                        detail = alloc.string.from_text("")
+                        match take capture check_body_with_detail(context, constant.initializer, expected_vt, false, false, false, mut detail) {
+                            success(definition2) => {
+                                match take definition2 {
+                                    CheckedDefinition.Body(facts2, locals2, _) => {
+                                        deferred_helpers.push((cidx, owner, dt, constant.initializer, locals2))
+                                        initializers.push(take facts2)
+                                        continue
+                                    },
+                                    _ => {}
+                                }
+                            },
+                            failure(error2) => {
+                                if let CheckPhase.Type = error2.phase {
+                                    throw error2
+                                }
+                                detail = alloc.string.from_text("")
+                            }
+                        }
+                    }
+                }
+            }
+            initializers.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>(), List<(usize, ValueType)>()))
+            continue
+        }
         if constant.elements.is_present() || (if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct(_, _) | ConstantType.Deferred(_) = constant.ty { true } else { false }) {
             initializers.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>(), List<(usize, ValueType)>()))
             continue
@@ -2686,6 +2754,74 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     }
     bodies.reverse()
     product_states.reverse()
+    {
+        var await_edges = Map<(usize, usize), List<(ProductId, Span)>>()
+        var coro_order = List<(usize, usize)>()
+        for m in 0usize..declarations.len() {
+            let bmod = read bodies[bodies.len() - 1usize - m]
+            let src = source_file(sources, m)
+            let parsed = read src.syntax
+            for fn_idx in 0usize..declarations[m].functions.len() {
+                if let present(akind) = declarations[m].async_functions.get(fn_idx),
+                    let AsyncKind.Poll(coro_id, _, _, _, _) = *akind,
+                    fn_idx < bmod.len() {
+                    let key = (coro_id.module_index, coro_id.index)
+                    let base_node = bmod[fn_idx].first_node()
+                    var edges = List<(ProductId, Span)>()
+                    for ei in 0usize..bmod[fn_idx].expression_count() {
+                        let nid = NodeId((base_node + ei) as u32)
+                        if let present(f) = bmod[fn_idx].expression(nid),
+                            let present(Binding.Await(_, fut_id)) = f.binding {
+                            let await_n = node(parsed, nid)
+                            let err_span = if await_n.kind.is(NodeKind.Await) && await_n.children.end > await_n.children.begin {
+                                node(parsed, child(parsed, await_n, 0u32)).span
+                            } else { await_n.span }
+                            edges.push((fut_id, err_span))
+                        }
+                    }
+                    if !edges.is_empty() {
+                        coro_order.push((key.0, key.1))
+                        let _ = await_edges.insert(key, take edges)
+                    }
+                }
+            }
+        }
+        var visited = Set<(usize, usize)>()
+        for idx in 0usize..coro_order.len() {
+            let start_m = coro_order[idx].0
+            let start_i = coro_order[idx].1
+            if visited.contains((start_m, start_i)) { continue }
+            var active = Set<(usize, usize)>()
+            var stack = List<((usize, usize), usize, Span)>()
+            stack.push(((start_m, start_i), 0usize, Span(0, 0, 0)))
+            let _ = active.insert((start_m, start_i))
+            while !stack.is_empty() {
+                let top_idx = stack.len() - 1usize
+                let cur_m = stack[top_idx].0.0
+                let cur_i = stack[top_idx].0.1
+                let next_i = stack[top_idx].1
+                let has_more = if let present(list) = await_edges.get((cur_m, cur_i)) { next_i < list.len() } else { false }
+                if !has_more {
+                    let _ = active.remove((cur_m, cur_i))
+                    let _ = visited.insert((cur_m, cur_i))
+                    let _ = stack.pop()
+                    continue
+                }
+                stack[top_idx].1 = next_i + 1usize
+                let (nxt_p, edge_sp) = (*await_edges.get((cur_m, cur_i)).or_panic())[next_i]
+                let nxt_m = nxt_p.module_index
+                let nxt_i = nxt_p.index
+                if active.contains((nxt_m, nxt_i)) {
+                    let report_sp = if stack.len() > 1usize { stack[1usize].2 } else { edge_sp }
+                    throw CheckError(CheckPhase.Type, report_sp, "recursive async future cycle")
+                }
+                if !visited.contains((nxt_m, nxt_i)) {
+                    let _ = active.insert((nxt_m, nxt_i))
+                    stack.push(((nxt_m, nxt_i), 0usize, edge_sp))
+                }
+            }
+        }
+    }
     link_all(sources, declarations, libraries, mut registry)
     phase_time("finish", mut clock)
     var result = List<CheckedModule>()
@@ -2718,7 +2854,21 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             core.mem.replace(mut registry.store, mettle_types.TypeStore.new())
         } else { mettle_types.TypeStore.new() }
         result.push(CheckedModule(take arrays, take storage, take scope.callables, take functions, take products, take scope.enumerations,
-            take scope_bodies, take scope.async_functions, if result.is_empty() { entry } else { none }, take scope.erased_shapes, take store))
+            take scope_bodies, take scope.async_functions, if result.is_empty() { entry } else { none }, take scope.erased_shapes, take store,
+            Map<usize, FunctionId>()))
+    }
+    if !deferred_helpers.is_empty() && !result.is_empty() {
+        for (cidx, owner, dt, init_node, locals) in deferred_helpers.as_slice() {
+            var facts = core.mem.replace(mut initializers[cidx], BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>(), List<(usize, ValueType)>()))
+            if !values.is_empty() {
+                facts.resolve_constants(values)
+            }
+            let fn_idx = result[owner].functions.len()
+            result[owner].functions.push(Function(init_node, init_node, dt, List<DataType>(), false, locals,
+                InlineHint.Default, false, false, none, none, none, none, List<usize>()))
+            result[owner].bodies.push(take facts)
+            let _ = result[0usize].constant_helpers.insert(cidx, FunctionId(owner, fn_idx))
+        }
     }
     result
 }

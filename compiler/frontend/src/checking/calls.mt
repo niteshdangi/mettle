@@ -281,6 +281,19 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
         body.record(id, Fact(value, present(Binding.BlackBox(argument)), none))
         return value
     }
+    if try intrinsic_path(context, body, path, b"pin", intrinsic_scope, b"pin") {
+        if body.required_constant {
+            throw CheckError(CheckPhase.Feature, item.span, "unsupported expression in native required constant")
+        }
+        if arguments.children.end - arguments.children.begin != 1u32 {
+            throw CheckError(CheckPhase.Type, arguments.span, "primitive operation requires exactly one operand")
+        }
+        let argument = child(parsed, arguments, 0u32)
+        if node(parsed, argument).kind.is(NodeKind.NamedArgument) { throw unsupported(node(parsed, argument).span) }
+        let value = try expression(context, mut body, argument, reachable, true, false, expected_value)
+        body.record(id, Fact(value, present(Binding.BlackBox(argument)), none))
+        return value
+    }
     if callee.kind.is(NodeKind.GenericApply) {
         let access = if try intrinsic_path(context, body, path, b"null_mut", intrinsic_scope, b"ptr") { present(PointerAccess.Mut) }
             else if try intrinsic_path(context, body, path, b"null", intrinsic_scope, b"ptr") { present(PointerAccess.Read) }
@@ -1426,7 +1439,12 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             return DirectCallTarget.Checked(res)
         }
         let declaration = if let present(target) = custom { target }
-            else { try function_target(context, module_index, identifier, callee.span) }
+            else {
+                let lookup_scope = if callee.kind.is(NodeKind.Name),
+                    let present(def_scope) = macro_reference_scope(context.source, callee.span.begin) { def_scope }
+                    else { module_index }
+                try function_target(context, lookup_scope, identifier, callee.span)
+            }
         if custom.is_none() && identifier.as_slice() == b"stable_sort_by" &&
             arguments.children.end - arguments.children.begin == 2u32 &&
             context.declarations[declaration.module_index].definition_ids[declaration.index].is_none() {
@@ -2629,6 +2647,8 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
     let supplied = (arguments.children.end - arguments.children.begin) as usize + first
     let required = if let present(defaults) = signature.defaults { defaults.first_parameter } else { signature.parameters.len() }
     let arg_count = (arguments.children.end - arguments.children.begin) as usize
+    let coroutine_poll = first == 1usize && arg_count == 1usize && signature.parameters.len() == 1usize &&
+        context.declarations[target.module_index].async_functions.contains_key(target.index)
     var seen_named = false
     var assigned = List<bool>()
     for _ in 0usize..signature.parameters.len() { assigned.push(false) }
@@ -2678,7 +2698,7 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
                 throw CheckError(CheckPhase.Type, arg_span, "positional arguments must precede named arguments")
             }
             let slot = first + ai
-            if !variadic && slot >= signature.parameters.len() {
+            if !variadic && !coroutine_poll && slot >= signature.parameters.len() {
                 if let present(product) = ctor_product {
                     let base_id = if let present(app) = context.declarations[product.module_index].products[product.index].application.as_view() {
                         app.origin
@@ -2728,9 +2748,13 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
             if node(parsed, argument).kind.is(NodeKind.NamedArgument) {
                 throw CheckError(CheckPhase.Type, span, "unknown or excess argument")
             }
-            let actual = try expression(context, mut body, argument, reachable && completes)
-            if let present(value) = actual { body.c_varargs.push((span, value)) }
-            else { completes = false }
+            let arg_expr = if coroutine_poll && node(parsed, argument).kind.is(NodeKind.Modifier) {
+                child(parsed, node(parsed, argument), 0u32)
+            } else { argument }
+            let actual = try expression(context, mut body, arg_expr, reachable && completes)
+            if let present(value) = actual {
+                if !coroutine_poll { body.c_varargs.push((span, value)) }
+            } else { completes = false }
             continue
         }
         let parameter = signature.parameters[param_index]

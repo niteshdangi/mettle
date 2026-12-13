@@ -7,6 +7,7 @@ import mettle_syntax.{ NodeId, NodeKind, SyntaxNode };
 import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeId };
 import mettle_types.TypeIdentity;
 import mettle_types.TypeStore;
+import super.super.declaration.declaration_syntax.scalar_array_annotation;
 import super.super.interface_solving.interface_conformance.register_generic_implementations_for;
 import super.super.types.type_resolution.{ TypeBindings, TypeWork, copy_payload_from_pointee, intern_tuple, resolve_concrete_type, tuple_component_to_type_id };
 import super.super.types.layouts.{ LayoutWork, finish_product_layouts, product_application_fields };
@@ -463,6 +464,7 @@ fn flush_new_applications(read sources: List<SourceModule>, mut declarations: Li
     }
     var work = List<LayoutWork>()
     var destructors = List<ProductId>()
+    var new_products = List<ProductId>()
     for owner in 0usize..applications.pending.len() {
         let pending = core.mem.replace(mut applications.pending[owner], List<ProductHeader>())
         let parsed = read source_file(sources, owner).syntax
@@ -493,6 +495,10 @@ fn flush_new_applications(read sources: List<SourceModule>, mut declarations: Li
                 let destructor_owner = id
                 destructors.push(destructor_owner)
             }
+            if h.application.is_present() {
+                let registered_product = id
+                new_products.push(registered_product)
+            }
             declarations[owner].products.push(take h)
             layouts[owner].push(ProductState(take fields, none, false, copyable, readable, none))
             work.push(LayoutWork.StartProduct(id, span))
@@ -520,6 +526,9 @@ fn flush_new_applications(read sources: List<SourceModule>, mut declarations: Li
     }
     for product in destructors.as_slice() {
         register_product_destructor(registry.store, source_file(sources, product.module_index).syntax, mut declarations, layouts, product)
+    }
+    for product in new_products.as_slice() {
+        register_generic_implementations_for(registry.store, sources, mut declarations, layouts, mounts, libraries, product)
     }
 }
 
@@ -572,9 +581,20 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
     } else {
         try annotation_nominal(sources, declarations, module_mounts, libraries, scope, path)
     }
-    let present(NominalType.Product(origin)) = target else { throw unsupported(span) }
-    let header = read declarations[origin.module_index].products[origin.index]
-    let param_count = header.parameters.len()
+    let (is_enum, prod_origin, enum_origin) = match target {
+        present(NominalType.Product(origin)) => (false, present(origin), none),
+        present(NominalType.Enumeration(origin)) => (true, none, present(origin)),
+        _ => { throw unsupported(span) }
+    }
+    let param_count = if is_enum {
+        let eo = enum_origin
+        let e = eo.or_panic()
+        declarations[e.module_index].enumerations[e.index].parameters.len()
+    } else {
+        let po = prod_origin
+        let p = po.or_panic()
+        declarations[p.module_index].products[p.index].parameters.len()
+    }
     let mode = if outer_env.is_empty() { TypeBindings.Empty } else { TypeBindings.Outer }
     var args = with_capacity<TypeIdentity>(param_count)
     var supplied_count = 0usize
@@ -610,6 +630,16 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
                 mut applications, outer_env, TypeWork.Target(scope, elem, mode, 0usize, false)), SliceElement.from_pointee(element).is_present() {
                 registry.store.identity_slice(element)
             } else { registry.store.identity_slice(Pointee.Scalar(Scalar.U8)) }
+        } else if actual.kind.is(NodeKind.TypeArray) {
+            if let success(arr) = capture scalar_array_annotation(bytes, parsed, actual) {
+                registry.store.identity_named(Pointee.Array(arr))
+            } else if let present(tid) = declarations[scope].typed_annotations.get(actual.span.begin) {
+                TypeIdentity.Store(*tid)
+            } else {
+                let resolved = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                    mut applications, outer_env, TypeWork.Target(scope, actual, mode, 0usize, false))
+                registry.store.identity_named(resolved)
+            }
         } else if actual.kind.is(NodeKind.TypeErased) {
             if let present(shape) = super.super.types.nominal_types.erased_view(declarations, parsed, scope, actual) {
                 registry.store.identity_erased(shape)
@@ -631,19 +661,48 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
     var env = Map<List<u8>, TypeIdentity>()
     for i in 0usize..supplied_count {
         let v = args[i]
-        let _ = env.insert(declarations[origin.module_index].products[origin.index].parameters[i].name.as_slice().to_vec(), v)
+        let pname = if is_enum {
+            let eo = enum_origin
+            let e = eo.or_panic()
+            declarations[e.module_index].enumerations[e.index].parameters[i].name.as_slice().to_vec()
+        } else {
+            let po = prod_origin
+            let p = po.or_panic()
+            declarations[p.module_index].products[p.index].parameters[i].name.as_slice().to_vec()
+        }
+        let _ = env.insert(pname, v)
     }
     for i in supplied_count..param_count {
-        let present(def_ty) = declarations[origin.module_index].products[origin.index].parameters[i].default_type else {
+        let (def_mod, def_ty_opt, pname) = if is_enum {
+            let eo = enum_origin
+            let e = eo.or_panic()
+            let p = read declarations[e.module_index].enumerations[e.index].parameters[i]
+            (e.module_index, p.default_type, p.name.as_slice().to_vec())
+        } else {
+            let po = prod_origin
+            let p = po.or_panic()
+            let pr = read declarations[p.module_index].products[p.index].parameters[i]
+            (p.module_index, pr.default_type, pr.name.as_slice().to_vec())
+        }
+        let present(def_ty) = def_ty_opt else {
             throw CheckError(CheckPhase.Type, actuals.span, "missing generic type argument")
         }
         let resolved = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
-            mut applications, env, TypeWork.Target(origin.module_index, def_ty, TypeBindings.Outer, 0usize, false))
+            mut applications, env, TypeWork.Target(def_mod, def_ty, TypeBindings.Outer, 0usize, false))
         let id_val = registry.store.identity_named(resolved)
         let id_copy = id_val
-        let _ = env.insert(declarations[origin.module_index].products[origin.index].parameters[i].name.as_slice().to_vec(), id_val)
+        let _ = env.insert(pname, id_val)
         args.push(id_copy)
     }
+    if is_enum {
+        let eo = enum_origin
+        let id = intern_enum_application(sources, declarations, libraries, mut registry, mut applications, eo.or_panic(), take args, span, 0usize)
+        try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications)
+        let _ = declarations[scope].enum_applications.insert(callee.span.begin, id)
+        return
+    }
+    let po = prod_origin
+    let origin = po.or_panic()
     let id = intern_product_application(sources, declarations, libraries, mut registry, mut applications, origin, take args, span, 0usize)
     try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications)
     register_generic_implementations_for(registry.store, sources, mut declarations, layouts, mounts, libraries, id)
@@ -1015,20 +1074,46 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
             let super.super.GenericType.DirectCallback(_, bound) = generic.parameters[parameter_index],
             let super.super.CallbackOutput.Scalar(result) = bound.output {
             let inputs = node(parsed, bound.inputs)
-            if inputs.children.begin == inputs.children.end {
+            var cb_params = List<DataType>()
+            var cb_ok = true
+            for ci in inputs.children.begin..inputs.children.end {
+                let p = node(parsed, parsed.children[ci as usize])
+                let p_acc = if let present(mode) = p.operation {
+                    let sp = parsed.tokens[mode as usize].span
+                    read bytes[sp.begin as usize..sp.end as usize]
+                } else { b"" }
+                let ty_node = if p.kind.is(NodeKind.TypeParameter) && p.children.end > p.children.begin {
+                    node(parsed, child(parsed, p, (p.children.end - p.children.begin) - 1u32))
+                } else { p }
+                match capture resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications,
+                    ext_owner, product, substitutions, ty_node, p_acc, false) {
+                    success(dt) => { cb_params.push(dt) },
+                    failure(_) => { cb_ok = false; break }
+                }
+            }
+            if cb_ok {
                 var contract: usize? = none
                 for index in 0usize..declarations[0usize].callables.len() {
                     let signature = read declarations[0usize].callables[index]
-                    if signature.parameters.is_empty() && signature.result.is(result) &&
+                    if signature.parameters.len() == cb_params.len() && signature.result.is(result) &&
                         signature.error.is_none() && signature.outcome.is_none() && !signature.unsafe_call {
-                        contract = present(index)
-                        break
+                        var eq = true
+                        for pi in 0usize..cb_params.len() {
+                            if !signature.parameters[pi].is(cb_params[pi]) { eq = false; break }
+                        }
+                        if eq {
+                            contract = present(index)
+                            break
+                        }
                     }
                 }
-                if let present(index) = contract {
-                    params.push(registry.store.callable_data(index))
-                    continue
+                let idx = if let present(index) = contract { index } else {
+                    let next_idx = declarations[0usize].callables.len()
+                    declarations[0usize].callables.push(mettle_types.CallableSignature(take cb_params, result, none, none, false))
+                    next_idx
                 }
+                params.push(registry.store.callable_data(idx))
+                continue
             }
         }
         let poff = parameter_annotation(parsed, pnode)

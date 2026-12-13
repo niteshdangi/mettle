@@ -329,8 +329,21 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, access, pointee))
             }
         } else if annotation.kind.is(NodeKind.TypeOptional) {
-            let inner = node(definition.syntax, child(definition.syntax, annotation, 0u32))
-            if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32,
+            var inner = node(definition.syntax, child(definition.syntax, annotation, 0u32))
+            while inner.kind.is(NodeKind.TypeGroup) { inner = node(definition.syntax, child(definition.syntax, inner, 0u32)) }
+            let borrowed_inner = if let present((pt, _)) = try sourced_borrow(definition.bytes.as_slice(), definition.syntax, inner, b"read") { present(pt) }
+                else if let present((pt, _)) = try sourced_borrow(definition.bytes.as_slice(), definition.syntax, inner, b"mut") { present(pt) }
+                else { none }
+            if let present(pointee) = borrowed_inner {
+                match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                    mut applications, substitutions, TypeWork.Target(owner, pointee, TypeBindings.Outer, depth + 1usize, false)) {
+                    Pointee.Scalar(Scalar.Never) => { throw unsupported(inner.span) },
+                    Pointee.Scalar(scalar) => FieldType.Store(registry.store.optional_data(mettle_types.CopyPayload.Scalar(scalar)).id()),
+                    Pointee.Product(product) => FieldType.Store(registry.store.optional_data(mettle_types.CopyPayload.ReadProduct(product)).id()),
+                    Pointee.Enumeration(enumeration) => FieldType.Store(registry.store.optional_data(mettle_types.CopyPayload.Enumeration(enumeration)).id()),
+                    _ => { throw unsupported(inner.span) }
+                }
+            } else if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32,
                 let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, inner, 0u32))))) {
                 let arg = *argument
                 if let present(cp) = registry.store.identity_optional_payload(arg) {
@@ -524,7 +537,7 @@ internal fn collect_application_roots(read sources: List<SourceModule>, mut decl
             let _ = uses.insert(annotation.span.begin, id)
             continue
         }
-        if annotation.kind.is(NodeKind.TypeApply) {
+        if annotation.kind.is(NodeKind.TypeApply) || annotation.kind.is(NodeKind.GenericApply) {
             if (try ref_cell_application(sources, declarations, module_mounts, libraries, owner, annotation)).is_present() {
                 let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                     mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
@@ -671,7 +684,7 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
     var static_payloads = with_capacity<List<SyntaxNode>>(sources.len())
     for _ in 0usize..sources.len() { static_payloads.push(List<SyntaxNode>()) }
     for item in constants.as_slice() {
-        if let ConstantType.StaticOptionalCell(payload, _) = item.ty {
+        if let ConstantType.StaticOptionalCell(payload, _) | ConstantType.Deferred(payload) | ConstantType.StaticProduct(payload, _) = item.ty {
             static_payloads[item.module_index].push(node(source_file(sources, item.module_index).syntax, payload))
         }
     }
@@ -829,6 +842,13 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
                 continue
             }
             if item.kind.is(NodeKind.GenericApply) && item.children.end - item.children.begin >= 2u32 {
+                let gbase = node(parsed, child(parsed, item, 0u32))
+                if gbase.kind.is(NodeKind.Name),
+                    let success(present(NominalType.Enumeration(origin))) = capture annotation_nominal(sources, declarations, mounts[sources[owner].package_index], libraries, owner, gbase),
+                    !declarations[origin.module_index].enumerations[origin.index].parameters.is_empty() {
+                    let root_item = item
+                    roots.push(root_item)
+                }
                 let targs = node(parsed, child(parsed, item, 1u32))
                 for pos in targs.children.begin..targs.children.end {
                     let arg_node = node(parsed, parsed.children[pos as usize])

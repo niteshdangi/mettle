@@ -890,7 +890,7 @@ fn lower_tuple_match_values<region r>(mut builder: Builder<region r>, read sourc
     if let present(block) = joined { builder.work.push(Work.Enter(block)) }
     while let present((branch, blk, guard_opt, missed_opt, arm_slots)) = arms.pop() {
         if let present(guard_expr) = guard_opt, let present(missed_blk) = missed_opt {
-            builder.work.push(Work.GuardBranch(branch, missed_blk, joined, mark, parsed.nodes[guard_expr.index as usize].span, arity, none))
+            builder.work.push(Work.GuardBranch(branch, missed_blk, joined, mark, parsed.nodes[guard_expr.index as usize].span, arity, none, none))
             builder.work.push(Work.Evaluate(guard_expr))
         } else {
             if let present(join) = joined { builder.work.push(Work.Jump(join)) }
@@ -1068,7 +1068,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
         if let present(block) = joined { builder.work.push(Work.Enter(block)) }
         while let present((branch, target, guard_opt, missed_opt, arm_slots)) = arms.pop() {
             if let present(guard_id) = guard_opt, let present(missed_blk) = missed_opt {
-                builder.work.push(Work.GuardBranch(branch, missed_blk, joined, mark, parsed.nodes[guard_id.index as usize].span, 1usize, none))
+                builder.work.push(Work.GuardBranch(branch, missed_blk, joined, mark, parsed.nodes[guard_id.index as usize].span, 1usize, none, none))
                 builder.work.push(Work.Evaluate(guard_id))
             } else {
                 if let present(block) = joined { builder.work.push(Work.Jump(block)) }
@@ -1084,7 +1084,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
         return
     }
     if let present(input) = input { builder.values.push(input) }
-    var arms = with_capacity<(NodeId, NodeId, usize, usize, List<usize?>, usize?, NodeId?, usize?, List<usize>, List<(usize, usize)>, bool)>((item.children.end - item.children.begin - 1u32) as usize)
+    var arms = with_capacity<(NodeId, NodeId, usize, usize, List<usize?>, usize?, NodeId?, usize?, List<usize>, List<(usize, usize)>, bool, (EnumId, usize, usize, NodeId, u32)?)>((item.children.end - item.children.begin - 1u32) as usize)
     let mark = builder.locals.len()
     for position in (item.children.begin + 1u32)..item.children.end {
         let arm_id = parsed.children[position as usize]
@@ -1162,7 +1162,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                     }
                 }
                 let bcount = bound_slots.len()
-                arms.push((branch_id, pattern, matched, bcount, List<usize?>(), none, guard_id, if guard_id.is_present() { present(builder.current) } else { none }, take bound_slots, List<(usize, usize)>(), false))
+                arms.push((branch_id, pattern, matched, bcount, List<usize?>(), none, guard_id, if guard_id.is_present() { present(builder.current) } else { none }, take bound_slots, List<(usize, usize)>(), false, none))
                 if position + 1u32 == item.children.end && builder.blocks[builder.current].terminator.is_none() {
                     builder.close(Terminator.Abort)
                 }
@@ -1177,13 +1177,13 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                 let yes = builder.edge(target)
                 let no = builder.edge(missed)
                 try branch_read_enum(mut builder, checked, owner, ordinal, address.slot, take yes, take no, arm.span)
-                arms.push((branch_id, pattern, target, fields, List<usize?>(), none, guard_id, present(missed), List<usize>(), List<(usize, usize)>(), false))
+                arms.push((branch_id, pattern, target, fields, List<usize?>(), none, guard_id, present(missed), List<usize>(), List<(usize, usize)>(), false, none))
                 builder.enter(missed)
             } else {
                 let target = builder.continuation(none, arm.span)
                 let edge = builder.edge(target)
                 builder.close(Terminator.Jump(take edge))
-                arms.push((branch_id, pattern, target, 0usize, List<usize?>(), none, none, none, List<usize>(), List<(usize, usize)>(), false))
+                arms.push((branch_id, pattern, target, 0usize, List<usize?>(), none, none, none, List<usize>(), List<(usize, usize)>(), false, none))
             }
             if position + 1u32 == item.children.end && builder.blocks[builder.current].terminator.is_none() {
                 builder.close(Terminator.Abort)
@@ -1262,7 +1262,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                     }
                 }
                 let bcount = bound_slots.len()
-                arms.push((branch_id, pattern, matched, bcount, List<usize?>(), none, guard_id, none, take bound_slots, List<(usize, usize)>(), false))
+                arms.push((branch_id, pattern, matched, bcount, List<usize?>(), none, guard_id, none, take bound_slots, List<(usize, usize)>(), false, none))
                 if last_rd && builder.blocks[builder.current].terminator.is_none() {
                     builder.close(Terminator.Abort)
                 } else if builder.blocks[builder.current].terminator.is_none() {
@@ -1285,7 +1285,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                 let no = builder.edge(missed)
                 let _ = builder.values.pop()
                 try branch_read_enum(mut builder, checked, owner, ordinal, cur_slot, take yes, take no, arm.span)
-                arms.push((branch_id, pattern, target, fields, List<usize?>(), none, guard_id, if can_miss_rd { present(missed) } else { none }, List<usize>(), List<(usize, usize)>(), can_miss_rd))
+                arms.push((branch_id, pattern, target, fields, List<usize?>(), none, guard_id, if can_miss_rd { present(missed) } else { none }, List<usize>(), List<(usize, usize)>(), can_miss_rd, none))
                 builder.enter(missed)
                 let next_in = try builder.pop_value(arm.span)
                 if last_rd { builder.close(Terminator.Abort) } else { builder.values.push(next_in) }
@@ -1298,12 +1298,12 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                     var full_args = alloc.vec.from_array([input.slot])
                     for ex in base_edge.arguments.as_slice() { full_args.push(ex) }
                     builder.close(Terminator.Jump(Edge(target, take full_args)))
-                    arms.push((branch_id, pattern, target, 1usize, List<usize?>(), none, none, none, alloc.vec.from_array([slot]), List<(usize, usize)>(), false))
+                    arms.push((branch_id, pattern, target, 1usize, List<usize?>(), none, none, none, alloc.vec.from_array([slot]), List<(usize, usize)>(), false, none))
                 } else {
                     let target = builder.continuation(none, arm.span)
                     let edge = builder.edge(target)
                     builder.close(Terminator.Jump(take edge))
-                    arms.push((branch_id, pattern, target, 0usize, List<usize?>(), none, none, none, List<usize>(), List<(usize, usize)>(), false))
+                    arms.push((branch_id, pattern, target, 0usize, List<usize?>(), none, none, none, List<usize>(), List<(usize, usize)>(), false, none))
                 }
             }
             continue
@@ -1330,7 +1330,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                 let missed = builder.continuation(none, arm.span)
                 let no = builder.edge(missed)
                 try branch_read_enum(mut builder, checked, owner, ordinal, subject.slot, take yes, take no, arm.span)
-                arms.push((branch_id, pattern, matched, 0usize, List<usize?>(), present(source_root), guard_id, if can_miss { present(missed) } else { none }, List<usize>(), List<(usize, usize)>(), can_miss))
+                arms.push((branch_id, pattern, matched, 0usize, List<usize?>(), present(source_root), guard_id, if can_miss { present(missed) } else { none }, List<usize>(), List<(usize, usize)>(), can_miss, none))
                 builder.enter(missed)
                 if last { builder.close(Terminator.Abort) }
             } else if let present(source_root) = input_root {
@@ -1338,7 +1338,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                 for fty in vtypes.as_slice() {
                     if owns_value(checked, builder.types, fty) { any_owned_field = true; break }
                 }
-                if (guard_id.is_present() || has_nested_arm) && !last && !any_owned_field {
+                if (guard_id.is_present() || has_nested_arm) && !last && (!any_owned_field || guard_id.is_present()) {
                     builder.emit_value(Operation.BorrowOwned(source_root, false), input.value_type, arm.span)
                     let bv = try builder.pop_value(arm.span)
                     let rd_ty = builder.types.place(Pointee.Enumeration(owner), PointerAccess.Read)
@@ -1350,7 +1350,9 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                     let missed = builder.continuation(none, arm.span)
                     let no = builder.edge(missed)
                     builder.close(Terminator.BranchReadVariant(owner, ordinal, rd_v.slot, take yes, take no))
-                    arms.push((branch_id, pattern, target, fields, List<usize?>(), present(source_root), guard_id, present(missed), List<usize>(), List<(usize, usize)>(), false))
+                    let consume_info = if any_owned_field { present((owner, ordinal, source_root, pattern, first)) } else { none }
+                    let drop_r = if any_owned_field { none } else { present(source_root) }
+                    arms.push((branch_id, pattern, target, fields, List<usize?>(), drop_r, guard_id, present(missed), List<usize>(), List<(usize, usize)>(), false, consume_info))
                     builder.enter(missed)
                 } else {
                     let yes = builder.edge(matched)
@@ -1373,7 +1375,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                     let no = builder.edge(missed)
                     let saved_fields = owned_fields.as_slice().to_vec()
                     builder.close(Terminator.BranchOwnedVariant(owner, ordinal, source_root, take owned_fields, take yes, take no))
-                    arms.push((branch_id, pattern, matched, 0usize, take saved_fields, none, guard_id, if guard_id.is_present() { present(missed) } else { none }, List<usize>(), List<(usize, usize)>(), false))
+                    arms.push((branch_id, pattern, matched, 0usize, take saved_fields, none, guard_id, if guard_id.is_present() { present(missed) } else { none }, List<usize>(), List<(usize, usize)>(), false, none))
                     builder.enter(missed)
                     if last { builder.close(Terminator.Abort) }
                 }
@@ -1390,7 +1392,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                 let missed = builder.continuation(none, arm.span)
                 let no = builder.edge(missed)
                 builder.close(Terminator.BranchVariant(owner, ordinal, operand, take yes, take no))
-                arms.push((branch_id, pattern, matched, 0usize, List<usize?>(), none, guard_id, if can_miss { present(missed) } else { none }, List<usize>(), List<(usize, usize)>(), can_miss))
+                arms.push((branch_id, pattern, matched, 0usize, List<usize?>(), none, guard_id, if can_miss { present(missed) } else { none }, List<usize>(), List<(usize, usize)>(), can_miss, none))
                 builder.enter(missed)
                 if last { builder.close(Terminator.Abort) }
             }
@@ -1429,7 +1431,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                 let base_edge = builder.edge(join_blk)
                 for ex in base_edge.arguments.as_slice() { full_args.push(ex) }
                 builder.close(Terminator.Jump(Edge(join_blk, take full_args)))
-                arms.push((branch_id, pattern, join_blk, bcount, List<usize?>(), none, guard_id, if guard_id.is_present() { present(missed_all) } else { none }, take bound_slots, List<(usize, usize)>(), !last && guard_id.is_present()))
+                arms.push((branch_id, pattern, join_blk, bcount, List<usize?>(), none, guard_id, if guard_id.is_present() { present(missed_all) } else { none }, take bound_slots, List<(usize, usize)>(), !last && guard_id.is_present(), none))
                 builder.enter(missed_all)
                 if last { builder.close(Terminator.Abort) }
             } else {
@@ -1437,7 +1439,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                 builder.values.push(input)
                 let missed = builder.continuation(none, arm.span)
                 try dispatch_pattern(mut builder, parsed, expressions, checked, pattern, matched, missed)
-                arms.push((branch_id, pattern, matched, 0usize, List<usize?>(), none, guard_id, if guard_id.is_present() { present(missed) } else { none }, List<usize>(), List<(usize, usize)>(), false))
+                arms.push((branch_id, pattern, matched, 0usize, List<usize?>(), none, guard_id, if guard_id.is_present() { present(missed) } else { none }, List<usize>(), List<(usize, usize)>(), false, none))
                 builder.enter(missed)
                 if last { builder.close(Terminator.Abort) }
             }
@@ -1449,27 +1451,27 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                     let matched = builder.continuation(none, arm.span)
                     let edge = builder.edge(matched)
                     builder.close(Terminator.Jump(take edge))
-                    arms.push((branch_id, pattern, matched, 0usize, List<usize?>(), none, none, none, List<usize>(), alloc.vec.from_array([(slot, r)]), false))
+                    arms.push((branch_id, pattern, matched, 0usize, List<usize?>(), none, none, none, List<usize>(), alloc.vec.from_array([(slot, r)]), false, none))
                 } else {
                     let matched = builder.continuation(none, arm.span, false, alloc.vec.from_array([input.value_type]))
                     let base_edge = builder.edge(matched)
                     var full_args = alloc.vec.from_array([input.slot])
                     for ex in base_edge.arguments.as_slice() { full_args.push(ex) }
                     builder.close(Terminator.Jump(Edge(matched, take full_args)))
-                    arms.push((branch_id, pattern, matched, 1usize, List<usize?>(), none, none, none, alloc.vec.from_array([slot]), List<(usize, usize)>(), false))
+                    arms.push((branch_id, pattern, matched, 1usize, List<usize?>(), none, none, none, alloc.vec.from_array([slot]), List<(usize, usize)>(), false, none))
                 }
             } else {
                 let matched = builder.continuation(none, arm.span)
                 let edge = builder.edge(matched)
                 builder.close(Terminator.Jump(take edge))
-                arms.push((branch_id, pattern, matched, 0usize, List<usize?>(), input.root, none, none, List<usize>(), List<(usize, usize)>(), false))
+                arms.push((branch_id, pattern, matched, 0usize, List<usize?>(), input.root, none, none, List<usize>(), List<(usize, usize)>(), false, none))
             }
         } else {
             let matched = builder.continuation(none, arm.span)
             builder.values.push(input)
             let missed = builder.continuation(none, arm.span)
             try dispatch_pattern(mut builder, parsed, expressions, checked, pattern, matched, missed)
-            arms.push((branch_id, pattern, matched, 0usize, List<usize?>(), none, guard_id, if guard_id.is_present() { present(missed) } else { none }, List<usize>(), List<(usize, usize)>(), false))
+            arms.push((branch_id, pattern, matched, 0usize, List<usize?>(), none, guard_id, if guard_id.is_present() { present(missed) } else { none }, List<usize>(), List<(usize, usize)>(), false, none))
             builder.enter(missed)
         }
     }
@@ -1477,7 +1479,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
         if let present(root) = temporary { builder.work.push(Work.DropRoot(root, span)) }
         builder.work.push(Work.Enter(block))
     }
-    while let present((branch, pattern, block, prefix, owned_fields, drop_root, guard_opt, missed_opt, or_slots, or_owned, pop_scrutinee)) = arms.pop() {
+    while let present((branch, pattern, block, prefix, owned_fields, drop_root, guard_opt, missed_opt, or_slots, or_owned, pop_scrutinee, consume_enum)) = arms.pop() {
         let pat_span = parsed.nodes[pattern.index as usize].span
         let payload = if or_slots.is_empty() && or_owned.is_empty(), let present(fact) = expressions.expression(pattern),
             let present(Binding.PayloadPattern(_, first)) = fact.binding { present(first) } else { none }
@@ -1485,15 +1487,16 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
             arm_has_nested_subpattern(parsed, expressions, pattern, first)
         } else { false }
         let defer_drop = drop_root.is_present() && (has_nested_arm || guard_opt.is_present())
+        let need_drop = drop_root.is_present()
         let has_bindings = payload.is_present() || !or_slots.is_empty() || !or_owned.is_empty()
         if let present(guard_expr) = guard_opt, let present(missed_blk) = missed_opt {
-            builder.work.push(Work.GuardBranch(branch, missed_blk, joined, mark, parsed.nodes[guard_expr.index as usize].span, pop_scrutinee as usize, if defer_drop { drop_root } else { none }))
+            builder.work.push(Work.GuardBranch(branch, missed_blk, joined, mark, parsed.nodes[guard_expr.index as usize].span, pop_scrutinee as usize, if need_drop { drop_root } else { none }, consume_enum))
             builder.work.push(Work.Evaluate(guard_expr))
         } else {
             if let present(join) = joined { builder.work.push(Work.Jump(join)) }
             if has_bindings { builder.work.push(Work.LeaveScope(mark, pat_span)) }
             builder.work.push(Work.Evaluate(branch))
-            if defer_drop, let present(root) = drop_root {
+            if need_drop, let present(root) = drop_root {
                 builder.work.push(Work.DropRoot(root, pat_span))
             }
             if pop_scrutinee {
@@ -1514,7 +1517,11 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                 var staged_count = 0usize
                 for position in first..end {
                     let offset = (position - first) as usize
-                    let id = parsed.children[position as usize]
+                    let raw_id = parsed.children[position as usize]
+                    let id = if parsed.nodes[raw_id.index as usize].kind.is(NodeKind.PatternField) &&
+                        parsed.nodes[raw_id.index as usize].children.end - parsed.nodes[raw_id.index as usize].children.begin >= 2u32 {
+                        parsed.children[(parsed.nodes[raw_id.index as usize].children.begin + 1u32) as usize]
+                    } else { raw_id }
                     let slot = if let present(field) = expressions.expression(id), let present(Binding.Local(s)) = field.binding { present(s) } else { none }
                     let is_owned_f = offset < owned_fields.len() && owned_fields[offset].is_present()
                     if is_owned_f {
@@ -1530,7 +1537,11 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                 while rev > first {
                     rev -= 1u32
                     let offset = (rev - first) as usize
-                    let id = parsed.children[rev as usize]
+                    let raw_id = parsed.children[rev as usize]
+                    let id = if parsed.nodes[raw_id.index as usize].kind.is(NodeKind.PatternField) &&
+                        parsed.nodes[raw_id.index as usize].children.end - parsed.nodes[raw_id.index as usize].children.begin >= 2u32 {
+                        parsed.children[(parsed.nodes[raw_id.index as usize].children.begin + 1u32) as usize]
+                    } else { raw_id }
                     let at = parsed.nodes[id.index as usize].span
                     let slot = if let present(field) = expressions.expression(id), let present(Binding.Local(s)) = field.binding { present(s) } else { none }
                     let is_nested = is_nested_subpattern(parsed, expressions, id)
@@ -1554,7 +1565,11 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
             } else {
                 for position in first..end {
                     let offset = (position - first) as usize
-                    let id = parsed.children[position as usize]
+                    let raw_id = parsed.children[position as usize]
+                    let id = if parsed.nodes[raw_id.index as usize].kind.is(NodeKind.PatternField) &&
+                        parsed.nodes[raw_id.index as usize].children.end - parsed.nodes[raw_id.index as usize].children.begin >= 2u32 {
+                        parsed.children[(parsed.nodes[raw_id.index as usize].children.begin + 1u32) as usize]
+                    } else { raw_id }
                     let at = parsed.nodes[id.index as usize].span
                     let slot = if let present(field) = expressions.expression(id), let present(Binding.Local(s)) = field.binding { present(s) } else { none }
                     if offset < owned_fields.len(), let present(root) = owned_fields[offset] {

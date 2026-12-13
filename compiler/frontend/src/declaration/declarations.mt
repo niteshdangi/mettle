@@ -227,6 +227,10 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
                 let members = node(parsed, child(parsed, item, item.children.end - item.children.begin - 1u32))
                 for position in members.children.begin..members.children.end {
                     let member = node(parsed, parsed.children[position as usize])
+                    if member.kind.is(NodeKind.Constant) {
+                        early = false
+                        continue
+                    }
                     if !member.kind.is(NodeKind.AssociatedType) { continue }
                     if member.children.end - member.children.begin != 2u32 {
                         early = false
@@ -415,6 +419,7 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
         take enumerations, take aliases, take type_names, Map<u32, usize>(), List<CallableSignature>(), take names, take constant_names,
         take parameters, Map<List<u8>, Imported>(), take imports, take macros, take interface_table, take implementations,
         take nominal_implementations, take inherent_extensions, take generic_extensions, Map<(u8, usize, List<u8>), FunctionDeclaration>(),
+        Map<(u8, usize, List<u8>), usize>(),
         Map<usize, FunctionDeclaration>(), Map<usize, (interfaces.InterfaceId, usize)>(),
         Map<usize, (FunctionId, EnumId, DataType)>(), Map<usize, AsyncKind>(),
         Map<usize, Map<List<u8>, TypeIdentity>>(), take foreign_statics, Map<usize, List<u8>>(), Map<u32, TypeId>(), Map<u32, usize>(), List<mettle_types.ErasedShape>(), List<(usize, usize)>())

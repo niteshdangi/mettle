@@ -767,9 +767,10 @@ pub parent fn lower_while_clause<region r>(mut builder: Builder<region r>, read 
         builder.work.push(Work.Evaluate(parsed.children[(item.children.end - 1u32) as usize]))
     } else {
         let clause = parsed.children[position as usize]
-        let present(fact) = expressions.expression(clause) else { throw LoweringError.Inconsistent(item.span) }
+        let is_opt = if let present(fact) = expressions.expression(clause),
+            let present(Binding.OptionalPattern(_)) = fact.binding { true } else { false }
         builder.work.push(Work.WhileGuard(id, position, end))
-        if let present(Binding.OptionalPattern(_)) = fact.binding {
+        if is_opt || parsed.nodes[clause.index as usize].kind.is(NodeKind.Condition) {
             builder.work.push(Work.Evaluate(child(parsed, parsed.nodes[clause.index as usize], 1usize)))
         } else { builder.work.push(Work.Evaluate(clause)) }
     }
@@ -779,7 +780,7 @@ pub parent fn lower_while_guard<region r>(mut builder: Builder<region r>, read s
     read expressions: BodyFacts, read checked: List<CheckedModule>, id: NodeId, position: u32, end: u32): Unit throws LoweringError {
     let clause = parsed.children[position as usize]
     let at = parsed.nodes[clause.index as usize].span
-    let present(fact) = expressions.expression(clause) else { throw LoweringError.Inconsistent(at) }
+    let fact_opt = expressions.expression(clause)
     let value = try builder.pop_value(at)
     let literal = frontend.literal_condition(source, clause)
     if literal != present(true) {
@@ -813,7 +814,7 @@ pub parent fn lower_while_guard<region r>(mut builder: Builder<region r>, read s
             builder.close(Terminator.Jump(take missed))
             return
         }
-        if let present(Binding.OptionalPattern(binding_index)) = fact.binding {
+        if let present(fact) = fact_opt, let present(Binding.OptionalPattern(binding_index)) = fact.binding {
             let cnode = parsed.nodes[clause.index as usize]
             let present(payload) = builder.types.optional_payload_of(value.value_type) else { throw LoweringError.Inconsistent(at) }
             let pat_node = parsed.nodes[child(parsed, cnode, 0usize).index as usize]
@@ -842,6 +843,10 @@ pub parent fn lower_while_guard<region r>(mut builder: Builder<region r>, read s
             else if pat_node.children.end - pat_node.children.begin >= 2u32 {
                 try lower_nested_pattern(mut builder, source, parsed, expressions, checked, child(parsed, pat_node, 1usize), data, present(exit), frame.locals, present(id))
             } else if data.root.is_present() { builder.drop_value(data, at) }
+        } else if parsed.nodes[clause.index as usize].kind.is(NodeKind.Condition) {
+            let cnode = parsed.nodes[clause.index as usize]
+            let pat = child(parsed, cnode, 0usize)
+            try lower_nested_pattern(mut builder, source, parsed, expressions, checked, pat, value, present(missed.block), frame.locals, present(id))
         } else {
             let next = builder.continuation(none, at)
             let taken = builder.edge(next)

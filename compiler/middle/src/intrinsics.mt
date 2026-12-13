@@ -4852,6 +4852,10 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
                 raw_val = try builder.pop_value(span)
             }
         }
+        if let present((_, PointerAccess.Mut)) = builder.types.scalar_place(ptr_op.value_type) {
+            builder.emit(Operation.StoreStorage(ptr_op.slot, raw_val.slot), Scalar.Unit, span)
+            return
+        }
         builder.emit(Operation.Ext(ExtOp.make(6u8, raw_val.value_type, ptr_op.slot, raw_val.slot)), Scalar.Unit, span)
         return
     }

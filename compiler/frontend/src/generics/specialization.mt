@@ -7,6 +7,7 @@ import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
 import mettle_types.{ DataType, EffectPayload, FieldType, InlineHint, OutcomeType, Pointee, PointerAccess, ProductId, Scalar,
     SliceBacking, SliceElement };
 import mettle_types.TypeIdentity;
+import super.super.declaration.declaration_syntax.scalar_array_annotation;
 import super.super.types.type_resolution.tuple_key_from_values;
 import super.super.interface_solving.interfaces;
 import super.super.{ BinaryProductDemand, Binding, Body, CallbackBound, CallbackOutput, CheckError, CheckPhase, CheckedPlace, ClosureDemand, Context, Declarations,
@@ -486,6 +487,15 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
         }
         let pt = try product_pointee(context.sources, context.declarations, context.mounts, context.libraries, owner, none, inner)
         return GenericArgument.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(acc, pt)))
+    }
+    if annotation.kind.is(NodeKind.TypeArray) {
+        if let success(arr) = capture scalar_array_annotation(bytes, parsed, annotation),
+            let present(DataType.Store(aid)) = context.types.store.find_array_data(arr) {
+            return GenericArgument.Store(aid)
+        }
+        if let present(tid) = context.declarations[owner].typed_annotations.get(annotation.span.begin) {
+            return GenericArgument.Store(*tid)
+        }
     }
     if annotation.kind.is(NodeKind.TypeSlice) && annotation.children.end - annotation.children.begin == 1u32 {
         let element = node(parsed, child(parsed, annotation, 0u32))

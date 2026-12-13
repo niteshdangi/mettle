@@ -5,6 +5,8 @@ import mettle_foundation.{ Diagnostics, Span }
 import mettle_syntax.{ Kind, NodeId, NodeKind, SyntaxNode, byte_string_length, character_value }
 import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement, TypeIdentity }
 import super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, Constant, ConstantType, Context, Fact, FunctionId, GenericArgument, Literal, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType, atomic_path, byte_slice_annotation, check_slice_range, checked_place, child, const_array_count, constant_target, constructor_field, enumeration, expression, field_value_base, finish_expression, floating_literal, function_target, generic_call_argument, generic_type_argument, has_generic_extension_member, integer, module_target, name, node, operator_span, owned_product_field_place, place_is_borrowed, place_key, primitive_scalar, product_field, product_pointee, require_borrow_field, require_type, scalar_array_annotation, scalar_type, signature_type, source_file, substitute, take_owned_place, thin_pointer_access, ungroup, unsupported }
+import super.super.InherentOwner
+import super.super.resolution.name_lookup.{ associated_constant_target, inherent_constant_lookup }
 import super.patterns.{ enum_owner, enum_type }
 import super.loans.LoanMode
 import super.places.{ indexed_loan_base, loan_place }
@@ -22,7 +24,11 @@ fn resolve_local_binding(read body: Body, read spelling: List<u8>): super.super.
 }
 
 fn deferred_constant_type<region r>(read context: Context<region r>, constant: Constant, span: Span): ValueType throws CheckError {
-    let ConstantType.Deferred(ann_id) = constant.ty else { throw unsupported(span) }
+    let ann_id = match constant.ty {
+        ConstantType.Deferred(id) => id,
+        ConstantType.StaticProduct(id, _) => id,
+        _ => throw unsupported(span)
+    }
     let owner = constant.module_index
     let src = source_file(context.sources, owner)
     let parsed = read src.syntax
@@ -1177,15 +1183,28 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             }
             if base_node.kind.is(NodeKind.GenericApply) {
                 let gbase = node(parsed, child(parsed, base_node, 0u32))
-                if let present(owner) = try enum_type(context, context.owner.module_index, gbase) {
+                let specialized_enum = context.declarations[context.owner.module_index].enum_applications.get(base_node.span.begin)
+                let owner_opt = if let present(eid) = specialized_enum { present(*eid) }
+                    else {
+                        match capture enum_owner(context, body, gbase, none) {
+                            success(o) => o,
+                            failure(_) => {
+                                body.product_demand = present(ProductDemand.GenericApplyProduct(context.owner.module_index, base, base_node.span))
+                                throw unsupported(base_node.span)
+                            }
+                        }
+                    }
+                if let present(owner) = owner_opt {
                     let enumeration = read context.declarations[owner.module_index].enumerations[owner.index]
                     let member = node(parsed, child(parsed, item, 1u32))
                     let spelling = try name(bytes, parsed, member)
                     if let present(index) = enumeration.variant_indices.get(spelling) {
                         let variant = read enumeration.variants[*index]
                         if variant.types.is_empty() {
+                            let variant_binding = if enumeration.has_payloads { Binding.ConstructVariant(*index) }
+                                else { Binding.EnumVariant(variant.discriminant_bits) }
                             let result = present(ValueType.Enumeration(owner))
-                            body.record(id, Fact(result, present(Binding.EnumVariant(variant.discriminant_bits)), none))
+                            body.record(id, Fact(result, present(variant_binding), none))
                             return result
                         }
                     }
@@ -1260,31 +1279,54 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                 present(ValueType.Store(tid)) => store_enum_id(context, tid),
                 _ => none
             }
+            var enum_const: usize? = none
             if let present(owner) = try enum_owner(context, body, base_node, expected_enum) {
                 let enumeration = read context.declarations[owner.module_index].enumerations[owner.index]
-                if !enumeration.copyable && !enumeration.value_eligible && enumeration.payload_layout.is_none() { throw unsupported(item.span) }
                 let member = node(parsed, child(parsed, item, 1u32))
                 let spelling = try name(bytes, parsed, member)
-                let present(index) = enumeration.variant_indices.get(spelling) else {
+                if let present(index) = enumeration.variant_indices.get(spelling) {
+                    if !enumeration.copyable && !enumeration.value_eligible && enumeration.payload_layout.is_none() { throw unsupported(item.span) }
+                    let variant = read enumeration.variants[*index]
+                    if !variant.types.is_empty() {
+                        throw CheckError(CheckPhase.Type, member.span, "enum variant requires payload arguments")
+                    }
+                    let variant_binding = if enumeration.has_payloads { Binding.ConstructVariant(*index) }
+                        else { Binding.EnumVariant(variant.discriminant_bits) }
+                    let result = present(ValueType.Enumeration(owner))
+                    body.record(id, Fact(result, present(variant_binding), none))
+                    return result
+                } else if let present(cidx) = try inherent_constant_lookup(context, InherentOwner.Enumeration(owner), spelling, item.span) {
+                    enum_const = present(cidx)
+                } else {
                     throw CheckError(CheckPhase.Name, member.span, "unknown enum variant")
                 }
-                let variant = read enumeration.variants[*index]
-                if !variant.types.is_empty() {
-                    throw CheckError(CheckPhase.Type, member.span, "enum variant requires payload arguments")
+            }
+            if let present(cidx) = enum_const {
+                let constant = context.constants[cidx]
+                let vt = match constant.ty {
+                    ConstantType.Scalar(sc) => ValueType.Concrete(sc),
+                    ConstantType.StaticText(_) => ValueType.Text(SliceBacking.Static),
+                    ConstantType.Deferred(_) => try deferred_constant_type(context, constant, item.span),
+                    _ => throw unsupported(item.span)
                 }
-                let variant_binding = if enumeration.has_payloads { Binding.ConstructVariant(*index) }
-                    else { Binding.EnumVariant(variant.discriminant_bits) }
-                let result = present(ValueType.Enumeration(owner))
-                body.record(id, Fact(result, present(variant_binding), none))
+                let result = present(vt)
+                body.record(id, Fact(result, present(Binding.Constant(cidx)), none))
                 return result
             }
         }
-        let scope = if qualified {
+        let assoc_const = if qualified {
+            try associated_constant_target(context, body, node(parsed, child(parsed, item, 0u32)), node(parsed, child(parsed, item, 1u32)), item.span)
+        } else { none }
+        let scope = if qualified && assoc_const.is_none() {
             try module_target(context, body, node(parsed, child(parsed, item, 0u32)), item.span)
         } else { context.owner.module_index }
         let identifier = try name(bytes, parsed, if qualified { node(parsed, child(parsed, item, 1u32)) } else { item })
         let local_found = if !qualified {
             if body.required_constant { resolve_local_binding(body, identifier) } else { context.resolve(body, identifier) }
+        } else { none }
+        let const_found = if local_found.is_none() {
+            if let present(ac) = assoc_const { present(ac) }
+            else { try constant_target(context, scope, identifier, item.span) }
         } else { none }
         if let present(found) = local_found {
             if context.format_parameter(found.binding) {
@@ -1309,7 +1351,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             }
             binding = present(found.binding)
             found.scalar
-        } else if let present(index) = try constant_target(context, scope, identifier, item.span) {
+        } else if let present(index) = const_found {
             let constant = context.constants[index]
             if constant.mutable && !body.unsafe_context {
                 throw CheckError(CheckPhase.Unsafe, item.span, "operation requires an unsafe block or unsafe function")
@@ -1322,11 +1364,19 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             } else if let ConstantType.StaticOptionalCell(_, _) = constant.ty {
                 throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of static storage")
             } else if let ConstantType.StaticProduct(_, _) = constant.ty {
-                if !projecting { throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of static storage") }
-                throw unsupported(item.span)
+                let sp_vt = try deferred_constant_type(context, constant, item.span)
+                if !projecting && value_is_owned(context, present(sp_vt)) {
+                    throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of static storage")
+                }
+                binding = present(Binding.Constant(index))
+                present(sp_vt)
             } else if let ConstantType.Deferred(_) = constant.ty {
                 let deferred_vt = try deferred_constant_type(context, constant, item.span)
                 if body.required_constant {
+                    if projecting, let ValueType.Product(pid) = deferred_vt,
+                        !context.declarations[pid.module_index].products[pid.index].copyable {
+                        throw CheckError(CheckPhase.Feature, item.span, "required projection of a non-Copy associated value is not implemented")
+                    }
                     binding = present(Binding.Constant(index))
                     present(deferred_vt)
                 } else if let ValueType.Concrete(Scalar.Unit) = deferred_vt {
@@ -1347,10 +1397,14 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                             binding = present(Binding.EnumVariant(edef.variants[*vi].discriminant_bits))
                         }
                     }
-                    if binding.is_none() { throw unsupported(item.span) }
+                    if binding.is_none() { binding = present(Binding.Constant(index)) }
                     present(deferred_vt)
                 } else {
-                    throw unsupported(item.span)
+                    if constant.is_static && !projecting && value_is_owned(context, present(deferred_vt)) {
+                        throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of static storage")
+                    }
+                    binding = present(Binding.Constant(index))
+                    present(deferred_vt)
                 }
             } else if let present(elements) = constant.elements {
                 if !body.required_constant && elements.static_storage {

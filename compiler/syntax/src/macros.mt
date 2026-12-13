@@ -300,6 +300,11 @@ fn parse_fragment(read text: [u8]): Fragment? {
 }
 
 fn reference_shape(read bytes: [u8], read tokens: [Token]): bool {
+    if tokens.len() == 3usize && is_identifier(bytes, tokens[0usize]) &&
+        tokens[1usize].span.end - tokens[1usize].span.begin == 1u32 && bytes[tokens[1usize].span.begin as usize] == b'(' &&
+        tokens[2usize].span.end - tokens[2usize].span.begin == 1u32 && bytes[tokens[2usize].span.begin as usize] == b')' {
+        return true
+    }
     let symbols = [0u8, b'.', 0u8, b'.', 0u8, b'<', 0u8, b'>', b'(', b')', b'.', 0u8]
     if tokens.len() != symbols.len() { return false }
     for index in 0usize..symbols.len() {
@@ -1261,6 +1266,68 @@ fn materialize(read definition: [u8], read definition_syntax: Parsed, declaratio
             let field = if let Substitution.Trivia(_) = nodes[rule.output.root_end - 1usize] { last - 1usize } else { last }
             output.pieces[field].reference = true
         }
+        if !item {
+            var local_names = List<List<u8>>()
+            var pi = 0usize
+            while pi < output.pieces.len() {
+                let p = read output.pieces[pi]
+                if let PieceOrigin.Template = p.origin,
+                    p.bytes.as_slice() == b"let" || p.bytes.as_slice() == b"var" {
+                    var ni = pi + 1usize
+                    while ni < output.pieces.len() {
+                        let np = read output.pieces[ni]
+                        let b = np.bytes.as_slice()
+                        var only_ws = true
+                        for ch in b { if ch != b' ' && ch != b'\t' && ch != b'\n' && ch != b'\r' { only_ws = false; break } }
+                        if only_ws { ni += 1usize; continue }
+                        if let PieceOrigin.Template = np.origin, b != b"mut" && b != b"_" && !b.is_empty() &&
+                            ((b[0usize] >= b'a' && b[0usize] <= b'z') || (b[0usize] >= b'A' && b[0usize] <= b'Z') || b[0usize] == b'_') {
+                            var dup = false
+                            for ex in local_names.as_slice() { if ex.as_slice() == b { dup = true; break } }
+                            if !dup { local_names.push(b.to_vec()) }
+                        }
+                        break
+                    }
+                }
+                pi += 1usize
+            }
+            if !local_names.is_empty() {
+                var suffix = List<u8>()
+                suffix.extend_from_slice(b"__m_")
+                var n = site.begin
+                var digits = List<u8>()
+                if n == 0u32 { digits.push(b'0') }
+                while n > 0u32 { digits.push(b'0' + (n % 10u32) as u8); n /= 10u32 }
+                digits.reverse()
+                suffix.extend_from_slice(digits.as_slice())
+                var prev_dot = false
+                for ri in 0usize..output.pieces.len() {
+                    var only_ws = true
+                    var is_match = false
+                    var is_dot = false
+                    if true {
+                        let b = output.pieces[ri].bytes.as_slice()
+                        for ch in b { if ch != b' ' && ch != b'\t' && ch != b'\n' && ch != b'\r' { only_ws = false; break } }
+                        if !only_ws {
+                            is_dot = b == b"."
+                            if let PieceOrigin.Template = output.pieces[ri].origin, !prev_dot {
+                                for ln in local_names.as_slice() {
+                                    if ln.as_slice() == b {
+                                        is_match = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if only_ws { continue }
+                    if is_match {
+                        output.pieces[ri].bytes.extend_from_slice(suffix.as_slice())
+                    }
+                    prev_dot = is_dot
+                }
+            }
+        }
         return Edit(site, take output.pieces, item, false)
     }
     let identifier = child(definition_syntax, declaration, declaration.children.end - declaration.children.begin - 2u32)
@@ -1357,7 +1424,35 @@ extend Expansion {
     }
 
     mut fn write_edit(read edit: Edit): Unit throws ExpansionError {
-        if !edit.item { try self.group(b'(', edit.span) }
+        let wrap_parens = if edit.item || edit.generated { false } else {
+            var is_stmt = false
+            var first_idx = 0usize
+            while first_idx < edit.tokens.len() {
+                let b = edit.tokens[first_idx].bytes.as_slice()
+                var only_ws = true
+                for ch in b { if ch != b' ' && ch != b'\t' && ch != b'\n' && ch != b'\r' { only_ws = false; break } }
+                if !only_ws { break }
+                first_idx += 1usize
+            }
+            if first_idx < edit.tokens.len() {
+                let first = edit.tokens[first_idx].bytes.as_slice()
+                if first == b"let" || first == b"var" || first == b"const" || first == b"return" ||
+                    first == b"break" || first == b"continue" || first == b"while" || first == b"for" ||
+                    first == b"loop" {
+                    is_stmt = true
+                } else {
+                    var depth = 0usize
+                    for token in edit.tokens.as_slice() {
+                        let b = token.bytes.as_slice()
+                        if b == b"(" || b == b"[" || b == b"{" { depth += 1usize }
+                        else if (b == b")" || b == b"]" || b == b"}") && depth > 0usize { depth -= 1usize }
+                        else if depth == 0usize && (b == b";" || b == b"=") { is_stmt = true; break }
+                    }
+                }
+            }
+            !is_stmt
+        }
+        if wrap_parens { try self.group(b'(', edit.span) }
         for token in edit.tokens.as_slice() {
             if edit.generated {
                 try self.append(token.bytes.as_slice(), token.span, none, false)
@@ -1366,7 +1461,10 @@ extend Expansion {
                 try self.group(b' ', edit.span)
             }
         }
-        if !edit.generated { try self.group(if edit.item { b'\n' } else { b')' }, edit.span) }
+        if !edit.generated {
+            if edit.item { try self.group(b'\n', edit.span) }
+            else if wrap_parens { try self.group(b')', edit.span) }
+        }
     }
 
     mut fn append(read text: [u8], span: Span, invocation: Span?, reference: bool): Unit throws ExpansionError {

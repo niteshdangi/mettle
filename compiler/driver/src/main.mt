@@ -284,6 +284,15 @@ fn report_check_error(read source: path.PathInput, read bytes: [u8], error: Chec
             phase, "a closure cannot capture a 'format' parameter")
     }
     let message = if detail.is_empty() { error.message } else { read detail }
+    if bytes_equal(phase.as_bytes(), b"constant") && bytes_starts_with(message.as_bytes(), b"integer literal is outside the ") {
+        try write_mapped_issue(mut out, display, bytes, line_starts(bytes), origins, error.span.begin as usize,
+            "constant", "constant value is outside its type range")
+        try write_mapped_issue(mut out, display, bytes, line_starts(bytes), origins, error.span.begin as usize,
+            "type", message)
+        try write_diagnostic_help(mut out, message)
+        try out.flush()
+        return 1
+    }
     try write_mapped_issue(mut out, display, bytes, line_starts(bytes), origins, error.span.begin as usize, phase, message)
     try write_diagnostic_help(mut out, message)
     try out.flush()

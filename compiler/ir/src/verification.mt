@@ -1474,7 +1474,8 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             Operation.StaticAddress(id) => {
                 if id.index >= program.statics.len() { throw InvalidIr(Violation.Operand, span) }
                 match program.statics[id.index].initializer {
-                    mettle_types.StaticInitializer.Scalar(scalar, _) | mettle_types.StaticInitializer.MutableScalar(scalar, _) => program.types.place(Pointee.Scalar(scalar), PointerAccess.Read),
+                    mettle_types.StaticInitializer.Scalar(scalar, _) => program.types.place(Pointee.Scalar(scalar), PointerAccess.Read),
+                    mettle_types.StaticInitializer.MutableScalar(scalar, _) => program.types.place(Pointee.Scalar(scalar), PointerAccess.Mut),
                     mettle_types.StaticInitializer.AtomicNull(scalar) => program.types.read_atomic_pointer(scalar),
                     mettle_types.StaticInitializer.EmptyOptionalCell(payload) => program.types.optional_cell(payload, PointerAccess.Read)
                 }
@@ -2514,15 +2515,15 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
     for module_ir in program.modules.as_slice() {
         for entry in module_ir.enumerations.as_slice() {
             let present(item) = entry.as_view() else { continue }
-            let present(tag_type) = item.representation.tag() else { throw InvalidIr(Violation.Enumeration, item.span) }
-            if tag_type.integer_width() == 0u32 || item.tags.is_empty() {
-                throw InvalidIr(Violation.Enumeration, item.span)
-            }
-            let mask = tag_type.integer_mask()
-            for tag in item.tags.iter() {
-                if *tag > mask { throw InvalidIr(Violation.Enumeration, item.span) }
-            }
             if !item.variants.is_empty() {
+                let present(tag_type) = item.representation.tag() else { throw InvalidIr(Violation.Enumeration, item.span) }
+                if tag_type.integer_width() == 0u32 || item.tags.is_empty() {
+                    throw InvalidIr(Violation.Enumeration, item.span)
+                }
+                let mask = tag_type.integer_mask()
+                for tag in item.tags.iter() {
+                    if *tag > mask { throw InvalidIr(Violation.Enumeration, item.span) }
+                }
                 let EnumRepresentation.Native = item.representation else { throw InvalidIr(Violation.Enumeration, item.span) }
                 if item.variants.len() != item.tags.len() { throw InvalidIr(Violation.Enumeration, item.span) }
                 var first = 1usize
