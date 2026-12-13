@@ -340,16 +340,39 @@ internal fn typed_bound_method(read declarations: List<Declarations>, read bound
     var method: (interfaces.InterfaceId, NodeId)? = none
     if !has_resolved_obligations(bounds) { return none }
     for requirement in generic_obligations(bounds) {
-        if !requirement.positional.is_empty() || !requirement.equalities.is_empty() ||
+        if !requirement.positional.is_empty() ||
             !requirement.read_equalities.is_empty() { continue }
         let bound = requirement.contract
         let table = read declarations[bound.module_index].interfaces
         if table.is_unsafe(bound.index) { continue }
         if let present(methods) = table.typed_methods(bound.index), let present(id) = methods.get(name) {
-            if method.is_present() {
-                throw CheckError(CheckPhase.Type, span, "receiver method is ambiguous across interfaces")
+            if let present((prev_iface, prev_id)) = method {
+                if prev_iface.module_index != bound.module_index || prev_iface.index != bound.index ||
+                    prev_id.index != (*id).index {
+                    throw CheckError(CheckPhase.Type, span, "receiver method is ambiguous across interfaces")
+                }
             }
             method = present((bound, *id))
+            continue
+        }
+        var pending = List<interfaces.InterfaceId>()
+        for parent in table.parents(bound.index) { pending.push(parent.contract) }
+        var visited = Set<(usize, usize)>()
+        while let present(parent) = pending.pop() {
+            if !visited.insert((parent.module_index, parent.index)) { continue }
+            let ptable = read declarations[parent.module_index].interfaces
+            if ptable.is_unsafe(parent.index) { continue }
+            if let present(pmethods) = ptable.typed_methods(parent.index), let present(pid) = pmethods.get(name) {
+                if let present((prev_iface, prev_id)) = method {
+                    if prev_iface.module_index != parent.module_index || prev_iface.index != parent.index ||
+                        prev_id.index != (*pid).index {
+                        throw CheckError(CheckPhase.Type, span, "receiver method is ambiguous across interfaces")
+                    }
+                }
+                method = present((parent, *pid))
+            } else {
+                for grand in ptable.parents(parent.index) { pending.push(grand.contract) }
+            }
         }
     }
     method
@@ -470,11 +493,63 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
     }
     let source = source_file(context.sources, contract.module_index)
     let shape = try interfaces.method_shape(source.bytes.as_slice(), source.syntax, node(source.syntax, declaration))
-    if let interfaces.Receiver.Mut = shape.receiver_mode {} else { throw unsupported(method.span) }
+    if let interfaces.Receiver.Mut | interfaces.Receiver.Take = shape.receiver_mode {} else { throw unsupported(method.span) }
     try require_call_safety(shape.unsafe_call, moved.unsafe_context, method.span)
-    let (inputs, output, error, result_source) = try typed_interface_signature(context.types.store, context.sources, context.declarations,
+    let resolved_sig = capture typed_interface_signature(context.types.store, context.sources, context.declarations,
         context.layouts, context.package_mounts, context.libraries, contract.module_index, none, shape)
-    if result_source.is_present() { throw unsupported(method.span) }
+    let (inputs, output, error, result_source) = match take resolved_sig {
+        success(sig) => take sig,
+        failure(err) => {
+            if shape.parameters.is_empty() && shape.error.is_none() &&
+                node(source.syntax, shape.result).kind.is(NodeKind.TypeOptional) {
+                if arguments.children.begin != arguments.children.end {
+                    throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+                }
+                if let present(span) = capturing {
+                    throw CheckError(CheckPhase.Effects, span, "try/capture requires a typed throwing expression")
+                }
+                return GenericType.OptionalParameter(index)
+            }
+            if shape.error.is_none() &&
+                arguments.children.end - arguments.children.begin == shape.parameters.len() as u32 &&
+                node(source.syntax, shape.result).kind.is(NodeKind.TypeApply) {
+                if let present(span) = capturing {
+                    throw CheckError(CheckPhase.Effects, span, "try/capture requires a typed throwing expression")
+                }
+                for ai in 0u32..(arguments.children.end - arguments.children.begin) {
+                    let arg_id = child(parsed, arguments, ai)
+                    let _ = try check_generic_value(context, signature, parameters, mut moved, arg_id, false, false)
+                }
+                return GenericType.DeferredResult(shape.result)
+            }
+            throw err
+        }
+    }
+    if result_source.is_present() {
+        if shape.parameters.is_empty() && shape.error.is_none() &&
+            node(source.syntax, shape.result).kind.is(NodeKind.TypeOptional) {
+            if arguments.children.begin != arguments.children.end {
+                throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+            }
+            if let present(span) = capturing {
+                throw CheckError(CheckPhase.Effects, span, "try/capture requires a typed throwing expression")
+            }
+            return GenericType.OptionalParameter(index)
+        }
+        if shape.error.is_none() &&
+            arguments.children.end - arguments.children.begin == shape.parameters.len() as u32 &&
+            node(source.syntax, shape.result).kind.is(NodeKind.TypeApply) {
+            if let present(span) = capturing {
+                throw CheckError(CheckPhase.Effects, span, "try/capture requires a typed throwing expression")
+            }
+            for ai in 0u32..(arguments.children.end - arguments.children.begin) {
+                let arg_id = child(parsed, arguments, ai)
+                let _ = try check_generic_value(context, signature, parameters, mut moved, arg_id, false, false)
+            }
+            return GenericType.DeferredResult(shape.result)
+        }
+        throw unsupported(method.span)
+    }
     if arguments.children.end - arguments.children.begin != inputs.len() as u32 {
         throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
     }

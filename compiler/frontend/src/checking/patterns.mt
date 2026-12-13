@@ -3,7 +3,7 @@ import alloc.vec.List
 import mettle_foundation.{ Diagnostics, Span }
 import mettle_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode, character_value }
 import mettle_types.{ DataType, EffectPayload, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeId }
-import super.super.{ Binding, Body, CellSource, CheckError, CheckPhase, Context, Fact, Local, ModuleVisibility, NominalType, ProductDemand, ValueType, checked_fact, checked_place, child, enumeration, expression, integer, macro_reference_scope, module_path_target, module_target, name, node, operator_span, optional_cell_match, owned_product_value, require_cell_result_source, require_type, take_owned_place, ungroup, unsupported, visible_at }
+import super.super.{ Binding, Body, CellSource, CheckError, CheckPhase, Context, Fact, Local, ModuleVisibility, NominalType, ProductDemand, ValueType, checked_fact, checked_place, child, enumeration, expression, integer, macro_reference_scope, module_path_target, module_target, name, node, operator_span, optional_cell_match, owned_product_value, require_cell_result_source, require_type, source_file, take_owned_place, ungroup, unsupported, visible_at }
 import super.super.types.type_resolution.tuple_key_from_values
 import super.loans.LoanMode
 import super.store_support.{ require_value_type, store_enum_id, store_enum_variant, store_index_info, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_types_compatible, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
@@ -28,24 +28,35 @@ internal fn enum_type<region r>(read context: Context<region r>, scope: usize, i
     } else if let present(imported) = declarations.imports.get(spelling) {
         (imported.nominal, if imported.nominal_exported { ModuleVisibility.Public } else { ModuleVisibility.Private })
     } else { (none, ModuleVisibility.Private) }
-    if let present(NominalType.Enumeration(id)) = target {
+    if let present(target) = target {
         if !visible_at(context.sources, scope, context.owner.module_index, visibility) {
             throw CheckError(CheckPhase.Name, identifier.span, "enum type is private")
         }
-        if !context.declarations[id.module_index].enumerations[id.index].parameters.is_empty() {
-            if let present(concrete) = expected {
-                let target_enum = read context.declarations[concrete.module_index].enumerations[concrete.index]
-                if let present(application) = target_enum.application.as_view(), application.origin.is(id) {
-                    return present(concrete)
-                }
-                if target_enum.name.as_slice() == context.declarations[id.module_index].enumerations[id.index].name.as_slice() &&
-                    target_enum.variants.len() == context.declarations[id.module_index].enumerations[id.index].variants.len() {
-                    return present(concrete)
-                }
-            }
-            throw unsupported(identifier.span)
+        let resolved_id: EnumId? = match target {
+            NominalType.Enumeration(id) => present(id),
+            NominalType.Alias(aid) => {
+                if let super.super.AliasState.Resolved(mettle_types.Pointee.Enumeration(id)) = context.declarations[aid.module_index].aliases[aid.index].state {
+                    present(id)
+                } else { none }
+            },
+            _ => none
         }
-        return present(id)
+        if let present(id) = resolved_id {
+            if !context.declarations[id.module_index].enumerations[id.index].parameters.is_empty() {
+                if let present(concrete) = expected {
+                    let target_enum = read context.declarations[concrete.module_index].enumerations[concrete.index]
+                    if let present(application) = target_enum.application.as_view(), application.origin.is(id) {
+                        return present(concrete)
+                    }
+                    if target_enum.name.as_slice() == context.declarations[id.module_index].enumerations[id.index].name.as_slice() &&
+                        target_enum.variants.len() == context.declarations[id.module_index].enumerations[id.index].variants.len() {
+                        return present(concrete)
+                    }
+                }
+                throw unsupported(identifier.span)
+            }
+            return present(id)
+        }
     }
     none
 }
@@ -205,12 +216,14 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
         }
         return none
     }
-    if !item.kind.is(NodeKind.PatternVariant) { throw unsupported(item.span) }
+    if !item.kind.is(NodeKind.PatternVariant) && !item.kind.is(NodeKind.PatternProduct) { throw unsupported(item.span) }
     var path = List<SyntaxNode>()
     var delimiter = item.tokens.end
     for index in item.tokens.begin..item.tokens.end {
         let token = parsed.tokens[index as usize]
-        if token.kind.is(Kind.Symbol) && read bytes[token.span.begin as usize..token.span.end as usize] == b"(" {
+        if token.kind.is(Kind.Symbol) &&
+            (read bytes[token.span.begin as usize..token.span.end as usize] == b"(" ||
+             read bytes[token.span.begin as usize..token.span.end as usize] == b"{") {
             delimiter = index
             break
         }
@@ -243,6 +256,71 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
     let ordinal = *index
     let variant = read enumeration.variants[ordinal]
     let fields = read variant.types
+    if item.kind.is(NodeKind.PatternProduct) {
+        let esrc = source_file(context.sources, actual.module_index)
+        let eparsed = read esrc.syntax
+        let ebytes = esrc.bytes.as_slice()
+        var field_names = List<List<u8>>()
+        for fpos in variant.fields.begin..variant.fields.end {
+            let entry = node(eparsed, eparsed.children[fpos as usize])
+            if entry.kind.is(NodeKind.Members) {
+                for mpos in entry.children.begin..entry.children.end {
+                    let member = node(eparsed, eparsed.children[mpos as usize])
+                    let fname_node = node(eparsed, child(eparsed, member, 0u32))
+                    field_names.push(try name(ebytes, eparsed, fname_node))
+                }
+            }
+        }
+        var bound = Set<List<u8>>()
+        var ppos = position
+        while ppos < item.children.end {
+            let fchild_id = parsed.children[ppos as usize]
+            let fchild = node(parsed, fchild_id)
+            ppos += 1u32
+            if fchild.kind.is(NodeKind.PatternRest) { continue }
+            if !fchild.kind.is(NodeKind.PatternField) { throw unsupported(fchild.span) }
+            let fname_id = child(parsed, fchild, 0u32)
+            let fname = try name(bytes, parsed, node(parsed, fname_id))
+            var found_idx: usize? = none
+            for fi in 0usize..field_names.len() {
+                if field_names[fi].as_slice() == fname.as_slice() {
+                    found_idx = present(fi)
+                    break
+                }
+            }
+            let present(fi) = found_idx else {
+                throw CheckError(CheckPhase.Name, node(parsed, fname_id).span, "unknown field in struct variant pattern")
+            }
+            let ty = fields[fi]
+            let value = present(ValueType.from_data(context.types.store, ty))
+            let has_sub = fchild.children.end - fchild.children.begin == 2u32
+            let sub_id = if has_sub { child(parsed, fchild, 1u32) } else { fname_id }
+            let sub_node = node(parsed, sub_id)
+            if sub_node.kind.is(NodeKind.PatternWildcard) { continue }
+            if !sub_node.kind.is(NodeKind.Name) {
+                let _ = try check_subpattern(context, mut body, sub_id, ValueType.from_data(context.types.store, ty), bind_payload && !read_payload, register_bindings)
+                continue
+            }
+            let spelling_b = try name(bytes, parsed, sub_node)
+            if !bound.insert(spelling_b.as_slice().to_vec()) {
+                throw CheckError(CheckPhase.Name, sub_node.span, "duplicate pattern binding")
+            }
+            let slot = if register_bindings {
+                let b = Binding.Local(body.local_count)
+                body.local_count += 1usize
+                body.bind_local(take spelling_b, Local(value, b, false))
+                b
+            } else {
+                let present(existing) = context.resolve(body, spelling_b) else {
+                    throw CheckError(CheckPhase.Name, sub_node.span, "or-pattern alternatives must bind identical names")
+                }
+                existing.binding
+            }
+            body.record(sub_id, Fact(value, present(slot), none))
+        }
+        body.record(id, Fact(present(ValueType.Enumeration(owner)), present(Binding.PayloadPattern(ordinal, position)), none))
+        return present(ordinal)
+    }
     if fields.len() != (item.children.end - position) as usize {
         if fields.is_empty() { throw CheckError(CheckPhase.Type, item.span, "fieldless enum pattern cannot have payloads") }
         throw CheckError(CheckPhase.Type, item.span, "pattern payload count does not match variant")
@@ -598,7 +676,11 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
         }
         throw CheckError(CheckPhase.Type, subpattern.span, "tuple pattern requires a tuple value")
     }
-    if subpattern.kind.is(NodeKind.PatternVariant) {
+    if subpattern.kind.is(NodeKind.PatternVariant) || subpattern.kind.is(NodeKind.PatternProduct) {
+        if let present(nested) = context.types.store.enumeration_of(payload) {
+            let _ = try pattern_variant(context, mut body, id, nested, true, read_payload, register_bindings)
+            return none
+        }
         if let present(opt_payload) = context.types.store.optional_payload_of(payload) {
             let sub_arity = subpattern.children.end - subpattern.children.begin
             if sub_arity == 0u32 { throw unsupported(subpattern.span) }
@@ -672,7 +754,14 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
         let tid = payload.id()
         store_value_type(context, tid)
     }
-    body.bind_local(try name(bytes, parsed, subpattern),
+    let sp = try name(bytes, parsed, subpattern)
+    if !register_bindings {
+        let present(existing) = context.resolve(body, sp) else {
+            throw CheckError(CheckPhase.Type, subpattern.span, "or-pattern alternatives must bind identical names")
+        }
+        return if let Binding.Local(idx) = existing.binding { present(idx) } else { none }
+    }
+    body.bind_local(take sp,
         Local(present(local_val), Binding.Local(index), writable))
     if read_payload, let present(enumeration) = context.types.store.enumeration_of(payload),
         !context.declarations[enumeration.module_index].enumerations[enumeration.index].copyable {
@@ -847,7 +936,7 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
         } else { try optional_pattern(spelling, arity, pattern.span) }
         let nested_sub = arm_count == 3u32 || (arity == 2u32 && {
             let sub = node(parsed, child(parsed, pattern, 1u32))
-            sub.kind.is(NodeKind.PatternVariant) || sub.kind.is(NodeKind.PatternOr) || sub.kind.is(NodeKind.PatternLiteral) ||
+            sub.kind.is(NodeKind.PatternVariant) || sub.kind.is(NodeKind.PatternProduct) || sub.kind.is(NodeKind.PatternOr) || sub.kind.is(NodeKind.PatternLiteral) ||
                 sub.kind.is(NodeKind.PatternRange) || sub.kind.is(NodeKind.PatternAt) || sub.kind.is(NodeKind.PatternArray) ||
                 sub.kind.is(NodeKind.Boolean) || sub.kind.is(NodeKind.Integer) || sub.kind.is(NodeKind.Character) || sub.kind.is(NodeKind.Byte)
         })
@@ -1628,6 +1717,13 @@ internal fn check_subpattern<region r>(read context: Context<region r>, mut body
     }
     if pattern.kind.is(NodeKind.Name) {
         let sp = try name(bytes, parsed, pattern)
+        if let present(cidx) = try super.super.constant_target(context, context.owner.module_index, sp, pattern.span) {
+            let c = context.constants[cidx]
+            match c.ty {
+                super.super.ConstantType.Scalar(sc) if sc.integer_width() != 0u32 || sc.is(Scalar.Bool) => {},
+                _ => { throw CheckError(CheckPhase.Type, pattern.span, "constant pattern supports only integer and bool constants") }
+            }
+        }
         let slot = if register_bindings {
             let b = Binding.Local(body.local_count)
             body.local_count += 1usize
@@ -2267,6 +2363,8 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         let count = if is_or { alternatives.children.end - alternatives.children.begin } else { 1u32 }
         let before = remaining
         let scope = body.shadows.len()
+        let first_local_begin = body.local_count
+        var first_local_end = body.local_count
         var redundant: Span? = none
         var any_nested = false
         for index in 0u32..count {
@@ -2292,12 +2390,44 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                 found
             }
             if alt_nested { any_nested = true }
+            let id_span = node(parsed, id).span
             let variant = try pattern_variant(context, mut body, id, owner, true, read_payload, index == 0u32)
+            if is_or {
+                if index == 0u32 {
+                    first_local_end = body.local_count
+                } else {
+                    var seen = Set<usize>()
+                    var stack = List<NodeId>()
+                    stack.push(id)
+                    while let present(cur_id) = stack.pop() {
+                        let cur = node(parsed, cur_id)
+                        if cur.kind.is(NodeKind.Name) {
+                            let idx = cur_id.index as usize
+                            if idx >= body.first && idx - body.first < body.expressions.len(),
+                                let present(f) = body.expressions[idx - body.first] {
+                                if let present(Binding.Local(s)) = f.binding, s >= first_local_begin && s < first_local_end {
+                                    let _ = seen.insert(s)
+                                } else {
+                                    throw CheckError(CheckPhase.Type, alternatives.span, "or-pattern alternatives must bind identical names")
+                                }
+                            }
+                        } else {
+                            for ci in cur.children.begin..cur.children.end {
+                                let child_id = parsed.children[ci as usize]
+                                stack.push(child_id)
+                            }
+                        }
+                    }
+                    if seen.len() != first_local_end - first_local_begin {
+                        throw CheckError(CheckPhase.Type, alternatives.span, "or-pattern alternatives must bind identical names")
+                    }
+                }
+            }
             if !alt_nested {
                 let useful = remaining != 0usize && (if let present(ordinal) = variant { cover.insert(ordinal) } else { true })
                 if useful {
                     remaining = if variant.is_present() { remaining - 1usize } else { 0usize }
-                } else if redundant.is_none() { redundant = present(node(parsed, id).span) }
+                } else if redundant.is_none() { redundant = present(id_span) }
             } else if let present(ordinal) = variant {
                 let prev = if let present(c) = nested_counts.get(ordinal) { *c } else { 0usize }
                 let _ = nested_counts.insert(ordinal, prev + 1usize)

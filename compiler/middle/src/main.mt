@@ -224,7 +224,7 @@ copy enum Work {
     PointerMethod(NodeId), PtrIntrinsic(NodeId), ListIndex(ProductId, NodeId, NodeId, bool, Span), ToVec(FunctionId, NodeId, Span), IntegerMethod(IntegerMethod, Span), IntegerBigEndianBytes(Span),
     SelectIf(NodeId), SelectIfOptional(NodeId, usize?), SelectOptionalOr(NodeId, Span), SelectMatch(NodeId), EnterReadArm(usize, usize), TestPattern(NodeId), SelectShort(NodeId, bool), SelectChain(NodeId, u32),
     IfClause(NodeId, NodeId, u32, u32, usize, usize?, usize), IfGuard(NodeId, NodeId, u32, u32, usize, usize?, usize),
-    GuardBranch(NodeId, usize, usize?, usize, Span, usize, usize?),
+    GuardBranch(NodeId, usize, usize?, usize, Span, usize, usize?, (mettle_types.EnumId, usize, usize, NodeId, u32)?),
     LoopBody(NodeId, NodeId?), LoopEnd(Span), Transfer(NodeId),
     WhileClause(NodeId, u32, u32), WhileGuard(NodeId, u32, u32), WhileSingle(NodeId, NodeId),
     ForStart(NodeId, NodeId), ForArray(NodeId, NodeId), ForWindows(NodeId), ForStep(Span, bool), ContinueLoop(Span),
@@ -350,6 +350,10 @@ extend<region r> Builder<region r> {
 
     mut fn bind(read expressions: BodyFacts, id: usize, value: Value, span: Span, tracked_parameter: bool = false): Unit throws LoweringError {
         try self.bind_raw(id, value, span, true)
+    }
+
+    mut fn track_temporary(value: Value): Unit {
+        self.locals.push(LocalValue(usize.MAX, value))
     }
 
     mut fn bind_maybe_split(read expressions: BodyFacts, read checked: List<CheckedModule>, id: usize, value: Value, span: Span,
@@ -1904,7 +1908,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 }
             },
             Work.IfGuard(id, cond_id, position, end, alternative, joined, mark) => { try lower_if_guard(mut builder, source, parsed, expressions, checked, id, cond_id, position, end, alternative, joined, mark) },
-            Work.GuardBranch(branch, missed, joined, mark, at, pop_count, guard_drop) => {
+            Work.GuardBranch(branch, missed, joined, mark, at, pop_count, guard_drop, consume_enum) => {
                 let cond = try builder.pop_value(at)
                 let body_blk = builder.continuation(none, at)
                 let yes = builder.edge(body_blk)
@@ -1912,10 +1916,56 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 builder.close(Terminator.Branch(cond.slot, take yes, take no))
                 builder.enter(body_blk)
                 for _ in 0usize..pop_count { let _ = try builder.pop_value(at) }
-                if let present(j) = joined { builder.work.push(Work.Jump(j)) }
-                builder.work.push(Work.LeaveScope(mark, at))
-                builder.work.push(Work.Evaluate(branch))
-                if let present(dr) = guard_drop { builder.work.push(Work.DropRoot(dr, at)) }
+                if let present((owner, ordinal, source_root, pat_id, first)) = consume_enum {
+                    builder.leave_scope(mark, at, true)
+                    let owned_arm = builder.continuation(none, at)
+                    let pat_node = parsed.nodes[pat_id.index as usize]
+                    let end = pat_node.children.end
+                    let vtypes = read checked[owner.module_index].enumerations[owner.index].variants[ordinal].types
+                    var owned_fields = List<usize?>()
+                    for position in first..end {
+                        let fidx = (position - first) as usize
+                        let id = parsed.children[position as usize]
+                        let ty = if fidx < vtypes.len() { vtypes[fidx] }
+                            else if let present(field) = expressions.expression(id), let present(t) = value_type(builder.types, field) { t }
+                            else { throw LoweringError.Inconsistent(at) }
+                        if owns_value(checked, builder.types, ty) {
+                            owned_fields.push(builder.new_root(ty, none).root)
+                        } else {
+                            owned_fields.push(none)
+                            builder.blocks[owned_arm].parameters.push(ty)
+                        }
+                    }
+                    let yes_owned = builder.edge(owned_arm)
+                    let abort_blk = builder.continuation(none, at)
+                    let no_abort = builder.edge(abort_blk)
+                    let saved_fields = owned_fields.as_slice().to_vec()
+                    builder.close(Terminator.BranchOwnedVariant(owner, ordinal, source_root, take owned_fields, take yes_owned, take no_abort))
+                    builder.enter(abort_blk)
+                    builder.close(Terminator.Abort)
+                    builder.enter(owned_arm)
+                    if let present(j) = joined { builder.work.push(Work.Jump(j)) }
+                    builder.work.push(Work.LeaveScope(mark, at))
+                    builder.work.push(Work.Evaluate(branch))
+                    for position in first..end {
+                        let offset = (position - first) as usize
+                        let id = parsed.children[position as usize]
+                        let fat = parsed.nodes[id.index as usize].span
+                        let slot = if let present(field) = expressions.expression(id), let present(Binding.Local(s)) = field.binding { present(s) } else { none }
+                        if offset < saved_fields.len(), let present(root) = saved_fields[offset] {
+                            builder.work.push(Work.BindOwnedPayload(slot, root, fat))
+                        } else if let present(index) = slot {
+                            builder.work.push(Work.BindPayload(index, fat))
+                        } else {
+                            builder.work.push(Work.Discard(fat))
+                        }
+                    }
+                } else {
+                    if let present(j) = joined { builder.work.push(Work.Jump(j)) }
+                    builder.work.push(Work.LeaveScope(mark, at))
+                    builder.work.push(Work.Evaluate(branch))
+                    if let present(dr) = guard_drop { builder.work.push(Work.DropRoot(dr, at)) }
+                }
             },
             Work.SelectMatch(id) =>
                 try lower_match(mut builder, source, parsed, expressions, signature, id, checked),
@@ -2282,7 +2332,8 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
         var enumerations = with_capacity<Enumeration?>(facts.enumerations.len())
         for item in facts.enumerations.as_slice() {
             if item.variants.is_empty() {
-                enumerations.push(none)
+                let span = source.syntax.nodes[item.declaration.index as usize].span
+                enumerations.push(present(Enumeration(item.representation, Set<u128>(), List<VariantFields>(), item.copyable, span)))
                 continue
             }
             let present(tag_type) = item.representation.tag() else {

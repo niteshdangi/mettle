@@ -344,6 +344,42 @@ internal fn register_nominal_implementations(read store: mettle_types.TypeStore,
                 }
                 declarations[definition.module_index].interfaces.resolve_associated_type(implementation.index, slot, ty)
             }
+            let declared_consts = read declarations[definition.module_index].interfaces.constant_declarations(definition.index)
+            if !declared_consts.is_empty() {
+                let def_src = source_file(sources, definition.module_index)
+                let def_parsed = read def_src.syntax
+                let def_bytes = def_src.bytes.as_slice()
+                let def_mounts = read mounts[sources[definition.module_index].package_index]
+                let subject_dt = match target {
+                    interfaces.Target.Scalar(scalar) => DataType.from_scalar(scalar),
+                    interfaces.Target.Product(product) => store.product_data(product),
+                    interfaces.Target.Enumeration(id) => store.enumeration_data(id)
+                }
+                for m_pos in implementation.members.children.begin..implementation.members.children.end {
+                    let mid = parsed.children[m_pos as usize]
+                    let mnode = node(parsed, mid)
+                    if !mnode.kind.is(NodeKind.Constant) { continue }
+                    var c_offset = 0u32
+                    let c_children = mnode.children.end - mnode.children.begin
+                    while c_offset < c_children {
+                        let part = node(parsed, child(parsed, mnode, c_offset))
+                        if !part.kind.is(NodeKind.Visibility) && !part.kind.is(NodeKind.Attribute) && !part.kind.is(NodeKind.Modifier) { break }
+                        c_offset += 1u32
+                    }
+                    if c_offset + 1u32 >= c_children { continue }
+                    let cname = try name(bytes, parsed, node(parsed, child(parsed, mnode, c_offset)))
+                    let present(decl_ann_id) = declared_consts.get(cname) else { continue }
+                    let decl_ann = node(def_parsed, *decl_ann_id)
+                    let expected_dt = if read def_bytes[decl_ann.span.begin as usize..decl_ann.span.end as usize] == b"Self" { subject_dt }
+                        else { try signature_type(store, sources, declarations, layouts, def_mounts, libraries, definition.module_index, decl_ann, true, false, true, true) }
+                    let impl_ann = node(parsed, child(parsed, mnode, c_offset + 1u32))
+                    let actual_dt = if read bytes[impl_ann.span.begin as usize..impl_ann.span.end as usize] == b"Self" { subject_dt }
+                        else { try signature_type(store, sources, declarations, layouts, module_mounts, libraries, owner, impl_ann, true, false, true, true) }
+                    if !expected_dt.is(actual_dt) {
+                        throw CheckError(CheckPhase.Type, item.span, "associated constant type does not match its declaration")
+                    }
+                }
+            }
             declarations[owner].implementations.push(take implementation)
         }
     }

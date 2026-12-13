@@ -174,10 +174,11 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
             } else {
                 let operand = child(parsed, item, 0u32)
                 if cell_source.is_present() { body.cell_return_match = cell_result_match(parsed, operand) }
+                let ret_hint = if body.inferring_result { none } else { present(ValueType.from_result(context.types.store, expected)) }
                 try expression(context, mut body, operand, reachable, context.types.store.is_static_bytes_data(expected),
-                    false, present(ValueType.from_result(context.types.store, expected)))
+                    false, ret_hint)
             }
-            if reachable && body.loop_isolation.is_none() {
+            if reachable && body.loop_isolation.is_none() && !body.inferring_result {
                 if item.children.begin != item.children.end && !body.checking_closure {
                     try carry_result(context, mut body, child(parsed, item, 0u32), actual, return_mark, 0usize)
                     try check_returned_borrows(context, body, child(parsed, item, 0u32), item.span)
@@ -341,6 +342,11 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                 } else { none }
             } else { none }
             let present((poll_fn, _, output_ty)) = target else { throw unsupported(item.span) }
+            if let present(akind) = context.declarations[context.owner.module_index].async_functions.get(context.owner.index),
+                let super.super.AsyncKind.Poll(self_coro, _, _, _, _) = *akind,
+                self_coro.is(fut_id) {
+                throw CheckError(CheckPhase.Type, node(parsed, operand).span, "recursive async future cycle")
+            }
             binding = present(Binding.Await(poll_fn, fut_id))
             present(ValueType.from_data(context.types.store, output_ty))
         },
@@ -685,12 +691,42 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                     failure(err) => {
                         if let CheckPhase.Limit = err.phase { throw err }
                         let elem = node(parsed, child(parsed, syntax, 0u32))
-                        let resolved = try signature_type(context.types.store, context.sources, context.declarations, context.layouts, context.mounts,
-                            context.libraries, context.owner.module_index, elem, true, false, false, true)
-                        let present(found) = context.types.store.slice_element_from_data(resolved) else { throw unsupported(syntax.span) }
-                        // A byte element stays `Scalar(u8)`: `TrackedSlice(Byte, Anonymous)` is the plain `read [u8]` view, which accepts arrays.
-                        let se = if let SliceElement.Byte = found { SliceElement.Scalar(Scalar.U8) } else { found }
-                        present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
+                        let extent_id = child(parsed, syntax, 1u32)
+                        let extent = node(parsed, extent_id)
+                        if let success(element) = capture super.super.scalar_type(bytes, elem) {
+                            let arr_count = match capture super.super.const_array_count(context, context.owner.module_index, extent) {
+                                success(n) => n,
+                                failure(e) => {
+                                    if let CheckPhase.Feature = e.phase {
+                                        let evaluated = match capture super.super.declaration.constants.scalar_expression(context, extent_id, Scalar.Usize) {
+                                            success(v) => v,
+                                            failure(se) => {
+                                                if let CheckPhase.Name = se.phase {
+                                                    throw CheckError(se.phase, extent.span, se.message)
+                                                }
+                                                throw se
+                                            }
+                                        }
+                                        if evaluated > usize.MAX as u128 {
+                                            throw CheckError(CheckPhase.Limit, extent.span, "array size exceeds target address space")
+                                        }
+                                        evaluated as usize
+                                    } else { throw e }
+                                }
+                            }
+                            let arr = mettle_types.ScalarArray(element, arr_count)
+                            if arr.hosted_layout().is_none() {
+                                throw CheckError(CheckPhase.Limit, syntax.span, "array size exceeds target address space")
+                            }
+                            present(ValueType.Array(arr))
+                        } else {
+                            let resolved = try signature_type(context.types.store, context.sources, context.declarations, context.layouts, context.mounts,
+                                context.libraries, context.owner.module_index, elem, true, false, false, true)
+                            let present(found) = context.types.store.slice_element_from_data(resolved) else { throw unsupported(syntax.span) }
+                            // A byte element stays `Scalar(u8)`: `TrackedSlice(Byte, Anonymous)` is the plain `read [u8]` view, which accepts arrays.
+                            let se = if let SliceElement.Byte = found { SliceElement.Scalar(Scalar.U8) } else { found }
+                            present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
+                        }
                     }
                 }
             } else {

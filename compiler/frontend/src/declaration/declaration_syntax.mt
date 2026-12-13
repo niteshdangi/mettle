@@ -918,7 +918,7 @@ internal fn const_array_count<region r>(read context: Context<region r>, module_
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
     var item = extent
-    while item.kind.is(NodeKind.Group) { item = node(parsed, child(parsed, item, 0u32)) }
+    while item.kind.is(NodeKind.Group) || item.kind.is(NodeKind.DefaultValue) { item = node(parsed, child(parsed, item, 0u32)) }
     if item.kind.is(NodeKind.Integer) { return try literal_array_count(bytes, item) }
     if item.kind.is(NodeKind.Name) {
         let spelling = try name(bytes, parsed, item)
@@ -944,10 +944,140 @@ internal fn const_array_count<region r>(read context: Context<region r>, module_
         let cidx = if let present(i) = decls.constant_names.get(spelling) { present(*i) }
             else if let present(imp) = decls.imports.get(spelling) { imp.constant }
             else { none }
-        let present(index) = cidx else { throw unsupported(item.span) }
+        let present(index) = cidx else {
+            throw CheckError(CheckPhase.Type, item.span, "array length must be a constant integer")
+        }
         let c = context.constants[index]
         let cs = source_file(context.sources, c.module_index)
-        return try const_array_count(context, c.module_index, node(cs.syntax, c.initializer))
+        return match capture const_array_count(context, c.module_index, node(cs.syntax, c.initializer)) {
+            success(n) => n,
+            failure(err) => {
+                if c.module_index == context.owner.module_index {
+                    let evaluated = try super.constants.scalar_expression(context, c.initializer, Scalar.Usize)
+                    if evaluated > usize.MAX as u128 {
+                        throw CheckError(CheckPhase.Limit, item.span, "array size exceeds target address space")
+                    }
+                    evaluated as usize
+                } else { throw err }
+            }
+        }
+    }
+    if item.kind.is(NodeKind.Field) {
+        let base_node = node(parsed, child(parsed, item, 0u32))
+        let member_node = node(parsed, child(parsed, item, 1u32))
+        let member_sp = try name(bytes, parsed, member_node)
+        var cidx: usize? = none
+        if base_node.kind.is(NodeKind.Name) {
+            let bsp = try name(bytes, parsed, base_node)
+            if let present(scalar) = super.super.primitive_scalar(bsp.as_slice()) {
+                cidx = try super.super.resolution.name_lookup.inherent_constant_lookup(context, InherentOwner.Scalar(scalar), member_sp, item.span)
+            }
+        }
+        if cidx.is_none() && base_node.kind.is(NodeKind.GenericApply) {
+            let gbase = node(parsed, child(parsed, base_node, 0u32))
+            if gbase.kind.is(NodeKind.Name) {
+                let osp = try name(bytes, parsed, gbase)
+                if let present(nom) = try super.super.resolution.name_lookup.visible_nominal(context, module_index, osp, gbase.span) {
+                    let owner_opt: InherentOwner? = match nom {
+                        NominalType.Product(p) => present(InherentOwner.Product(p)),
+                        NominalType.Enumeration(e) => present(InherentOwner.Enumeration(e)),
+                        NominalType.Text => present(InherentOwner.Text),
+                        _ => none
+                    }
+                    if let present(owner) = owner_opt {
+                        cidx = try super.super.resolution.name_lookup.inherent_constant_lookup(context, owner, member_sp, item.span)
+                    }
+                }
+            }
+        }
+        if cidx.is_none() && base_node.kind.is(NodeKind.Field) {
+            let inner_base = node(parsed, child(parsed, base_node, 0u32))
+            let inner_member = node(parsed, child(parsed, base_node, 1u32))
+            let inner_sp = try name(bytes, parsed, inner_member)
+            var inner_cidx: usize? = none
+            if inner_base.kind.is(NodeKind.Name) {
+                let osp = try name(bytes, parsed, inner_base)
+                if let present(nom) = try super.super.resolution.name_lookup.visible_nominal(context, module_index, osp, inner_base.span) {
+                    let owner_opt: InherentOwner? = match nom {
+                        NominalType.Product(p) => present(InherentOwner.Product(p)),
+                        NominalType.Enumeration(e) => present(InherentOwner.Enumeration(e)),
+                        NominalType.Text => present(InherentOwner.Text),
+                        _ => none
+                    }
+                    if let present(owner) = owner_opt {
+                        inner_cidx = try super.super.resolution.name_lookup.inherent_constant_lookup(context, owner, inner_sp, base_node.span)
+                    }
+                }
+            }
+            if let present(ic) = inner_cidx {
+                let c = context.constants[ic]
+                let cs = source_file(context.sources, c.module_index)
+                let cparsed = read cs.syntax
+                let cinit = node(cparsed, c.initializer)
+                if cinit.kind.is(NodeKind.Call) {
+                    let callee = node(cparsed, child(cparsed, cinit, 0u32))
+                    let args = node(cparsed, child(cparsed, cinit, 1u32))
+                    if callee.kind.is(NodeKind.Name) {
+                        let psp = try name(cs.bytes.as_slice(), cparsed, callee)
+                        if let present(NominalType.Product(pid)) = try super.super.resolution.name_lookup.visible_nominal(context, c.module_index, psp, callee.span) {
+                            let pfields = read context.layouts[pid.module_index][pid.index].fields
+                            for fi in 0usize..pfields.len() {
+                                if pfields[fi].name.as_slice() == member_sp.as_slice() && fi < (args.children.end - args.children.begin) as usize {
+                                    return try const_array_count(context, c.module_index, node(cparsed, child(cparsed, args, fi as u32)))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cidx.is_none() {
+            var components = List<SyntaxNode>()
+            var head = base_node
+            var path_ok = true
+            while head.kind.is(NodeKind.Field) {
+                components.push(node(parsed, child(parsed, head, 1u32)))
+                head = node(parsed, child(parsed, head, 0u32))
+            }
+            if !head.kind.is(NodeKind.Name) { path_ok = false }
+            if path_ok {
+                components.push(head)
+                components.reverse()
+                if let success(scope) = capture super.super.resolution.name_lookup.module_path_target(context, components.as_slice(), base_node.span) {
+                    cidx = try super.super.resolution.name_lookup.constant_target(context, scope, member_sp, item.span)
+                }
+                if cidx.is_none() {
+                    let (tscope, owner_node) = if components.len() > 1usize {
+                        let prefix_end = components.len() - 1usize
+                        let success(m) = capture super.super.resolution.name_lookup.module_path_target(context, read components.as_slice()[0usize..prefix_end], base_node.span) else {
+                            throw unsupported(item.span)
+                        }
+                        (m, components[prefix_end])
+                    } else { (module_index, components[0usize]) }
+                    let osp = try name(bytes, parsed, owner_node)
+                    if let present(nom) = try super.super.resolution.name_lookup.visible_nominal(context, tscope, osp, owner_node.span) {
+                        let owner_opt: InherentOwner? = match nom {
+                            NominalType.Product(p) => present(InherentOwner.Product(p)),
+                            NominalType.Enumeration(e) => present(InherentOwner.Enumeration(e)),
+                            NominalType.Text => present(InherentOwner.Text),
+                            _ => none
+                        }
+                        if let present(owner) = owner_opt {
+                            cidx = try super.super.resolution.name_lookup.inherent_constant_lookup(context, owner, member_sp, item.span)
+                        }
+                    }
+                }
+            }
+        }
+        if let present(index) = cidx {
+            let c = context.constants[index]
+            if let super.super.ConstantType.Scalar(_) = c.ty {} else {
+                throw CheckError(CheckPhase.Constant, item.span, "required integer expression needs a scalar associated constant")
+            }
+            let cs = source_file(context.sources, c.module_index)
+            return try const_array_count(context, c.module_index, node(cs.syntax, c.initializer))
+        }
+        throw unsupported(item.span)
     }
     if item.kind.is(NodeKind.Binary) && item.children.end - item.children.begin == 2u32 {
         let op = try operator_span(parsed, item)

@@ -172,6 +172,9 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
                 }
                 break try parameter_value(mut builder, expressions, signature, index, item.span)
             },
+            present(Binding.Ext(15u8, 4u8, inner_id, _, _)) => {
+                break try storage_place(mut builder, source, parsed, checked, expressions, signature, inner_id, writable)
+            },
             present(Binding.Ext(26u8 | 5u8, _, ptr_id, _, _)) => {
                 let ptr_place = try storage_place(mut builder, source, parsed, checked, expressions, signature, ptr_id, false)
                 let ptr_val = try builder.load(ptr_place, item.span)
@@ -225,6 +228,42 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
                     if let present(p) = builder.types.as_read_place(elem_dt) { p } else { elem_dt }
                 }
                 builder.emit_value(Operation.Ext(ExtOp.make(3u8, place_ty, elem_ptr.slot)), place_ty, item.span)
+                break try builder.pop_value(item.span)
+            },
+            present(Binding.ArrayIndex(_)) => {
+                let base_id = child(parsed, item, 0usize)
+                let idx_id = child(parsed, item, 1usize)
+                let idx_val = try eval_simple_index(mut builder, source, parsed, checked, expressions, signature, idx_id)
+                let base_place = try storage_place(mut builder, source, parsed, checked, expressions, signature, base_id, writable)
+                if let present(st) = builder.types.stored_type(base_place.value_type), let present(array) = builder.types.array_of(st) {
+                    let place = if builder.types.is_read_place(base_place.value_type) || !writable {
+                        builder.types.place(Pointee.Scalar(array.element), PointerAccess.Read)
+                    } else {
+                        builder.types.place(Pointee.Scalar(array.element), PointerAccess.Mut)
+                    }
+                    builder.emit_value(Operation.IndexArray(array, base_place.slot, idx_val.slot, try idx_val.scalar(item.span)), place, item.span)
+                    break try builder.pop_value(item.span)
+                }
+                let slice_base = if builder.types.slice_element_of(base_place.value_type).is_present() { base_place }
+                    else { try builder.load(base_place, item.span) }
+                let present(elem_ty) = builder.types.slice_element_of(slice_base.value_type) else { throw LoweringError.Inconsistent(item.span) }
+                if writable {
+                    if builder.types.mutable_bytes_of(slice_base.value_type).is_present() || builder.types.byte_slice_pointer_of(slice_base.value_type).is_present() {
+                        builder.emit_value(Operation.SliceIndex(slice_base.slot, idx_val.slot, try idx_val.scalar(item.span), elem_ty, true),
+                            builder.types.place(Pointee.Scalar(Scalar.U8), PointerAccess.Mut), item.span)
+                        break try builder.pop_value(item.span)
+                    }
+                    let ptr_ty = builder.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
+                    builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_ty, slice_base.slot)), ptr_ty, item.span)
+                    let base_ptr = try builder.pop_value(item.span)
+                    builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_ty, base_ptr.slot, idx_val.slot)), ptr_ty, item.span)
+                    let elem_ptr = try builder.pop_value(item.span)
+                    let place_ty = builder.types.as_place(elem_ty).or(elem_ty)
+                    builder.emit_value(Operation.Ext(ExtOp.make(3u8, place_ty, elem_ptr.slot)), place_ty, item.span)
+                    break try builder.pop_value(item.span)
+                }
+                let result = if owns_value(checked, builder.types, elem_ty) { builder.types.borrowed_field(elem_ty) } else { elem_ty }
+                builder.emit_value(Operation.SliceIndex(slice_base.slot, idx_val.slot, try idx_val.scalar(item.span), result, false), result, item.span)
                 break try builder.pop_value(item.span)
             },
             _ => {
@@ -616,7 +655,13 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                 else { try builder.load(base, at) }
             let present(elem_ty) = builder.types.slice_element_of(slice_base.value_type) else { throw LoweringError.Inconsistent(at) }
             if load {
-                builder.emit_value(Operation.SliceIndex(slice_base.slot, subscript.slot, try subscript.scalar(at), elem_ty, false), elem_ty, at)
+                if owns_value(checked, builder.types, elem_ty),
+                    (builder.types.product_of(elem_ty).is_none() && builder.types.enumeration_of(elem_ty).is_none()) {
+                    try lower_read_slice_element(mut builder, checked, slice_base, subscript, elem_ty, at)
+                    return
+                }
+                let result = if owns_value(checked, builder.types, elem_ty) { builder.types.borrowed_field(elem_ty) } else { elem_ty }
+                builder.emit_value(Operation.SliceIndex(slice_base.slot, subscript.slot, try subscript.scalar(at), result, false), result, at)
             } else {
                 let ptr_ty = builder.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
                 builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_ty, slice_base.slot)), ptr_ty, at)

@@ -32,8 +32,9 @@ internal fn visible_at(read sources: List<SourceModule>, scope: usize, from: usi
     match visibility {
         ModuleVisibility.Private => inside_module(sources, from, scope),
         ModuleVisibility.Parent => {
-            let parent = sources[scope].parent
-            inside_module(sources, from, parent.or_panic())
+            if let present(parent) = sources[scope].parent {
+                inside_module(sources, from, parent)
+            } else { false }
         },
         ModuleVisibility.Internal => sources[from].package_index == sources[scope].package_index,
         ModuleVisibility.Public => true
@@ -416,8 +417,123 @@ internal fn static_method_declaration<region r>(read context: Context<region r>,
     match nominal {
         NominalType.Product(product) => try inherent_method_declaration(context, InherentOwner.Product(product), member, false),
         NominalType.Enumeration(id) => try inherent_method_declaration(context, InherentOwner.Enumeration(id), member, false),
+        NominalType.Alias(id) => match context.declarations[id.module_index].aliases[id.index].state {
+            AliasState.Resolved(Pointee.Product(product)) => try inherent_method_declaration(context, InherentOwner.Product(product), member, false),
+            AliasState.Resolved(Pointee.Enumeration(eid)) => try inherent_method_declaration(context, InherentOwner.Enumeration(eid), member, false),
+            AliasState.Resolved(Pointee.Scalar(scalar)) => try inherent_method_declaration(context, InherentOwner.Scalar(scalar), member, false),
+            _ => none
+        },
         _ => none
     }
+}
+
+internal fn inherent_constant_lookup<region r>(read context: Context<region r>, owner: InherentOwner,
+    read member_spelling: List<u8>, span: Span): usize? throws CheckError {
+    let (module_index, owner_kind, owner_index) = owner.identity()
+    let target_module = if owner_kind >= 2u8 { 0usize } else { module_index }
+    let key = (owner_kind, owner_index, member_spelling.as_slice().to_vec())
+    let present(const_idx) = context.declarations[target_module].inherent_constants.get(key) else { return none }
+    let constant = context.constants[*const_idx]
+    if !visible_at(context.sources, constant.module_index, context.owner.module_index, constant.visibility) {
+        throw CheckError(CheckPhase.Name, span, "associated constant is private")
+    }
+    present(*const_idx)
+}
+
+internal fn associated_constant_target<region r>(read context: Context<region r>, read body: Body, base_node: SyntaxNode,
+    member_node: SyntaxNode, span: Span): usize? throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let member_spelling = try name(bytes, parsed, member_node)
+    if base_node.kind.is(NodeKind.Name) {
+        let base_spelling = try name(bytes, parsed, base_node)
+        if let present(scalar) = primitive_scalar(base_spelling.as_slice()) {
+            return try inherent_constant_lookup(context, InherentOwner.Scalar(scalar), member_spelling, span)
+        }
+        if base_spelling.as_slice() == b"Self" {
+            let decls = read context.declarations[context.owner.module_index]
+            if let present(subs) = decls.member_substitutions.get(context.owner.index),
+                let present(found) = subs.get(base_spelling) {
+                if let present(pt) = context.types.store.identity_pointee(*found) {
+                    match pt {
+                        Pointee.Product(p) => { return try inherent_constant_lookup(context, InherentOwner.Product(p), member_spelling, span) },
+                        Pointee.Enumeration(e) => { return try inherent_constant_lookup(context, InherentOwner.Enumeration(e), member_spelling, span) },
+                        Pointee.Scalar(s) => { return try inherent_constant_lookup(context, InherentOwner.Scalar(s), member_spelling, span) },
+                        _ => {}
+                    }
+                } else if context.types.store.identity_is_text(*found) {
+                    return try inherent_constant_lookup(context, InherentOwner.Text, member_spelling, span)
+                }
+            }
+            let entry = decls.parameter_owners[context.owner.index]
+            if entry < decls.function_headers.len() {
+                if let present(recv_owner) = decls.function_headers[entry].method_receiver {
+                    return try inherent_constant_lookup(context, recv_owner.owner, member_spelling, span)
+                }
+            }
+            let src_mod = read context.sources[context.owner.module_index]
+            for item_ref in src_mod.items.as_slice() {
+                let ext = node(parsed, item_ref.id)
+                if !ext.kind.is(NodeKind.Extension) { continue }
+                if span.begin >= ext.span.begin && span.end <= ext.span.end {
+                    let target = node(parsed, child(parsed, ext, item_ref.offset))
+                    let target_name = if target.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, target, 0u32)) } else { target }
+                    if let success(t_sp) = capture name(bytes, parsed, target_name) {
+                        if let present(sc) = primitive_scalar(t_sp.as_slice()) {
+                            return try inherent_constant_lookup(context, InherentOwner.Scalar(sc), member_spelling, span)
+                        }
+                        if let success(present(nom)) = capture visible_nominal(context, context.owner.module_index, t_sp, target_name.span) {
+                            match nom {
+                                NominalType.Product(p) => { return try inherent_constant_lookup(context, InherentOwner.Product(p), member_spelling, span) },
+                                NominalType.Enumeration(e) => { return try inherent_constant_lookup(context, InherentOwner.Enumeration(e), member_spelling, span) },
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if let present(ctor_prod) = decls.function_headers[entry].constructor {
+                    return try inherent_constant_lookup(context, InherentOwner.Product(ctor_prod), member_spelling, span)
+                }
+            }
+        }
+    }
+    let (scope, owner_node) = if base_node.kind.is(NodeKind.Field) {
+        let success(m) = capture module_target(context, body, node(parsed, child(parsed, base_node, 0u32)), base_node.span) else {
+            return none
+        }
+        (m, node(parsed, child(parsed, base_node, 1u32)))
+    } else if base_node.kind.is(NodeKind.Name) {
+        (context.owner.module_index, base_node)
+    } else if base_node.kind.is(NodeKind.GenericApply) {
+        let gbase = node(parsed, child(parsed, base_node, 0u32))
+        if gbase.kind.is(NodeKind.Field) {
+            let success(m) = capture module_target(context, body, node(parsed, child(parsed, gbase, 0u32)), gbase.span) else {
+                return none
+            }
+            (m, node(parsed, child(parsed, gbase, 1u32)))
+        } else if gbase.kind.is(NodeKind.Name) {
+            (context.owner.module_index, gbase)
+        } else { return none }
+    } else { return none }
+    let owner_spelling = try name(bytes, parsed, owner_node)
+    if (try constant_target(context, scope, owner_spelling, owner_node.span)).is_present() { return none }
+    let present(nominal) = try visible_nominal(context, scope, owner_spelling, owner_node.span) else { return none }
+    let owner_opt: InherentOwner? = match nominal {
+        NominalType.Product(product) => present(InherentOwner.Product(product)),
+        NominalType.Enumeration(id) => present(InherentOwner.Enumeration(id)),
+        NominalType.Text => present(InherentOwner.Text),
+        NominalType.Alias(id) => match context.declarations[id.module_index].aliases[id.index].state {
+            AliasState.Resolved(Pointee.Product(product)) => present(InherentOwner.Product(product)),
+            AliasState.Resolved(Pointee.Enumeration(eid)) => present(InherentOwner.Enumeration(eid)),
+            AliasState.Resolved(Pointee.Scalar(scalar)) => present(InherentOwner.Scalar(scalar)),
+            _ => none
+        },
+        _ => none
+    }
+    if let present(owner) = owner_opt {
+        return try inherent_constant_lookup(context, owner, member_spelling, span)
+    }
+    none
 }
 
 internal fn inherent_method_declaration<region r>(read context: Context<region r>, owner: InherentOwner,

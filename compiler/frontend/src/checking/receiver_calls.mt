@@ -4,7 +4,7 @@ import core.text.Text
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, EffectPayload, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
-import super.super.{ Binding, CheckError, CheckPhase, CheckedPlace, ConstantType, Context, Body, Fact, FunctionId, GenericArgument, InherentOwner, IntegerMethod, MutArgument, NominalType, ProductDemand, ValueType, append_usize_decimal, bound_instance_method, check_pointer_method, checked_fact, checked_place, child, constant_target, consuming_operand, copy_payload_from_pointee, declared_module, default_witness_method, dependent_product_instance, encode_hash_type, enumeration, expression, field_value_base, finish_expression, has_generic_extension_member, inherent_instance_target, inherent_method_declaration, loan_place, module_target, name, node, operator_span, place_argument, pointer_method, raw_witness_call, record_read_wrappers, ref_cell_payload, require_call_safety, require_type, scalar_witness_method, specialize_consuming_method, specialize_read_call, take_owned_place, tuple_key_from_values, ungroup, unsupported }
+import super.super.{ Binding, CheckError, CheckPhase, CheckedPlace, ConstantType, Context, Body, Fact, FunctionId, GenericArgument, InherentOwner, IntegerMethod, MutArgument, NominalType, ProductDemand, ValueType, append_usize_decimal, bound_instance_method, check_pointer_method, checked_fact, checked_place, child, constant_target, consuming_operand, copy_payload_from_pointee, declared_module, default_witness_method, dependent_product_instance, encode_hash_type, enumeration, expression, field_value_base, finish_expression, has_generic_extension_member, inherent_instance_target, inherent_method_declaration, loan_place, module_target, name, node, operator_span, place_argument, pointer_method, raw_witness_call, record_read_wrappers, ref_cell_payload, require_call_safety, require_type, scalar_witness_method, source_file, specialize_consuming_method, specialize_read_call, take_owned_place, tuple_key_from_values, ungroup, unsupported }
 import super.super.resolution.intrinsics.{ pointer_pointee, require_pointer_value_type }
 import super.patterns.{ coerce_placeholder_value, enum_owner }
 import super.loans.LoanMode
@@ -214,14 +214,61 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
         let present(ordinal) = enumeration.variant_indices.get(try name(bytes, parsed, member)) else {
             throw CheckError(CheckPhase.Name, member.span, "unknown enum variant")
         }
-        let fields = read enumeration.variants[*ordinal].types
+        let variant = read enumeration.variants[*ordinal]
+        let fields = read variant.types
         if fields.len() != (arguments.children.end - arguments.children.begin) as usize {
             throw CheckError(CheckPhase.Type, arguments.span, "enum constructor has the wrong number of payload arguments")
         }
+        var any_named = false
+        for index in 0usize..fields.len() {
+            if node(parsed, child(parsed, arguments, index as u32)).kind.is(NodeKind.NamedArgument) {
+                any_named = true
+                break
+            }
+        }
+        var field_names = List<List<u8>>()
+        if any_named {
+            let esrc = source_file(context.sources, owner.module_index)
+            let eparsed = read esrc.syntax
+            let ebytes = esrc.bytes.as_slice()
+            for fpos in variant.fields.begin..variant.fields.end {
+                let entry = node(eparsed, eparsed.children[fpos as usize])
+                if entry.kind.is(NodeKind.Members) {
+                    for mpos in entry.children.begin..entry.children.end {
+                        let member = node(eparsed, eparsed.children[mpos as usize])
+                        let fname_node = node(eparsed, child(eparsed, member, 0u32))
+                        field_names.push(try name(ebytes, eparsed, fname_node))
+                    }
+                }
+            }
+        }
+        var seen_fields = List<bool>()
+        if any_named { seen_fields.resize(fields.len(), false) }
         var completes = true
         for index in 0usize..fields.len() {
-            let argument = child(parsed, arguments, index as u32)
-            let expected = ValueType.from_data(context.types.store, fields[index])
+            let raw_arg = child(parsed, arguments, index as u32)
+            let raw_node = node(parsed, raw_arg)
+            let (field_idx, argument) = if raw_node.kind.is(NodeKind.NamedArgument) {
+                let lbl = try name(bytes, parsed, node(parsed, child(parsed, raw_node, 0u32)))
+                var matched: usize? = none
+                for fi in 0usize..field_names.len() {
+                    if field_names[fi].as_slice() == lbl.as_slice() {
+                        matched = present(fi)
+                        break
+                    }
+                }
+                let present(fi) = matched else {
+                    throw CheckError(CheckPhase.Name, raw_node.span, "unknown enum variant field")
+                }
+                if seen_fields[fi] {
+                    throw CheckError(CheckPhase.Name, raw_node.span, "duplicate enum variant field")
+                }
+                seen_fields[fi] = true
+                (fi, child(parsed, raw_node, 1u32))
+            } else {
+                (index, raw_arg)
+            }
+            let expected = ValueType.from_data(context.types.store, fields[field_idx])
             let actual = if value_is_owned(context, present(expected)) {
                 try consuming_operand(context, mut body, argument, reachable && completes, present(expected))
             } else {
@@ -1368,6 +1415,18 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 }
             }
         }
+        if spelling == b"as_mut" && arguments.children.begin == arguments.children.end {
+            if let present(place) = placed.as_view() {
+                if !place.target.writable {
+                    throw CheckError(CheckPhase.Ownership, receiver_node.span, "mut view requires a mutable place")
+                }
+                try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Exclusive)
+                body.exclusive_loans.release_to(mark)
+            }
+            let res = present(ValueType.Product(product))
+            body.record(id, Fact(res, present(Binding.Ext(15u8, 4u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+            return ReceiverCall.Checked(res)
+        }
         if (spelling == b"last" || spelling == b"first") && arguments.children.begin == arguments.children.end,
             let present(app) = context.declarations[product.module_index].products[product.index].application.as_view(),
             !app.arguments.is_empty() {
@@ -1493,6 +1552,9 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                     throw CheckError(CheckPhase.Ownership, receiver_node.span, "mut view requires a mutable place")
                 }
                 try loan_place(mut body, place, base, lender, receiver_node.span, reachable, mode)
+                let _ = body.mutable_arguments.insert(base.index, MutArgument.Projected(receiver_id))
+            } else if !reads, let present(recv_fact) = checked_fact(body, receiver_id),
+                let present(Binding.Ext(15u8, 4u8, _, _, _)) = recv_fact.binding {
                 let _ = body.mutable_arguments.insert(base.index, MutArgument.Projected(receiver_id))
             } else {
                 let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))

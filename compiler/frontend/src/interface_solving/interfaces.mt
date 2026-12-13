@@ -227,6 +227,7 @@ type Interface {
     sized_bound: bool
     // Every method declaration in source order (the erased shape's slot order).
     method_declarations: List<NodeId>
+    constants: Map<List<u8>, NodeId>
 }
 
 pub fn unsafe_extension(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem): bool {
@@ -716,10 +717,25 @@ extend Table {
                 }
             }
         }
+        var constants = Map<List<u8>, NodeId>()
         for index in members.children.begin..members.children.end {
             let id = parsed.children[index as usize]
             let member = node(parsed, id)
-            if member.kind.is(NodeKind.AssociatedType) || member.kind.is(NodeKind.Constant) { continue }
+            if member.kind.is(NodeKind.AssociatedType) { continue }
+            if member.kind.is(NodeKind.Constant) {
+                var c_offset = 0u32
+                let c_children = member.children.end - member.children.begin
+                while c_offset < c_children {
+                    let part = node(parsed, child(parsed, member, c_offset))
+                    if !part.kind.is(NodeKind.Visibility) && !part.kind.is(NodeKind.Attribute) && !part.kind.is(NodeKind.Modifier) { break }
+                    c_offset += 1u32
+                }
+                if c_offset + 1u32 < c_children {
+                    let cname = try name(bytes, parsed, node(parsed, child(parsed, member, c_offset)))
+                    let _ = constants.insert(take cname, child(parsed, member, c_offset + 1u32))
+                }
+                continue
+            }
             if member.kind.is(NodeKind.Function) { let declared = id; method_declarations.push(declared) }
             if abstract_parameters {
                 let method = try Interface.abstract_read_method(bytes, parsed, id, generics)
@@ -804,8 +820,12 @@ extend Table {
             take consuming_methods, take generic_methods, take associated, take associated_families, take associated_bounds,
             take associated_defaults,
             Map<InstanceKey, usize>(), Map<InstanceKey, usize>(),
-            take parent_annotations, List<Parent>(), false, false, take method_declarations))
+            take parent_annotations, List<Parent>(), false, false, take method_declarations, take constants))
         (take spelling, index)
+    }
+
+    pub fn constant_declarations(index: usize): read Map<List<u8>, NodeId> from self {
+        read self.declarations[index].constants
     }
 
     pub fn typed_methods(index: usize): (read Map<List<u8>, NodeId> from self)? {
