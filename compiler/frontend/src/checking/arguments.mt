@@ -408,7 +408,7 @@ internal fn call_argument_value<region r>(read context: Context<region r>, mut b
 }
 
 internal fn call_argument<region r>(read context: Context<region r>, mut body: Body, argument: NodeId,
-    reachable: bool, parameter: DataType, scoped_bytes: bool = false): bool throws CheckError {
+    reachable: bool, parameter: DataType, scoped_bytes: bool = false, borrowed: bool = false): bool throws CheckError {
     if let present(payload) = context.types.store.optional_payload_of(parameter) {
         return try call_argument_value(context, mut body, argument, reachable, ValueType.Optional(payload))
     }
@@ -581,7 +581,7 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
                 context.types.store.is_view(tid) || context.types.store.is_slice(tid) || context.types.store.is_optional(tid)
             } else { false })
         try expression(context, mut body, argument, reachable, param_byte_view,
-            false, present(ValueType.from_data(context.types.store, parameter)), false, false, erased_param, false,
+            false, present(ValueType.from_data(context.types.store, parameter)), false, false, erased_param || borrowed, false,
             if param_byte_view { ArrayOperand.ReadArgument } else { ArrayOperand.None })
     }
     // Product places are looked up first: the reference compiler cannot lower their nested patterns inside this tuple.

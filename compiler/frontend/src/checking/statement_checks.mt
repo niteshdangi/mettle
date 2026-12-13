@@ -2,9 +2,10 @@ import alloc.hash_map.Set
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, EffectPayload, OutcomeType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
-import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, IndirectEffect, Local, SpecializedEffect, ValueType, annotation_nominal, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, expression, finish_expression, function_target, module_target, name, node, operator_span, optional_cell_deref, receiver_loan_initializer, receiver_loan_uses, require_byte_result_source, require_cell_result_source, require_type, scalar_array_annotation, signature_type, source_file, tagged_expression, ungroup, unsupported }
+import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, IndirectEffect, Local, SourceFile, SpecializedEffect, ValueType, annotation_nominal, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, expression, finish_expression, function_target, module_target, name, node, operator_span, optional_cell_deref, place_key, receiver_loan_initializer, receiver_loan_uses, require_view_result_source, require_cell_result_source, require_type, scalar_array_annotation, signature_type, source_file, tagged_expression, ungroup, unsupported }
 import super.patterns.{ bind_copy_tuple_pattern, bind_variant_payload, coerce_placeholder_value, is_mut_borrow_expr, optional_pattern, pattern_variant }
-import super.loans.PlaceRoot
+import super.loans.{ LoanMode, PlacePath, PlaceRoot }
+import super.places.{ loan_place, scalar_view_paths }
 import super.super.assembly
 import super.erasure.{ erased_argument, store_erased_shape }
 import super.store_support.{ require_value_type, store_deref_info, store_enum_id, store_index_info, store_is_bytes, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
@@ -167,6 +168,7 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                 let present((_, cell_access)) = context.types.store.optional_cell_of(signature.parameters[source]),
                 let PointerAccess.Read = cell_access { present(source) } else { none }
             let outer_match = body.cell_return_match
+            let return_mark = body.exclusive_loans.mark()
             let actual = if item.children.begin == item.children.end {
                 present(ValueType.Concrete(Scalar.Unit))
             } else {
@@ -176,20 +178,28 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                     false, present(ValueType.from_result(context.types.store, expected)))
             }
             if reachable && body.loop_isolation.is_none() {
+                if item.children.begin != item.children.end && !body.checking_closure {
+                    try carry_result(context, mut body, child(parsed, item, 0u32), actual, return_mark, 0usize)
+                    try check_returned_borrows(context, body, child(parsed, item, 0u32), item.span)
+                }
                 let ret_expected = ValueType.from_result(context.types.store, expected)
                 let ret_rewritten = if item.children.begin != item.children.end {
                     coerce_placeholder_value(context, mut body, child(parsed, item, 0u32), actual, ret_expected)
                 } else { false }
                 if !ret_rewritten { try require_value_type(context, mut body, actual, ret_expected, item.span) }
                 if actual.is_present() {
-                    if let present((_, place_access)) = context.types.store.product_place(expected), let PointerAccess.Read = place_access {
+                    if let present((_, scalar_access)) = context.types.store.scalar_place(expected), let PointerAccess.Read = scalar_access {
+                        if signature.result_source.is_present() {
+                            try require_view_result_source(context, body, child(parsed, item, 0u32), signature.result_source, true)
+                        }
+                    } else if context.types.store.read_byte_product_of(expected).is_present() {
+                        try require_view_result_source(context, body, child(parsed, item, 0u32), signature.result_source)
+                    } else if let present((SliceElement.Byte, SliceBacking.Anonymous)) = context.types.store.tracked_slice_of(expected) {
+                        try require_view_result_source(context, body, child(parsed, item, 0u32), signature.result_source)
+                    } else if let present((_, place_access)) = context.types.store.product_place(expected), let PointerAccess.Read = place_access {
                             if let present(source) = cell_source {
                                 try require_cell_result_source(parsed, body, child(parsed, item, 0u32), source)
                             }
-                        } else if context.types.store.read_byte_product_of(expected).is_present() {
-                            try require_byte_result_source(context, body, child(parsed, item, 0u32), signature.result_source)
-                        } else if let present((SliceElement.Byte, SliceBacking.Anonymous)) = context.types.store.tracked_slice_of(expected) {
-                            try require_byte_result_source(context, body, child(parsed, item, 0u32), signature.result_source)
                         }
                 }
             }
@@ -339,6 +349,85 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
     finish_expression(mut body, id, scalar, binding, byte_view)
 }
 
+
+// A local view has its own loan identity even when its storage is shared
+// with its parent. Reborrowing suspends access through the parent only.
+fn bind_scalar_alias<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
+    pattern: SyntaxNode, initializer: NodeId, slot: usize, reachable: bool): bool throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let view = node(parsed, initializer)
+    let transfer = view.kind.is(NodeKind.Name)
+    if !transfer && !view.kind.is(NodeKind.Unary) { return false }
+    let access = if transfer { b"" } else {
+        let op = try operator_span(parsed, view)
+        read bytes[op.begin as usize..op.end as usize]
+    }
+    if !transfer && access != b"mut" && access != b"read" { return false }
+    let operand = if transfer { initializer } else { ungroup(parsed, child(parsed, view, 0u32)) }
+    let place = node(parsed, operand)
+    let reborrow = place.kind.is(NodeKind.Unary)
+    let base = if reborrow {
+        let deref = try operator_span(parsed, place)
+        if read bytes[deref.begin as usize..deref.end as usize] != b"*" { return false }
+        ungroup(parsed, child(parsed, place, 0u32))
+    } else { operand }
+    let root = node(parsed, base)
+    let mark = body.exclusive_loans.mark()
+    let entry = if root.kind.is(NodeKind.Name) {
+        let present(found) = context.resolve(body, try name(bytes, parsed, root)) else { return false }
+        found
+    } else if !transfer && !reborrow && root.kind.is(NodeKind.Field) {
+        let present(place) = try checked_place(context, mut body, base) else { return false }
+        let present(ValueType.Concrete(_)) = place.target.scalar else { return false }
+        let mode = if access == b"mut" { LoanMode.Exclusive } else { LoanMode.Shared }
+        try loan_place(mut body, place, initializer, base, root.span, reachable, mode, false)
+        if !place.path.root.parameter { let _ = body.addressed_locals.insert(place.path.root.index + 0usize) }
+        place.target
+    } else { return false }
+    let present(ValueType.Integer(_) | ValueType.Concrete(_)) = entry.scalar else { return false }
+    let exclusive = if transfer { entry.writable } else { access == b"mut" }
+    let mode = if exclusive { LoanMode.Exclusive } else { LoanMode.Shared }
+    if root.kind.is(NodeKind.Name) {
+        let lender = match entry.binding {
+            Binding.Local(index) => if reborrow || transfer { return false } else { index },
+            Binding.MutableAlias(index) => if reborrow || transfer { index } else { return false },
+            _ => { return false }
+        }
+        if exclusive && !entry.writable {
+            throw CheckError(CheckPhase.Ownership, root.span, "mut view requires a mutable place")
+        }
+        let path = PlacePath(PlaceRoot(false, lender), alloc.vec.List<usize>())
+        try body.check_unloaned(path.root, path.fields.as_slice(), root.span, reachable, mode)
+        if reachable {
+            if !transfer { body.exclusive_loans.acquire(path, mode) }
+            if transfer || reborrow { body.exclusive_loans.inherit_loans(lender) }
+        }
+        if transfer {
+            if exclusive { let _ = body.taken_places.insert((false, lender)) }
+            let transfer_binding = if exclusive { Binding.TakeLocal(lender) } else { Binding.MutableAlias(lender) }
+            body.record(initializer, Fact(entry.scalar, present(transfer_binding), none))
+        } else {
+            let _ = body.addressed_locals.insert(lender + 0usize)
+            body.record(base, Fact(entry.scalar, present(Binding.Local(lender)), none))
+            if reborrow { body.record(operand, Fact(entry.scalar, none, none)) }
+        }
+    }
+    if !transfer {
+        let ty = if exclusive, let present(ValueType.Concrete(s)) = entry.scalar {
+            present(ValueType.ScalarView(s, true))
+        } else { entry.scalar }
+        body.record(initializer, Fact(ty, present(Binding.BorrowReceiver(base)), none))
+    }
+    let identifier = try name(bytes, parsed, pattern)
+    let end = if let present(uses) = body.receiver_loan_uses.as_view(), let present(last) = uses.get(id.index),
+        *last > id.index { *last } else { id.index }
+    body.exclusive_loans.remember(slot, mark)
+    for loan in mark..body.exclusive_loans.mark() { body.expire_loan_at(end, loan) }
+    body.bind_local(take identifier, Local(entry.scalar, Binding.MutableAlias(slot), exclusive))
+    body.record(id, Fact(present(ValueType.Concrete(Scalar.Unit)), present(Binding.Local(slot)), none))
+    true
+}
 
 internal fn check_binding<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
     reachable: bool, byte_view: bool, expected_value: ValueType?): ValueType? throws CheckError {
@@ -629,11 +718,14 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
         } else { none }
         let index = body.local_count
         if !wildcard && !tuple { body.local_count += 1usize }
+        if !wildcard && !tuple && count == 2u32 && pattern.kind.is(NodeKind.Name),
+            try bind_scalar_alias(context, mut body, id, pattern, initializer, index, reachable) {
+            return present(ValueType.Concrete(Scalar.Unit))
+        }
         let view = if let present(expected) = annotation { expected.is_byte_view() } else { false }
         let ignored = if wildcard { try checked_place(context, mut body, initializer) } else { none }
         let discard_place = if let present(place) = ignored.as_view() {
-            !value_is_owned(context, place.target.scalar) &&
-                !(if let present(ValueType.Outcome(_)) = place.target.scalar { true } else { false })
+            !(if let present(ValueType.Outcome(_)) = place.target.scalar { true } else { false })
         } else { false }
         let capture_mark = body.exclusive_loans.mark()
         let actual = if discard_place, let present(place) = take ignored {
@@ -676,13 +768,18 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
             }
             try expression(context, mut body, initializer, reachable, view, false, annotation)
         }
-        if let present(ValueType.Closure(_)) = actual {
+        if let present(ValueType.Closure(closure)) = actual {
+            if reachable && !wildcard && !tuple && body.exclusive_loans.mark() == capture_mark,
+                let present(paths) = body.closure_loans.get(closure.index) {
+                // Each copy needs its own last-use expiration, even if
+                // the original closure binding is no longer used.
+                for path in paths.as_slice() { body.exclusive_loans.acquire(path.0, path.1) }
+            }
             if let present(ValueType.Callable(_)) = annotation {
                 throw CheckError(CheckPhase.Type, item.span, "expected fn(), found capturing closure")
             }
             if let present(uses) = body.receiver_loan_uses.as_view(), !wildcard {
-                let identifier = try name(bytes, parsed, pattern)
-                let end = if let present(last) = uses.get(identifier) { *last } else { id.index }
+                let end = if let present(last) = uses.get(id.index) { *last } else { id.index }
                 for slot in capture_mark..body.exclusive_loans.mark() {
                     body.expire_loan_at(end, slot)
                 }
@@ -739,13 +836,118 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
             body.record(id, Fact(result, binding, none))
             return result
         }
+        if reachable && !wildcard, let present(value) = scalar {
+            if !writable, let present(fact) = checked_fact(body, ungroup(parsed, initializer)) {
+                if let present(Binding.FunctionAddress(target)) = fact.binding {
+                    let _ = body.exclusive_loans.call_targets.insert(index + 0usize, target)
+                } else if let present(Binding.Local(previous)) = fact.binding,
+                    let present(known) = body.exclusive_loans.call_targets.get(previous) {
+                    let target = *known
+                    let _ = body.exclusive_loans.call_targets.insert(index + 0usize, target)
+                }
+            }
+            let erased = match value {
+                ValueType.Erased(_) => true,
+                ValueType.Store(tid) => store_erased_shape(context, tid).is_present(),
+                _ => false
+            }
+            if erased {
+                var source = initializer
+                if let present(info) = body.erasures.get(initializer.index), let present(inner) = info.upcast,
+                    let present(fact) = checked_fact(body, inner), let present(Binding.Local(slot)) = fact.binding {
+                    if let present(previous) = body.exclusive_loans.erased_sources.get(slot) { source = *previous }
+                    body.exclusive_loans.inherit_loans(slot)
+                }
+                let _ = body.exclusive_loans.erased_sources.insert(index + 0usize, source)
+                body.exclusive_loans.remember(index, capture_mark)
+                if let present(uses) = body.receiver_loan_uses.as_view() {
+                    let end = if let present(last) = uses.get(id.index), *last > id.index { *last } else { id.index }
+                    body.exclusive_loans.track_holder(index, capture_mark, end)
+                    for loan in capture_mark..body.exclusive_loans.mark() { body.expire_loan_at(end, loan) }
+                }
+            }
+            let product = match value {
+                ValueType.Product(owner) | ValueType.RegionProduct(owner, _) => present(owner),
+                ValueType.Store(tid) => store_product_id(context, tid),
+                _ => none
+            }
+            if let ValueType.Optional(mettle_types.CopyPayload.Store(tid)) = value,
+                context.types.store.is_view(tid) {
+                try inherit_projection(context, mut body, initializer)
+                body.exclusive_loans.remember(index, capture_mark)
+                if let present(uses) = body.receiver_loan_uses.as_view() {
+                    let end = if let present(last) = uses.get(id.index), *last > id.index { *last } else { id.index }
+                    for loan in capture_mark..body.exclusive_loans.mark() { body.expire_loan_at(end, loan) }
+                }
+            }
+            if let present(owner) = product {
+                try inherit_projection(context, mut body, initializer)
+                if body.exclusive_loans.mark() > capture_mark {
+                    body.exclusive_loans.remember(index, capture_mark)
+                    // Drop can read the borrowed fields even if the source
+                    // contains no further explicit uses of the binding.
+                    if context.declarations[owner.module_index].products[owner.index].destructor.is_none(),
+                        let present(uses) = body.receiver_loan_uses.as_view() {
+                        let end = if let present(last) = uses.get(id.index), *last > id.index { *last } else { id.index }
+                        body.exclusive_loans.track_holder(index, capture_mark, end)
+                        for loan in capture_mark..body.exclusive_loans.mark() { body.expire_loan_at(end, loan) }
+                    } else {
+                        let end = body.exclusive_loans.block_end
+                        body.exclusive_loans.track_holder(index, capture_mark, end)
+                    }
+                }
+            }
+        }
+        let declared = if reachable && !wildcard && !tuple { call_borrows(context, body, initializer) } else { none }
+        var derived = if let present(borrow) = declared { present(borrow.0) } else { none }
+        if derived.is_none(), let present(value) = scalar { derived = view_value(context, value) }
+        if reachable && !wildcard && !tuple, let present(mode) = derived {
+            let derived_mark = body.exclusive_loans.mark()
+            try inherit_derived(context, mut body, initializer, mode, reachable, item.span)
+            if let present(borrow) = declared, borrow.1 {
+                let paths = try scalar_view_paths(context, body, initializer)
+                for path in paths.as_slice() {
+                    body.exclusive_loans.acquire(PlacePath(path.root, path.fields.as_slice().to_vec()), mode)
+                }
+            }
+            if body.exclusive_loans.mark() > derived_mark {
+                body.exclusive_loans.remember(index, capture_mark)
+                if let present(uses) = body.receiver_loan_uses.as_view() {
+                    let end = if let present(last) = uses.get(id.index), *last > id.index { *last } else { id.index }
+                    for loan in derived_mark..body.exclusive_loans.mark() { body.expire_loan_at(end, loan) }
+                }
+            }
+        }
+        if reachable && !wildcard && !tuple {
+            try check_viewed_move(context, body, initializer, scalar)
+            if annotation.is_none() { try check_initializer_escape(context, body, initializer) }
+            if let present(uses) = body.receiver_loan_uses.as_view(), let present(last) = uses.get(id.index), *last > id.index {
+                try check_temporary_source(context, body, initializer)
+            }
+        }
+        if reachable && !wildcard && !tuple {
+            let selected_mark = body.exclusive_loans.mark()
+            try hold_selected_borrows(context, mut body, initializer)
+            if body.exclusive_loans.mark() > selected_mark {
+                body.exclusive_loans.remember(index, capture_mark)
+                if let present(uses) = body.receiver_loan_uses.as_view() {
+                    let end = if let present(last) = uses.get(id.index), *last > id.index { *last } else { id.index }
+                    for loan in selected_mark..body.exclusive_loans.mark() { body.expire_loan_at(end, loan) }
+                }
+            }
+        }
+        // `let _ =` drops an owned value at once, ending the borrows it held.
+        if wildcard && reachable && !discard_place {
+            for slot in capture_mark..body.exclusive_loans.mark() {
+                body.exclusive_loans.release_temporary(slot)
+            }
+        }
         let local_type = if let present(ValueType.MutReceiverResult(product)) = scalar {
             let loan_local = index
             let _ = body.receiver_loan_locals.insert(loan_local)
             if reachable && !wildcard, let present(uses) = body.receiver_loan_uses.as_view() {
-                let identifier = try name(bytes, parsed, pattern)
-                let end = if let present(statement) = uses.get(identifier), *statement > id.index { *statement } else { id.index }
-                body.expire_receiver_loan_at(end)
+                let end = if let present(statement) = uses.get(id.index), *statement > id.index { *statement } else { id.index }
+                for loan in capture_mark..body.exclusive_loans.mark() { body.expire_loan_at(end, loan) }
             }
             present(ValueType.Product(product))
         } else { scalar }
@@ -849,6 +1051,9 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                 if node(parsed, ptr_id).kind.is(NodeKind.Name),
                     let present(borrowed) = context.resolve(body, try name(bytes, parsed, node(parsed, ptr_id))),
                     let Binding.MutableAlias(source) = borrowed.binding, let present(ty) = borrowed.scalar {
+                    if !borrowed.writable { throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read view") }
+                    let empty = [0usize; 0]
+                    try body.check_unloaned(PlaceRoot(false, source), read empty[..], target.span, reachable)
                     let actual = try expression(context, mut body, rhs, reachable, false, false, present(ty))
                     try require_value_type(context, mut body, actual, ty, node(parsed, rhs).span)
                     body.record(ptr_id, Fact(borrowed.scalar, present(Binding.Local(source)), none))
@@ -884,7 +1089,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                     present(ValueType.Store(tid)) => context.types.store.is_pointer(tid),
                     _ => false
                 }
-                if is_raw_ptr && !body.unsafe_context {
+                if is_raw_ptr && !body.unsafe_context && !(try super.places.safe_view_operand(context, body, ptr_id)) {
                     throw CheckError(CheckPhase.Unsafe, u_op, "operation requires an unsafe block or unsafe function")
                 }
                 let expected_rhs: ValueType? = if let present(p_actual) = pv {
@@ -945,7 +1150,9 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                 present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)) => Binding.MutableSliceIndex,
                 present(ValueType.Product(prod) | ValueType.ReadProduct(prod)) => Binding.ListIndex(prod),
                 present(ValueType.TrackedSlice(SliceElement.Byte, _) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) =>
-                    throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read slice"),
+                    if node(parsed, ungroup(parsed, base)).kind.is(NodeKind.Field) && place.path.root.parameter &&
+                        place.target.writable && !place.read_only { Binding.MutableSliceIndex }
+                    else { throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read slice") },
                 present(ValueType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous)) => throw unsupported(target.span),
                 present(ValueType.TrackedSlice(_, _)) => Binding.ArrayIndex(true),
                 present(ValueType.Store(tid)) => {
@@ -1021,6 +1228,32 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
             throw unsupported(target.span)
         }
         let found = place.target
+        if simple, let Binding.LoadField(owner, member) | Binding.Project(owner, member) | Binding.ProjectPlace(owner, member) = found.binding,
+            let present(view) = super.places.stored_scalar_view(context, owner, member),
+            let present((scalar, access)) = context.types.store.scalar_place(view),
+            let input = node(parsed, ungroup(parsed, rhs)), input.kind.is(NodeKind.Unary),
+            let op = try operator_span(parsed, input),
+            let word = read bytes[op.begin as usize..op.end as usize], word == b"read" || word == b"mut" {
+            if !found.writable || place.read_only { throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter") }
+            let mode = if let PointerAccess.Mut = access { LoanMode.Exclusive } else { LoanMode.Shared }
+            let operand = ungroup(parsed, child(parsed, input, 0u32))
+            let present(source) = try checked_place(context, mut body, operand) else {
+                throw CheckError(CheckPhase.Ownership, input.span, "a stored view requires a stable backing place")
+            }
+            if let LoanMode.Exclusive = mode, word != b"mut" || !source.target.writable {
+                throw CheckError(CheckPhase.Ownership, input.span, "mut view requires a mutable place")
+            }
+            try require_value_type(context, mut body, source.target.scalar, ValueType.Concrete(scalar), input.span)
+            try body.check_unloaned(place.path.root, place.path.fields.as_slice(), target.span, reachable)
+            if reachable {
+                let key = body.exclusive_loans.field_path(place.path.fields.as_slice())
+                try super.places.write_view(mut body, place.path.root, key, source.path, mode, true, input.span)
+            }
+            if !source.path.root.parameter { let _ = body.addressed_locals.insert(source.path.root.index + 0usize) }
+            body.record(rhs, Fact(present(ValueType.from_result(context.types.store, view)), present(Binding.BorrowReceiver(operand)), none))
+            return finish_expression(mut body, id, present(ValueType.Concrete(Scalar.Unit)), present(found.binding), byte_view)
+        }
+        let rhs_mark = body.exclusive_loans.mark()
         let actual = try expression(context, mut body, rhs, reachable, false, false,
             if simple { found.scalar } else { none })
         try body.check_unloaned(place.path.root, place.path.fields.as_slice(), target.span, reachable && actual.is_present())
@@ -1047,10 +1280,413 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
         if !found.writable {
             throw CheckError(CheckPhase.Type, item.span, "cannot assign immutable binding more than once")
         }
+        if reachable && simple, let present(ValueType.Product(_) | ValueType.RegionProduct(_, _) | ValueType.Store(_)) = actual {
+            try inherit_projection(context, mut body, rhs)
+            let copy_from = if !body.loops.is_empty() { try checked_place(context, mut body, ungroup(parsed, rhs)) } else { none }
+            let rhs_end = body.exclusive_loans.mark()
+            let incoming = body.exclusive_loans.snapshot(rhs_mark)
+            var replaced = alloc.hash_map.Set<(usize, usize)>()
+            for loan in incoming.as_slice() {
+                if loan.holder.is_present() { continue }
+                let present(suffix) = loan.field else { continue }
+                let key = body.exclusive_loans.prefix_path(place.path.fields.as_slice(), suffix)
+                if let present(from_place) = copy_from.as_view(), !from_place.path.root.parameter {
+                    let from_key = body.exclusive_loans.prefix_path(from_place.path.fields.as_slice(), suffix)
+                    let _ = body.exclusive_loans.transfers.insert((item.span.begin, place.path.root.index, key),
+                        (from_place.path.root.index, from_key))
+                }
+                let source = body.exclusive_loans.source_path(loan)
+                let first = replaced.insert((place.path.root.index, key))
+                try super.places.write_view(mut body, place.path.root, key, source, loan.mode, first, item.span, false)
+            }
+            for slot in rhs_mark..rhs_end {
+                body.exclusive_loans.release_temporary(slot)
+            }
+        }
         binding = present(found.binding)
         if actual.is_present() && found.scalar.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
     }
     finish_expression(mut body, id, scalar, binding, byte_view)
+}
+
+// Whether a bound value still refers to storage owned elsewhere, and if so
+// whether that access is exclusive.
+fn view_value<region r>(read context: Context<region r>, value: ValueType): LoanMode? {
+    match value {
+        ValueType.ScalarView(_, mutable) => present(if mutable { LoanMode.Exclusive } else { LoanMode.Shared }),
+        ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) | ValueType.Erased(_) | ValueType.TrackedSlice(_, _) => present(LoanMode.Shared),
+        ValueType.MutReceiverResult(_) => present(LoanMode.Exclusive),
+        ValueType.Store(tid) | ValueType.Optional(mettle_types.CopyPayload.Store(tid)) => {
+            if let present((_, false, exclusive)) = store_deref_info(context, tid) {
+                present(if exclusive { LoanMode.Exclusive } else { LoanMode.Shared })
+            } else if context.types.store.is_view(tid) || store_erased_shape(context, tid).is_present() {
+                present(LoanMode.Shared)
+            } else { none }
+        },
+        _ => none
+    }
+}
+
+// A declared borrow result is loaded as a plain value by the type checker, so
+// the callee's signature is what says the value still refers to its sources.
+internal fn call_borrows<region r>(read context: Context<region r>, read body: Body, initializer: NodeId): (LoanMode, bool)? {
+    let parsed = read context.source.syntax
+    let present(fact) = checked_fact(body, ungroup(parsed, initializer)) else { return none }
+    let present(Binding.Function(target) | Binding.ValueReceiverCall(target) | Binding.ThrowingCall(target, _, _)) = fact.binding else { return none }
+    let scope = read context.declarations[target.module_index]
+    let signature = read scope.functions[target.index]
+    if let present((_, access)) = context.types.store.scalar_place(signature.result) {
+        return present((if let PointerAccess.Mut = access { LoanMode.Exclusive } else { LoanMode.Shared }, true))
+    }
+    if scope.view_sources.get(signature.declaration.index).is_present() || signature.result_source.is_present() ||
+        context.types.store.region_parameter_of(signature.result).is_present() { return present((LoanMode.Shared, false)) }
+    // A borrow declared inside an optional or tuple result only shows in the syntax.
+    if target.module_index != context.owner.module_index { return none }
+    let function = node(parsed, signature.declaration)
+    for pos in function.children.begin..function.children.end {
+        let part = node(parsed, parsed.children[pos as usize])
+        if part.kind.is(NodeKind.Parameters) || part.kind.is(NodeKind.Block) || part.kind.is(NodeKind.Name) { continue }
+        let text = read context.source.bytes.as_slice()[part.span.begin as usize..part.span.end as usize]
+        var borrows = false
+        var exclusive = false
+        for at in 0usize..text.len() {
+            if at + 6usize > text.len() { break }
+            if read text[at..at + 6usize] == b" from " { borrows = true }
+            if read text[at..at + 4usize] == b"mut " { exclusive = true }
+        }
+        if borrows { return present((if exclusive { LoanMode.Exclusive } else { LoanMode.Shared }, false)) }
+    }
+    none
+}
+
+// A value derived from a holder keeps the holder's sources borrowed for as
+// long as the value is used, even after the holder's own last use.
+fn inherit_derived<region r>(read context: Context<region r>, mut body: Body, initializer: NodeId,
+    mode: LoanMode, reachable: bool, span: Span): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let operand = ungroup(parsed, initializer)
+    var pending = alloc.vec.from_array([operand])
+    while let present(next) = pending.pop() {
+        let item = node(parsed, next)
+        if item.kind.is(NodeKind.Closure) { continue }
+        if item.kind.is(NodeKind.Name) {
+            if let present(entry) = context.resolve(body, try name(bytes, parsed, item)),
+                let Binding.Local(slot) | Binding.MutableAlias(slot) = entry.binding {
+                body.exclusive_loans.inherit_loans(slot)
+            }
+            continue
+        }
+        for pos in item.children.begin..item.children.end {
+            let part = parsed.children[pos as usize]
+            pending.push(part)
+        }
+    }
+    var projected = operand
+    while node(parsed, projected).kind.is(NodeKind.Field) { projected = ungroup(parsed, child(parsed, node(parsed, projected), 0u32)) }
+    let call = node(parsed, projected)
+    if !call.kind.is(NodeKind.Call) { return }
+    let callee = node(parsed, child(parsed, call, 0u32))
+    if !callee.kind.is(NodeKind.Field) { return }
+    let subject = ungroup(parsed, child(parsed, callee, 0u32))
+    if !node(parsed, subject).kind.is(NodeKind.Name) && !node(parsed, subject).kind.is(NodeKind.Field) { return }
+    let present(place) = try checked_place(context, mut body, subject) else { return }
+    let root = place.path.root
+    var stored_exclusive = false
+    if !root.parameter {
+        let empty = alloc.vec.List<usize>()
+        let carried = body.exclusive_loans.projected(root.index, empty.as_slice())
+        for loan in carried.as_slice() {
+            if let LoanMode.Exclusive = loan.mode { stored_exclusive = true }
+        }
+    }
+    if !stored_exclusive && body.view_arguments.get((projected.index, 0usize)).is_none() { return }
+    if reachable {
+        body.exclusive_loans.acquire(PlacePath(root, place.path.fields.as_slice().to_vec()), mode)
+    }
+}
+
+fn check_returned_borrows<region r>(read context: Context<region r>, read body: Body,
+    value: NodeId, span: Span): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    let at = ungroup(parsed, value)
+    let present(fact) = checked_fact(body, at) else { return }
+    let present(Binding.Construct(product)) = fact.binding else { return }
+    if context.layouts[product.module_index][product.index].region_field.is_none() { return }
+    var pending = alloc.vec.from_array([at])
+    while let present(next) = pending.pop() {
+        let current = ungroup(parsed, next)
+        if try super.calls.borrows_local(context, body, current) {
+            throw CheckError(CheckPhase.Region, span,
+                "view region or invariant payload does not satisfy its declared relationship")
+        }
+        let item = node(parsed, current)
+        if !item.kind.is(NodeKind.Call) && !item.kind.is(NodeKind.Arguments) && !item.kind.is(NodeKind.Present) { continue }
+        for pos in item.children.begin..item.children.end {
+            let part = parsed.children[pos as usize]
+            pending.push(part)
+        }
+    }
+}
+
+// Names bound inside an expression or block.
+fn declared_names(read source: SourceFile, root: NodeId): Set<alloc.vec.List<u8>> {
+    let parsed = read source.syntax
+    var declared = Set<alloc.vec.List<u8>>()
+    var pending = alloc.vec.from_array([root])
+    while let present(next) = pending.pop() {
+        let item = node(parsed, next)
+        if item.kind.is(NodeKind.Closure) { continue }
+        if (item.kind.is(NodeKind.Binding) || item.kind.is(NodeKind.Condition)) && item.children.begin < item.children.end {
+            let pattern = node(parsed, child(parsed, item, 0u32))
+            if pattern.kind.is(NodeKind.Name),
+                let present(word) = parsed.tokens[pattern.tokens.begin as usize].identifier(source.bytes.as_slice()) {
+                let _ = declared.insert(word.as_slice().to_vec())
+            }
+        }
+        for pos in item.children.begin..item.children.end {
+            let part = parsed.children[pos as usize]
+            pending.push(part)
+        }
+    }
+    take declared
+}
+
+fn borrows_declared(read source: SourceFile, id: NodeId, read declared: Set<alloc.vec.List<u8>>): bool throws CheckError {
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let item = node(parsed, ungroup(parsed, id))
+    if !item.kind.is(NodeKind.Unary) { return false }
+    let op = try operator_span(parsed, item)
+    let word = read bytes[op.begin as usize..op.end as usize]
+    if word != b"mut" && word != b"read" { return false }
+    let operand = node(parsed, ungroup(parsed, child(parsed, item, 0u32)))
+    if !operand.kind.is(NodeKind.Name) { return false }
+    let spelling = try name(bytes, parsed, operand)
+    declared.contains(spelling)
+}
+
+// A block, loop or branch cannot hand out a borrow of a local it declares.
+fn check_initializer_escape<region r>(read context: Context<region r>, read body: Body,
+    initializer: NodeId): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let outer = node(parsed, ungroup(parsed, initializer))
+    if !outer.kind.is(NodeKind.Block) && !outer.kind.is(NodeKind.Loop) && !outer.kind.is(NodeKind.While) &&
+        !outer.kind.is(NodeKind.If) && !outer.kind.is(NodeKind.Match) { return }
+    let declared = declared_names(context.source, ungroup(parsed, initializer))
+    if declared.is_empty() { return }
+    var pending = alloc.vec.from_array([ungroup(parsed, initializer)])
+    while let present(next) = pending.pop() {
+        let at = ungroup(parsed, next)
+        let item = node(parsed, at)
+        let count = item.children.end - item.children.begin
+        if count == 0u32 { continue }
+        if item.kind.is(NodeKind.Block) {
+            let tail = parsed.children[(item.children.end - 1u32) as usize]
+            pending.push(tail)
+        } else if item.kind.is(NodeKind.If) {
+            for pos in (item.children.begin + 1u32)..item.children.end {
+                let part = parsed.children[pos as usize]
+                pending.push(part)
+            }
+        } else if item.kind.is(NodeKind.Match) {
+            for pos in (item.children.begin + 1u32)..item.children.end {
+                let arm = node(parsed, parsed.children[pos as usize])
+                if arm.children.begin == arm.children.end { continue }
+                let part = parsed.children[(arm.children.end - 1u32) as usize]
+                pending.push(part)
+            }
+        } else if item.kind.is(NodeKind.Loop) || item.kind.is(NodeKind.While) {
+            var inner = alloc.vec.from_array([at])
+            while let present(walk) = inner.pop() {
+                let part = node(parsed, walk)
+                if part.kind.is(NodeKind.Closure) { continue }
+                if part.kind.is(NodeKind.Break), part.children.begin < part.children.end {
+                    let value = parsed.children[(part.children.end - 1u32) as usize]
+                    if try borrows_declared(context.source, value, declared) {
+                        throw CheckError(CheckPhase.Ownership, part.span, "access or storage conflicts with a live read loan")
+                    }
+                }
+                for pos in part.children.begin..part.children.end {
+                    let nested = parsed.children[pos as usize]
+                    inner.push(nested)
+                }
+            }
+        } else if try borrows_declared(context.source, at, declared) {
+            throw CheckError(CheckPhase.Ownership, item.span, "access or storage conflicts with a live read loan")
+        } else if item.kind.is(NodeKind.Call) {
+            let present(fact) = checked_fact(body, at) else { continue }
+            let callee = node(parsed, child(parsed, item, 0u32))
+            if callee.kind.is(NodeKind.Field), let present(ValueType.RegionProduct(_, _)) = fact.scalar {
+                let subject = node(parsed, ungroup(parsed, child(parsed, callee, 0u32)))
+                if subject.kind.is(NodeKind.Name) {
+                    let spelling = try name(bytes, parsed, subject)
+                    if declared.contains(spelling) {
+                        throw CheckError(CheckPhase.Ownership, item.span, "access or storage conflicts with a live read loan")
+                    }
+                }
+            }
+            // A future keeps the borrows its arguments were created from.
+            let present(Binding.Function(target)) = fact.binding else { continue }
+            if !context.declarations[target.module_index].async_functions.contains_key(target.index) { continue }
+            let arguments = node(parsed, child(parsed, item, 1u32))
+            for pos in arguments.children.begin..arguments.children.end {
+                if try borrows_declared(context.source, parsed.children[pos as usize], declared) {
+                    throw CheckError(CheckPhase.Ownership, item.span, "access or storage conflicts with a live read loan")
+                }
+            }
+        }
+    }
+}
+
+// A constructor that stores a borrow of a block local must not also reach a
+// binding that outlives the block, directly or through its destructor.
+fn check_stored_escape<region r>(read context: Context<region r>, read body: Body, block: NodeId): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let item = node(parsed, block)
+    let declared = declared_names(context.source, block)
+    if declared.is_empty() { return }
+    for index in item.children.begin..item.children.end {
+        let statement = node(parsed, parsed.children[index as usize])
+        if statement.children.end - statement.children.begin < 2u32 { continue }
+        var outlives = false
+        if statement.kind.is(NodeKind.Assign) {
+            let target = node(parsed, child(parsed, statement, 0u32))
+            if !target.kind.is(NodeKind.Name) { continue }
+            let spelling = try name(bytes, parsed, target)
+            outlives = !declared.contains(spelling)
+        } else if !statement.kind.is(NodeKind.Binding) { continue }
+        let value = ungroup(parsed, parsed.children[(statement.children.end - 1u32) as usize])
+        let call = node(parsed, value)
+        if !call.kind.is(NodeKind.Call) { continue }
+        let present(fact) = checked_fact(body, value) else { continue }
+        let present(Binding.Construct(product)) = fact.binding else { continue }
+        let destroys = context.declarations[product.module_index].products[product.index].destructor_function.is_present()
+        let arguments = node(parsed, child(parsed, call, 1u32))
+        var inner = false
+        var reaches_outer = false
+        for pos in arguments.children.begin..arguments.children.end {
+            let argument = parsed.children[pos as usize]
+            if try borrows_declared(context.source, argument, declared) { inner = true; continue }
+            let given = node(parsed, ungroup(parsed, argument))
+            if given.kind.is(NodeKind.Unary), given.children.begin < given.children.end {
+                let op = try operator_span(parsed, given)
+                if read bytes[op.begin as usize..op.end as usize] == b"mut" { reaches_outer = true }
+            }
+        }
+        if inner && (outlives || (destroys && reaches_outer)) {
+            let at = Span(item.span.source, item.span.end - 1u32, item.span.end)
+            throw CheckError(CheckPhase.Ownership, at, "access or storage conflicts with a live read loan")
+        }
+    }
+}
+
+// Borrows written in the value positions of a branch or wrapper stay live
+// with the binding that receives whichever one is selected.
+fn hold_selected_borrows<region r>(read context: Context<region r>, mut body: Body, initializer: NodeId): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let outer = node(parsed, ungroup(parsed, initializer))
+    if !outer.kind.is(NodeKind.If) && !outer.kind.is(NodeKind.Match) && !outer.kind.is(NodeKind.Present) { return }
+    var pending = alloc.vec.from_array([ungroup(parsed, initializer)])
+    while let present(next) = pending.pop() {
+        let at = ungroup(parsed, next)
+        let item = node(parsed, at)
+        let count = item.children.end - item.children.begin
+        if count == 0u32 { continue }
+        if item.kind.is(NodeKind.Unary) {
+            let op = try operator_span(parsed, item)
+            let word = read bytes[op.begin as usize..op.end as usize]
+            if word != b"mut" && word != b"read" { continue }
+            let operand = ungroup(parsed, child(parsed, item, 0u32))
+            if !node(parsed, operand).kind.is(NodeKind.Name) { continue }
+            let present(entry) = context.resolve(body, try name(bytes, parsed, node(parsed, operand))) else { continue }
+            let present(root) = place_key(entry.binding) else { continue }
+            body.exclusive_loans.acquire(PlacePath(root, alloc.vec.List<usize>()),
+                if word == b"mut" { LoanMode.Exclusive } else { LoanMode.Shared })
+            continue
+        }
+        if item.kind.is(NodeKind.Block) {
+            let tail = parsed.children[(item.children.end - 1u32) as usize]
+            pending.push(tail)
+            continue
+        }
+        let first = if item.kind.is(NodeKind.If) || item.kind.is(NodeKind.Match) { 1u32 } else { 0u32 }
+        for pos in (item.children.begin + first)..item.children.end {
+            var part = parsed.children[pos as usize]
+            if item.kind.is(NodeKind.Match) {
+                let arm = node(parsed, part)
+                if arm.children.begin == arm.children.end { continue }
+                part = parsed.children[(arm.children.end - 1u32) as usize]
+            }
+            pending.push(part)
+        }
+    }
+}
+
+// An owned value cannot be moved out through a view of it.
+fn check_viewed_move<region r>(read context: Context<region r>, read body: Body, initializer: NodeId,
+    value: ValueType?): Unit throws CheckError {
+    let present(ValueType.Product(_)) = value else { return }
+    if !value_is_owned(context, value) { return }
+    let parsed = read context.source.syntax
+    let outer = node(parsed, ungroup(parsed, initializer))
+    if !outer.kind.is(NodeKind.Unary) { return }
+    let op = try operator_span(parsed, outer)
+    if read context.source.bytes.as_slice()[op.begin as usize..op.end as usize] != b"*" { return }
+    let operand = ungroup(parsed, child(parsed, outer, 0u32))
+    let present(fact) = checked_fact(body, operand) else { return }
+    let aliased = if let present(Binding.MutableAlias(_)) = fact.binding { true } else { false }
+    let viewed = if let present(ValueType.ReadProduct(_) | ValueType.MutReceiverResult(_)) = fact.scalar { true } else { false }
+    if aliased || viewed {
+        throw CheckError(CheckPhase.Ownership, outer.span, "cannot move out of a viewed place")
+    }
+}
+
+// A borrowed result cannot outlive an owned temporary it was taken from.
+fn check_temporary_source<region r>(read context: Context<region r>, read body: Body,
+    initializer: NodeId): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    let at = ungroup(parsed, initializer)
+    let present(fact) = checked_fact(body, at) else { return }
+    let present(Binding.Function(target) | Binding.ValueReceiverCall(target)) = fact.binding else { return }
+    let signature = read context.declarations[target.module_index].functions[target.index]
+    if !context.types.store.is_place(signature.result) { return }
+    for slot in 0usize..signature.parameters.len() {
+        let present(argument) = body.view_arguments.get((at.index, slot)) else { continue }
+        let source = ungroup(parsed, *argument)
+        if !node(parsed, source).kind.is(NodeKind.Call) { continue }
+        let present(temporary) = checked_fact(body, source) else { continue }
+        if let present(ValueType.Product(_)) = temporary.scalar, value_is_owned(context, temporary.scalar) {
+            throw CheckError(CheckPhase.Ownership, node(parsed, at).span, "access or storage conflicts with a live read loan")
+        }
+    }
+}
+
+fn inherit_projection<region r>(read context: Context<region r>, mut body: Body, id: NodeId): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    let operand = ungroup(parsed, id)
+    if let present(fact) = checked_fact(body, operand),
+        let present(Binding.Local(slot) | Binding.TakeOwned(false, slot)) = fact.binding {
+        body.exclusive_loans.inherit_loans(slot)
+    } else if node(parsed, operand).kind.is(NodeKind.Field),
+        let present(place) = try checked_place(context, mut body, operand), !place.path.root.parameter {
+        let saved = body.exclusive_loans.projected(place.path.root.index, place.path.fields.as_slice())
+        body.exclusive_loans.resume(saved)
+    }
+}
+
+// A block can return a holder by name or construct it in the tail
+// expression. Only loans carried by that value cross the scope boundary.
+internal fn carry_result<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
+    value: ValueType?, mark: usize, boundary: usize): Unit throws CheckError {
+    let present(ValueType.Product(_) | ValueType.RegionProduct(_, _) | ValueType.Optional(_) |
+        ValueType.Store(_) | ValueType.MutReceiverResult(_)) = value else { return }
+    let parsed = read context.source.syntax
+    try inherit_projection(context, mut body, id)
+    try body.exclusive_loans.check_escape(mark, boundary, node(parsed, id).span)
 }
 
 internal fn check_block<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
@@ -1061,22 +1697,67 @@ internal fn check_block<region r>(read context: Context<region r>, mut body: Bod
         let mark = body.shadows.len()
         let loan_mark = body.exclusive_loans.mark()
         let local_mark = body.local_count
+        let outer_start = body.exclusive_loans.block_start
+        let outer_end = body.exclusive_loans.block_end
+        body.exclusive_loans.block_start = local_mark
+        body.exclusive_loans.block_end = id.index
         let outer_initializer = body.receiver_loan_initializer
         let outer_uses = core.mem.replace(mut body.receiver_loan_uses, none)
+        var tail_loans = alloc.vec.List<super.loans.HeldLoan>()
         var result = present(ValueType.Concrete(Scalar.Unit))
         for index in item.children.begin..item.children.end {
             let id = parsed.children[index as usize]
             let statement = node(parsed, id)
             body.receiver_loan_initializer = try receiver_loan_initializer(bytes, parsed, statement)
-            if body.receiver_loan_initializer.is_present() && body.receiver_loan_uses.is_none() {
-                body.receiver_loan_uses = present(receiver_loan_uses(bytes, parsed, item))
+            let possible_transfer = (body.exclusive_loans.has_carried() || !body.closure_loans.is_empty()) &&
+                statement.kind.is(NodeKind.Binding) &&
+                statement.children.end - statement.children.begin >= 2u32
+            if (body.receiver_loan_initializer.is_present() || possible_transfer) && body.receiver_loan_uses.is_none() {
+                body.receiver_loan_uses = present(receiver_loan_uses(context.source, item))
             }
             let semicolon = statement.semicolon
             let tail = !semicolon && index + 1u32 == item.children.end
+            let statement_mark = body.exclusive_loans.mark()
+            let write_mark = body.exclusive_loans.writes.len()
             let scalar = try expression(context, mut body, id, reachable && result.is_present(),
                 byte_view && tail, false, if tail { expected_value } else { none })
+            if statement.kind.is(NodeKind.Block) {
+                let writes = super.places.drain_view_writes(mut body, write_mark)
+                let empty = alloc.vec.List<super.loans.ViewWrite>()
+                try super.places.join_view_writes(mut body, writes, empty, reachable && scalar.is_present(), false)
+            }
+            if tail && reachable && result.is_present(),
+                let present(ValueType.Product(_) | ValueType.RegionProduct(_, _) | ValueType.Optional(_) |
+                    ValueType.Store(_) | ValueType.MutReceiverResult(_)) = scalar {
+                try carry_result(context, mut body, id, scalar, statement_mark, local_mark)
+                tail_loans = body.exclusive_loans.snapshot(statement_mark)
+            }
+            if reachable && result.is_present() && statement.kind.is(NodeKind.Binding),
+                statement.children.end - statement.children.begin >= 2u32,
+                let present(binding) = checked_fact(body, id), let present(Binding.Local(slot)) = binding.binding {
+                let initializer = parsed.children[(statement.children.end - 1u32) as usize]
+                if let present(value) = checked_fact(body, initializer), let present(ValueType.ScalarView(_, false)) = value.scalar {
+                    let pattern = node(parsed, child(parsed, statement, 0u32))
+                    if pattern.kind.is(NodeKind.Name) {
+                        if body.receiver_loan_uses.is_none() {
+                            body.receiver_loan_uses = present(receiver_loan_uses(context.source, item))
+                        }
+                        let paths = try scalar_view_paths(context, body, initializer)
+                        let _ = body.scalar_view_initializers.insert(slot, initializer)
+                        if let present(uses) = body.receiver_loan_uses.as_view(), let present(last) = uses.get(id.index),
+                            *last > id.index {
+                            let end = *last
+                            for path in paths.as_slice() {
+                                try body.check_unloaned(path.root, path.fields.as_slice(), statement.span, true, LoanMode.Shared)
+                                body.exclusive_loans.acquire(path, LoanMode.Shared)
+                                body.expire_receiver_loan_at(end)
+                            }
+                        }
+                    }
+                }
+            }
             if let present(expiring) = body.receiver_loan_expirations.remove(id.index) {
-                for slot in expiring.as_slice() { body.exclusive_loans.release(slot) }
+                for (slot, serial) in expiring.as_slice() { body.exclusive_loans.release_if_current(slot, serial) }
             }
             if result.is_present() {
                 result = if scalar.is_present() && semicolon { present(ValueType.Concrete(Scalar.Unit)) } else { scalar }
@@ -1090,10 +1771,15 @@ internal fn check_block<region r>(read context: Context<region r>, mut body: Bod
                 "access or storage conflicts with a live exclusive loan"
             } else { "access or storage conflicts with a live read loan" })
         }
+        if reachable { try check_stored_escape(context, body, id) }
+        body.exclusive_loans.block_start = outer_start
+        body.exclusive_loans.block_end = outer_end
         body.receiver_loan_initializer = outer_initializer
         body.receiver_loan_uses = take outer_uses
         body.restore_scope(mark)
         body.exclusive_loans.release_to(loan_mark)
+        body.exclusive_loans.expire_pins(local_mark)
+        body.exclusive_loans.resume(tail_loans)
         result
     }
     finish_expression(mut body, id, scalar, none, byte_view)

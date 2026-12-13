@@ -260,7 +260,7 @@ type Builder<region r> {
     error_exit: usize?
     owned: List<OwnedRoot>
     split_targets: Set<usize>
-    split_locals: Map<usize, usize>
+    split_locals: Map<usize, (usize, usize, usize)>
     format_roots: List<usize>
     async_state: AsyncState?
     // Block shared by failing calls when owned roots exist, with its error type.
@@ -332,9 +332,9 @@ extend<region r> Builder<region r> {
     }
 
     fn split_local(id: usize): usize? {
-        if let present(base) = self.split_locals.get(id), let present(position) = self.local_indices[*base],
-            position < self.locals.len() && self.locals[position].id == *base {
-            return present(*base)
+        if let present(parts) = self.split_locals.get(id), let present(position) = self.local_indices[parts.0],
+            position < self.locals.len() && self.locals[position].id == parts.0 {
+            return present(parts.0)
         }
         none
     }
@@ -367,7 +367,7 @@ extend<region r> Builder<region r> {
         let base = self.local_indices.len()
         self.local_indices.resize(base + parts.len(), none)
         let stored_base = base
-        let _ = self.split_locals.insert(id, stored_base)
+        let _ = self.split_locals.insert(id, (stored_base, source_root, parts.len()))
         var index = parts.len()
         while index > 0usize {
             index -= 1usize
@@ -418,7 +418,28 @@ extend<region r> Builder<region r> {
     }
 
     mut fn consume_local(id: usize, span: Span): Value throws LoweringError {
-        if self.split_local(id).is_present() { throw LoweringError.Uninitialized(span) }
+        if let present(base) = self.split_local(id) {
+            // Every predecessor must have restored every moved component.
+            let present(info) = self.split_locals.get(id) else { throw LoweringError.Inconsistent(span) }
+            let (_, original, count) = *info
+            let ty = self.owned[original].value_type
+            let product = if let present(p) = self.types.product_of(ty) { p }
+                else if let present((p, _)) = self.types.region_product_of(ty) { p }
+                else { throw LoweringError.Inconsistent(span) }
+            var fields = with_capacity<usize>(count)
+            for member in 0usize..count {
+                let part = try self.consume_component(base + member, span)
+                let raw = try self.take_value(part, span)
+                fields.push(raw.slot)
+            }
+            self.emit_value(Operation.Construct(product, take fields), ty, span)
+            try self.protect(ty, span)
+            return try self.pop_value(span)
+        }
+        try self.consume_component(id, span)
+    }
+
+    mut fn consume_component(id: usize, span: Span): Value throws LoweringError {
         let position = try self.local_position(id, span)
         let owner = self.locals[position].value
         self.blocks[self.current].locals.push(LocalEvent.Read(id, span))
@@ -1406,7 +1427,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
     local_indices.resize(signature.local_count + param_slots, none)
     let split_targets = places.split_bindings(source, parsed, expressions, signature.local_count)
     var builder = Builder(List<PendingBlock>(), 0usize, List<Value>(), List<LocalValue>(), take local_indices,
-        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), take split_targets, Map<usize, usize>(), List<usize>(), none, none, DataType.from_scalar(Scalar.Unit), mut store)
+        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), take split_targets, Map<usize, (usize, usize, usize)>(), List<usize>(), none, none, DataType.from_scalar(Scalar.Unit), mut store)
     let _ = builder.add_block(List<DataType>(), span)
     match take async_setup {
         present((plan, coro_id, poll_enum, body_error, body_params, body_result)) => {

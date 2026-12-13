@@ -6,8 +6,8 @@ import mettle_syntax.{ Kind, NodeId, NodeKind, SyntaxNode, byte_string_length, c
 import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement, TypeIdentity }
 import super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, Constant, ConstantType, Context, Fact, FunctionId, GenericArgument, Literal, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType, atomic_path, byte_slice_annotation, check_slice_range, checked_place, child, const_array_count, constant_target, constructor_field, enumeration, expression, field_value_base, finish_expression, floating_literal, function_target, generic_call_argument, generic_type_argument, has_generic_extension_member, integer, module_target, name, node, operator_span, owned_product_field_place, place_is_borrowed, place_key, primitive_scalar, product_field, product_pointee, require_borrow_field, require_type, scalar_array_annotation, scalar_type, signature_type, source_file, substitute, take_owned_place, thin_pointer_access, ungroup, unsupported }
 import super.patterns.{ enum_owner, enum_type }
-import super.loans.LoanMode
-import super.places.{ indexed_loan_base, loan_place }
+import super.loans.{ LoanMode, PlacePath }
+import super.places.{ has_destructor, indexed_loan_base, loan_place }
 import super.super.types.nominal_types.static_read_pointee
 import super.super.types.type_resolution.copy_payload_from_pointee
 import super.super.interface_solving.interfaces
@@ -541,10 +541,19 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
                 return present(expected)
             }
             let is_byte_prod = if let ValueType.ReadByteProduct(_) = expected { true } else { false }
-            let valid_source = place.read_only && (
+            // Scalar return provenance is checked at the return boundary,
+            // after the full expression and its projections have been recorded.
+            let scalar_return = if let ValueType.ScalarView(_, false) = expected,
+                let present((_, scalar_access)) = context.types.store.scalar_place(function.result), let PointerAccess.Read = scalar_access {
+                function.result_source.is_present()
+            } else { false }
+            // Elsewhere the borrow is an argument, not a returned place.
+            let returns_view = function.result_source.is_present() || context.types.store.is_receiver_borrow(function.result) ||
+                context.types.store.is_place(function.result)
+            let valid_source = scalar_return || !returns_view || (place.read_only && (
                 (place.path.root.parameter && (is_byte_prod || place.path.root.index == 0usize || function.result_source == present(place.path.root.index))) ||
                 (!place.path.root.parameter && function.result_source.is_present())
-            )
+            ))
             if !valid_source {
                 throw CheckError(CheckPhase.Ownership, item.span, "returned read place must come from the receiver")
             }
@@ -592,6 +601,15 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
     let operand = child(parsed, item, 0u32)
     let inner_id = ungroup(parsed, operand)
     let inner_node = node(parsed, inner_id)
+    if let present(ValueType.Store(tid)) = expected_value,
+        let present((payload, false, true)) = store_deref_info(context, tid),
+        let present(scalar) = store_scalar(payload),
+        let present(place) = try checked_place(context, mut body, inner_id) {
+        try require_value_type(context, mut body, place.target.scalar, ValueType.Concrete(scalar), item.span)
+        try loan_place(mut body, place, id, inner_id, item.span, reachable, LoanMode.Exclusive)
+        body.record(id, Fact(expected_value, present(Binding.BorrowReceiver(inner_id)), none))
+        return expected_value
+    }
     if inner_node.kind.is(NodeKind.Unary) {
         let u_op = try operator_span(parsed, inner_node)
         if read bytes[u_op.begin as usize..u_op.end as usize] == b"*" {
@@ -603,7 +621,19 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
                 body.record(id, Fact(res, none, none))
                 return res
             }
-            if !body.unsafe_context {
+            // `mut *alias` reborrows a safe view.
+            let pointed = node(parsed, ungroup(parsed, ptr_id))
+            if pointed.kind.is(NodeKind.Name),
+                let present(entry) = context.resolve(body, try name(bytes, parsed, pointed)),
+                let Binding.MutableAlias(slot) = entry.binding, entry.writable,
+                let present(ValueType.Concrete(scalar)) = entry.scalar {
+                let res = present(ValueType.ScalarView(scalar, true))
+                body.record(ptr_id, Fact(entry.scalar, present(Binding.Local(slot)), none))
+                body.record(inner_id, Fact(entry.scalar, none, none))
+                body.record(id, Fact(res, present(Binding.BorrowReceiver(ptr_id)), none))
+                return res
+            }
+            if !body.unsafe_context && !(try super.places.safe_view_operand(context, body, ptr_id)) {
                 throw CheckError(CheckPhase.Unsafe, u_op, "operation requires an unsafe block or unsafe function")
             }
             if let present(ValueType.ScalarView(wanted, true)) = expected_value,
@@ -678,11 +708,36 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
         body.record(id, Fact(result, present(Binding.BorrowReceiver(operand)), none))
         return result
     }
+    if node(parsed, inner_id).kind.is(NodeKind.Index),
+        let present(place) = try checked_place(context, mut body, indexed_loan_base(parsed, inner_id)),
+        let present(ValueType.Array(_)) = place.target.scalar, !place.target.writable {
+        throw CheckError(CheckPhase.Ownership, item.span, "mut view requires a mutable place")
+    }
     let mut_viewed = if deref_mut_chain, let present(ValueType.Product(p)) = val {
         present(ValueType.ReadProduct(p))
     } else { val }
     body.record(id, Fact(mut_viewed, none, none))
     return mut_viewed
+}
+
+// Whether the default value at this position belongs to a `take` parameter.
+fn default_is_taken<region r>(read context: Context<region r>, span: Span): bool {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let signature = read context.declarations[context.owner.module_index].functions[context.owner.index]
+    let function = node(parsed, signature.declaration)
+    for pos in function.children.begin..function.children.end {
+        let list = node(parsed, parsed.children[pos as usize])
+        if !list.kind.is(NodeKind.Parameters) { continue }
+        for at in list.children.begin..list.children.end {
+            let parameter = node(parsed, parsed.children[at as usize])
+            if span.begin < parameter.span.begin || span.end > parameter.span.end { continue }
+            let present(operation) = parameter.operation else { return false }
+            let word = parsed.tokens[operation as usize].span
+            return read bytes[word.begin as usize..word.end as usize] == b"take"
+        }
+    }
+    false
 }
 
 fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
@@ -758,9 +813,10 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
                         (present(deref_ty), none)
                     },
                     present(ValueType.ReadProduct(p)) => (present(ValueType.Product(p)), none),
+                    present(ValueType.ScalarView(s, _)) => (present(ValueType.Concrete(s)), none),
                     present(ValueType.Store(tid)) => {
                         if let present(thin) = context.types.store.thin_pointer_parts(tid) {
-                            if !body.unsafe_context {
+                            if !body.unsafe_context && !(try super.places.safe_view_operand(context, body, operand)) {
                                 throw CheckError(CheckPhase.Unsafe, operator, "operation requires an unsafe block or unsafe function")
                             }
                             let deref_vt = match thin.pointee {
@@ -773,7 +829,7 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
                             let bind = present(Binding.Ext(if let ValueType.Product(_) = deref_vt { 26u8 } else { 5u8 }, 0u8, operand, NodeId(0u32), NodeId(0u32)))
                             (present(deref_vt), bind)
                         } else if let present((pointee, is_raw, _)) = store_deref_info(context, tid) {
-                            if is_raw && !body.unsafe_context {
+                            if is_raw && !body.unsafe_context && !(try super.places.safe_view_operand(context, body, operand)) {
                                 throw CheckError(CheckPhase.Unsafe, operator, "operation requires an unsafe block or unsafe function")
                             }
                             let deref_vt = store_value_type(context, pointee)
@@ -1294,8 +1350,14 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             if let Binding.DirectCallbackParameter(_) | Binding.OptionalCellParameter(_, _) = found.binding {
                 throw unsupported(item.span)
             }
-            try body.check_unloaned(place_key(found.binding).or_panic(), read empty[..], item.span, reachable, LoanMode.Shared)
-            if !projecting && value_is_owned(context, found.scalar) {
+            let access = if !projecting && found.writable, let Binding.MutableAlias(_) = found.binding {
+                LoanMode.Exclusive
+            } else { LoanMode.Shared }
+            try body.check_unloaned(place_key(found.binding).or_panic(), read empty[..], item.span, reachable, access)
+            // A default value only borrows an earlier parameter that needs no drop.
+            let borrowed_default = body.default_argument && !has_destructor(context, found.scalar) &&
+                !default_is_taken(context, item.span)
+            if !projecting && !borrowed_default && value_is_owned(context, found.scalar) {
                 return try take_owned_place(context, mut body, id, id, reachable, true)
             }
             if !projecting, let present(ValueType.MutableBytes(_)) = found.scalar {
@@ -1307,7 +1369,8 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             if !projecting, let present(ValueType.AtomicPlace(_)) = found.scalar {
                 throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of borrowed atomic storage")
             }
-            binding = present(found.binding)
+            binding = if let Binding.MutableAlias(slot) = found.binding { present(Binding.Local(slot)) }
+                else { present(found.binding) }
             found.scalar
         } else if let present(index) = try constant_target(context, scope, identifier, item.span) {
             let constant = context.constants[index]
@@ -1509,6 +1572,7 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
         } else { false }
         body.bind_local(try name(bytes, parsed, pattern), super.super.Local(present(ty), Binding.Local(slot), mutable))
         body.record(param_id, Fact(present(ty), present(Binding.Local(slot)), none))
+        let _ = body.exclusive_loans.closure_params.insert(slot + 0usize, boundary + 0usize)
     }
     let annotation = if count == offset + 3u32 {
         var syntax = node(parsed, child(parsed, item, offset + 1u32))
@@ -1528,6 +1592,7 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
     body.checking_closure = true
     let result = try expression(context, mut body, root, reachable, false, false, annotation)
     body.checking_closure = enclosing_closure
+    body.exclusive_loans.expire_pins(boundary)
     if let present(ty) = annotation { try require_value_type(context, mut body, result, ty, node(parsed, root).span) }
     body.restore_scope(mark)
 
@@ -1537,6 +1602,7 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
     var captures = false
     var last: usize? = none
     var slots = Map<(bool, usize), usize>()
+    var loans = List<(super.loans.PlacePath, LoanMode)>()
     while let present((part_id, write)) = pending.pop() {
         let part = node(parsed, part_id)
         if part.kind.is(NodeKind.Closure) { continue }
@@ -1556,10 +1622,13 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
             }
             let present(fact) = super.super.checked_fact(body, base) else { continue }
             let present(binding) = fact.binding else { continue }
-            let moved = if let Binding.TakeOwned(_, _) = binding { true } else { false }
+            let moved = if let Binding.TakeOwned(_, _) | Binding.TakeLocal(_) = binding { true }
+                else if let present(field) = super.super.checked_fact(body, part_id),
+                    let present(Binding.TakeProductField(_, _, _, _)) = field.binding { true }
+                else { false }
             let source = match binding {
                 Binding.TakeOwned(parameter, index) => super.loans.PlaceRoot(parameter, index),
-                Binding.Local(index) => super.loans.PlaceRoot(false, index),
+                Binding.Local(index) | Binding.TakeLocal(index) => super.loans.PlaceRoot(false, index),
                 Binding.Parameter(index) => super.loans.PlaceRoot(true, index),
                 _ => { continue }
             }
@@ -1577,8 +1646,14 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
                     let _ = slots.insert((source.parameter, source.index), slot + 0usize)
                     slot
                 }
-                let captured_binding = if moved { Binding.TakeOwned(false, slot) } else { Binding.Local(slot) }
-                body.record(base, Fact(fact.scalar, present(captured_binding), none))
+                if let present(field) = super.super.checked_fact(body, part_id),
+                    let present(Binding.TakeProductField(_, _, member, split)) = field.binding {
+                    body.record(base, Fact(fact.scalar, present(Binding.Local(slot)), none))
+                    body.record(part_id, Fact(field.scalar, present(Binding.TakeProductField(false, slot, member, split)), none))
+                } else {
+                    let captured_binding = if moved { Binding.TakeOwned(false, slot) } else { Binding.Local(slot) }
+                    body.record(base, Fact(fact.scalar, present(captured_binding), none))
+                }
             } else {
                 if moved {
                     throw CheckError(CheckPhase.Ownership, part.span, "moving a captured place requires a take closure")
@@ -1588,7 +1663,9 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
                 }
                 fields.reverse()
                 let path = super.loans.PlacePath(source, take fields)
-                body.exclusive_loans.acquire(path, if write { LoanMode.Exclusive } else { LoanMode.Shared })
+                let mode = if write { LoanMode.Exclusive } else { LoanMode.Shared }
+                try body.check_unloaned(source, path.fields.as_slice(), part.span, reachable, mode)
+                loans.push((take path, mode))
             }
             continue
         }
@@ -1607,6 +1684,27 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
                 mutable || through_view || (part.kind.is(NodeKind.Group) && write)
             pending.push((child_id, mutating))
         }
+    }
+    // A captured alias or holder keeps its own sources borrowed with it.
+    var carried = List<(super.loans.PlacePath, LoanMode)>()
+    for captured_path in loans.as_slice() {
+        if captured_path.0.root.parameter { continue }
+        let saved = body.exclusive_loans.projected(captured_path.0.root.index, captured_path.0.fields.as_slice())
+        for loan in saved.as_slice() {
+            carried.push((body.exclusive_loans.source_path(loan), loan.mode))
+        }
+    }
+    // Validate all captures against outside loans before acquiring any of
+    // them. A closure may both read and write one captured place.
+    if reachable && !loans.is_empty() {
+        for capture_path in loans.as_slice() {
+            body.exclusive_loans.acquire(capture_path.0, capture_path.1)
+        }
+        for inherited in carried.as_slice() {
+            body.exclusive_loans.acquire(PlacePath(inherited.0.root, inherited.0.fields.as_slice().to_vec()), inherited.1)
+            loans.push((PlacePath(inherited.0.root, inherited.0.fields.as_slice().to_vec()), inherited.1))
+        }
+        let _ = body.closure_loans.insert(id.index + 0u32, take loans)
     }
     if !captures {
         for index in 0usize..context.declarations[0usize].callables.len() {

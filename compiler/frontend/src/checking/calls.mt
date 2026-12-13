@@ -1,6 +1,6 @@
 import alloc.vec.{ List, with_capacity }
 import mettle_foundation.Span
-import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
+import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
 import mettle_types.{ DataType, EffectPayload, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
 import super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, Context, Fact, FunctionDeclaration, FunctionId, GenericArgument, GenericSignature, GenericType, InherentOwner, IndirectEffect, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType }
 import super.super.{ byte_pointer_intrinsic, call_argument, caller_location, check_pointer_method, checked_fact, checked_place, checked_type_identity, child, constructor_target, consuming_operand, declared_module, dependent_product_instance, expression, finish_expression, format_argument, function_target, generated_constructor, generic_type_argument, has_generic_extension_member, inherent_method_declaration, inside_module, intrinsic_path, loan_place, macro_reference_scope, module_target, name, named_type_identity, node, object_layout, operator_span, owned_product_value, pointer_method, primitive_scalar, product_pointee, readonly_array, record_read_wrappers, ref_cell_new_root, ref_cell_payload, require_call_safety, require_type, signature_type, source_file, specialize_call, specialize_read_call, specialize_typed_call, static_method_path, substitute, take_owned_place, thin_pointee, thin_pointer_access, type_query, type_query_annotation, ungroup, unshadowed_core, unsupported, value_field_type, visible_at, visible_nominal }
@@ -17,7 +17,7 @@ import super.receiver_calls.{ ReceiverCall, check_receiver_call, check_sort_call
 import super.store_support.{ copy_payload_to_store_id, generic_arg_erased, generic_arg_is_slice, generic_arg_is_text, generic_arg_optional_payload, generic_arg_pointee, generic_arg_product, generic_arg_scalar, generic_arg_slice_element, identity_to_generic_arg, identity_to_value_type, mode_is_mut, mode_is_read, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_text, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_scalar, value_type_to_store_id }
 import super.super.interface_solving.interfaces
 import super.super.resolution.name_lookup.same_type_identity
-import super.loans.LoanMode
+import super.loans.{ LoanMode, PlaceRoot, PlacePath }
 
 fn ref_cell_constructor<region r>(read context: Context<region r>, mut body: Body, callee: SyntaxNode,
     arguments: SyntaxNode, id: NodeId, reachable: bool, expected: ValueType?): bool throws CheckError {
@@ -185,6 +185,56 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
             }
             if reachable && completes { try body.exclusive_loans.check_activation(mark, callee.span) }
             body.exclusive_loans.release_to(mark)
+            if reachable && completes {
+                let known = indirect_target(body, ungroup(parsed, callee_id))
+                var inputs = List<(usize, NodeId, DataType)>()
+                var outputs = List<(usize, NodeId, DataType)>()
+                var sources = List<NodeId>()
+                for pos in 0usize..sig.parameters.len() {
+                    let param = read sig.parameters[pos]
+                    let actual = child(parsed, arguments, pos as u32)
+                    let (payload, viewed, mutable_view) = store_unwrap_view(context, param.ty)
+                    let mutable_access = if viewed { mutable_view } else { mode_is_mut(param.mode) }
+                    let access = if mutable_access { PointerAccess.Mut } else { PointerAccess.Read }
+                    let borrowed = viewed || mutable_access || mode_is_read(param.mode)
+                    let descriptor = if borrowed, let present(product) = store_product_id(context, payload) {
+                        context.types.store.place(Pointee.Product(product), access)
+                    } else if borrowed, let present(scalar) = store_scalar(payload) {
+                        context.types.store.place(Pointee.Scalar(scalar), access)
+                    } else { store_to_data_type(context, param.ty) }
+                    var transient = false
+                    if borrowed && !param.name.is_empty() {
+                        if viewed {
+                            let lifetime = store.view(param.ty).lifetime
+                            transient = store.regions.get(lifetime).name.as_slice() == param.name.as_slice()
+                        } else if pos < sig.parameter_regions.len() {
+                            transient = store.regions.get(sig.parameter_regions[pos]).name.as_slice() == param.name.as_slice()
+                        }
+                    }
+                    // The access itself may be transient while the product's
+                    // contained references are still eligible for writeback.
+                    if !transient || known.is_present() {
+                        inputs.push((pos, actual, descriptor))
+                    } else if context.types.store.product_place(descriptor).is_present() {
+                        inputs.push((pos, actual, descriptor))
+                    }
+                    for selected in sig.result_sources.as_slice() {
+                        if selected == pos {
+                            outputs.push((pos, actual, descriptor))
+                            sources.push(child(parsed, arguments, pos as u32))
+                            break
+                        }
+                    }
+                }
+                if sig.result_from_environment {
+                    sources.push(ungroup(parsed, callee_id))
+                    if let present(fact) = checked_fact(body, ungroup(parsed, callee_id)),
+                        let present(Binding.Local(binding)) = fact.binding { body.exclusive_loans.inherit_loans(binding) }
+                }
+                let _ = body.exclusive_loans.call_sources.insert(id.index + 0u32, take sources)
+                try apply_view_effects(context, mut body, known, inputs, arguments.span)
+                try result_loans(context, mut body, store_to_data_type(context, sig.result), outputs, none, arguments.span)
+            }
             var mode = IndirectEffect.Plain
             let res_tid = sig.result
             var value = store_value_type(context, res_tid)
@@ -226,6 +276,14 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
         }
         if reachable && completes { try body.exclusive_loans.check_activation(mark, callee.span) }
         body.exclusive_loans.release_to(mark)
+        if reachable && completes {
+            let known = indirect_target(body, ungroup(parsed, callee_id))
+            var inputs = List<(usize, NodeId, DataType)>()
+            for pos in 0usize..signature.parameters.len() {
+                inputs.push((pos, child(parsed, arguments, pos as u32), signature.parameters[pos]))
+            }
+            try apply_view_effects(context, mut body, known, inputs, arguments.span)
+        }
         var mode = IndirectEffect.Plain
         var value = if let present(o) = signature.outcome { ValueType.Outcome(o) } else { ValueType.Concrete(signature.result) }
         if let present(error) = signature.error {
@@ -739,11 +797,14 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                             if method.unavailable.is_empty() && argc - 1usize == method.parameters.len() {
                                 let recv_id = child(parsed, arguments, 0u32)
                                 let recv_val = try expression(context, mut body, recv_id, reachable, false, false, present(ValueType.Erased(shape)), false, false, true)
+                                let argument_mark = body.exclusive_loans.mark()
                                 var completes = recv_val.is_present()
                                 for ai in 0usize..method.parameters.len() {
                                     let operand = child(parsed, arguments, (ai + 1usize) as u32)
                                     completes = (try call_argument(context, mut body, operand, reachable && completes, method.parameters[ai])) && completes
                                 }
+                                body.exclusive_loans.release_to(argument_mark)
+                                if reachable && completes { try erased_effects(context, mut body, id, recv_id, arguments, 1usize, owner, slot) }
                                 let res = if completes { present(ValueType.from_result(store, method.result)) } else { none }
                                 body.record(id, Fact(res, present(Binding.ErasedCall(shape, owner, slot)), none))
                                 return DirectCallTarget.Checked(res)
@@ -1271,13 +1332,24 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             }
             let accessible = inside_module(context.sources, context.owner.module_index, product.module_index)
             var completes = true
+            var field_mark = body.exclusive_loans.mark()
             for field_index in 0usize..fields.len() {
+                if field_index > 0usize { body.exclusive_loans.mark_field(field_mark, field_index - 1usize) }
+                field_mark = body.exclusive_loans.mark()
                 let field = read fields[field_index]
                 if !accessible && !field.exported {
                     throw CheckError(CheckPhase.Name, callee.span, "constructor has a private product field")
                 }
                 let argument = child(parsed, arguments, field_index as u32)
                 let span = node(parsed, argument).span
+            if let present(view) = super.places.stored_scalar_view(context, product, field_index) {
+                completes = (try call_argument(context, mut body, argument, reachable && completes, view)) && completes
+                if let present(source) = body.mutable_arguments.get(argument.index),
+                    let super.super.MutArgument.Temporary(_) = *source {
+                    throw CheckError(CheckPhase.Ownership, span, "a stored view requires a stable backing place")
+                }
+                continue
+            }
             let ftid = field.field_type.id()
             let fdt = DataType.Store(ftid)
             if let present((sink_id, _)) = context.types.store.field_erased_mut_write_of(field.field_type) {
@@ -1348,6 +1420,10 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 let actual = try expression(context, mut body, argument, reachable && completes, false, false,
                     present(ValueType.RegionProduct(nested, SliceBacking.Anonymous)))
                 if let present(value) = actual {
+                    if let present(fact) = checked_fact(body, ungroup(parsed, argument)),
+                        let present(Binding.Local(slot) | Binding.TakeOwned(false, slot)) = fact.binding {
+                        body.exclusive_loans.inherit_loans(slot)
+                    }
                     if let ValueType.RegionProduct(found, origin) = value, found.is(nested) {
                         let present(common) = backing.common(origin) else { throw unsupported(span) }
                         backing = common
@@ -1371,6 +1447,11 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 } else {
                     try expression(context, mut body, argument, reachable && completes, expected.is_byte_view(),
                         false, present(expected))
+                }
+                if context.types.store.product_of(DataType.Store(field.field_type.id())).is_present(),
+                    let present(fact) = checked_fact(body, ungroup(parsed, argument)),
+                    let present(Binding.Local(slot) | Binding.TakeOwned(false, slot)) = fact.binding {
+                    body.exclusive_loans.inherit_loans(slot)
                 }
                 if state.region_field.is_present(), let present((_, SliceBacking.Parameter(_))) = context.types.store.field_slice_of(field.field_type) {
                     if let present(value) = actual {
@@ -1406,6 +1487,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 }
                 completes = completes && actual.is_present()
             }
+            if !fields.is_empty() { body.exclusive_loans.mark_field(field_mark, fields.len() - 1usize) }
             let result = if !completes { none } else if state.region_field.is_present() {
                 present(ValueType.RegionProduct(product, backing))
             } else { present(ValueType.Product(product)) }
@@ -1755,6 +1837,10 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                     else if let present(ga) = hints[slot] { value_from_generic_arg(context, ga) }
                     else { none }
                 let actual = try expression(context, mut body, argument, reachable && completes, false, false, hint_vt)
+                if actual.is_present() && signature.bounds[slot].static_bound.is_present() &&
+                    (try borrows_local(context, body, argument)) {
+                    throw CheckError(CheckPhase.Region, span, "viewed source does not outlive the required region")
+                }
                 if let present(value) = actual {
                     if let ValueType.Closure(closure) = value, signature.bounds[slot].static_bound.is_present(),
                         let present(info) = checked_fact(body, closure), let present(Binding.Closure(_, true, _)) = info.binding {
@@ -2477,8 +2563,11 @@ fn stable_read_result<region r>(read context: Context<region r>, read body: Body
     let arguments = node(parsed, child(parsed, item, 1u32))
     let count = (arguments.children.end - arguments.children.begin) as usize
     let method = callee.kind.is(NodeKind.Field) && signature.parameters.len() == count + 1usize
-    let result_source = signature.result_source
-    let source = if method && (result_source.is_none() || result_source == present(0usize)) {
+    let result_source = if signature.result_source.is_present() { signature.result_source }
+        else { context.types.store.region_parameter_of(signature.result) }
+    let source = if let present(slot) = result_source, let present(actual) = body.view_arguments.get((id.index, slot)) {
+        *actual
+    } else if method && (result_source.is_none() || result_source == present(0usize)) {
         child(parsed, callee, 0u32)
     } else if let present(slot) = result_source, slot >= (method as usize), slot - (method as usize) < count {
         child(parsed, arguments, (slot - (method as usize)) as u32)
@@ -2557,6 +2646,914 @@ fn call_backing_for_value(read store: mettle_types.TypeStore, formal: DataType, 
         return none
     }
     none
+}
+// Summarize a writeback in terms of formal slots, independently of
+// declaration order. Only a write on every returning path kills the old loan.
+// Effects form a transfer function: keep the caller's old source on
+// bypass paths and add the input only on paths where it reaches the exit.
+copy type WriteEffect { keeps: bool; adds: bool }
+extend WriteEffect {
+    fn sequence(next: WriteEffect): WriteEffect {
+        WriteEffect(self.keeps && next.keeps, next.adds || (next.keeps && self.adds))
+    }
+    fn either(other: WriteEffect): WriteEffect {
+        WriteEffect(self.keeps || other.keeps, self.adds || other.adds)
+    }
+}
+
+fn input_slot<region r>(read context: Context<region r>, target: FunctionId, id: NodeId): usize? throws CheckError {
+    let source = source_file(context.sources, target.module_index)
+    let parsed = read source.syntax
+    let scope = read context.declarations[target.module_index]
+    let params = read scope.parameters[scope.parameter_owners[target.index]]
+    var cursor = id
+    loop {
+        let arg = node(parsed, ungroup(parsed, cursor))
+        if arg.kind.is(NodeKind.Unary) {
+            let op = try operator_span(parsed, arg)
+            let word = read source.bytes.as_slice()[op.begin as usize..op.end as usize]
+            if word != b"read" && word != b"mut" && word != b"*" { return none }
+            cursor = child(parsed, arg, 0u32)
+            continue
+        }
+        if !arg.kind.is(NodeKind.Name) { return none }
+        let spelling = try name(source.bytes.as_slice(), parsed, arg)
+        // Resolve the innermost preceding binding. Following its initializer
+        // strictly decreases the source position, including for shadowing.
+        var enclosing = scope.functions[target.index].body
+        var prior_binding: NodeId? = none
+        loop {
+            let part = node(parsed, enclosing)
+            var inner: NodeId? = none
+            for pos in part.children.begin..part.children.end {
+                let candidate = parsed.children[pos as usize]
+                let statement = node(parsed, candidate)
+                if statement.span.begin <= arg.span.begin && statement.span.end >= arg.span.end {
+                    inner = present(candidate)
+                    break
+                }
+                if !part.kind.is(NodeKind.Block) || statement.span.end > arg.span.begin ||
+                    !statement.kind.is(NodeKind.Binding) || statement.children.end - statement.children.begin < 2u32 { continue }
+                let pattern = node(parsed, child(parsed, statement, 0u32))
+                if pattern.kind.is(NodeKind.Name), (try name(source.bytes.as_slice(), parsed, pattern)) == spelling {
+                    prior_binding = present(parsed.children[(statement.children.end - 1u32) as usize])
+                }
+            }
+            let present(nested) = inner else { break }
+            enclosing = nested
+        }
+        if let present(previous) = prior_binding, node(parsed, previous).span.begin < arg.span.begin {
+            cursor = previous
+            continue
+        }
+        if spelling.as_slice() == b"self", scope.functions[target.index].parameters.len() > 0usize { return present(0usize) }
+        let present(slot) = params.get(spelling) else { return none }
+        return present(*slot)
+    }
+}
+
+fn forwarded_projection<region r>(read context: Context<region r>, target: FunctionId, id: NodeId,
+    dest: usize, read field: [List<u8>]): usize? throws CheckError {
+    let source = source_file(context.sources, target.module_index)
+    let parsed = read source.syntax
+    var base = ungroup(parsed, id)
+    if node(parsed, base).kind.is(NodeKind.Unary) {
+        base = ungroup(parsed, child(parsed, node(parsed, base), 0u32))
+    }
+    var depth = 0usize
+    var cursor = base
+    while node(parsed, cursor).kind.is(NodeKind.Field) {
+        cursor = ungroup(parsed, child(parsed, node(parsed, cursor), 0u32))
+        depth += 1usize
+    }
+    if depth > field.len() || (try input_slot(context, target, cursor)) != present(dest) { return none }
+    var pos = depth
+    while pos > 0usize {
+        pos -= 1usize
+        let projection = node(parsed, base)
+        let member = node(parsed, child(parsed, projection, 1u32))
+        if (try name(source.bytes.as_slice(), parsed, member)).as_slice() != field[pos].as_slice() { return none }
+        base = ungroup(parsed, child(parsed, projection, 0u32))
+    }
+    present(depth)
+}
+
+fn forwarded_target<region r>(read context: Context<region r>, target: FunctionId,
+    callee: SyntaxNode): (FunctionId, NodeId?)? throws CheckError {
+    let source = source_file(context.sources, target.module_index)
+    let parsed = read source.syntax
+    var owner = target.module_index
+    var member = callee
+    if callee.kind.is(NodeKind.Field) {
+        let base = child(parsed, callee, 0u32)
+        member = node(parsed, child(parsed, callee, 1u32))
+        if let present(slot) = try input_slot(context, target, base) {
+            let params = read context.declarations[owner].functions[target.index].parameters
+            if slot >= params.len() { return none }
+            let present((product, _)) = context.types.store.product_place(params[slot]) else { return none }
+            let present(method) = try super.super.resolution.name_lookup.visible_inherent_method(
+                context.sources, context.declarations, owner, InherentOwner.Product(product), member, true) else { return none }
+            let present(index) = context.declarations[method.module_index].definition_ids[method.index] else { return none }
+            return present((FunctionId(method.module_index, index), present(base)))
+        }
+        let prefix = node(parsed, base)
+        if !prefix.kind.is(NodeKind.Name) { return none }
+        let spelling = try name(source.bytes.as_slice(), parsed, prefix)
+        if let present(link) = declared_module(context.sources, owner, spelling) { owner = link.index }
+        else if let present(entry) = context.declarations[owner].imports.get(spelling),
+            let present(module_index) = entry.namespace { owner = module_index }
+        else { return none }
+    }
+    if !member.kind.is(NodeKind.Name) { return none }
+    let spelling = try name(source.bytes.as_slice(), parsed, member)
+    let scope = read context.declarations[owner]
+    let decl = if let present(found_decl) = scope.names.get(spelling) { FunctionDeclaration(owner, *found_decl) }
+        else if let present(entry) = scope.imports.get(spelling), let present(imported) = entry.function { imported }
+        else { return none }
+    let definitions = read context.declarations[decl.module_index].definition_ids
+    if decl.index >= definitions.len() { return none }
+    let present(index) = definitions[decl.index] else { return none }
+    present((FunctionId(decl.module_index, index), none))
+}
+
+fn derives_from<region r>(read context: Context<region r>, target: FunctionId, id: NodeId,
+    input: usize): bool throws CheckError {
+    let source = source_file(context.sources, target.module_index)
+    let parsed = read source.syntax
+    let item = node(parsed, id)
+    if item.kind.is(NodeKind.Name) { return (try input_slot(context, target, id)) == present(input) }
+    if item.kind.is(NodeKind.Field) || item.kind.is(NodeKind.Index) {
+        return try derives_from(context, target, child(parsed, item, 0u32), input)
+    }
+    if item.kind.is(NodeKind.Block) || item.kind.is(NodeKind.NamedArgument) {
+        if item.children.begin == item.children.end { return false }
+        return try derives_from(context, target, parsed.children[(item.children.end - 1u32) as usize], input)
+    }
+    if item.kind.is(NodeKind.Call) && item.children.end - item.children.begin == 2u32 {
+        let callee = node(parsed, child(parsed, item, 0u32))
+        let args = node(parsed, child(parsed, item, 1u32))
+        if let present((next, recv)) = try forwarded_target(context, target, callee) {
+            let signature = read context.declarations[next.module_index].functions[next.index]
+            let origin = if signature.result_source.is_present() { signature.result_source } else { context.types.store.region_parameter_of(signature.result) }
+            if let present(slot) = origin {
+                if slot == 0usize, let present(base) = recv { return try derives_from(context, target, base, input) }
+                let pos = slot - (recv.is_present() as usize)
+                if pos < (args.children.end - args.children.begin) as usize {
+                    return try derives_from(context, target, child(parsed, args, pos as u32), input)
+                }
+            }
+        }
+    }
+    let first = if item.kind.is(NodeKind.If) || item.kind.is(NodeKind.Match) { 1u32 } else { 0u32 }
+    for pos in (item.children.begin + first)..item.children.end {
+        if try derives_from(context, target, parsed.children[pos as usize], input) { return true }
+    }
+    false
+}
+
+// No returning path is distinct from a returning path that overwrites
+// the field with a different argument. This is the bottom of the solver.
+fn alternatives(left: WriteEffect?, right: WriteEffect?): WriteEffect? {
+    let present(a) = left else { return right }
+    let present(b) = right else { return left }
+    present(a.either(b))
+}
+
+fn followed_by(first: WriteEffect?, second: WriteEffect?): WriteEffect? {
+    let present(a) = first else { return none }
+    let present(b) = second else { return none }
+    present(a.sequence(b))
+}
+
+copy type WriteFlow { normal: WriteEffect?; returned: WriteEffect? }
+extend WriteFlow {
+    fn sequence(next: WriteFlow): WriteFlow {
+        WriteFlow(followed_by(self.normal, next.normal),
+            alternatives(self.returned, followed_by(self.normal, next.returned)))
+    }
+
+    fn either(other: WriteFlow): WriteFlow {
+        WriteFlow(alternatives(self.normal, other.normal), alternatives(self.returned, other.returned))
+    }
+}
+
+fn unchanged_flow(): WriteFlow { WriteFlow(present(WriteEffect(true, false)), none) }
+
+// A query is relative to the original destination path. A forwarded
+// projection consumes a prefix, so the set of keys stays finite even for
+// mutually recursive calls that reorder their formal arguments.
+copy type WriteQuery {
+    target: FunctionId
+    dest: usize
+    input: usize
+    offset: usize
+    answer: WriteEffect?
+}
+
+fn query_slot(mut queries: List<WriteQuery>, target: FunctionId, dest: usize, input: usize, offset: usize): usize {
+    for pos in 0usize..queries.len() {
+        let query = queries[pos]
+        if query.target.module_index == target.module_index && query.target.index == target.index &&
+            query.dest == dest && query.input == input && query.offset == offset { return pos }
+    }
+    let slot = queries.len()
+    queries.push(WriteQuery(target, dest, input, offset, none))
+    slot
+}
+
+fn solve_writes<region r>(read context: Context<region r>, target: FunctionId, dest: usize,
+    input: usize, read field: [List<u8>]): WriteEffect throws CheckError {
+    var queries = List<WriteQuery>()
+    let _ = query_slot(mut queries, target, dest, input, 0usize)
+    var changed = true
+    while changed {
+        changed = false
+        let count = queries.len()
+        for pos in 0usize..count {
+            let q = queries[count - pos - 1usize]
+            let signature = read context.declarations[q.target.module_index].functions[q.target.index]
+            let flow = try view_effect(context, q.target, signature.body, q.dest, q.input,
+                read field[q.offset..field.len()], q.offset, mut queries)
+            let next = alternatives(q.answer, alternatives(flow.normal, flow.returned))
+            let present(value) = next else { continue }
+            if let present(old) = q.answer, old.keeps == value.keeps && old.adds == value.adds { continue }
+            queries[count - pos - 1usize].answer = present(value)
+            changed = true
+        }
+        changed = changed || count != queries.len()
+    }
+    if let present(answer) = queries[0usize].answer { answer } else { WriteEffect(true, false) }
+}
+
+fn view_effect<region r>(read context: Context<region r>, target: FunctionId, id: NodeId, dest: usize,
+    input: usize, read field: [List<u8>], offset: usize, mut queries: List<WriteQuery>): WriteFlow throws CheckError {
+    let source = source_file(context.sources, target.module_index)
+    let parsed = read source.syntax
+    let item = node(parsed, id)
+    let count = item.children.end - item.children.begin
+    if item.kind.is(NodeKind.Block) {
+        var flow = unchanged_flow()
+        for pos in item.children.begin..item.children.end {
+            if flow.normal.is_none() { break }
+            let part = parsed.children[pos as usize]
+            let statement = node(parsed, part)
+            if statement.kind.is(NodeKind.Break) || statement.kind.is(NodeKind.Continue) { break }
+            let written = try view_effect(context, target, part, dest, input, field, offset, mut queries)
+            flow = flow.sequence(written)
+        }
+        return flow
+    }
+    if item.kind.is(NodeKind.Throw) { return WriteFlow(none, none) }
+    if item.kind.is(NodeKind.Return) {
+        let value = if count == 0u32 { unchanged_flow() } else {
+            try view_effect(context, target, child(parsed, item, 0u32), dest, input, field, offset, mut queries)
+        }
+        return WriteFlow(none, alternatives(value.normal, value.returned))
+    }
+    if item.kind.is(NodeKind.If) && count >= 2u32 {
+        let left = try view_effect(context, target, child(parsed, item, 1u32), dest, input, field, offset, mut queries)
+        let right = if count == 3u32 {
+            try view_effect(context, target, child(parsed, item, 2u32), dest, input, field, offset, mut queries)
+        } else { unchanged_flow() }
+        return left.either(right)
+    }
+    if item.kind.is(NodeKind.Match) && count > 1u32 {
+        var joined = WriteFlow(none, none)
+        for pos in (item.children.begin + 1u32)..item.children.end {
+            let arm = node(parsed, parsed.children[pos as usize])
+            if arm.children.begin == arm.children.end { continue }
+            let branch = parsed.children[(arm.children.end - 1u32) as usize]
+            let alternative = try view_effect(context, target, branch, dest, input, field, offset, mut queries)
+            joined = joined.either(alternative)
+        }
+        return joined
+    }
+    if count > 0u32 && (item.kind.is(NodeKind.While) || item.kind.is(NodeKind.For) || item.kind.is(NodeKind.Binding) ||
+        item.kind.is(NodeKind.Loop) || item.kind.is(NodeKind.Group) || item.kind.is(NodeKind.Unsafe) || item.kind.is(NodeKind.Unary)) {
+        let nested = try view_effect(context, target, parsed.children[(item.children.end - 1u32) as usize],
+            dest, input, field, offset, mut queries)
+        if item.kind.is(NodeKind.While) || item.kind.is(NodeKind.For) { return unchanged_flow().either(nested) }
+        return nested
+    }
+    if item.kind.is(NodeKind.Assign) && count == 2u32 {
+        let lhs = child(parsed, item, 0u32)
+        if (try forwarded_projection(context, target, lhs, dest, field)).is_present() {
+            let adds = try derives_from(context, target, child(parsed, item, 1u32), input)
+            return WriteFlow(present(WriteEffect(false, adds)), none)
+        }
+    }
+    if !item.kind.is(NodeKind.Call) || count != 2u32 { return unchanged_flow() }
+    let callee = node(parsed, child(parsed, item, 0u32))
+    let present((next, recv)) = try forwarded_target(context, target, callee) else {
+        var passes_dest = false
+        var passes_input = false
+        if callee.kind.is(NodeKind.Field) {
+            let base = child(parsed, callee, 0u32)
+            passes_dest = (try forwarded_projection(context, target, base, dest, field)).is_present()
+            passes_input = try derives_from(context, target, base, input)
+        }
+        let args = node(parsed, child(parsed, item, 1u32))
+        for pos in args.children.begin..args.children.end {
+            let actual = parsed.children[pos as usize]
+            let arg = if node(parsed, actual).kind.is(NodeKind.NamedArgument) {
+                child(parsed, node(parsed, actual), 1u32)
+            } else { actual }
+            if (try forwarded_projection(context, target, arg, dest, field)).is_present() { passes_dest = true }
+            if try derives_from(context, target, arg, input) { passes_input = true }
+        }
+        return WriteFlow(present(WriteEffect(true, passes_dest && passes_input)), none)
+    }
+    let scope = read context.declarations[next.module_index]
+    let params = read scope.parameters[scope.parameter_owners[next.index]]
+    let args = node(parsed, child(parsed, item, 1u32))
+    var projection_depth = 0usize
+    var forwarded_dest: usize? = none
+    var sources = List<usize>()
+    if let present(base) = recv {
+        let slot = try input_slot(context, target, base)
+        if slot == present(dest) { forwarded_dest = present(0usize) }
+        if slot == present(input) { sources.push(0usize) }
+    }
+    for pos in args.children.begin..args.children.end {
+        var arg = parsed.children[pos as usize]
+        var index = (pos - args.children.begin) as usize + (recv.is_present() as usize)
+        let actual = node(parsed, arg)
+        if actual.kind.is(NodeKind.NamedArgument) {
+            let arg_name = node(parsed, child(parsed, actual, 0u32))
+            let present(named) = params.get(try name(source.bytes.as_slice(), parsed, arg_name)) else { continue }
+            index = *named
+            arg = child(parsed, actual, 1u32)
+        }
+        if let present(depth) = try forwarded_projection(context, target, arg, dest, field) {
+            forwarded_dest = present(index)
+            projection_depth = depth
+        }
+        if try derives_from(context, target, arg, input) { sources.push(index + 0usize) }
+    }
+    let present(d) = forwarded_dest else { return unchanged_flow() }
+    // A callee can kill a previous write even when that source is not
+    // forwarded. The one-past-last slot denotes an absent input.
+    if sources.is_empty() { sources.push(scope.functions[next.index].parameters.len()) }
+    var result: WriteEffect? = none
+    for slot in sources.as_slice() {
+        let pos = query_slot(mut queries, next, d, slot, offset + projection_depth)
+        result = alternatives(result, queries[pos].answer)
+    }
+    WriteFlow(result, none)
+}
+
+fn argument_path<region r>(read context: Context<region r>, mut body: Body, id: NodeId): PlacePath? throws CheckError {
+    let parsed = read context.source.syntax
+    var operand = id
+    if let present(arg) = body.mutable_arguments.get(id.index) {
+        match *arg {
+            super.super.MutArgument.Local(slot, _) => { return present(PlacePath(PlaceRoot(false, slot), List<usize>())) },
+            super.super.MutArgument.Parameter(slot) => { return present(PlacePath(PlaceRoot(true, slot), List<usize>())) },
+            super.super.MutArgument.Projected(base) => { operand = base },
+            _ => { return none }
+        }
+    }
+    let item = node(parsed, operand)
+    if item.kind.is(NodeKind.Unary) { operand = child(parsed, item, 0u32) }
+    let present(place) = try checked_place(context, mut body, operand) else { return none }
+    present(PlacePath(place.path.root, place.path.fields.as_slice().to_vec()))
+}
+
+// Propagate the origins of a returned aggregate even when the call is
+// wrapped in another constructor or used as an assignment RHS.
+fn result_loans<region r>(read context: Context<region r>, mut body: Body, result: DataType,
+    read inputs: List<(usize, NodeId, DataType)>, origin: usize?, span: Span): Unit throws CheckError {
+    let store = read context.types.store
+    var found = store.product_of(result)
+    if found.is_none(), let present((id, _)) = store.region_product_of(result) { found = present(id) }
+    if found.is_none(), let present(payload) = store.optional_payload_of(result),
+        let mettle_types.CopyPayload.Product(id) = payload { found = present(id) }
+    if found.is_none(), let DataType.Store(tid) = result {
+        found = store_product_id(context, store_unwrap_view(context, tid).0)
+    }
+    let present(product) = found else { return }
+    var fields = List<usize>()
+    try result_fields(context, mut body, product, inputs, origin, span, mut fields)
+}
+
+fn result_fields<region r>(read context: Context<region r>, mut body: Body, product: ProductId,
+    read inputs: List<(usize, NodeId, DataType)>, origin: usize?, span: Span, mut prefix: List<usize>): Unit throws CheckError {
+    let fields = read context.layouts[product.module_index][product.index].fields
+    for index in 0usize..fields.len() {
+        if let present(nested) = context.types.store.product_of(DataType.Store(fields[index].field_type.id())) {
+            prefix.push(index + 0usize)
+            try result_fields(context, mut body, nested, inputs, origin, span, mut prefix)
+            let _ = prefix.pop()
+            continue
+        }
+        let present(stored) = super.places.stored_scalar_view(context, product, index) else { continue }
+        let present((scalar, access)) = context.types.store.scalar_place(stored) else { continue }
+        prefix.push(index + 0usize)
+        let key = body.exclusive_loans.field_path(prefix.as_slice())
+        for entry in inputs.as_slice() {
+            if let present(selected) = origin, selected != entry.0 { continue }
+            if let present((other, mode)) = context.types.store.scalar_place(entry.2) {
+                if !scalar.is(other) { continue }
+                if let PointerAccess.Mut = access, let PointerAccess.Read = mode { continue }
+                let present(path) = try argument_path(context, mut body, entry.1) else {
+                    if let present(arg) = body.mutable_arguments.get(entry.1.index),
+                        let super.super.MutArgument.StaticScalar(_, _) = *arg { continue }
+                    throw CheckError(CheckPhase.Ownership, span, "returned view escapes a temporary argument")
+                }
+                let slot = body.exclusive_loans.mark()
+                body.exclusive_loans.acquire(path, if let PointerAccess.Mut = access { LoanMode.Exclusive } else { LoanMode.Shared })
+                body.exclusive_loans.set_path(slot, key)
+            } else if is_aggregate(context.types.store, entry.2),
+                let present(path) = try argument_path(context, mut body, entry.1) {
+                if path.root.parameter {
+                    let slot = body.exclusive_loans.mark()
+                    body.exclusive_loans.acquire(path, LoanMode.Shared)
+                    body.exclusive_loans.set_path(slot, key)
+                } else {
+                    let saved = body.exclusive_loans.projected(path.root.index, path.fields.as_slice())
+                    for loan in saved.as_slice() {
+                        let source = body.exclusive_loans.source_path(loan)
+                        let slot = body.exclusive_loans.mark()
+                        body.exclusive_loans.acquire(source, loan.mode)
+                        body.exclusive_loans.set_path(slot, key)
+                    }
+                }
+            }
+        }
+        let _ = prefix.pop()
+    }
+}
+
+fn indirect_target(read body: Body, callee: NodeId): FunctionId? {
+    let present(fact) = checked_fact(body, callee) else { return none }
+    if let present(Binding.FunctionAddress(target)) = fact.binding { return present(target) }
+    if let present(Binding.Local(slot)) = fact.binding,
+        let present(target) = body.exclusive_loans.call_targets.get(slot) { return present(*target) }
+    none
+}
+
+fn dispatched_target(read table: mettle_types.ErasedTable, owner: usize, slot: usize): FunctionId? {
+    if table.shape == owner && slot < table.functions.len() {
+        let function = table.functions[slot]
+        return present(FunctionId(function.module_index, function.index))
+    }
+    for parent in table.parents.as_slice() {
+        if let present(target) = dispatched_target(parent, owner, slot) { return present(target) }
+    }
+    none
+}
+
+internal fn erased_effects<region r>(read context: Context<region r>, mut body: Body, id: NodeId, base: NodeId,
+    args: SyntaxNode, offset: usize, owner: usize, slot: usize): Unit throws CheckError {
+    let method = read context.declarations[0usize].erased_shapes[owner].methods[slot]
+    if let present(fact) = checked_fact(body, ungroup(context.source.syntax, base)),
+        let present(Binding.Local(binding)) = fact.binding,
+        let present(source) = body.exclusive_loans.erased_sources.get(binding),
+        let present(info) = body.erasures.get(source.index), let present(table) = info.table.as_view(),
+        let present(target) = dispatched_target(table, owner, slot) {
+        let signature = read context.declarations[target.module_index].functions[target.index]
+        if signature.parameters.len() == method.parameters.len() + 1usize {
+            var inputs = List<(usize, NodeId, DataType)>()
+            inputs.push((0usize, *source, signature.parameters[0usize]))
+            for pos in 0usize..method.parameters.len() {
+                let actual = child(context.source.syntax, args, (pos + offset) as u32)
+                inputs.push((pos + 1usize, actual, signature.parameters[pos + 1usize]))
+            }
+            var sources = List<NodeId>()
+            let group = context.declarations[target.module_index].view_sources.get(signature.declaration.index)
+            for entry in inputs.as_slice() {
+                let selected = if let present(set) = group { set.contains(entry.0) }
+                    else if let present(origin) = signature.result_source { origin == entry.0 }
+                    else { entry.0 == 0usize }
+                if selected {
+                    let actual = entry.1
+                    sources.push(actual)
+                }
+            }
+            let _ = body.exclusive_loans.call_sources.insert(id.index + 0u32, take sources)
+            try apply_view_effects(context, mut body, present(target), inputs, args.span)
+            try result_loans(context, mut body, signature.result, inputs, signature.result_source, args.span)
+            return
+        }
+    }
+    // Use the declaration of the interface method, not a witness chosen
+    // for its layout. The receiver occupies slot zero in the contract.
+    let (module_index, interface_index) = context.declarations[0usize].erased_interfaces[owner]
+    let table = read context.declarations[module_index].interfaces
+    let source = source_file(context.sources, module_index)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    for declaration in table.method_declarations(interface_index) {
+        let success(shape) = capture interfaces.method_shape(bytes, parsed, node(parsed, declaration)) else { continue }
+        if shape.name.as_slice() != method.name.as_slice() || shape.parameters.len() != method.parameters.len() { continue }
+        var inputs = List<(usize, NodeId, DataType)>()
+        var outputs = List<(usize, NodeId, DataType)>()
+        var sources = List<NodeId>()
+        let result = node(parsed, shape.result)
+        let explicit = result.kind.is(NodeKind.TypeSources)
+        for pos in 0usize..(method.parameters.len() + 1usize) {
+            let actual = if pos == 0usize { base } else {
+                child(context.source.syntax, args, (pos - 1usize + offset) as u32)
+            }
+            let descriptor = if pos == 0usize { context.types.store.erased_data(owner) } else { method.parameters[pos - 1usize] }
+            var selected = !explicit && pos == 0usize
+            if explicit {
+                for index in (result.children.begin + 1u32)..result.children.end {
+                    let origin = node(parsed, parsed.children[index as usize])
+                    if !origin.kind.is(NodeKind.Name) { continue }
+                    if let present(slot_index) = shape.locals.get(try name(bytes, parsed, origin)),
+                        *slot_index == pos { selected = true }
+                }
+            }
+            if selected {
+                outputs.push((pos, actual, descriptor))
+                let copied = actual
+                sources.push(copied)
+            }
+            if pos > 0usize, context.types.store.scalar_place(descriptor).is_present() {
+                let param = node(parsed, shape.parameters[pos - 1usize])
+                let at = super.super.declaration.declaration_syntax.parameter_annotation(parsed, param)
+                let annotation = node(parsed, child(parsed, param, at))
+                if !annotation.kind.is(NodeKind.TypeSources) { continue }
+                if annotation.children.end - annotation.children.begin == 2u32 {
+                    let origin = node(parsed, child(parsed, annotation, 1u32))
+                    let binder = node(parsed, child(parsed, param, 0u32))
+                    if origin.kind.is(NodeKind.Name), (try name(bytes, parsed, origin)) == (try name(bytes, parsed, binder)) { continue }
+                }
+            }
+            inputs.push((pos, actual, descriptor))
+        }
+        let _ = body.exclusive_loans.call_sources.insert(id.index + 0u32, take sources)
+        try apply_view_effects(context, mut body, none, inputs, args.span)
+        try result_loans(context, mut body, method.result, outputs, none, args.span)
+        for entry in outputs.as_slice() {
+            if context.types.store.erased_of(method.result).is_present() || context.types.store.is_place(method.result),
+                let present(fact) = checked_fact(body, entry.1), let present(Binding.Local(binding)) = fact.binding {
+                body.exclusive_loans.inherit_loans(binding)
+            }
+        }
+        if method.mutable { try retained_by_erased(context, mut body, base, inputs, args.span) }
+        return
+    }
+    throw unsupported(args.span)
+}
+
+// An unresolved mutable receiver can keep contained views even when
+// its own access is call-local. Carry them for the lifetime of the
+// receiver, and reject a local origin escaping through a parameter.
+fn retained_by_erased<region r>(read context: Context<region r>, mut body: Body, base: NodeId,
+    read inputs: List<(usize, NodeId, DataType)>, span: Span): Unit throws CheckError {
+    let present(dest) = try argument_path(context, mut body, base) else { return }
+    for entry in inputs.as_slice() {
+        if entry.0 == 0usize { continue }
+        let present(path) = try argument_path(context, mut body, entry.1) else { continue }
+        if dest.root.parameter == path.root.parameter && dest.root.index == path.root.index { continue }
+        if let present((_, access)) = context.types.store.scalar_place(entry.2) {
+            let mode = if let PointerAccess.Mut = access { LoanMode.Exclusive } else { LoanMode.Shared }
+            try super.places.write_view(mut body, dest.root, 0usize, path, mode, false, span)
+        } else if !path.root.parameter {
+            let saved = body.exclusive_loans.projected(path.root.index, path.fields.as_slice())
+            for loan in saved.as_slice() {
+                let origin = body.exclusive_loans.source_path(loan)
+                try super.places.write_view(mut body, dest.root, 0usize, origin, loan.mode, false, span, false)
+            }
+        }
+    }
+}
+
+fn apply_view_effects<region r>(read context: Context<region r>, mut body: Body, target: FunctionId?,
+    read inputs: List<(usize, NodeId, DataType)>, span: Span, conditional: bool = false): Unit throws CheckError {
+    for entry in inputs.as_slice() {
+        let present((product, entry_access)) = context.types.store.product_place(entry.2) else { continue }
+        if let PointerAccess.Read = entry_access { continue }
+        if inputs.len() < 2usize { continue }
+        let present(dest) = try argument_path(context, mut body, entry.1) else { continue }
+        if !dest.root.parameter && body.exclusive_loans.holder_end(dest.root.index).is_none() { continue }
+        var indices = dest.fields.as_slice().to_vec()
+        var names = List<List<u8>>()
+        try apply_product_effects(context, mut body, target, inputs, span, dest.root, entry.0, product, mut indices, mut names, conditional)
+    }
+}
+
+fn apply_product_effects<region r>(read context: Context<region r>, mut body: Body, target: FunctionId?,
+    read inputs: List<(usize, NodeId, DataType)>, span: Span, holder: PlaceRoot, d: usize, product: ProductId,
+    mut indices: List<usize>, mut names: List<List<u8>>, conditional: bool): Unit throws CheckError {
+    let fields = read context.layouts[product.module_index][product.index].fields
+    for field_index in 0usize..fields.len() {
+        if let present(nested) = context.types.store.product_of(DataType.Store(fields[field_index].field_type.id())) {
+            indices.push(field_index + 0usize)
+            names.push(fields[field_index].name.as_slice().to_vec())
+            try apply_product_effects(context, mut body, target, inputs, span, holder, d, nested, mut indices, mut names, conditional)
+            let _ = indices.pop()
+            let _ = names.pop()
+            continue
+        }
+        let present(stored) = super.places.stored_scalar_view(context, product, field_index) else { continue }
+        let present((scalar, access)) = context.types.store.scalar_place(stored) else { continue }
+        indices.push(field_index + 0usize)
+        names.push(fields[field_index].name.as_slice().to_vec())
+        var replaced = false
+        for entry in inputs.as_slice() {
+            if entry.0 == d { continue }
+            let aggregate = if let present((other, input_access)) = context.types.store.scalar_place(entry.2) {
+                if !scalar.is(other) { continue }
+                if let PointerAccess.Mut = access, let PointerAccess.Read = input_access { continue }
+                false
+            } else {
+                if !is_aggregate(context.types.store, entry.2) { continue }
+                true
+            }
+            let effect = if let present(fn_id) = target {
+                try solve_writes(context, fn_id, d, entry.0, names.as_slice())
+            } else { WriteEffect(true, true) }
+            if !effect.adds { continue }
+            let definite = !conditional && !effect.keeps && !replaced
+            let mode = if let PointerAccess.Mut = access { LoanMode.Exclusive } else { LoanMode.Shared }
+            let present(path) = try argument_path(context, mut body, entry.1) else {
+                if let present(arg) = body.mutable_arguments.get(entry.1.index),
+                    let super.super.MutArgument.StaticScalar(_, _) = *arg { continue }
+                throw CheckError(CheckPhase.Ownership, span, "stored view escapes temporary storage")
+            }
+            let key = body.exclusive_loans.field_path(indices.as_slice())
+            if aggregate && !path.root.parameter {
+                let loans = body.exclusive_loans.projected(path.root.index, path.fields.as_slice())
+                for loan in loans.as_slice() {
+                    let source = body.exclusive_loans.source_path(loan)
+                    try super.places.write_view(mut body, holder, key, source, mode, definite && !replaced, span, false)
+                    replaced = replaced || definite
+                }
+            } else {
+                try super.places.write_view(mut body, holder, key, path, mode, definite, span)
+                replaced = replaced || definite
+            }
+        }
+        let _ = indices.pop()
+        let _ = names.pop()
+    }
+}
+
+// `Within<region s>` lets a callee keep the views of a generic argument in
+// storage reachable from any other parameter that carries `s`.
+fn region_word(value: u8): bool {
+    (value >= b'a' && value <= b'z') || (value >= b'A' && value <= b'Z') ||
+        (value >= b'0' && value <= b'9') || value == b'_'
+}
+
+fn next_word(read text: [u8], from: usize): (usize, usize)? {
+    var begin = from
+    while begin < text.len() && !region_word(text[begin]) { begin += 1usize }
+    if begin == text.len() { return none }
+    var end = begin
+    while end < text.len() && region_word(text[end]) { end += 1usize }
+    present((begin, end))
+}
+
+fn carries_region(read text: [u8], read wanted: [u8]): bool {
+    var cursor = 0usize
+    var named = false
+    var sources = false
+    while let present((begin, end)) = next_word(text, cursor) {
+        let word = read text[begin..end]
+        if word == wanted && (named || sources) { return true }
+        named = word == b"region"
+        sources = sources || word == b"from"
+        cursor = end
+    }
+    false
+}
+
+fn within_bounds(read bytes: [u8], read parsed: Parsed, list: SyntaxNode, read subject: [u8],
+    mut found: List<(List<u8>, List<u8>)>): Unit {
+    for pos in list.children.begin..list.children.end {
+        let bound = node(parsed, parsed.children[pos as usize])
+        let text = read bytes[bound.span.begin as usize..bound.span.end as usize]
+        var cursor = 0usize
+        var within = false
+        while let present((begin, end)) = next_word(text, cursor) {
+            let word = read text[begin..end]
+            cursor = end
+            if within {
+                if word == b"region", let present((first, last)) = next_word(text, cursor) {
+                    found.push((subject.to_vec(), text[first..last].to_vec()))
+                }
+                break
+            }
+            within = word == b"Within"
+        }
+    }
+}
+
+fn within_declared(read bytes: [u8], read parsed: Parsed, item: SyntaxNode,
+    mut found: List<(List<u8>, List<u8>)>): Unit {
+    for pos in item.children.begin..item.children.end {
+        let part = node(parsed, parsed.children[pos as usize])
+        if !part.kind.is(NodeKind.GenericParameters) && !part.kind.is(NodeKind.Constraints) { continue }
+        for at in part.children.begin..part.children.end {
+            let entry = node(parsed, parsed.children[at as usize])
+            if entry.children.end - entry.children.begin < 2u32 { continue }
+            let subject = node(parsed, child(parsed, entry, 0u32))
+            let list = node(parsed, child(parsed, entry, 1u32))
+            if !list.kind.is(NodeKind.Bounds) { continue }
+            within_bounds(bytes, parsed, list, read bytes[subject.span.begin as usize..subject.span.end as usize], mut found)
+        }
+    }
+}
+
+// (source, destination) parameter slots of a direct callee.
+fn within_flows<region r>(read context: Context<region r>, target: FunctionId): List<(usize, usize)> {
+    let source = source_file(context.sources, target.module_index)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let signature = read context.declarations[target.module_index].functions[target.index]
+    let item = node(parsed, signature.declaration)
+    var bounds = List<(List<u8>, List<u8>)>()
+    within_declared(bytes, parsed, item, mut bounds)
+    var extension: SyntaxNode? = none
+    if let present(root_id) = parsed.root {
+        let root = node(parsed, root_id)
+        for pos in root.children.begin..root.children.end {
+            let outer = node(parsed, parsed.children[pos as usize])
+            if outer.kind.is(NodeKind.Extension) && outer.span.begin <= item.span.begin && outer.span.end >= item.span.end {
+                within_declared(bytes, parsed, outer, mut bounds)
+                extension = present(outer)
+            }
+        }
+    }
+    var flows = List<(usize, usize)>()
+    if bounds.is_empty() { return take flows }
+    var annotations = List<SyntaxNode>()
+    for pos in item.children.begin..item.children.end {
+        let list = node(parsed, parsed.children[pos as usize])
+        if !list.kind.is(NodeKind.Parameters) { continue }
+        for at in list.children.begin..list.children.end {
+            let parameter = node(parsed, parsed.children[at as usize])
+            let slot = super.super.declaration.declaration_syntax.parameter_annotation(parsed, parameter)
+            if slot >= parameter.children.end - parameter.children.begin { continue }
+            annotations.push(node(parsed, child(parsed, parameter, slot)))
+        }
+    }
+    if signature.parameters.len() < annotations.len() { return take flows }
+    let offset = signature.parameters.len() - annotations.len()
+    for bound in bounds.as_slice() {
+        for from_pos in 0usize..annotations.len() {
+            let annotation = annotations[from_pos]
+            if read bytes[annotation.span.begin as usize..annotation.span.end as usize] != bound.0.as_slice() { continue }
+            for to_pos in 0usize..annotations.len() {
+                let other = annotations[to_pos]
+                if to_pos != from_pos && carries_region(read bytes[other.span.begin as usize..other.span.end as usize], bound.1.as_slice()) {
+                    flows.push((from_pos + offset, to_pos + offset))
+                }
+            }
+            // An implicit receiver carries the regions of its extended type.
+            if offset == 1usize, let present(outer) = extension {
+                for pos in outer.children.begin..outer.children.end {
+                    let part = node(parsed, parsed.children[pos as usize])
+                    if part.kind.is(NodeKind.TypeApply) || part.kind.is(NodeKind.TypeName),
+                        carries_region(read bytes[part.span.begin as usize..part.span.end as usize], bound.1.as_slice()) {
+                        flows.push((from_pos + offset, 0usize))
+                        break
+                    }
+                }
+            }
+        }
+    }
+    take flows
+}
+
+fn names_place(read parsed: Parsed, id: NodeId): bool {
+    var cursor = ungroup(parsed, id)
+    if node(parsed, cursor).kind.is(NodeKind.Unary) {
+        cursor = ungroup(parsed, child(parsed, node(parsed, cursor), 0u32))
+    }
+    node(parsed, cursor).kind.is(NodeKind.Name) || node(parsed, cursor).kind.is(NodeKind.Field)
+}
+
+// Views reachable from a retained argument stay borrowed for as long as the
+// destination can be used.
+fn retain_within<region r>(read context: Context<region r>, mut body: Body, read flows: List<(usize, usize)>,
+    read inputs: List<(usize, NodeId, DataType)>, read temporaries: List<(usize, PlacePath, LoanMode)>,
+    span: Span): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    for flow in flows.as_slice() {
+        var actual: NodeId? = none
+        var destination: NodeId? = none
+        for entry in inputs.as_slice() {
+            if entry.0 == flow.0 { actual = present(entry.1) }
+            if entry.0 == flow.1 { destination = present(entry.1) }
+        }
+        let present(from_id) = actual else { continue }
+        let present(to_id) = destination else { continue }
+        var views = List<(PlacePath, LoanMode)>()
+        var closure: u32? = none
+        if let present(fact) = checked_fact(body, ungroup(context.source.syntax, from_id)),
+            let present(ValueType.Closure(id)) = fact.scalar { closure = present(id.index) }
+        if let present(id) = closure {
+            if let present(paths) = body.closure_loans.get(id) {
+                for path in paths.as_slice() {
+                    views.push((PlacePath(path.0.root, path.0.fields.as_slice().to_vec()), path.1))
+                }
+            }
+        } else if names_place(parsed, from_id),
+            let present(path) = try argument_path(context, mut body, from_id), !path.root.parameter {
+            let saved = body.exclusive_loans.projected(path.root.index, path.fields.as_slice())
+            for loan in saved.as_slice() {
+                views.push((body.exclusive_loans.source_path(loan), loan.mode))
+            }
+        }
+        for borrowed in temporaries.as_slice() {
+            if borrowed.0 != flow.0 { continue }
+            views.push((PlacePath(borrowed.1.root, borrowed.1.fields.as_slice().to_vec()), borrowed.2))
+        }
+        if views.is_empty() { continue }
+        let present(dest) = try argument_path(context, mut body, to_id) else { continue }
+        for view in views.as_slice() {
+            var origins = List<(PlacePath, LoanMode)>()
+            if !view.0.root.parameter {
+                let saved = body.exclusive_loans.projected(view.0.root.index, view.0.fields.as_slice())
+                for loan in saved.as_slice() {
+                    origins.push((body.exclusive_loans.source_path(loan), loan.mode))
+                }
+            }
+            if origins.is_empty() {
+                origins.push((PlacePath(view.0.root, view.0.fields.as_slice().to_vec()), view.1))
+            }
+            for origin in origins.as_slice() {
+                let path = PlacePath(origin.0.root, origin.0.fields.as_slice().to_vec())
+                // A parameter outlives every local, and a closure parameter
+                // outlives the locals of its closure.
+                if !path.root.parameter {
+                    var outlived = dest.root.parameter
+                    if let present(boundary) = body.exclusive_loans.closure_params.get(dest.root.index),
+                        !dest.root.parameter && path.root.index >= *boundary { outlived = true }
+                    if outlived { throw CheckError(CheckPhase.Ownership, span, "stored view escapes its local source") }
+                }
+                if !dest.root.parameter && body.exclusive_loans.holder_end(dest.root.index).is_present() {
+                    try super.places.write_view(mut body, dest.root, 0usize, path, origin.1, false, span, false)
+                } else {
+                    body.exclusive_loans.pin(dest.root, path, origin.1, span)
+                }
+            }
+        }
+    }
+}
+
+// Whether a parameter of a function in this module is declared with a mode.
+fn declared_mode<region r>(read context: Context<region r>, target: FunctionId, slot: usize,
+    read wanted: [u8]): bool? throws CheckError {
+    if target.module_index != context.owner.module_index { return none }
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let signature = read context.declarations[target.module_index].functions[target.index]
+    let function = node(parsed, signature.declaration)
+    for pos in function.children.begin..function.children.end {
+        let list = node(parsed, parsed.children[pos as usize])
+        if !list.kind.is(NodeKind.Parameters) { continue }
+        let at = list.children.begin + (slot as u32)
+        if at >= list.children.end { return none }
+        let parameter = node(parsed, parsed.children[at as usize])
+        let present(operation) = parameter.operation else { return present(false) }
+        let word = parsed.tokens[operation as usize].span
+        return present(read bytes[word.begin as usize..word.end as usize] == wanted)
+    }
+    none
+}
+
+// Whether an expression is an explicit `read` or `mut` borrow of a local.
+internal fn borrows_local<region r>(read context: Context<region r>, read body: Body, id: NodeId): bool throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let item = node(parsed, ungroup(parsed, id))
+    if !item.kind.is(NodeKind.Unary) { return false }
+    let op = try operator_span(parsed, item)
+    let word = read bytes[op.begin as usize..op.end as usize]
+    if word != b"mut" && word != b"read" { return false }
+    let operand = node(parsed, ungroup(parsed, child(parsed, item, 0u32)))
+    if !operand.kind.is(NodeKind.Name) { return false }
+    let present(entry) = context.resolve(body, try name(bytes, parsed, operand)) else { return false }
+    let present(Binding.Local(_)) = present(entry.binding) else { return false }
+    true
+}
+
+// A `take` parameter consumes a named scalar as well as an owned value.
+fn move_taken_copies<region r>(read context: Context<region r>, mut body: Body, target: FunctionId,
+    read inputs: List<(usize, NodeId, DataType)>): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    for input in inputs.as_slice() {
+        if (try declared_mode(context, target, input.0 + 0usize, b"take")) != present(true) { continue }
+        let actual = ungroup(parsed, input.1)
+        if !node(parsed, actual).kind.is(NodeKind.Name) { continue }
+        let present(fact) = checked_fact(body, actual) else { continue }
+        let present(Binding.Local(slot)) = fact.binding else { continue }
+        let present(ValueType.Concrete(_)) = fact.scalar else { continue }
+        body.record(actual, Fact(fact.scalar, present(Binding.TakeLocal(slot)), none))
+        let _ = body.taken_places.insert((false, slot))
+    }
+}
+
+
+fn is_aggregate(read store: mettle_types.TypeStore, value: DataType): bool {
+    store.product_of(value).is_present() || store.region_product_of(value).is_present() ||
+        store.product_place(value).is_present() || store.erased_of(value).is_present()
 }
 
 fn check_direct_arguments<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
@@ -2718,9 +3715,34 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
             throw CheckError(CheckPhase.Type, span, "function argument count does not match its parameters")
         }
     }
+    // Keep the argument chosen by parameter resolution. A named argument
+    // need not occupy the same position as its source parameter.
+    let origin = if signature.result_source.is_present() { signature.result_source }
+        else { context.types.store.region_parameter_of(signature.result) }
+    if let present(source) = origin {
+        if first == 1usize && source == 0usize {
+            let callee = node(parsed, child(parsed, node(parsed, id), 0u32))
+            let _ = body.view_arguments.insert((id.index + 0u32, 0usize), child(parsed, callee, 0u32))
+        }
+        for ai in 0usize..resolved_slots.len() {
+            let slot = resolved_slots[ai]
+            if slot != source {
+                let present(group) = context.declarations[target.module_index].view_sources.get(signature.declaration.index) else { continue }
+                if !group.contains(slot) { continue }
+            }
+            let argument = child(parsed, arguments, ai as u32)
+            let actual = if node(parsed, argument).kind.is(NodeKind.NamedArgument) {
+                child(parsed, node(parsed, argument), 1u32)
+            } else { argument }
+            let _ = body.view_arguments.insert((id.index + 0u32, slot), actual)
+        }
+    }
     var completes = true
     var format_slot = 0usize
+    let flows = within_flows(context, target)
+    var argument_marks = List<usize>()
     for index in first..supplied {
+        if !flows.is_empty() { argument_marks.push(body.exclusive_loans.mark()) }
         let argument = child(parsed, arguments, (index - first) as u32)
         let span = node(parsed, argument).span
         let param_index = resolved_slots[index - first]
@@ -2817,7 +3839,33 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
         }
         let scoped_bytes = supplied == signature.parameters.len() &&
             !context.types.store.is_receiver_borrow(signature.result) && context.types.store.region_backing_of(signature.result).is_none()
-        completes = (try call_argument(context, mut body, argument, reachable && completes, parameter, scoped_bytes)) && completes
+        // Only `take` consumes; other arguments borrow a value that needs no drop.
+        let borrowed = if let present(product) = context.types.store.product_of(parameter) {
+            (try declared_mode(context, target, param_index + 0usize, b"take")) == present(false) &&
+                context.declarations[product.module_index].products[product.index].destructor_function.is_none()
+        } else { false }
+        completes = (try call_argument(context, mut body, argument, reachable && completes, parameter, scoped_bytes, borrowed)) && completes
+        if reachable && completes && borrowed {
+            let given = node(parsed, ungroup(parsed, argument))
+            if given.kind.is(NodeKind.Name),
+                let present(entry) = context.resolve(body, try name(bytes, parsed, given)),
+                let present(root) = super.super.place_key(entry.binding) {
+                let empty = alloc.vec.List<usize>()
+                try body.check_unloaned(root, empty.as_slice(), span, true, LoanMode.Shared)
+                body.exclusive_loans.acquire(PlacePath(root, alloc.vec.List<usize>()), LoanMode.Shared)
+            }
+        }
+        // A borrowed result passed on by reference stays live until this call
+        // activates its receiver.
+        let by_reference = context.types.store.is_place(parameter) ||
+            (try declared_mode(context, target, param_index + 0usize, b"read")) == present(true)
+        if reachable && completes && by_reference,
+            let present(borrow) = super.statement_checks.call_borrows(context, body, argument), borrow.1 {
+            let paths = try super.places.scalar_view_paths(context, body, argument)
+            for path in paths.as_slice() {
+                body.exclusive_loans.acquire(PlacePath(path.root, path.fields.as_slice().to_vec()), LoanMode.Shared)
+            }
+        }
         if context.types.store.is_receiver_borrow(parameter) && value_region_parameter(result_value) == present(param_index) {
             let backing = try read_argument_backing(context, body, argument, span)
             let present(resolved) = value_with_backing(result_value, backing) else { throw unsupported(span) }
@@ -2825,15 +3873,70 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
         }
     }
     if reachable && completes { try body.exclusive_loans.check_activation(mark, callee_span) }
+    // Borrows made by an inline argument, before the call releases them.
+    var temporaries = List<(usize, PlacePath, LoanMode)>()
+    if !flows.is_empty() {
+        argument_marks.push(body.exclusive_loans.mark())
+        for position in 0usize..(argument_marks.len() - 1usize) {
+            let slot = resolved_slots[position]
+            var retained = false
+            for flow in flows.as_slice() { if flow.0 == slot { retained = true } }
+            if !retained { continue }
+            let saved = body.exclusive_loans.snapshot_range(argument_marks[position], argument_marks[position + 1usize])
+            for loan in saved.as_slice() {
+                temporaries.push((slot + 0usize, body.exclusive_loans.source_path(loan), loan.mode))
+            }
+        }
+    }
     body.exclusive_loans.release_to(mark)
+    if reachable && completes {
+        var inputs = List<(usize, NodeId, DataType)>()
+        if first == 1usize && !signature.parameters.is_empty() {
+            let callee = node(parsed, child(parsed, node(parsed, id), 0u32))
+            inputs.push((0usize, child(parsed, callee, 0u32), signature.parameters[0usize]))
+        }
+        for ai in 0usize..resolved_slots.len() {
+            let slot = resolved_slots[ai]
+            if slot >= signature.parameters.len() { continue }
+            let arg = child(parsed, arguments, ai as u32)
+            let actual = if node(parsed, arg).kind.is(NodeKind.NamedArgument) {
+                child(parsed, node(parsed, arg), 1u32)
+            } else { arg }
+            inputs.push((slot, actual, signature.parameters[slot]))
+        }
+        let implementation = if signature.is_c_import() { none } else { present(target) }
+        if reachable { try move_taken_copies(context, mut body, target, inputs) }
+        try apply_view_effects(context, mut body, implementation, inputs, span, capturing)
+        try result_loans(context, mut body, signature.result, inputs, origin, span)
+        try retain_within(context, mut body, flows, inputs, temporaries, span)
+    }
+    if reachable && completes && first == 1usize,
+        let present(initializer) = body.receiver_loan_initializer, initializer.index == id.index,
+        let present(payload) = context.types.store.optional_payload_of(signature.result), let mettle_types.CopyPayload.Store(tid) = payload,
+        let present((_, false, exclusive)) = store_deref_info(context, tid) {
+        // A lending iterator cannot be advanced while an exclusive item is
+        // live. Retain the iterator's source too, even after its last call.
+        let callee = node(parsed, child(parsed, node(parsed, id), 0u32))
+        let receiver_id = ungroup(parsed, child(parsed, callee, 0u32))
+        if let present(place) = try checked_place(context, mut body, receiver_id) {
+            let mode = if exclusive { LoanMode.Exclusive } else { LoanMode.Shared }
+            try body.check_unloaned(place.path.root, place.path.fields.as_slice(), span, true, mode)
+            body.exclusive_loans.acquire(place.path, mode)
+            if !place.path.root.parameter { body.exclusive_loans.inherit_loans(place.path.root.index) }
+        }
+    }
     if mutable_result && reachable && completes {
-        let argument = node(parsed, ungroup(parsed, child(parsed, arguments, 0u32)))
-        if !argument.kind.is(NodeKind.Unary) { throw unsupported(argument.span) }
-        let access = try operator_span(parsed, argument)
-        if read bytes[access.begin as usize..access.end as usize] != b"mut" { throw unsupported(access) }
-        let operand = ungroup(parsed, child(parsed, argument, 0u32))
+        let present(source) = origin else { throw unsupported(span) }
+        let present(actual) = body.view_arguments.get((id.index, source)) else { throw unsupported(span) }
+        let argument = node(parsed, ungroup(parsed, *actual))
+        let operand = if argument.kind.is(NodeKind.Unary) {
+            let access = try operator_span(parsed, argument)
+            if read bytes[access.begin as usize..access.end as usize] != b"mut" { throw unsupported(access) }
+            ungroup(parsed, child(parsed, argument, 0u32))
+        } else if first == 1usize && source == 0usize { ungroup(parsed, *actual) }
+        else { throw unsupported(argument.span) }
         let present(place) = try checked_place(context, mut body, operand) else { throw unsupported(argument.span) }
-        if !place.path.fields.is_empty() || (!place.path.root.parameter && body.receiver_loan_locals.contains(place.path.root.index)) {
+        if !place.path.root.parameter && body.receiver_loan_locals.contains(place.path.root.index) {
             throw unsupported(argument.span)
         }
         try loan_place(mut body, place, operand, operand, argument.span, reachable, LoanMode.Exclusive, false)

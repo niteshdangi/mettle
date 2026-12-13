@@ -823,6 +823,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
         }
         let headers = read declarations[module_index].function_headers
         var functions = with_capacity<Function>(headers.len())
+        var view_sources = Map<u32, Set<usize>>()
         var definitions = with_capacity<usize?>(headers.len())
         var parameter_owners = with_capacity<usize>(headers.len())
         var new_enums = List<Enumeration>()
@@ -959,6 +960,21 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                             parameters.push(store.place(Pointee.Product(product), PointerAccess.Read))
                         } else { parameters.push(descriptor) }
                         continue
+                    }
+                    // A free function without a region binder can only name its parameters.
+                    if !foreign && header.region_binder.is_none() && header.method_receiver.is_none() &&
+                        annotation.kind.is(NodeKind.TypeSources) && annotation.children.end - annotation.children.begin == 2u32 {
+                        let source = node(parsed, child(parsed, annotation, 1u32))
+                        if source.kind.is(NodeKind.Name) {
+                            let spelling = try name(bytes, parsed, source)
+                            var known = spelling.as_slice() == b"static" || spelling.as_slice() == b"self"
+                            for other in 0usize..header.parameters.len() {
+                                let declared = node(parsed, header.parameters[other])
+                                let ident = try name(bytes, parsed, node(parsed, child(parsed, declared, 0u32)))
+                                if ident.as_slice() == spelling.as_slice() { known = true }
+                            }
+                            if !known { throw CheckError(CheckPhase.Region, source.span, "unknown region or view source") }
+                        }
                     }
                     if (access == b"read" || access == b"mut") && annotation.kind.is(NodeKind.TypeSources) &&
                         annotation.children.end - annotation.children.begin == 2u32 {
@@ -1144,6 +1160,65 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                 }
             } else { none }
             var result_source: usize? = none
+            // Infer a source only for unsourced free-function views. Explicit
+            // source lists and quantified regions have their own resolution.
+            if !foreign && header.method_receiver.is_none() && header.region_binder.is_none() &&
+                annotation.kind.is(NodeKind.TypeBorrow) {
+                for slot in 0usize..header.parameters.len() {
+                    let parameter = node(parsed, header.parameters[slot])
+                    let borrowed_input = if let present(mode) = parameter.operation {
+                        let span = parsed.tokens[mode as usize].span
+                        let access = read bytes[span.begin as usize..span.end as usize]
+                        access == b"read" || access == b"mut"
+                    } else { false }
+                    let carries_view = store.is_place(parameters[slot]) || store.read_byte_product_of(parameters[slot]).is_present() ||
+                        store.mutable_bytes_of(parameters[slot]).is_present() || store.region_backing_of(parameters[slot]).is_present()
+                    if !borrowed_input && !carries_view { continue }
+                    if result_source.is_present() {
+                        throw CheckError(CheckPhase.Type, node(parsed, header.declaration).span,
+                            "ambiguous view result requires an explicit from relationship")
+                    }
+                    result_source = present(slot)
+                }
+                if result_source.is_none() {
+                    throw CheckError(CheckPhase.Ownership, node(parsed, header.declaration).span,
+                        "view result has no eligible input source")
+                }
+            }
+            let grouped_view = if !foreign && header.region_binder.is_none() &&
+                annotation.kind.is(NodeKind.TypeSources) && annotation.children.end - annotation.children.begin > 2u32 &&
+                header.method_receiver.is_none() {
+                let view = node(parsed, child(parsed, annotation, 0u32))
+                if view.kind.is(NodeKind.TypeBorrow) && view.children.end - view.children.begin == 1u32,
+                    let present(op) = view.operation,
+                    let access = parsed.tokens[op as usize].span,
+                    read bytes[access.begin as usize..access.end as usize] == b"read",
+                    let inner = node(parsed, child(parsed, view, 0u32)),
+                    let present(scalar) = primitive_scalar(read bytes[inner.span.begin as usize..inner.span.end as usize]),
+                    scalar.has_scalar_storage() {
+                    var origins = Set<usize>()
+                    for pos in (annotation.children.begin + 1u32)..annotation.children.end {
+                        let origin = node(parsed, parsed.children[pos as usize])
+                        let spelling = try name(bytes, parsed, origin)
+                        var found = false
+                        for slot in 0usize..header.parameters.len() {
+                            let param = node(parsed, header.parameters[slot])
+                            let ident = try name(bytes, parsed, node(parsed, child(parsed, param, 0u32)))
+                            if ident.as_slice() != spelling.as_slice() { continue }
+                            if parameters[slot].scalar().is_present() {
+                                throw CheckError(CheckPhase.Ownership, origin.span, "view result source is not viewed input storage")
+                            }
+                            if result_source.is_none() { result_source = present(slot) }
+                            let _ = origins.insert(slot)
+                            found = true
+                            break
+                        }
+                        if !found { throw CheckError(CheckPhase.Region, origin.span, "unknown return borrow source") }
+                    }
+                    let _ = view_sources.insert(header.declaration.index, take origins)
+                    present(store.place(Pointee.Scalar(scalar), PointerAccess.Read))
+                } else { none }
+            } else { none }
             let named_borrow = if !foreign && header.region_binder.is_none(),
                 let present(payload) = try single_read_payload(bytes, parsed, annotation) {
                 let lifetime = node(parsed, child(parsed, annotation, 1u32))
@@ -1169,6 +1244,14 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                             throw CheckError(CheckPhase.Region, inner.span, "returned product must match the source cell payload")
                         }
                         present(store.place(Pointee.Product(id), PointerAccess.Read))
+                    } else if inner.kind.is(NodeKind.TypeName),
+                        let present(scalar) = primitive_scalar(read bytes[inner.span.begin as usize..inner.span.end as usize]),
+                        scalar.has_scalar_storage() {
+                        if parameters[index].scalar().is_present() {
+                            throw CheckError(CheckPhase.Ownership, node(parsed, header.declaration).span,
+                                "view result source is not viewed input storage")
+                        }
+                        present(store.place(Pointee.Scalar(scalar), PointerAccess.Read))
                     } else if byte_slice_annotation(bytes, parsed, inner) {
                         present(store.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous))
                     } else if inner.kind.is(NodeKind.TypeSlice) && inner.children.end - inner.children.begin == 1u32 {
@@ -1259,6 +1342,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                     read bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Self",
                     let present(p) = method_owners.get((module_index, method_index)) { store.product_data(*p) }
                 else if let present(result) = region_result { result }
+                else if let present(result) = grouped_view { result }
                 else if let present(result) = named_borrow { result }
                 else if let present(result) = borrowed { result }
                 else {
@@ -1502,6 +1586,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
         declarations[module_index].definition_ids = take definitions
         declarations[module_index].parameter_owners = take parameter_owners
         declarations[module_index].parameters = take parameters
+        declarations[module_index].view_sources = take view_sources
         declarations[module_index].functions = take functions
         for index in 0usize..declarations[module_index].definition_ids.len() {
             if let present(p) = method_owners.get((module_index, index)),

@@ -60,7 +60,7 @@ import generics.specialization.{ bound_instance_method, checked_type_identity, d
     substitute, type_query_annotation };
 import checking.places.{ cell_payload, cell_result_match, checked_fact, checked_place, constructor_field, consuming_operand, field_value_base,
     loan_place, optional_cell_deref, optional_cell_match, owned_product_field_place, place_is_borrowed, product_field,
-    receiver_loan_initializer, receiver_loan_uses, require_borrow_field, require_byte_result_source, require_cell_result_source,
+    receiver_loan_initializer, receiver_loan_uses, require_borrow_field, require_view_result_source, require_cell_result_source,
     take_owned_place, ungroup };
 import checking.arguments.{ call_argument, check_slice_range, format_argument, place_argument, raw_witness_call, readonly_array,
     record_read_wrappers };
@@ -954,6 +954,7 @@ extend ProductHeader {
 
 type Declarations {
     functions: List<Function>
+    view_sources: Map<u32, Set<usize>>
     closure_bodies: Map<(usize, u32), FunctionId>
     function_headers: List<FunctionHeader>
     definition_ids: List<usize?>
@@ -1146,6 +1147,8 @@ copy type LoopScope {
     result: ValueType?
     exits: bool
     in_range: bool
+    write_mark: usize
+    local_mark: usize
 }
 
 type Body {
@@ -1174,10 +1177,13 @@ type Body {
     unsafe_context: bool
     default_argument: bool
     exclusive_loans: LoanIndex
+    closure_loans: Map<u32, List<(PlacePath, LoanMode)>>
+    view_arguments: Map<(u32, usize), NodeId>
+    scalar_view_initializers: Map<usize, NodeId>
     receiver_loan_initializer: NodeId?
     receiver_loan_locals: Set<usize>
-    receiver_loan_uses: Map<List<u8>, u32>?
-    receiver_loan_expirations: Map<u32, List<usize>>
+    receiver_loan_uses: Map<u32, u32>?
+    receiver_loan_expirations: Map<u32, List<(usize, usize)>>
     mutable_arguments: Map<u32, MutArgument>
     erasures: Map<u32, ErasedArgument>
     addressed_locals: Set<usize>
@@ -1214,8 +1220,13 @@ extend Body {
         self.expressions[id.index as usize - self.first] = present(fact)
     }
 
-    fn check_unloaned(root: PlaceRoot, fields: read [usize], span: Span, reachable: bool,
+    mut fn check_unloaned(root: PlaceRoot, fields: read [usize], span: Span, reachable: bool,
         access: LoanMode = LoanMode.Exclusive): Unit throws CheckError {
+        if reachable {
+            for scope in self.loops.as_slice() {
+                self.exclusive_loans.note_access(scope.id.index, scope.write_mark, root, fields, access, span)
+            }
+        }
         if reachable, let present(mode) = self.exclusive_loans.conflict(root, fields, access) {
             throw CheckError(CheckPhase.Ownership, span, match mode {
                 LoanMode.Shared => "access or storage conflicts with a live read loan",
@@ -1889,11 +1900,12 @@ extend Body {
     }
 
     mut fn expire_loan_at(end: u32, slot: usize): Unit {
+        let expiration = (slot, self.exclusive_loans.serial(slot))
         let present(expiring) = self.receiver_loan_expirations.get_mut(end) else {
-            let _ = self.receiver_loan_expirations.insert(end, alloc.vec.from_array([slot]))
+            let _ = self.receiver_loan_expirations.insert(end, alloc.vec.from_array([expiration]))
             return
         }
-        expiring.push(slot)
+        expiring.push(expiration)
     }
 }
 

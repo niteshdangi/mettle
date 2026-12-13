@@ -682,6 +682,23 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
     present(index)
 }
 
+fn match_branch<region r>(read context: Context<region r>, mut body: Body, branch: NodeId,
+    reachable: bool, byte_view: bool, expected: ValueType?): ValueType? throws CheckError {
+    let mark = body.exclusive_loans.mark()
+    let writes = body.exclusive_loans.writes.len()
+    let pin_mark = body.exclusive_loans.pin_mark()
+    let value = try expression(context, mut body, branch, reachable, byte_view, false, expected)
+    let pins = body.exclusive_loans.detach_pins(pin_mark)
+    let path = super.places.drain_view_writes(mut body, writes)
+    if reachable && value.is_present() {
+        let saved = body.exclusive_loans.snapshot(mark)
+        let _ = body.exclusive_loans.arms.insert(branch.index + 0u32, (take path, take saved))
+        let _ = body.exclusive_loans.arm_pins.insert(branch.index + 0u32, take pins)
+    }
+    body.exclusive_loans.release_to(mark)
+    value
+}
+
 fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
     positive: DataType, negative: DataType?, reachable: bool, byte_view: bool, expected: ValueType?,
     source: usize? = none, returning: bool = false, scrutinee: ValueType? = none,
@@ -716,7 +733,7 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
                 else { result }
             let skip_none = arm_expected.is_none() && node(parsed, branch).kind.is(NodeKind.None)
             if !skip_none {
-                let value = try expression(context, mut body, branch, reachable, byte_view, false, arm_expected)
+                let value = try match_branch(context, mut body, branch, reachable, byte_view, arm_expected)
                 result = try join_branch_values(context, mut body, result, value, node(parsed, branch).span)
             }
             continue
@@ -736,7 +753,7 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
                 else { result }
             let skip_none = arm_expected.is_none() && node(parsed, branch).kind.is(NodeKind.None)
             if !skip_none {
-                let value = try expression(context, mut body, branch, reachable, byte_view, false, arm_expected)
+                let value = try match_branch(context, mut body, branch, reachable, byte_view, arm_expected)
                 result = try join_branch_values(context, mut body, result, value, node(parsed, branch).span)
             }
             body.restore_scope(mark)
@@ -785,7 +802,7 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
                 else { result }
             let skip_none = arm_expected.is_none() && node(parsed, branch).kind.is(NodeKind.None)
             if !skip_none {
-                let value = try expression(context, mut body, branch, reachable, byte_view, false, arm_expected)
+                let value = try match_branch(context, mut body, branch, reachable, byte_view, arm_expected)
                 result = try join_branch_values(context, mut body, result, value, node(parsed, branch).span)
             }
             body.restore_scope(mark)
@@ -814,7 +831,7 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
                 else { result }
             let skip_none = arm_expected.is_none() && node(parsed, branch).kind.is(NodeKind.None)
             if !skip_none {
-                let value = try expression(context, mut body, branch, reachable, byte_view, false, arm_expected)
+                let value = try match_branch(context, mut body, branch, reachable, byte_view, arm_expected)
                 result = try join_branch_values(context, mut body, result, value, node(parsed, branch).span)
             }
             body.restore_scope(mark)
@@ -877,7 +894,7 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
             else { result }
         let skip_none = arm_expected.is_none() && node(parsed, branch).kind.is(NodeKind.None)
         if !skip_none {
-            let value = try expression(context, mut body, branch, reachable, byte_view, false, arm_expected)
+            let value = try match_branch(context, mut body, branch, reachable, byte_view, arm_expected)
             let escaping_read = if let present(ValueType.ReadProduct(_)) = value { true }
                 else if let present(ValueType.Enumeration(_)) = value,
                     let present(fact) = checked_fact(body, branch),
@@ -1863,7 +1880,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                 else { result }
             let skip_none = arm_expected.is_none() && node(parsed, branch).kind.is(NodeKind.None)
             if !skip_none {
-                let value = try expression(context, mut body, branch, reachable, byte_view, false, arm_expected)
+                let value = try match_branch(context, mut body, branch, reachable, byte_view, arm_expected)
                 result = try join_branch_values(context, mut body, result, value, node(parsed, branch).span)
             }
             body.restore_scope(scope)
@@ -2009,7 +2026,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                     else { result }
                 let skip_none = arm_expected.is_none() && node(parsed, branch).kind.is(NodeKind.None)
                 if !skip_none {
-                    let value = try expression(context, mut body, branch, reachable, byte_view, false, arm_expected)
+                    let value = try match_branch(context, mut body, branch, reachable, byte_view, arm_expected)
                     result = try join_branch_values(context, mut body, result, value, node(parsed, branch).span)
                 }
                 body.restore_scope(scope)
@@ -2099,7 +2116,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                 else { result }
             let skip_none = arm_expected.is_none() && node(parsed, branch).kind.is(NodeKind.None)
             if !skip_none {
-                let value = try expression(context, mut body, branch, reachable, byte_view, false, arm_expected)
+                let value = try match_branch(context, mut body, branch, reachable, byte_view, arm_expected)
                 result = try join_branch_values(context, mut body, result, value, node(parsed, branch).span)
             }
             body.restore_scope(scope)
@@ -2144,7 +2161,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                 else { result }
             let skip_none = arm_expected.is_none() && node(parsed, branch).kind.is(NodeKind.None)
             if !skip_none {
-                let value = try expression(context, mut body, branch, reachable, byte_view, false, arm_expected)
+                let value = try match_branch(context, mut body, branch, reachable, byte_view, arm_expected)
                 result = try join_branch_values(context, mut body, result, value, node(parsed, branch).span)
             }
             body.restore_scope(scope)
@@ -2205,7 +2222,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                     else { result }
                 let skip_none = arm_expected.is_none() && node(parsed, branch).kind.is(NodeKind.None)
                 if !skip_none {
-                    let value = try expression(context, mut body, branch, reachable, byte_view, false, arm_expected)
+                    let value = try match_branch(context, mut body, branch, reachable, byte_view, arm_expected)
                     result = try join_branch_values(context, mut body, result, value, node(parsed, branch).span)
                 }
                 body.restore_scope(scope)
@@ -2306,7 +2323,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             else { result }
         let skip_none = arm_expected.is_none() && node(parsed, branch).kind.is(NodeKind.None)
         if !skip_none {
-            let value = try expression(context, mut body, branch, reachable, byte_view, false, arm_expected)
+            let value = try match_branch(context, mut body, branch, reachable, byte_view, arm_expected)
             if read_payload, let present(ValueType.ReadProduct(_)) = value,
                 let present(wanted) = expected, value_is_owned(context, present(wanted)) {
                 throw CheckError(CheckPhase.Ownership, node(parsed, branch).span,
