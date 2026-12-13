@@ -4,11 +4,11 @@ import core.text.Text
 import mettle_foundation.{ Diagnostics, Span }
 import mettle_syntax.{ Kind, NodeId, NodeKind, SyntaxNode, byte_string_length, character_value }
 import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement, TypeIdentity }
+import super.loans.{ LoanMode }
 import super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, Constant, ConstantType, Context, Fact, FunctionId, GenericArgument, Literal, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType, atomic_path, byte_slice_annotation, check_slice_range, checked_place, child, const_array_count, constant_target, constructor_field, enumeration, expression, field_value_base, finish_expression, floating_literal, function_target, generic_call_argument, generic_type_argument, has_generic_extension_member, integer, module_target, name, node, operator_span, owned_product_field_place, place_is_borrowed, place_key, primitive_scalar, product_field, product_pointee, require_borrow_field, require_type, scalar_array_annotation, scalar_type, signature_type, source_file, substitute, take_owned_place, thin_pointer_access, ungroup, unsupported }
 import super.super.InherentOwner
 import super.super.resolution.name_lookup.{ associated_constant_target, inherent_constant_lookup }
 import super.patterns.{ enum_owner, enum_type }
-import super.loans.{ LoanMode, PlacePath }
 import super.places.{ has_destructor, indexed_loan_base, loan_place }
 import super.super.types.nominal_types.static_read_pointee
 import super.super.types.type_resolution.copy_payload_from_pointee
@@ -685,7 +685,6 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
                 throw CheckError(CheckPhase.Region, item.span, "returned mutable place must come from the receiver")
             }
             try require_value_type(context, mut body, place.target.scalar, ValueType.Product(product), item.span)
-            try body.check_unloaned(place.path.root, place.path.fields.as_slice(), item.span, reachable)
             body.record(id, Fact(expected_value, present(Binding.BorrowReceiver(operand)), none))
             return expected_value
         }
@@ -781,8 +780,6 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
                     if let Binding.Local(slot) = place.target.binding {
                         let eligible = if let present(scalar) = value_scalar(context, mut body, value) { scalar.has_scalar_storage() } else { true }
                         if eligible {
-                            try body.check_unloaned(place.path.root, place.path.fields.as_slice(), node(parsed, root).span,
-                                reachable, LoanMode.Exclusive)
                             body.record(id, Fact(present(value), present(Binding.TakeLocal(slot)), none))
                             let _ = body.taken_places.insert((false, slot))
                             return present(value)
@@ -1132,13 +1129,11 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                             throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of a viewed place")
                         }
                         let _ = body.taken_places.insert((found.path.root.parameter, found.path.root.index))
-                        try body.check_unloaned(found.path.root, found.path.fields.as_slice(), item.span, reachable, LoanMode.Exclusive)
                         body.record(id, Fact(found.target.scalar,
                             present(Binding.TakeProductField(found.path.root.parameter, found.path.root.index, member, split_on_binding)), none))
                         return found.target.scalar
                     }
                 }
-                try body.check_unloaned(found.path.root, found.path.fields.as_slice(), item.span, reachable, LoanMode.Shared)
                 return found.target.scalar
             }
             let base = child(parsed, item, 0u32)
@@ -1395,7 +1390,6 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             let access = if !projecting && found.writable, let Binding.MutableAlias(_) = found.binding {
                 LoanMode.Exclusive
             } else { LoanMode.Shared }
-            try body.check_unloaned(place_key(found.binding).or_panic(), read empty[..], item.span, reachable, access)
             // A default value only borrows an earlier parameter that needs no drop.
             let borrowed_default = body.default_argument && !has_destructor(context, found.scalar) &&
                 !default_is_taken(context, item.span)
@@ -1626,7 +1620,6 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
         } else { false }
         body.bind_local(try name(bytes, parsed, pattern), super.super.Local(present(ty), Binding.Local(slot), mutable))
         body.record(param_id, Fact(present(ty), present(Binding.Local(slot)), none))
-        let _ = body.exclusive_loans.closure_params.insert(slot + 0usize, boundary + 0usize)
     }
     let annotation = if count == offset + 3u32 {
         var syntax = node(parsed, child(parsed, item, offset + 1u32))
@@ -1646,7 +1639,6 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
     body.checking_closure = true
     let result = try expression(context, mut body, root, reachable, false, false, annotation)
     body.checking_closure = enclosing_closure
-    body.exclusive_loans.expire_pins(boundary)
     if let present(ty) = annotation { try require_value_type(context, mut body, result, ty, node(parsed, root).span) }
     body.restore_scope(mark)
 
@@ -1656,18 +1648,12 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
     var captures = false
     var last: usize? = none
     var slots = Map<(bool, usize), usize>()
-    var loans = List<(super.loans.PlacePath, LoanMode)>()
     while let present((part_id, write)) = pending.pop() {
         let part = node(parsed, part_id)
         if part.kind.is(NodeKind.Closure) { continue }
         if part.kind.is(NodeKind.Name) || part.kind.is(NodeKind.Field) {
             var base = part_id
-            var fields = List<usize>()
             while node(parsed, base).kind.is(NodeKind.Field) {
-                if let present(info) = super.super.checked_fact(body, base),
-                    let present(Binding.Project(_, field) | Binding.ProjectPlace(_, field) | Binding.LoadField(_, field)) = info.binding {
-                    fields.push(field)
-                }
                 base = child(parsed, node(parsed, base), 0u32)
             }
             if !node(parsed, base).kind.is(NodeKind.Name) {
@@ -1715,11 +1701,6 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
                 if !source.parameter {
                     if let present(previous) = last, previous >= source.index {} else { last = present(source.index) }
                 }
-                fields.reverse()
-                let path = super.loans.PlacePath(source, take fields)
-                let mode = if write { LoanMode.Exclusive } else { LoanMode.Shared }
-                try body.check_unloaned(source, path.fields.as_slice(), part.span, reachable, mode)
-                loans.push((take path, mode))
             }
             continue
         }
@@ -1738,27 +1719,6 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
                 mutable || through_view || (part.kind.is(NodeKind.Group) && write)
             pending.push((child_id, mutating))
         }
-    }
-    // A captured alias or holder keeps its own sources borrowed with it.
-    var carried = List<(super.loans.PlacePath, LoanMode)>()
-    for captured_path in loans.as_slice() {
-        if captured_path.0.root.parameter { continue }
-        let saved = body.exclusive_loans.projected(captured_path.0.root.index, captured_path.0.fields.as_slice())
-        for loan in saved.as_slice() {
-            carried.push((body.exclusive_loans.source_path(loan), loan.mode))
-        }
-    }
-    // Validate all captures against outside loans before acquiring any of
-    // them. A closure may both read and write one captured place.
-    if reachable && !loans.is_empty() {
-        for capture_path in loans.as_slice() {
-            body.exclusive_loans.acquire(capture_path.0, capture_path.1)
-        }
-        for inherited in carried.as_slice() {
-            body.exclusive_loans.acquire(PlacePath(inherited.0.root, inherited.0.fields.as_slice().to_vec()), inherited.1)
-            loans.push((PlacePath(inherited.0.root, inherited.0.fields.as_slice().to_vec()), inherited.1))
-        }
-        let _ = body.closure_loans.insert(id.index + 0u32, take loans)
     }
     if !captures {
         for index in 0usize..context.declarations[0usize].callables.len() {

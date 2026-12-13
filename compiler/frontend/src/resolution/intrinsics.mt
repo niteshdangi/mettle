@@ -850,11 +850,9 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             read bytes[outer.span.begin as usize..outer.span.begin as usize + 3usize] == b"mut"
         let inner = if has_mut { child(parsed, outer, 0u32) } else { operand }
         let inner_span = node(parsed, inner).span
-        let mark = body.exclusive_loans.mark()
         var from_mut_indexed = false
         if let present(place) = try checked_place(context, mut body, inner) {
             try loan_place(mut body, place, inner, inner, inner_span, reachable, LoanMode.Exclusive)
-            body.exclusive_loans.release_to(mark)
         } else {
             var root = ungroup(parsed, inner)
             while node(parsed, root).kind.is(NodeKind.Field) || node(parsed, root).kind.is(NodeKind.Group) {
@@ -865,7 +863,6 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 let lender = indexed_loan_base(parsed, root)
                 if let present(cplace) = try checked_place(context, mut body, lender) {
                     try loan_place(mut body, cplace, inner, lender, inner_span, reachable, LoanMode.Exclusive)
-                    body.exclusive_loans.release_to(mark)
                     from_mut_indexed = true
                 }
             } else if !rn.kind.is(NodeKind.Unary) && !rn.kind.is(NodeKind.Call) {
@@ -938,11 +935,9 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             read bytes[outer.span.begin as usize..outer.span.begin as usize + 3usize] == b"mut"
         let inner = if has_mut { child(parsed, outer, 0u32) } else { dest_arg }
         let dest_span = node(parsed, inner).span
-        let mark = body.exclusive_loans.mark()
         var replace_indexed = false
         if let present(place) = try checked_place(context, mut body, inner) {
             try loan_place(mut body, place, inner, inner, dest_span, reachable, LoanMode.Exclusive)
-            body.exclusive_loans.release_to(mark)
         } else {
             var root = ungroup(parsed, inner)
             while node(parsed, root).kind.is(NodeKind.Field) || node(parsed, root).kind.is(NodeKind.Group) {
@@ -953,7 +948,6 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 let lender = indexed_loan_base(parsed, root)
                 if let present(cplace) = try checked_place(context, mut body, lender) {
                     try loan_place(mut body, cplace, inner, lender, dest_span, reachable, LoanMode.Exclusive)
-                    body.exclusive_loans.release_to(mark)
                     replace_indexed = true
                 }
             } else if !rn.kind.is(NodeKind.Unary) && !rn.kind.is(NodeKind.Call) {

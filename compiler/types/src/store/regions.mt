@@ -125,6 +125,7 @@ extend RegionStore {
     }
 
     pub fn get(lifetime: RegionId): read Region from self { read self.regions[lifetime.index as usize] }
+    pub fn len(): usize { self.regions.len() }
     pub fn contains(lifetime: RegionId): bool { (lifetime.index as usize) < self.regions.len() }
 
     pub fn ancestor(outer: u32, inner: u32): bool {

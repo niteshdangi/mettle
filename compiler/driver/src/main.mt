@@ -377,6 +377,10 @@ fn report_compile_error(read loaded: PackageSources, error: CompileError, read d
             let message = if repeated { "cannot assign immutable binding more than once" } else { "binding may be uninitialized" }
             try report_module_error(loaded, span.source as usize, CheckError(CheckPhase.Type, span, message))
         },
+        CompileError.Lower(LoweringError.Borrow(span, _)) => try report_module_error(loaded, span.source as usize,
+            CheckError(CheckPhase.Ownership, span, "borrow check failed")),
+        CompileError.Lower(LoweringError.BorrowGap(span)) => try report_module_error(loaded, span.source as usize,
+            CheckError(CheckPhase.Ownership, span, "borrow checker cannot translate this construct yet")),
         CompileError.Lower(LoweringError.Uninitialized(span)) => {
             let source = span.source
             let begin = span.begin

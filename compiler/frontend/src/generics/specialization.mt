@@ -696,7 +696,7 @@ fn consuming_place(read parsed: Parsed, read body: Body, argument: NodeId): bool
 }
 
 internal fn specialize_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
-    path: SyntaxNode, types: SyntaxNode, arguments: SyntaxNode, reachable: bool, mark: usize, capturing: bool,
+    path: SyntaxNode, types: SyntaxNode, arguments: SyntaxNode, reachable: bool, capturing: bool,
     projecting: bool, expected_value: ValueType? = none): ValueType? throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
@@ -718,7 +718,7 @@ internal fn specialize_call<region r>(read context: Context<region r>, mut body:
         throw CheckError(CheckPhase.Type, path.span, "function does not take type arguments")
     }
     if generic.implicit_read { throw unsupported(types.span) }
-    try specialize_typed_call(context, mut body, id, declaration, generic, present(types), arguments, reachable, mark, capturing, projecting, expected_value)
+    try specialize_typed_call(context, mut body, id, declaration, generic, present(types), arguments, reachable, capturing, projecting, expected_value)
 }
 
 fn direct_callback_argument<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
@@ -833,7 +833,7 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
 
 internal fn specialize_typed_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
     declaration: FunctionDeclaration, read generic: GenericSignature, types: SyntaxNode?, arguments: SyntaxNode,
-    reachable: bool, mark: usize, capturing: bool, projecting: bool, expected_value: ValueType? = none): ValueType? throws CheckError {
+    reachable: bool, capturing: bool, projecting: bool, expected_value: ValueType? = none): ValueType? throws CheckError {
     let parsed = read context.source.syntax
     let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
     try require_call_safety(header.unsafe_call, body.unsafe_context, node(parsed, id).span)
@@ -1556,8 +1556,6 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
     } else {
         throw unsupported(arguments.span)
     }
-    if reachable && completes { try body.exclusive_loans.check_activation(mark, arguments.span) }
-    body.exclusive_loans.release_to(mark)
     let span = node(parsed, id).span
     let result_never = if let present(dt) = result_data { dt.is_scalar(Scalar.Never) } else { false }
     let result_eff_ok = if let present(dt) = result_data { context.types.store.is_effect_success(dt) }
@@ -1604,7 +1602,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
 
 internal fn specialize_read_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
     declaration: FunctionDeclaration, read signature: GenericSignature, arguments: SyntaxNode,
-    reachable: bool, mark: usize, capturing: bool = false): ValueType? throws CheckError {
+    reachable: bool, capturing: bool = false): ValueType? throws CheckError {
     let parsed = read context.source.syntax
     let supplied = (arguments.children.end - arguments.children.begin) as usize
     let decl_header = read context.declarations[declaration.module_index].function_headers[declaration.index]
@@ -1706,8 +1704,6 @@ internal fn specialize_read_call<region r>(read context: Context<region r>, mut 
             }
         }
     }
-    if reachable && completes { try body.exclusive_loans.check_activation(mark, arguments.span) }
-    body.exclusive_loans.release_to(mark)
     let (result_data, result_value): (DataType?, ValueType) = match signature.result {
         GenericType.Store(id) => { let dt = DataType.Store(id); (present(dt), ValueType.from_result(context.types.store, dt)) },
         _ => { let dt = DataType.from_scalar(Scalar.Unit); (present(dt), ValueType.from_result(context.types.store, dt)) }

@@ -8,6 +8,13 @@ module verification;
 module layout;
 module ownership;
 module control_flow;
+pub module borrow_ir;
+pub module borrow_flow;
+pub module borrow_check;
+pub module borrow_views;
+pub module borrow_effects;
+pub module borrow_origins;
+pub module borrow_loans;
 
 pub import ownership.verify_result_initialization;
 

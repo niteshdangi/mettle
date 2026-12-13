@@ -2,7 +2,7 @@ import alloc.hash_map.Map
 import alloc.vec.List
 import mettle_ir.VerifiedProgram
 import mettle_frontend as frontend
-import mettle_middle.{ check_initialization, lower }
+import mettle_middle.{ borrow_message, check_initialization, lower }
 
 pub import mettle_frontend.{ CheckError, CheckPhase, LibraryRoot, ModuleLink, ModuleVisibility, SourceFile, SourceModule, TestFunction, source_file, active_items, expand_modules, imported_module_candidates, module_declarations, library_references, prepare_test_functions, refresh_inline_items, shadows_library }
 pub import mettle_middle.LoweringError
@@ -12,6 +12,12 @@ pub copy enum CompileError { Check(CheckError), Lower(LoweringError) }
 fn lowering_error(error: LoweringError): CompileError {
     if let LoweringError.Invalid(invalid) = error, let mettle_ir.Violation.UninitializedResult = invalid.violation {
         return CompileError.Check(CheckError(CheckPhase.Type, invalid.span, "constructor field may be uninitialized"))
+    }
+    if let LoweringError.Borrow(span, violation) = error {
+        return CompileError.Check(CheckError(CheckPhase.Ownership, span, borrow_message(violation)))
+    }
+    if let LoweringError.BorrowGap(span) = error {
+        return CompileError.Check(CheckError(CheckPhase.Ownership, span, "borrow checker cannot translate this construct yet"))
     }
     if let LoweringError.DelayedBinding(span, repeated) = error {
         if repeated {

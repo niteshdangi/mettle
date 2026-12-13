@@ -21,6 +21,7 @@ module expressions;
 module control_flow;
 module places;
 module values;
+module borrow_lowering;
 
 import initialization.verify_initialization;
 import coercions.{ callee_param_names, coerce_call_arg, coerce_value_to };
@@ -28,6 +29,9 @@ import intrinsics.{ lower_bytes_eq, lower_pointer_method, lower_ptr_intrinsic, s
 import expressions.{ evaluate, schedule_erasure };
 import control_flow.{ lower_if_guard, lower_if_optional, lower_for_start, lower_for_array,
     lower_for_windows, lower_loop_body, lower_while_single, lower_while_clause, lower_while_guard, lower_transfer };
+import borrow_lowering.lower_borrow_program;
+import mettle_ir.borrow_loans.check_program;
+import mettle_ir.borrow_check.LoanViolation;
 import values.{ lower_aggregate_work, lower_assignment, lower_binary, lower_call, lower_value_work };
 import places.lower_place_work;
 import places.storage_place;
@@ -36,7 +40,19 @@ import match_arms.{ lower_match, optional_cell_address, optional_cell_pointer };
 import patterns.{ dispatch_pattern, field_data_type, lower_nested_pattern, lower_pattern_test,
     lower_pattern_work, lower_tuple_pattern, nested_miss_edge,
     pattern_alternative, pattern_count, split_owned_product };
-pub copy enum LoweringError { Inconsistent(Span), Unsupported(Span), Invalid(InvalidIr), Uninitialized(Span), DelayedBinding(Span, bool) }
+pub copy enum LoweringError { Inconsistent(Span), Unsupported(Span), Invalid(InvalidIr), Uninitialized(Span), DelayedBinding(Span, bool), Borrow(Span, LoanViolation), BorrowGap(Span) }
+
+pub fn borrow_message(violation: LoanViolation): read Text from static {
+    match violation {
+        LoanViolation.EscapingStore => "cannot store a view of local storage into caller-owned storage",
+        LoanViolation.EscapingResult => "returned view escapes local storage or its declared input sources",
+        LoanViolation.ReservationNotActivated => "receiver reservation was not activated on every incoming path",
+        LoanViolation.InvalidActivation => "invalid receiver reservation activation",
+        LoanViolation.ExclusiveConflict => "access or storage conflicts with a live exclusive loan",
+        LoanViolation.ReadConflict => "access or storage conflicts with a live read loan",
+        LoanViolation.Limit => "borrow analysis limit exceeded"
+    }
+}
 
 fn child(read parsed: Parsed, parent: SyntaxNode, index: usize): NodeId {
     parsed.children[parent.children.begin as usize + index]
@@ -2141,12 +2157,34 @@ pub fn check_initialization(read sources: List<SourceModule>, mut checked: List<
     }
     if !checked.is_empty() { checked[0usize].types = take store }
     if let present(error) = first_error { throw error }
+    try report_borrows(sources, mut checked)
+}
+
+// The borrow IR checker rejects what it finds. The AST rules still run first, and
+// still cover the bodies this one does not lower. METTLE_NO_BORROW_IR turns it off.
+fn report_borrows(read sources: List<SourceModule>, mut checked: List<CheckedModule>): Unit throws LoweringError {
+    if checked.is_empty() || !std.env.var_os(std.ffi.os_str_from_text("METTLE_NO_BORROW_IR")).is_none() { return }
+    var store = core.mem.replace(mut checked[0usize].types, mettle_types.TypeStore.new())
+    var gaps = List<Span>()
+    var program = lower_borrow_program(sources, checked, mut store, mut gaps)
+    let errors = check_program(mut program, store)
+    checked[0usize].types = take store
+    // Every gap is listed, so one run shows all that is left to translate.
+    for index in 0usize..gaps.len() {
+        print_issue(sources, "borrow checker cannot translate this yet", 0u32, gaps[index])
+    }
+    if !errors.is_empty() { throw LoweringError.Borrow(errors[0usize].span, errors[0usize].violation) }
+    if !gaps.is_empty() { throw LoweringError.BorrowGap(gaps[0usize]) }
 }
 
 // Prints one lowering failure with its line and source text, so a run can list them all.
 fn report_lowering_issue(read sources: List<SourceModule>, read kind: Text, code: u32, span: Span): Unit {
     // Opt-in, so ordinary diagnostics stay unchanged: set METTLE_LOWERING_NOTES.
     if std.env.var_os(std.ffi.os_str_from_text("METTLE_LOWERING_NOTES")).is_none() { return }
+    print_issue(sources, kind, code, span)
+}
+
+fn print_issue(read sources: List<SourceModule>, read kind: Text, code: u32, span: Span): Unit {
     let index = span.source as usize
     if index >= sources.len() || sources[index].content.is_none() {
         std.io.eprint(f"mettle: note: {kind} ({code}) at source {span.source}:{span.begin}\n")
@@ -2170,6 +2208,8 @@ fn report_lowering_error(read sources: List<SourceModule>, error: LoweringError)
         LoweringError.Inconsistent(span) => report_lowering_issue(sources, "inconsistent lowering facts", 0u32, span),
         LoweringError.Unsupported(span) => report_lowering_issue(sources, "unsupported construct", 0u32, span),
         LoweringError.Invalid(issue) => report_lowering_issue(sources, "invalid IR", issue.violation as u32, issue.span),
+        LoweringError.Borrow(span, violation) => report_lowering_issue(sources, borrow_message(violation), 0u32, span),
+        LoweringError.BorrowGap(span) => report_lowering_issue(sources, "borrow checker gap", 0u32, span),
         LoweringError.DelayedBinding(span, _) => report_lowering_issue(sources, "invalid delayed initialization", 0u32, span),
         LoweringError.Uninitialized(span) => report_lowering_issue(sources, "uninitialized value", 0u32, span)
     }

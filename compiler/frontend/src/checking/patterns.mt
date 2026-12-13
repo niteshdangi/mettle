@@ -773,19 +773,7 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
 
 fn match_branch<region r>(read context: Context<region r>, mut body: Body, branch: NodeId,
     reachable: bool, byte_view: bool, expected: ValueType?): ValueType? throws CheckError {
-    let mark = body.exclusive_loans.mark()
-    let writes = body.exclusive_loans.writes.len()
-    let pin_mark = body.exclusive_loans.pin_mark()
-    let value = try expression(context, mut body, branch, reachable, byte_view, false, expected)
-    let pins = body.exclusive_loans.detach_pins(pin_mark)
-    let path = super.places.drain_view_writes(mut body, writes)
-    if reachable && value.is_present() {
-        let saved = body.exclusive_loans.snapshot(mark)
-        let _ = body.exclusive_loans.arms.insert(branch.index + 0u32, (take path, take saved))
-        let _ = body.exclusive_loans.arm_pins.insert(branch.index + 0u32, take pins)
-    }
-    body.exclusive_loans.release_to(mark)
-    value
+    try expression(context, mut body, branch, reachable, byte_view, false, expected)
 }
 
 fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
@@ -1869,7 +1857,6 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         return try check_tagged_match(context, mut body, item, context.types.store.place(Pointee.Product(payload), PointerAccess.Read), none, reachable, byte_view,
             expected, source, returning)
     }
-    let loan_mark = body.exclusive_loans.mark()
     let explicit_read = source.kind.is(NodeKind.Unary) && {
         let access = try operator_span(parsed, source)
         read bytes[access.begin as usize..access.end as usize] == b"read"
@@ -1990,7 +1977,6 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                 }
             }
         }
-        body.exclusive_loans.release_to(loan_mark)
         return result
     }
     let enclosing_capture = body.scoped_slice_capture
@@ -2021,16 +2007,12 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                 place.target.scalar
             } else if let present(ValueType.Store(tid)) = place.target.scalar,
                 context.types.store.is_sum(tid), store_enum_id(context, tid).is_none() {
-                try body.check_unloaned(place.path.root, place.path.fields.as_slice(), source.span, reachable, LoanMode.Shared)
-                if reachable { body.exclusive_loans.acquire(place.path, LoanMode.Shared) }
                 body.record(scrutinee, Fact(place.target.scalar, present(Binding.ReadMatchPlace(operand)), none))
                 place.target.scalar
             } else {
                 let owner = try pattern_enum_in_context(context, place.target.scalar, source.span)
                 let definition = read context.declarations[owner.module_index].enumerations[owner.index]
                 if definition.copyable && !definition.has_payloads { throw unsupported(source.span) }
-                try body.check_unloaned(place.path.root, place.path.fields.as_slice(), source.span, reachable, LoanMode.Shared)
-                if reachable { body.exclusive_loans.acquire(place.path, LoanMode.Shared) }
                 body.record(scrutinee, Fact(place.target.scalar, present(Binding.ReadMatchPlace(operand)), none))
                 place.target.scalar
             }
@@ -2058,7 +2040,6 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         let read_payload = !taking && owned
         let res = try check_tagged_match(context, mut body, item, context.types.store.copy_value_type(payload), none, reachable, byte_view, expected,
             none, false, input, read_payload)
-        body.exclusive_loans.release_to(loan_mark)
         return res
     }
     if let present(ValueType.Store(tid)) = input {
@@ -2080,7 +2061,6 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             let read_payload = !taking && owned
             let res = try check_tagged_match(context, mut body, item, store_to_data_type(context, payload_tid), none,
                 reachable, byte_view, expected, none, false, input, read_payload)
-            body.exclusive_loans.release_to(loan_mark)
             return res
         }
         if let present((ok_tid, err_tid)) = context.types.store.outcome_parts(inner_tid) {
@@ -2091,7 +2071,6 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             let owned = value_is_owned(context, input) && !source.kind.is(NodeKind.Capture) && !is_read_unary
             let res = try check_tagged_match(context, mut body, item, store_to_data_type(context, ok_tid),
                 present(store_to_data_type(context, err_tid)), reachable, byte_view, expected, none, false, input, !taking && owned)
-            body.exclusive_loans.release_to(loan_mark)
             return res
         }
         if let present(elems) = store_tuple_components(context, inner_tid) {
@@ -2136,13 +2115,11 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                     }
                 }
             }
-            body.exclusive_loans.release_to(loan_mark)
             return result
         }
     }
     if let present(ValueType.ByteSlicePointer(_)) = input {
         let res = try check_tagged_match(context, mut body, item, context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic(), none, reachable, byte_view, expected, none, false, input)
-        body.exclusive_loans.release_to(loan_mark)
         return res
     }
     if let present(ValueType.Outcome(outcome)) = input {
@@ -2156,7 +2133,6 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         if let EffectPayload.BorrowedBytes = outcome.ok, let present(value) = res, value.slice().is_present() {
             throw CheckError(CheckPhase.Region, item.span, "captured receiver slice cannot escape its match")
         }
-        body.exclusive_loans.release_to(loan_mark)
         return res
     }
     let scalar_scrutinee: Scalar? = match input {
@@ -2229,7 +2205,6 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                 }
             }
         }
-        body.exclusive_loans.release_to(loan_mark)
         return result
     }
     if let present(arr_ty) = input, is_store_array_or_slice(context, arr_ty) {
@@ -2274,7 +2249,6 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                 }
             }
         }
-        body.exclusive_loans.release_to(loan_mark)
         return result
     }
     if let present(ValueType.Store(tid)) = input, store_enum_id(context, tid).is_none() {
@@ -2335,18 +2309,11 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                     }
                 }
             }
-            body.exclusive_loans.release_to(loan_mark)
             return result
         }
     }
     let owner = try pattern_enum_in_context(context, input, node(parsed, scrutinee).span)
     let read_payload = explicit_read || (!taking && value_is_owned(context, input))
-    if read_payload && !explicit_read, let present(fact) = checked_fact(body, ungroup(parsed, scrutinee)),
-        let present(Binding.Local(_) | Binding.Parameter(_) | Binding.Project(_, _) | Binding.ProjectPlace(_, _) | Binding.LoadField(_, _)) = fact.binding,
-        let present(place) = try checked_place(context, mut body, scrutinee, true) {
-        try body.check_unloaned(place.path.root, place.path.fields.as_slice(), source.span, reachable, LoanMode.Shared)
-        if reachable { body.exclusive_loans.acquire(place.path, LoanMode.Shared) }
-    }
     var remaining = context.declarations[owner.module_index].enumerations[owner.index].variants.len()
     var cover = Set<usize>()
     var nested_counts = Map<usize, usize>()
@@ -2482,7 +2449,6 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             }
         }
     }
-    body.exclusive_loans.release_to(loan_mark)
     result
 }
 

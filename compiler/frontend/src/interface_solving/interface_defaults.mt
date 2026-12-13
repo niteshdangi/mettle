@@ -179,7 +179,7 @@ fn consuming_generic_default(read sources: List<SourceModule>, read declarations
 internal fn specialize_consuming_method<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
     declaration: NodeId, definition: interfaces.InterfaceId, instance_index: usize,
     self_type: ProductId, base: NodeId, temporary: bool, arguments: SyntaxNode,
-    reachable: bool, mark: usize): ValueType? throws CheckError {
+    reachable: bool): ValueType? throws CheckError {
     let source = context.source
     let parsed = read source.syntax
     let owner = context.owner.module_index
@@ -201,7 +201,6 @@ internal fn specialize_consuming_method<region r>(read context: Context<region r
     let span = node(parsed, argument).span
     let actual = try expression(context, mut body, argument, reachable)
     if actual.is_none() {
-        body.exclusive_loans.release_to(mark)
         return none
     }
     let present(ValueType.Product(other_type)) = actual else { throw unsupported(span) }
@@ -216,8 +215,6 @@ internal fn specialize_consuming_method<region r>(read context: Context<region r
         if !owned_product_value(context.types.store, context.declarations, context.layouts, *product) { throw unsupported(span) }
         *product
     } else { other_type }
-    if reachable { try body.exclusive_loans.check_activation(mark, member.span) }
-    body.exclusive_loans.release_to(mark)
     body.specializations.push(Specialization(id, FunctionDeclaration(owner, declaration.index as usize),
         SpecializationArguments.ConsumingMethod(method_body, self_type, other_type, result, definition, instance_index,
             take shape.locals), if temporary { SpecializedEffect.ConsumingReceiver } else { SpecializedEffect.Plain }))

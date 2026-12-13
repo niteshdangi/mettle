@@ -105,13 +105,13 @@ internal fn partition_predicate<region r>(read context: Context<region r>, argum
 }
 
 internal fn check_receiver_call<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
-    id: NodeId, callee: SyntaxNode, path: SyntaxNode, arguments: SyntaxNode, reachable: bool, mark: usize,
+    id: NodeId, callee: SyntaxNode, path: SyntaxNode, arguments: SyntaxNode, reachable: bool, 
     capturing: bool, byte_view: bool, expected_value: ValueType?): ReceiverCall throws CheckError {
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
     var instance: FunctionId? = none
     var value_receiver = false
-    if try raw_witness_call(context, mut body, id, callee, arguments, reachable, mark) {
+    if try raw_witness_call(context, mut body, id, callee, arguments, reachable) {
         return ReceiverCall.Checked(checked_fact(body, id).or_panic().scalar)
     }
     let member = node(parsed, child(parsed, path, 1u32))
@@ -323,7 +323,6 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
         if let present(ValueType.VaList) = input {
             let arg_count = arguments.children.end - arguments.children.begin
             if let present(place) = placed.as_view() {
-                try body.check_unloaned(place.path.root, place.path.fields.as_slice(), receiver_node.span, reachable, LoanMode.Exclusive)
                 if let Binding.Local(slot) = place.target.binding {
                     if body.taken_places.contains((false, slot)) {
                         throw CheckError(CheckPhase.Ownership, receiver_node.span, "value may have been moved")
@@ -380,7 +379,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             }
             throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
         }
-        if let present(result) = try check_intrinsic_receiver(context, mut body, id, base, operand, placed, mark,
+        if let present(result) = try check_intrinsic_receiver(context, mut body, id, base, operand, placed,
             receiver_id, receiver_node.span, member.span, input, arguments, explicit, atomic_method, reachable) {
             return result
         }
@@ -420,7 +419,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
         if let present((product, sized)) = nominal {
             return try check_nominal_receiver(context, mut body, id, callee, arguments, member,
                 base, receiver_node, receiver_id, operand, placed, input, product, sized,
-                explicit, reachable, mark, capturing, byte_view)
+                explicit, reachable, capturing, byte_view)
         } else if enum_input.is_present(), let present(place) = placed.as_view(),
             let present(target) = try default_witness_method(context, place, member) {
             try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared, false)
@@ -479,7 +478,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             throw unsupported(receiver_node.span)
         } else {
             return try check_non_nominal_receiver(context, mut body, item, id, callee, path, arguments,
-                member, receiver_node, receiver_id, operand, placed, input, reachable, mark,
+                member, receiver_node, receiver_id, operand, placed, input, reachable,
                 integer_method, empty, view_measure, integer_bytes)
         }
     }
@@ -487,7 +486,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
 }
 
 fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
-    base: NodeId, operand: NodeId, read placed: CheckedPlace?, mark: usize,
+    base: NodeId, operand: NodeId, read placed: CheckedPlace?, 
     receiver_id: NodeId, receiver_span: Span, member_span: Span, input: ValueType?,
     arguments: SyntaxNode, explicit: LoanMode?, atomic_method: bool, reachable: bool): ReceiverCall? throws CheckError {
     let parsed = read context.source.syntax
@@ -623,7 +622,6 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                         throw CheckError(CheckPhase.Ownership, receiver_span, "mut view requires a mutable place")
                     }
                     try loan_place(mut body, place, base, operand, receiver_span, reachable, LoanMode.Exclusive, false)
-                    body.exclusive_loans.release_to(mark)
                 }
                 let result = present(ValueType.Optional(payload))
                 body.record(id, Fact(result, present(Binding.Ext(15u8, 6u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
@@ -636,7 +634,6 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                     }
                     if let present(place) = placed.as_view() {
                         try loan_place(mut body, place, base, operand, receiver_span, reachable, LoanMode.Exclusive, false)
-                        body.exclusive_loans.release_to(mark)
                     } else {
                         var cur = ungroup(parsed, receiver_id)
                         while node(parsed, cur).kind.is(NodeKind.Field) || node(parsed, cur).kind.is(NodeKind.Group) {
@@ -647,7 +644,6 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                             let lender = indexed_loan_base(parsed, cur)
                             if let present(cplace) = try checked_place(context, mut body, lender) {
                                 try loan_place(mut body, cplace, base, lender, receiver_span, reachable, LoanMode.Exclusive, false)
-                                body.exclusive_loans.release_to(mark)
                             }
                         } else if !cn.kind.is(NodeKind.Unary) {
                             throw CheckError(CheckPhase.Ownership, receiver_span, "mut view requires a mutable place")
@@ -720,7 +716,6 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                             throw CheckError(CheckPhase.Ownership, receiver_span, "mut view requires a mutable place")
                         }
                         try loan_place(mut body, place, base, operand, receiver_span, reachable, LoanMode.Exclusive, false)
-                        body.exclusive_loans.release_to(mark)
                     }
                     let result = present(ValueType.Store(inner_tid))
                     body.record(id, Fact(result, present(Binding.Ext(15u8, 6u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
@@ -733,7 +728,6 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                         }
                         if let present(place) = placed.as_view() {
                             try loan_place(mut body, place, base, operand, receiver_span, reachable, LoanMode.Exclusive, false)
-                            body.exclusive_loans.release_to(mark)
                         }
                     }
                     let result = present(ValueType.Store(inner_tid))
@@ -781,7 +775,6 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                     throw CheckError(CheckPhase.Ownership, receiver_span, "mut view requires a mutable place")
                 }
                 try loan_place(mut body, place, base, operand, receiver_span, reachable, LoanMode.Exclusive, false)
-                body.exclusive_loans.release_to(mark)
             }
             body.record(id, Fact(input, present(Binding.Ext(15u8, 6u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return present(ReceiverCall.Checked(input))
@@ -793,7 +786,6 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                 }
                 if let present(place) = placed.as_view() {
                     try loan_place(mut body, place, base, operand, receiver_span, reachable, LoanMode.Exclusive, false)
-                    body.exclusive_loans.release_to(mark)
                 }
             }
             body.record(id, Fact(input, present(Binding.Ext(15u8, 4u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
@@ -973,7 +965,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
     callee: SyntaxNode, arguments: SyntaxNode, member: SyntaxNode, base: NodeId,
     receiver_node: SyntaxNode, receiver_id: NodeId, operand: NodeId, read placed: CheckedPlace?,
     input: ValueType?, product: ProductId, sized: bool, explicit: LoanMode?, reachable: bool,
-    mark: usize, capturing: bool, byte_view: bool): ReceiverCall throws CheckError {
+    capturing: bool, byte_view: bool): ReceiverCall throws CheckError {
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
     let spelling = read bytes[member.span.begin as usize..member.span.end as usize]
@@ -994,7 +986,6 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
         }
         let part_res = try check_partition_call(context, mut body, id, arguments, element, present(product), reachable)
-        body.exclusive_loans.release_to(mark)
         return part_res
     }
     if (spelling == b"sort_by_key" || spelling == b"sort_unstable_by") && arguments.children.end - arguments.children.begin == 1u32,
@@ -1010,7 +1001,6 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
         }
         let sort_res = try check_sort_call(context, mut body, id, child(parsed, arguments, 0u32), present(pointee), present(product), spelling == b"sort_by_key", reachable)
-        body.exclusive_loans.release_to(mark)
         return ReceiverCall.Checked(sort_res)
     }
     if (spelling == b"retain" || spelling == b"retain_mut") && arguments.children.end - arguments.children.begin == 1u32,
@@ -1031,7 +1021,6 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         }
         let ret_res = try check_retain_call(context, mut body, id, child(parsed, arguments, 0u32), pointee, product,
             spelling == b"retain_mut", is_deque, reachable)
-        body.exclusive_loans.release_to(mark)
         return ReceiverCall.Checked(ret_res)
     }
     if spelling == b"resize_with" && arguments.children.end - arguments.children.begin == 2u32,
@@ -1048,7 +1037,6 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         }
         let rw_res = try check_resize_with_call(context, mut body, id, callee.span,
             child(parsed, arguments, 0u32), child(parsed, arguments, 1u32), pointee, product, reachable)
-        body.exclusive_loans.release_to(mark)
         return ReceiverCall.Checked(rw_res)
     }
     if spelling == b"as_mut_slice" && arguments.children.begin == arguments.children.end,
@@ -1063,7 +1051,6 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         context.declarations[vector.index].products[application.origin.index].name.as_slice() == b"List" {
         if let present(place) = placed.as_view() {
             try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Exclusive)
-            body.exclusive_loans.release_to(mark)
         } else {
             let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
         }
@@ -1149,7 +1136,6 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 } else { none }
                 if let present(target_fn) = wf {
                     let _ = try place_argument(context, mut body, a0, reachable, false)
-                    body.exclusive_loans.release_to(mark)
                     let res = present(ValueType.Concrete(Scalar.Unit))
                     body.record(id, Fact(res, present(Binding.HashWrite(target_fn, receiver_id, a0_inner)), none))
                     return ReceiverCall.Checked(res)
@@ -1239,7 +1225,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         if explicit.is_present() { throw unsupported(receiver_node.span) }
         let result = try specialize_consuming_method(context, mut body, id, declaration,
             interfaces.InterfaceId(context.owner.module_index, definition), instance_index,
-            product, base, placed.is_none(), arguments, reachable, mark)
+            product, base, placed.is_none(), arguments, reachable)
         return ReceiverCall.Checked(finish_expression(mut body, id, result, none, byte_view))
     }
     let selected = if let present(interfaces.InstanceMethod.Concrete(target)) = witness {
@@ -1259,7 +1245,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
             }
             let value = try specialize_read_call(context, mut body, NodeId(id.index), decl, gen,
-                arguments, reachable, mark, capturing)
+                arguments, reachable, capturing)
             body.record(id, Fact(value, none, none))
             return ReceiverCall.Checked(value)
         }
@@ -1339,7 +1325,6 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             if let present(elem_vt) = elem_vt_opt {
                 if let present(place) = placed.as_view() {
                     try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared)
-                    body.exclusive_loans.release_to(mark)
                 } else {
                     let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
                 }
@@ -1421,7 +1406,6 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                     throw CheckError(CheckPhase.Ownership, receiver_node.span, "mut view requires a mutable place")
                 }
                 try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Exclusive)
-                body.exclusive_loans.release_to(mark)
             }
             let res = present(ValueType.Product(product))
             body.record(id, Fact(res, present(Binding.Ext(15u8, 4u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
@@ -1452,7 +1436,6 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             if let present(cp) = opt_cp {
                 if let present(place) = placed.as_view() {
                     try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared)
-                    body.exclusive_loans.release_to(mark)
                 } else {
                     let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
                 }
@@ -1567,14 +1550,11 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
 fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
     id: NodeId, callee: SyntaxNode, path: SyntaxNode, arguments: SyntaxNode, member: SyntaxNode,
     receiver_node: SyntaxNode, receiver_id: NodeId, operand: NodeId, read placed: CheckedPlace?,
-    input: ValueType?, reachable: bool, mark: usize, integer_method: IntegerMethod?,
+    input: ValueType?, reachable: bool, integer_method: IntegerMethod?,
     empty: bool, view_measure: bool, integer_bytes: bool): ReceiverCall throws CheckError {
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
     let spelling = read bytes[member.span.begin as usize..member.span.end as usize]
-    if let present(place) = placed.as_view() {
-        try body.check_unloaned(place.path.root, place.path.fields.as_slice(), receiver_node.span, reachable, LoanMode.Shared)
-    }
     if !body.required_constant, let present(method) = try pointer_method(context, body, callee, path) {
         let result = try check_pointer_method(context, mut body, method, callee, path, arguments, input, reachable)
         body.record(id, Fact(result, present(method), none))
@@ -1745,7 +1725,6 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         let a0 = child(parsed, arguments, 0u32)
         let a0_inner = if node(parsed, a0).kind.is(NodeKind.Unary) { child(parsed, node(parsed, a0), 0u32) } else { a0 }
         let h_vt = try place_argument(context, mut body, a0, reachable, false)
-        body.exclusive_loans.release_to(mark)
         let h_prod_opt = match h_vt {
             present(ValueType.Product(p)) => present(p),
             present(ValueType.ReadProduct(p)) => present(p),

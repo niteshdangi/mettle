@@ -716,7 +716,7 @@ internal fn optional_cell_argument<region r>(read context: Context<region r>, re
 }
 
 internal fn raw_witness_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId, callee: SyntaxNode,
-    arguments: SyntaxNode, reachable: bool, mark: usize): bool throws CheckError {
+    arguments: SyntaxNode, reachable: bool): bool throws CheckError {
     let parsed = read context.source.syntax
     let dereference = node(parsed, ungroup(parsed, child(parsed, callee, 0u32)))
     if !dereference.kind.is(NodeKind.Unary) || body.required_constant { return false }
@@ -772,18 +772,14 @@ internal fn raw_witness_call<region r>(read context: Context<region r>, mut body
         !function.result.is_scalar(Scalar.Unit) || function.parameters.is_empty() ||
         !function.parameters[0usize].is(context.types.store.place(Pointee.Product(pointee), PointerAccess.Mut)) { throw unsupported(member.span) }
     try require_call_safety(true, body.unsafe_context, operator)
-    try body.check_unloaned(place.path.root, place.path.fields.as_slice(), node(parsed, pointer).span, reachable, LoanMode.Shared)
     if function.parameters.len() - 1usize != (arguments.children.end - arguments.children.begin) as usize {
         throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
     }
-    try body.check_unloaned(place.path.root, place.path.fields.as_slice(), dereference.span, reachable, LoanMode.Shared)
     var completes = true
     for index in 1usize..function.parameters.len() {
         let operand = child(parsed, arguments, (index - 1usize) as u32)
         completes = (try call_argument(context, mut body, operand, reachable && completes, function.parameters[index])) && completes
     }
-    if reachable && completes { try body.exclusive_loans.check_activation(mark, callee.span) }
-    body.exclusive_loans.release_to(mark)
     let result = if completes { present(ValueType.Concrete(Scalar.Unit)) } else { none }
     body.record(id, Fact(result, present(Binding.RawWitnessCall(target, pointer, field_index)), none))
     true
