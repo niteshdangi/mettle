@@ -69,7 +69,7 @@ fn owns_value(read checked: List<CheckedModule>, read types: mettle_types.TypeSt
         let p = read checked[id.module_index].products[id.index]
         return !p.copyable && !(p.layout.is_none() && p.fields.len() == 1usize)
     }
-    let DataType.Store(id) = ty
+    let id = ty.id()
     !checked.is_empty() && types.contains(id) && types.needs_drop(id)
 }
 
@@ -1173,8 +1173,8 @@ fn lower_unwrap_outcome<region r>(mut builder: Builder<region r>, read checked: 
     let err_ty = builder.types.effect_value_type(outcome.err)
     let ok_owned = owns_value(checked, builder.types, ok_ty)
     let err_owned = owns_value(checked, builder.types, err_ty)
-    let ok_root = if ok_owned { builder.new_root(ok_ty).root } else { none }
-    let err_root = if err_owned { builder.new_root(err_ty).root } else { none }
+    let ok_root = if ok_owned { builder.new_root(ok_ty, none).root } else { none }
+    let err_root = if err_owned { builder.new_root(err_ty, none).root } else { none }
     let ok_block = builder.continuation(if ok_owned { none } else { present(ok_ty) }, at)
     let err_block = builder.continuation(if err_owned { none } else { present(err_ty) }, at)
     let succeeded = builder.edge(ok_block)
@@ -1527,7 +1527,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                     },
                     MutArgument.Temporary(id) => {
                         builder.work.push(Work.BorrowTemporary(at))
-                        builder.work.push(Work.Evaluate(id))
+                        builder.work.push(Work.EvaluateDirect(id))
                     }
                 }
             },
@@ -2222,7 +2222,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                 var depth = 0usize
                 while depth < 8usize {
                     if store.is_byte_tail_field(cur_ft) { found_bt = true; break }
-                    let FieldType.Store(cft) = cur_ft
+                    let cft = cur_ft.id()
                     if let present(inner) = store.product_of(DataType.Store(cft)) {
                         let ip = read checked[inner.module_index].products[inner.index]
                         if ip.fields.len() == 1usize { cur_ft = ip.fields[0usize].field_type; depth += 1usize }
@@ -2301,7 +2301,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                             } else if store.tracked_slice_of(field).is_present() { true }
                             else if store.mutable_bytes_of(field).is_present() || store.region_product_of(field).is_present() || store.exclusive_byte_descriptor_of(field).is_present() { false }
                             else {
-                                let DataType.Store(id) = field
+                                let id = field.id()
                                 !checked.is_empty() && store.contains(id) && mettle_types.store.layout.object_layout(store, id).is_present()
                             }
                             if !ok { all_valid = false; break }

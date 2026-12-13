@@ -7,7 +7,7 @@ import alloc.vec.List;
 import core.iter.Iterator;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
-import mettle_types.{ DataType, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, TypeIdentity };
+import mettle_types.{ DataType, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, TypeIdentity };
 import mettle_types.store.records.{ AggregateKind, CallableParameter, CallableType, ErasedType, ParameterMode, TypeBinding,
     TypeField, TypeId, VariantType };
 import mettle_types.store.regions.RegionId;
@@ -644,7 +644,7 @@ pub fn resolve_type(read sources: List<SourceModule>, read declarations: List<De
                     return try resolve_type(sources, declarations, mounts, libraries, mut registry, alias_id.module_index, alias_scope, target_node)
                 },
                 NominalType.Text => {
-                    return try library_product(sources, declarations, libraries, registry, b"core", b"text", b"Text", item.span)
+                    return registry.store.text_data(SliceBacking.Static).id()
                 },
                 NominalType.Interface(_) => {
                     throw CheckError(CheckPhase.Type, item.span, "an interface is not a type; write `any I` or `some I`")
@@ -770,9 +770,8 @@ pub fn pointee_type(read sources: List<SourceModule>, read declarations: List<De
                 present(optional_of(mut registry, view))
             },
             mettle_types.CopyPayload.Text => {
-                let present(text) = text_type(sources, declarations, libraries, registry) else { return none }
-                let view = registry.store.view_type(text, ParameterMode.Read)
-                present(optional_of(mut registry, view))
+                let text_id = registry.store.text_data(SliceBacking.Static).id()
+                present(optional_of(mut registry, text_id))
             },
             mettle_types.CopyPayload.Erased(shape) => {
                 let present(erased) = erased_shape_type(sources, declarations, mut registry, shape) else { return none }
@@ -780,7 +779,7 @@ pub fn pointee_type(read sources: List<SourceModule>, read declarations: List<De
                 present(optional_of(mut registry, view))
             },
             mettle_types.CopyPayload.Store(id) => present(optional_of(mut registry, id)),
-            mettle_types.CopyPayload.Callable(_) => none
+            mettle_types.CopyPayload.Callable(_) => present(TypeId.unknown())
         },
         Pointee.Store(id) => present(id)
     }
@@ -802,28 +801,19 @@ fn optional_of(mut registry: TypeRegistry, payload: TypeId): TypeId {
     registry.store.structural(AggregateKind.Optional, take components)
 }
 
-fn text_type(read sources: List<SourceModule>, read declarations: List<Declarations>, read libraries: Map<List<u8>, usize>,
-    read registry: TypeRegistry): TypeId? {
-    let present(root) = libraries.get(b"core".to_vec()) else { return none }
-    let present(found_module) = declared_module(sources, *root, b"text".to_vec()) else { return none }
-    let present(found) = declarations[found_module.index].type_names.get(b"Text".to_vec()) else { return none }
-    let NominalType.Product(origin) = *found else { return none }
-    registry.product_type(origin)
-}
-
 pub fn identity_type(read sources: List<SourceModule>, read declarations: List<Declarations>, read libraries: Map<List<u8>, usize>,
     mut registry: TypeRegistry, value: TypeIdentity): TypeId? {
     let tid = value.id()
-    if tid.is_unknown() { return none }
+    if tid.is_unknown() { return present(TypeId.unknown()) }
     if registry.store.is_text_data(DataType.Store(tid)) {
-        let present(text) = text_type(sources, declarations, libraries, registry) else { return none }
-        return present(registry.store.view_type(text, ParameterMode.Read))
+        return present(tid)
     }
     if registry.store.is_slice(tid) {
         return present(registry.store.view_type(tid, ParameterMode.Read))
     }
     if let present(shape) = registry.store.erased_of(DataType.Store(tid)) {
-        return erased_shape_type(sources, declarations, mut registry, shape)
+        if let present(ety) = erased_shape_type(sources, declarations, mut registry, shape) { return present(ety) }
+        return present(tid)
     }
     present(tid)
 }
@@ -892,7 +882,7 @@ pub fn link_tuples(read sources: List<SourceModule>, read declarations: List<Dec
                 var elements = List<TypeId>()
                 var complete = true
                 for field in fields.as_slice() {
-                    let FieldType.Store(ft_tid) = field.field_type
+                    let ft_tid = field.field_type.id()
                     let dt = mettle_types.DataType.Store(ft_tid)
                     let element: TypeId? = if let present(scalar) = dt.scalar() {
                         present(scalar_type(scalar))
@@ -993,7 +983,7 @@ pub fn register_tuple_product(read sources: List<SourceModule>, read declaration
     if registry.products.contains_key((id.module_index, id.index)) { return }
     var elements = List<TypeId>()
     for field in fields {
-        let FieldType.Store(ft_tid) = field.field_type
+        let ft_tid = field.field_type.id()
         let dt = mettle_types.DataType.Store(ft_tid)
         let element: TypeId? = if let present(scalar) = dt.scalar() {
             present(scalar_type(scalar))

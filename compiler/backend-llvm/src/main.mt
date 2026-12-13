@@ -819,7 +819,7 @@ fn is_byte_tail_product(read program: Program, id: ProductId): bool {
 
 fn is_llvm_ptr_type(read program: Program, value_type: DataType): bool {
     if let present((id, _)) = program.types.product_place(value_type) { !is_byte_tail_product(program, id) } else if let present(_) = program.types.pointer_of(value_type) { true } else if let present((_, _)) = program.types.place_of(value_type) { true } else {
-        let DataType.Store(id) = value_type
+        let id = value_type.id()
         let cur = unwrap_store_wrapper(program, id)
         program.types.is_function_pointer(cur) ||
             ((program.types.is_view(cur) || program.types.is_pointer(cur)) &&
@@ -1491,7 +1491,7 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                         else if let present((s, _)) = program.types.scalar_place(place_ty) { DataType.from_scalar(s) }
                         else if let present(e) = program.types.read_enumeration_place(place_ty) { program.types.enumeration_data(e) }
                         else {
-                            let DataType.Store(sid) = place_ty
+                            let sid = place_ty.id()
                             let cur = unwrap_store_wrapper(program, sid)
                             if let present((pointee, _)) = program.types.pointee_of(cur) { DataType.Store(pointee) }
                             else { DataType.Store(sid) }

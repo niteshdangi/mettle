@@ -8,6 +8,7 @@ import super.super.interface_solving.interfaces
 import super.super.interface_solving.interface_signatures.{ resolve_interface_contracts, resolve_superinterfaces }
 import super.super.interface_solving.interface_conformance.{ InterfaceDefault, check_associated_bounds, check_implementation_coherence, implement_abstract_scalar, implement_typed_interface, materialize_interface_default, register_generic_implementations, register_nominal_implementations }
 import super.super.interface_solving.interface_defaults.{ check_abstract_interface_defaults, check_safe_typed_contracts }
+import super.super.types.nominal_types.ensure_field_type
 import super.super.generics.generic_bodies.dependent_product_parts
 
 fn register_constructor(read bytes: [u8], read parsed: Parsed, has_parent: bool, owner: usize, product: ProductId,
@@ -943,7 +944,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                 }
                 if !foreign && annotation.kind.is(NodeKind.TypeArray) && (access == b"read" || access == b"mut") {
                     let array = try scalar_array_annotation(bytes, parsed, annotation)
-                    parameters.push(if access == b"read" { store.place(Pointee.Array(array), PointerAccess.Read) } else { store.place(Pointee.Array(array), PointerAccess.Mut) })
+                    parameters.push(if access == b"read" { store.ensure_place(Pointee.Array(array), PointerAccess.Read) } else { store.ensure_place(Pointee.Array(array), PointerAccess.Mut) })
                     continue
                 }
                 if let present(binder_id) = header.region_binder, access == b"read" || access == b"" {
@@ -1073,6 +1074,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                     }
                     continue
                 }
+                let _ = capture ensure_field_type(mut store, sources, declarations, module_mounts, libraries, module_index, none, annotation)
                 let resolved = match capture signature_type(store, sources, declarations, layouts, module_mounts, libraries,
                     module_index, annotation, !foreign, false,
                     !foreign && parameter.operation.is_none(), !foreign) {
@@ -1260,6 +1262,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                 else if let present(result) = named_borrow { result }
                 else if let present(result) = borrowed { result }
                 else {
+                    let _ = capture ensure_field_type(mut store, sources, declarations, module_mounts, libraries, module_index, none, annotation)
                     match capture signature_type(store, sources, declarations, layouts, module_mounts, libraries, module_index,
                         annotation, !foreign, true, false, !foreign) {
                         success(ty) => ty,
@@ -1315,12 +1318,32 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                     take poll_variants, EnumRepresentation.Native, !output_owned, ModuleVisibility.Public,
                     take poll_indices, true, present(ObjectLayout(16u64, 8u64)), true,
                     Map<List<u8>, usize>(), none, List<ProductParameter>(), none))
+                let poll_tid = store.declare_product(b"Poll".to_vec(), !output_owned, mettle_types.store.records.AggregateKind.Enumeration)
+                let poll_fields = alloc.vec.from_array([mettle_types.store.records.TypeField.named(b"0", output_ty.id())])
+                let poll_store_variants = alloc.vec.from_array([
+                    mettle_types.store.records.VariantType.named(b"Ready", [0u32]),
+                    mettle_types.store.records.VariantType.named(b"Pending", List<u32>().as_slice())
+                ])
+                store.define_enumeration(poll_tid, take poll_store_variants, take poll_fields)
+                store.register_native_enumeration(poll_enum, poll_tid)
                 let coro_product = ProductId(module_index, base_product_count + new_products.len())
                 let coro_fields = alloc.vec.from_array([ProductField(b"state".to_vec(), FieldType.Store(DataType.from_scalar(Scalar.I32).id()), 0u64, false, header.declaration)])
                 new_products.push(ProductHeader(header.declaration, b"Coroutine".to_vec(),
                     node(parsed, header.declaration), Map<List<u8>, usize>(), List<ProductParameter>(),
                     none, none, false, false, ModuleVisibility.Private, none, none, 0u8))
                 layouts[module_index].push(ProductState(take coro_fields, present(ObjectLayout(8u64, 8u64)), true, false, true, none))
+                let coro_tid = store.declare_product(b"Coroutine".to_vec(), false)
+                let coro_type_fields = alloc.vec.from_array([mettle_types.store.records.TypeField.named(b"state", mettle_types.store.records.TypeId.i32())])
+                store.define_product(coro_tid, take coro_type_fields)
+                store.register_native_product(coro_product, coro_tid)
+                let _ = store.ensure_place(Pointee.Product(coro_product), PointerAccess.Read)
+                let _ = store.ensure_place(Pointee.Product(coro_product), PointerAccess.Mut)
+                let _ = store.pointer_type(coro_tid, mettle_types.store.records.ParameterMode.Read)
+                let _ = store.pointer_type(coro_tid, mettle_types.store.records.ParameterMode.Mut)
+                let _ = store.ensure_place(Pointee.Enumeration(poll_enum), PointerAccess.Read)
+                let _ = store.ensure_place(Pointee.Enumeration(poll_enum), PointerAccess.Mut)
+                let _ = store.optional_data(mettle_types.CopyPayload.Enumeration(poll_enum))
+                let _ = store.optional_data(mettle_types.CopyPayload.Product(coro_product))
                 let ctor_index = functions.len()
                 let poll_index = ctor_index + 1usize
                 var body_params = with_capacity<DataType>(parameters.len())
@@ -1331,7 +1354,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                 let owner_index = parameter_owners[parameter_owners.len() - 1usize]
                 parameter_owners.push(owner_index)
                 functions.push(Function(header.declaration, header.body, store.enumeration_data(poll_enum),
-                    alloc.vec.from_array([store.place(Pointee.Product(coro_product), PointerAccess.Mut)]), false, 0usize, InlineHint.Default,
+                    alloc.vec.from_array([store.ensure_place(Pointee.Product(coro_product), PointerAccess.Mut)]), false, 0usize, InlineHint.Default,
                     header.unsafe_call, false, none, none, none, none, List<usize>()))
                 let poll_id = FunctionId(module_index, poll_index)
                 let coro_key = coro_product.index
@@ -1397,7 +1420,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                         }
                     }
                 } else if let present(contracts) = table.typed_methods(implementation.definition.index) {
-                    match take capture implement_typed_interface(store, sources, declarations, layouts, mounts, libraries, module_index,
+                    match take capture implement_typed_interface(mut store, sources, declarations, layouts, mounts, libraries, module_index,
                         implementation, contracts, mut functions, mut parameters, mut interface_defaults) {
                         success(m) => present(take m),
                         failure(error) => {

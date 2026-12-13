@@ -661,7 +661,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
                 let present(sc) = data_scalar(prod.fields[0usize]) else { throw EmitError.InvalidIr(span) }
                 sc
             } else {
-                let DataType.Store(tid) = res_ty
+                let tid = res_ty.id()
                 if !program.types.contains(tid) || !program.types.is_product(tid) || program.types.product(tid).fields.is_empty() {
                     throw EmitError.InvalidIr(span)
                 }

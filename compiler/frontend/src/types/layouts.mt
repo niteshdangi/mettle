@@ -52,7 +52,7 @@ fn product_fields(mut store: TypeStore, read sources: List<SourceModule>, read d
         }
         try ensure_field_type(mut store, sources, declarations, mounts, libraries, owner.module_index, present(owner), annotation)
         let field_type = try product_field_type(store, sources, declarations, mounts, libraries, owner.module_index, present(owner), annotation)
-        let FieldType.Store(ft_tid) = field_type
+        let ft_tid = field_type.id()
         if store.optional_payload_of(DataType.Store(ft_tid)).is_present() || store.callable_of(DataType.Store(ft_tid)).is_present() {
             let header = read declarations[owner.module_index].products[owner.index]
             if header.c_layout { throw unsupported(annotation.span) }
@@ -181,7 +181,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 } else if field.scalar().is_none() && store.byte_slice_pointer_of(field).is_none() &&
                     store.callable_of(field).is_none() && store.optional_payload_of(field).is_none() &&
                     store.array_of(field).is_none() && store.outcome_of(field).is_none() {
-                    let DataType.Store(fid) = field
+                    let fid = field.id()
                     if item.copyable && !store.is_copy(fid) {
                         throw CheckError(CheckPhase.Type, span, "Copy enum payload is not Copy")
                     }
@@ -238,7 +238,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
             }
             try ensure_field_type(mut store, sources, declarations, package_mounts, libraries, id.module_index, none, annotation)
             let ty = try product_field_type(store, sources, declarations, package_mounts, libraries, id.module_index, none, annotation, !item.copyable)
-            let FieldType.Store(tid) = ty
+            let tid = ty.id()
             let dt = DataType.Store(tid)
             let field_type = if let present(scalar) = dt.scalar() {
                 if scalar.is(Scalar.Never) { throw unsupported(annotation.span) }
@@ -391,7 +391,7 @@ fn prune_product_storage(read store: mettle_types.TypeStore, mut states: List<Li
                 } else if let present((target, _, PointerAccess.Mut)) = store.field_region_product_of(field.field_type) {
                     add_storage_dependency(store, mut users, StorageGate.Thin(target), both, states, declarations)
                 } else {
-                    let FieldType.Store(ft_tid) = field.field_type
+                    let ft_tid = field.field_type.id()
                     let dt = DataType.Store(ft_tid)
                     if let present(mettle_types.CopyPayload.Product(target)) = store.optional_payload_of(dt) {
                         add_storage_dependency(store, mut users, StorageGate.Value(target), both, states, declarations)
@@ -503,7 +503,7 @@ internal fn layout_products(read sources: List<SourceModule>, mut declarations: 
             if regional {
                 for field in fields.as_slice() {
                     let ft = field.field_type
-                    let FieldType.Store(ft_tid) = ft
+                    let ft_tid = ft.id()
                     let dt = DataType.Store(ft_tid)
                     if (if let present((_, 0usize, PointerAccess.Mut)) = store.field_region_product_of(ft) { true } else { false }) ||
                         (if let present((_, 0usize)) = store.field_erased_mut_write_of(ft) { true } else { false }) {
@@ -640,7 +640,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                         try ensure_field_type(mut store, sources, declarations, package_mounts, libraries, id.module_index, none, annotation)
                         let ft = try product_field_type(store, sources, declarations, package_mounts, libraries,
                             id.module_index, none, annotation, !item.copyable)
-                        let FieldType.Store(ft_tid) = ft
+                        let ft_tid = ft.id()
                         let dt = DataType.Store(ft_tid)
                         if let present(target) = store.product_of(dt) {
                             work.push(LayoutWork.StartProduct(target, annotation.span))
@@ -731,7 +731,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                     continue
                 }
                 let field_type = states[id.module_index][id.index].fields[next].field_type
-                let FieldType.Store(ft_tid) = field_type
+                let ft_tid = field_type.id()
                 let ft_dt = DataType.Store(ft_tid)
                 let declaration = states[id.module_index][id.index].fields[next].declaration
                 let parsed = read source_file(sources, id.module_index).syntax
@@ -912,4 +912,5 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
             }
         }
     }
+    store.intern_native_views()
 }

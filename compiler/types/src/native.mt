@@ -68,6 +68,7 @@ pub type NativeNominals {
     pub field_erased_mut_write_of: Map<u32, (ProductId, usize)>
     pub field_erased_pointers: Map<(u8, usize), TypeId>
     pub field_erased_pointer_of: Map<u32, (PointerAccess, usize)>
+    pub views_synced: usize
 }
 
 extend NativeNominals {
@@ -88,7 +89,7 @@ extend NativeNominals {
             TypeId.unknown(), TypeId.unknown(),
             Map<(usize, usize, usize, u8), TypeId>(), Map<u32, (ProductId, usize, PointerAccess)>(),
             Map<(usize, usize, usize), TypeId>(), Map<u32, (ProductId, usize)>(),
-            Map<(u8, usize), TypeId>(), Map<u32, (PointerAccess, usize)>())
+            Map<(u8, usize), TypeId>(), Map<u32, (PointerAccess, usize)>(), 0usize)
     }
 }
 
@@ -375,45 +376,48 @@ extend TypeStore {
             { let k = rkey; let v = txt; let _ = self.native.text_types.insert(k, v) }
             { let k = txt.index; let v = SliceBacking.Anonymous; let _ = self.native.text_backing_of.insert(k, v) }
         }
-        let _ = self.text_data(SliceBacking.Static)
-        let _ = self.mutable_bytes(SliceBacking.Static)
-        let _ = self.mutable_bytes(SliceBacking.Anonymous)
-        let _ = self.tracked_slice(SliceElement.Byte, SliceBacking.Static)
-        let _ = self.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous)
-        let _ = self.tracked_slice(SliceElement.Text, SliceBacking.Static)
-        let _ = self.tracked_slice(SliceElement.Text, SliceBacking.Anonymous)
-        for p_idx in 0usize..16usize {
-            let pb = SliceBacking.Parameter(p_idx)
-            let _ = self.text_data(pb)
-            let _ = self.mutable_bytes(pb)
-            let _ = self.tracked_slice(SliceElement.Byte, pb)
-            let _ = self.tracked_slice(SliceElement.Text, pb)
-        }
-        for n in [1usize, 2usize, 4usize, 8usize, 16usize] {
-            let _ = self.array_data(ScalarArray(Scalar.U8, n))
-        }
         var payloads = List<TypeId>()
-        for index in 1u32..19u32 {
-            payloads.push(TypeId(index))
-            if let present(sc) = id_scalar(TypeId(index)), sc.has_scalar_storage() || sc.is(Scalar.Unit) {
-                var ocomps = List<TypeId>()
-                ocomps.push(TypeId(index))
-                let _ = self.structural(AggregateKind.Optional, take ocomps)
-                let _ = self.tracked_slice(SliceElement.Scalar(sc), SliceBacking.Static)
-                let _ = self.tracked_slice(SliceElement.Scalar(sc), SliceBacking.Anonymous)
-                for p_idx in 0usize..16usize {
-                    let _ = self.tracked_slice(SliceElement.Scalar(sc), SliceBacking.Parameter(p_idx))
+        let first_pass = self.native.views_synced == 0usize
+        if first_pass {
+            let _ = self.text_data(SliceBacking.Static)
+            let _ = self.mutable_bytes(SliceBacking.Static)
+            let _ = self.mutable_bytes(SliceBacking.Anonymous)
+            let _ = self.tracked_slice(SliceElement.Byte, SliceBacking.Static)
+            let _ = self.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous)
+            let _ = self.tracked_slice(SliceElement.Text, SliceBacking.Static)
+            let _ = self.tracked_slice(SliceElement.Text, SliceBacking.Anonymous)
+            for p_idx in 0usize..16usize {
+                let pb = SliceBacking.Parameter(p_idx)
+                let _ = self.text_data(pb)
+                let _ = self.mutable_bytes(pb)
+                let _ = self.tracked_slice(SliceElement.Byte, pb)
+                let _ = self.tracked_slice(SliceElement.Text, pb)
+            }
+            for n in [1usize, 2usize, 4usize, 8usize, 16usize] {
+                let _ = self.array_data(ScalarArray(Scalar.U8, n))
+            }
+            for index in 1u32..19u32 {
+                payloads.push(TypeId(index))
+                if let present(sc) = id_scalar(TypeId(index)), sc.has_scalar_storage() || sc.is(Scalar.Unit) {
+                    var ocomps = List<TypeId>()
+                    ocomps.push(TypeId(index))
+                    let _ = self.structural(AggregateKind.Optional, take ocomps)
+                    let _ = self.tracked_slice(SliceElement.Scalar(sc), SliceBacking.Static)
+                    let _ = self.tracked_slice(SliceElement.Scalar(sc), SliceBacking.Anonymous)
+                    for p_idx in 0usize..16usize {
+                        let _ = self.tracked_slice(SliceElement.Scalar(sc), SliceBacking.Parameter(p_idx))
+                    }
                 }
             }
+            let _ = self.field_byte_tail()
+            let _ = self.field_mutable_region_bytes()
         }
-        let _ = self.field_byte_tail()
-        let _ = self.field_mutable_region_bytes()
         for e_idx in 0usize..self.native.erasures.len() {
             let _ = self.field_erased_pointer(PointerAccess.Read, e_idx)
             let _ = self.field_erased_pointer(PointerAccess.Mut, e_idx)
         }
         let stored = self.entries.len()
-        for index in 0usize..stored {
+        for index in self.native.views_synced..stored {
             let ty = self.type_at(index)
             if self.native_product(ty).is_present() || self.native_enumeration(ty).is_present() || self.is_array(ty) ||
                 self.is_optional(ty) || self.is_product(ty) || self.is_pointer(ty) || self.is_slice(ty) || self.is_erased(ty) {
@@ -485,6 +489,10 @@ extend TypeStore {
                     var comps = List<TypeId>()
                     { let copied0 = ty; comps.push(copied0) }
                     let opt = self.structural(AggregateKind.Optional, take comps)
+                    let prview = self.view_type(ty, ParameterMode.Read)
+                    var prcomps = List<TypeId>()
+                    { let copied0 = prview; prcomps.push(copied0) }
+                    let _ = self.structural(AggregateKind.Optional, take prcomps)
                     let rview = self.view_type(opt, ParameterMode.Read)
                     let mview = self.view_type(opt, ParameterMode.Mut)
                     let rkey = rview.index
@@ -506,22 +514,50 @@ extend TypeStore {
                 let _ = self.field_erased_mut_write(id, 1usize)
             }
         }
+        for index in stored..self.entries.len() {
+            let ty = self.type_at(index)
+            if self.is_optional(ty) || self.is_slice(ty) || self.is_product(ty) || self.is_array(ty) {
+                { let copied0 = ty; payloads.push(copied0) }
+            }
+        }
         for payload in payloads.as_slice() {
             let _ = self.view_type(payload, ParameterMode.Read)
             let _ = self.view_type(payload, ParameterMode.Mut)
-            let _ = self.pointer_type(payload, ParameterMode.Read)
-            let _ = self.pointer_type(payload, ParameterMode.Mut)
-        }
-        self.sync_lookup()
-        for index in 1u32..19u32 {
-            if let present(sc) = id_scalar(TypeId(index)), sc.has_scalar_storage() {
-                let p = EffectPayload.Value(CopyPayload.Scalar(sc))
-                let _ = self.outcome_data(OutcomeType(p, p))
-                let pt = self.effect_thin_pointer(ThinPointer(PointerAccess.Mut, Pointee.Scalar(sc)))
-                let _ = self.outcome_data(OutcomeType(pt, pt))
+            let rp = self.pointer_type(payload, ParameterMode.Read)
+            let mp = self.pointer_type(payload, ParameterMode.Mut)
+            if payload.index < 19u32 {
+                let _ = self.pointer_type(rp, ParameterMode.Read)
+                let _ = self.pointer_type(rp, ParameterMode.Mut)
+                let _ = self.pointer_type(mp, ParameterMode.Read)
+                let _ = self.pointer_type(mp, ParameterMode.Mut)
             }
         }
         self.sync_lookup()
+        if first_pass {
+            for index in 1u32..19u32 {
+                if let present(sc) = id_scalar(TypeId(index)), sc.has_scalar_storage() {
+                    let p = EffectPayload.Value(CopyPayload.Scalar(sc))
+                    let _ = self.outcome_data(OutcomeType(p, p))
+                    let pt = self.effect_thin_pointer(ThinPointer(PointerAccess.Mut, Pointee.Scalar(sc)))
+                    let _ = self.outcome_data(OutcomeType(pt, pt))
+                }
+            }
+            self.sync_lookup()
+        }
+        self.native.views_synced = self.entries.len()
+    }
+
+    pub mut fn ensure_place(pointee: Pointee, access: PointerAccess): DataType {
+        if let present(found) = self.find_place(pointee, access) { return DataType.Store(found) }
+        let payload = match pointee {
+            Pointee.Array(array) => self.array_data(array).id(),
+            Pointee.Optional(cp) => self.optional_data(cp).id(),
+            Pointee.Product(id) => self.product_data(id).id(),
+            Pointee.Enumeration(id) => self.enumeration_data(id).id(),
+            Pointee.Scalar(s) => scalar_id(s),
+            Pointee.Store(tid) => tid
+        }
+        DataType.Store(self.view_type(payload, access_mode(access)))
     }
 
     // `read T` / `mut T` as a DataType. Every place the frontend can name was interned by
@@ -741,7 +777,16 @@ extend TypeStore {
 
     pub mut fn array_data(array: ScalarArray): DataType {
         let count = self.constant(TypeId.usize(), array.count as i64)
-        DataType.Store(self.array_type(scalar_id(array.element), count))
+        let tid = self.array_type(scalar_id(array.element), count)
+        let _ = self.view_type(tid, ParameterMode.Read)
+        let _ = self.view_type(tid, ParameterMode.Mut)
+        let _ = self.pointer_type(tid, ParameterMode.Read)
+        let _ = self.pointer_type(tid, ParameterMode.Mut)
+        let _ = self.slice_type(tid)
+        var opt_comps = List<TypeId>()
+        { let copied0 = tid; opt_comps.push(copied0) }
+        let _ = self.structural(AggregateKind.Optional, take opt_comps)
+        DataType.Store(tid)
     }
 
     pub fn find_array_data(array: ScalarArray): DataType? {
@@ -1190,11 +1235,10 @@ extend TypeStore {
             return present(EffectPayload.BorrowedBytes)
         }
         if let present(access) = self.byte_slice_pointer_of(value) { return present(EffectPayload.ByteSlicePointer(access)) }
+        if self.is_thin_pointer(value) { return present(EffectPayload.Value(CopyPayload.Store(value.id()))) }
         if let present(payload) = self.optional_payload_of(value) { return present(payload.as_effect(true)) }
-        if self.is_place(value) {
-            return if let present(payload) = self.copy_payload(value) { present(payload.as_effect()) } else { none }
-        }
-        value.effect_payload()
+        if let present(payload) = self.copy_payload(value) { return present(payload.as_effect()) }
+        none
     }
 
     pub fn is_effect_success(value: DataType): bool {

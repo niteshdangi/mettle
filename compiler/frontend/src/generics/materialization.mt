@@ -4,14 +4,14 @@ import alloc.vec_deque.Deque;
 import core.iter.Iterator;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode };
-import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeId };
+import mettle_types.{ DataType, EnumId, InlineHint, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeId };
 import mettle_types.TypeIdentity;
 import mettle_types.TypeStore;
 import super.super.interface_solving.interface_conformance.register_generic_implementations_for;
 import super.super.types.type_resolution.{ TypeBindings, TypeWork, copy_payload_from_pointee, intern_tuple, resolve_concrete_type, tuple_component_to_type_id };
 import super.super.types.layouts.{ LayoutWork, finish_product_layouts, product_application_fields };
 import super.super.interface_solving.interfaces;
-import super.super.{ ActiveItem, BinaryProductDemand, CheckError, CheckPhase, Declarations, DefinitionWork, Enumeration, Function,
+import super.super.{ ActiveItem, BinaryProductDemand, CheckError, CheckPhase, Declarations, DefaultArguments, DefinitionWork, Enumeration, Function,
     FunctionDeclaration, FunctionId, GenericArgument, InherentOwner, ModuleVisibility, NominalType, ProductApplications, ProductHeader,
     ProductState, SourceModule, ValueType, child, has_byte_tail, name, node, primitive_scalar, source_file,
     unsupported };
@@ -20,7 +20,7 @@ import super.super.types.type_registry.{ TypeRegistry, pointer_identity, registe
 import super.applications.{ binary_product_key, collect_application_roots, collect_implementation_roots, intern_enum_application,
     intern_product_application, ref_cell_header, resolve_application_fields,
     resolve_enum_application_variants };
-import super.super.declaration.declaration_syntax.{ constructor_header, parameter_annotation, signature_header, thin_pointer_access };
+import super.super.declaration.declaration_syntax.{ constructor_header, parameter_annotation, parameter_default, signature_header, thin_pointer_access };
 import super.super.declaration.declaration_signatures.register_product_destructor;
 import super.generic_bodies.generic_type_argument;
 import super.super.resolution.name_lookup.{ declared_module, implicit_module, imported_module, parent_scope };
@@ -479,9 +479,19 @@ fn flush_new_applications(read sources: List<SourceModule>, mut declarations: Li
             let span = node(parsed, h.declaration).span
             if let present(app) = h.application.as_view(), !app.arguments.is_empty() {
                 let origin_params = read declarations[app.origin.module_index].products[app.origin.index].parameters
+                let origin_src = source_file(sources, app.origin.module_index)
                 var trailing_defaults = true
                 for pi in 1usize..origin_params.len() {
-                    if origin_params[pi].default_type.is_none() { trailing_defaults = false; break }
+                    let present(def_node) = origin_params[pi].default_type else { trailing_defaults = false; break }
+                    if pi < app.arguments.len() {
+                        let def_bytes = read origin_src.bytes[def_node.span.begin as usize..def_node.span.end as usize]
+                        let actual_name = registry.store.name(app.arguments[pi].id())
+                        let actual_bytes = actual_name.as_slice()
+                        if !def_bytes.is_empty() && !actual_bytes.is_empty() && actual_bytes != def_bytes {
+                            trailing_defaults = false
+                            break
+                        }
+                    }
                 }
                 if app.arguments.len() == 1usize || trailing_defaults {
                     let unary_id = id
@@ -518,6 +528,7 @@ fn flush_new_applications(read sources: List<SourceModule>, mut declarations: Li
         }
         try finish_product_layouts(sources, mut declarations, mounts, libraries, mut registry.store, mut layouts, mut enum_entered, mut work)
     }
+    registry.store.intern_native_views()
     for product in destructors.as_slice() {
         register_product_destructor(registry.store, source_file(sources, product.module_index).syntax, mut declarations, layouts, product)
     }
@@ -773,7 +784,7 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
             }
             registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8)))
         } else {
-            let DataType.Store(tid) = res
+            let tid = res.id()
             DataType.Store(registry.store.thin_pointer_type(mettle_types.ThinPointer(acc, Pointee.Store(tid))))
         }
     }
@@ -1084,15 +1095,45 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
         extension.id.index != declarations[template.module_index].products[template.index].declaration.index {
         stored_header.visibility = ModuleVisibility.Public
     }
+    var required = stored_header.parameters.len()
+    for pi in 0usize..stored_header.parameters.len() {
+        if parameter_default(parsed, node(parsed, stored_header.parameters[pi])).is_present() {
+            required = pi
+            break
+        }
+    }
+    let recv_offset = params.len() - stored_header.parameters.len()
+    var default_helpers = List<Function>()
+    for pi in required..stored_header.parameters.len() {
+        if let present(default_node) = parameter_default(parsed, node(parsed, stored_header.parameters[pi])) {
+            let data_type = params[pi + recv_offset]
+            let helper_res = if data_type.scalar().is_present() || registry.store.optional_payload_of(data_type).is_present() { data_type }
+                else if let present(SliceBacking.Anonymous) = registry.store.text_backing_of(data_type) { registry.store.text_data(SliceBacking.Static) }
+                else if let present(SliceBacking.Static) = registry.store.text_backing_of(data_type) { data_type }
+                else { data_type }
+            default_helpers.push(Function(default_node, default_node, helper_res, List<DataType>(), false, 0usize,
+                InlineHint.Default, false, false, none, none, none, none, List<usize>()))
+        }
+    }
+    let defaults = if default_helpers.is_empty() { none }
+        else { present(DefaultArguments(required + recv_offset, fn_idx + 1usize)) }
     declarations[ext_owner].function_headers.push(take stored_header)
     declarations[ext_owner].definition_ids.push(present(fn_idx))
     declarations[ext_owner].parameters.push(take locals)
-    declarations[ext_owner].parameter_owners.push(param_owner)
+    let first_param_owner = param_owner
+    declarations[ext_owner].parameter_owners.push(first_param_owner)
     declarations[ext_owner].functions.push(Function(h_decl, h_body, res_ty, take params,
-        h_exp, 0usize, h_hint, h_unsafe, h_track, none, err_ty, none, none, take format_params))
+        h_exp, 0usize, h_hint, h_unsafe, h_track, none, err_ty, defaults, none, take format_params))
     let sub_key = declarations[ext_owner].functions.len() - 1usize
     let _ = declarations[ext_owner].member_substitutions.insert(sub_key, take substitutions)
     pending.push_back(DefinitionWork(FunctionId(ext_owner, fn_idx), List<GenericArgument>()))
+    for helper in take default_helpers {
+        let helper_index = declarations[ext_owner].functions.len()
+        let helper_param_owner = param_owner
+        declarations[ext_owner].parameter_owners.push(helper_param_owner)
+        declarations[ext_owner].functions.push(take helper)
+        pending.push_back(DefinitionWork(FunctionId(ext_owner, helper_index), List<GenericArgument>()))
+    }
 }
 
 internal fn materialize_unary_default(read sources: List<SourceModule>, mut declarations: List<Declarations>,

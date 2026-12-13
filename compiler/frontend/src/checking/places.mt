@@ -227,7 +227,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
             present(ValueType.RegionProduct(owner, _)) => {
                 let member = try product_field_index(context, owner, projection)
                 let field = context.layouts[owner.module_index][owner.index].fields[member].field_type
-                let FieldType.Store(ftid) = field
+                let ftid = field.id()
                 let store = read context.types.store
                 if let present((_, SliceBacking.Parameter(_))) = store.field_slice_of(field) { return none }
                 if let present(SliceBacking.Parameter(_)) = store.text_backing_of(DataType.Store(ftid)) { return none }

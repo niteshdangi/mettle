@@ -224,7 +224,7 @@ extend SliceElement {
         if let present(scalar) = ty.scalar() {
             return if scalar.is(Scalar.U8) { present(SliceElement.Byte) } else { present(SliceElement.Scalar(scalar)) }
         }
-        let DataType.Store(id) = ty
+        let id = ty.id()
         present(SliceElement.Store(id))
     }
 
@@ -419,21 +419,17 @@ extend OutcomeType {
 
 extend DataType {
     pub fn id(): TypeId {
-        let DataType.Store(id) = self
-        id
+        match self { DataType.Store(id) => id }
     }
 
     pub fn is(other: DataType): bool {
-        let DataType.Store(left) = self
-        let DataType.Store(right) = other
-        left.same(right)
+        self.id().same(other.id())
     }
 
     pub static fn from_scalar(scalar: Scalar): DataType { DataType.Store(scalar_id(scalar)) }
 
     pub fn scalar(): Scalar? {
-        let DataType.Store(ty) = self
-        id_scalar(ty)
+        id_scalar(self.id())
     }
 
     pub fn is_effect_payload(): bool {
@@ -452,8 +448,7 @@ extend DataType {
         if let present(scalar) = self.scalar() {
             return if scalar.is(Scalar.Never) { none } else { present(CopyPayload.Scalar(scalar)) }
         }
-        let DataType.Store(id) = self
-        present(CopyPayload.Store(id))
+        present(CopyPayload.Store(self.id()))
     }
 
     pub fn is_scalar(expected: Scalar): bool {
@@ -543,8 +538,7 @@ extend TypeIdentity {
     pub static fn unknown(): TypeIdentity { TypeIdentity.Store(TypeId.unknown()) }
 
     pub fn id(): TypeId {
-        let TypeIdentity.Store(id) = self
-        id
+        match self { TypeIdentity.Store(id) => id }
     }
 
     pub fn is_unknown(): bool { self.id().is_unknown() }
@@ -552,14 +546,19 @@ extend TypeIdentity {
     pub fn same(other: TypeIdentity): bool { self.id().same(other.id()) }
 
     pub fn key(): (usize, usize, usize) {
-        let TypeIdentity.Store(id) = self
-        (18usize, id.index as usize, 0usize)
+        (18usize, self.id().index as usize, 0usize)
     }
 }
 
 pub copy enum FieldType {
     // Field represented directly by its TypeStore TypeId.
     Store(TypeId)
+}
+
+extend FieldType {
+    pub fn id(): TypeId {
+        match self { FieldType.Store(id) => id }
+    }
 }
 
 pub copy type ObjectLayout {

@@ -623,7 +623,7 @@ internal fn static_argument<region r>(read context: Context<region r>, value: Ge
                 if !header.regions.is_empty() { return false }
                 let store = read context.types.store
                 for field in context.layouts[id.module_index][id.index].fields.as_slice() {
-                    let FieldType.Store(ftid) = field.field_type
+                    let ftid = field.field_type.id()
                     let dt = DataType.Store(ftid)
                     if let present((_, SliceBacking.Parameter(_))) = store.field_slice_of(field.field_type) { return false }
                     if let present(SliceBacking.Parameter(_)) = store.text_backing_of(dt) { return false }
@@ -969,7 +969,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
         if let GenericType.DirectCallback(slot, bound) = parameter {
             let target = try direct_callback_argument(context, mut body, argument, declaration.module_index, bound)
             let result = context.declarations[target.module_index].functions[target.index].result
-            let DataType.Store(res_tid) = result
+            let res_tid = result.id()
             if context.types.store.is_ordering(result) || context.types.store.read_atomic_of(result).is_present() || context.types.store.byte_slice_pointer_of(result).is_present() ||
                 context.types.store.tracked_slice_of(result).is_present() &&
                 !(if let present((SliceElement.Byte, SliceBacking.Anonymous | SliceBacking.Static)) = context.types.store.tracked_slice_of(result) { true } else { false }) ||
@@ -1596,13 +1596,19 @@ internal fn specialize_read_call<region r>(read context: Context<region r>, mut 
                     let product = if let ValueType.Product(product) = value { present(product) }
                         else if let ValueType.ReadProduct(product) = value { present(product) }
                         else if let ValueType.ReadByteProduct(product) = value { present(product) }
+                        else if let ValueType.Store(tid) = value {
+                            let dt = DataType.Store(tid)
+                            if let present(p) = context.types.store.read_byte_product_of(dt) { present(p) }
+                            else if let present((p, _)) = context.types.store.product_place(dt) { present(p) }
+                            else { context.types.store.product_of(dt) }
+                        }
                         else { none }
                     if let present(product) = product {
                         let _ = try context.declarations[bound.module_index].interfaces.read_instance(bound.index, product, span)
                         read_types.push(if param_mut { context.types.store.place(Pointee.Product(product), PointerAccess.Mut) } else { read_product_type(context.types.store, product, context.layouts[product.module_index][product.index]) })
-                    } else if value.is_text() {
+                    } else if value.is_text() || (if let ValueType.Store(tid) = value { context.types.store.is_text_data(DataType.Store(tid)) } else { false }) {
                         read_types.push(context.types.store.find_text_data(SliceBacking.Anonymous).or_panic())
-                    } else if value.is_bytes() {
+                    } else if value.is_bytes() || (if let ValueType.Store(tid) = value { context.types.store.is_byte_view_data(DataType.Store(tid)) } else { false }) {
                         read_types.push(context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic())
                     } else { throw unsupported(span) }
                 } else {
@@ -1612,14 +1618,20 @@ internal fn specialize_read_call<region r>(read context: Context<region r>, mut 
                         ValueType.Product(p) => present(p),
                         ValueType.ReadProduct(p) => present(p),
                         ValueType.ReadByteProduct(p) => present(p),
+                        ValueType.Store(tid) => {
+                            let dt = DataType.Store(tid)
+                            if let present(p) = context.types.store.read_byte_product_of(dt) { present(p) }
+                            else if let present((p, _)) = context.types.store.product_place(dt) { present(p) }
+                            else { context.types.store.product_of(dt) }
+                        },
                         _ => none
                     }
                     if let present(product) = prod_opt {
                         let _ = try context.declarations[bound.module_index].interfaces.read_instance(bound.index, product, span)
                         read_types.push(if param_mut { context.types.store.place(Pointee.Product(product), PointerAccess.Mut) } else { read_product_type(context.types.store, product, context.layouts[product.module_index][product.index]) })
-                    } else if value.is_text() {
+                    } else if value.is_text() || (if let ValueType.Store(tid) = value { context.types.store.is_text_data(DataType.Store(tid)) } else { false }) {
                         read_types.push(context.types.store.find_text_data(SliceBacking.Anonymous).or_panic())
-                    } else if value.is_bytes() {
+                    } else if value.is_bytes() || (if let ValueType.Store(tid) = value { context.types.store.is_byte_view_data(DataType.Store(tid)) } else { false }) {
                         read_types.push(context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic())
                     } else { throw unsupported(span) }
                 }

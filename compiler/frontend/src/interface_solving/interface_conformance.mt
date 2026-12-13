@@ -5,6 +5,7 @@ import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, TypeIdentity }
 import mettle_types.TypeStore
 import super.super.types.type_registry.TypeRegistry
+import super.super.types.nominal_types.ensure_field_type
 import super.super.{ ActiveItem, AssociatedEquality, AssociatedRequirement, CheckError, CheckPhase, Declarations, Enumeration, Function, FunctionId, NominalType, ProductState, SourceModule, annotation_nominal, atomic_scalar_field, child, declared_module, function_attributes, generic_type_argument, has_byte_tail, inside_module, name, node, nominal_bound, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, signature_type, source_file, unsupported }
 import super.interfaces
 import super.super.{ ProductApplications, sourced_borrow }
@@ -70,7 +71,7 @@ internal fn require_interface_proof(read store: mettle_types.TypeStore, read sou
             throw unsupported(span)
         }
         for field in state.fields.as_slice() {
-            let FieldType.Store(ftid) = field.field_type
+            let ftid = field.field_type.id()
             let dt = DataType.Store(ftid)
             if dt.scalar().is_present() {
             } else if let present(child) = store.product_of(dt) {
@@ -581,7 +582,7 @@ internal fn implement_abstract_scalar(read store: mettle_types.TypeStore, read s
     methods
 }
 
-internal fn implement_typed_interface(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
+internal fn implement_typed_interface(mut store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     owner: usize, read implementation: interfaces.Implementation, read contracts: Map<List<u8>, NodeId>,
     mut functions: List<Function>, mut scopes: List<Map<List<u8>, usize>>, mut defaults: List<InterfaceDefault>
@@ -656,6 +657,10 @@ internal fn implement_typed_interface(read store: mettle_types.TypeStore, read s
             (alloc.vec.from_array([store.product_data(receiver_product)]), result, none, none)
         } else {
             let inst = present((implementation.definition, implementation.index))
+            let _ = capture ensure_field_type(mut store, sources, declarations, mounts[sources[expected_owner].package_index],
+                libraries, expected_owner, none, node(expected_source.syntax, expected.result))
+            let _ = capture ensure_field_type(mut store, sources, declarations, mounts[sources[owner].package_index],
+                libraries, owner, none, node(source.syntax, shape.result))
             let (expected_args, expected_result, expected_error, expected_source) = try typed_interface_signature(store, 
                 sources, declarations, layouts, mounts, libraries, expected_owner, present(implementation.target), expected, inst)
             let (arguments, result, error, result_source) = try typed_interface_signature(store, 
@@ -778,7 +783,6 @@ internal fn materialize_regional_witness(read sources: List<SourceModule>, mut d
         sources[product.module_index].package_index == package_index, contract.module_index, item.span)
     let members = node(source.syntax, child(source.syntax, item, item.children.end - item.children.begin - 1u32))
     try materialize_implementation_types(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications, owner, members)
-    let store = read registry.store
     let target = interfaces.Target.Product(product)
     let implementation = try declarations[contract.module_index].interfaces.register(source.bytes.as_slice(), source.syntax,
         extension, target, contract.module_index, present((contract.index, List<Pointee>())), true)
@@ -813,9 +817,10 @@ internal fn materialize_regional_witness(read sources: List<SourceModule>, mut d
     var defaults = List<InterfaceDefault>()
     let methods = {
         let present(contracts) = declarations[contract.module_index].interfaces.typed_methods(contract.index) else { throw unsupported(span) }
-        try implement_typed_interface(store, sources, declarations, layouts, mounts, libraries, owner, implementation,
+        try implement_typed_interface(mut registry.store, sources, declarations, layouts, mounts, libraries, owner, implementation,
             contracts, mut functions, mut scopes, mut defaults)
     }
+    let store = read registry.store
     for index in start..functions.len() {
         declarations[owner].parameter_owners.push(first_scope + index - start)
         if let present(mettle_types.CopyPayload.ReadProduct(_)) = store.optional_payload_of(functions[index].result),

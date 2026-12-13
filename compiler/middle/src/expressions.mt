@@ -443,7 +443,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                                         }
                                         if !matched_field {
                                             for f in pfields.as_slice() {
-                                                let FieldType.Store(ftid) = f.field_type
+                                                let ftid = f.field_type.id()
                                                 if let present(cp) = builder.types.optional_payload_of(DataType.Store(ftid)) {
                                                     inferred = present(builder.types.optional_data(cp))
                                                     break
@@ -451,7 +451,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                                             }
                                             if inferred.is_none() {
                                                 for f in pfields.as_slice() {
-                                                    let FieldType.Store(ftid) = f.field_type
+                                                    let ftid = f.field_type.id()
                                                     if let present(acc) = builder.types.byte_slice_pointer_of(DataType.Store(ftid)) {
                                                         inferred = present(builder.types.byte_slice_pointer(acc))
                                                         break

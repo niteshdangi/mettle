@@ -46,7 +46,7 @@ internal fn partition_predicate<region r>(read context: Context<region r>, argum
                 let field = node(parsed, child(parsed, annotation, index as u32))
                 let actual = try product_pointee(context.sources, context.declarations, context.mounts,
                     context.libraries, context.owner.module_index, none, field)
-                let FieldType.Store(id) = fields[index].field_type
+                let id = fields[index].field_type.id()
                 let store = read context.types.store
                 let expected = if let present(scalar) = DataType.Store(id).scalar() {
                     Pointee.Scalar(scalar)
@@ -314,7 +314,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                     throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
                 }
                 let valid = if let present(_) = context.types.store.pointer_of(dt) { true } else if context.types.store.byte_slice_pointer_of(dt).is_present() { false } else {
-                    let DataType.Store(tid) = dt
+                    let tid = dt.id()
                     if let present(sc) = store_scalar(tid) {
                         !sc.is(Scalar.F32) && !sc.is(Scalar.Bool) && !sc.is(Scalar.Char) &&
                             !sc.is(Scalar.Unit) && !sc.is(Scalar.Never) &&

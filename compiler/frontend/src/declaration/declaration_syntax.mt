@@ -605,11 +605,20 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
                             parameters[index] = GenericType.Store(store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic().id())
                         }
                     },
+                    success(dt) if store.enumeration_place(dt).is_present() => {
+                        if let present((id, PointerAccess.Read)) = store.enumeration_place(dt) {
+                            parameters[index] = GenericType.Store(store.enumeration_data(id).id())
+                        }
+                    },
                     success(dt) if dt.scalar().is_present() || store.product_of(dt).is_present() ||
                         store.read_product_place(dt).is_present() || store.read_byte_product_of(dt).is_present() ||
                         store.enumeration_of(dt).is_present() || store.optional_payload_of(dt).is_present() ||
                         store.is_pointer(dt.id()) => {
-                        parameters[index] = GenericType.Store(dt.id())
+                        if mode == b"read", let present(p) = store.product_of(dt) {
+                            parameters[index] = GenericType.Store(store.place(Pointee.Product(p), PointerAccess.Read).id())
+                        } else {
+                            parameters[index] = GenericType.Store(dt.id())
+                        }
                     },
                     _ => {}
                 }

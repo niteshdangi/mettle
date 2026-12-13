@@ -361,7 +361,13 @@ fn generic_direct_read<region r>(read context: Context<region r>, value: ValueTy
     actual.is_text() || actual.slice().is_present() || actual.receiver_borrow_operand().is_present() ||
         match actual {
             ValueType.ByteSlicePointer(_) | ValueType.ReadByteProduct(_) | ValueType.Optional(_) | ValueType.Erased(_) => true,
-            ValueType.Store(tid) => context.types.store.is_pointer(tid),
+            ValueType.Store(tid) => {
+                let dt = DataType.Store(tid)
+                let store = read context.types.store
+                store.is_pointer(tid) || store.is_view(tid) || store.is_text_data(dt) ||
+                    store.is_byte_view_data(dt) || store.is_slice(tid) || store.is_optional(tid) ||
+                    store.is_erased(tid) || store.read_byte_product_of(dt).is_present()
+            },
             _ => false
         }
 }
@@ -373,16 +379,26 @@ internal fn call_argument_value<region r>(read context: Context<region r>, mut b
         child(parsed, node(parsed, argument), 1u32)
     } else { argument }
     let span = node(parsed, argument).span
-    let erased_param = if let ValueType.Optional(_) = expected { true } else { false }
+    let expected_opt = match expected {
+        ValueType.Optional(cp) => present(cp),
+        ValueType.Store(tid) => context.types.store.optional_payload_of(DataType.Store(tid)),
+        _ => none
+    }
+    let erased_param = expected_opt.is_present()
     let actual = try expression(context, mut body, argument, reachable, false, false,
         present(expected), false, false, erased_param, false, ArrayOperand.None)
-    let matching_read = if let present(ValueType.Optional(cp1)) = actual, let ValueType.Optional(cp2) = expected {
+    let actual_opt = match actual {
+        present(ValueType.Optional(cp)) => present(cp),
+        present(ValueType.Store(tid)) => context.types.store.optional_payload_of(DataType.Store(tid)),
+        _ => none
+    }
+    let matching_read = if let present(cp1) = actual_opt, let present(cp2) = expected_opt {
         (if let mettle_types.CopyPayload.Product(p1) = cp1, let mettle_types.CopyPayload.ReadProduct(p2) = cp2 { p1.is(p2) } else { false }) ||
         (if let mettle_types.CopyPayload.Enumeration(e1) = cp1, let mettle_types.CopyPayload.ReadEnumeration(e2) = cp2 { e1.is(e2) } else { false }) ||
         coerce_placeholder_value(context, mut body, argument, actual, ValueType.Optional(cp2))
     } else { false }
     if let present(value) = actual, !matching_read && !store_unify(context, mut body, value, expected) {
-        if let ValueType.Optional(payload) = expected, store_unify(context, mut body, value, ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload))) {
+        if let present(payload) = expected_opt, store_unify(context, mut body, value, ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload))) {
             throw unsupported(span)
         }
         super.super.record_type_mismatch(mut body, expected, value, span)

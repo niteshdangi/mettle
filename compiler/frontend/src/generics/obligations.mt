@@ -5,7 +5,7 @@ import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode };
 import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement };
 import mettle_types.TypeIdentity;
-import super.super.interface_solving.interface_conformance.require_interface_proof;
+import super.super.interface_solving.interface_conformance.{ require_interface_proof, require_text_interface_proof };
 import super.super.interface_solving.interface_signatures.typed_interface_signature;
 import super.super.interface_solving.interfaces;
 import super.super.{ Body, CheckError, CheckPhase, Context, Declarations, GenericArgument, GenericBounds, GenericMoves, GenericObligations,
@@ -198,6 +198,7 @@ internal fn dependent_product_type(read sources: List<SourceModule>, read declar
     var param_index = 0usize
     var argument = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
     let slot = if let present(found) = try generic_parameter(source.bytes.as_slice(), parsed, argument, generic.names) {
+        if argc == 2u32 { throw unsupported(annotation.span) }
         found
     } else if argc == 2u32 {
         param_index = 1usize
@@ -419,7 +420,10 @@ internal fn check_generic_format_argument<region r>(read context: Context<region
     match actual {
         GenericType.Store(tid) if tid.same(mettle_types.store.records.TypeId.never()) => {},
         GenericType.Store(tid) => {
-            if let present(p) = store_product_id(context, tid) {
+            let dt = DataType.Store(tid)
+            let prod = if let present((p, _)) = context.types.store.region_product_of(dt) { present(p) }
+                else { store_product_id(context, tid) }
+            if let present(p) = prod {
                 if !p.is(message) {
                     throw CheckError(CheckPhase.Type, span, "argument does not match the expected format message type")
                 }
@@ -476,11 +480,27 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
                     context.package_mounts[context.sources[contract.module_index].package_index],
                     context.libraries, contract.module_index, annotation) {
                 let value = try check_generic_value(context, signature, parameters, mut moved, argument, false, false, none, true)
-                let GenericType.Store(tid) = value else { throw unsupported(span) }
-                let actual = if let present(id) = store_product_id(context, tid) { interfaces.Target.Product(id) }
-                    else if let present(scalar) = store_scalar(tid) { interfaces.Target.Scalar(scalar) }
-                    else if let present(id) = store_enum_id(context, tid) { interfaces.Target.Enumeration(id) }
-                    else { throw unsupported(span) }
+                if let GenericType.BorrowedText(_) = value {
+                    try require_text_interface_proof(context.sources, context.declarations, context.package_mounts, context.libraries, bound, span)
+                    continue
+                }
+                if let GenericType.Store(tid) = value, context.types.store.is_text_data(DataType.Store(tid)) {
+                    try require_text_interface_proof(context.sources, context.declarations, context.package_mounts, context.libraries, bound, span)
+                    continue
+                }
+                let actual = match value {
+                    GenericType.BorrowedProduct(id, _) => interfaces.Target.Product(id),
+                    GenericType.Store(tid) => {
+                        let dt = DataType.Store(tid)
+                        if let present(id) = context.types.store.read_byte_product_of(dt) { interfaces.Target.Product(id) }
+                        else if let present((id, _)) = context.types.store.product_place(dt) { interfaces.Target.Product(id) }
+                        else if let present(id) = context.types.store.product_of(dt) { interfaces.Target.Product(id) }
+                        else if let present(scalar) = store_scalar(tid) { interfaces.Target.Scalar(scalar) }
+                        else if let present(id) = context.types.store.enumeration_of(dt) { interfaces.Target.Enumeration(id) }
+                        else { throw unsupported(span) }
+                    },
+                    _ => { throw unsupported(span) }
+                }
                 try require_interface_proof(context.types.store, context.sources, context.declarations, context.layouts, context.libraries, bound,
                     actual, Map<usize, Pointee>(), span)
                 continue
@@ -617,7 +637,9 @@ internal fn require_concrete_bounds<region r>(read context: Context<region r>, r
     } else if let present(id) = generic_arg_product(store, actual) {
         has_byte_tail(store, context.layouts[id.module_index][id.index])
     } else if let GenericArgument.Store(id) = actual {
-        mettle_types.store.layout.object_layout(store, id).is_none()
+        let dt = DataType.Store(id)
+        if store.enumeration_of(dt).is_present() || store.product_of(dt).is_present() { false }
+        else { mettle_types.store.layout.object_layout(store, id).is_none() }
     } else { false }
     if bounds.thin && unsized {
         throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy Thin")
@@ -797,7 +819,7 @@ fn thread_denied_product<region r>(read context: Context<region r>, product: Pro
         let store = read context.types.store
         for field in layout.fields.as_slice() {
             if store.field_erased_pointer_of(field.field_type).is_present() { return true }
-            let mettle_types.FieldType.Store(tid) = field.field_type
+            let tid = field.field_type.id()
             let dt = DataType.Store(tid)
             if store.byte_slice_pointer_of(dt).is_present() { return true }
             if let present((_, _, PointerAccess.Mut)) = store.field_region_product_of(field.field_type) {
@@ -903,7 +925,7 @@ internal fn unpin_denied_product_raw(read store: mettle_types.TypeStore, read so
         }
         let layout = read layouts[id.module_index][id.index]
         for field in layout.fields.as_slice() {
-            let mettle_types.FieldType.Store(ftid) = field.field_type
+            let ftid = field.field_type.id()
             let dt = DataType.Store(ftid)
             if let present(inner) = store.product_of(dt) {
                 pending.push(inner)
@@ -953,7 +975,7 @@ internal fn freeze_denied_product_raw(read store: mettle_types.TypeStore, read s
         }
         let layout = read layouts[id.module_index][id.index]
         for field in layout.fields.as_slice() {
-            let mettle_types.FieldType.Store(ftid) = field.field_type
+            let ftid = field.field_type.id()
             let dt = DataType.Store(ftid)
             if let present(inner) = store.product_of(dt) {
                 pending.push(inner)

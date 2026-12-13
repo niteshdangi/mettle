@@ -327,7 +327,7 @@ copy enum GenericType {
     PointerParameter(PointerAccess, usize),
     DirectCallback(usize, CallbackBound), BorrowedProduct(ProductId, usize), BorrowedMutProduct(ProductId, usize),
     BorrowedText(usize), BorrowedBytes(usize),
-    ConstArray(Scalar, usize, u8), ByteHalves(usize, bool), ByteView(usize, bool),
+    ConstArray(Scalar, usize, u8), FixedArray(mettle_types.ScalarArray), ByteHalves(usize, bool), ByteView(usize, bool),
     Store(TypeId)
 }
 copy enum GenericArgument { Store(TypeId), DirectCallback(FunctionId), Constant(Scalar, u128) }
@@ -1050,7 +1050,7 @@ extend ValueType {
     // A value type for any data type that is not a store place or thin pointer.
     static fn from_value(value: DataType): ValueType {
         if let present(scalar) = value.scalar() { return ValueType.Concrete(scalar) }
-        let DataType.Store(id) = value
+        let id = value.id()
         ValueType.Store(id)
     }
 
@@ -1832,7 +1832,7 @@ fn value_field_type(read store: mettle_types.TypeStore, field: FieldType, span: 
             _ => throw unsupported(span)
         }
     }
-    let FieldType.Store(id) = field
+    let id = field.id()
     let dt = DataType.Store(id)
     if let present(scalar) = dt.scalar() { return ValueType.Concrete(scalar) }
     if let present(array) = store.array_of(dt) { return ValueType.Array(array) }
@@ -1940,7 +1940,7 @@ fn ref_cell_payload(read store: mettle_types.TypeStore, read declarations: List<
     if cells.is_empty() { return none }
     let fields = read layouts[id.module_index][id.index].fields
     if fields.len() != 2usize { return none }
-    let FieldType.Store(ftid) = fields[1usize].field_type
+    let ftid = fields[1usize].field_type.id()
     let dt = DataType.Store(ftid)
     let payload = if let present(scalar) = dt.scalar() {
         Pointee.Scalar(scalar)
@@ -1949,7 +1949,9 @@ fn ref_cell_payload(read store: mettle_types.TypeStore, read declarations: List<
     } else if let present(enumeration) = store.enumeration_of(dt) {
         Pointee.Enumeration(enumeration)
     } else { return none }
-    if let present(cell) = cells.get(payload.identity_key()), cell.is(id) { present(payload) } else { none }
+    if let present(cell) = cells.get(payload.identity_key()), cell.is(id) { return present(payload) }
+    if let present(cell) = cells.get(Pointee.Store(ftid).identity_key()), cell.is(id) { return present(payload) }
+    none
 }
 
 fn ref_cell_instance(read store: mettle_types.TypeStore, read declarations: List<Declarations>, owner: usize, argument: GenericArgument): ProductId? {
@@ -2002,7 +2004,7 @@ fn owned_product_value(read store: mettle_types.TypeStore, read declarations: Li
                 store.field_slice_of(member.field_type).is_present() {
                 false
             } else {
-                let FieldType.Store(ftid) = member.field_type
+                let ftid = member.field_type.id()
                 let dt = DataType.Store(ftid)
                 if let present(scalar) = dt.scalar() {
                     !scalar.is(Scalar.Never)
@@ -2250,24 +2252,26 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                 libraries, owner, annotation, true, true)
             if !ty.is(registry.store.text_data(SliceBacking.Static)) { throw unsupported(annotation.span) }
         }
-        let context = Context(source_file(sources, owner), read sources, FunctionId(owner, 0usize), read declarations,
-            read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
-            no_type_arguments.as_slice(), read applications.tuples, read registry)
-        let checked = capture check_body_with_detail(context, constant.initializer, constant.ty.value_type(), true, false, false, mut detail)
-        let definition = match take checked {
-            success(definition) => take definition,
-            failure(error) => {
-                if constant.is_static &&
-                    ((if let CheckPhase.Feature = error.phase { error.message == "unsupported expression in native required constant" } else { false }) ||
-                     (if let CheckPhase.Constant = error.phase { error.message == "non-const function cannot be called in a constant expression" } else { false })) {
-                    detail = alloc.string.from_text("")
-                    throw CheckError(CheckPhase.Constant, error.span, "static initializer requires a validated constant expression")
+        let definition = {
+            let context = Context(source_file(sources, owner), read sources, FunctionId(owner, 0usize), read declarations,
+                read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
+                no_type_arguments.as_slice(), read applications.tuples, read registry)
+            let checked = capture check_body_with_detail(context, constant.initializer, constant.ty.value_type(), true, false, false, mut detail)
+            match take checked {
+                success(definition) => take definition,
+                failure(error) => {
+                    if constant.is_static &&
+                        ((if let CheckPhase.Feature = error.phase { error.message == "unsupported expression in native required constant" } else { false }) ||
+                         (if let CheckPhase.Constant = error.phase { error.message == "non-const function cannot be called in a constant expression" } else { false })) {
+                        detail = alloc.string.from_text("")
+                        throw CheckError(CheckPhase.Constant, error.span, "static initializer requires a validated constant expression")
+                    }
+                    throw error
                 }
-                throw error
             }
         }
         let CheckedDefinition.Body(facts, _, _) = take definition else {
-            throw unsupported(node(context.source.syntax, constant.initializer).span)
+            throw unsupported(node(source_file(sources, owner).syntax, constant.initializer).span)
         }
         var facts = take facts
         facts.resolve_pending(mut registry.store)
@@ -2546,7 +2550,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                     pending.push_back(DefinitionWork(dtor, List<GenericArgument>()))
                 }
                 for field in product_states[p.module_index][p.index].fields.as_slice() {
-                    let FieldType.Store(ftid) = field.field_type
+                    let ftid = field.field_type.id()
                     if let present(sub) = registry.store.product_of(DataType.Store(ftid)),
                         seen_prods.insert((sub.module_index, sub.index)) {
                         prod_queue.push(sub)

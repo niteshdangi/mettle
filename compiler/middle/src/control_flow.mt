@@ -1260,7 +1260,7 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                             present((inner_f, slots_id, bkt_id, mid_opt, true))
                         } else if sfields.len() == 2usize,
                             ({
-                                let FieldType.Store(sft0) = sfields[0usize].field_type
+                                let sft0 = sfields[0usize].field_type.id()
                                 builder.types.byte_slice_pointer_of(DataType.Store(sft0)).is_present() ||
                                     (if let present((Pointee.Scalar(Scalar.U8), SliceBacking.Parameter(_))) = builder.types.field_slice_of(sfields[0usize].field_type) { true } else { false })
                             }),
@@ -1276,7 +1276,7 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                                 if cand.name.as_slice() != b"Bucket" || cand.fields.len() != 2usize { continue }
                                 if let success(kdt) = capture field_data_type(mut builder.types, cand.fields[0usize].field_type, at), kdt.is(norm_key) {
                                     let cid = ProductId(slots_id.module_index, pi)
-                                    let FieldType.Store(cft1) = cand.fields[1usize].field_type
+                                    let cft1 = cand.fields[1usize].field_type.id()
                                     if DataType.Store(cft1).is_scalar(Scalar.Unit) {
                                         matched_bkt = present(cid)
                                         break
@@ -1470,7 +1470,7 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                         try builder.pop_value(at)
                     } else { p_val }
                 } else {
-                    let FieldType.Store(cft0) = iprod.fields[0usize].field_type
+                    let cft0 = iprod.fields[0usize].field_type.id()
                     let present(comp_id) = builder.types.product_of(DataType.Store(cft0)) else { throw LoweringError.Inconsistent(range.span) }
                     let comp_v = if let present((rp, _)) = builder.types.region_product_of(base.value_type) {
                         let place_ty = builder.types.place(Pointee.Product(rp), PointerAccess.Read)

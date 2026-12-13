@@ -267,7 +267,7 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
                 context.types.store.exclusive_byte_descriptor_of(ty).is_present() {
                 ValueType.from_data(context.types.store, ty)
             } else {
-                let DataType.Store(tid) = ty
+                let tid = ty.id()
                 if read_payload && !context.types.store.is_copy(tid), let present(product) = store_product_id(context, tid) {
                     ValueType.ReadProduct(product)
                 } else { store_value_type(context, tid) }
@@ -429,7 +429,7 @@ internal fn collect_tuple_pattern<region r>(read context: Context<region r>, id:
     for index in 0usize..layout.fields.len() {
         let element = child(parsed, pattern, index as u32)
         if node(parsed, element).kind.is(NodeKind.PatternWildcard) { continue }
-        let FieldType.Store(ftid) = layout.fields[index].field_type
+        let ftid = layout.fields[index].field_type.id()
         let store = read context.types.store
         let dt = DataType.Store(ftid)
         let value = if let present(scalar) = dt.scalar() {
@@ -665,11 +665,11 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
     } else if writable {
         if let present((p, _)) = context.types.store.product_place(payload) { ValueType.Product(p) }
         else {
-            let DataType.Store(tid) = payload
+            let tid = payload.id()
             store_value_type(context, tid)
         }
     } else {
-        let DataType.Store(tid) = payload
+        let tid = payload.id()
         store_value_type(context, tid)
     }
     body.bind_local(try name(bytes, parsed, subpattern),
@@ -938,7 +938,7 @@ internal fn tuple_has_placeholder<region r>(read context: Context<region r>, val
     let kind = context.declarations[id.module_index].products[id.index].members.kind
     if !kind.is(NodeKind.Tuple) { return false }
     for field in context.layouts[id.module_index][id.index].fields.as_slice() {
-        let FieldType.Store(ftid) = field.field_type
+        let ftid = field.field_type.id()
         if let present(mettle_types.CopyPayload.Scalar(Scalar.Usize)) = context.types.store.optional_payload_of(DataType.Store(ftid)) {
             return true
         }
@@ -977,7 +977,7 @@ fn rewrite_tuple_product<region r>(read context: Context<region r>, mut body: Bo
             body.record(id, Fact(present(ValueType.Product(target)), present(Binding.Construct(target)), none))
             for i in 0usize..fields.len() {
                 let elem_id = child(parsed, item, i as u32)
-                let FieldType.Store(ftid) = fields[i].field_type
+                let ftid = fields[i].field_type.id()
                 if let present(cp) = context.types.store.optional_payload_of(DataType.Store(ftid)) {
                     rewrite_optional_branch(context, mut body, elem_id, cp)
                 } else if let present(sub_p) = context.types.store.product_of(DataType.Store(ftid)) {
@@ -1121,7 +1121,7 @@ internal fn coerce_placeholder_value<region r>(read context: Context<region r>, 
 }
 
 fn field_to_tuple_value(read store: mettle_types.TypeStore, field: FieldType): ValueType? {
-    let FieldType.Store(tid) = field
+    let tid = field.id()
     let dt = DataType.Store(tid)
     if let present(s) = dt.scalar() { return present(ValueType.Concrete(s)) }
     if let present(p) = store.product_of(dt) { return present(ValueType.Product(p)) }
@@ -1166,8 +1166,8 @@ internal fn join_tuple_products<region r>(read context: Context<region r>, left:
     for i in 0usize..lf.len() {
         let a = lf[i].field_type
         let b = rf[i].field_type
-        let FieldType.Store(ax) = a
-        let FieldType.Store(ay) = b
+        let ax = a.id()
+        let ay = b.id()
         let dtx = DataType.Store(ax)
         let dty = DataType.Store(ay)
         let a_ph = if let present(mettle_types.CopyPayload.Scalar(Scalar.Usize)) = store.optional_payload_of(dtx) { true } else { false }
@@ -1225,8 +1225,8 @@ internal fn join_tuple_or_demand<region r>(read context: Context<region r>, mut 
             for i in 0usize..lf.len() {
                 let a = lf[i].field_type
                 let b = rf[i].field_type
-                let FieldType.Store(ax) = a
-                let FieldType.Store(ay) = b
+                let ax = a.id()
+                let ay = b.id()
                 let a_ph = if let present(mettle_types.CopyPayload.Scalar(Scalar.Usize)) = store.optional_payload_of(DataType.Store(ax)) { true } else { false }
                 let b_ph = if let present(mettle_types.CopyPayload.Scalar(Scalar.Usize)) = store.optional_payload_of(DataType.Store(ay)) { true } else { false }
                 if a_ph && !b_ph { r_only = true }

@@ -217,7 +217,7 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                     present(ValueType.Product(p)) => EffectPayload.Value(mettle_types.CopyPayload.Product(p)),
                     present(ValueType.Enumeration(e)) => EffectPayload.Value(mettle_types.CopyPayload.Enumeration(e)),
                     present(ValueType.Optional(cp)) => cp.as_effect(true),
-                    present(ValueType.Store(tid)) => EffectPayload.Value(mettle_types.CopyPayload.Store(tid)),
+                    present(ValueType.Store(tid)) => if let present(ep) = context.types.store.effect_payload(DataType.Store(tid)) { ep } else { EffectPayload.Value(mettle_types.CopyPayload.Store(tid)) },
                     _ => EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.Unit))
                 }
                 let err_p = if let present(e) = captured_err, let present(p) = context.types.store.effect_payload(e) { p } else { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.Unit)) }

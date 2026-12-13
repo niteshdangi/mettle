@@ -510,7 +510,7 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                     builder.emit_value(Operation.LoadField(product, member, deref_base.slot), base_res, span)
                 }
             } else if builder.types.is_read_place(base.value_type) || base.value_type.is(builder.types.place(Pointee.Product(product), PointerAccess.Mut)) {
-                let FieldType.Store(ftid) = field
+                let ftid = field.id()
                 if let present(mettle_types.CopyPayload.Product(payload)) = builder.types.optional_payload_of(DataType.Store(ftid)),
                     owns_value(checked, builder.types, builder.types.product_data(payload)) {
                     let view = builder.types.optional_cell(payload, PointerAccess.Mut)

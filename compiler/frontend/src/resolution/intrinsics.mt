@@ -251,9 +251,9 @@ internal fn caller_location<region r>(read context: Context<region r>, callee: S
     let state = read context.layouts[id.module_index][id.index]
     if !state.value_eligible || state.fields.len() != 3usize { throw invalid }
     let present((Pointee.Scalar(Scalar.U8), SliceBacking.Static)) = context.types.store.field_slice_of(state.fields[0usize].field_type) else { throw invalid }
-    let FieldType.Store(ft1) = state.fields[1usize].field_type
+    let ft1 = state.fields[1usize].field_type.id()
     if !DataType.Store(ft1).is_scalar(Scalar.U64) { throw invalid }
-    let FieldType.Store(ft2) = state.fields[2usize].field_type
+    let ft2 = state.fields[2usize].field_type.id()
     if !DataType.Store(ft2).is_scalar(Scalar.U64) { throw invalid }
     id
 }
@@ -894,8 +894,10 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                     let present(ep) = context.types.store.thin_pointer_parts(etid),
                     let Pointee.Scalar(_) = ep.pointee {
                     Pointee.Scalar(a.element)
-                } else {
+                } else if context.types.store.find_thin_pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Array(a))).is_present() {
                     Pointee.Array(a)
+                } else {
+                    Pointee.Scalar(a.element)
                 }
                 present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Mut, pt))))
             },
@@ -1198,7 +1200,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 throw unsupported(pointer.span)
             }
             let access = first_ptr.access
-            let FieldType.Store(pft1) = parts.fields[1usize].field_type
+            let pft1 = parts.fields[1usize].field_type.id()
             if !DataType.Store(pft1).is_scalar(Scalar.Usize) { throw unsupported(pointer.span) }
             let value = try expression(context, mut body, operand, reachable)
             // Chained tests: the reference compiler cannot lower these nested patterns inside a tuple match.

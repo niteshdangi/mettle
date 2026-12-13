@@ -96,7 +96,7 @@ fn product_has_byte_tail(read types: mettle_types.TypeStore, read checked: List<
     var depth = 0usize
     while depth < 8usize {
         if types.is_byte_tail_field(cur_ft) { return true }
-        let FieldType.Store(ftid) = cur_ft
+        let ftid = cur_ft.id()
         if let present(inner) = types.product_of(DataType.Store(ftid)) {
             let ip = read checked[inner.module_index].products[inner.index]
             if ip.fields.len() == 1usize { cur_ft = ip.fields[0usize].field_type; depth += 1usize }
@@ -651,7 +651,7 @@ pub parent fn coerce_call_arg<region r>(mut builder: Builder<region r>, read che
                     builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, pv.slot)), pty, span)
                     return present(try builder.pop_value(span))
                 }
-                let FieldType.Store(sft) = sfields[fi].field_type
+                let sft = sfields[fi].field_type.id()
                 if let present(fp) = builder.types.product_of(DataType.Store(sft)), fp.is(target_p) {
                     let cur_v = if value.root.is_present() { try builder.read_value(value, span, !builder.types.is_read_place(pty)) }
                         else if is_pl { value }

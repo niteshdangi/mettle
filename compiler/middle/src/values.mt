@@ -1665,7 +1665,7 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
         let b_eq = if let present(list_p) = found_list {
             var walk_p = elem_p
             while !walk_p.is(list_p) {
-                let FieldType.Store(wft) = checked[walk_p.module_index].products[walk_p.index].fields[0usize].field_type
+                let wft = checked[walk_p.module_index].products[walk_p.index].fields[0usize].field_type.id()
                 let present(inner) = builder.types.product_of(DataType.Store(wft)) else { break }
                 builder.emit_value(Operation.ProjectStorage(walk_p, 0usize, lp.slot), builder.types.place(Pointee.Product(inner), PointerAccess.Read), at)
                 lp = try builder.pop_value(at)
@@ -1727,7 +1727,7 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
         }
         var all_scalar = !fields.is_empty() && left.root.is_none() && right.root.is_none()
         for f in fields.as_slice() {
-            let FieldType.Store(ftid) = f.field_type
+            let ftid = f.field_type.id()
             if DataType.Store(ftid).scalar().is_present() {} else { all_scalar = false; break }
         }
         if all_scalar {
@@ -1735,7 +1735,7 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
             let r_is_place = builder.types.stored_type(right.value_type).is_present()
             var acc: Value? = none
             for fi in 0usize..fields.len() {
-                let FieldType.Store(ftid) = fields[fi].field_type
+                let ftid = fields[fi].field_type.id()
                 let present(sc) = DataType.Store(ftid).scalar() else { throw LoweringError.Inconsistent(at) }
                 if l_is_place { builder.emit_value(Operation.LoadField(p, fi, left.slot), DataType.from_scalar(sc), at) }
                 else { builder.emit_value(Operation.Project(p, fi, left.slot), DataType.from_scalar(sc), at) }

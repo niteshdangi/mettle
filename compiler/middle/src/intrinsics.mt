@@ -3425,7 +3425,7 @@ fn hash_opaque_product(read checked: List<CheckedModule>, read types: mettle_typ
     if def.copyable { return false }
     for field in def.fields.as_slice() {
         if types.field_pointer_of(field.field_type).is_present() { return true }
-        let FieldType.Store(ftid) = field.field_type
+        let ftid = field.field_type.id()
         if types.field_erased_pointer_of(field.field_type).is_present() ||
             types.byte_slice_pointer_of(DataType.Store(ftid)).is_present() ||
             types.field_erased_mut_write_of(field.field_type).is_present() { return true }
@@ -5389,7 +5389,7 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
         let present(first_prod) = builder.types.product_of(st_iter) else { throw LoweringError.Inconsistent(span) }
         var iter_prod = first_prod
         while checked[iter_prod.module_index].products[iter_prod.index].fields.len() == 1usize {
-            let FieldType.Store(ift0) = checked[iter_prod.module_index].products[iter_prod.index].fields[0usize].field_type
+            let ift0 = checked[iter_prod.module_index].products[iter_prod.index].fields[0usize].field_type.id()
             let present(next_prod) = builder.types.product_of(DataType.Store(ift0)) else {
                 throw LoweringError.Inconsistent(span)
             }

@@ -86,6 +86,7 @@ fn gt_slice_element(read store: mettle_types.TypeStore, value: GenericType): Sli
 }
 
 fn gt_array(read store: mettle_types.TypeStore, value: GenericType): ScalarArray? {
+    if let GenericType.FixedArray(array) = value { return present(array) }
     if let GenericType.Store(tid) = value { store.array_of(DataType.Store(tid)) } else { none }
 }
 
@@ -460,6 +461,7 @@ fn same_generic_type(lhs: GenericType, rhs: GenericType): bool {
             ok.is(GenericPayload.Parameter(slot)) && problem.is(GenericPayload.Concrete(err)),
         (GenericType.OptionalParameter(a), GenericType.OptionalParameter(b)) => a == b,
         (GenericType.ConstArray(a, x, _), GenericType.ConstArray(b, y, _)) => a.is(b) && x == y,
+        (GenericType.FixedArray(a), GenericType.FixedArray(b)) => a.element.is(b.element) && a.count == b.count,
         _ => false
     }
 }
@@ -500,7 +502,7 @@ internal fn dependent_constructor_field<region r>(read context: Context<region r
     }
     let mounts = read context.package_mounts[context.sources[origin.module_index].package_index]
     let field_ty = try product_field_type(context.types.store, context.sources, context.declarations, mounts, context.libraries, origin.module_index, none, annotation)
-    let FieldType.Store(tid) = field_ty
+    let tid = field_ty.id()
     let dt = DataType.Store(tid)
     if let present(scalar) = dt.scalar() {
         GenericType.Store(scalar_to_store(scalar))
@@ -584,7 +586,7 @@ fn generic_slice_value(read store: mettle_types.TypeStore, element: SliceElement
 fn generic_sequence_measure<region r>(read context: Context<region r>, value: GenericType, empty: bool): GenericType? {
     let store = read context.types.store
     let sequence = match value {
-        GenericType.ConstArray(_, _, _) | GenericType.BorrowedText(_) | GenericType.BorrowedBytes(_) => true,
+        GenericType.ConstArray(_, _, _) | GenericType.FixedArray(_) | GenericType.BorrowedText(_) | GenericType.BorrowedBytes(_) => true,
         GenericType.Store(tid) => {
             let dt = DataType.Store(tid)
             store.tracked_slice_of(dt).is_present() || store.is_text_data(dt) ||
@@ -1927,11 +1929,17 @@ fn concrete_generic_type_data(read store: mettle_types.TypeStore, value: DataTyp
         store.region_product_of(value).is_present() || store.exclusive_byte_descriptor_of(value).is_present() {
         return none
     }
+    if let present((id, PointerAccess.Read)) = store.enumeration_place(value) {
+        return present(GenericType.Store(store.enumeration_data(id).id()))
+    }
     if store.text_backing_of(value).is_present() {
         return present(GenericType.Store(store.find_text_data(SliceBacking.Static).or_panic().id()))
     }
-    if let present((SliceElement.Byte, _)) = store.tracked_slice_of(value) {
-        return present(GenericType.Store(store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic().id()))
+    if let present((se, _)) = store.tracked_slice_of(value) {
+        return match se {
+            SliceElement.Byte => present(GenericType.Store(store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic().id())),
+            _ => present(GenericType.Store(store.find_backing_view(SliceBacking.Anonymous, se).or_panic().id()))
+        }
     }
     present(GenericType.Store(value.id()))
 }
@@ -2039,7 +2047,7 @@ fn check_generic_binding<region r>(read context: Context<region r>, read signatu
     if writable {
         if !pattern.kind.is(NodeKind.Name) { throw unsupported(pattern.span) }
         let writable_ok = match actual {
-            GenericType.ConstArray(_, _, _) | GenericType.Parameter(_) => true,
+            GenericType.ConstArray(_, _, _) | GenericType.FixedArray(_) | GenericType.Parameter(_) => true,
             GenericType.Store(tid) => {
                 store_scalar(tid).is_present() || context.types.store.product_of(DataType.Store(tid)).is_present() ||
                     context.types.store.array_of(DataType.Store(tid)).is_present()
@@ -2062,7 +2070,7 @@ fn check_generic_binding<region r>(read context: Context<region r>, read signatu
         }
     }
     let bindable = match actual {
-        GenericType.Store(_) | GenericType.Parameter(_) | GenericType.RefCell(_) | GenericType.ConstArray(_, _, _) | GenericType.BorrowedProduct(_, _) | GenericType.BorrowedText(_) | GenericType.BorrowedBytes(_) | GenericType.Outcome(_, _) | GenericType.CapturedOutcome(_, _) => true,
+        GenericType.Store(_) | GenericType.Parameter(_) | GenericType.RefCell(_) | GenericType.ConstArray(_, _, _) | GenericType.FixedArray(_) | GenericType.BorrowedProduct(_, _) | GenericType.BorrowedText(_) | GenericType.BorrowedBytes(_) | GenericType.Outcome(_, _) | GenericType.CapturedOutcome(_, _) => true,
         _ => false
     }
     if !bindable { throw unsupported(node(parsed, initial).span) }
@@ -2185,6 +2193,7 @@ fn check_generic_for<region r>(read context: Context<region r>, read signature: 
         if gt_is_never(input) { return input }
         let element = match input {
             GenericType.ConstArray(element, _, _) => SliceElement.from_data(DataType.from_scalar(element)),
+            GenericType.FixedArray(array) => SliceElement.from_data(DataType.from_scalar(array.element)),
             GenericType.Store(tid) => {
                 if let present((se, _)) = context.types.store.tracked_slice_of(DataType.Store(tid)) { present(se) }
                 else if let present(array) = context.types.store.array_of(DataType.Store(tid)) { SliceElement.from_data(DataType.from_scalar(array.element)) }
@@ -2275,6 +2284,7 @@ fn check_generic_field<region r>(read context: Context<region r>, read signature
         ValueType.Optional(payload) => GenericType.Store(context.types.store.find_optional_data(payload).or_panic().id()),
         ValueType.Enumeration(id) => GenericType.Store(context.types.store.enumeration_data(id).id()),
         ValueType.Text(SliceBacking.Static) => GenericType.Store(context.types.store.find_text_data(SliceBacking.Static).or_panic().id()),
+        ValueType.Store(tid) if context.types.store.is_pointer(tid) => GenericType.Store(tid),
         _ => { throw unsupported(item.span) }
     }
 }
@@ -2288,6 +2298,7 @@ fn check_generic_index<region r>(read context: Context<region r>, read signature
     let view = match base {
         GenericType.BorrowedBytes(_) => present(SliceElement.Byte),
         GenericType.ConstArray(element, _, _) => SliceElement.from_data(DataType.from_scalar(element)),
+        GenericType.FixedArray(array) => SliceElement.from_data(DataType.from_scalar(array.element)),
         GenericType.Store(tid) => {
             if let present((se, _)) = context.types.store.tracked_slice_of(DataType.Store(tid)) { present(se) }
             else if let present(array) = context.types.store.array_of(DataType.Store(tid)) { SliceElement.from_data(DataType.from_scalar(array.element)) }
@@ -2559,7 +2570,11 @@ internal fn check_generic_value<region r>(read context: Context<region r>, read 
             if array.hosted_layout().is_none() {
                 throw CheckError(CheckPhase.Type, extent.span, "array size exceeds target address space")
             }
-            GenericType.Store(context.types.store.find_array_data(array).or_panic().id())
+            if let present(dt) = context.types.store.find_array_data(array) {
+                GenericType.Store(dt.id())
+            } else {
+                GenericType.FixedArray(array)
+            }
         },
         NodeKind.None => {
             if tail,
@@ -2876,7 +2891,7 @@ fn check_generic_copy_fields<region r>(read context: Context<region r>, read sig
         }
         let operand = child(parsed, arguments, index as u32)
         let span = node(parsed, operand).span
-        let FieldType.Store(ftid) = field.field_type
+        let ftid = field.field_type.id()
         let (expected, scalar) = if let present(sc) = DataType.Store(ftid).scalar() {
             (GenericType.Store(scalar_to_store(sc)), present(sc))
         } else if context.types.store.product_of(DataType.Store(ftid)).is_present() {
@@ -3082,6 +3097,45 @@ fn check_bare_call<region r>(read context: Context<region r>, read signature: Ge
             let present(found) = parameters.get(binding) else { throw unsupported(at) }
             let slot = *found
             if moved.slots[slot] { throw CheckError(CheckPhase.Ownership, at, "generic binding has already been moved") }
+            if let GenericType.Store(tid) = signature.parameters[slot] {
+                let dt = DataType.Store(tid)
+                if exclusive {
+                    let present(op) = node(parsed, caller.parameters[slot]).operation else { throw unsupported(at) }
+                    let mode = parsed.tokens[op as usize].span
+                    if read bytes[mode.begin as usize..mode.end as usize] != b"mut" {
+                        throw CheckError(CheckPhase.Ownership, at, "mutable interface forwarding requires a mutable parameter")
+                    }
+                }
+                if let present(product) = {
+                    if let present(p) = context.types.store.read_byte_product_of(dt) { present(p) }
+                    else if let present((p, _)) = context.types.store.product_place(dt) { present(p) }
+                    else { context.types.store.product_of(dt) }
+                } {
+                    try require_interface_proof(context.types.store, context.sources, context.declarations, context.layouts, context.libraries,
+                        bound, interfaces.Target.Product(product), Map<usize, Pointee>(), at)
+                    try record_interface_loan(mut loans, slot, exclusive, at)
+                    continue
+                }
+                if context.types.store.is_text_data(dt) {
+                    if exclusive { throw unsupported(at) }
+                    try require_text_interface_proof(context.sources, context.declarations, context.package_mounts, context.libraries, bound, at)
+                    try record_interface_loan(mut loans, slot, exclusive, at)
+                    continue
+                }
+                if let present(scalar) = dt.scalar() {
+                    try require_interface_proof(context.types.store, context.sources, context.declarations, context.layouts, context.libraries,
+                        bound, interfaces.Target.Scalar(scalar), Map<usize, Pointee>(), at)
+                    try record_interface_loan(mut loans, slot, exclusive, at)
+                    continue
+                }
+                if let present(eid) = context.types.store.enumeration_of(dt) {
+                    try require_interface_proof(context.types.store, context.sources, context.declarations, context.layouts, context.libraries,
+                        bound, interfaces.Target.Enumeration(eid), Map<usize, Pointee>(), at)
+                    try record_interface_loan(mut loans, slot, exclusive, at)
+                    continue
+                }
+                throw unsupported(at)
+            }
             let GenericType.ReadInterface(actual_bound) = signature.parameters[slot] else { throw unsupported(at) }
             if actual_bound.module_index != bound.module_index || actual_bound.index != bound.index {
                 throw CheckError(CheckPhase.Type, at, "interface argument does not satisfy the required bound")

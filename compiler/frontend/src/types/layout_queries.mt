@@ -125,6 +125,7 @@ fn generic_layout_value<region r>(read context: Context<region r>, mut instances
             context.declarations[id.module_index].products[id.index].copyable),
         Pointee.Enumeration(id) => ((2usize, id.module_index, id.index), FieldType.Store(context.types.store.enumeration_data(id).id()),
             context.declarations[id.module_index].enumerations[id.index].copyable),
+        Pointee.Array(array) => ((100usize, array.element as usize, array.count), FieldType.Store(context.types.store.find_array_data(array).or_panic().id()), true),
         Pointee.Store(id) => (pointee.identity_key(), FieldType.Store(id), context.types.store.is_copy(id)),
         other => {
             let payload = other.optional_payload().or_panic()
@@ -162,7 +163,7 @@ fn effect_payload_needs_drop(read declarations: List<Declarations>, read store: 
 }
 
 fn field_type_needs_drop(read declarations: List<Declarations>, read store: TypeStore, field: FieldType): bool {
-    let FieldType.Store(id) = field
+    let id = field.id()
     let dt = DataType.Store(id)
     if let present((p, _)) = store.field_erased_mut_write_of(field) {
         return !declarations[p.module_index].products[p.index].copyable
@@ -553,7 +554,7 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
 
 internal fn field_layout(read layouts: List<List<ProductState>>, read declarations: List<Declarations>,
     read store: TypeStore, field_type: FieldType, span: Span): ObjectLayout throws CheckError {
-    let FieldType.Store(id) = field_type
+    let id = field_type.id()
     let dt = DataType.Store(id)
     if let present(scalar) = dt.scalar() { return scalar.hosted_layout() }
     if let present(array) = store.array_of(dt) {

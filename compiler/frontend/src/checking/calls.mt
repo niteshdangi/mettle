@@ -655,7 +655,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             let fn_params = read context.declarations[scope].functions[context.owner.index].parameters
             if fn_params.is_empty() { throw unsupported(base.span) }
             if let present((p, _)) = context.types.store.product_place(fn_params[0usize]) { interfaces.Target.Product(p) } else if let present((s, _)) = context.types.store.scalar_place(fn_params[0usize]) { interfaces.Target.Scalar(s) } else if let present((e, place_access)) = context.types.store.enumeration_place(fn_params[0usize]), let PointerAccess.Read = place_access { interfaces.Target.Enumeration(e) } else if let present(s) = fn_params[0usize].scalar() { interfaces.Target.Scalar(s) } else if let present(p) = context.types.store.product_of(fn_params[0usize]) { interfaces.Target.Product(p) } else if let present(e) = context.types.store.enumeration_of(fn_params[0usize]) { interfaces.Target.Enumeration(e)             } else if let present(p) = context.types.store.read_byte_product_of(fn_params[0usize]) { interfaces.Target.Product(p) } else {
-                let DataType.Store(tid) = fn_params[0usize]
+                let tid = fn_params[0usize].id()
                 let (inner, _, _) = store_unwrap_view(context, tid)
                 if let present(p) = store_product_id(context, inner) { interfaces.Target.Product(p) }
                 else if let present(s) = store_scalar(inner) { interfaces.Target.Scalar(s) }
@@ -676,10 +676,10 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 let is_eq = (m_sp.as_slice() == b"eq" || m_sp.as_slice() == b"ne") && argc == 2u32
                 let is_key_view = m_sp.as_slice() == b"key_view" && argc == 1u32
                 let is_copy_clone = m_sp.as_slice() == b"clone" && argc == 1u32
-                let eq_ok = store_is_text(context, tid) || store.is_pointer(tid) || store.is_slice(tid) ||
-                    if let present(pay) = store.optional_payload(tid) { store_scalar(pay).is_present() } else { false }
-                let kv_ok = store_is_text(context, tid) || store.is_pointer(tid) || store.is_slice(tid) || store.is_optional(tid)
-                let clone_ok = store.is_copy(tid) || store_is_text(context, tid)
+                let eq_ok = store_is_text(context, inner) || store.is_pointer(inner) || store.is_slice(inner) ||
+                    if let present(pay) = store.optional_payload(inner) { store_scalar(pay).is_present() } else { false }
+                let kv_ok = store_is_text(context, inner) || store.is_pointer(inner) || store.is_slice(inner) || store.is_optional(inner)
+                let clone_ok = store.is_copy(inner) || store_is_text(context, inner)
                     if is_eq && eq_ok {
                         let a0 = child(parsed, arguments, 0u32)
                         let a1 = child(parsed, arguments, 1u32)
@@ -773,10 +773,10 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         let is_eq = (m_sp.as_slice() == b"eq" || m_sp.as_slice() == b"ne") && argc == 2u32
                         let is_key_view = m_sp.as_slice() == b"key_view" && argc == 1u32
                         let is_copy_clone = m_sp.as_slice() == b"clone" && argc == 1u32
-                        let eq_ok = store_is_text(context, tid) || store.is_pointer(tid) || store.is_slice(tid) ||
-                            if let present(pay) = store.optional_payload(tid) { store_scalar(pay).is_present() } else { false }
-                        let kv_ok = store_is_text(context, tid) || store.is_pointer(tid) || store.is_slice(tid) || store.is_optional(tid)
-                        let clone_ok = store.is_copy(tid) || store_is_text(context, tid)
+                        let eq_ok = store_is_text(context, inner) || store.is_pointer(inner) || store.is_slice(inner) ||
+                            if let present(pay) = store.optional_payload(inner) { store_scalar(pay).is_present() } else { false }
+                        let kv_ok = store_is_text(context, inner) || store.is_pointer(inner) || store.is_slice(inner) || store.is_optional(inner)
+                        let clone_ok = store.is_copy(inner) || store_is_text(context, inner)
                         if is_eq && eq_ok {
                             let a0 = child(parsed, arguments, 0u32)
                             let a1 = child(parsed, arguments, 1u32)
@@ -1278,7 +1278,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 }
                 let argument = child(parsed, arguments, field_index as u32)
                 let span = node(parsed, argument).span
-            let FieldType.Store(ftid) = field.field_type
+            let ftid = field.field_type.id()
             let fdt = DataType.Store(ftid)
             if let present((sink_id, _)) = context.types.store.field_erased_mut_write_of(field.field_type) {
                 var operand = ungroup(parsed, argument)
@@ -2204,7 +2204,7 @@ fn layout_operand_type<region r>(read context: Context<region r>, annotation: Sy
     if let success(ft) = capture product_field_type(context.types.store, context.sources, context.declarations, context.mounts,
         context.libraries, context.owner.module_index, none, ann) {
         let store = read context.types.store
-        let FieldType.Store(id) = ft
+        let id = ft.id()
         let dt = DataType.Store(id)
         if let present(s) = dt.scalar() { return present(ValueType.Concrete(s)) }
         if let present(p) = store.product_of(dt) { return present(ValueType.Product(p)) }

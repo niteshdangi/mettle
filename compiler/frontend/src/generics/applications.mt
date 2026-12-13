@@ -161,7 +161,9 @@ internal fn ref_cell_header(mut store: mettle_types.TypeStore, read sources: Lis
             Pointee.Scalar(scalar) => FieldType.Store(DataType.from_scalar(scalar).id()),
             Pointee.Product(product) => FieldType.Store(store.product_data(product).id()),
             Pointee.Enumeration(enumeration) => FieldType.Store(store.enumeration_data(enumeration).id()),
-            other => FieldType.Store(store.optional_data(other.optional_payload().or_panic()).id())
+            Pointee.Array(array) => FieldType.Store(store.array_data(array).id()),
+            Pointee.Optional(cp) => FieldType.Store(store.optional_data(cp).id()),
+            Pointee.Store(tid) => FieldType.Store(tid)
         }, 0u64, false, declaration)
     ])
     ProductHeader(declaration, b"core.cell.RefCell".to_vec(), node(parsed, declaration), Map<List<u8>, usize>(),
@@ -171,12 +173,22 @@ internal fn ref_cell_header(mut store: mettle_types.TypeStore, read sources: Lis
 internal fn intern_ref_cell(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, mut applications: ProductApplications,
     core: usize, payload: Pointee): ProductId {
-    let key = payload.identity_key()
+    let norm = match payload {
+        Pointee.Store(tid) => {
+            let dt = DataType.Store(tid)
+            if let present(s) = dt.scalar() { Pointee.Scalar(s) }
+            else if let present(p) = registry.store.product_of(dt) { Pointee.Product(p) }
+            else if let present(e) = registry.store.enumeration_of(dt) { Pointee.Enumeration(e) }
+            else { payload }
+        },
+        _ => payload
+    }
+    let key = norm.identity_key()
     if let present(existing) = declarations[core].ref_cells.get(key) { return *existing }
     let id = ProductId(core, declarations[core].products.len() + applications.pending[core].len())
     let entry = id
     let _ = declarations[core].ref_cells.insert(take key, entry)
-    var header = ref_cell_header(mut registry.store, sources, core, payload)
+    var header = ref_cell_header(mut registry.store, sources, core, norm)
     register_tuple_product(sources, declarations, libraries, mut registry, id, header.tuple_fields.as_view().or_panic().as_slice())
     applications.pending[core].push(take header)
     id
@@ -245,7 +257,9 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                     Pointee.Scalar(scalar) => FieldType.Store(DataType.from_scalar(scalar).id()),
                     Pointee.Product(product) => FieldType.Store(registry.store.product_data(product).id()),
                     Pointee.Enumeration(enumeration) => FieldType.Store(registry.store.enumeration_data(enumeration).id()),
-                    other => FieldType.Store(registry.store.optional_data(other.optional_payload().or_panic()).id())
+                    Pointee.Array(array) => FieldType.Store(registry.store.array_data(array).id()),
+                    Pointee.Optional(cp) => FieldType.Store(registry.store.optional_data(cp).id()),
+                    Pointee.Store(tid) => FieldType.Store(tid)
                 }
             } else if arg0.is_unknown() || registry.store.identity_is_text(arg0) ||
                 registry.store.identity_slice_element(arg0).is_present() || registry.store.identity_is_erased(arg0) {
@@ -436,7 +450,9 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                     Pointee.Scalar(scalar) => FieldType.Store(DataType.from_scalar(scalar).id()),
                     Pointee.Product(product) => FieldType.Store(registry.store.product_data(product).id()),
                     Pointee.Enumeration(enumeration) => FieldType.Store(registry.store.enumeration_data(enumeration).id()),
-                    other => FieldType.Store(registry.store.optional_data(other.optional_payload().or_panic()).id())
+                    Pointee.Array(array) => FieldType.Store(registry.store.array_data(array).id()),
+                    Pointee.Optional(cp) => FieldType.Store(registry.store.optional_data(cp).id()),
+                    Pointee.Store(tid) => FieldType.Store(tid)
                 }
             } else if arg.is_unknown() || registry.store.identity_is_text(arg) ||
                 registry.store.identity_slice_element(arg).is_present() || registry.store.identity_is_erased(arg) {
@@ -448,13 +464,15 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 Pointee.Scalar(scalar) => FieldType.Store(DataType.from_scalar(scalar).id()),
                 Pointee.Product(product) => FieldType.Store(registry.store.product_data(product).id()),
                 Pointee.Enumeration(enumeration) => FieldType.Store(registry.store.enumeration_data(enumeration).id()),
-                other => FieldType.Store(registry.store.optional_data(other.optional_payload().or_panic()).id())
+                Pointee.Array(array) => FieldType.Store(registry.store.array_data(array).id()),
+                Pointee.Optional(cp) => FieldType.Store(registry.store.optional_data(cp).id()),
+                Pointee.Store(tid) => FieldType.Store(tid)
             }
         }
         // A direct type parameter makes Copy conditional on its concrete field type.
         if applications.pending[owner][slot].copyable && annotation.kind.is(NodeKind.TypeName) &&
             substitutions.contains_key(definition.bytes.as_slice()[annotation.span.begin as usize..annotation.span.end as usize].to_vec()) {
-            let FieldType.Store(ty_id) = ty
+            let ty_id = ty.id()
             let field_copy = if let present(p) = registry.store.product_of(DataType.Store(ty_id)) {
                 let base = declarations[p.module_index].products.len()
                 if p.index < base { declarations[p.module_index].products[p.index].copyable }

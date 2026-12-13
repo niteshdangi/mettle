@@ -693,7 +693,7 @@ pub parent fn lower_pattern_test<region r>(mut builder: Builder<region r>, read 
 }
 
 pub parent fn field_data_type(mut types: mettle_types.TypeStore, field: FieldType, span: Span): DataType throws LoweringError {
-    let FieldType.Store(id) = field
+    let id = field.id()
     let dt = DataType.Store(id)
     if let present(SliceBacking.Parameter(0usize)) = types.text_backing_of(dt) {
         return types.text_data(SliceBacking.Anonymous)

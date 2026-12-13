@@ -285,6 +285,7 @@ internal fn store_to_data_type<region r>(read context: Context<region r>, tid: T
 internal fn store_is_text<region r>(read context: Context<region r>, tid: TypeId): bool {
     let store = read context.types.store
     let inner = if store.is_view(tid) { store.view(tid).payload } else { tid }
+    if store.is_text_data(DataType.Store(inner)) { return true }
     let nm = store.name(inner).as_slice()
     nm == b"Text" || nm == b"core::text::Text"
 }

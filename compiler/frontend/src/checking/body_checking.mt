@@ -909,6 +909,14 @@ fn check_if<region r>(read context: Context<region r>, mut body: Body, item: Syn
             else if let present(ValueType.Product(p)) = res,
                 !context.declarations[p.module_index].products[p.index].members.kind.is(NodeKind.TypeTuple) &&
                 !context.declarations[p.module_index].products[p.index].members.kind.is(NodeKind.Tuple) { res }
+            else if let present(ValueType.Store(tid)) = res {
+                let st = read context.types.store
+                if st.is_optional(tid) || st.is_pointer(tid) || st.is_slice(tid) || store_is_text(context, tid) { res }
+                else if let present(p) = store_product_id(context, tid),
+                    !context.declarations[p.module_index].products[p.index].members.kind.is(NodeKind.TypeTuple) &&
+                    !context.declarations[p.module_index].products[p.index].members.kind.is(NodeKind.Tuple) { res }
+                else { none }
+            }
             else { none }
         let alt = if has_else {
             try expression(context, mut body, child(parsed, item, 2), live && literal != present(true), byte_view, false, alt_expected)
@@ -1403,6 +1411,8 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
                 present(ValueType.Erased(shape) | ValueType.ErasedPointer(_, shape)) => (none, none, present(context.types.store.erased_data(shape)), none, none),
                 present(ValueType.Store(tid)) => if let present(sc) = store_scalar(tid) {
                     (present(sc), none, none, none, none)
+                } else if let present(tp) = context.types.store.thin_pointer_parts(tid) {
+                    (none, none, present(DataType.Store(tid)), present(tp), none)
                 } else { (none, none, present(DataType.Store(tid)), none, none) },
                 present(ValueType.ScalarView(scalar, mutable)) =>
                     (none, none, present(if mutable { context.types.store.place(Pointee.Scalar(scalar), PointerAccess.Mut) } else { context.types.store.place(Pointee.Scalar(scalar), PointerAccess.Read) }), none, none),

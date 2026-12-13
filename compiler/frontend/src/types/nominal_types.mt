@@ -282,7 +282,41 @@ internal fn static_read_pointee(read bytes: [u8], read parsed: Parsed, annotatio
 internal fn field_effect_payload(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
     from: usize, self_type: ProductId?, annotation: SyntaxNode): EffectPayload throws CheckError {
-    let parsed = read source_file(sources, from).syntax
+    let source = source_file(sources, from)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    if annotation.kind.is(NodeKind.TypeSources) || annotation.kind.is(NodeKind.TypeBorrow) {
+        let borrow_node = if annotation.kind.is(NodeKind.TypeSources) && annotation.children.end - annotation.children.begin == 2u32 {
+            node(parsed, child(parsed, annotation, 0u32))
+        } else { annotation }
+        if borrow_node.kind.is(NodeKind.TypeBorrow) && borrow_node.children.end - borrow_node.children.begin == 1u32 {
+            let op = try operator_span(parsed, borrow_node)
+            let is_mut = read bytes[op.begin as usize..op.end as usize] == b"mut"
+            let inner = node(parsed, child(parsed, borrow_node, 0u32))
+            if byte_slice_annotation(bytes, parsed, inner) {
+                return if is_mut { EffectPayload.ByteSlicePointer(PointerAccess.Mut) } else { EffectPayload.BorrowedBytes }
+            }
+            if inner.kind.is(NodeKind.TypeSlice) || inner.kind.is(NodeKind.TypeErased) {
+                return EffectPayload.ByteSlicePointer(if is_mut { PointerAccess.Mut } else { PointerAccess.Read })
+            }
+            if inner.kind.is(NodeKind.TypeName),
+                let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, from, inner) {
+                return if is_mut { EffectPayload.ByteSlicePointer(PointerAccess.Mut) } else { EffectPayload.Value(mettle_types.CopyPayload.Text) }
+            }
+            if let success(pt) = capture product_pointee(sources, declarations, mounts, libraries, from, self_type, inner) {
+                return match pt {
+                    Pointee.Product(p) => if is_mut { EffectPayload.Value(mettle_types.CopyPayload.Store(store.place(Pointee.Product(p), PointerAccess.Mut).id())) }
+                        else { EffectPayload.Value(mettle_types.CopyPayload.ReadProduct(p)) },
+                    Pointee.Enumeration(e) => if is_mut { EffectPayload.Value(mettle_types.CopyPayload.Enumeration(e)) }
+                        else if declarations[e.module_index].enumerations[e.index].copyable { EffectPayload.Value(mettle_types.CopyPayload.Enumeration(e)) }
+                        else { EffectPayload.Value(mettle_types.CopyPayload.ReadEnumeration(e)) },
+                    Pointee.Scalar(s) => EffectPayload.Value(mettle_types.CopyPayload.Scalar(s)),
+                    _ => EffectPayload.ByteSlicePointer(if is_mut { PointerAccess.Mut } else { PointerAccess.Read })
+                }
+            }
+            return EffectPayload.ByteSlicePointer(if is_mut { PointerAccess.Mut } else { PointerAccess.Read })
+        }
+    }
     if annotation.kind.is(NodeKind.TypePointer) {
         let FieldType.Store(tid) =
             try product_field_type(store, sources, declarations, mounts, libraries, from, self_type, annotation) else {
@@ -556,6 +590,11 @@ internal fn product_field_type(read store: mettle_types.TypeStore, read sources:
             Pointee.Scalar(scalar) => FieldType.Store(DataType.from_scalar(scalar).id()),
             Pointee.Product(target) => FieldType.Store(store.product_data(target).id()),
             Pointee.Enumeration(target) => FieldType.Store(store.enumeration_data(target).id()),
+            Pointee.Array(array) => {
+                if let present(dt) = store.find_array_data(array) {
+                    FieldType.Store(dt.id())
+                } else { throw unsupported(annotation.span) }
+            },
             Pointee.Store(tid) => FieldType.Store(tid),
             other => {
                 if let present(dt) = store.find_optional_data(other.optional_payload().or_panic()) {
@@ -597,10 +636,12 @@ internal fn product_field_type(read store: mettle_types.TypeStore, read sources:
 
 internal fn ensure_field_type(mut store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
-    from: usize, self_type: ProductId?, annotation: SyntaxNode): Unit throws CheckError {
+    from: usize, self_type: ProductId?, raw_annotation: SyntaxNode): Unit throws CheckError {
     let source = source_file(sources, from)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
+    var annotation = raw_annotation
+    while annotation.kind.is(NodeKind.TypeGroup) { annotation = node(parsed, child(parsed, annotation, 0u32)) }
     if annotation.kind.is(NodeKind.TypeArray) {
         if let success(arr) = capture scalar_array_annotation(bytes, parsed, annotation) {
             let _ = store.array_data(arr)
@@ -610,6 +651,8 @@ internal fn ensure_field_type(mut store: mettle_types.TypeStore, read sources: L
         if arguments.children.end - arguments.children.begin == 2u32 {
             let ok_node = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
             let err_node = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
+            try ensure_field_type(mut store, sources, declarations, mounts, libraries, from, self_type, ok_node)
+            try ensure_field_type(mut store, sources, declarations, mounts, libraries, from, self_type, err_node)
             let ok = try field_effect_payload(store, sources, declarations, mounts, libraries, from, self_type, ok_node)
             let err = try field_effect_payload(store, sources, declarations, mounts, libraries, from, self_type, err_node)
             let _ = store.outcome_data(OutcomeType(ok, err))
@@ -617,10 +660,25 @@ internal fn ensure_field_type(mut store: mettle_types.TypeStore, read sources: L
     } else if annotation.kind.is(NodeKind.TypeOptional) {
         var inner = node(parsed, child(parsed, annotation, 0u32))
         while inner.kind.is(NodeKind.TypeGroup) { inner = node(parsed, child(parsed, inner, 0u32)) }
-        if let success(pt) = capture product_pointee(sources, declarations, mounts, libraries, from, self_type, inner) {
+        try ensure_field_type(mut store, sources, declarations, mounts, libraries, from, self_type, inner)
+        if inner.kind.is(NodeKind.TypeOutcome) {
+            let arguments = node(parsed, child(parsed, inner, 1u32))
+            if arguments.children.end - arguments.children.begin == 2u32 {
+                let ok_node = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
+                let err_node = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
+                let ok = try field_effect_payload(store, sources, declarations, mounts, libraries, from, self_type, ok_node)
+                let err = try field_effect_payload(store, sources, declarations, mounts, libraries, from, self_type, err_node)
+                let out_dt = store.outcome_data(OutcomeType(ok, err))
+                let _ = store.optional_data(mettle_types.CopyPayload.Store(out_dt.id()))
+            }
+        } else if let success(pt) = capture product_pointee(sources, declarations, mounts, libraries, from, self_type, inner) {
             if let Pointee.Store(tid) = pt { let _ = store.optional_data(mettle_types.CopyPayload.Store(tid)) }
-            else if let Pointee.Array(arr) = pt {
-                let _ = store.array_data(arr)
+            else if let Pointee.Optional(cp) = pt {
+                let inner_opt = store.optional_data(cp)
+                let _ = store.optional_data(mettle_types.CopyPayload.Store(inner_opt.id()))
+            } else if let Pointee.Array(arr) = pt {
+                let arr_dt = store.array_data(arr)
+                let _ = store.optional_data(mettle_types.CopyPayload.Store(arr_dt.id()))
             }
         }
     } else if let present((pointee, origin)) = try sourced_borrow(bytes, parsed, annotation, b"mut"),
@@ -973,7 +1031,8 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
             if let present(tid) = declarations[module_index].typed_annotations.get(annotation.span.begin) {
                 return DataType.Store(*tid)
             }
-            throw unsupported(annotation.span)
+            let inner_dt = try signature_type(store, sources, declarations, layouts, mounts, libraries, module_index, syntax, true, false, false, allow_owned)
+            return try read_optional_data(store, declarations, module_index, annotation.span, mettle_types.CopyPayload.Store(inner_dt.id()))
         }
         let inner = try signature_type(store, sources, declarations, layouts, mounts, libraries, module_index, syntax, true, false, false, allow_owned)
         if let present(payload) = store.copy_payload(inner) { return try read_optional_data(store, declarations, module_index, annotation.span, payload) }

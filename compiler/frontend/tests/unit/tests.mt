@@ -394,9 +394,9 @@ fn transparent_scalar_tuple_aliases(): Unit {
     let checked = (capture check_alias_test_modules(entry, origin)).or_panic()
     let entry = read checked[0usize]
     let holder = read entry.products[0usize]
-    let FieldType.Store(ft0) = holder.fields[0usize].field_type
+    let ft0 = holder.fields[0usize].field_type.id()
     let present(first) = entry.types.product_of(DataType.Store(ft0)) else { panic("expected scalar tuple field") }
-    let FieldType.Store(ft1) = holder.fields[1usize].field_type
+    let ft1 = holder.fields[1usize].field_type.id()
     let present(swapped) = entry.types.product_of(DataType.Store(ft1)) else { panic("expected reordered tuple field") }
     let present(result) = entry.types.product_of(entry.functions[0usize].result) else { panic("expected scalar tuple result") }
     let present(parameter) = entry.types.read_product_place(entry.functions[1usize].parameters[0usize]) else { panic("expected borrowed tuple") }
@@ -1064,7 +1064,7 @@ fn unused_generic_body_requires_owned_abstract_values(): Unit {
 fn scalar_associated_type_selection(): Unit {
     let source = b"const OFFSET: i32 = 0\nfn keep(value: i32.(Pick<bool>).Output): i32.(Pick<bool>).Output { value }\ntype Flag { value: i32.(Pick<i32>).Output }\ninterface Pick<T> { static fn make(): Self.Output; type Output }\n@fallback\nextend i32 implements Pick<bool> { static fn make(): Self.Output { true }; type Output = bool }\nextend i32 implements Pick<bool> { type Output = i32; static fn make(): Self.Output { 7 } }\n@fallback\nextend i32 implements Pick<i32> { type Output = bool; static fn make(): bool { true } }\nfn run(): i32 { let n: i32.(Pick<bool>).Output = i32.(Pick<bool>).make(); if i32.(Pick<i32>).make() { keep(n + OFFSET) } else { 0 } }"
     let (parsed, checked) = (capture check_test_source(source)).or_panic()
-    let FieldType.Store(ft0) = checked.products[0usize].fields[0usize].field_type
+    let ft0 = checked.products[0usize].fields[0usize].field_type.id()
     if !DataType.Store(ft0).is_scalar(Scalar.Bool) {
         panic("field did not use the fallback's associated type")
     }
@@ -1196,7 +1196,7 @@ fn c_product_field_layout(): Unit {
     let Pointee.Product(pointee) = packet_pt.pointee else {
         panic("pointer field lost its access or pointee type")
     }
-    let FieldType.Store(ft2) = packet.fields[2usize].field_type
+    let ft2 = packet.fields[2usize].field_type.id()
     let present(length) = checked.types.product_of(DataType.Store(ft2)) else { panic("expected a by-value field") }
     assert(pointee.is(ProductId(0usize, 0usize)) && length.is(ProductId(0usize, 1usize)), "wrong nominal field identity")
     let packet_layout = packet.layout
@@ -1217,15 +1217,15 @@ fn applied_product_annotation_identity(): Unit {
         failure(error) => panic(error.message)
     }
     let fields = read checked.products[2usize].fields
-    let FieldType.Store(ft0) = fields[0usize].field_type
+    let ft0 = fields[0usize].field_type.id()
     let present(first) = checked.types.product_of(DataType.Store(ft0)) else { panic("expected concrete product field") }
-    let FieldType.Store(ft1) = fields[1usize].field_type
+    let ft1 = fields[1usize].field_type.id()
     let present(same) = checked.types.product_of(DataType.Store(ft1)) else { panic("expected explicit default argument") }
-    let FieldType.Store(ft2) = fields[2usize].field_type
+    let ft2 = fields[2usize].field_type.id()
     let present(other) = checked.types.product_of(DataType.Store(ft2)) else { panic("expected distinct concrete product") }
-    let FieldType.Store(ft3) = fields[3usize].field_type
+    let ft3 = fields[3usize].field_type.id()
     let present(wrapped) = checked.types.product_of(DataType.Store(ft3)) else { panic("expected nested concrete product") }
-    let FieldType.Store(nft0) = checked.products[wrapped.index].fields[0usize].field_type
+    let nft0 = checked.products[wrapped.index].fields[0usize].field_type.id()
     let present(nested) = checked.types.product_of(DataType.Store(nft0)) else {
         panic("expected substituted nested application")
     }
@@ -1521,9 +1521,9 @@ fn fieldless_enum_layout(): Unit {
         wide.variants[2usize].discriminant_bits == 340282366920938463463374607431768211455u128,
         "wide unsigned progression lost high bits")
     let record = read checked.products[0usize]
-    let FieldType.Store(ft1) = record.fields[1usize].field_type
+    let ft1 = record.fields[1usize].field_type.id()
     let present(first_id) = checked.types.enumeration_of(DataType.Store(ft1)) else { panic("expected nominal field") }
-    let FieldType.Store(ft2) = record.fields[2usize].field_type
+    let ft2 = record.fields[2usize].field_type.id()
     let present(second_id) = checked.types.enumeration_of(DataType.Store(ft2)) else { panic("expected nominal field") }
     let record_layout = record.layout
     let layout = record_layout.or_panic()

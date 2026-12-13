@@ -1162,7 +1162,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                 let (field_index, value) = try product_field(context, product, item)
                 if borrowed { try require_borrow_field(value, item.span) }
                 let field_type = context.layouts[product.module_index][product.index].fields[field_index].field_type
-                let FieldType.Store(ftid) = field_type
+                let ftid = field_type.id()
                 let value = if let ValueType.RegionProduct(_, backing) = actual {
                     if let present(SliceBacking.Parameter(_)) = context.types.store.text_backing_of(DataType.Store(ftid)) {
                         if let SliceBacking.Temporary(_) = backing { value } else { ValueType.Text(backing) }
