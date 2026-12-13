@@ -588,6 +588,122 @@ fn is_fat_ptr_like(read program: Program, ty: DataType): bool {
     false
 }
 
+fn is_byte_fat_ptr(read program: Program, ty: DataType): bool {
+    if program.types.byte_slice_pointer_of(ty).is_present() { return true }
+    if program.types.read_byte_product_of(ty).is_present() || program.types.is_raw_byte_pointer(ty) { return true }
+    if program.types.mutable_bytes_of(ty).is_present() ||
+        program.types.exclusive_byte_descriptor_of(ty).is_present() || program.types.is_text_data(ty) { return true }
+    if let present((SliceElement.Byte, _)) = program.types.tracked_slice_of(ty) { return true }
+    if let present((id, _)) = program.types.product_place(ty) { return has_byte_tail(program, id) }
+    if let present(id) = program.types.product_of(ty) { return has_byte_tail(program, id) }
+    if let present((id, _)) = program.types.region_product_of(ty) { return has_byte_tail(program, id) }
+    false
+}
+
+fn compatible_fat_ptr(read program: Program, expected: DataType, actual: DataType): bool {
+    if expected.is(actual) { return true }
+    if let present((e_elem, _)) = program.types.tracked_slice_of(expected) {
+        if let present((a_elem, _)) = program.types.tracked_slice_of(actual) {
+            return match e_elem {
+                SliceElement.Byte => match a_elem { SliceElement.Byte => true, SliceElement.Scalar(s) => s.is(Scalar.U8), _ => false },
+                SliceElement.Scalar(es) => match a_elem { SliceElement.Scalar(as_) => es.is(as_), SliceElement.Byte => es.is(Scalar.U8), _ => false },
+                SliceElement.Product(ep) => match a_elem { SliceElement.Product(ap) => ep.is(ap), _ => false },
+                SliceElement.Enumeration(ee) => match a_elem { SliceElement.Enumeration(ae) => ee.is(ae), _ => false },
+                SliceElement.Store(et) => match a_elem { SliceElement.Store(at) => et.same(at), _ => false },
+                _ => false
+            }
+        }
+        return match e_elem {
+            SliceElement.Byte => is_byte_fat_ptr(program, actual),
+            SliceElement.Scalar(s) => s.is(Scalar.U8) && is_byte_fat_ptr(program, actual),
+            _ => false
+        }
+    }
+    is_byte_fat_ptr(program, expected) && is_byte_fat_ptr(program, actual)
+}
+
+fn backing_array_byte_size(arr: ScalarArray): u64? {
+    let elem_bytes = match arr.element {
+        Scalar.U8 => 1u64,
+        Scalar.U16 => 2u64,
+        Scalar.U32 => 4u64,
+        Scalar.U64 => 8u64,
+        Scalar.U128 => 16u64,
+        _ => { return none }
+    }
+    present((arr.count as u64) * elem_bytes)
+}
+
+fn ext6_pointee_matches_stored(read program: Program, pointee: Pointee, stored_ty: DataType): bool {
+    match pointee {
+        Pointee.Scalar(Scalar.U8) | Pointee.Scalar(Scalar.Unit) => true,
+        Pointee.Scalar(s) => stored_ty.is_scalar(s),
+        Pointee.Product(id) => {
+            if let present(sid) = program.types.product_of(stored_ty) { id.is(sid) }
+            else if let present((sid, _)) = program.types.region_product_of(stored_ty) { id.is(sid) }
+            else if let present(sid) = program.types.read_byte_product_of(stored_ty) { id.is(sid) }
+            else { false }
+        },
+        Pointee.Enumeration(id) => {
+            if let present(sid) = program.types.enumeration_of(stored_ty) { id.is(sid) } else { false }
+        },
+        Pointee.Array(arr) => {
+            if let present(sarr) = program.types.array_of(stored_ty) {
+                return arr.is(sarr)
+            }
+            if let present(cap) = backing_array_byte_size(arr),
+                let present(lay) = mettle_types.store.layout.object_layout(program.types, stored_ty.id()) {
+                return lay.size <= cap
+            }
+            false
+        },
+        Pointee.Optional(payload) => {
+            if let present(sp) = program.types.optional_payload_of(stored_ty) {
+                payload.same_value_type(sp)
+            } else { false }
+        },
+        Pointee.Store(tid) => {
+            if tid.same(stored_ty.id()) || compatible_fat_ptr(program, DataType.Store(tid), stored_ty) {
+                return true
+            }
+            if let present(ep) = program.types.pointer_of(DataType.Store(tid)),
+                let present(ap) = program.types.pointer_of(stored_ty) {
+                let access_ok = match ep.access {
+                    PointerAccess.Read => true,
+                    PointerAccess.Mut => match ap.access { PointerAccess.Mut => true, PointerAccess.Read => false }
+                }
+                let raw_e = match ep.pointee { Pointee.Scalar(Scalar.U8) | Pointee.Scalar(Scalar.Unit) => true, _ => false }
+                let raw_a = match ap.pointee { Pointee.Scalar(Scalar.U8) | Pointee.Scalar(Scalar.Unit) => true, _ => false }
+                return access_ok && (raw_e || raw_a || ep.pointee.identity_key() == ap.pointee.identity_key())
+            }
+            false
+        }
+    }
+}
+
+fn ext6_dest_compatible(read program: Program, dest_ty: DataType, stored_ty: DataType): bool {
+    if let present(ptr) = program.types.pointer_of(dest_ty) {
+        let writable = match ptr.access { PointerAccess.Mut => true, PointerAccess.Read => false }
+        return writable && ext6_pointee_matches_stored(program, ptr.pointee, stored_ty)
+    }
+    if let present((pointee, access)) = program.types.place_of(dest_ty) {
+        let writable = match access {
+            PointerAccess.Mut => true,
+            PointerAccess.Read => match pointee { Pointee.Enumeration(_) => true, _ => false }
+        }
+        return writable && ext6_pointee_matches_stored(program, pointee, stored_ty)
+    }
+    if let present((cell_prod, cell_access)) = program.types.optional_cell_of(dest_ty) {
+        let writable = match cell_access { PointerAccess.Mut => true, PointerAccess.Read => false }
+        if !writable { return false }
+        return match program.types.optional_payload_of(stored_ty) {
+            present(CopyPayload.Store(tid)) => if let present(pid) = program.types.product_of(DataType.Store(tid)) { cell_prod.is(pid) } else { false },
+            _ => if let present(pid) = program.types.product_of(stored_ty) { cell_prod.is(pid) } else { false }
+        }
+    }
+    is_enum_place_value(program, dest_ty) && dest_ty.is(stored_ty)
+}
+
 fn is_borrow_owned_slot(read block: Block, slot: usize): bool {
     let params = block.parameters.len()
     var cursor = slot
@@ -810,12 +926,16 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         return result
     }
     if k == 6u8 {
-        if ext.flags > 1u8 || ext.a >= values.len() || ext.b >= values.len() ||
-            !(is_pointer_like(program, values[ext.a]) || is_enum_place_value(program, values[ext.a])) {
+        if ext.flags > 1u8 || ext.a >= values.len() || ext.b >= values.len() {
             throw InvalidIr(Violation.Operand, span)
         }
         let stored_ty = ext.decode_type()
         try verify_ext_decoded_type(program, stored_ty, span)
+        let dest_ty = values[ext.a]
+        if !(is_pointer_like(program, dest_ty) || is_enum_place_value(program, dest_ty)) ||
+            !ext6_dest_compatible(program, dest_ty, stored_ty) {
+            throw InvalidIr(Violation.Operand, span)
+        }
         let val_ty = values[ext.b]
         let ptr_store_ok = if let present(sp) = program.types.pointer_of(stored_ty), let present(vp) = program.types.pointer_of(val_ty) {
             let access_ok = match sp.access {
@@ -829,7 +949,7 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
             stored_ty.is(val_ty)
         } else { false }
         let val_ok = compatible_operand(program, stored_ty, val_ty) || ptr_store_ok ||
-            (is_fat_ptr_like(program, stored_ty) && is_fat_ptr_like(program, val_ty)) ||
+            compatible_fat_ptr(program, stored_ty, val_ty) ||
             (if let present(inner) = program.types.stored_type(val_ty) { compatible_operand(program, stored_ty, inner) } else { false })
         if !val_ok { throw InvalidIr(Violation.Operand, span) }
         return DataType.from_scalar(Scalar.Unit)

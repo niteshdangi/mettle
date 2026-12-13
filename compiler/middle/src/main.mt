@@ -29,8 +29,9 @@ import intrinsics.{ lower_bytes_eq, lower_pointer_method, lower_ptr_intrinsic, s
 import expressions.{ evaluate, schedule_erasure };
 import control_flow.{ lower_if_guard, lower_if_optional, lower_for_start, lower_for_array,
     lower_for_windows, lower_loop_body, lower_while_single, lower_while_clause, lower_while_guard, lower_transfer };
-import borrow_lowering.lower_borrow_program;
-import mettle_ir.borrow_loans.check_program;
+import borrow_lowering.{ lower_borrow_program, lower_borrow_program_with_reused };
+import mettle_ir.borrow_effects.FunctionEffects;
+import mettle_ir.borrow_loans.{ check_program, check_program_with_summaries };
 import mettle_ir.borrow_check.LoanViolation;
 import values.{ lower_aggregate_work, lower_assignment, lower_binary, lower_call, lower_value_work };
 import places.lower_place_work;
@@ -228,6 +229,15 @@ copy enum LocalEvent {
     Read(usize, Span), Move(usize), Initialize(usize),
     Declare(usize, bool), Assign(usize, Span)
 }
+pub copy type SortTargets {
+    pub ins_swap: usize
+    pub ins_next: usize
+    pub quick_need: usize
+    pub sym_pop: usize
+    pub bs_lt: usize
+    pub bs_ge: usize
+}
+
 copy enum Work {
     ClosureParameter(usize, Span),
     // Erase the value just lowered for an argument (see frontend ErasedArgument).
@@ -249,6 +259,8 @@ copy enum Work {
     PartitionPoint(NodeId, usize, ProductId?, Span), PartitionStep(usize, usize, usize, usize, Span),
     SortSlice(NodeId, usize, Pointee, bool, bool, bool, Span), SortKeyFirst(NodeId, usize, Pointee, usize, usize, usize, usize, Span),
     SortFinishCompare(Pointee, bool, usize, usize, usize, usize, Span),
+    SortStableKeyFirst(NodeId, usize, Pointee, usize, usize, SortTargets, Span),
+    SortStableFinish(bool, usize, usize, SortTargets, Span),
     RetainCollection(NodeId, usize, Pointee, bool, bool, Span),
     RetainStep(Pointee, bool, usize, usize, usize, Span),
     ResizeWith(NodeId, ProductId, Pointee, FunctionId, Span),
@@ -1881,6 +1893,8 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 try control_flow.lower_partition(mut builder, checked, task),
             Work.SortSlice(_, _, _, _, _, _, _) | Work.SortKeyFirst(_, _, _, _, _, _, _, _) | Work.SortFinishCompare(_, _, _, _, _, _, _) =>
                 try control_flow.lower_partition(mut builder, checked, task),
+            Work.SortStableKeyFirst(_, _, _, _, _, _, _) | Work.SortStableFinish(_, _, _, _, _) =>
+                try control_flow.lower_partition(mut builder, checked, task),
             Work.RetainCollection(_, _, _, _, _, _) | Work.RetainStep(_, _, _, _, _, _) | Work.ResizeWith(_, _, _, _, _) | Work.ResizeGrowStep(_, _, _, _, _, _) =>
                 try control_flow.lower_partition(mut builder, checked, task),
             Work.StaticArrayIndex(_, _) | Work.StaticArrayView(_, _) =>
@@ -2197,7 +2211,31 @@ fn static_array_ids(read checked: List<CheckedModule>): Map<usize, usize> {
     take ids
 }
 
+pub type BorrowSummaryCache {
+    pub fn_effects: Map<(usize, usize), FunctionEffects>
+    pub spec_effects: Map<(usize, bool, usize, List<(usize, usize, usize)>), FunctionEffects>
+}
+
+extend BorrowSummaryCache {
+    pub static fn new(): BorrowSummaryCache {
+        BorrowSummaryCache(
+            Map<(usize, usize), FunctionEffects>(),
+            Map<(usize, bool, usize, List<(usize, usize, usize)>), FunctionEffects>()
+        )
+    }
+}
+
 pub fn check_initialization(read sources: List<SourceModule>, mut checked: List<CheckedModule>): Unit throws LoweringError {
+    let empty_reused = Set<(usize, usize)>()
+    let empty_specs = Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>()
+    let empty_cache = BorrowSummaryCache.new()
+    let _ = try check_initialization_with_queries(sources, mut checked, empty_reused, empty_specs, empty_cache, false)
+}
+
+pub fn check_initialization_with_queries(read sources: List<SourceModule>, mut checked: List<CheckedModule>,
+    read reused_fns: Set<(usize, usize)>,
+    read spec_keys_by_fn: Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>,
+    read prev_summaries: BorrowSummaryCache, record_summaries: bool = true): BorrowSummaryCache throws LoweringError {
     let arrays = static_array_ids(checked)
     var store = if checked.is_empty() { mettle_types.TypeStore.new() }
         else { core.mem.replace(mut checked[0usize].types, mettle_types.TypeStore.new()) }
@@ -2232,36 +2270,69 @@ pub fn check_initialization(read sources: List<SourceModule>, mut checked: List<
     }
     if !checked.is_empty() { checked[0usize].types = take store }
     if let present(error) = first_error { throw error }
-    try report_borrows(sources, mut checked)
+    try report_borrows_with_queries(sources, mut checked, reused_fns, spec_keys_by_fn, prev_summaries, record_summaries)
 }
 
 // Runs the borrow IR checker. Both `check` and `lower` invoke this so semantic
 // acceptance and rejection are identical between checking and compilation.
 fn report_borrows(read sources: List<SourceModule>, mut checked: List<CheckedModule>): Unit throws LoweringError {
-    if checked.is_empty() { return }
+    let empty_reused = Set<(usize, usize)>()
+    let empty_specs = Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>()
+    let empty_cache = BorrowSummaryCache.new()
+    let _ = try report_borrows_with_queries(sources, mut checked, empty_reused, empty_specs, empty_cache, false)
+}
+
+fn report_borrows_with_queries(read sources: List<SourceModule>, mut checked: List<CheckedModule>,
+    read reused_fns: Set<(usize, usize)>,
+    read spec_keys_by_fn: Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>,
+    read prev_summaries: BorrowSummaryCache, record_summaries: bool): BorrowSummaryCache throws LoweringError {
+    if checked.is_empty() { return BorrowSummaryCache.new() }
     var store = core.mem.replace(mut checked[0usize].types, mettle_types.TypeStore.new())
     var gaps = List<Span>()
-    var program = lower_borrow_program(sources, checked, mut store, mut gaps)
-    var has_generic_templates = false
-    for fi in 0usize..program.functions.len() {
-        if !program.functions[fi].generic_parameters.is_empty() { has_generic_templates = true; break }
-    }
-    if has_generic_templates {
-        match take capture mettle_ir.specialize.specialize(program, mut store) {
-            success(specialized) => { program = take specialized },
-            failure(err) => {
-                checked[0usize].types = take store
-                throw LoweringError.Unsupported(err.span)
+    var offsets = List<usize>()
+    var program = lower_borrow_program_with_reused(sources, checked, mut store, mut gaps, reused_fns, mut offsets)
+    var cached_summaries = List<FunctionEffects?>()
+    if !reused_fns.is_empty() {
+        for _ in 0usize..program.functions.len() { cached_summaries.push(none) }
+        for m in 0usize..checked.len() {
+            for f in 0usize..checked[m].functions.len() {
+                if !reused_fns.contains((m + 0usize, f + 0usize)) { continue }
+                let idx = offsets[m] + f
+                if idx >= cached_summaries.len() { continue }
+                if let present(sk) = spec_keys_by_fn.get((m + 0usize, f + 0usize)) {
+                    if let present(eff) = prev_summaries.spec_effects.get(sk) {
+                        cached_summaries[idx] = present(eff.duplicate())
+                    }
+                } else if let present(eff) = prev_summaries.fn_effects.get((m + 0usize, f + 0usize)) {
+                    cached_summaries[idx] = present(eff.duplicate())
+                }
             }
         }
     }
-    let errors = check_program(mut program, store)
+    var out_summaries = List<FunctionEffects>()
+    let errors = check_program_with_summaries(mut program, store, cached_summaries, mut out_summaries)
     checked[0usize].types = take store
     for index in 0usize..gaps.len() {
         report_lowering_issue(sources, "borrow checker cannot translate this yet", 0u32, gaps[index])
     }
     if !errors.is_empty() { throw LoweringError.Borrow(errors[0usize].span, errors[0usize].violation) }
     if !gaps.is_empty() { throw LoweringError.BorrowGap(gaps[0usize]) }
+    var next_cache = BorrowSummaryCache.new()
+    if record_summaries {
+        for m in 0usize..checked.len() {
+            for f in 0usize..checked[m].functions.len() {
+                let idx = offsets[m] + f
+                if idx >= out_summaries.len() { continue }
+                if let present(sk) = spec_keys_by_fn.get((m + 0usize, f + 0usize)) {
+                    let sk_copy = (sk.0, sk.1, sk.2, sk.3.as_slice().to_vec())
+                    let _ = next_cache.spec_effects.insert(take sk_copy, out_summaries[idx].duplicate())
+                } else {
+                    let _ = next_cache.fn_effects.insert((m + 0usize, f + 0usize), out_summaries[idx].duplicate())
+                }
+            }
+        }
+    }
+    take next_cache
 }
 
 // Prints one lowering failure with its line and source text, so a run can list them all.
@@ -2323,12 +2394,17 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
             entry = present(FunctionId(index, selected))
         }
         var coro_plans = Map<usize, CoroutinePlan>()
+        var coro_fields = Map<usize, List<DataType>>()
         for function in 0usize..facts.functions.len() {
             if facts.bodies[function].expression_count() == 0usize { continue }
             if let present(kind) = facts.async_functions.get(function) {
                 match kind {
                     AsyncKind.Poll(coro_id, _, _, body_params, _) => {
                         let plan = try plan_coroutine_product(source.syntax, facts.bodies[function], checked, mut store, body_params)
+                        var copied_fields = with_capacity<DataType>(plan.fields.len())
+                        for f in plan.fields.as_slice() { copied_fields.push(f) }
+                        let cidx = coro_id.index
+                        let _ = coro_fields.insert(cidx, take copied_fields)
                         let _ = coro_plans.insert(coro_id.index, take plan)
                     },
                     _ => {}
@@ -2416,11 +2492,12 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
         for product_idx in 0usize..facts.products.len() {
             let product = read facts.products[product_idx]
             let span = source.syntax.nodes[product.declaration.index as usize].span
-            if let present(plan) = coro_plans.get(product_idx) {
-                var copied_fields = with_capacity<DataType>(plan.fields.len())
-                for f in plan.fields.as_slice() { copied_fields.push(f) }
-                products.push(present(Product(take copied_fields, span, false, none, false, none)))
-                continue
+            match take coro_fields.remove(product_idx) {
+                present(fields) => {
+                    products.push(present(Product(take fields, span, false, none, false, none)))
+                    continue
+                },
+                none => {}
             }
             if product.generic_template {
                 products.push(none)

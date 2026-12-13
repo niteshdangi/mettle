@@ -148,7 +148,7 @@ pub fn declare_nominals(read sources: List<SourceModule>, read declarations: Lis
             if header.application.is_present() || header.tuple_fields.is_present() { continue }
             let ty = registry.store.declare_product(canonical_name(sources, owner, header.name.as_slice()), header.copyable)
             { let copied0 = ty; let _ = registry.products.insert((owner, index), copied0) }
-            registry.store.register_native_product(ProductId(owner, index), ty)
+            registry.store.register_native_product(ProductId(owner, index), ty, !header.regions.is_empty())
             var parameters = List<TypeId>()
             for parameter in header.parameters.as_slice() {
                 parameters.push(registry.store.declare_parameter(parameter.name.as_slice().to_vec(), false, !parameter.unsized))
@@ -877,7 +877,9 @@ pub fn link_instances(read sources: List<SourceModule>, read declarations: List<
                 }
                 if !complete { waiting = true; continue }
                 let instance = registry.store.instantiate_product(origin, take arguments)
-                registry.store.register_native_product(ProductId(owner, index), { let copied0 = instance; copied0 })
+                let has_region = !declarations[owner].products[index].regions.is_empty() ||
+                    !declarations[application.origin.module_index].products[application.origin.index].regions.is_empty()
+                registry.store.register_native_product(ProductId(owner, index), { let copied0 = instance; copied0 }, has_region)
                 let _ = registry.products.insert((owner, index), instance)
                 advanced = true
             }
@@ -990,7 +992,9 @@ pub fn register_application_product(read sources: List<SourceModule>, read decla
         store_args.push(ty)
     }
     let instance = registry.store.instantiate_product(origin_ty, take store_args)
-    registry.store.register_native_product(id, { let copied0 = instance; copied0 })
+    let has_region = !declarations[id.module_index].products[id.index].regions.is_empty() ||
+        !declarations[origin.module_index].products[origin.index].regions.is_empty()
+    registry.store.register_native_product(id, { let copied0 = instance; copied0 }, has_region)
     let _ = registry.products.insert((id.module_index, id.index), instance)
 }
 

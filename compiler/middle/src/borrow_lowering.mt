@@ -1,5 +1,6 @@
 // Lowers checked bodies to the borrow IR, following bootstrap/lowering. A body
 // using a construct not handled here is reported as a gap, never passed silently.
+import alloc.hash_map.Set
 import alloc.vec.List
 import mettle_foundation.Span
 import mettle_frontend.{ AsyncKind, Binding, BodyFacts, CheckedModule, SourceFile, SourceModule, source_file }
@@ -2414,6 +2415,14 @@ fn lower_body(read source: SourceFile, read facts: BodyFacts, read context: Cont
 // One borrow IR function per checked function, in module then function order.
 pub fn lower_borrow_program(read sources: List<SourceModule>, read checked: List<CheckedModule>,
     mut types: mettle_types.TypeStore, mut gaps: List<Span>): BorrowProgram {
+    let no_reused = Set<(usize, usize)>()
+    var unused_offsets = List<usize>()
+    lower_borrow_program_with_reused(sources, checked, mut types, mut gaps, no_reused, mut unused_offsets)
+}
+
+pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read checked: List<CheckedModule>,
+    mut types: mettle_types.TypeStore, mut gaps: List<Span>, read reused_functions: Set<(usize, usize)>,
+    mut out_offsets: List<usize>): BorrowProgram {
     var context = Context(List<Signature>(), List<usize>(), List<List<Signature>>())
     if !checked.is_empty() {
         for shape in 0usize..checked[0usize].erased_shapes.len() {
@@ -2471,13 +2480,14 @@ pub fn lower_borrow_program(read sources: List<SourceModule>, read checked: List
                 !body_kind.is(NodeKind.Name) && !body_kind.is(NodeKind.TypeName)
             let is_async_ctor = if let present(kind) = facts.async_functions.get(function),
                 let AsyncKind.Constructor(_, _) = *kind { true } else { false }
-            if function < facts.bodies.len() && facts.bodies[function].expression_count() != 0usize &&
+            let is_reused = reused_functions.contains((module_index + 0usize, function + 0usize))
+            if !is_reused && function < facts.bodies.len() && facts.bodies[function].expression_count() != 0usize &&
                 !signature.is_c_import() {
                 match take capture lower_body(source, facts.bodies[function], context, signature, index, mut types, mut closures) {
                     success(body) => { lowered = present(take body) },
                     failure(gap) => { let at = gap.span; gaps.push(at) }
                 }
-            } else if has_source_body && !is_async_ctor {
+            } else if !is_reused && has_source_body && !is_async_ctor {
                 let gap_span = span
                 gaps.push(gap_span)
             }
@@ -2513,5 +2523,6 @@ pub fn lower_borrow_program(read sources: List<SourceModule>, read checked: List
             borrow_statics.push(BorrowStatic(List<u8>(), sty, smut, static_span, none))
         }
     }
+    out_offsets = take context.offsets
     BorrowProgram(take functions, take borrow_statics, take destructors, none)
 }

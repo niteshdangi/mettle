@@ -37,6 +37,14 @@ extend PathEffects {
         }
         true
     }
+
+    pub fn duplicate(): PathEffects {
+        var out = List<PathPlaces>()
+        for index in 0usize..self.items.len() {
+            out.push(PathPlaces(self.items[index].path.duplicate(), self.items[index].places.duplicate()))
+        }
+        PathEffects(take out)
+    }
 }
 
 pub fn same_places(read left: PlaceSet, read right: PlaceSet): bool {
@@ -91,5 +99,15 @@ extend FunctionEffects {
             same_view_effects(self.write_dependencies, other.write_dependencies) &&
             same_places(self.overwrites, other.overwrites) && self.returns.same(other.returns) &&
             self.disjoint_writes.same(other.disjoint_writes) && self.static_returns.same(other.static_returns)
+    }
+
+    pub fn duplicate(): FunctionEffects {
+        var absent = List<Path>()
+        for index in 0usize..self.absent_returns.len() {
+            absent.push(self.absent_returns[index].duplicate())
+        }
+        FunctionEffects(self.writes.duplicate(), self.wild_writes.duplicate(), self.retained.duplicate(),
+            self.write_dependencies.duplicate(), self.overwrites.duplicate(), self.returns.duplicate(),
+            take absent, self.disjoint_writes.duplicate(), self.static_returns.duplicate())
     }
 }

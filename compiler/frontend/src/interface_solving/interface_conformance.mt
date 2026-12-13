@@ -1355,15 +1355,20 @@ fn coherence_term_implements(read declarations: List<Declarations>, read arena: 
 
 fn coherence_bounds_satisfied(read declarations: List<Declarations>, read arena: List<CoherenceTerm>,
     read subst: List<usize?>, read var_bounds: List<List<CoherenceBound>>,
-    read by_contract: Map<(usize, usize), List<CoherenceImpl>>): bool {
+    read by_contract: Map<(usize, usize), List<CoherenceImpl>>): CoherenceMatch {
     var visited = List<(usize, usize, usize)>()
+    var status = CoherenceMatch.Proven
     for vid in 0usize..var_bounds.len() {
         match coherence_var_bounds_ok(declarations, arena, subst, var_bounds, by_contract, vid, mut visited) {
-            CoherenceMatch.Proven | CoherenceMatch.Recursive => {},
-            CoherenceMatch.Disproven | CoherenceMatch.DepthLimit => { return false }
+            CoherenceMatch.Proven => {},
+            CoherenceMatch.Recursive => {
+                if let CoherenceMatch.Proven = status { status = CoherenceMatch.Recursive }
+            },
+            CoherenceMatch.DepthLimit => { status = CoherenceMatch.DepthLimit },
+            CoherenceMatch.Disproven => { return CoherenceMatch.Disproven }
         }
     }
-    true
+    status
 }
 
 fn extension_has_fallback(read bytes: [u8], read parsed: mettle_syntax.Parsed, extension: ActiveItem): bool {
@@ -1870,13 +1875,20 @@ internal fn check_implementation_coherence(read sources: List<SourceModule>, rea
                         break
                     }
                 }
-                if unified && coherence_bounds_satisfied(declarations, arena, subst, var_bounds, by_contract) {
+                if unified {
+                    let bound_status = coherence_bounds_satisfied(declarations, arena, subst, var_bounds, by_contract)
                     let report = if a.is_library { b.span }
                         else if b.is_library { a.span }
                         else if a.span.source == b.span.source {
                             if b.span.begin >= a.span.begin { b.span } else { a.span }
                         } else if b.owner > a.owner { b.span } else { a.span }
-                    throw CheckError(CheckPhase.Type, report, "overlapping implementations cannot be selected by order")
+                    match bound_status {
+                        CoherenceMatch.Proven | CoherenceMatch.Recursive =>
+                            throw CheckError(CheckPhase.Type, report, "overlapping implementations cannot be selected by order"),
+                        CoherenceMatch.DepthLimit =>
+                            throw CheckError(CheckPhase.Type, report, "coherence check exceeded recursion depth limit"),
+                        CoherenceMatch.Disproven => {}
+                    }
                 }
             }
         }

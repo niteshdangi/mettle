@@ -2,10 +2,21 @@ import alloc.hash_map.Map
 import alloc.vec.List
 import mettle_ir.VerifiedProgram
 import mettle_frontend as frontend
-import mettle_middle.{ borrow_message, check_initialization, lower }
+import mettle_middle.{ BorrowSummaryCache, borrow_message, check_initialization, check_initialization_with_queries, lower }
 
-pub import mettle_frontend.{ CheckError, CheckPhase, LibraryRoot, ModuleLink, ModuleVisibility, SourceFile, SourceModule, TestFunction, source_file, active_items, expand_modules, imported_module_candidates, module_declarations, library_references, prepare_test_functions, refresh_inline_items, shadows_library }
+pub import mettle_frontend.{ CheckError, CheckPhase, LibraryRoot, ModuleLink, ModuleVisibility, QueryStats, SourceFile, SourceModule, TestFunction, source_file, active_items, expand_modules, imported_module_candidates, module_declarations, library_references, prepare_test_functions, refresh_inline_items, shadows_library }
 pub import mettle_middle.LoweringError
+
+pub type QueryCache {
+    frontend: frontend.QueryCache
+    borrows: BorrowSummaryCache
+}
+
+extend QueryCache {
+    pub static fn new(): QueryCache {
+        QueryCache(frontend.QueryCache.new(), BorrowSummaryCache.new())
+    }
+}
 
 pub copy enum CompileError { Check(CheckError), Lower(LoweringError) }
 
@@ -43,6 +54,43 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
         failure(error) => throw CompileError.Check(error)
     }
     if let failure(error) = take capture check_initialization(sources, mut checked) { throw lowering_error(error) }
+}
+
+pub fn check_modules_with_queries(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
+    executable: bool, mut detail: alloc.string.String, read libraries: Map<List<u8>, usize>,
+    config_fingerprint: u64, mut queries: QueryCache): QueryStats throws CompileError {
+    let (checked_raw, next_snapshot, stats, reused_fns, spec_keys_by_fn) = match take capture frontend.check_modules_with_queries(
+        sources, mounts, executable, mut detail, libraries, config_fingerprint, queries.frontend) {
+        success(tuple) => take tuple,
+        failure(error) => throw CompileError.Check(error)
+    }
+    var checked = take checked_raw
+    var next_borrows = match take capture check_initialization_with_queries(
+        sources, mut checked, reused_fns, spec_keys_by_fn, queries.borrows, true) {
+        success(summaries) => take summaries,
+        failure(error) => throw lowering_error(error)
+    }
+    // Preserve cached borrow summaries for carried-forward library functions and transitive specializations.
+    let kept_fns = next_snapshot.function_keys()
+    for fn_k in kept_fns.as_slice() {
+        let m = fn_k.0
+        let f = fn_k.1
+        if !next_borrows.fn_effects.contains_key((m + 0usize, f + 0usize)),
+            let present(eff) = queries.borrows.fn_effects.get((m + 0usize, f + 0usize)) {
+            let _ = next_borrows.fn_effects.insert((m + 0usize, f + 0usize), eff.duplicate())
+        }
+    }
+    let kept_specs = next_snapshot.instance_keys()
+    for sp_k in kept_specs.as_slice() {
+        if !next_borrows.spec_effects.contains_key(sp_k),
+            let present(eff) = queries.borrows.spec_effects.get(sp_k) {
+            let sk_copy = (sp_k.0, sp_k.1, sp_k.2, sp_k.3.as_slice().to_vec())
+            let _ = next_borrows.spec_effects.insert(take sk_copy, eff.duplicate())
+        }
+    }
+    queries.frontend.commit(take next_snapshot)
+    queries.borrows = take next_borrows
+    stats
 }
 
 pub fn compile_modules(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,

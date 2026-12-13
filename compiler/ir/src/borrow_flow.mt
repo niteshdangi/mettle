@@ -559,6 +559,14 @@ extend ViewEffects {
         self.items.push(ViewEffect(destination.duplicate(), take sources))
         true
     }
+
+    pub fn duplicate(): ViewEffects {
+        var out = List<ViewEffect>()
+        for index in 0usize..self.items.len() {
+            out.push(ViewEffect(self.items[index].destination.duplicate(), self.items[index].sources.duplicate()))
+        }
+        ViewEffects(take out)
+    }
 }
 
 // What a `Within` bound permits a callee to retain: views in the source

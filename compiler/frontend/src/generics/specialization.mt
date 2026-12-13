@@ -1888,7 +1888,10 @@ fn value_to_data(mut store: mettle_types.TypeStore, value: ValueType): DataType 
 internal fn intern_specialization(mut store: mettle_types.TypeStore, take request: Specialization, read sources: List<SourceModule>,
     read layouts: List<List<ProductState>>, mut declarations: List<Declarations>,
     mut instances: Map<(usize, bool, usize, List<(usize, usize, usize)>), FunctionId>,
-    mut pending: Deque<DefinitionWork>): FunctionId throws CheckError {
+    mut pending: Deque<DefinitionWork>,
+    read reusable_instances: Set<(usize, bool, usize, List<(usize, usize, usize)>)>,
+    mut reused_keys: List<(usize, bool, usize, List<(usize, usize, usize)>)>,
+    mut new_instance_keys: Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>): FunctionId throws CheckError {
     let owner = request.declaration.module_index
     let declaration = request.declaration.index
     let (explicit, read_types, result, error, result_source) = match take request.arguments {
@@ -1925,8 +1928,15 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
                 take parameters, false, 0usize, InlineHint.Default, false, false, none, none, none, none, List<usize>()))
             let default_index = index
             let _ = declarations[owner].interface_defaults.insert(take default_index, (definition, instance))
+            let is_reusable = reusable_instances.contains(key)
+            let key_copy = (key.0, key.1, key.2, key.3.as_slice().to_vec())
             let _ = instances.insert(take key, FunctionId(owner, index))
-            pending.push_back(DefinitionWork(FunctionId(owner, index), List<GenericArgument>()))
+            if is_reusable {
+                reused_keys.push(take key_copy)
+            } else {
+                let _ = new_instance_keys.insert((owner, index), take key_copy)
+                pending.push_back(DefinitionWork(FunctionId(owner, index), List<GenericArgument>()))
+            }
             return FunctionId(owner, index)
         }
     }
@@ -2035,14 +2045,23 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
     let index = declarations[owner].functions.len()
     declarations[owner].parameter_owners.push(declaration)
     declarations[owner].functions.push(take function)
+    let is_reusable = helpers.is_empty() && reusable_instances.contains(key)
+    let key_copy = (key.0, key.1, key.2, key.3.as_slice().to_vec())
     let _ = instances.insert(take key, FunctionId(owner, index))
-    pending.push_back(DefinitionWork(FunctionId(owner, index), take explicit))
-    for helper in take helpers {
-        let helper_index = declarations[owner].functions.len()
-        let parameter_owner = declarations[owner].parameter_owners[index]
-        declarations[owner].parameter_owners.push(parameter_owner)
-        declarations[owner].functions.push(take helper)
-        pending.push_back(DefinitionWork(FunctionId(owner, helper_index), List<GenericArgument>()))
+    if is_reusable {
+        reused_keys.push(take key_copy)
+    } else {
+        if helpers.is_empty() {
+            let _ = new_instance_keys.insert((owner, index), take key_copy)
+        }
+        pending.push_back(DefinitionWork(FunctionId(owner, index), take explicit))
+        for helper in take helpers {
+            let helper_index = declarations[owner].functions.len()
+            let parameter_owner = declarations[owner].parameter_owners[index]
+            declarations[owner].parameter_owners.push(parameter_owner)
+            declarations[owner].functions.push(take helper)
+            pending.push_back(DefinitionWork(FunctionId(owner, helper_index), List<GenericArgument>()))
+        }
     }
     FunctionId(owner, index)
 }

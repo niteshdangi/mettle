@@ -760,6 +760,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                             if layouts[product.module_index][product.index].region_field.is_none() {
                                 throw unsupported(annotation.span)
                             }
+                            let _ = store.region_product(product, SliceBacking.Parameter(parameter))
                             resolved_parameters.push((parameter, GenericType.FormatMessage(product)))
                         } else if let GenericType.DeferredOutcome(slot, id) = generic.parameters[parameter] {
                             let annotation = node(parsed, id)

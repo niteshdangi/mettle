@@ -416,8 +416,12 @@ fn check_usage(): i32 {
     2
 }
 
+fn is_supported_target(read value: OsStr): bool {
+    value.same(os_str_from_text("x86_64-unknown-linux-gnu"))
+}
+
 fn supported_target(read value: OsStr): bool {
-    if value.same(os_str_from_text("x86_64-unknown-linux-gnu")) { return true }
+    if is_supported_target(value) { return true }
     io.eprint("mettle: error[feature]: native compilation supports only the hosted x86_64-unknown-linux-gnu target\n")
     false
 }

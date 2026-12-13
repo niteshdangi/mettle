@@ -13,29 +13,43 @@ import mettle_syntax.macros.Origin
 import super.{ MacroSource, load_source, report_check_error, report_module_error, report_read_error, report_source }
 
 fn load_module(read source: path.Path, index: usize, package_index: usize, parent: usize?,
-    read features: List<String>, debug_assertions: bool): (SourceModule, MacroSource)? throws io.Error {
+    read features: List<String>, debug_assertions: bool,
+    read overrides: Map<path.PathBuf, List<u8>>, quiet: bool = false): (SourceModule, MacroSource)? throws io.Error {
     if index > 4294967295usize {
-        io.eprint("error[limit]: source indices exceed the 32-bit span representation\n")
+        if !quiet { io.eprint("error[limit]: source indices exceed the 32-bit span representation\n") }
         return none
     }
-    let loaded = match take capture load_source(source) {
-        success(content) => take content,
-        failure(error) => {
-            let _ = try report_read_error(source, error)
+    let bytes = if let present(live) = overrides.get(source.to_path_buf()) {
+        if live.len() > 4294967295usize {
+            if !quiet { io.eprint("error[limit] 0:0 source file must be smaller than 4 GiB\n") }
             return none
         }
-    }
-    let present(bytes) = loaded else {
-        io.eprint("error[limit] 0:0 source file must be smaller than 4 GiB\n")
-        return none
+        live.as_slice().to_vec()
+    } else {
+        let loaded = match take capture load_source(source) {
+            success(content) => take content,
+            failure(error) => {
+                if !quiet { let _ = try report_read_error(source, error) }
+                return none
+            }
+        }
+        let present(file_bytes) = loaded else {
+            if !quiet { io.eprint("error[limit] 0:0 source file must be smaller than 4 GiB\n") }
+            return none
+        }
+        take file_bytes
     }
     let parsed = parse(bytes.as_slice(), index as u32)
     let no_origins = List<Origin>()
-    if try report_source(source, bytes.as_slice(), parsed.diagnostics, no_origins.as_slice()) != 0 { return none }
+    if !quiet {
+        if try report_source(source, bytes.as_slice(), parsed.diagnostics, no_origins.as_slice()) != 0 { return none }
+    } else if parsed.diagnostics.error_count != 0usize {
+        return none
+    }
     let items = match take capture active_items(bytes.as_slice(), parsed, features, debug_assertions) {
         success(items) => take items,
         failure(error) => {
-            let _ = try report_check_error(source, bytes.as_slice(), error, no_origins.as_slice())
+            if !quiet { let _ = try report_check_error(source, bytes.as_slice(), error, no_origins.as_slice()) }
             return none
         }
     }
@@ -113,14 +127,16 @@ pub parent type PackageSources {
     pub parent executable: bool
     pub parent root_assemblies: List<u32>
     pub parent root_features: List<String>
+    pub parent package_features: List<List<String>>
 }
 
 pub parent fn load_graph(read graph: PackageGraph, read library_dir: path.Path, debug_assertions: bool,
-    harness_build: bool = false): PackageSources? throws io.Error {
+    harness_build: bool = false, quiet: bool = false): PackageSources? throws io.Error {
     if !graph.build_scripts.is_empty() || !graph.macros.is_empty() {
-        io.eprint("mettle: error[feature]: native compilation does not execute build scripts or procedural macros yet\n")
+        if !quiet { io.eprint("mettle: error[feature]: native compilation does not execute build scripts or procedural macros yet\n") }
         return none
     }
+    let no_overrides = Map<path.PathBuf, List<u8>>()
     var sources = List<SourceModule>()
     var paths = List<ModulePath>()
     var seen = Map<path.PathBuf, Unit>()
@@ -134,30 +150,31 @@ pub parent fn load_graph(read graph: PackageGraph, read library_dir: path.Path, 
         let source = match read package.entry {
             present(entry) => entry.as_path(),
             none => {
-                io.eprint("mettle: error[internal]: selected target package has no source entry\n")
+                if !quiet { io.eprint("mettle: error[internal]: selected target package has no source entry\n") }
                 return none
             }
         }
         if seen.insert(source.to_path_buf(), ()).is_present() {
-            io.eprint("error[name]: source file has more than one module identity\n")
+            if !quiet { io.eprint("error[name]: source file has more than one module identity\n") }
             return none
         }
         let index = sources.len()
-        let present((module_source, expansion)) = try load_module(source, index, package_index, none, package.features, debug_assertions) else { return none }
+        let present((module_source, expansion)) = try load_module(source, index, package_index, none, package.features, debug_assertions, no_overrides, quiet) else { return none }
         paths.push(ModulePath(source.to_path_buf(), source.parent().or_panic().to_path_buf(), take expansion))
         sources.push(take module_source)
         source_indices.push(present(index))
     }
     var loaded = PackageSources(take sources, take paths, package_mounts(graph, source_indices),
-        Map<List<u8>, usize>(), !graph.packages[0usize].is_library, List<u32>(), List<String>())
+        Map<List<u8>, usize>(), !graph.packages[0usize].is_library, List<u32>(), List<String>(), List<List<String>>())
     if !try discover_modules(mut loaded, mut seen, graph.packages.as_slice(), List<String>(),
-        library_dir, debug_assertions, harness_build) { return none }
+        library_dir, debug_assertions, harness_build, no_overrides, quiet) { return none }
     present(take loaded)
 }
 
 fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit>,
     read packages: [ResolvedPackage], read standalone_features: List<String>,
-    read library_dir: path.Path, debug_assertions: bool, harness_build: bool): bool throws io.Error {
+    read library_dir: path.Path, debug_assertions: bool, harness_build: bool,
+    read overrides: Map<path.PathBuf, List<u8>>, quiet: bool = false): bool throws io.Error {
     let first_library = loaded.mounts.len()
     let mount_libraries = !library_dir.as_os_str().is_empty()
     if mount_libraries {
@@ -173,14 +190,16 @@ fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit
         let declarations = match take capture module_declarations(loaded.sources, owner) {
             success(declarations) => take declarations,
             failure(error) => {
-                let _ = try report_module_error(loaded, owner, error)
+                if !quiet { let _ = try report_module_error(loaded, owner, error) }
                 return false
             }
         }
         for declaration in take declarations {
             if loaded.sources[owner].modules.contains_key(declaration.name) {
-                let _ = try report_module_error(loaded, owner,
-                    CheckError(CheckPhase.Name, declaration.span, "duplicate module"))
+                if !quiet {
+                    let _ = try report_module_error(loaded, owner,
+                        CheckError(CheckPhase.Name, declaration.span, "duplicate module"))
+                }
                 return false
             }
             let directory = loaded.paths[owner].children.join(path.path_buf_from_bytes(declaration.name.as_slice()))
@@ -191,7 +210,7 @@ fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit
                 let items = match take capture active_items(source.bytes.as_slice(), source.syntax, features, debug_assertions, present(body)) {
                     success(items) => take items,
                     failure(error) => {
-                        let _ = try report_module_error(loaded, owner, error)
+                        if !quiet { let _ = try report_module_error(loaded, owner, error) }
                         return false
                     }
                 }
@@ -209,17 +228,21 @@ fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit
             if flat_exists == nested_exists {
                 let reason = if flat_exists { "external module matches both source paths" }
                     else { "external module source file does not exist" }
-                let _ = try report_module_error(loaded, owner,
-                    CheckError(CheckPhase.Name, declaration.span, reason))
+                if !quiet {
+                    let _ = try report_module_error(loaded, owner,
+                        CheckError(CheckPhase.Name, declaration.span, reason))
+                }
                 return false
             }
             let source = try fs.canonicalize(if flat_exists { flat.as_path() } else { nested.as_path() })
             if seen.insert(source.to_path_buf(), ()).is_present() {
-                let _ = try report_module_error(loaded, owner,
-                    CheckError(CheckPhase.Name, declaration.span, "source file has more than one module identity"))
+                if !quiet {
+                    let _ = try report_module_error(loaded, owner,
+                        CheckError(CheckPhase.Name, declaration.span, "source file has more than one module identity"))
+                }
                 return false
             }
-            let present((module_source, expansion)) = try load_module(source.as_path(), index, package_index, present(owner), features, debug_assertions) else { return false }
+            let present((module_source, expansion)) = try load_module(source.as_path(), index, package_index, present(owner), features, debug_assertions, overrides, quiet) else { return false }
             let _ = loaded.sources[owner].modules.insert(take declaration.name, ModuleLink(index, declaration.visibility))
             loaded.paths.push(ModulePath(take source, take directory, take expansion))
             loaded.sources.push(take module_source)
@@ -237,8 +260,10 @@ fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit
             let nested_exists = try regular_source(nested.as_path())
             if !flat_exists && !nested_exists { continue }
             if flat_exists && nested_exists {
-                let _ = try report_module_error(loaded, target_owner,
-                    CheckError(CheckPhase.Name, candidate_span, "external module matches both source paths"))
+                if !quiet {
+                    let _ = try report_module_error(loaded, target_owner,
+                        CheckError(CheckPhase.Name, candidate_span, "external module matches both source paths"))
+                }
                 return false
             }
             let source = try fs.canonicalize(if flat_exists { flat.as_path() } else { nested.as_path() })
@@ -248,7 +273,7 @@ fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit
             let target_features = if target_pkg < packages.len() { read packages[target_pkg].features }
                 else if packages.is_empty() && target_pkg == 0usize { read standalone_features }
                 else { read no_features }
-            let present((module_source, expansion)) = try load_module(source.as_path(), index, target_pkg, present(target_owner), target_features, debug_assertions) else { return false }
+            let present((module_source, expansion)) = try load_module(source.as_path(), index, target_pkg, present(target_owner), target_features, debug_assertions, overrides, quiet) else { return false }
             let _ = loaded.sources[target_owner].modules.insert(take candidate_name, ModuleLink(index, ModuleVisibility.Private))
             loaded.paths.push(ModulePath(take source, take directory, take expansion))
             loaded.sources.push(take module_source)
@@ -268,26 +293,32 @@ fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit
                 }
                 let library_package = first_library + root as usize
                 if package_index >= first_library && library_package > package_index {
-                    let _ = try report_module_error(loaded, owner,
-                        CheckError(CheckPhase.Name, span, "native library dependency must follow core <- alloc <- std"))
+                    if !quiet {
+                        let _ = try report_module_error(loaded, owner,
+                            CheckError(CheckPhase.Name, span, "native library dependency must follow core <- alloc <- std"))
+                    }
                     return false
                 }
                 if loaded.libraries.contains_key(spelling) { continue }
                 let directory = library_dir.join(root.spelling())
                 let entry = directory.join("module.mt")
                 if !try regular_source(entry.as_path()) {
-                    let _ = try report_module_error(loaded, owner,
-                        CheckError(CheckPhase.Name, span, "native library root requires NAME/module.mt in --library-dir"))
+                    if !quiet {
+                        let _ = try report_module_error(loaded, owner,
+                            CheckError(CheckPhase.Name, span, "native library root requires NAME/module.mt in --library-dir"))
+                    }
                     return false
                 }
                 let canonical = try fs.canonicalize(entry.as_path())
                 if seen.insert(canonical.to_path_buf(), ()).is_present() {
-                    let _ = try report_module_error(loaded, owner,
-                        CheckError(CheckPhase.Name, span, "source file has more than one module identity"))
+                    if !quiet {
+                        let _ = try report_module_error(loaded, owner,
+                            CheckError(CheckPhase.Name, span, "source file has more than one module identity"))
+                    }
                     return false
                 }
                 let index = loaded.sources.len()
-                let present((module_source, expansion)) = try load_module(canonical.as_path(), index, library_package, none, no_features, debug_assertions) else { return false }
+                let present((module_source, expansion)) = try load_module(canonical.as_path(), index, library_package, none, no_features, debug_assertions, overrides, quiet) else { return false }
                 let _ = loaded.libraries.insert(take spelling, index)
                 loaded.paths.push(ModulePath(take canonical, take directory, take expansion))
                 loaded.sources.push(take module_source)
@@ -295,7 +326,7 @@ fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit
         }
         owner += 1usize
     }
-    try expand_loaded(mut loaded, packages, standalone_features, debug_assertions, harness_build)
+    try expand_loaded(mut loaded, packages, standalone_features, debug_assertions, harness_build, quiet)
 }
 
 fn remap_origin_span(read previous: [Origin], span: Span): Span {
@@ -325,13 +356,14 @@ fn compose_origins(read previous: [Origin], read current: [Origin]): List<Origin
 }
 
 fn expand_loaded(mut loaded: PackageSources, read packages: [ResolvedPackage],
-    read standalone_features: List<String>, debug_assertions: bool, harness_build: bool): bool throws io.Error {
+    read standalone_features: List<String>, debug_assertions: bool, harness_build: bool, quiet: bool = false): bool throws io.Error {
     var feature_sets = List<List<String>>()
     if packages.is_empty() {
         feature_sets.push(standalone_features.clone())
     } else {
         for package in packages { feature_sets.push(package.features.clone()) }
     }
+    loaded.package_features = feature_sets.clone()
     if harness_build { loaded.root_features = feature_sets[0usize].clone() }
     let no_features = List<String>()
     var converged = false
@@ -342,7 +374,7 @@ fn expand_loaded(mut loaded: PackageSources, read packages: [ResolvedPackage],
             feature_sets, debug_assertions, mut detail) {
             success(result) => take result,
             failure(error) => {
-                let _ = try report_module_error(loaded, error.span.source as usize, error, detail.as_text())
+                if !quiet { let _ = try report_module_error(loaded, error.span.source as usize, error, detail.as_text()) }
                 return false
             }
         }
@@ -358,17 +390,21 @@ fn expand_loaded(mut loaded: PackageSources, read packages: [ResolvedPackage],
             let features = if package_index < feature_sets.len() { read feature_sets[package_index] } else { read no_features }
             let syntax = parse_expanded(expansion.bytes.as_slice(), current as u32, expansion.assemblies.as_slice())
             if syntax.diagnostics.error_count != 0usize {
-                let original = source_file(loaded.sources, current).bytes.as_slice()
-                let source = loaded.paths[current].source.as_path()
-                let _ = try report_source(source, original, syntax.diagnostics, expansion.origins.as_slice())
+                if !quiet {
+                    let original = source_file(loaded.sources, current).bytes.as_slice()
+                    let source = loaded.paths[current].source.as_path()
+                    let _ = try report_source(source, original, syntax.diagnostics, expansion.origins.as_slice())
+                }
                 return false
             }
             let items = match take capture active_items(expansion.bytes.as_slice(), syntax, features, debug_assertions) {
                 success(items) => take items,
                 failure(error) => {
-                    let original = source_file(loaded.sources, current).bytes.as_slice()
-                    let source = loaded.paths[current].source.as_path()
-                    let _ = try report_check_error(source, original, error, expansion.origins.as_slice())
+                    if !quiet {
+                        let original = source_file(loaded.sources, current).bytes.as_slice()
+                        let source = loaded.paths[current].source.as_path()
+                        let _ = try report_check_error(source, original, error, expansion.origins.as_slice())
+                    }
                     return false
                 }
             }
@@ -387,7 +423,7 @@ fn expand_loaded(mut loaded: PackageSources, read packages: [ResolvedPackage],
             }
             if current == 0usize && harness_build { loaded.root_assemblies = take expansion.assemblies }
             if let failure(error) = capture refresh_inline_items(mut loaded.sources, current, features, debug_assertions) {
-                let _ = try report_module_error(loaded, current, error)
+                if !quiet { let _ = try report_module_error(loaded, current, error) }
                 return false
             }
         }
@@ -399,23 +435,32 @@ fn expand_loaded(mut loaded: PackageSources, read packages: [ResolvedPackage],
     if !converged {
         let error = CheckError(CheckPhase.Macro, Span(last_changed as u32, 0u32, 0u32),
             "macro expansion did not converge within 32 passes")
-        let _ = try report_module_error(loaded, last_changed, error)
+        if !quiet { let _ = try report_module_error(loaded, last_changed, error) }
         return false
     }
     true
 }
 
 pub parent fn load_single_graph(read source: path.Path, read features: List<String>, read library_dir: path.Path,
-    debug_assertions: bool, harness_build: bool = false): PackageSources? throws io.Error {
-    let present((module_source, expansion)) = try load_module(source, 0, 0, none, features, debug_assertions) else { return none }
+    debug_assertions: bool, harness_build: bool = false, quiet: bool = false): PackageSources? throws io.Error {
+    let no_overrides = Map<path.PathBuf, List<u8>>()
+    let present((module_source, expansion)) = try load_module(source, 0, 0, none, features, debug_assertions, no_overrides, quiet) else { return none }
     let canonical = try fs.canonicalize(source)
-    try load_standalone_modules(take canonical, take module_source, take expansion, features, library_dir,
-        debug_assertions, harness_build)
+    try load_standalone_modules_with_overrides(take canonical, take module_source, take expansion, features, library_dir,
+        debug_assertions, no_overrides, harness_build, quiet)
 }
 
 pub parent fn load_standalone_modules(take canonical: path.PathBuf, take module_source: SourceModule, take expansion: MacroSource,
     read features: List<String>, read library_dir: path.Path, debug_assertions: bool,
-    harness_build: bool = false): PackageSources? throws io.Error {
+    harness_build: bool = false, quiet: bool = false): PackageSources? throws io.Error {
+    let no_overrides = Map<path.PathBuf, List<u8>>()
+    try load_standalone_modules_with_overrides(take canonical, take module_source, take expansion, features, library_dir,
+        debug_assertions, no_overrides, harness_build, quiet)
+}
+
+pub parent fn load_standalone_modules_with_overrides(take canonical: path.PathBuf, take module_source: SourceModule, take expansion: MacroSource,
+    read features: List<String>, read library_dir: path.Path, debug_assertions: bool,
+    read overrides: Map<path.PathBuf, List<u8>>, harness_build: bool = false, quiet: bool = false): PackageSources? throws io.Error {
     var sources = List<SourceModule>()
     sources.push(take module_source)
     var paths = List<ModulePath>()
@@ -426,8 +471,8 @@ pub parent fn load_standalone_modules(take canonical: path.PathBuf, take module_
     var mounts = List<Map<List<u8>, usize>>()
     mounts.push(Map<List<u8>, usize>())
     var loaded = PackageSources(take sources, take paths, take mounts, Map<List<u8>, usize>(), true,
-        List<u32>(), List<String>())
+        List<u32>(), List<String>(), List<List<String>>())
     if !try discover_modules(mut loaded, mut seen, List<ResolvedPackage>().as_slice(), features, library_dir,
-        debug_assertions, harness_build) { return none }
+        debug_assertions, harness_build, overrides, quiet) { return none }
     present(take loaded)
 }

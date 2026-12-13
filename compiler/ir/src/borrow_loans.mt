@@ -133,6 +133,13 @@ fn limit_error(read program: BorrowProgram, index: usize, mut errors: List<LoanE
 }
 
 pub fn check_program(mut program: BorrowProgram, read types: TypeStore): List<LoanError> {
+    let empty_cached = List<FunctionEffects?>()
+    var unused_out = List<FunctionEffects>()
+    check_program_with_summaries(mut program, types, empty_cached, mut unused_out)
+}
+
+pub fn check_program_with_summaries(mut program: BorrowProgram, read types: TypeStore,
+    read cached_summaries: List<FunctionEffects?>, mut out_summaries: List<FunctionEffects>): List<LoanError> {
     let count = program.functions.len()
     var errors = List<LoanError>()
     var summaries = List<FunctionEffects>()
@@ -142,13 +149,22 @@ pub fn check_program(mut program: BorrowProgram, read types: TypeStore): List<Lo
     var by_rank = List<usize>()
     var queued = List<bool>()
     for f in 0usize..count {
-        summaries.push(FunctionEffects.empty())
         dependents.push(Origins.empty())
         facts.push(none)
         by_rank.push(f + 0usize)
         { let copied0 = true; queued.push(copied0) }
+        if f < cached_summaries.len(), let present(eff) = cached_summaries[f].as_view() {
+            summaries.push(eff.duplicate())
+        } else {
+            summaries.push(FunctionEffects.empty())
+        }
     }
-    for f in 0usize..count { by_rank[rank[f]] = f }
+    for f in 0usize..count {
+        by_rank[rank[f]] = f
+        if f < cached_summaries.len() && cached_summaries[f].is_present() {
+            queued[rank[f]] = false
+        }
+    }
     var lowest = 0usize
     var steps = 0usize
     while lowest < count {
@@ -190,6 +206,9 @@ pub fn check_program(mut program: BorrowProgram, read types: TypeStore): List<Lo
     }
     for f in 0usize..count {
         if let present(info) = facts[f].as_view() { check_loans(program.functions[f], types, info, mut errors) }
+    }
+    if errors.is_empty() {
+        out_summaries = take summaries
     }
     errors
 }

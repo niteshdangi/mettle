@@ -12,7 +12,7 @@ import super.places.indexed_loan_base
 import super.erasure.{ erased_call, erased_local, store_erased_shape }
 import super.store_support.{ copy_payload_to_store_id, identity_to_generic_arg, identity_to_value_type, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 import super.super.interface_solving.interfaces
-import super.super.types.nominal_types.product_pointee
+import super.super.types.nominal_types.{ product_pointee, signature_type }
 
 internal copy enum ReceiverCall { Checked(ValueType?), Resolve(FunctionId?, bool) }
 
@@ -808,6 +808,55 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
     none
 }
 
+fn can_inline_sort_closure<region r>(read context: Context<region r>, closure_arg: NodeId, by_key: bool): bool {
+    let parsed = read context.source.syntax
+    let closure = node(parsed, ungroup(parsed, closure_arg))
+    if !closure.kind.is(NodeKind.Closure) || closure.children.end - closure.children.begin != 3u32 { return false }
+    let inputs = node(parsed, child(parsed, closure, 0u32))
+    let expected_params = if by_key { 1u32 } else { 2u32 }
+    if inputs.children.end - inputs.children.begin != expected_params { return false }
+    let p0 = node(parsed, child(parsed, inputs, 0u32))
+    if p0.children.end - p0.children.begin != 2u32 { return false }
+    if !by_key {
+        let p1 = node(parsed, child(parsed, inputs, 1u32))
+        if p1.children.end - p1.children.begin != 2u32 { return false }
+    }
+    if by_key {
+        let ret_ann = node(parsed, child(parsed, closure, 1u32))
+        let success(Pointee.Scalar(_)) = capture product_pointee(context.sources, context.declarations, context.mounts, context.libraries, context.owner.module_index, none, ret_ann) else {
+            return false
+        }
+    }
+    true
+}
+
+fn validate_sort_param_annotation<region r>(read context: Context<region r>, param: SyntaxNode, expected: Pointee): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    if param.children.end - param.children.begin != 2u32 { return }
+    let ann = node(parsed, child(parsed, param, 1u32))
+    let raw = if ann.kind.is(NodeKind.TypeBorrow) && ann.children.end - ann.children.begin >= 1u32 {
+        node(parsed, child(parsed, ann, 0u32))
+    } else { ann }
+    if let success(actual_pt) = capture product_pointee(context.sources, context.declarations, context.mounts, context.libraries, context.owner.module_index, none, raw) {
+        if actual_pt.identity_key() != expected.identity_key() {
+            throw CheckError(CheckPhase.Type, ann.span, "sort comparator parameter type does not match slice element type")
+        }
+        return
+    }
+    let actual_dt = try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
+        context.mounts, context.libraries, context.owner.module_index, raw, true, false, false, true)
+    let matches = match expected {
+        Pointee.Scalar(s) => if let present(sc) = store_scalar(actual_dt.id()) { sc.is(s) } else { false },
+        Pointee.Product(p) => if let present(ap) = context.types.store.product_of(actual_dt) { p.is(ap) } else { false },
+        Pointee.Enumeration(e) => if let present(ae) = context.types.store.enumeration_of(actual_dt) { e.is(ae) } else { false },
+        Pointee.Store(tid) => actual_dt.id().same(tid),
+        _ => false
+    }
+    if !matches {
+        throw CheckError(CheckPhase.Type, ann.span, "sort comparator parameter type does not match slice element type")
+    }
+}
+
 internal fn check_sort_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
     closure_arg: NodeId, known_elem: Pointee?, list: ProductId?, by_key: bool, stable: bool, reachable: bool): ValueType? throws CheckError {
     let parsed = read context.source.syntax
@@ -822,7 +871,10 @@ internal fn check_sort_call<region r>(read context: Context<region r>, mut body:
     if inputs.children.end - inputs.children.begin != expected_params { throw unsupported(inputs.span) }
     let p0 = node(parsed, child(parsed, inputs, 0u32))
     if p0.children.end - p0.children.begin != 2u32 { throw unsupported(p0.span) }
-    let elem_pt = if let present(pt) = known_elem { pt } else {
+    let elem_pt = if let present(pt) = known_elem {
+        try validate_sort_param_annotation(context, p0, pt)
+        pt
+    } else {
         let ann0 = node(parsed, child(parsed, p0, 1u32))
         try product_pointee(context.sources, context.declarations, context.mounts, context.libraries, context.owner.module_index, none, ann0)
     }
@@ -842,6 +894,7 @@ internal fn check_sort_call<region r>(read context: Context<region r>, mut body:
     if !by_key {
         let p1 = node(parsed, child(parsed, inputs, 1u32))
         if p1.children.end - p1.children.begin != 2u32 { throw unsupported(p1.span) }
+        try validate_sort_param_annotation(context, p1, elem_pt)
         let id1 = try name(bytes, parsed, node(parsed, child(parsed, p1, 0u32)))
         body.bind_local(take id1, super.super.Local(present(elem_vt), Binding.Local(slot_a + 1usize), false))
     }
@@ -988,7 +1041,8 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         let part_res = try check_partition_call(context, mut body, id, arguments, element, present(product), reachable)
         return part_res
     }
-    if (spelling == b"sort_by_key" || spelling == b"sort_unstable_by" || spelling == b"sort_unstable_by_key") && arguments.children.end - arguments.children.begin == 1u32,
+    if (spelling == b"sort_by" || spelling == b"sort_by_key" || spelling == b"sort_unstable_by" || spelling == b"sort_unstable_by_key") && arguments.children.end - arguments.children.begin == 1u32,
+        can_inline_sort_closure(context, child(parsed, arguments, 0u32), spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key"),
         let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
         !application.arguments.is_empty(), let present(pointee) = context.types.store.identity_pointee(application.arguments[0usize]),
         let present(alloc_root) = context.libraries.get(b"alloc".to_vec()),
@@ -1001,7 +1055,8 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
         }
         let sort_res = try check_sort_call(context, mut body, id, child(parsed, arguments, 0u32), present(pointee), present(product),
-            spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key", spelling == b"sort_by_key", reachable)
+            spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key",
+            spelling == b"sort_by" || spelling == b"sort_by_key", reachable)
         return ReceiverCall.Checked(sort_res)
     }
     if (spelling == b"retain" || spelling == b"retain_mut") && arguments.children.end - arguments.children.begin == 1u32,
@@ -1445,7 +1500,8 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 return ReceiverCall.Checked(res)
             }
         }
-        if (spelling == b"sort_unstable_by" || spelling == b"sort_by_key") && arguments.children.end - arguments.children.begin == 1u32 {
+        if (spelling == b"sort_unstable_by" || spelling == b"sort_by_key") && arguments.children.end - arguments.children.begin == 1u32 &&
+            can_inline_sort_closure(context, child(parsed, arguments, 0u32), spelling == b"sort_by_key") {
             let is_by_key = spelling == b"sort_by_key"
             let res = try check_sort_call(context, mut body, id, child(parsed, arguments, 0u32), none, present(product), is_by_key, is_by_key, reachable)
             return ReceiverCall.Checked(res)
@@ -2205,7 +2261,8 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                 return try check_partition_call(context, mut body, id, arguments, se, none, reachable)
             }
         }
-        if (spelling == b"sort_by" || spelling == b"sort_unstable_by" || spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key") && arguments.children.end - arguments.children.begin == 1u32 {
+        if (spelling == b"sort_by" || spelling == b"sort_unstable_by" || spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key") && arguments.children.end - arguments.children.begin == 1u32 &&
+            can_inline_sort_closure(context, child(parsed, arguments, 0u32), spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key") {
             let is_mut_slice = match actual {
                 ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut) => true,
                 ValueType.Store(tid) => {
@@ -2240,7 +2297,8 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                 else { present(Pointee.Store(elem_tid)) }
             } else { none }
             return ReceiverCall.Checked(try check_sort_call(context, mut body, id, child(parsed, arguments, 0u32), known_elem, none,
-                spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key", spelling == b"sort_by_key", reachable))
+                spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key",
+                spelling == b"sort_by" || spelling == b"sort_by_key", reachable))
         }
     }
     if view_measure {

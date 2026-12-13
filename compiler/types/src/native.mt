@@ -77,7 +77,14 @@ pub type NativeNominals {
     pub read_slice_generic_params: Map<(usize, usize), TypeId>
     pub generic_params_interned: bool
     pub pending_products: List<ProductId>
+    pub pending_region_products: List<ProductId>
     pub pending_enumerations: List<EnumId>
+    pub known_products: List<ProductId>
+    pub known_region_products: List<ProductId>
+    pub known_enumerations: List<EnumId>
+    pub demand_param_regions: Map<usize, bool>
+    pub synced_param_regions: Map<usize, bool>
+    pub in_primitive_init: bool
     pub views_synced: usize
     pub erasures_synced: usize
 }
@@ -104,18 +111,24 @@ extend NativeNominals {
             Map<usize, TypeId>(), Map<u32, usize>(),
             Map<usize, TypeId>(), Map<usize, TypeId>(), Map<usize, TypeId>(),
             Map<(u8, usize), TypeId>(), Map<(usize, usize), TypeId>(), false,
-            List<ProductId>(), List<EnumId>(), 0usize, 0usize)
+            List<ProductId>(), List<ProductId>(), List<EnumId>(),
+            List<ProductId>(), List<ProductId>(), List<EnumId>(),
+            Map<usize, bool>(), Map<usize, bool>(), false,
+            0usize, 0usize)
     }
 }
 
 extend TypeStore {
-    pub mut fn register_native_product(id: ProductId, ty: TypeId) {
+    pub mut fn register_native_product(id: ProductId, ty: TypeId, has_region: bool = false) {
         let key = ty.index
         let _ = self.native.products.insert((id.module_index, id.index), ty)
         if !self.native.product_of.contains_key(key) {
             let _ = self.native.product_of.insert(key, ProductId(id.module_index, id.index))
         }
-        self.native.pending_products.push(id)
+        self.native.pending_products.push(ProductId(id.module_index, id.index))
+        if has_region {
+            self.native.pending_region_products.push(ProductId(id.module_index, id.index))
+        }
     }
 
     pub mut fn register_native_enumeration(id: EnumId, ty: TypeId) {
@@ -422,6 +435,7 @@ extend TypeStore {
         var payloads = List<TypeId>()
         let first_pass = self.native.views_synced == 0usize
         if first_pass {
+            self.native.in_primitive_init = true
             let _ = self.text_data(SliceBacking.Static)
             let _ = self.mutable_bytes(SliceBacking.Static)
             let _ = self.mutable_bytes(SliceBacking.Anonymous)
@@ -455,6 +469,7 @@ extend TypeStore {
             let _ = self.field_byte_tail()
             let _ = self.field_mutable_region_bytes()
             self.intern_generic_params()
+            self.native.in_primitive_init = false
         }
         for e_idx in self.native.erasures_synced..self.native.erasures.len() {
             let _ = self.field_erased_pointer(PointerAccess.Read, e_idx)
@@ -487,8 +502,22 @@ extend TypeStore {
                 let _ = self.tracked_slice(SliceElement.Store(ty), SliceBacking.Anonymous)
             }
         }
+        var used_param_regions = List<usize>()
+        var new_param_regions = List<usize>()
+        for pk in self.native.demand_param_regions.keys() {
+            let p = *pk
+            { let v = p; used_param_regions.push(v) }
+            if !{ let k = p; self.native.synced_param_regions.contains_key(k) } {
+                { let v = p; new_param_regions.push(v) }
+            }
+        }
+        let old_known_enums = self.native.known_enumerations.len()
+        let old_known_rprods = self.native.known_region_products.len()
+        let old_known_prods = self.native.known_products.len()
         while let present(id) = self.native.pending_enumerations.pop() {
-            let present(ty) = self.enumeration_id_type(id) else { continue }
+            let e_mod = id.module_index
+            let e_idx = id.index
+            let present(ty) = self.enumeration_id_type(EnumId(e_mod, e_idx)) else { continue }
             { let copied0 = ty; payloads.push(copied0) }
             var ecomps = List<TypeId>()
             { let copied0 = ty; ecomps.push(copied0) }
@@ -497,49 +526,60 @@ extend TypeStore {
             var ercomps = List<TypeId>()
             { let copied0 = erview; ercomps.push(copied0) }
             let _ = self.structural(AggregateKind.Optional, take ercomps)
-            let _ = self.tracked_slice(SliceElement.Enumeration(id), SliceBacking.Static)
-            let _ = self.tracked_slice(SliceElement.Enumeration(id), SliceBacking.Anonymous)
-            for p_idx in 0usize..16usize {
-                let _ = self.tracked_slice(SliceElement.Enumeration(id), SliceBacking.Parameter(p_idx))
+            let _ = self.tracked_slice(SliceElement.Enumeration(EnumId(e_mod, e_idx)), SliceBacking.Static)
+            let _ = self.tracked_slice(SliceElement.Enumeration(EnumId(e_mod, e_idx)), SliceBacking.Anonymous)
+            for p_idx in used_param_regions.as_slice() {
+                let _ = self.tracked_slice(SliceElement.Enumeration(EnumId(e_mod, e_idx)), SliceBacking.Parameter(p_idx))
             }
+            self.native.known_enumerations.push(EnumId(e_mod, e_idx))
+        }
+        while let present(id) = self.native.pending_region_products.pop() {
+            let p_mod = id.module_index
+            let p_idx = id.index
+            if self.product_id_type(ProductId(p_mod, p_idx)).is_none() { continue }
+            let _ = self.region_product(ProductId(p_mod, p_idx), SliceBacking.Static)
+            let _ = self.region_product(ProductId(p_mod, p_idx), SliceBacking.Anonymous)
+            let _ = self.exclusive_byte_descriptor(ProductId(p_mod, p_idx), SliceBacking.Static)
+            let _ = self.exclusive_byte_descriptor(ProductId(p_mod, p_idx), SliceBacking.Anonymous)
+            for rp_idx in used_param_regions.as_slice() {
+                let pb = SliceBacking.Parameter(rp_idx)
+                let _ = self.region_product(ProductId(p_mod, p_idx), pb)
+                let _ = self.exclusive_byte_descriptor(ProductId(p_mod, p_idx), pb)
+            }
+            self.native.known_region_products.push(ProductId(p_mod, p_idx))
         }
         while let present(id) = self.native.pending_products.pop() {
-            let present(ty) = self.product_id_type(id) else { continue }
+            let p_mod = id.module_index
+            let p_idx = id.index
+            let present(ty) = self.product_id_type(ProductId(p_mod, p_idx)) else { continue }
             { let copied0 = ty; payloads.push(copied0) }
-            let _ = self.tracked_slice(SliceElement.Product(id), SliceBacking.Static)
-            let _ = self.tracked_slice(SliceElement.Product(id), SliceBacking.Anonymous)
-            let _ = self.region_product(id, SliceBacking.Static)
-            let _ = self.region_product(id, SliceBacking.Anonymous)
-            let _ = self.exclusive_byte_descriptor(id, SliceBacking.Static)
-            let _ = self.exclusive_byte_descriptor(id, SliceBacking.Anonymous)
-            for p_idx in 0usize..16usize {
-                let pb = SliceBacking.Parameter(p_idx)
-                let _ = self.tracked_slice(SliceElement.Product(id), pb)
-                let _ = self.region_product(id, pb)
-                let _ = self.exclusive_byte_descriptor(id, pb)
+            let _ = self.tracked_slice(SliceElement.Product(ProductId(p_mod, p_idx)), SliceBacking.Static)
+            let _ = self.tracked_slice(SliceElement.Product(ProductId(p_mod, p_idx)), SliceBacking.Anonymous)
+            for rp_idx in used_param_regions.as_slice() {
+                let _ = self.tracked_slice(SliceElement.Product(ProductId(p_mod, p_idx)), SliceBacking.Parameter(rp_idx))
             }
-            let pkey = (id.module_index, id.index)
-            if !self.native.read_byte_products.contains_key(pkey) {
+            self.native.known_products.push(ProductId(p_mod, p_idx))
+            if !self.native.read_byte_products.contains_key((p_mod, p_idx)) {
                 let rb = self.declare_product(b"<read_bytes>".to_vec(), true)
                 var rfields = List<TypeField>()
                 { let copied0 = ptr_u8; rfields.push(TypeField.named(b"data", copied0)) }
                 rfields.push(TypeField.named(b"len", TypeId.usize()))
                 self.define_product(rb, take rfields)
                 let rkey = rb.index
-                { let k = pkey; let v = rb; let _ = self.native.read_byte_products.insert(k, v) }
-                { let k = rkey; let v = id; let _ = self.native.read_byte_product_of.insert(k, v) }
+                { let k = (p_mod, p_idx); let v = rb; let _ = self.native.read_byte_products.insert(k, v) }
+                { let k = rkey; let v = ProductId(p_mod, p_idx); let _ = self.native.read_byte_product_of.insert(k, v) }
             }
-            if !self.native.raw_byte_products.contains_key(pkey) {
+            if !self.native.raw_byte_products.contains_key((p_mod, p_idx)) {
                 let raw = self.declare_product(b"<raw_bytes>".to_vec(), true)
                 var bfields = List<TypeField>()
                 { let copied0 = ptr_u8; bfields.push(TypeField.named(b"data", copied0)) }
                 bfields.push(TypeField.named(b"len", TypeId.usize()))
                 self.define_product(raw, take bfields)
                 let bkey = raw.index
-                { let k = pkey; let v = raw; let _ = self.native.raw_byte_products.insert(k, v) }
-                { let k = bkey; let v = id; let _ = self.native.raw_byte_product_of.insert(k, v) }
+                { let k = (p_mod, p_idx); let v = raw; let _ = self.native.raw_byte_products.insert(k, v) }
+                { let k = bkey; let v = ProductId(p_mod, p_idx); let _ = self.native.raw_byte_product_of.insert(k, v) }
             }
-            if !self.native.optional_cells.contains_key((id.module_index, id.index, 0u8)) {
+            if !self.native.optional_cells.contains_key((p_mod, p_idx, 0u8)) {
                 var comps = List<TypeId>()
                 { let copied0 = ty; comps.push(copied0) }
                 let opt = self.structural(AggregateKind.Optional, take comps)
@@ -551,21 +591,33 @@ extend TypeStore {
                 let mview = self.view_type(opt, ParameterMode.Mut)
                 let rkey = rview.index
                 let mkey = mview.index
-                { let k = (id.module_index, id.index, 0u8); let v = rview; let _ = self.native.optional_cells.insert(k, v) }
-                { let k = (id.module_index, id.index, 1u8); let v = mview; let _ = self.native.optional_cells.insert(k, v) }
-                { let k = rkey; let v = (id, PointerAccess.Read); let _ = self.native.optional_cell_of.insert(k, v) }
-                { let k = mkey; let v = (id, PointerAccess.Mut); let _ = self.native.optional_cell_of.insert(k, v) }
+                { let k = (p_mod, p_idx, 0u8); let v = rview; let _ = self.native.optional_cells.insert(k, v) }
+                { let k = (p_mod, p_idx, 1u8); let v = mview; let _ = self.native.optional_cells.insert(k, v) }
+                { let k = rkey; let v = (ProductId(p_mod, p_idx), PointerAccess.Read); let _ = self.native.optional_cell_of.insert(k, v) }
+                { let k = mkey; let v = (ProductId(p_mod, p_idx), PointerAccess.Mut); let _ = self.native.optional_cell_of.insert(k, v) }
             }
             let prod_rview = self.view_type(ty, ParameterMode.Read)
             var rpcomps = List<TypeId>()
             { let copied0 = prod_rview; rpcomps.push(copied0) }
             let _ = self.structural(AggregateKind.Optional, take rpcomps)
-            let _ = self.field_region_product(id, 0usize, PointerAccess.Read)
-            let _ = self.field_region_product(id, 0usize, PointerAccess.Mut)
-            let _ = self.field_region_product(id, 1usize, PointerAccess.Read)
-            let _ = self.field_region_product(id, 1usize, PointerAccess.Mut)
-            let _ = self.field_erased_mut_write(id, 0usize)
-            let _ = self.field_erased_mut_write(id, 1usize)
+        }
+        for p_idx in new_param_regions.as_slice() {
+            let k = p_idx
+            let _ = self.native.synced_param_regions.insert(k, true)
+            let pb = SliceBacking.Parameter(p_idx)
+            for ki in 0usize..old_known_enums {
+                let id = self.native.known_enumerations[ki]
+                let _ = self.tracked_slice(SliceElement.Enumeration(id), pb)
+            }
+            for ki in 0usize..old_known_rprods {
+                let id = self.native.known_region_products[ki]
+                let _ = self.region_product(id, pb)
+                let _ = self.exclusive_byte_descriptor(id, pb)
+            }
+            for ki in 0usize..old_known_prods {
+                let id = self.native.known_products[ki]
+                let _ = self.tracked_slice(SliceElement.Product(id), pb)
+            }
         }
         for index in stored..self.entries.len() {
             let ty = self.type_at(index)
@@ -934,6 +986,9 @@ extend TypeStore {
             SliceBacking.Static => RegionId.static_region(),
             SliceBacking.Anonymous => RegionId.unspecified(),
             SliceBacking.Parameter(index) => {
+                if !self.native.in_primitive_init {
+                    { let k = index; let _ = self.native.demand_param_regions.insert(k, true) }
+                }
                 if let present(found) = self.native.param_regions.get(index) { return *found }
                 let reg = self.regions.bound(RegionScope(0u32, 0u32), b"param".to_vec())
                 let rkey = reg.index

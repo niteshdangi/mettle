@@ -524,6 +524,7 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
             TypeWork.PushTuplePointer(access) => {
                 let value = values.pop().or_panic()
                 let tid = pointer_identity(sources, declarations, libraries, mut registry, access, value)
+                if tid.is_unknown() { throw unsupported(Span(0u32, 0u32, 0u32)) }
                 tuple_components.push(tid)
             },
             TypeWork.PushTupleText => {
@@ -611,6 +612,7 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                             } else { PointerAccess.Read }
                             let success(payload) = resolved else { throw unsupported(actual.span) }
                             let tid = pointer_identity(sources, declarations, libraries, mut registry, access, payload)
+                            if tid.is_unknown() { throw unsupported(actual.span) }
                             work.push(TypeWork.Bind(frame, present(TypeIdentity.Store(tid))))
                         } else if byte_slice_annotation(source.bytes.as_slice(), parsed, actual) ||
                             actual.kind.is(NodeKind.TypeSlice) {
@@ -717,6 +719,7 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
             },
             TypeWork.BindPointer(frame, access) => {
                 let tid = pointer_identity(sources, declarations, libraries, mut registry, access, values.pop().or_panic())
+                if tid.is_unknown() { throw unsupported(frame.actuals.span) }
                 let argument = TypeIdentity.Store(tid)
                 let stored = argument
                 let parameter = if frame.is_enum {

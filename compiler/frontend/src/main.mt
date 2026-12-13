@@ -818,7 +818,7 @@ extend ModuleVisibility {
 }
 pub copy type ModuleLink { pub index: usize; pub visibility: ModuleVisibility }
 
-pub copy type ActiveItem { id: NodeId; offset: u32; test_entry: bool }
+pub copy type ActiveItem { pub id: NodeId; offset: u32; test_entry: bool }
 
 pub type TestFunction {
     pub path: List<List<u8>>
@@ -2131,6 +2131,365 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
     failed
 }
 
+pub copy type QueryStats {
+    pub library_hits: usize
+    pub function_hits: usize
+    pub instance_hits: usize
+}
+
+type FunctionQueryEntry {
+    body_hash: u64
+    eligible: bool
+    callees: List<(usize, usize)>
+}
+
+type InstanceQueryEntry {
+    callees: List<(usize, usize)>
+    spec_callees: List<(usize, bool, usize, List<(usize, usize, usize)>)>
+}
+
+pub type QuerySnapshot {
+    decl_fingerprint: u64
+    library_digests: Map<List<u8>, u64>
+    functions: Map<(usize, usize), FunctionQueryEntry>
+    instances: Map<(usize, bool, usize, List<(usize, usize, usize)>), InstanceQueryEntry>
+}
+
+extend QuerySnapshot {
+    pub fn function_keys(): List<(usize, usize)> {
+        var out = List<(usize, usize)>()
+        for k in self.functions.keys() {
+            out.push((k.0 + 0usize, k.1 + 0usize))
+        }
+        out
+    }
+
+    pub fn instance_keys(): List<(usize, bool, usize, List<(usize, usize, usize)>)> {
+        var out = List<(usize, bool, usize, List<(usize, usize, usize)>)>()
+        for k in self.instances.keys() {
+            out.push(clone_spec_key(k))
+        }
+        out
+    }
+}
+
+pub type QueryCache {
+    snapshot: QuerySnapshot?
+}
+
+extend QueryCache {
+    pub static fn new(): QueryCache {
+        QueryCache(none)
+    }
+
+    pub mut fn commit(take next: QuerySnapshot): Unit {
+        self.snapshot = present(take next)
+    }
+}
+
+fn qhash_u64(seed: u64, value: u64): u64 {
+    var hash = seed
+    var remaining = value
+    for _ in 0usize..8usize {
+        hash = (hash ^ (remaining & 255u64)).wrapping_mul(1099511628211u64)
+        remaining = remaining >> 8u64
+    }
+    hash
+}
+
+fn qhash_bytes(seed: u64, read bytes: [u8]): u64 {
+    var hash = seed
+    for b in bytes {
+        hash = (hash ^ (b as u64)).wrapping_mul(1099511628211u64)
+    }
+    hash
+}
+
+fn clone_spec_key(read key: (usize, bool, usize, List<(usize, usize, usize)>)): (usize, bool, usize, List<(usize, usize, usize)>) {
+    (key.0, key.1, key.2, key.3.as_slice().to_vec())
+}
+
+fn clone_fn_entry(read entry: FunctionQueryEntry): FunctionQueryEntry {
+    FunctionQueryEntry(entry.body_hash, entry.eligible, entry.callees.as_slice().to_vec())
+}
+
+fn clone_inst_entry(read entry: InstanceQueryEntry): InstanceQueryEntry {
+    var specs = with_capacity<(usize, bool, usize, List<(usize, usize, usize)>)>(entry.spec_callees.len())
+    for item in entry.spec_callees.as_slice() {
+        specs.push(clone_spec_key(item))
+    }
+    InstanceQueryEntry(entry.callees.as_slice().to_vec(), take specs)
+}
+
+fn is_const_fn_decl(read bytes: [u8], read parsed: Parsed, decl_id: NodeId): bool {
+    let decl = node(parsed, decl_id)
+    let count = decl.children.end - decl.children.begin
+    var offset = 0u32
+    while offset < count {
+        let part = node(parsed, child(parsed, decl, offset))
+        if part.kind.is(NodeKind.Attribute) || part.kind.is(NodeKind.Visibility) {
+            offset += 1u32
+            continue
+        }
+        if part.kind.is(NodeKind.Modifier) {
+            if read bytes[part.span.begin as usize..part.span.end as usize] == b"const" { return true }
+            offset += 1u32
+            continue
+        }
+        break
+    }
+    false
+}
+
+fn has_global_asm_items(read sources: List<SourceModule>): bool {
+    for si in 0usize..sources.len() {
+        let sf = source_file(sources, si)
+        let bytes = sf.bytes.as_slice()
+        for item in sources[si].items.as_slice() {
+            let n = node(sf.syntax, item.id)
+            if n.kind.is(NodeKind.Assembly) { return true }
+            if n.kind.is(NodeKind.MacroInvocation) {
+                let text = read bytes[n.span.begin as usize..n.span.end as usize]
+                if text.len() >= 10usize {
+                    var pos = 0usize
+                    while pos + 10usize <= text.len() {
+                        if read text[pos..pos + 10usize] == b"global_asm" { return true }
+                        pos += 1usize
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn append_excluded_span(mut map: Map<usize, List<(usize, usize)>>, key: usize, span: (usize, usize)): Unit {
+    let s0 = span.0
+    let s1 = span.1
+    let present(list) = map.get_mut(key + 0usize) else {
+        var list = List<(usize, usize)>()
+        list.push((s0 + 0usize, s1 + 0usize))
+        let _ = map.insert(key + 0usize, take list)
+        return
+    }
+    list.push((s0 + 0usize, s1 + 0usize))
+}
+
+fn append_reverse_dep(mut map: Map<(usize, usize), List<(usize, usize)>>, key: (usize, usize), caller: (usize, usize)): Unit {
+    let k0 = key.0
+    let k1 = key.1
+    let c0 = caller.0
+    let c1 = caller.1
+    let present(list) = map.get_mut((k0 + 0usize, k1 + 0usize)) else {
+        var list = List<(usize, usize)>()
+        list.push((c0 + 0usize, c1 + 0usize))
+        let _ = map.insert((k0 + 0usize, k1 + 0usize), take list)
+        return
+    }
+    list.push((c0 + 0usize, c1 + 0usize))
+}
+
+fn append_spec_rev_dep(mut map: Map<(usize, bool, usize, List<(usize, usize, usize)>), List<(usize, bool, usize, List<(usize, usize, usize)>)>>,
+    read key: (usize, bool, usize, List<(usize, usize, usize)>),
+    take caller: (usize, bool, usize, List<(usize, usize, usize)>)): Unit {
+    let present(list) = map.get_mut(key) else {
+        var list = List<(usize, bool, usize, List<(usize, usize, usize)>)>()
+        list.push(take caller)
+        let _ = map.insert(clone_spec_key(key), take list)
+        return
+    }
+    list.push(take caller)
+}
+
+fn span_less(a: (usize, usize), b: (usize, usize)): bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+fn sift_down_spans(mut spans: List<(usize, usize)>, start: usize, end: usize): Unit {
+    var root = start
+    while root * 2usize + 1usize < end {
+        let left = root * 2usize + 1usize
+        var swap_idx = root
+        if span_less(spans[swap_idx], spans[left]) {
+            swap_idx = left
+        }
+        let right = left + 1usize
+        if right < end && span_less(spans[swap_idx], spans[right]) {
+            swap_idx = right
+        }
+        if swap_idx == root { return }
+        let tmp = spans[root]
+        spans[root] = spans[swap_idx]
+        spans[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+fn sort_spans_heapsort(mut spans: List<(usize, usize)>): Unit {
+    let n = spans.len()
+    if n < 2usize { return }
+    var start = n / 2usize
+    while start > 0usize {
+        start -= 1usize
+        sift_down_spans(mut spans, start, n)
+    }
+    var end = n
+    while end > 1usize {
+        end -= 1usize
+        let tmp = spans[0usize]
+        spans[0usize] = spans[end]
+        spans[end] = tmp
+        sift_down_spans(mut spans, 0usize, end)
+    }
+}
+
+fn compute_library_digests(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>): Map<List<u8>, u64> {
+    var file_hashes = Map<usize, u64>()
+    var digests = Map<List<u8>, u64>()
+    for lib_name in libraries.keys() {
+        let present(root_ref) = libraries.get(lib_name) else { continue }
+        let root_idx = *root_ref
+        if root_idx >= sources.len() { continue }
+        let pkg = sources[root_idx].package_index
+        var h = 14695981039346656037u64
+        h = qhash_bytes(h, lib_name.as_slice())
+        h = qhash_u64(h, root_idx as u64)
+        h = qhash_u64(h, pkg as u64)
+        if pkg < mounts.len() {
+            let m = read mounts[pkg]
+            var m_acc = 0u64
+            for mk in m.keys() {
+                if let present(mv) = m.get(mk) {
+                    let eh = qhash_u64(qhash_bytes(14695981039346656037u64, mk.as_slice()), (*mv) as u64)
+                    m_acc = m_acc ^ eh
+                }
+            }
+            h = qhash_u64(h, m.len() as u64)
+            h = qhash_u64(h, m_acc)
+        }
+        for si in 0usize..sources.len() {
+            if sources[si].package_index != pkg { continue }
+            let fidx = sources[si].file
+            let fh = if let present(existing) = file_hashes.get(fidx + 0usize) {
+                *existing
+            } else {
+                let computed = qhash_bytes(14695981039346656037u64, source_file(sources, si).bytes.as_slice())
+                let _ = file_hashes.insert(fidx + 0usize, computed + 0u64)
+                computed + 0u64
+            }
+            h = qhash_u64(h, si as u64)
+            h = qhash_u64(h, (fidx + 0usize) as u64)
+            h = qhash_u64(h, fh)
+            let parent_idx = if let present(pv) = sources[si].parent { pv } else { 0usize }
+            h = qhash_u64(h, parent_idx as u64)
+            h = qhash_u64(h, sources[si].items.len() as u64)
+        }
+        let _ = digests.insert(lib_name.as_slice().to_vec(), h)
+    }
+    digests
+}
+
+fn compute_decl_fingerprint(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
+    executable: bool, read libraries: Map<List<u8>, usize>, read library_packages: Set<usize>,
+    read declarations: List<Declarations>, read cur_lib_digests: Map<List<u8>, u64>,
+    read eligible_concrete: Set<(usize, usize)>, config_fingerprint: u64): u64 {
+    var h = 14695981039346656037u64
+    h = qhash_u64(h, config_fingerprint)
+    h = qhash_u64(h, if executable { 1u64 } else { 0u64 })
+    h = qhash_u64(h, sources.len() as u64)
+    var lib_acc = 0u64
+    for lk in cur_lib_digests.keys() {
+        if let present(lh) = cur_lib_digests.get(lk) {
+            let eh = qhash_u64(qhash_bytes(14695981039346656037u64, lk.as_slice()), *lh)
+            lib_acc = lib_acc ^ eh
+        }
+    }
+    h = qhash_u64(h, cur_lib_digests.len() as u64)
+    h = qhash_u64(h, lib_acc)
+    h = qhash_u64(h, mounts.len() as u64)
+    for mi in 0usize..mounts.len() {
+        let m = read mounts[mi]
+        var m_acc = 0u64
+        for mk in m.keys() {
+            if let present(mv) = m.get(mk) {
+                let eh = qhash_u64(qhash_bytes(14695981039346656037u64, mk.as_slice()), (*mv) as u64)
+                m_acc = m_acc ^ eh
+            }
+        }
+        h = qhash_u64(h, m.len() as u64)
+        h = qhash_u64(h, m_acc)
+    }
+    // Collect eligible non-library function body spans per physical file so edits inside eligible
+    // function bodies do not perturb the declaration-context fingerprint, while every byte outside
+    // those bodies (declarations, signatures, types, imports, constants, generic templates, etc.)
+    // is hashed verbatim.
+    var excluded_by_file = Map<usize, List<(usize, usize)>>()
+    for owner in 0usize..sources.len() {
+        let is_lib = library_packages.contains(sources[owner].package_index)
+        let sf = source_file(sources, owner)
+        h = qhash_u64(h, sources[owner].package_index as u64)
+        h = qhash_u64(h, sources[owner].file as u64)
+        let owner_parent = if let present(pv) = sources[owner].parent { pv } else { 0usize }
+        h = qhash_u64(h, owner_parent as u64)
+        h = qhash_u64(h, sources[owner].items.len() as u64)
+        h = qhash_u64(h, declarations[owner].products.len() as u64)
+        h = qhash_u64(h, declarations[owner].enumerations.len() as u64)
+        h = qhash_u64(h, declarations[owner].functions.len() as u64)
+        h = qhash_u64(h, declarations[owner].async_functions.len() as u64)
+        for fi in 0usize..declarations[owner].functions.len() {
+            let f = read declarations[owner].functions[fi]
+            h = qhash_u64(h, f.parameters.len() as u64)
+            for pty in f.parameters.as_slice() {
+                h = qhash_u64(h, pty.id().index as u64)
+            }
+            h = qhash_u64(h, f.result.id().index as u64)
+            if let present(ety) = f.error {
+                h = qhash_u64(h, 1u64)
+                h = qhash_u64(h, ety.id().index as u64)
+            } else {
+                h = qhash_u64(h, 0u64)
+            }
+            h = qhash_u64(h, if f.unsafe_call { 1u64 } else { 0u64 })
+            h = qhash_u64(h, if f.is_c_import() { 1u64 } else { 0u64 })
+            if !is_lib && eligible_concrete.contains((owner, fi)) {
+                let bspan = node(sf.syntax, f.body).span
+                let b = bspan.begin as usize
+                let e = bspan.end as usize
+                if b < e && e <= sf.bytes.len() {
+                    let fidx = sources[owner].file
+                    append_excluded_span(mut excluded_by_file, fidx + 0usize, (b, e))
+                }
+            }
+        }
+    }
+    var hashed_files = Set<usize>()
+    for owner in 0usize..sources.len() {
+        if library_packages.contains(sources[owner].package_index) { continue }
+        let fidx = sources[owner].file
+        if !hashed_files.insert(fidx + 0usize) { continue }
+        let bytes = source_file(sources, owner).bytes.as_slice()
+        h = qhash_u64(h, (fidx + 0usize) as u64)
+        var spans = if let present(list) = excluded_by_file.get(fidx + 0usize) { list.as_slice().to_vec() } else { List<(usize, usize)>() }
+        sort_spans_heapsort(mut spans)
+        var cursor = 0usize
+        for sp in spans.as_slice() {
+            let b = sp.0
+            let e = sp.1
+            if b >= cursor && e <= bytes.len() {
+                h = qhash_bytes(h, read bytes[cursor..b])
+                h = qhash_u64(h, 254u64)
+                cursor = e
+            }
+        }
+        if cursor <= bytes.len() {
+            h = qhash_bytes(h, read bytes[cursor..bytes.len()])
+        }
+        h = qhash_u64(h, 255u64)
+    }
+    h
+}
+
 pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
     executable: bool, read libraries: Map<List<u8>, usize> = Map<List<u8>, usize>()): List<CheckedModule> throws CheckError {
     var detail = alloc.string.from_text("")
@@ -2139,6 +2498,22 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
 
 pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
     executable: bool, mut detail: String, read libraries: Map<List<u8>, usize> = Map<List<u8>, usize>()): List<CheckedModule> throws CheckError {
+    let empty_queries = QueryCache.new()
+    let (modules, _, _, _, _) = try check_modules_impl(sources, mounts, executable, mut detail, libraries, false, 0u64, empty_queries)
+    take modules
+}
+
+pub fn check_modules_with_queries(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
+    executable: bool, mut detail: String, read libraries: Map<List<u8>, usize>,
+    config_fingerprint: u64, read queries: QueryCache): (List<CheckedModule>, QuerySnapshot, QueryStats, Set<(usize, usize)>, Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>) throws CheckError {
+    let (modules, snapshot_opt, stats, reused_fns, spec_keys_by_fn) = try check_modules_impl(sources, mounts, executable, mut detail, libraries,
+        true, config_fingerprint, queries)
+    (take modules, snapshot_opt.or_panic(), stats, take reused_fns, take spec_keys_by_fn)
+}
+
+fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
+    executable: bool, mut detail: String, read libraries: Map<List<u8>, usize>,
+    record_queries: bool, config_fingerprint: u64, read queries: QueryCache): (List<CheckedModule>, QuerySnapshot?, QueryStats, Set<(usize, usize)>, Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>) throws CheckError {
     if sources.is_empty() { throw unsupported(Span(0, 0, 0)) }
     var clock = std.time.now()
     var registry = TypeRegistry.new(sources.len())
@@ -2168,6 +2543,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     var product_states = try layout_products(sources, mut declarations, mounts, libraries, mut registry.store)
     phase_time("types and layouts", mut clock)
     try resolve_signatures(mut registry.store, sources, mut declarations, mut constant_items, mut product_states, mounts, libraries)
+    registry.store.intern_native_views()
     phase_time("signatures", mut clock)
     match capture resolve_defaults(mut registry.store, sources, mut declarations, product_states) {
         success(_) => {},
@@ -2258,8 +2634,16 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             let is_static_product = if let ConstantType.StaticProduct(_, _) = constant.ty { true } else { false }
             let owner = constant.module_index
             let annotation = node(source_file(sources, owner).syntax, ann_id)
-            if let success(dt) = capture signature_type(registry.store, sources, declarations, product_states,
-                mounts[sources[owner].package_index], libraries, owner, annotation, true, true) {
+            let sig_res = capture signature_type(registry.store, sources, declarations, product_states,
+                mounts[sources[owner].package_index], libraries, owner, annotation, true, true)
+            let dt_opt: DataType? = match sig_res {
+                success(dt) => present(dt),
+                failure(err) => {
+                    if !is_static_product { throw err }
+                    none
+                }
+            }
+            if let present(dt) = dt_opt {
                 let expected_vt = ValueType.from_data(registry.store, dt)
                 var req_const = true
                 var resolved_helper = false
@@ -2408,12 +2792,212 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
         counts.push(take owner_counts)
     }
     phase_time("defaults and setup", mut clock)
+    var query_stats = QueryStats(0usize, 0usize, 0usize)
+    var cur_lib_digests = Map<List<u8>, u64>()
+    var eligible_concrete = Set<(usize, usize)>()
+    var cur_body_hashes = Map<(usize, usize), u64>()
+    var decl_fingerprint = 0u64
+    var can_reuse = false
+    var reusable_lib_pkgs = Set<usize>()
+    var dirty_fns = Set<(usize, usize)>()
+    var reusable_instances = Set<(usize, bool, usize, List<(usize, usize, usize)>)>()
+    var reused_spec_keys = List<(usize, bool, usize, List<(usize, usize, usize)>)>()
+    var new_instance_keys = Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>()
+    var all_instance_keys = Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>()
+    var reused_fns = Set<(usize, usize)>()
+    var had_side_effects = Set<(usize, usize)>()
+    var next_functions = Map<(usize, usize), FunctionQueryEntry>()
+    var next_instances = Map<(usize, bool, usize, List<(usize, usize, usize)>), InstanceQueryEntry>()
+    if record_queries {
+        let has_global_asm = has_global_asm_items(sources)
+        var destructor_set = Set<(usize, usize)>()
+        for m in 0usize..declarations.len() {
+            for p in 0usize..declarations[m].products.len() {
+                if let present(dtor) = declarations[m].products[p].destructor_function {
+                    let _ = destructor_set.insert((dtor.module_index, dtor.index))
+                }
+            }
+        }
+        for owner in 0usize..sources.len() {
+            let sf = source_file(sources, owner)
+            let bytes = sf.bytes.as_slice()
+            for fi in 0usize..declarations[owner].functions.len() {
+                let f = read declarations[owner].functions[fi]
+                let bspan = node(sf.syntax, f.body).span
+                let b = bspan.begin as usize
+                let e = bspan.end as usize
+                let bhash = if b <= e && e <= bytes.len() {
+                    qhash_bytes(14695981039346656037u64, read bytes[b..e])
+                } else { 0u64 }
+                let _ = cur_body_hashes.insert((owner, fi), bhash)
+                let po = declarations[owner].parameter_owners[fi]
+                let has_generics = po < declarations[owner].function_headers.len() &&
+                    declarations[owner].function_headers[po].generics.is_present()
+                let is_ctor = node(sf.syntax, f.declaration).kind.is(NodeKind.Constructor)
+                let is_eligible = !has_global_asm && !f.is_c_import() &&
+                    !declarations[owner].async_functions.contains_key(fi) &&
+                    !is_ctor && !destructor_set.contains((owner, fi)) &&
+                    f.defaults.is_none() && !has_generics &&
+                    !is_const_fn_decl(bytes, sf.syntax, f.declaration) &&
+                    b < e && e <= bytes.len()
+                if is_eligible {
+                    let _ = eligible_concrete.insert((owner, fi))
+                }
+            }
+        }
+        cur_lib_digests = compute_library_digests(sources, mounts, libraries)
+        decl_fingerprint = compute_decl_fingerprint(sources, mounts, executable, libraries,
+            library_packages, declarations, cur_lib_digests, eligible_concrete, config_fingerprint)
+        if let present(prev) = queries.snapshot.as_view(), !has_global_asm && prev.decl_fingerprint == decl_fingerprint {
+            can_reuse = true
+            for lk in cur_lib_digests.keys() {
+                if let present(cur_h) = cur_lib_digests.get(lk),
+                    let present(prev_h) = prev.library_digests.get(lk),
+                    *cur_h == *prev_h {
+                    if let present(root_ref) = libraries.get(lk), *root_ref < sources.len() {
+                        let _ = reusable_lib_pkgs.insert(sources[*root_ref].package_index)
+                    }
+                }
+            }
+            var bfs = List<(usize, usize)>()
+            for fn_key_ref in cur_body_hashes.keys() {
+                let k0 = fn_key_ref.0
+                let k1 = fn_key_ref.1
+                let cur_h = *cur_body_hashes.get((k0 + 0usize, k1 + 0usize)).or_panic()
+                let is_clean = if let present(pe) = prev.functions.get((k0 + 0usize, k1 + 0usize)) {
+                    pe.eligible && pe.body_hash == cur_h && eligible_concrete.contains((k0 + 0usize, k1 + 0usize))
+                } else { false }
+                if !is_clean && dirty_fns.insert((k0 + 0usize, k1 + 0usize)) {
+                    bfs.push((k0 + 0usize, k1 + 0usize))
+                }
+            }
+            for prev_key_ref in prev.functions.keys() {
+                let k0 = prev_key_ref.0
+                let k1 = prev_key_ref.1
+                if !cur_body_hashes.contains_key((k0 + 0usize, k1 + 0usize)) && dirty_fns.insert((k0 + 0usize, k1 + 0usize)) {
+                    bfs.push((k0 + 0usize, k1 + 0usize))
+                }
+            }
+            // Build reverse dependency graph and transitively invalidate all callers of dirty functions.
+            var reverse_deps = Map<(usize, usize), List<(usize, usize)>>()
+            for caller_ref in prev.functions.keys() {
+                let c0 = caller_ref.0
+                let c1 = caller_ref.1
+                if let present(pe) = prev.functions.get((c0 + 0usize, c1 + 0usize)) {
+                    for callee in pe.callees.as_slice() {
+                        append_reverse_dep(mut reverse_deps, (callee.0 + 0usize, callee.1 + 0usize), (c0 + 0usize, c1 + 0usize))
+                    }
+                }
+            }
+            var bfs_head = 0usize
+            while bfs_head < bfs.len() {
+                let d0 = bfs[bfs_head].0
+                let d1 = bfs[bfs_head].1
+                bfs_head += 1usize
+                if let present(callers) = reverse_deps.get((d0 + 0usize, d1 + 0usize)) {
+                    for caller in callers.as_slice() {
+                        let c0 = caller.0
+                        let c1 = caller.1
+                        if dirty_fns.insert((c0 + 0usize, c1 + 0usize)) {
+                            bfs.push((c0 + 0usize, c1 + 0usize))
+                        }
+                    }
+                }
+            }
+            // Compute clean reusable specialization instances via O(V + E) reverse-dependency BFS.
+            var dirty_specs = Set<(usize, bool, usize, List<(usize, usize, usize)>)>()
+            var spec_bfs = List<(usize, bool, usize, List<(usize, usize, usize)>)>()
+            var spec_rev_deps = Map<(usize, bool, usize, List<(usize, usize, usize)>), List<(usize, bool, usize, List<(usize, usize, usize)>)>>()
+            for sk in prev.instances.keys() {
+                if let present(ie) = prev.instances.get(sk) {
+                    var is_dirty = false
+                    for c in ie.callees.as_slice() {
+                        if dirty_fns.contains((c.0, c.1)) { is_dirty = true; break }
+                    }
+                    for sc in ie.spec_callees.as_slice() {
+                        if !prev.instances.contains_key(sc) {
+                            is_dirty = true
+                        } else {
+                            append_spec_rev_dep(mut spec_rev_deps, sc, clone_spec_key(sk))
+                        }
+                    }
+                    if is_dirty && dirty_specs.insert(clone_spec_key(sk)) {
+                        spec_bfs.push(clone_spec_key(sk))
+                    }
+                }
+            }
+            var sbfs_head = 0usize
+            while sbfs_head < spec_bfs.len() {
+                let cur_sk = clone_spec_key(spec_bfs[sbfs_head])
+                sbfs_head += 1usize
+                if let present(parents) = spec_rev_deps.get(cur_sk) {
+                    for parent_sk in parents.as_slice() {
+                        if dirty_specs.insert(clone_spec_key(parent_sk)) {
+                            spec_bfs.push(clone_spec_key(parent_sk))
+                        }
+                    }
+                }
+            }
+            for sk in prev.instances.keys() {
+                if !dirty_specs.contains(sk) {
+                    let _ = reusable_instances.insert(clone_spec_key(sk))
+                }
+            }
+        }
+    }
     while !pending.is_empty() {
         let work = pending.pop_front().or_panic()
         let id = work.id
         let _ = enqueued.insert((id.module_index, id.index))
         let arguments = take work.arguments
         let owner = id.module_index
+        if record_queries && can_reuse && arguments.is_empty() &&
+            eligible_concrete.contains((owner, id.index)) && !dirty_fns.contains((owner, id.index)) {
+            if let present(prev) = queries.snapshot.as_view(), let present(pe) = prev.functions.get((owner, id.index)) {
+                let is_lib_fn = library_packages.contains(sources[owner].package_index)
+                if !is_lib_fn || reusable_lib_pkgs.contains(sources[owner].package_index) {
+                    let first_reuse = reused_fns.insert((owner + 0usize, id.index + 0usize))
+                    var lib_walk = List<(usize, usize)>()
+                    for callee in pe.callees.as_slice() {
+                        let c0 = callee.0
+                        let c1 = callee.1
+                        if dirty_fns.contains((c0 + 0usize, c1 + 0usize)) && enqueued.insert((c0 + 0usize, c1 + 0usize)) {
+                            pending.push_back(DefinitionWork(FunctionId(c0 + 0usize, c1 + 0usize), List<GenericArgument>()))
+                        } else if c0 < sources.len() && reusable_lib_pkgs.contains(sources[c0].package_index) &&
+                            prev.functions.contains_key((c0 + 0usize, c1 + 0usize)) && reused_fns.insert((c0 + 0usize, c1 + 0usize)) {
+                            query_stats.library_hits += 1usize
+                            lib_walk.push((c0 + 0usize, c1 + 0usize))
+                        }
+                    }
+                    var lw_head = 0usize
+                    while lw_head < lib_walk.len() {
+                        let l0 = lib_walk[lw_head].0
+                        let l1 = lib_walk[lw_head].1
+                        lw_head += 1usize
+                        if let present(lpe) = prev.functions.get((l0 + 0usize, l1 + 0usize)) {
+                            for lcallee in lpe.callees.as_slice() {
+                                let lc0 = lcallee.0
+                                let lc1 = lcallee.1
+                                if lc0 < sources.len() && reusable_lib_pkgs.contains(sources[lc0].package_index) &&
+                                    prev.functions.contains_key((lc0 + 0usize, lc1 + 0usize)) && reused_fns.insert((lc0 + 0usize, lc1 + 0usize)) {
+                                    query_stats.library_hits += 1usize
+                                    lib_walk.push((lc0 + 0usize, lc1 + 0usize))
+                                }
+                            }
+                        }
+                    }
+                    let _ = next_functions.insert((owner + 0usize, id.index + 0usize), clone_fn_entry(pe))
+                    if first_reuse {
+                        if is_lib_fn {
+                            query_stats.library_hits += 1usize
+                        } else {
+                            query_stats.function_hits += 1usize
+                        }
+                    }
+                    continue
+                }
+            }
+        }
         let checked = {
             let function = read declarations[owner].functions[id.index]
             let is_async_ctor = if let present(kind) = declarations[owner].async_functions.get(id.index) {
@@ -2514,6 +3098,9 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                 }
                 match mat {
                     success(_) => {
+                        if record_queries {
+                            let _ = had_side_effects.insert((id.module_index, id.index))
+                        }
                         link_all(sources, declarations, libraries, mut registry)
                         pending.push_front(DefinitionWork(id, take arguments))
                         continue
@@ -2524,6 +3111,9 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                 }
             },
             CheckedDefinition.Closure(request) => {
+                if record_queries {
+                    let _ = had_side_effects.insert((id.module_index, id.index))
+                }
                 let index = declarations[owner].functions.len()
                 let parameter_owner = declarations[owner].parameters.len()
                 declarations[owner].parameter_owners.push(parameter_owner)
@@ -2558,11 +3148,30 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
         }
         var facts = take facts
         facts.resolve_pending(mut registry.store)
+        let had_requests = !requests.is_empty()
+        var fn_callees = List<(usize, usize)>()
+        var fn_callee_seen = Set<(usize, usize)>()
+        var fn_spec_callees = List<(usize, bool, usize, List<(usize, usize, usize)>)>()
         for request in take requests {
             let call = request.call
             let effect = request.effect
-            let target = try intern_specialization(mut registry.store, take request, sources, product_states, mut declarations, mut instances, mut pending)
+            let prev_reused_len = reused_spec_keys.len()
+            let target = try intern_specialization(mut registry.store, take request, sources, product_states,
+                mut declarations, mut instances, mut pending, reusable_instances, mut reused_spec_keys, mut new_instance_keys)
             let _ = enqueued.insert((target.module_index, target.index))
+            if record_queries {
+                if reused_spec_keys.len() > prev_reused_len {
+                    let rk = clone_spec_key(reused_spec_keys[reused_spec_keys.len() - 1usize])
+                    let _ = reused_fns.insert((target.module_index + 0usize, target.index + 0usize))
+                    let _ = all_instance_keys.insert((target.module_index, target.index), clone_spec_key(rk))
+                    fn_spec_callees.push(take rk)
+                } else if let present(nk) = new_instance_keys.get((target.module_index, target.index)) {
+                    let _ = all_instance_keys.insert((target.module_index, target.index), clone_spec_key(nk))
+                    fn_spec_callees.push(clone_spec_key(nk))
+                } else if let present(ek) = all_instance_keys.get((target.module_index, target.index)) {
+                    fn_spec_callees.push(clone_spec_key(ek))
+                }
+            }
             let binding = match effect {
                 SpecializedEffect.Plain => if node(source_file(sources, owner).syntax, call).kind.is(NodeKind.GenericApply) {
                     Binding.FunctionAddress(target)
@@ -2593,29 +3202,51 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                         present(Binding.IteratorLoop(t, _)) => present(t),
                         _ => none
                     }
-                    if let present(t) = ref_fn, enqueued.insert((t.module_index, t.index)) {
-                        pending.push_back(DefinitionWork(t, List<GenericArgument>()))
+                    if let present(t) = ref_fn {
+                        if record_queries && cur_body_hashes.contains_key((t.module_index, t.index)) &&
+                            fn_callee_seen.insert((t.module_index, t.index)) {
+                            fn_callees.push((t.module_index, t.index))
+                        }
+                        if enqueued.insert((t.module_index, t.index)) {
+                            pending.push_back(DefinitionWork(t, List<GenericArgument>()))
+                        }
                     }
                     if let present(Binding.FormatRecipe(m_fn, tf_fn, p_fn, _)) = expr.binding {
                         for fn_id in [m_fn, tf_fn, p_fn] {
+                            if record_queries && cur_body_hashes.contains_key((fn_id.module_index, fn_id.index)) &&
+                                fn_callee_seen.insert((fn_id.module_index, fn_id.index)) {
+                                fn_callees.push((fn_id.module_index, fn_id.index))
+                            }
                             if enqueued.insert((fn_id.module_index, fn_id.index)) {
                                 pending.push_back(DefinitionWork(fn_id, List<GenericArgument>()))
                             }
                         }
                     }
                     if let present(Binding.ToVec(push_fn, _)) = expr.binding {
+                        if record_queries && cur_body_hashes.contains_key((push_fn.module_index, push_fn.index)) &&
+                            fn_callee_seen.insert((push_fn.module_index, push_fn.index)) {
+                            fn_callees.push((push_fn.module_index, push_fn.index))
+                        }
                         if enqueued.insert((push_fn.module_index, push_fn.index)) {
                             pending.push_back(DefinitionWork(push_fn, List<GenericArgument>()))
                         }
                     }
                     if let present(Binding.ClonedToVec(push_fn, clone_fn, _)) = expr.binding {
                         for fn_id in [push_fn, clone_fn] {
+                            if record_queries && cur_body_hashes.contains_key((fn_id.module_index, fn_id.index)) &&
+                                fn_callee_seen.insert((fn_id.module_index, fn_id.index)) {
+                                fn_callees.push((fn_id.module_index, fn_id.index))
+                            }
                             if enqueued.insert((fn_id.module_index, fn_id.index)) {
                                 pending.push_back(DefinitionWork(fn_id, List<GenericArgument>()))
                             }
                         }
                     }
                     if let present(Binding.HashWrite(wf, _, _) | Binding.MapIndex(wf, _, _)) = expr.binding {
+                        if record_queries && cur_body_hashes.contains_key((wf.module_index, wf.index)) &&
+                            fn_callee_seen.insert((wf.module_index, wf.index)) {
+                            fn_callees.push((wf.module_index, wf.index))
+                        }
                         if enqueued.insert((wf.module_index, wf.index)) {
                             pending.push_back(DefinitionWork(wf, List<GenericArgument>()))
                         }
@@ -2641,9 +3272,14 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                 }
             }
             while let present(p) = prod_queue.pop() {
-                if let present(dtor) = declarations[p.module_index].products[p.index].destructor_function,
-                    enqueued.insert((dtor.module_index, dtor.index)) {
-                    pending.push_back(DefinitionWork(dtor, List<GenericArgument>()))
+                if let present(dtor) = declarations[p.module_index].products[p.index].destructor_function {
+                    if record_queries && cur_body_hashes.contains_key((dtor.module_index, dtor.index)) &&
+                        fn_callee_seen.insert((dtor.module_index, dtor.index)) {
+                        fn_callees.push((dtor.module_index, dtor.index))
+                    }
+                    if enqueued.insert((dtor.module_index, dtor.index)) {
+                        pending.push_back(DefinitionWork(dtor, List<GenericArgument>()))
+                    }
                 }
                 for field in product_states[p.module_index][p.index].fields.as_slice() {
                     let ftid = field.field_type.id()
@@ -2651,6 +3287,19 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                         seen_prods.insert((sub.module_index, sub.index)) {
                         prod_queue.push(sub)
                     }
+                }
+            }
+        }
+        if record_queries {
+            if let present(cur_h) = cur_body_hashes.get((owner, id.index)) {
+                let fn_eligible = eligible_concrete.contains((owner, id.index)) &&
+                    !had_side_effects.contains((owner, id.index)) && !had_requests
+                let _ = next_functions.insert((owner, id.index),
+                    FunctionQueryEntry(*cur_h, fn_eligible, take fn_callees))
+            } else if let present(sk) = new_instance_keys.get((owner, id.index)) {
+                if !had_side_effects.contains((owner, id.index)) {
+                    let _ = next_instances.insert(clone_spec_key(sk),
+                        InstanceQueryEntry(take fn_callees, take fn_spec_callees))
                 }
             }
         }
@@ -2902,7 +3551,40 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             let _ = result[0usize].constant_helpers.insert(cidx, FunctionId(owner, fn_idx))
         }
     }
-    result
+    let snapshot_opt: QuerySnapshot? = if record_queries {
+        query_stats.instance_hits = reused_spec_keys.len()
+        if can_reuse, let present(prev) = queries.snapshot.as_view() {
+            for prev_key_ref in prev.functions.keys() {
+                let m = prev_key_ref.0
+                let fi = prev_key_ref.1
+                if m < sources.len() && reusable_lib_pkgs.contains(sources[m].package_index) &&
+                    !next_functions.contains_key((m + 0usize, fi + 0usize)),
+                    let present(pe) = prev.functions.get((m + 0usize, fi + 0usize)) {
+                    let _ = next_functions.insert((m + 0usize, fi + 0usize), clone_fn_entry(pe))
+                }
+            }
+            var spec_carry = List<(usize, bool, usize, List<(usize, usize, usize)>)>()
+            for rk in reused_spec_keys.as_slice() {
+                spec_carry.push(clone_spec_key(rk))
+            }
+            var spec_head = 0usize
+            while spec_head < spec_carry.len() {
+                let sk = clone_spec_key(spec_carry[spec_head])
+                spec_head += 1usize
+                if next_instances.contains_key(sk) { continue }
+                if let present(ie) = prev.instances.get(sk) {
+                    for child_sk in ie.spec_callees.as_slice() {
+                        if !next_instances.contains_key(child_sk) {
+                            spec_carry.push(clone_spec_key(child_sk))
+                        }
+                    }
+                    let _ = next_instances.insert(take sk, clone_inst_entry(ie))
+                }
+            }
+        }
+        present(QuerySnapshot(decl_fingerprint, take cur_lib_digests, take next_functions, take next_instances))
+    } else { none }
+    (take result, take snapshot_opt, query_stats, take reused_fns, take all_instance_keys)
 }
 
 // How an argument becomes an erased view (port of bootstrap/semantics erasure coercions): erase a

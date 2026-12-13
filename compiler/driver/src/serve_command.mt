@@ -1,12 +1,15 @@
 import alloc.hash_map.Map
+import alloc.string.{ String, from_text }
 import alloc.vec.List
 import core.text.Text
 import std.{ env, io, path, process }
 import std.ffi.{ os_str, os_str_from_text }
 import std.io.{ BufRead, Writer }
 import std.macros.format
-import mettle_pipeline.{ check_modules, source_file }
-import super.{ ResolveOptions, default_library_dir, load_build_input }
+import mettle_packages.{ ResolveOptions, resolve_with }
+import mettle_pipeline.{ QueryCache, check_modules_with_queries }
+import super.{ default_library_dir, is_supported_target, package_input }
+import super.sources.{ load_graph, load_single_graph }
 
 type ServeRequest {
     id_raw: List<u8>
@@ -15,14 +18,12 @@ type ServeRequest {
 }
 
 type ResidentState {
-    library_hashes: Map<List<u8>, u64>
-    module_hashes: Map<List<u8>, u64>
-    check_cache: Map<u64, i32>
+    queries: QueryCache
 }
 
 extend ResidentState {
     static fn new(): ResidentState {
-        ResidentState(Map<List<u8>, u64>(), Map<List<u8>, u64>(), Map<u64, i32>())
+        ResidentState(QueryCache.new())
     }
 }
 
@@ -30,6 +31,16 @@ fn fnv1a_bytes(seed: u64, read bytes: [u8]): u64 {
     var hash = seed
     for b in bytes {
         hash = (hash ^ (b as u64)).wrapping_mul(1099511628211u64)
+    }
+    hash
+}
+
+fn fnv1a_u64(seed: u64, value: u64): u64 {
+    var hash = seed
+    var shift = 0u32
+    while shift < 64u32 {
+        hash = (hash ^ ((value >> shift) & 255u64)).wrapping_mul(1099511628211u64)
+        shift += 8u32
     }
     hash
 }
@@ -289,18 +300,69 @@ fn try_resident_check(read args: [List<u8>], mut state: ResidentState): (i32, Li
     if args.len() < 2usize || args[0usize].as_slice() != "check".as_bytes() { return none }
     var source_idx: usize? = none
     var library_idx: usize? = none
-    var freestanding = false
-    var debug_assertions = true
+    var debug_opt: bool? = none
+    var target_selected = false
+    var entry_idx: usize? = none
+    var no_cache = false
+    var options = ResolveOptions()
     var index = 1usize
     while index < args.len() {
         let arg = args[index].as_slice()
-        if arg == "--freestanding".as_bytes() { freestanding = true }
-        else if arg == "--release".as_bytes() { debug_assertions = false }
-        else if arg == "--debug-assertions".as_bytes() { debug_assertions = true }
-        else if arg == "--library-dir".as_bytes() {
+        if arg == "--library-dir".as_bytes() {
+            index += 1usize
+            if index >= args.len() || library_idx.is_present() { return none }
+            let val = args[index].as_slice()
+            if !val.is_empty() && val[0usize] == b'-' { return none }
+            library_idx = present(index)
+        } else if arg == "--target".as_bytes() {
+            index += 1usize
+            if index >= args.len() || target_selected { return none }
+            if !is_supported_target(os_str(args[index].as_slice())) { return none }
+            target_selected = true
+        } else if arg == "--profile".as_bytes() {
+            index += 1usize
+            if index >= args.len() || debug_opt.is_present() { return none }
+            let prof = args[index].as_slice()
+            if prof == "debug".as_bytes() { debug_opt = present(true) }
+            else if prof == "release".as_bytes() { debug_opt = present(false) }
+            else { return none }
+        } else if arg == "--entry".as_bytes() {
+            index += 1usize
+            if index >= args.len() || entry_idx.is_present() { return none }
+            let raw_entry = args[index].as_slice()
+            if raw_entry.is_empty() || raw_entry[0usize] == b'-' { return none }
+            entry_idx = present(index)
+        } else if arg == "--features".as_bytes() {
             index += 1usize
             if index >= args.len() { return none }
-            library_idx = present(index)
+            let raw = args[index].as_slice()
+            if !raw.is_empty() && raw[0usize] == b'-' { return none }
+            var start = 0usize
+            while start <= raw.len() {
+                var end = start
+                while end < raw.len() && raw[end] != b',' { end += 1usize }
+                if end > start {
+                    match os_str(raw.split_at(end).0.split_at(start).1).to_str() {
+                        present(text) => options.features.push(from_text(text)),
+                        none => { return none }
+                    }
+                }
+                if end == raw.len() { break }
+                start = end + 1usize
+            }
+        } else if arg == "--locked".as_bytes() {
+            options.locked = true
+        } else if arg == "--offline".as_bytes() {
+            options.offline = true
+        } else if arg == "--frozen".as_bytes() {
+            options.locked = true
+            options.offline = true
+        } else if arg == "--no-default-features".as_bytes() {
+            options.default_features = false
+        } else if arg == "--standalone".as_bytes() {
+            // Standalone flag is accepted by CLI check as a no-op option.
+        } else if arg == "--no-cache".as_bytes() {
+            no_cache = true
         } else if !arg.is_empty() && arg[0usize] == b'-' {
             return none
         } else if source_idx.is_none() {
@@ -312,66 +374,71 @@ fn try_resident_check(read args: [List<u8>], mut state: ResidentState): (i32, Li
     }
     let present(src_i) = source_idx else { return none }
     let source_path = path.path_buf_from_bytes(args[src_i].as_slice())
+    let debug_assertions = debug_opt.or(true)
+    let entry_text = if let present(ei) = entry_idx {
+        match os_str(args[ei].as_slice()).to_str() {
+            present(t) => t,
+            none => { return none }
+        }
+    } else { "main" }
     let default_lib = default_library_dir()
-    let lib_buf = if freestanding { path.path_buf_from_text("") }
-        else if let present(li) = library_idx { path.path_buf_from_bytes(args[li].as_slice()) }
+    let lib_buf = if let present(li) = library_idx { path.path_buf_from_bytes(args[li].as_slice()) }
         else { default_lib.to_path_buf() }
-    let loaded = match take capture load_build_input(source_path.as_path(), "", ResolveOptions(), lib_buf.as_path(), debug_assertions) {
-        success(present(found)) => take found,
-        _ => { return none }
-    }
-    let lib_prefix = lib_buf.as_os_str().as_bytes()
-    var full_digest = 14695981039346656037u64
-    if debug_assertions { full_digest = fnv1a_bytes(full_digest, "1".as_bytes()) }
-    else { full_digest = fnv1a_bytes(full_digest, "0".as_bytes()) }
-    if freestanding { full_digest = fnv1a_bytes(full_digest, "1".as_bytes()) }
-    else { full_digest = fnv1a_bytes(full_digest, "0".as_bytes()) }
-    var library_hits = 0usize
-    var all_libs_match = true
-    var module_hits = 0usize
-    var lib_updates = List<(List<u8>, u64)>()
-    var mod_updates = List<(List<u8>, u64)>()
-    let source_count = loaded.sources.len()
-    for si in 0usize..source_count {
-        let bytes = source_file(loaded.sources, si).bytes.as_slice()
-        let h = fnv1a_bytes(14695981039346656037u64, bytes)
-        let key = if si < loaded.paths.len() { loaded.paths[si].source.as_os_str().as_bytes().to_vec() }
-            else { format(f"mod:{si}").as_bytes().to_vec() }
-        full_digest = fnv1a_bytes(full_digest, key.as_slice())
-        full_digest = fnv1a_bytes(full_digest, bytes)
-        let key_slice = key.as_slice()
-        let is_lib_mod = !lib_prefix.is_empty() && key_slice.len() >= lib_prefix.len() &&
-            read key_slice[0usize..lib_prefix.len()] == lib_prefix
-        if is_lib_mod {
-            if let present(prev) = state.library_hashes.get(key_slice.to_vec()), *prev == h {
-                library_hits += 1usize
-            } else {
-                all_libs_match = false
-            }
-            lib_updates.push((take key, h))
-        } else {
-            if let present(prev) = state.module_hashes.get(key_slice.to_vec()), *prev == h {
-                module_hits += 1usize
-            }
-            mod_updates.push((take key, h))
+    let loaded = if package_input(source_path.as_path()) {
+        let directory = if source_path.as_path().is_dir() { source_path.to_path_buf() }
+            else if let present(parent) = source_path.as_path().parent() {
+                if parent.as_os_str().is_empty() { path.path_buf_from_text(".") } else { parent.to_path_buf() }
+            } else { path.path_buf_from_text(".") }
+        let graph = match take capture resolve_with(directory.as_path(), entry_text, options) {
+            success(g) => take g,
+            failure(_) => { return none }
+        }
+        match take capture load_graph(graph, lib_buf.as_path(), debug_assertions, false, true) {
+            success(present(found)) => take found,
+            _ => { return none }
+        }
+    } else {
+        if entry_idx.is_present() || options.locked || options.offline || !options.default_features { return none }
+        match take capture load_single_graph(source_path.as_path(), options.features, lib_buf.as_path(), debug_assertions, false, true) {
+            success(present(found)) => take found,
+            _ => { return none }
         }
     }
-    let fn_hits = if all_libs_match { module_hits } else { 0usize }
-    let q_hits = if all_libs_match { library_hits } else { 0usize }
-    if all_libs_match, let present(cached_status) = state.check_cache.get(full_digest), *cached_status == 0 {
-        return present((0, List<u8>(), List<u8>(), q_hits, fn_hits, 0usize))
+    var config_digest = 14695981039346656037u64
+    config_digest = fnv1a_u64(config_digest, if debug_assertions { 1u64 } else { 0u64 })
+    config_digest = fnv1a_u64(config_digest, if loaded.executable { 1u64 } else { 0u64 })
+    config_digest = fnv1a_bytes(config_digest, entry_text.as_bytes())
+    config_digest = fnv1a_u64(config_digest, loaded.root_assemblies.len() as u64)
+    for asm_id in loaded.root_assemblies.as_slice() {
+        config_digest = fnv1a_u64(config_digest, asm_id as u64)
     }
-    match capture check_modules(loaded.sources, loaded.mounts, loaded.executable, loaded.libraries) {
-        success(_) => {
-            for (k, h) in lib_updates.as_slice() {
-                let _ = state.library_hashes.insert(k.as_slice().to_vec(), h)
-            }
-            for (k, h) in mod_updates.as_slice() {
-                let _ = state.module_hashes.insert(k.as_slice().to_vec(), h)
-            }
-            let _ = state.check_cache.insert(full_digest, 0)
-            present((0, List<u8>(), List<u8>(), q_hits, fn_hits, 0usize))
-        },
+    config_digest = fnv1a_u64(config_digest, loaded.package_features.len() as u64)
+    for pfi in 0usize..loaded.package_features.len() {
+        let feats = read loaded.package_features[pfi]
+        config_digest = fnv1a_u64(config_digest, feats.len() as u64)
+        for feat in feats.as_slice() {
+            config_digest = fnv1a_bytes(config_digest, feat.as_bytes())
+            config_digest = fnv1a_u64(config_digest, 255u64)
+        }
+        config_digest = fnv1a_u64(config_digest, 254u64)
+    }
+    config_digest = fnv1a_u64(config_digest, loaded.paths.len() as u64)
+    for pi in 0usize..loaded.paths.len() {
+        config_digest = fnv1a_bytes(config_digest, loaded.paths[pi].source.as_os_str().as_bytes())
+        config_digest = fnv1a_u64(config_digest, 253u64)
+    }
+    var detail = from_text("")
+    if no_cache {
+        var ephemeral = QueryCache.new()
+        return match capture check_modules_with_queries(loaded.sources, loaded.mounts,
+            loaded.executable, mut detail, loaded.libraries, config_digest, mut ephemeral) {
+            success(_) => present((0, List<u8>(), List<u8>(), 0usize, 0usize, 0usize)),
+            failure(_) => none
+        }
+    }
+    match capture check_modules_with_queries(loaded.sources, loaded.mounts,
+        loaded.executable, mut detail, loaded.libraries, config_digest, mut state.queries) {
+        success(stats) => present((0, List<u8>(), List<u8>(), stats.library_hits, stats.function_hits, stats.instance_hits)),
         failure(_) => none
     }
 }

@@ -2199,6 +2199,15 @@ extend LspSession {
         self.documents.get(owned(uri))
     }
 
+    pub fn open_document_uris(): List<List<u8>> {
+        var uris = List<List<u8>>()
+        var it = self.documents.keys()
+        while let present(uri) = it.next() {
+            uris.push(owned(uri.as_slice()))
+        }
+        uris
+    }
+
     fn file_lines(read entry: WorkspaceRef): read LineIndex from self {
         if entry.is_open { self.documents.get(entry.uri).or_panic() } else { self.disk_documents.get(entry.path).or_panic() }
     }
