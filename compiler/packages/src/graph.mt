@@ -133,6 +133,7 @@ type Solver {
     host_paths: Map<PathBuf, usize>
     git_targets: Map<String, usize>
     git_hosts: Map<String, usize>
+    registry_packages: Map<String, List<usize>>
     work: Deque<Request>
     include_dev: bool
 }
@@ -285,7 +286,7 @@ fn attempt(read directory: Path, read entry: Text, read options: ResolveOptions,
     let span = manifest.span
     var solver = Solver(PackageGraph(List<ResolvedPackage>(), List<PlannedScript>(), List<PlannedMacro>(), List<String>(), none, List<usize>()),
         List<PackageFeatures>(), Map<PathBuf, usize>(), Map<PathBuf, usize>(), Map<String, usize>(), Map<String, usize>(),
-        new<Request>(), options.include_dev)
+        Map<String, List<usize>>(), new<Request>(), options.include_dev)
     let _ = solver.target_paths.insert(directory.to_path_buf(), 0usize)
     let _ = solver.register(take manifest, directory.to_path_buf(), take source, from_text("root"), false)
     try solver.enable(0, feature_queue(options.features), options.default_features, manifest_path.as_path(), span)
@@ -443,10 +444,19 @@ extend Solver {
                 i += 1
             }
         }
+        let pkg_key = format(f"{context}|{source_text}|{name}")
         var selected = List<usize?>()
         selected.resize(dependencies.len() * 2, none)
         self.graph.packages.push(ResolvedPackage(take manifest.name, take manifest.version_text, take id, take source,
             take directory, take entry.path, entry.is_library, host, List<DependencyEdge>(), List<String>(), List<String>()))
+        if index > 0usize {
+            if !self.registry_packages.contains_key(pkg_key.as_text()) {
+                let _ = self.registry_packages.insert(from_text(pkg_key.as_text()), List<usize>())
+            }
+            let present(bucket) = self.registry_packages.get_mut(pkg_key.as_text()) else { panic("missing registry package bucket") }
+            let pkg_idx = index
+            bucket.push(pkg_idx)
+        }
         self.targets.push(PackageFeatures(take manifest.version, take manifest.minimum_version, take dependencies, normal, build_count,
             take selected, take manifest.features, take manifest.implicit_features, Set<String>(), false,
             take manifest.build_script, take manifest.macros, Map<String, usize>(), Map<String, usize>()))
@@ -728,15 +738,16 @@ extend Solver {
                 continue
             }
             var compatible = false
-            var target = 1usize
-            while target < self.graph.packages.len() {
-                let selected = read self.graph.packages[target]
-                if selected.is_host == host && selected.source.as_text() == release.source.as_text() && selected.name.as_text() == name {
+            let ctx_tag = if host { "host" } else { "target" }
+            let src_text = release.source.as_text()
+            let lookup_key = format(f"{ctx_tag}|{src_text}|{name}")
+            if let present(bucket) = self.registry_packages.get(lookup_key.as_text()) {
+                for b_idx in 0usize..bucket.len() {
+                    let target = bucket[b_idx]
                     let chosen = read self.targets[target].version
                     if version.compare(chosen, candidate) == 0 { return target }
                     if chosen.compatible(candidate) { compatible = true; break }
                 }
-                target += 1
             }
             if compatible { conflict = true; continue }
             available.push(choice)

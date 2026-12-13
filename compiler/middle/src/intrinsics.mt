@@ -120,9 +120,7 @@ pub parent fn schedule_ptr_intrinsic<region r>(mut builder: Builder<region r>, r
     let Binding.Ext(k, flags, a, b, c) = b_val else { return false }
     if k == 20u8 {
         builder.work.push(Work.PtrIntrinsic(id))
-        if flags == 1u8 || flags == 2u8 {
-            builder.work.push(Work.Evaluate(a))
-        }
+        if flags == 1u8 || flags == 2u8 { builder.work.push(Work.Evaluate(a)) }
         return true
     }
     if k == 21u8 {
@@ -5195,11 +5193,6 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
         return
     }
     if k == 20u8 {
-        // Flag 0 is the checker's no-op witness fallback: it produces Unit.
-        if flags == 0u8 {
-            builder.emit(Operation.Unit, Scalar.Unit, span)
-            return
-        }
         if flags != 1u8 && flags != 2u8 { throw LoweringError.Inconsistent(span) }
         let arg = try builder.pop_value(span)
         if flags == 2u8 {

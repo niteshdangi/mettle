@@ -100,7 +100,9 @@ fn lower_partition_point_with_capture(): Unit {
         failure(LoweringError.Inconsistent(span)) => core.panic.panic_fmt(f"inconsistent partition facts at {span.begin}"),
         failure(LoweringError.DelayedBinding(span, _)) => core.panic.panic_fmt(f"invalid delayed binding at {span.begin}"),
         failure(LoweringError.Uninitialized(span)) => core.panic.panic_fmt(f"uninitialized partition value at {span.begin}"),
-        failure(LoweringError.Unsupported(span)) => core.panic.panic_fmt(f"unsupported partition lowering at {span.begin}")
+        failure(LoweringError.Unsupported(span)) => core.panic.panic_fmt(f"unsupported partition lowering at {span.begin}"),
+        failure(LoweringError.Borrow(span, _)) => core.panic.panic_fmt(f"unexpected borrow error at {span.begin}"),
+        failure(LoweringError.BorrowGap(span)) => core.panic.panic_fmt(f"borrow lowering gap at {span.begin}")
     }
     let program = verified.program()
     let function = read program.modules[0usize].functions[0usize]

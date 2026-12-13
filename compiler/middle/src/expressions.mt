@@ -989,7 +989,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                 }
                 return
             }
-            if let present(Binding.SortSlice(body_expr, slot_a, target_pt, by_key, is_list)) = fact.binding {
+            if let present(Binding.SortSlice(body_expr, slot_a, target_pt, by_key, is_list, stable)) = fact.binding {
                 let callee = parsed.nodes[child(parsed, item, 0usize).index as usize]
                 let recv = if callee.kind.is(NodeKind.Field) {
                     child(parsed, callee, 0usize)
@@ -997,7 +997,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                     let args_node = parsed.nodes[child(parsed, item, 1usize).index as usize]
                     child(parsed, args_node, 0usize)
                 }
-                builder.work.push(Work.SortSlice(body_expr, slot_a, target_pt, by_key, is_list, span))
+                builder.work.push(Work.SortSlice(body_expr, slot_a, target_pt, by_key, is_list, stable, span))
                 if let present(borrowed) = expressions.mutable_argument(recv) {
                     builder.work.push(Work.Borrow(borrowed, parsed.nodes[recv.index as usize].span, true))
                 } else {
@@ -1327,11 +1327,33 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                 let last_node = parsed.nodes[parsed.children[last as usize].index as usize]
                 if count == 2u32 && (last_node.kind.is(NodeKind.TypeName) || last_node.kind.is(NodeKind.TypeApply) ||
                     last_node.kind.is(NodeKind.TypeTuple) || last_node.kind.is(NodeKind.TypeOptional) ||
-                    last_node.kind.is(NodeKind.TypePointer) || last_node.kind.is(NodeKind.TypeArray)) {
+                    last_node.kind.is(NodeKind.TypePointer) || last_node.kind.is(NodeKind.TypeArray) ||
+                    last_node.kind.is(NodeKind.TypeSlice) || last_node.kind.is(NodeKind.TypeBorrow) ||
+                    last_node.kind.is(NodeKind.TypeOutcome) || last_node.kind.is(NodeKind.TypeSources) ||
+                    last_node.kind.is(NodeKind.TypeErased) || last_node.kind.is(NodeKind.TypeOpaque) ||
+                    last_node.kind.is(NodeKind.TypeCallable) || last_node.kind.is(NodeKind.TypeOwner) ||
+                    last_node.kind.is(NodeKind.TypePinned) || last_node.kind.is(NodeKind.TypeGroup) ||
+                    last_node.kind.is(NodeKind.TypeProjection) || last_node.kind.is(NodeKind.TypeEffect)) {
                     let pat_id = child(parsed, item, 0usize)
                     let present(pat_fact) = expressions.expression(pat_id) else { throw LoweringError.Inconsistent(span) }
                     let present(raw_decl_ty) = value_type(mut builder.types, pat_fact) else { throw LoweringError.Inconsistent(span) }
                     let decl_ty = builder.types.stored_type(raw_decl_ty).or(raw_decl_ty)
+                    if let present(Binding.Local(slot)) = fact.binding, let present(op) = item.operation {
+                        let keyword = parsed.tokens[op as usize].span
+                        let immutable = read source.bytes.as_slice()[keyword.begin as usize..keyword.end as usize] == b"let"
+                        if owns_value(checked, builder.types, decl_ty) {
+                            let root = builder.new_root(decl_ty)
+                            try builder.bind_raw(slot, root, span, false)
+                        } else {
+                            let zero = try emit_zero_value(mut builder, checked, decl_ty, span)
+                            try builder.address(zero, span)
+                            let storage = try builder.pop_value(span)
+                            try builder.bind_raw(slot, storage, span, false)
+                        }
+                        builder.blocks[builder.current].locals.push(LocalEvent.Declare(slot, immutable))
+                        builder.emit(Operation.Unit, Scalar.Unit, span)
+                        return
+                    }
                     let zero = try emit_zero_value(mut builder, checked, decl_ty, span)
                     let initial = if owns_value(checked, builder.types, decl_ty) {
                         let root = builder.new_root(decl_ty)
@@ -1340,18 +1362,6 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                         let _ = try builder.pop_value(span)
                         root
                     } else { zero }
-                    if decl_ty.scalar().is_present(), let present(Binding.Local(slot)) = fact.binding,
-                        let present(op) = item.operation {
-                        // The zero used for backing storage is not a source assignment.
-                        let keyword = parsed.tokens[op as usize].span
-                        let immutable = read source.bytes.as_slice()[keyword.begin as usize..keyword.end as usize] == b"let"
-                        try builder.address(initial, span)
-                        let storage = try builder.pop_value(span)
-                        try builder.bind_raw(slot, storage, span, false)
-                        builder.blocks[builder.current].locals.push(LocalEvent.Declare(slot, immutable))
-                        builder.emit(Operation.Unit, Scalar.Unit, span)
-                        return
-                    }
                     builder.values.push(initial)
                     builder.work.push(Work.Bind(id))
                     return

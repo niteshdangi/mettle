@@ -2000,3 +2000,126 @@ fn verify_store_datatype_and_ext_roundtrip(): Unit {
     let Violation.Return = err.violation else { core.panic.panic("expected Return violation for unknown Store TypeId") }
 }
 
+@test
+fn specialize_generic_function_const_param_and_queries(): Unit {
+    let span = Span(0u32, 0u32, 1u32)
+    var store = mettle_types.TypeStore.new()
+    let param_t = store.declare_parameter(b"T".to_vec(), true, true)
+    let param_n = store.declare_const_parameter(b"N".to_vec(), mettle_types.TypeId.usize())
+
+    // Template function 0: fn sized<T, const N: usize>(x: T): usize { N }
+    var t_locals = List<super.borrow_ir.BorrowLocal>()
+    t_locals.push(super.borrow_ir.BorrowLocal(b"x".to_vec(), param_t, false, span,
+        mettle_types.store.records.ParameterMode.Value, 0usize, 0u32, false, 0usize))
+    var t_insts = List<super.borrow_ir.BorrowInstruction>()
+    let c_val = super.borrow_ir.BorrowValue(present(0usize), mettle_types.TypeId.usize(), super.borrow_ir.ValueAccess.Owned)
+    t_insts.push(super.borrow_ir.BorrowInstruction(super.borrow_ir.BorrowOp.Constant, c_val, List<super.borrow_ir.BorrowValue>(),
+        none, none, span, 0usize, List<usize>(), none, List<u8>(), 0i64, List<mettle_types.TypeId>(),
+        mettle_types.TypeId.unknown(), false, param_n, mettle_types.TypeId.unknown(), none))
+    var t_blocks = List<super.borrow_ir.BorrowBlock>()
+    t_blocks.push(super.borrow_ir.BorrowBlock(take t_insts,
+        super.borrow_ir.BorrowTerminator(super.borrow_ir.BorrowExit.Return, present(c_val), 0usize, 0usize, span)))
+    var t_scopes = List<usize?>()
+    t_scopes.push(none)
+    var t_gparams = List<mettle_types.TypeId>()
+    t_gparams.push(param_t)
+    t_gparams.push(param_n)
+    let template_fn = super.borrow_ir.BorrowFunction(b"sized".to_vec(), mettle_types.TypeId.usize(), 1usize,
+        take t_locals, take t_blocks, take t_scopes, List<usize>(), List<usize>(), List<super.borrow_ir.WithinFlow>(),
+        false, false, false, false, span, 1usize, mettle_types.TypeId.unknown(), none, List<usize>(), false,
+        take t_gparams, List<usize>(), false)
+
+    // Entry function 1: calls sized<i32, 8>(0) twice (must deduplicate) and sized<u64, 4>(0)
+    let c8 = store.constant(mettle_types.TypeId.usize(), 8i64)
+    let c4 = store.constant(mettle_types.TypeId.usize(), 4i64)
+    var e_insts = List<super.borrow_ir.BorrowInstruction>()
+    let arg_i32 = super.borrow_ir.BorrowValue(present(0usize), mettle_types.TypeId.i32(), super.borrow_ir.ValueAccess.Owned)
+    let res1 = super.borrow_ir.BorrowValue(present(1usize), mettle_types.TypeId.usize(), super.borrow_ir.ValueAccess.Owned)
+    let res2 = super.borrow_ir.BorrowValue(present(2usize), mettle_types.TypeId.usize(), super.borrow_ir.ValueAccess.Owned)
+    let arg_u64 = super.borrow_ir.BorrowValue(present(3usize), mettle_types.TypeId.u64(), super.borrow_ir.ValueAccess.Owned)
+    let res3 = super.borrow_ir.BorrowValue(present(4usize), mettle_types.TypeId.usize(), super.borrow_ir.ValueAccess.Owned)
+    var args_a1 = List<mettle_types.TypeId>(); args_a1.push(mettle_types.TypeId.i32()); args_a1.push(c8)
+    var args_a2 = List<mettle_types.TypeId>(); args_a2.push(mettle_types.TypeId.i32()); args_a2.push(c8)
+    var args_b = List<mettle_types.TypeId>(); args_b.push(mettle_types.TypeId.u64()); args_b.push(c4)
+    var ops1 = List<super.borrow_ir.BorrowValue>(); ops1.push(arg_i32)
+    var ops2 = List<super.borrow_ir.BorrowValue>(); ops2.push(arg_i32)
+    var ops3 = List<super.borrow_ir.BorrowValue>(); ops3.push(arg_u64)
+    e_insts.push(super.borrow_ir.BorrowInstruction(super.borrow_ir.BorrowOp.Constant, arg_i32, List<super.borrow_ir.BorrowValue>(),
+        none, none, span, 0usize, List<usize>(), none, List<u8>(), 0i64, List<mettle_types.TypeId>(),
+        mettle_types.TypeId.unknown(), true, mettle_types.TypeId.unknown(), mettle_types.TypeId.unknown(), none))
+    e_insts.push(super.borrow_ir.BorrowInstruction(super.borrow_ir.BorrowOp.Call, res1, take ops1, none, present(0usize),
+        span, 0usize, List<usize>(), none, List<u8>(), 0i64, take args_a1, mettle_types.TypeId.unknown(), false,
+        mettle_types.TypeId.unknown(), mettle_types.TypeId.unknown(), none))
+    e_insts.push(super.borrow_ir.BorrowInstruction(super.borrow_ir.BorrowOp.Call, res2, take ops2, none, present(0usize),
+        span, 0usize, List<usize>(), none, List<u8>(), 0i64, take args_a2, mettle_types.TypeId.unknown(), false,
+        mettle_types.TypeId.unknown(), mettle_types.TypeId.unknown(), none))
+    e_insts.push(super.borrow_ir.BorrowInstruction(super.borrow_ir.BorrowOp.Constant, arg_u64, List<super.borrow_ir.BorrowValue>(),
+        none, none, span, 0usize, List<usize>(), none, List<u8>(), 0i64, List<mettle_types.TypeId>(),
+        mettle_types.TypeId.unknown(), true, mettle_types.TypeId.unknown(), mettle_types.TypeId.unknown(), none))
+    e_insts.push(super.borrow_ir.BorrowInstruction(super.borrow_ir.BorrowOp.Call, res3, take ops3, none, present(0usize),
+        span, 0usize, List<usize>(), none, List<u8>(), 0i64, take args_b, mettle_types.TypeId.unknown(), false,
+        mettle_types.TypeId.unknown(), mettle_types.TypeId.unknown(), none))
+    var e_blocks = List<super.borrow_ir.BorrowBlock>()
+    e_blocks.push(super.borrow_ir.BorrowBlock(take e_insts,
+        super.borrow_ir.BorrowTerminator(super.borrow_ir.BorrowExit.Return, present(res3), 0usize, 0usize, span)))
+    var e_scopes = List<usize?>()
+    e_scopes.push(none)
+    let entry_fn = super.borrow_ir.BorrowFunction(b"main".to_vec(), mettle_types.TypeId.usize(), 0usize,
+        List<super.borrow_ir.BorrowLocal>(), take e_blocks, take e_scopes, List<usize>(), List<usize>(),
+        List<super.borrow_ir.WithinFlow>(), false, false, false, false, span, 5usize, mettle_types.TypeId.unknown(),
+        none, List<usize>(), false, List<mettle_types.TypeId>(), List<usize>(), true)
+
+    var fns = List<super.borrow_ir.BorrowFunction>()
+    fns.push(take template_fn)
+    fns.push(take entry_fn)
+    let src = super.borrow_ir.BorrowProgram(take fns, List<super.borrow_ir.BorrowStatic>(),
+        List<super.borrow_ir.Destructor>(), present(1usize))
+
+    var queries = super.specialize.SpecializationQueries.new()
+    let out = (take capture super.specialize.specialize_with_queries(src, mut store, mut queries)).or_panic()
+    assert(out.functions.len() == 3usize, "expected main + 2 deduplicated generic specializations")
+    let main_idx = out.entry.or_panic()
+    let call1 = out.functions[main_idx].blocks[0usize].instructions[1usize].callee.or_panic()
+    let call2 = out.functions[main_idx].blocks[0usize].instructions[2usize].callee.or_panic()
+    let call3 = out.functions[main_idx].blocks[0usize].instructions[4usize].callee.or_panic()
+    assert(call1 == call2, "identical generic instantiations must deduplicate")
+    assert(call1 != call3, "distinct generic instantiations must produce distinct functions")
+    assert(out.functions[call1].blocks[0usize].instructions[0usize].number == 8i64, "const param N=8 must evaluate to 8")
+    assert(out.functions[call3].blocks[0usize].instructions[0usize].number == 4i64, "const param N=4 must evaluate to 4")
+    assert(queries.instances.len() == 3usize, "SpecializationQueries must record specialized instances")
+    assert(queries.cache_hits == 0usize, "first pass should have zero cache hits")
+    let out2 = (take capture super.specialize.specialize_with_queries(src, mut store, mut queries)).or_panic()
+    assert(out2.functions.len() == 3usize, "cached second pass must preserve all 3 functions")
+    assert(queries.cache_hits == 3usize, "second pass must reuse all 3 cached instances")
+    var changed_fns = List<usize>(); changed_fns.push(0usize)
+    queries.invalidate(changed_fns.as_slice(), List<mettle_types.TypeId>().as_slice())
+    assert(queries.instances.len() == 1usize, "invalidate must evict instances of modified template 0")
+}
+
+@test
+fn specialize_neutralizes_never_and_builds_callable_adapter(): Unit {
+    let span = Span(0u32, 0u32, 1u32)
+    var store = mettle_types.TypeStore.new()
+
+    // Function returning Never: fn diverge(): Never { unreachable }
+    var d_blocks = List<super.borrow_ir.BorrowBlock>()
+    d_blocks.push(super.borrow_ir.BorrowBlock(List<super.borrow_ir.BorrowInstruction>(),
+        super.borrow_ir.BorrowTerminator(super.borrow_ir.BorrowExit.Unreachable, none, 0usize, 0usize, span)))
+    var d_scopes = List<usize?>(); d_scopes.push(none)
+    let diverge_fn = super.borrow_ir.BorrowFunction(b"diverge".to_vec(), mettle_types.TypeId.never(), 0usize,
+        List<super.borrow_ir.BorrowLocal>(), take d_blocks, take d_scopes, List<usize>(), List<usize>(),
+        List<super.borrow_ir.WithinFlow>(), false, false, false, false, span, 0usize, mettle_types.TypeId.unknown(),
+        none, List<usize>(), false, List<mettle_types.TypeId>(), List<usize>(), false)
+
+    // Expected callable type: fn() -> i32; adapter must call diverge and terminate as Unreachable.
+    var expected_desc = mettle_types.store.records.CallableType.new()
+    expected_desc.result = mettle_types.TypeId.i32()
+    expected_desc.abi_result = mettle_types.TypeId.i32()
+    let expected_ty = store.callable_type(take expected_desc)
+    let adapter = super.specialize.callable_adapter(mut store, diverge_fn, 0usize, expected_ty)
+    assert(adapter.result.same(mettle_types.TypeId.i32()), "adapter result must match expected callable")
+    let super.borrow_ir.BorrowExit.Unreachable = adapter.blocks[0usize].exit.kind else {
+        core.panic.panic("adapter wrapping Never-returning target must terminate as Unreachable")
+    }
+}
+

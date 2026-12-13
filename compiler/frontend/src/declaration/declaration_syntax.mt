@@ -180,7 +180,7 @@ internal fn tracking_requires_native(span: Span): CheckError {
     CheckError(CheckPhase.Feature, span, "track_caller requires a native function")
 }
 
-fn enum_discriminant(read bytes: [u8], read parsed: Parsed, expression: SyntaxNode,
+internal fn enum_discriminant(read bytes: [u8], read parsed: Parsed, expression: SyntaxNode,
     tag: Scalar, maximum: u128, mask: u128): u128 throws CheckError {
     var literal = expression
     var negative = false
@@ -347,7 +347,7 @@ internal fn item_visibility(read bytes: [u8], read parsed: Parsed, marker: Synta
     ModuleVisibility.Parent
 }
 
-internal fn signature_header(read bytes: [u8], read parsed: Parsed,
+internal fn signature_header(mut store: mettle_types.TypeStore, read bytes: [u8], read parsed: Parsed,
     declaration: ActiveItem, has_parent: bool, owner: InherentOwner? = none): (List<u8>, FunctionHeader, Map<List<u8>, usize>) throws CheckError {
     let item = node(parsed, declaration.id)
     if !item.kind.is(NodeKind.Function) { throw unsupported(item.span) }
@@ -447,7 +447,7 @@ internal fn signature_header(read bytes: [u8], read parsed: Parsed,
                 if annotation == 2u32 && const_function { throw unsupported(parameter.span) }
                 try require_literal_default(bytes, parsed, parameter)
             }
-            present(try generic_signature(bytes, parsed, generics, parameters, result, error, const_function, constraints))
+            present(try generic_signature(mut store, bytes, parsed, generics, parameters, result, error, const_function, constraints))
         }
     } else { none }
     (take identifier, FunctionHeader(declaration.id, body, result, take parameters, visibility, hint, unsafe_call,
@@ -476,13 +476,13 @@ internal fn constructor_header(read bytes: [u8], read parsed: Parsed, id: NodeId
         false, none, none, none, none, none, present(product), false, none), take locals)
 }
 
-fn generic_annotation(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode,
+fn generic_annotation(mut store: mettle_types.TypeStore, read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode,
     read names: List<List<u8>>): GenericType throws CheckError {
     if !annotation.kind.is(NodeKind.TypeName) || annotation.children.end - annotation.children.begin != 1u32 {
         throw unsupported(annotation.span)
     }
     if let present(index) = try generic_parameter(bytes, parsed, annotation, names) {
-        return GenericType.Parameter(index)
+        return GenericType.Store(store.generic_param(index))
     }
     GenericType.Store(DataType.from_scalar(try scalar_type(bytes, annotation)).id())
 }
@@ -517,12 +517,12 @@ internal fn thin_pointer_access(read bytes: [u8], read parsed: Parsed, annotatio
     else { PointerAccess.Read }
 }
 
-internal fn dependent_pointer(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode,
+internal fn dependent_pointer(mut store: mettle_types.TypeStore, read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode,
     read names: List<List<u8>>): GenericType? throws CheckError {
     if !annotation.kind.is(NodeKind.TypePointer) { return none }
     let pointee = node(parsed, child(parsed, annotation, 0u32))
     let present(slot) = try generic_parameter(bytes, parsed, pointee, names) else { return none }
-    present(GenericType.PointerParameter(try thin_pointer_access(bytes, parsed, annotation), slot))
+    present(GenericType.Store(store.pointer_generic_param(try thin_pointer_access(bytes, parsed, annotation), slot)))
 }
 
 internal fn bare_signature(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,

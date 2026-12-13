@@ -16,8 +16,8 @@ fn lowering_error(error: LoweringError): CompileError {
     if let LoweringError.Borrow(span, violation) = error {
         return CompileError.Check(CheckError(CheckPhase.Ownership, span, borrow_message(violation)))
     }
-    if let LoweringError.BorrowGap(span) = error {
-        return CompileError.Check(CheckError(CheckPhase.Ownership, span, "borrow checker cannot translate this construct yet"))
+    if let LoweringError.BorrowGap(_) = error {
+        return CompileError.Lower(error)
     }
     if let LoweringError.DelayedBinding(span, repeated) = error {
         if repeated {

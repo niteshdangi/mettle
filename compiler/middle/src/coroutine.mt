@@ -12,6 +12,7 @@ import super.{ Builder, LocalEvent, LocalValue, LoopFrame, LoweringError, Pendin
 pub parent type CoroutinePlan {
     pub parent fields: List<DataType>
     param_count: usize
+    param_base: usize
     owned_params: List<bool>
     local_fields: Map<usize, usize>
     await_fields: Map<u32, usize>
@@ -25,10 +26,15 @@ pub parent type AsyncState {
     pub parent body_error: DataType?
     pub parent body_result: DataType
     param_count: usize
+    param_base: usize
     local_count: usize
     plan: CoroutinePlan
     await_indices: Map<u32, usize>
     resumes: List<usize>
+}
+
+fn param_field_index(param_base: usize, param_count: usize, p: usize): usize {
+    param_base + (param_count - 1usize - p)
 }
 
 fn coro_optional_type(read checked: List<CheckedModule>, mut types: mettle_types.TypeStore, ty: DataType): DataType? {
@@ -115,6 +121,20 @@ fn append_coro_field_types(read parsed: Parsed, read expressions: BodyFacts, rea
                             }
                         }
                     },
+                    present(Binding.Construct(_) | Binding.ConstructVariant(_)) => {
+                        if child_id.index != callee_id.index {
+                            for ci in args.children.begin..args.children.end {
+                                let ch = parsed.children[ci as usize]
+                                if ch.index == child_id.index { break }
+                                let actual_arg = if parsed.nodes[ch.index as usize].kind.is(NodeKind.NamedArgument) {
+                                    parsed.children[(parsed.nodes[ch.index as usize].children.begin + 1u32) as usize]
+                                } else { ch }
+                                if let present(af) = expressions.expression(actual_arg), let present(at) = value_type(mut types, af) {
+                                    stack.push(at)
+                                }
+                            }
+                        }
+                    },
                     present(Binding.IntegerMethod(_)) => {
                         if child_id.index == args_id.index {
                             let recv_id = parsed.children[callee.children.begin as usize]
@@ -180,18 +200,18 @@ fn append_coro_field_types(read parsed: Parsed, read expressions: BodyFacts, rea
 
 pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
     mut types: mettle_types.TypeStore, read body_params: List<DataType>): CoroutinePlan throws LoweringError {
-    var fields = List<DataType>()
-    fields.push(DataType.from_scalar(Scalar.I32))
     var owned_params = with_capacity<bool>(body_params.len())
+    var param_types = with_capacity<DataType>(body_params.len())
     for ty in body_params.as_slice() {
         owned_params.push(owns_value(checked, types, ty))
         let present(stored) = coro_optional_type(checked, mut types, ty) else {
             throw LoweringError.Unsupported(Span(0, 0, 0))
         }
-        fields.push(stored)
+        param_types.push(stored)
     }
-    var local_fields = Map<usize, usize>()
-    var await_fields = Map<u32, usize>()
+    var seen_locals = Set<usize>()
+    var local_list = List<(usize, DataType)>()
+    var await_list = List<(u32, DataType)>()
     var await_order = List<u32>()
     let first = expressions.first_node()
     let count = expressions.expression_count()
@@ -212,7 +232,7 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
         let present(fact) = expressions.expression(id) else { continue }
         match fact.binding {
             present(Binding.Local(slot) | Binding.TakeLocal(slot) | Binding.TakeOwned(false, slot)) => {
-                if !local_fields.contains_key(slot) {
+                if !seen_locals.contains(slot) {
                     let item = parsed.nodes[id.index as usize]
                     let ty_opt = if item.kind.is(NodeKind.Binding) {
                         let pat_id = parsed.children[item.children.begin as usize]
@@ -224,29 +244,27 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
                     } else { value_type(mut types, fact) }
                     if let present(ty) = ty_opt, !ty.is_scalar(Scalar.Unit),
                         let present(stored) = coro_optional_type(checked, mut types, ty) {
-                        let field_idx = fields.len()
-                        fields.push(stored)
                         let s = slot
-                        let _ = local_fields.insert(s, field_idx)
+                        let _ = seen_locals.insert(s + 0usize)
+                        local_list.push((s, stored))
                     }
                 }
             },
             present(Binding.IteratorLoop(next, present(slot))) => {
-                if !local_fields.contains_key(slot),
+                if !seen_locals.contains(slot),
                     let present(payload) = types.optional_payload_of(checked[next.module_index].functions[next.index].result) {
                     let ty = types.copy_value_type(payload)
                     if !ty.is_scalar(Scalar.Unit),
                         let present(stored) = coro_optional_type(checked, mut types, ty) {
-                        let field_idx = fields.len()
-                        fields.push(stored)
                         let s = slot
-                        let _ = local_fields.insert(s, field_idx)
+                        let _ = seen_locals.insert(s + 0usize)
+                        local_list.push((s, stored))
                     }
                 }
             },
             present(Binding.OptionalPattern(present(slot))) => {
                 let item = parsed.nodes[id.index as usize]
-                if !local_fields.contains_key(slot), item.kind.is(NodeKind.Condition) {
+                if !seen_locals.contains(slot), item.kind.is(NodeKind.Condition) {
                     let expr_id = parsed.children[(item.children.begin + 1u32) as usize]
                     let ty_opt: DataType? = if let present(ef) = expressions.expression(expr_id), let present(et) = value_type(mut types, ef) {
                         if types.byte_slice_pointer_of(et).is_present() {
@@ -261,16 +279,15 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
                     } else { none }
                     if let present(ty) = ty_opt, !ty.is_scalar(Scalar.Unit),
                         let present(stored) = coro_optional_type(checked, mut types, ty) {
-                        let field_idx = fields.len()
-                        fields.push(stored)
                         let s = slot
-                        let _ = local_fields.insert(s, field_idx)
+                        let _ = seen_locals.insert(s + 0usize)
+                        local_list.push((s, stored))
                     }
                 }
             },
             present(Binding.TaggedPattern(alt, present(slot))) => {
                 let item = parsed.nodes[id.index as usize]
-                if !local_fields.contains_key(slot), item.kind.is(NodeKind.Condition) {
+                if !seen_locals.contains(slot), item.kind.is(NodeKind.Condition) {
                     let expr_id = parsed.children[(item.children.begin + 1u32) as usize]
                     if let present(ef) = expressions.expression(expr_id),
                         let present(ef_vt) = value_type(mut types, ef),
@@ -278,10 +295,9 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
                         let ty = if alt { types.effect_value_type(outcome.err) } else { types.effect_value_type(outcome.ok) }
                         if !ty.is_scalar(Scalar.Unit),
                             let present(stored) = coro_optional_type(checked, mut types, ty) {
-                            let field_idx = fields.len()
-                            fields.push(stored)
                             let s = slot
-                            let _ = local_fields.insert(s, field_idx)
+                            let _ = seen_locals.insert(s + 0usize)
+                            local_list.push((s, stored))
                         }
                     }
                 }
@@ -311,25 +327,32 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
                             },
                             _ => none
                         }
-                        if let present((slot, ty)) = bound, !local_fields.contains_key(slot), !ty.is_scalar(Scalar.Unit),
+                        if let present((slot, ty)) = bound, !seen_locals.contains(slot), !ty.is_scalar(Scalar.Unit),
                             let present(stored) = coro_optional_type(checked, mut types, ty) {
-                            let field_idx = fields.len()
-                            fields.push(stored)
                             let s = slot
-                            let _ = local_fields.insert(s, field_idx)
+                            let _ = seen_locals.insert(s + 0usize)
+                            local_list.push((s, stored))
                         }
                     }
                 }
             },
             present(Binding.Await(_, fut_id)) => {
-                let field_idx = fields.len()
-                fields.push(types.optional_data(CopyPayload.Product(fut_id)))
-                let node_idx = id.index
-                let _ = await_fields.insert(node_idx, field_idx)
+                await_list.push((id.index, types.optional_data(CopyPayload.Product(fut_id))))
                 await_order.push(id.index)
             },
             _ => {}
         }
+    }
+    // Lay out fields in reverse declaration order so product drop (forward field order)
+    // drops active awaited futures, expression stack temporaries, locals (innermost first),
+    // and finally parameters (last first).
+    var fields = List<DataType>()
+    fields.push(DataType.from_scalar(Scalar.I32))
+    var await_fields = Map<u32, usize>()
+    for (node_idx, fty) in await_list.as_slice() {
+        let fidx = fields.len()
+        fields.push(fty)
+        let _ = await_fields.insert(node_idx, fidx)
     }
     var await_stacks = Map<u32, List<usize>>()
     for node_idx in await_order.as_slice() {
@@ -354,7 +377,23 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
         }
         let _ = await_stacks.insert(node_idx, take stack_fields)
     }
-    CoroutinePlan(take fields, body_params.len(), take owned_params, take local_fields, take await_fields, take await_order, take await_stacks)
+    var local_fields = Map<usize, usize>()
+    var li = local_list.len()
+    while li > 0usize {
+        li -= 1usize
+        let (slot, stored) = local_list[li]
+        let fidx = fields.len()
+        fields.push(stored)
+        let _ = local_fields.insert(slot, fidx)
+    }
+    let param_base = fields.len()
+    var pi = param_types.len()
+    while pi > 0usize {
+        pi -= 1usize
+        let pt = param_types[pi]
+        fields.push(pt)
+    }
+    CoroutinePlan(take fields, body_params.len(), param_base, take owned_params, take local_fields, take await_fields, take await_order, take await_stacks)
 }
 
 pub parent fn lower_async_constructor(read plan: CoroutinePlan, coro_id: ProductId, read signature: frontend.Function,
@@ -365,21 +404,24 @@ pub parent fn lower_async_constructor(read plan: CoroutinePlan, coro_id: Product
     var args = with_capacity<usize>(plan.fields.len())
     builder.emit(Operation.Integer(Scalar.I32, 0u128), Scalar.I32, span)
     args.push((try builder.pop_value(span)).slot)
-    for index in 0usize..signature.parameters.len() {
-        let pty = signature.parameters[index]
-        builder.emit_value(Operation.Parameter(index), pty, span)
+    for index in 1usize..plan.param_base {
+        let zero = try emit_zero_value(mut builder, checked, plan.fields[index], span)
+        args.push(zero.slot)
+    }
+    var pi = signature.parameters.len()
+    while pi > 0usize {
+        pi -= 1usize
+        let pty = signature.parameters[pi]
+        builder.emit_value(Operation.Parameter(pi), pty, span)
         let pv = try builder.pop_value(span)
-        let fty = plan.fields[1usize + index]
+        let fidx = param_field_index(plan.param_base, plan.param_count, pi)
+        let fty = plan.fields[fidx]
         if !fty.is(pty), let present(cp) = builder.types.optional_payload_of(fty) {
             builder.emit_value(Operation.ConstructOptional(cp, present(pv.slot)), fty, span)
             args.push((try builder.pop_value(span)).slot)
         } else {
             args.push(pv.slot)
         }
-    }
-    for index in (1usize + signature.parameters.len())..plan.fields.len() {
-        let zero = try emit_zero_value(mut builder, checked, plan.fields[index], span)
-        args.push(zero.slot)
     }
     builder.emit_value(Operation.Construct(coro_id, take args), builder.types.product_data(coro_id), span)
     let constructed = try builder.pop_value(span)
@@ -497,8 +539,7 @@ fn restore_owned_from_coro<region r>(mut builder: Builder<region r>, coro_id: Pr
     throw LoweringError.Unsupported(at)
 }
 
-fn is_local_live<region r>(read builder: Builder<region r>, read expressions: BodyFacts, local_id: usize): bool {
-    if !expressions.local_is_taken(local_id) { return true }
+fn build_cfg_predecessors<region r>(read builder: Builder<region r>): List<List<usize>> {
     var preds = with_capacity<List<usize>>(builder.blocks.len())
     for _ in 0usize..builder.blocks.len() { preds.push(List<usize>()) }
     for bi in 0usize..builder.blocks.len() {
@@ -507,6 +548,12 @@ fn is_local_live<region r>(read builder: Builder<region r>, read expressions: Bo
         if let present(target) = first, target < preds.len() { let idx = bi; preds[target].push(idx) }
         if let present(target) = second, target < preds.len() { let idx = bi; preds[target].push(idx) }
     }
+    preds
+}
+
+fn is_local_live<region r>(read builder: Builder<region r>, read expressions: BodyFacts,
+    read preds: List<List<usize>>, local_id: usize): bool {
+    if !expressions.local_is_taken(local_id) { return true }
     var visited = Set<usize>()
     var stack = alloc.vec.from_array([builder.current])
     var saw_init = false
@@ -573,24 +620,26 @@ pub parent fn init_async_entry<region r>(mut builder: Builder<region r>, read ex
     builder.close(Terminator.Abort)
     builder.current = start_block
     builder.values.clear()
+    let param_base = plan.param_base
     for p in 0usize..body_params.len() {
         let ty = body_params[p]
-        let fty = plan.fields[1usize + p]
+        let fidx = param_field_index(param_base, body_params.len(), p)
+        let fty = plan.fields[fidx]
         if plan.owned_params[p] {
             let root_val = builder.new_root(ty)
             let present(r) = root_val.root else { throw LoweringError.Inconsistent(span) }
-            let _ = try restore_owned_from_coro(mut builder, coro_id, 1usize + p, fty, r, ty, none, 0usize, span)
+            let _ = try restore_owned_from_coro(mut builder, coro_id, fidx, fty, r, ty, none, 0usize, span)
             try builder.bind(expressions, signature.local_count + p, root_val, span, false)
         } else {
             builder.emit_value(Operation.Parameter(0usize), builder.types.place(Pointee.Product(coro_id), PointerAccess.Mut), span)
             let start_self = try builder.pop_value(span)
-            builder.emit_value(Operation.LoadField(coro_id, 1usize + p, start_self.slot), ty, span)
+            builder.emit_value(Operation.LoadField(coro_id, fidx, start_self.slot), ty, span)
             let val = try builder.pop_value(span)
             try builder.bind(expressions, signature.local_count + p, val, span, false)
         }
     }
     builder.async_state = present(AsyncState(coro_id, poll_enum, body_error, body_result,
-        body_params.len(), signature.local_count, take plan, take await_indices, take resumes))
+        body_params.len(), param_base, signature.local_count, take plan, take await_indices, take resumes))
 }
 
 pub parent fn lower_await<region r>(mut builder: Builder<region r>, read parsed: Parsed, read expressions: BodyFacts,
@@ -603,7 +652,8 @@ pub parent fn lower_await<region r>(mut builder: Builder<region r>, read parsed:
     let present(child_poll_enum) = builder.types.enumeration_of(checked[child_poll.module_index].functions[child_poll.index].result) else {
         throw LoweringError.Inconsistent(at)
     }
-    let output_ty = checked[child_poll_enum.module_index].enumerations[child_poll_enum.index].variants[0usize].types[0usize]
+    let ready_types = read checked[child_poll_enum.module_index].enumerations[child_poll_enum.index].variants[0usize].types
+    let output_ty = if ready_types.is_empty() { DataType.from_scalar(Scalar.Unit) } else { ready_types[0usize] }
     let inner_val = try builder.pop_value(at)
     let present(coro_view) = builder.async_state.as_view() else { throw LoweringError.Inconsistent(at) }
     let coro_id = coro_view.coro_id
@@ -615,6 +665,7 @@ pub parent fn lower_await<region r>(mut builder: Builder<region r>, read parsed:
     let resume_block = coro_view.resumes[await_k]
     let local_count = coro_view.local_count
     let param_count = coro_view.param_count
+    let param_base = coro_view.param_base
     var stack_plan = List<usize>()
     if let present(sf_ref) = coro_view.plan.await_stacks.get(id.index) {
         for sf in (*sf_ref).as_slice() { stack_plan.push(sf) }
@@ -679,18 +730,22 @@ pub parent fn lower_await<region r>(mut builder: Builder<region r>, read parsed:
     builder.blocks[builder.current].instructions.push(Instruction(
         Operation.StoreOptionalField(coro_id, await_field, self_param.slot, present(inner_raw.slot)), at))
     var saved_owned_locals = List<(usize, usize, DataType)>()
+    var cached_preds: List<List<usize>>? = none
     for pos in 0usize..builder.locals.len() {
         let local_id = builder.locals[pos].id
         let local_val = builder.locals[pos].value
         let (field, field_ty) = if local_id >= local_count && local_id < local_count + param_count {
-            let f = 1usize + (local_id - local_count)
+            let f = param_field_index(param_base, param_count, local_id - local_count)
             (f, plan_fields[f])
         } else if let present(coro) = builder.async_state.as_view(), let present(f) = coro.plan.local_fields.get(local_id) {
             let fi = *f
             (fi, plan_fields[fi])
         } else { continue }
         if let present(lroot) = local_val.root {
-            if !is_local_live(builder, expressions, local_id) { continue }
+            if expressions.local_is_taken(local_id) {
+                if cached_preds.is_none() { cached_preds = present(build_cfg_predecessors(builder)) }
+                if let present(preds) = cached_preds.as_view(), !is_local_live(builder, expressions, preds, local_id) { continue }
+            }
             try save_owned_to_coro(mut builder, coro_id, field, field_ty, self_param.slot, lroot, local_val.value_type, at)
             saved_owned_locals.push((lroot, field, local_val.value_type))
             continue
@@ -773,7 +828,7 @@ pub parent fn lower_await<region r>(mut builder: Builder<region r>, read parsed:
         let local_val = builder.locals[pos].value
         if local_val.root.is_present() { continue }
         let (field, field_ty) = if local_id >= local_count && local_id < local_count + param_count {
-            let f = 1usize + (local_id - local_count)
+            let f = param_field_index(param_base, param_count, local_id - local_count)
             (f, plan_fields[f])
         } else if let present(coro) = builder.async_state.as_view(), let present(f) = coro.plan.local_fields.get(local_id) {
             let fi = *f

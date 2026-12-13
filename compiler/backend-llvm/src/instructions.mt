@@ -2,7 +2,7 @@ import alloc.string.{ String, new }
 import mettle_foundation.Span
 import mettle_ir.{ Arithmetic, Bitwise, Block, Comparison, ExtOp, Function, FunctionId, Operation, Program, Shift, enumeration, product }
 import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, ScalarArray }
-import super.{ CallerArguments, EmitError, OverflowChecks, Value, append_arithmetic, append_array_copy, append_assembly, append_assembly_type, append_compare, append_data_type, append_enum_type, append_format, append_guard, append_hex_u64, append_variant_type, append_identity_symbol, append_operands, append_product_to_fat_ptr, append_product_type, append_result_type, append_shift, append_value, array_byte_size, atomic_scalar_bits, check_product_to_fat_ptr, data_scalar, is_bool_type, is_llvm_fat_ptr_slot, is_llvm_fat_ptr_type, is_llvm_ptr_slot, is_llvm_ptr_type, is_unit_type, llvm_float_name, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_field_type, product_to_fat_ptr_kind, require_product_field_type, returns_construction, slot_data_type, slot_is_i32, storage_type, store_array_count, store_scalar, underlying_place_value, value_at }
+import super.{ CallerArguments, EmitError, OverflowChecks, Value, append_arithmetic, append_array_copy, append_assembly, append_assembly_type, append_compare, append_data_type, append_enum_type, append_format, append_guard, append_hex_u64, append_variant_type, append_identity_symbol, append_operands, append_product_to_fat_ptr, append_product_type, append_result_type, append_shift, append_value, array_byte_size, atomic_scalar_bits, check_product_to_fat_ptr, data_scalar, is_bool_type, is_llvm_fat_ptr_slot, is_llvm_fat_ptr_type, is_llvm_ptr_slot, is_llvm_ptr_type, is_unit_type, llvm_float_name, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_field_type, require_product_field_type, returns_construction, slot_data_type, slot_is_i32, storage_type, store_array_count, store_scalar, underlying_place_value, value_at }
 import super.calls.{ append_array_stores, append_call, append_erased_call, append_indirect_call }
 import super.cleanup.{ append_drop_address, append_root_drop }
 
@@ -910,7 +910,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
     }
 }
 
-pub parent fn append_instructions<region r>(mut out: String, read program: Program, function: FunctionId, read signature: Function,
+pub parent fn append_instructions<region r>(mut out: String, mut allocas: String, read program: Program, function: FunctionId, read signature: Function,
     read block: Block, block_id: usize, base: usize, checks: OverflowChecks,
     mut callers: CallerArguments<region r>): Unit throws EmitError {
     let result = signature.result
@@ -1115,9 +1115,11 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                     append_result_type(mut out, program, callee.result, present(err_ty))
                     out.push_str(" ")
                     append_value(mut out, src)
-                    append_format(mut out, f", 2\n  %init.box.{index} = alloca ")
-                    append_data_type(mut out, program, callee.result)
-                    out.push_str("\n  store ")
+                    append_format(mut out, f", 2\n")
+                    append_format(mut allocas, f"  %init.box.{index} = alloca ")
+                    append_data_type(mut allocas, program, callee.result)
+                    allocas.push_str("\n")
+                    out.push_str("  store ")
                     append_data_type(mut out, program, callee.result)
                     append_format(mut out, f" %init.ok.{index}, ptr %init.box.{index}\n  %init.o0.{index} = insertvalue ")
                     append_data_type(mut out, program, root_ty)
@@ -1470,9 +1472,10 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 let deref = arr_info.is_none() && is_llvm_ptr_slot(program, signature, block, operand)
                 if let present((arr_ty, _, is_place)) = arr_info {
                     if !is_place {
-                        append_format(mut out, f"  %sidx.arr.{index} = alloca ")
-                        append_data_type(mut out, program, arr_ty)
-                        out.push_str("\n  store ")
+                        append_format(mut allocas, f"  %sidx.arr.{index} = alloca ")
+                        append_data_type(mut allocas, program, arr_ty)
+                        allocas.push_str("\n")
+                        out.push_str("  store ")
                         append_data_type(mut out, program, arr_ty)
                         out.push_str(" ")
                         append_value(mut out, raw_bytes)
@@ -1542,9 +1545,10 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 let deref = arr_info.is_none() && is_llvm_ptr_slot(program, signature, block, operand)
                 if let present((arr_ty, _, is_place)) = arr_info {
                     if !is_place {
-                        append_format(mut out, f"  %srng.arr.{index} = alloca ")
-                        append_data_type(mut out, program, arr_ty)
-                        out.push_str("\n  store ")
+                        append_format(mut allocas, f"  %srng.arr.{index} = alloca ")
+                        append_data_type(mut allocas, program, arr_ty)
+                        allocas.push_str("\n")
+                        out.push_str("  store ")
                         append_data_type(mut out, program, arr_ty)
                         out.push_str(" ")
                         append_value(mut out, raw_bytes)
@@ -1862,9 +1866,10 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                         out.push('\n')
                     } else if spill && place_val.is_none() {
                         let actual_ty = slot_data_type(program, signature, block, arg_slot)
-                        append_format(mut out, f"  %v.spill.{index}.{member} = alloca ")
-                        append_data_type(mut out, program, actual_ty)
-                        out.push_str("\n  store ")
+                        append_format(mut allocas, f"  %v.spill.{index}.{member} = alloca ")
+                        append_data_type(mut allocas, program, actual_ty)
+                        allocas.push_str("\n")
+                        out.push_str("  store ")
                         append_data_type(mut out, program, actual_ty)
                         out.push_str(" ")
                         append_value(mut out, value_at(program, block, block_id, base, arg_slot))
@@ -1872,7 +1877,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                     } else if let present(conv) = fat {
                         var tag = new()
                         append_format(mut tag, f"v.fat.{index}.{member}")
-                        append_product_to_fat_ptr(mut out, program, conv, value_at(program, block, block_id, base, arg_slot), tag.as_text())
+                        append_product_to_fat_ptr(mut out, mut allocas, program, conv, value_at(program, block, block_id, base, arg_slot), tag.as_text())
                     }
                     let next = member + 1usize
                     let position = member + 2usize
@@ -1906,7 +1911,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
             },
             Operation.IndirectCall(target, id, arguments, _) => {
                 if id >= program.callables.len() { throw EmitError.InvalidIr(instruction.span) }
-                append_indirect_call(mut out, program, signature, block, block_id, base, target, id, arguments, present(index))
+                try append_indirect_call(mut out, mut allocas, program, signature, block, block_id, base, target, id, arguments, present(index), instruction.span)
             },
             Operation.FunctionAddress(_, _) => {},
             Operation.EraseView(_, place) => {
@@ -1951,7 +1956,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
             },
             Operation.ErasedCall(subject, method, arguments) => {
                 let present(shape) = program.types.erased_of(slot_data_type(program, signature, block, subject)) else { throw EmitError.InvalidIr(instruction.span) }
-                append_erased_call(mut out, program, signature, block, block_id, base, subject, shape, method, arguments, index)
+                append_erased_call(mut out, mut allocas, program, signature, block, block_id, base, subject, shape, method, arguments, index)
             },
             Operation.ErasedUpcast(subject, parent) => {
                 let present(shape) = program.types.erased_of(slot_data_type(program, signature, block, subject)) else { throw EmitError.InvalidIr(instruction.span) }
@@ -1964,15 +1969,15 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                 append_format(mut out, f", ptr %upcast.parent.{index}, 1\n")
             },
             Operation.Call(target, arguments) =>
-                try append_call(mut out, program, signature, block, block_id, base, target, arguments, present(index), instruction.span, tracking, mut callers),
+                try append_call(mut out, mut allocas, program, signature, block, block_id, base, target, arguments, present(index), instruction.span, tracking, mut callers),
             Operation.CallVariadic(target, arguments, variadic) =>
-                try append_call(mut out, program, signature, block, block_id, base, target, arguments, present(index), instruction.span, tracking, mut callers, variadic: variadic),
+                try append_call(mut out, mut allocas, program, signature, block, block_id, base, target, arguments, present(index), instruction.span, tracking, mut callers, variadic: variadic),
             Operation.RawWitnessCall(target, _, arguments) =>
-                try append_call(mut out, program, signature, block, block_id, base, target, arguments, present(index), instruction.span, tracking, mut callers),
+                try append_call(mut out, mut allocas, program, signature, block, block_id, base, target, arguments, present(index), instruction.span, tracking, mut callers),
             Operation.CaptureCall(target, arguments) =>
-                try append_call(mut out, program, signature, block, block_id, base, target, arguments, present(index), instruction.span, tracking, mut callers),
+                try append_call(mut out, mut allocas, program, signature, block, block_id, base, target, arguments, present(index), instruction.span, tracking, mut callers),
             Operation.CallWithArrays(target, arguments, arrays) =>
-                try append_call(mut out, program, signature, block, block_id, base, target, arguments, present(index), instruction.span, tracking, mut callers, arrays),
+                try append_call(mut out, mut allocas, program, signature, block, block_id, base, target, arguments, present(index), instruction.span, tracking, mut callers, arrays),
             Operation.StackSlice(_, element, operands) => {
                 let count = operands.len()
                 append_array_stores(mut out, program, signature, block, block_id, base, index, 0usize, element, operands)
@@ -2026,9 +2031,10 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                         out.push('\n')
                     } else if spill && place_val.is_none() {
                         let actual_ty = slot_data_type(program, signature, block, value)
-                        append_format(mut out, f"  %out.spill.{index} = alloca ")
-                        append_data_type(mut out, program, actual_ty)
-                        out.push_str("\n  store ")
+                        append_format(mut allocas, f"  %out.spill.{index} = alloca ")
+                        append_data_type(mut allocas, program, actual_ty)
+                        allocas.push_str("\n")
+                        out.push_str("  store ")
                         append_data_type(mut out, program, actual_ty)
                         out.push_str(" ")
                         append_value(mut out, value_at(program, block, block_id, base, value))
@@ -2036,7 +2042,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                     } else if let present(conv) = fat {
                         var tag = new()
                         append_format(mut tag, f"out.fat.{index}")
-                        append_product_to_fat_ptr(mut out, program, conv, value_at(program, block, block_id, base, value), tag.as_text())
+                        append_product_to_fat_ptr(mut out, mut allocas, program, conv, value_at(program, block, block_id, base, value), tag.as_text())
                     }
                     if failed {
                         append_format(mut out, f"  %tagged{index} = insertvalue ")
@@ -2074,9 +2080,10 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                         out.push('\n')
                     } else if spill && place_val.is_none() {
                         let actual_ty = slot_data_type(program, signature, block, slot)
-                        append_format(mut out, f"  %opt.spill.{index} = alloca ")
-                        append_data_type(mut out, program, actual_ty)
-                        out.push_str("\n  store ")
+                        append_format(mut allocas, f"  %opt.spill.{index} = alloca ")
+                        append_data_type(mut allocas, program, actual_ty)
+                        allocas.push_str("\n")
+                        out.push_str("  store ")
                         append_data_type(mut out, program, actual_ty)
                         out.push_str(" ")
                         append_value(mut out, value_at(program, block, block_id, base, slot))
@@ -2084,7 +2091,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                     } else if let present(conv) = fat {
                         var tag = new()
                         append_format(mut tag, f"opt.fat.{index}")
-                        append_product_to_fat_ptr(mut out, program, conv, value_at(program, block, block_id, base, slot), tag.as_text())
+                        append_product_to_fat_ptr(mut out, mut allocas, program, conv, value_at(program, block, block_id, base, slot), tag.as_text())
                     }
                     if is_unit_type(data) {
                         append_format(mut out, f"  %v{index} = insertvalue ")
@@ -2216,9 +2223,10 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                         out.push('\n')
                     } else if spill && place_val.is_none() {
                         let actual_ty = slot_data_type(program, signature, block, arg_slot)
-                        append_format(mut out, f"  %ctor.spill.{index}.{member} = alloca ")
-                        append_data_type(mut out, program, actual_ty)
-                        out.push_str("\n  store ")
+                        append_format(mut allocas, f"  %ctor.spill.{index}.{member} = alloca ")
+                        append_data_type(mut allocas, program, actual_ty)
+                        allocas.push_str("\n")
+                        out.push_str("  store ")
                         append_data_type(mut out, program, actual_ty)
                         out.push_str(" ")
                         append_value(mut out, value_at(program, block, block_id, base, arg_slot))
@@ -2226,7 +2234,7 @@ pub parent fn append_instructions<region r>(mut out: String, read program: Progr
                     } else if let present(conv) = fat {
                         var tag = new()
                         append_format(mut tag, f"ctor.fat.{index}.{member}")
-                        append_product_to_fat_ptr(mut out, program, conv, value_at(program, block, block_id, base, arg_slot), tag.as_text())
+                        append_product_to_fat_ptr(mut out, mut allocas, program, conv, value_at(program, block, block_id, base, arg_slot), tag.as_text())
                     }
                     if member + 1usize == limit { append_format(mut out, f"  %v{index}") }
                     else { append_format(mut out, f"  %field{index}.{member}") }

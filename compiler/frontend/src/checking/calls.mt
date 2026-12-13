@@ -705,20 +705,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         body.record(id, Fact(av, present(Binding.Ext(3u8, 0u8, a0, NodeId(0u32), NodeId(0u32))), none))
                         return DirectCallTarget.Checked(av)
                     }
-                    // The compiler's own diagnostics formatting still relies on this
-                    // unimplemented witness call checking as a no-op.
-                    var completes = true
-                    for ai in arguments.children.begin..arguments.children.end {
-                        completes = (try expression(context, mut body, parsed.children[ai as usize], reachable && completes,
-                            false, false, none, false, false, true)).is_present() && completes
-                    }
-                    let res = if completes { present(ValueType.Concrete(Scalar.Unit)) } else { none }
-                    if body.propagating, let present(decl_err) = context.declared_error() {
-                        try body.add_effect(decl_err, item.span)
-                    }
-                    body.record(id, Fact(res, present(Binding.Ext(20u8, 0u8, NodeId(0u32), NodeId(0u32), NodeId(0u32))), none))
-                    return DirectCallTarget.Checked(res)
-                    throw unsupported(base.span)
+                    throw CheckError(CheckPhase.Type, callee.span, "unresolved interface witness method")
                 }
         } else {
             let found_ti: usize? = if !context.type_arguments.is_empty() {
@@ -755,18 +742,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                                 return DirectCallTarget.Checked(res)
                             }
                         }
-                        var completes = true
-                        for ai in arguments.children.begin..arguments.children.end {
-                            completes = (try expression(context, mut body, parsed.children[ai as usize], reachable && completes,
-                                false, false, none, false, false, true)).is_present() && completes
-                        }
-                        let res = if completes { present(ValueType.Concrete(Scalar.Unit)) } else { none }
-                        if body.propagating, let present(decl_err) = context.declared_error() {
-                            try body.add_effect(decl_err, item.span)
-                        }
-                        body.record(id, Fact(res, present(Binding.Ext(20u8, 0u8, NodeId(0u32), NodeId(0u32), NodeId(0u32))), none))
-                        return DirectCallTarget.Checked(res)
-                        throw unsupported(base.span)
+                        throw CheckError(CheckPhase.Type, callee.span, "unresolved interface witness method on erased type")
                     } else if let present(p) = store_product_id(context, inner) {
                         interfaces.Target.Product(p)
                     } else if let present(s) = store_scalar(inner) {
@@ -802,18 +778,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                             body.record(id, Fact(av, present(Binding.Ext(3u8, 0u8, a0, NodeId(0u32), NodeId(0u32))), none))
                             return DirectCallTarget.Checked(av)
                         }
-                        var completes = true
-                        for ai in arguments.children.begin..arguments.children.end {
-                            completes = (try expression(context, mut body, parsed.children[ai as usize], reachable && completes,
-                                false, false, none, false, false, true)).is_present() && completes
-                        }
-                        let res = if completes { present(ValueType.Concrete(Scalar.Unit)) } else { none }
-                        if body.propagating, let present(decl_err) = context.declared_error() {
-                            try body.add_effect(decl_err, item.span)
-                        }
-                        body.record(id, Fact(res, present(Binding.Ext(20u8, 0u8, NodeId(0u32), NodeId(0u32), NodeId(0u32))), none))
-                        return DirectCallTarget.Checked(res)
-                        throw unsupported(base.span)
+                        throw CheckError(CheckPhase.Type, callee.span, "unresolved interface witness method")
                     }
                 } else {
                     let m_sp = try name(bytes, parsed, node(parsed, child(parsed, callee, 2u32)))
@@ -826,18 +791,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         body.record(id, Fact(av, present(Binding.Ext(3u8, 0u8, a0, NodeId(0u32), NodeId(0u32))), none))
                         return DirectCallTarget.Checked(av)
                     }
-                    var completes = true
-                    for ai in arguments.children.begin..arguments.children.end {
-                        completes = (try expression(context, mut body, parsed.children[ai as usize], reachable && completes,
-                            false, false, none, false, false, true)).is_present() && completes
-                    }
-                    let res = if completes { present(ValueType.Concrete(Scalar.Unit)) } else { none }
-                    if body.propagating, let present(decl_err) = context.declared_error() {
-                        try body.add_effect(decl_err, item.span)
-                    }
-                    body.record(id, Fact(res, present(Binding.Ext(20u8, 0u8, NodeId(0u32), NodeId(0u32), NodeId(0u32))), none))
-                    return DirectCallTarget.Checked(res)
-                    throw unsupported(base.span)
+                    throw CheckError(CheckPhase.Type, callee.span, "unresolved interface witness method")
                 }
             } else if let present(scalar) = primitive_scalar(base_bytes) {
                 interfaces.Target.Scalar(scalar)
@@ -1492,7 +1446,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 }
             }
             if cl_node.kind.is(NodeKind.Closure) && known_elem.is_present() {
-                let res = try check_sort_call(context, mut body, id, a1, known_elem, none, false, reachable)
+                let res = try check_sort_call(context, mut body, id, a1, known_elem, none, false, true, reachable)
                 return DirectCallTarget.Checked(res)
             }
             let _ = try expression(context, mut body, a1, reachable, false, false, none, false, false, true)
@@ -1559,18 +1513,27 @@ internal fn infer_from_expected_result<region r>(read context: Context<region r>
                 hints[slot] = present(GenericArgument.Constant(scalar, count as u128))
             }
         },
-        GenericType.Parameter(slot) | GenericType.ReadParameter(slot) | GenericType.MutParameter(slot) => {
-            if hints[slot].is_none(), let present(arg) = generic_arg_from_value(context, mut body, expected) {
-                hints[slot] = present(arg)
-            }
-        },
-        GenericType.PointerParameter(access, slot) => {
-            if hints[slot].is_none() {
-                if let ValueType.Store(tid) = expected,
-                    let present((pt_tid, true, mutable)) = store_deref_info(context, tid) {
-                    let pt_acc = if mutable { PointerAccess.Mut } else { PointerAccess.Read }
-                    if pt_acc as u32 == access as u32 {
-                        hints[slot] = present(store_generic_arg(context, pt_tid))
+        GenericType.Store(tid) => {
+            if let present(slot) = context.types.store.generic_param_slot(tid) {
+                if hints[slot].is_none(), let present(arg) = generic_arg_from_value(context, mut body, expected) {
+                    hints[slot] = present(arg)
+                }
+            } else if let present(slot) = context.types.store.read_generic_param_slot(tid) {
+                if hints[slot].is_none(), let present(arg) = generic_arg_from_value(context, mut body, expected) {
+                    hints[slot] = present(arg)
+                }
+            } else if let present(slot) = context.types.store.mut_generic_param_slot(tid) {
+                if hints[slot].is_none(), let present(arg) = generic_arg_from_value(context, mut body, expected) {
+                    hints[slot] = present(arg)
+                }
+            } else if let present((access, slot)) = context.types.store.pointer_generic_param_of(tid) {
+                if hints[slot].is_none() {
+                    if let ValueType.Store(etid) = expected,
+                        let present((pt_tid, true, mutable)) = store_deref_info(context, etid) {
+                        let pt_acc = if mutable { PointerAccess.Mut } else { PointerAccess.Read }
+                        if pt_acc as u32 == access as u32 {
+                            hints[slot] = present(store_generic_arg(context, pt_tid))
+                        }
                     }
                 }
             }
@@ -1728,7 +1691,7 @@ fn should_delegate_to_specialize<region r>(read context: Context<region r>, read
         let present(p) = store_product_id(context, tid),
         context.layouts[p.module_index][p.index].region_field.is_present(),
         !signature.parameters.is_empty(),
-        (if let GenericType.MutParameter(_) = signature.parameters[0usize] { true } else { false }) {
+        (if let GenericType.Store(p0) = signature.parameters[0usize] { context.types.store.mut_generic_param_slot(p0).is_present() } else { false }) {
         return true
     }
     false
@@ -1769,29 +1732,80 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
         let parameter = signature.parameters[index]
         let span = node(parsed, argument).span
         match parameter {
-            GenericType.Parameter(slot) => {
-                let hint_vt = if let present(ga) = inferred[slot] { value_from_generic_arg(context, ga) }
-                    else if let present(ga) = hints[slot] { value_from_generic_arg(context, ga) }
-                    else { none }
-                let actual = try expression(context, mut body, argument, reachable && completes, false, false, hint_vt)
-                if actual.is_present() && signature.bounds[slot].static_bound.is_present() &&
-                    (try borrows_local(context, body, argument)) {
-                    throw CheckError(CheckPhase.Region, span, "viewed source does not outlive the required region")
-                }
-                if let present(value) = actual {
-                    if let ValueType.Closure(closure) = value, signature.bounds[slot].static_bound.is_present(),
-                        let present(info) = checked_fact(body, closure), let present(Binding.Closure(_, true, _)) = info.binding {
-                        throw CheckError(CheckPhase.Region, node(parsed, id).span, "viewed source does not outlive the required region")
+            GenericType.Store(param_tid) => {
+                if let present(slot) = context.types.store.generic_param_slot(param_tid) {
+                    let hint_vt = if let present(ga) = inferred[slot] { value_from_generic_arg(context, ga) }
+                        else if let present(ga) = hints[slot] { value_from_generic_arg(context, ga) }
+                        else { none }
+                    let actual = try expression(context, mut body, argument, reachable && completes, false, false, hint_vt)
+                    if actual.is_present() && signature.bounds[slot].static_bound.is_present() &&
+                        (try borrows_local(context, body, argument)) {
+                        throw CheckError(CheckPhase.Region, span, "viewed source does not outlive the required region")
                     }
-                    if let ValueType.Integer(_) = value, body.integers.known(value).is_none() {
-                        if let present(ga) = inferred[slot] {
-                            if let present(sc) = generic_arg_scalar(ga) {
+                    if let present(value) = actual {
+                        if let ValueType.Closure(closure) = value, signature.bounds[slot].static_bound.is_present(),
+                            let present(info) = checked_fact(body, closure), let present(Binding.Closure(_, true, _)) = info.binding {
+                            throw CheckError(CheckPhase.Region, node(parsed, id).span, "viewed source does not outlive the required region")
+                        }
+                        if let ValueType.Integer(_) = value, body.integers.known(value).is_none() {
+                            if let present(ga) = inferred[slot] {
+                                if let present(sc) = generic_arg_scalar(ga) {
+                                    try require_type(context.types.store, mut body, actual, ValueType.Concrete(sc), span)
+                                }
+                            } else {
+                                deferred_ints.push((argument, value, slot))
+                            }
+                        } else if let present(identity) = generic_arg_from_value(context, mut body, value) {
+                            if let present(previous) = inferred[slot] {
+                                if previous.key() != identity.key() {
+                                    throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                                }
+                            } else {
+                                try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                                inferred[slot] = present(identity)
+                            }
+                        } else {
+                            throw CheckError(CheckPhase.Feature, span, "native by-value generic arguments require an explicit scalar or Copy nominal type")
+                        }
+                    }
+                    completes = completes && actual.is_present()
+                } else if let present(slot) = context.types.store.read_generic_param_slot(param_tid) {
+                    let hint_vt = if let present(ga) = inferred[slot] { value_from_generic_arg(context, ga) }
+                        else if let present(ga) = hints[slot] { value_from_generic_arg(context, ga) }
+                        else { none }
+                    let actual = try place_argument(context, mut body, argument, reachable && completes, true, true, hint_vt)
+                    if let present(value) = actual {
+                        if let ValueType.Closure(closure) = value, signature.bounds[slot].static_bound.is_present(),
+                            let present(info) = checked_fact(body, closure), let present(Binding.Closure(_, true, _)) = info.binding {
+                            throw CheckError(CheckPhase.Region, node(parsed, id).span, "viewed source does not outlive the required region")
+                        }
+                        if let ValueType.Integer(_) = value, body.integers.known(value).is_none() {
+                            if let present(ga) = inferred[slot], let present(sc) = generic_arg_scalar(ga) {
                                 try require_type(context.types.store, mut body, actual, ValueType.Concrete(sc), span)
+                            } else {
+                                deferred_ints.push((argument, value, slot))
                             }
-                        } else {
-                            deferred_ints.push((argument, value, slot))
+                        } else if let present(identity) = generic_arg_from_value(context, mut body, value) {
+                            if let present(previous) = inferred[slot] {
+                                if previous.key() != identity.key() {
+                                    throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                                }
+                            } else {
+                                try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                                inferred[slot] = present(identity)
+                            }
+                        } else { throw unsupported(span) }
+                    }
+                    completes = completes && actual.is_present()
+                } else if let present(slot) = context.types.store.mut_generic_param_slot(param_tid) {
+                    let actual = try place_argument(context, mut body, argument, reachable && completes, false)
+                    if let present(value) = actual {
+                        let identity = match value {
+                            ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.RegionProduct(p, _) | ValueType.MutReceiverResult(p) =>
+                                GenericArgument.Store(context.types.store.product_data(p).id()),
+                            ValueType.Store(tid) => GenericArgument.Store(store_unwrap_view(context, tid).0),
+                            _ => { throw unsupported(span) }
                         }
-                    } else if let present(identity) = generic_arg_from_value(context, mut body, value) {
                         if let present(previous) = inferred[slot] {
                             if previous.key() != identity.key() {
                                 throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
@@ -1800,84 +1814,107 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                             try require_concrete_bounds(context, signature.bounds[slot], identity, span)
                             inferred[slot] = present(identity)
                         }
-                    } else {
-                        throw CheckError(CheckPhase.Feature, span, "native by-value generic arguments require an explicit scalar or Copy nominal type")
                     }
-                }
-                completes = completes && actual.is_present()
-            },
-            GenericType.ReadParameter(slot) => {
-                let hint_vt = if let present(ga) = inferred[slot] { value_from_generic_arg(context, ga) }
-                    else if let present(ga) = hints[slot] { value_from_generic_arg(context, ga) }
-                    else { none }
-                let actual = try place_argument(context, mut body, argument, reachable && completes, true, true, hint_vt)
-                if let present(value) = actual {
-                    if let ValueType.Closure(closure) = value, signature.bounds[slot].static_bound.is_present(),
-                        let present(info) = checked_fact(body, closure), let present(Binding.Closure(_, true, _)) = info.binding {
-                        throw CheckError(CheckPhase.Region, node(parsed, id).span, "viewed source does not outlive the required region")
-                    }
-                    if let ValueType.Integer(_) = value, body.integers.known(value).is_none() {
-                        if let present(ga) = inferred[slot], let present(sc) = generic_arg_scalar(ga) {
-                            try require_type(context.types.store, mut body, actual, ValueType.Concrete(sc), span)
-                        } else {
-                            deferred_ints.push((argument, value, slot))
-                        }
-                    } else if let present(identity) = generic_arg_from_value(context, mut body, value) {
-                        if let present(previous) = inferred[slot] {
-                            if previous.key() != identity.key() {
-                                throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                    completes = completes && actual.is_present()
+                } else if let present((access, slot)) = context.types.store.pointer_generic_param_of(param_tid) {
+                    let actual = try expression(context, mut body, argument, reachable && completes)
+                    if let present(value) = actual {
+                        let identity = if let ValueType.Store(tid) = value,
+                            let present((pt_tid, true, mutable)) = store_deref_info(context, tid) {
+                            let pt_acc = if mutable { PointerAccess.Mut } else { PointerAccess.Read }
+                            if pt_acc as u32 != access as u32 {
+                                throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
                             }
+                            store_generic_arg(context, pt_tid)
                         } else {
-                            try require_concrete_bounds(context, signature.bounds[slot], identity, span)
-                            inferred[slot] = present(identity)
-                        }
-                    } else { throw unsupported(span) }
-                }
-                completes = completes && actual.is_present()
-            },
-            GenericType.MutParameter(slot) => {
-                let actual = try place_argument(context, mut body, argument, reachable && completes, false)
-                if let present(value) = actual {
-                    let identity = match value {
-                        ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.RegionProduct(p, _) | ValueType.MutReceiverResult(p) =>
-                            GenericArgument.Store(context.types.store.product_data(p).id()),
-                        ValueType.Store(tid) => GenericArgument.Store(store_unwrap_view(context, tid).0),
-                        _ => { throw unsupported(span) }
-                    }
-                    if let present(previous) = inferred[slot] {
-                        if previous.key() != identity.key() {
-                            throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
-                        }
-                    } else {
-                        try require_concrete_bounds(context, signature.bounds[slot], identity, span)
-                        inferred[slot] = present(identity)
-                    }
-                }
-                completes = completes && actual.is_present()
-            },
-            GenericType.PointerParameter(access, slot) => {
-                let actual = try expression(context, mut body, argument, reachable && completes)
-                if let present(value) = actual {
-                    let identity = if let ValueType.Store(tid) = value,
-                        let present((pt_tid, true, mutable)) = store_deref_info(context, tid) {
-                        let pt_acc = if mutable { PointerAccess.Mut } else { PointerAccess.Read }
-                        if pt_acc as u32 != access as u32 {
                             throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
                         }
-                        store_generic_arg(context, pt_tid)
-                    } else {
-                        throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
-                    }
-                    if let present(previous) = inferred[slot] {
-                        if previous.key() != identity.key() {
-                            throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                        if let present(previous) = inferred[slot] {
+                            if previous.key() != identity.key() {
+                                throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                            }
+                        } else {
+                            try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                            inferred[slot] = present(identity)
                         }
-                    } else {
-                        try require_concrete_bounds(context, signature.bounds[slot], identity, span)
-                        inferred[slot] = present(identity)
                     }
+                    completes = completes && actual.is_present()
+                } else if let present((slot, _)) = context.types.store.read_slice_generic_param_of(param_tid) {
+                    let actual = try expression(context, mut body, argument, reachable && completes, false, false, none, false, false, true)
+                    if let present(value) = actual {
+                        let identity_opt: GenericArgument? = if let present((se, _)) = value.slice() {
+                            if let SliceElement.Optional(cp) = se {
+                                if let present(dt) = context.types.store.find_optional_data(cp) { present(GenericArgument.Store(dt.id())) } else { none }
+                            } else if let present(pt) = slice_element_to_pointee(se),
+                                let present(id) = context.types.store.find_identity_named(pt) {
+                                present(GenericArgument.Store(id.id()))
+                            } else { throw unsupported(span) }
+                        } else if let ValueType.Store(tid) = value,
+                            let present((elem_tid, _, _)) = store_index_info(context, tid) {
+                            present(GenericArgument.Store(elem_tid))
+                        } else { none }
+                        if let present(identity) = identity_opt {
+                            if let present(previous) = inferred[slot] {
+                                if previous.key() != identity.key() {
+                                    throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                                }
+                            } else {
+                                try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                                inferred[slot] = present(identity)
+                            }
+                        }
+                    }
+                    completes = completes && actual.is_present()
+                } else if let present(slot) = context.types.store.optional_generic_param_slot(param_tid) {
+                    let hint_vt: ValueType? = if let present(ga) = inferred[slot], let present(pt) = generic_arg_pointee(context.types.store, ga) {
+                        match pt {
+                            Pointee.Scalar(s) => present(ValueType.Optional(mettle_types.CopyPayload.Scalar(s))),
+                            Pointee.Product(p) => present(ValueType.Optional(mettle_types.CopyPayload.Product(p))),
+                            Pointee.Enumeration(e) => present(ValueType.Optional(mettle_types.CopyPayload.Enumeration(e))),
+                            Pointee.Store(id) => present(ValueType.Optional(mettle_types.CopyPayload.Store(id))),
+                            _ => none
+                        }
+                    } else if let present(ga) = hints[slot], let present(pt) = generic_arg_pointee(context.types.store, ga) {
+                        match pt {
+                            Pointee.Scalar(s) => present(ValueType.Optional(mettle_types.CopyPayload.Scalar(s))),
+                            Pointee.Product(p) => present(ValueType.Optional(mettle_types.CopyPayload.Product(p))),
+                            Pointee.Enumeration(e) => present(ValueType.Optional(mettle_types.CopyPayload.Enumeration(e))),
+                            Pointee.Store(id) => present(ValueType.Optional(mettle_types.CopyPayload.Store(id))),
+                            _ => none
+                        }
+                    } else { none }
+                    let actual = try expression(context, mut body, argument, reachable && completes, false, false, hint_vt)
+                    let identity_opt: GenericArgument? = match actual {
+                        present(ValueType.Optional(cp)) =>
+                            if let present(tid) = copy_payload_to_store_id(context.types.store, cp) {
+                                present(GenericArgument.Store(tid))
+                            } else { none },
+                        present(ValueType.Store(tid)) => if let present(pay_tid) = context.types.store.optional_payload(tid) {
+                            present(GenericArgument.Store(pay_tid))
+                        } else { none },
+                        _ => none
+                    }
+                    if let present(identity) = identity_opt {
+                        if let present(previous) = inferred[slot] {
+                            if previous.key() != identity.key() {
+                                throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                            }
+                        } else {
+                            try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                            inferred[slot] = present(identity)
+                        }
+                    }
+                    completes = completes && actual.is_present()
+                } else if let present(cp) = context.types.store.optional_payload_of(DataType.Store(param_tid)) {
+                    completes = (try call_argument_value(context, mut body, argument, reachable && completes, ValueType.Optional(cp))) && completes
+                } else {
+                    let concrete = if context.types.store.is_text_data(DataType.Store(param_tid)) {
+                        context.types.store.find_text_data(SliceBacking.Anonymous).or_panic()
+                    } else {
+                        DataType.Store(param_tid)
+                    }
+                    completes = (try call_argument(context, mut body, argument, reachable && completes, concrete)) && completes
                 }
-                completes = completes && actual.is_present()
             },
             GenericType.DependentProduct(origin, slot) | GenericType.CopyProductParameter(origin, slot) => {
                 if let present(actual_arg) = inferred[slot] {
@@ -1933,74 +1970,6 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                     completes = completes && actual.is_present()
                 }
             },
-            GenericType.ReadSliceParameter(slot, _) => {
-                let actual = try expression(context, mut body, argument, reachable && completes, false, false, none, false, false, true)
-                if let present(value) = actual {
-                    let identity_opt: GenericArgument? = if let present((se, _)) = value.slice() {
-                        if let SliceElement.Optional(cp) = se {
-                            if let present(dt) = context.types.store.find_optional_data(cp) { present(GenericArgument.Store(dt.id())) } else { none }
-                        } else if let present(pt) = slice_element_to_pointee(se),
-                            let present(id) = context.types.store.find_identity_named(pt) {
-                            present(GenericArgument.Store(id.id()))
-                        } else { throw unsupported(span) }
-                    } else if let ValueType.Store(tid) = value,
-                        let present((elem_tid, _, _)) = store_index_info(context, tid) {
-                        present(GenericArgument.Store(elem_tid))
-                    } else { none }
-                    if let present(identity) = identity_opt {
-                        if let present(previous) = inferred[slot] {
-                            if previous.key() != identity.key() {
-                                throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
-                            }
-                        } else {
-                            try require_concrete_bounds(context, signature.bounds[slot], identity, span)
-                            inferred[slot] = present(identity)
-                        }
-                    }
-                }
-                completes = completes && actual.is_present()
-            },
-            GenericType.OptionalParameter(slot) => {
-                let hint_vt: ValueType? = if let present(ga) = inferred[slot], let present(pt) = generic_arg_pointee(context.types.store, ga) {
-                    match pt {
-                        Pointee.Scalar(s) => present(ValueType.Optional(mettle_types.CopyPayload.Scalar(s))),
-                        Pointee.Product(p) => present(ValueType.Optional(mettle_types.CopyPayload.Product(p))),
-                        Pointee.Enumeration(e) => present(ValueType.Optional(mettle_types.CopyPayload.Enumeration(e))),
-                        Pointee.Store(id) => present(ValueType.Optional(mettle_types.CopyPayload.Store(id))),
-                        _ => none
-                    }
-                } else if let present(ga) = hints[slot], let present(pt) = generic_arg_pointee(context.types.store, ga) {
-                    match pt {
-                        Pointee.Scalar(s) => present(ValueType.Optional(mettle_types.CopyPayload.Scalar(s))),
-                        Pointee.Product(p) => present(ValueType.Optional(mettle_types.CopyPayload.Product(p))),
-                        Pointee.Enumeration(e) => present(ValueType.Optional(mettle_types.CopyPayload.Enumeration(e))),
-                        Pointee.Store(id) => present(ValueType.Optional(mettle_types.CopyPayload.Store(id))),
-                        _ => none
-                    }
-                } else { none }
-                let actual = try expression(context, mut body, argument, reachable && completes, false, false, hint_vt)
-                let identity_opt: GenericArgument? = match actual {
-                    present(ValueType.Optional(cp)) =>
-                        if let present(tid) = copy_payload_to_store_id(context.types.store, cp) {
-                            present(GenericArgument.Store(tid))
-                        } else { none },
-                    present(ValueType.Store(tid)) => if let present(pay_tid) = context.types.store.optional_payload(tid) {
-                        present(GenericArgument.Store(pay_tid))
-                    } else { none },
-                    _ => none
-                }
-                if let present(identity) = identity_opt {
-                    if let present(previous) = inferred[slot] {
-                        if previous.key() != identity.key() {
-                            throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
-                        }
-                    } else {
-                        try require_concrete_bounds(context, signature.bounds[slot], identity, span)
-                        inferred[slot] = present(identity)
-                    }
-                }
-                completes = completes && actual.is_present()
-            },
             GenericType.Outcome(slot, err) => {
                 let actual = try expression(context, mut body, argument, reachable && completes)
                 if let present(ValueType.Outcome(outcome)) = actual {
@@ -2046,22 +2015,8 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                 completes = completes && actual.is_present()
             },
             _ => {
-                if let GenericType.Store(tid) = parameter, let present(cp) = context.types.store.optional_payload_of(DataType.Store(tid)) {
-                    completes = (try call_argument_value(context, mut body, argument, reachable && completes, ValueType.Optional(cp))) && completes
-                } else {
-                    let concrete_opt = if let GenericType.Store(tid) = parameter {
-                        if context.types.store.is_text_data(DataType.Store(tid)) {
-                            context.types.store.find_text_data(SliceBacking.Anonymous)
-                        } else {
-                            present(DataType.Store(tid))
-                        }
-                    } else { none }
-                    let present(concrete) = concrete_opt else {
-                        return try specialize_typed_call(context, mut body, id, declaration, signature, none,
-                            arguments, reachable, capturing, projecting, expected_value)
-                    }
-                    completes = (try call_argument(context, mut body, argument, reachable && completes, concrete)) && completes
-                }
+                return try specialize_typed_call(context, mut body, id, declaration, signature, none,
+                    arguments, reachable, capturing, projecting, expected_value)
             }
         }
     }
@@ -2574,7 +2529,10 @@ fn declared_mode<region r>(read context: Context<region r>, target: FunctionId, 
     for pos in function.children.begin..function.children.end {
         let list = node(parsed, parsed.children[pos as usize])
         if !list.kind.is(NodeKind.Parameters) { continue }
-        let at = list.children.begin + (slot as u32)
+        let list_len = (list.children.end - list.children.begin) as usize
+        let receiver_offset = if signature.parameters.len() > list_len { signature.parameters.len() - list_len } else { 0usize }
+        if slot < receiver_offset { return none }
+        let at = list.children.begin + ((slot - receiver_offset) as u32)
         if at >= list.children.end { return none }
         let parameter = node(parsed, parsed.children[at as usize])
         let present(operation) = parameter.operation else { return present(false) }

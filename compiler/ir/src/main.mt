@@ -15,6 +15,7 @@ pub module borrow_views;
 pub module borrow_effects;
 pub module borrow_origins;
 pub module borrow_loans;
+pub module specialize;
 
 pub import ownership.verify_result_initialization;
 
@@ -278,8 +279,7 @@ pub fn verify(take program: Program): VerifiedProgram throws InvalidIr {
 // Like `verify`, but every invalid function is listed in `issues`.
 pub fn verify_collecting(take program: Program, mut issues: List<InvalidIr>): VerifiedProgram throws InvalidIr {
     let failed = capture verification.check_program(program, mut issues)
-    // METTLE_SKIP_VERIFY=1 lets `--emit ir` dump an invalid program for debugging (tests/native-gaps/run.sh).
-    if let failure(issue) = failed, std.env.var_os(std.ffi.os_str_from_text("METTLE_SKIP_VERIFY")).is_none() {
+    if let failure(issue) = failed {
         if issues.is_empty() { issues.push(issue) }
         throw issues[0usize]
     }

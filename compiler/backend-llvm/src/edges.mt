@@ -4,7 +4,7 @@ import mettle_foundation.Span
 import mettle_ir.{ Arithmetic, Block, Function, Operation, Program, Terminator }
 import mettle_types.{ DataType, Scalar }
 import super.{ EmitError, OverflowChecks, append_data_type, append_format, append_product_to_fat_ptr, append_value,
-    check_product_to_fat_ptr, is_unit_type, needs_place_deref, needs_place_spill, product_to_fat_ptr_kind, reachable_blocks, slot_data_type, underlying_place_value, value_at }
+    check_product_to_fat_ptr, is_unit_type, needs_place_deref, needs_place_spill, reachable_blocks, slot_data_type, underlying_place_value, value_at }
 
 copy type Incoming { block: usize; alternate: bool }
 pub parent type BlockInfo { pub parent base: usize; last_guard: usize?; incoming: List<Incoming>; pub parent reachable: bool }
@@ -133,8 +133,8 @@ fn append_incoming_value(mut out: String, read program: Program, read function: 
     else { throw EmitError.InvalidIr(span) }
 }
 
-fn append_edge_derefs(mut out: String, read program: Program, read function: Function, read block: Block,
-    block_id: usize, base: usize, read edge: mettle_ir.Edge, alternate: bool, prefix_count: usize): Unit {
+fn append_edge_derefs(mut out: String, mut allocas: String, read program: Program, read function: Function, read block: Block,
+    block_id: usize, base: usize, read edge: mettle_ir.Edge, alternate: bool, prefix_count: usize): Unit throws EmitError {
     if edge.block >= function.blocks.len() { return }
     let target_params = read function.blocks[edge.block].parameters
     let alt = alternate as u32
@@ -153,43 +153,44 @@ fn append_edge_derefs(mut out: String, read program: Program, read function: Fun
         } else if needs_place_spill(program, function, block, expected, slot) {
             if underlying_place_value(program, function, block, block_id, base, slot).is_none() {
                 let actual_ty = slot_data_type(program, function, block, slot)
-                append_format(mut out, f"  %edge.spill.{block_id}.{alt}.{param_idx} = alloca ")
-                append_data_type(mut out, program, actual_ty)
-                out.push_str("\n  store ")
+                append_format(mut allocas, f"  %edge.spill.{block_id}.{alt}.{param_idx} = alloca ")
+                append_data_type(mut allocas, program, actual_ty)
+                allocas.push_str("\n")
+                out.push_str("  store ")
                 append_data_type(mut out, program, actual_ty)
                 out.push_str(" ")
                 append_value(mut out, value_at(program, block, block_id, base, slot))
                 append_format(mut out, f", ptr %edge.spill.{block_id}.{alt}.{param_idx}\n")
             }
-        } else if let present(conv) = product_to_fat_ptr_kind(program, function, block, expected, slot) {
+        } else if let present(conv) = try check_product_to_fat_ptr(program, function, block, expected, slot, Span(0, 0, 0)) {
             var tag = new()
             append_format(mut tag, f"edge.fat.{block_id}.{alt}.{param_idx}")
-            append_product_to_fat_ptr(mut out, program, conv, value_at(program, block, block_id, base, slot), tag.as_text())
+            append_product_to_fat_ptr(mut out, mut allocas, program, conv, value_at(program, block, block_id, base, slot), tag.as_text())
         }
     }
 }
 
-pub parent fn append_terminator_edge_derefs(mut out: String, read program: Program, read function: Function, read block: Block,
-    block_id: usize, base: usize): Unit {
+pub parent fn append_terminator_edge_derefs(mut out: String, mut allocas: String, read program: Program, read function: Function, read block: Block,
+    block_id: usize, base: usize): Unit throws EmitError {
     match read block.terminator {
-        Terminator.Jump(edge) => append_edge_derefs(mut out, program, function, block, block_id, base, edge, false, 0usize),
+        Terminator.Jump(edge) => try append_edge_derefs(mut out, mut allocas, program, function, block, block_id, base, edge, false, 0usize),
         Terminator.Branch(_, yes, no) | Terminator.SwitchOwnedOptional(_, _, _, yes, no) | Terminator.BranchVariant(_, _, _, yes, no) | Terminator.BranchOwnedVariant(_, _, _, _, yes, no) | Terminator.SwitchOutcome(_, _, yes, no) | Terminator.SwitchOwnedOutcome(_, _, _, _, yes, no) | Terminator.SwitchOptional(_, _, yes, no) => {
-            append_edge_derefs(mut out, program, function, block, block_id, base, yes, false, 0usize)
-            append_edge_derefs(mut out, program, function, block, block_id, base, no, true, 0usize)
+            try append_edge_derefs(mut out, mut allocas, program, function, block, block_id, base, yes, false, 0usize)
+            try append_edge_derefs(mut out, mut allocas, program, function, block, block_id, base, no, true, 0usize)
         },
         Terminator.BranchReadVariant(_, _, _, yes, no) | Terminator.BranchOptionalCell(_, _, yes, no) => {
             let fields = if yes.block < function.blocks.len() {
                 let target_count = function.blocks[yes.block].parameters.len()
                 if target_count >= yes.arguments.len() { target_count - yes.arguments.len() } else { 0usize }
             } else { 0usize }
-            append_edge_derefs(mut out, program, function, block, block_id, base, yes, false, fields)
-            append_edge_derefs(mut out, program, function, block, block_id, base, no, true, 0usize)
+            try append_edge_derefs(mut out, mut allocas, program, function, block, block_id, base, yes, false, fields)
+            try append_edge_derefs(mut out, mut allocas, program, function, block, block_id, base, no, true, 0usize)
         },
         Terminator.Invoke(_, _, succeeded, failed, _) => {
             if let present(edge) = succeeded.as_view() {
-                append_edge_derefs(mut out, program, function, block, block_id, base, edge, false, 0usize)
+                try append_edge_derefs(mut out, mut allocas, program, function, block, block_id, base, edge, false, 0usize)
             }
-            append_edge_derefs(mut out, program, function, block, block_id, base, failed, true, 0usize)
+            try append_edge_derefs(mut out, mut allocas, program, function, block, block_id, base, failed, true, 0usize)
         },
         _ => {}
     }

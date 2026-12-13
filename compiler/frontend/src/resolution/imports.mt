@@ -2,6 +2,7 @@ import alloc.hash_map.Map
 import alloc.vec.List
 import mettle_foundation.Span
 import mettle_syntax.{ NodeKind, SyntaxNode }
+import mettle_types.TypeStore
 import super.super.{ CheckError, CheckPhase, Constant, Declarations, FunctionDeclaration, Imported, MacroId, MacroLink, ModuleVisibility, NominalType, SourceModule, child, collect, declared_module, inside_module, implicit_module, imported_module, mounted_module, name, node, parent_scope, source_file, visible_at }
 
 internal fn macro_binding(read declarations: List<Declarations>, scope: usize, read spelling: List<u8>): MacroLink? {
@@ -277,13 +278,13 @@ fn resolve_imports(read sources: List<SourceModule>, mut declarations: List<Decl
     (changed, unresolved)
 }
 
-internal fn collect_scopes(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
+internal fn collect_scopes(mut store: TypeStore, read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>, macro_only: bool): (List<Declarations>, List<Constant>) throws CheckError {
     var declarations = List<Declarations>()
     var constant_items = List<Constant>()
     var static_count = 0usize
     for index in 0usize..sources.len() {
-        declarations.push(try collect(sources, index, mut constant_items, mut static_count, mounts[sources[index].package_index], libraries, macro_only))
+        declarations.push(try collect(mut store, sources, index, mut constant_items, mut static_count, mounts[sources[index].package_index], libraries, macro_only))
     }
     while true {
         var changed = false

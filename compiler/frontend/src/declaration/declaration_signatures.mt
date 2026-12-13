@@ -673,7 +673,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                 while attr_offset < total_children && node(parsed, child(parsed, member_node, attr_offset)).kind.is(NodeKind.Attribute) {
                     attr_offset += 1u32
                 }
-                let (identifier, header, parameters) = match take capture signature_header(bytes, parsed, ActiveItem(id, attr_offset, false),
+                let (identifier, header, parameters) = match take capture signature_header(mut store, bytes, parsed, ActiveItem(id, attr_offset, false),
                     sources[module_index].parent.is_present(), present(owner)) {
                     success(v) => take v,
                     failure(error) => { throw error }
@@ -800,7 +800,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                             } else if annotation.kind.is(NodeKind.TypeOptional),
                                 let present(slot) = try generic_parameter(bytes, parsed,
                                     node(parsed, child(parsed, annotation, 0u32)), generic.names) {
-                                GenericType.OptionalParameter(slot)
+                                GenericType.Store(store.optional_generic_param(slot))
                             } else if annotation.kind.is(NodeKind.TypeGroup),
                                 node(parsed, child(parsed, annotation, 0u32)).kind.is(NodeKind.TypeOutcome) {
                                 let outcome = node(parsed, child(parsed, annotation, 0u32))
@@ -926,7 +926,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                         } else if annotation.kind.is(NodeKind.TypeOptional),
                             let present(slot) = try generic_parameter(bytes, parsed,
                                 node(parsed, child(parsed, annotation, 0u32)), generic.names) {
-                            present(GenericType.OptionalParameter(slot))
+                            present(GenericType.Store(store.optional_generic_param(slot)))
                         } else {
                             match capture signature_type(store, sources, declarations, layouts, module_mounts, libraries, module_index,
                                 annotation, true, true, false, true) {

@@ -1154,7 +1154,7 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
         List<LoopScope>(), none, 0usize, false, unsafe_context, false,
         Map<(u32, usize), NodeId>(), none, Set<usize>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(),
-        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), none, false, none, false, true,
+        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), Set<usize>(), none, false, none, false, true,
         alloc.string.from_text(""), none)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
@@ -1212,7 +1212,7 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
         List<LoopScope>(), none, 0usize, required_constant, unsafe_context, node(parsed, root).kind.is(NodeKind.DefaultValue),
         Map<(u32, usize), NodeId>(), none, Set<usize>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(),
-        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), none, false, none, asynchronous, false,
+        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), Set<usize>(), none, false, none, asynchronous, false,
         alloc.string.from_text(""), none)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
@@ -1299,7 +1299,7 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
     var integers = take body.integers
     for (span, value) in body.c_varargs.as_slice() {
         let eligible = if let ValueType.DoublePointer(access, _) = value {
-            context.types.store.thin_pointer(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))).is_c_vararg()
+            context.types.store.is_c_vararg(context.types.store.thin_pointer(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))))
         } else if let ValueType.Concrete(_) | ValueType.Integer(_) = value {
             DataType.from_scalar(integers.known(value).or(Scalar.I32)).is_c_vararg()
         } else if let ValueType.Store(tid) = value {

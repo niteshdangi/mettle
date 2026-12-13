@@ -222,37 +222,11 @@ internal fn value_is_owned<region r>(read context: Context<region r>, value: Val
 }
 
 internal fn store_product_id<region r>(read context: Context<region r>, tid: TypeId): ProductId? {
-    let store = read context.types.store
-    if let present(p) = store.product_of(DataType.Store(tid)) { return present(p) }
-    if !store.is_product(tid) { return none }
-    if store.is_optional(tid) || store.is_outcome(tid) || store.is_tuple(tid) || store.is_array(tid) || store.is_sum(tid) {
-        return none
-    }
-    for m in 0usize..context.declarations.len() {
-        let count = context.declarations[m].products.len()
-        for i in 0usize..count {
-            let candidate = ProductId(m, i)
-            if let present(found) = context.types.product_type(candidate), found.same(tid) {
-                return present(candidate)
-            }
-        }
-    }
-    none
+    context.types.store.product_of(DataType.Store(tid))
 }
 
 internal fn store_enum_id<region r>(read context: Context<region r>, tid: TypeId): EnumId? {
-    let store = read context.types.store
-    if !store.is_sum(tid) || store.is_optional(tid) || store.is_outcome(tid) { return none }
-    for m in 0usize..context.declarations.len() {
-        let count = context.declarations[m].enumerations.len()
-        for i in 0usize..count {
-            let candidate = EnumId(m, i)
-            if let present(found) = context.types.enumeration_type(candidate), found.same(tid) {
-                return present(candidate)
-            }
-        }
-    }
-    none
+    context.types.store.enumeration_of(DataType.Store(tid))
 }
 
 internal fn store_value_type<region r>(read context: Context<region r>, tid: TypeId): ValueType {
@@ -589,11 +563,18 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
             }
             false
         },
-        ValueType.DoublePointer(acc, _) => {
+        ValueType.DoublePointer(acc, inner_ptr) => {
             if !store.is_pointer(tid) { return false }
             let vp = read store.pointer(tid)
             let acc_mut = if let PointerAccess.Mut = acc { true } else { false }
-            acc_mut == mode_is_mut(vp.mode)
+            if acc_mut != mode_is_mut(vp.mode) { return false }
+            if !store.is_pointer(vp.payload) { return false }
+            let inner_v = ValueType.Store(context.types.store.thin_pointer(inner_ptr).id())
+            if store_is_expected {
+                store_unify(context, mut body, inner_v, ValueType.Store(vp.payload))
+            } else {
+                store_unify(context, mut body, ValueType.Store(vp.payload), inner_v)
+            }
         },
         ValueType.ByteSlicePointer(acc) => {
             if !store.is_pointer(tid) { return false }
@@ -621,9 +602,9 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
             }
             false
         },
-        ValueType.Erased(_) => {
+        ValueType.Erased(expected_shape) => {
             let (inner, _, _) = store_unwrap_view(context, tid)
-            store.is_erased(inner)
+            if let present(shape) = super.erasure.store_erased_shape(context, inner) { shape == expected_shape } else { false }
         },
         ValueType.Callable(cid) => {
             if !store.is_callable(tid) { return false }
@@ -693,14 +674,6 @@ internal fn require_value_type<region r>(read context: Context<region r>, mut bo
     value: ValueType?, expected: ValueType, span: Span): Unit throws CheckError {
     let present(actual) = value else { return }
     if store_unify(context, mut body, actual, expected) { return }
-    if let ValueType.ByteSlicePointer(_) = expected, let ValueType.Store(tid) = actual, context.types.store.is_pointer(tid) {
-        return
-    }
-    if let ValueType.Store(tid) = expected, context.types.store.is_pointer(tid) {
-        if let ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) = actual {
-            return
-        }
-    }
     if involves_store(actual) || involves_store(expected) {
         throw CheckError(CheckPhase.Type, span, "value does not match the expected type")
     }

@@ -1231,7 +1231,7 @@ fn underlying_place_value(read program: Program, read function: Function, read b
     none
 }
 
-copy enum FatPtrConversion { Product(ProductId, usize), ArrayPtr(usize), ArrayValue(DataType, usize) }
+copy enum FatPtrConversion { ProductField(ProductId, usize, usize), ProductPtrLen(ProductId, usize), ArrayPtr(usize), ArrayValue(DataType, usize) }
 
 fn needs_place_deref(read program: Program, read function: Function, read block: Block, expected: DataType, slot: usize): bool {
     if is_unit_type(expected) || is_never_type(expected) { return false }
@@ -1266,15 +1266,17 @@ fn check_product_to_fat_ptr(read program: Program, read function: Function, read
         else { return none }
     var cur = root_pid
     var depth = 0usize
-    while depth < 8usize {
+    var seen_products = Set<(usize, usize)>()
+    while depth < 64usize {
+        if !seen_products.insert((cur.module_index, cur.index)) { throw EmitError.InvalidIr(span) }
         let present(item) = mettle_ir.nominal_product(program, cur) else { throw EmitError.InvalidIr(span) }
         if item.byte_tail { return none }
         for m in 0usize..item.fields.len() {
-            if is_llvm_fat_ptr_type(program, item.fields[m]) { return present(FatPtrConversion.Product(root_pid, depth * 1024usize + m + 1usize)) }
+            if is_llvm_fat_ptr_type(program, item.fields[m]) { return present(FatPtrConversion.ProductField(root_pid, depth, m)) }
         }
         if item.fields.len() >= 2usize && is_llvm_ptr_type(program, item.fields[0usize]) &&
             (if let present(sc) = data_scalar(item.fields[1usize]) { sc.is(Scalar.Usize) } else { false }) {
-            return present(FatPtrConversion.Product(root_pid, depth * 1024usize))
+            return present(FatPtrConversion.ProductPtrLen(root_pid, depth))
         }
         if item.fields.len() == 1usize {
             let next_pid = if let present(id) = program.types.product_of(item.fields[0usize]) { id }
@@ -1289,39 +1291,28 @@ fn check_product_to_fat_ptr(read program: Program, read function: Function, read
     throw EmitError.InvalidIr(span)
 }
 
-fn product_to_fat_ptr_kind(read program: Program, read function: Function, read block: Block, expected: DataType, slot: usize): FatPtrConversion? {
-    match take capture check_product_to_fat_ptr(program, function, block, expected, slot, Span(0, 0, 0)) {
-        success(conv) => conv,
-        failure(_) => core.panic.panic("unsupported product-to-fat-pointer conversion in LLVM backend")
-    }
-}
-
-fn append_product_to_fat_ptr(mut out: String, read program: Program, conv: FatPtrConversion, value: Value, read tag: Text): Unit {
+fn append_product_to_fat_ptr(mut out: String, mut allocas: String, read program: Program, conv: FatPtrConversion, value: Value, read tag: Text): Unit {
     match conv {
-        FatPtrConversion.Product(pid, encoded) => {
-            let depth = encoded / 1024usize
-            let mode = encoded % 1024usize
-            if mode > 0usize {
-                let member = mode - 1usize
-                append_format(mut out, f"  %{tag} = extractvalue ")
-                append_product_type(mut out, pid)
-                out.push_str(" ")
-                append_value(mut out, value)
-                for _ in 0usize..depth { out.push_str(", 0") }
-                append_format(mut out, f", {member}\n")
-            } else {
-                append_format(mut out, f"  %{tag}.p = extractvalue ")
-                append_product_type(mut out, pid)
-                out.push_str(" ")
-                append_value(mut out, value)
-                for _ in 0usize..depth { out.push_str(", 0") }
-                append_format(mut out, f", 0\n  %{tag}.l = extractvalue ")
-                append_product_type(mut out, pid)
-                out.push_str(" ")
-                append_value(mut out, value)
-                for _ in 0usize..depth { out.push_str(", 0") }
-                append_format(mut out, f", 1\n  %{tag}.0 = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{tag}.p, 0\n  %{tag} = insertvalue {{ ptr, i64 }} %{tag}.0, i64 %{tag}.l, 1\n")
-            }
+        FatPtrConversion.ProductField(pid, depth, member) => {
+            append_format(mut out, f"  %{tag} = extractvalue ")
+            append_product_type(mut out, pid)
+            out.push_str(" ")
+            append_value(mut out, value)
+            for _ in 0usize..depth { out.push_str(", 0") }
+            append_format(mut out, f", {member}\n")
+        },
+        FatPtrConversion.ProductPtrLen(pid, depth) => {
+            append_format(mut out, f"  %{tag}.p = extractvalue ")
+            append_product_type(mut out, pid)
+            out.push_str(" ")
+            append_value(mut out, value)
+            for _ in 0usize..depth { out.push_str(", 0") }
+            append_format(mut out, f", 0\n  %{tag}.l = extractvalue ")
+            append_product_type(mut out, pid)
+            out.push_str(" ")
+            append_value(mut out, value)
+            for _ in 0usize..depth { out.push_str(", 0") }
+            append_format(mut out, f", 1\n  %{tag}.0 = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{tag}.p, 0\n  %{tag} = insertvalue {{ ptr, i64 }} %{tag}.0, i64 %{tag}.l, 1\n")
         },
         FatPtrConversion.ArrayPtr(count) => {
             append_format(mut out, f"  %{tag}.0 = insertvalue {{ ptr, i64 }} zeroinitializer, ptr ")
@@ -1329,9 +1320,10 @@ fn append_product_to_fat_ptr(mut out: String, read program: Program, conv: FatPt
             append_format(mut out, f", 0\n  %{tag} = insertvalue {{ ptr, i64 }} %{tag}.0, i64 {count}, 1\n")
         },
         FatPtrConversion.ArrayValue(arr_ty, count) => {
-            append_format(mut out, f"  %{tag}.arr = alloca ")
-            append_data_type(mut out, program, arr_ty)
-            out.push_str("\n  store ")
+            append_format(mut allocas, f"  %{tag}.arr = alloca ")
+            append_data_type(mut allocas, program, arr_ty)
+            allocas.push_str("\n")
+            out.push_str("  store ")
             append_data_type(mut out, program, arr_ty)
             out.push_str(" ")
             append_value(mut out, value)
@@ -1802,12 +1794,14 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
     }
     out.push_str(" {\n")
     var can_abort = false
+    var entry_allocas = new()
+    var body_out = new()
     for block_id in 0usize..function.blocks.len() {
         let info = read blocks[block_id]
         if !info.reachable { continue }
         let block = read function.blocks[block_id]
-        append_format(mut out, f"b{block_id}:\n")
         if block_id == 0usize {
+            append_format(mut out, f"b{block_id}:\n")
             if owned { append_root_addresses(mut out, id, function) }
             for (index, position, count, element) in array_storage.as_slice() {
                 append_format(mut out, f"  %array.{index}.{position} = alloca ")
@@ -1832,21 +1826,25 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                 append_enum_type(mut out, eid)
                 out.push_str("\n")
             }
+        } else {
+            append_format(mut body_out, f"b{block_id}:\n")
         }
-        try append_phis(mut out, program, function, blocks, block_id)
-        try append_instructions(mut out, program, id, function, block, block_id, info.base, checks, mut callers)
+        try append_phis(mut body_out, program, function, blocks, block_id)
+        try append_instructions(mut body_out, mut entry_allocas, program, id, function, block, block_id, info.base, checks, mut callers)
         match read block.terminator {
             Terminator.Return(returned) => {
                 let _ = try check_product_to_fat_ptr(program, function, block, function.result, returned, block.span)
             },
             _ => {}
         }
-        try append_terminator(mut out, program, function, block, block_id, info.base, mut callers)
+        try append_terminator(mut body_out, mut entry_allocas, program, function, block, block_id, info.base, mut callers)
         match read block.terminator {
             Terminator.Abort => { can_abort = true },
             _ => {}
         }
     }
+    out.push_str(entry_allocas.as_text())
+    out.push_str(body_out.as_text())
     if arithmetic_panic {
         out.push_str("panic:\n  call void @mettle_rt_panic(i32 1)\n  unreachable\n")
     }
@@ -2270,7 +2268,6 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
             }
         }
     }
-    var referenced_empty = Set<(usize, usize)>()
     var referenced_c_addr = Set<(usize, usize)>()
     for module_ir in program.modules.as_slice() {
         for function in module_ir.functions.as_slice() {
@@ -2285,23 +2282,8 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
                     if let present(id) = addr_target, let present(callee) = lookup_function(program, id), callee.c_symbol.is_present() {
                         let _ = referenced_c_addr.insert((id.module_index, id.index))
                     }
-                    let target: FunctionId? = match read instruction.operation {
-                        Operation.Call(id, _) | Operation.CallVariadic(id, _, _) | Operation.RawWitnessCall(id, _, _) | Operation.CaptureCall(id, _) | Operation.CallWithArrays(id, _, _) | Operation.FunctionAddress(id, _) => present(id),
-                        Operation.Ext(ext) => if ext.kind == 23u8 { present(FunctionId(ext.mod_idx, ext.type_idx)) } else { none },
-                        _ => none
-                    }
-                    if let present(id) = target, let present(callee) = lookup_function(program, id), callee.blocks.is_empty() && callee.c_symbol.is_none() {
-                        let _ = referenced_empty.insert((id.module_index, id.index))
-                    }
                 }
-                let term_target: FunctionId? = match read block.terminator {
-                    Terminator.CallNever(id, _, _, _) | Terminator.Invoke(mettle_ir.InvokeTarget.Direct(id) | mettle_ir.InvokeTarget.DirectOwned(id, _, _), _, _, _, _) => present(id),
-                    Terminator.Panic(_) => { message_panic = true; none },
-                    _ => none
-                }
-                if let present(id) = term_target, let present(callee) = lookup_function(program, id), callee.blocks.is_empty() && callee.c_symbol.is_none() {
-                    let _ = referenced_empty.insert((id.module_index, id.index))
-                }
+                match read block.terminator { Terminator.Panic(_) => { message_panic = true }, _ => {} }
             }
         }
     }
@@ -2340,10 +2322,6 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
             if function.blocks.is_empty() {
                 if let present(symbol) = function.c_symbol.as_view(), imports.insert(symbol.name.as_slice().to_vec()) {
                     append_c_declaration(mut out, program, function, symbol)
-                } else if function.c_symbol.is_none() && referenced_empty.contains((module_index, index)) {
-                    let _ = append_definition(mut out, program, FunctionId(module_index, index), function, false)
-                    out.push_str(") uwtable {\nentry:\n  call void @mettle_rt_panic(i32 1)\n  unreachable\n}\n\n")
-                    can_panic = true
                 }
                 continue
             }

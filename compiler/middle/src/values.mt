@@ -320,17 +320,15 @@ pub parent fn lower_assignment<region r>(mut builder: Builder<region r>, read so
         }
         let base_id = child(parsed, parsed.nodes[target.index as usize], 0usize)
         let base = try storage_place(mut builder, source, parsed, checked, expressions, signature, base_id)
-        let ptr_ty = checked[product.module_index].products[product.index].fields[0usize].field_type
-        let ptr_dt = try field_data_type(mut builder.types, ptr_ty, at)
-        builder.emit_value(Operation.LoadField(product, 0usize, base.slot), ptr_dt, at)
-        let ptr_val = try builder.pop_value(at)
         var raw_val = try builder.take_value(val, at)
         if let present(rst) = builder.types.stored_type(raw_val.value_type) {
             builder.emit_value(Operation.Ext(ExtOp.make(5u8, rst, raw_val.slot)), rst, at)
             raw_val = try builder.pop_value(at)
         }
-        builder.emit_value(Operation.Ext(ExtOp.make(4u8, raw_val.value_type, ptr_val.slot, idx_val.slot)), ptr_dt, at)
-        let elem_ptr = try builder.pop_value(at)
+        let raw_val_ty = raw_val.value_type
+        builder.values.push(raw_val)
+        let (elem_ptr, _) = try super.emit_collection_index(mut builder, checked, product, base, true, idx_val, raw_val_ty, at)
+        raw_val = try builder.pop_value(at)
         if spelling != b"=" {
             builder.emit_value(Operation.Ext(ExtOp.make(5u8, raw_val.value_type, elem_ptr.slot)), raw_val.value_type, at)
             let cur_val = try builder.pop_value(at)
@@ -1144,7 +1142,9 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
     }
     if let present(p) = builder.types.product_or_place(left.value_type) {
         let fields = read checked[p.module_index].products[p.index].fields
-        if checked[p.module_index].products[p.index].name.as_slice() == b"List" && fields.len() == 4usize,
+        if checked[p.module_index].products[p.index].name.as_slice() == b"List" && fields.len() == 4usize &&
+            fields[0usize].name.as_slice() == b"ptr" && fields[1usize].name.as_slice() == b"len" &&
+            fields[2usize].name.as_slice() == b"cap" && fields[3usize].name.as_slice() == b"a",
             let present(fpt) = builder.types.field_pointer_of(fields[0usize].field_type),
             let FieldType.Store(ft1) = fields[1usize].field_type, DataType.Store(ft1).is_scalar(Scalar.Usize),
             let FieldType.Store(ft2) = fields[2usize].field_type, DataType.Store(ft2).is_scalar(Scalar.Usize) {

@@ -68,6 +68,7 @@ type StaticRoots { roots: Origins; pending: List<usize> }
 fn include_static(mut function: BorrowFunction, read statics: List<BorrowStatic>, mut found: StaticRoots,
     identity: usize): bool {
     if !{ let copied0 = identity; found.roots.insert(copied0) } { return true }
+    if identity >= statics.len() { return false }
     if function.locals.len() >= LOCAL_LIMIT { return false }
     let storage = read statics[identity]
     function.locals.push(BorrowLocal(storage.name.as_slice().to_vec(), storage.ty, storage.mutable_binding, storage.span,
@@ -140,14 +141,12 @@ pub fn check_program(mut program: BorrowProgram, read types: TypeStore): List<Lo
     let rank = callee_first_rank(program)
     var by_rank = List<usize>()
     var queued = List<bool>()
-    var scheduled = List<bool>()
     for f in 0usize..count {
         summaries.push(FunctionEffects.empty())
         dependents.push(Origins.empty())
         facts.push(none)
         by_rank.push(f + 0usize)
         { let copied0 = true; queued.push(copied0) }
-        { let copied0 = true; scheduled.push(copied0) }
     }
     for f in 0usize..count { by_rank[rank[f]] = f }
     var lowest = 0usize
@@ -173,11 +172,6 @@ pub fn check_program(mut program: BorrowProgram, read types: TypeStore): List<Lo
         for r in 0usize..info.reads.len() {
             let callee = info.reads.items[r]
             let _ = { let copied0 = f; dependents[callee].insert(copied0) }
-            if !scheduled[callee] {
-                scheduled[callee] = true
-                queued[rank[callee]] = true
-                if rank[callee] < lowest { lowest = rank[callee] }
-            }
         }
         if !info.effects.same(summaries[f]) {
             steps += 1usize

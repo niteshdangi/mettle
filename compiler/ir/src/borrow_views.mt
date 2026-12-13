@@ -139,10 +139,10 @@ fn visit_views(current: TypeId, read types: TypeStore, mut active: List<TypeId>,
         visit_nested(Projection.opaque(element), element, types, mut active, mut path, mut result)
     } else if types.is_product(current) {
         let aggregate = read types.product(current)
-        if is_kind(types, current, AggregateKind.Array) && !aggregate.array_count.is_unknown() {
+        if is_kind(types, current, AggregateKind.Array) && !aggregate.array_count.is_unknown() && !aggregate.components.is_empty() {
             let element = aggregate.components[0usize]
             visit_nested(Projection.opaque(element), element, types, mut active, mut path, mut result)
-        } else if is_kind(types, current, AggregateKind.Coroutine) {
+        } else if is_kind(types, current, AggregateKind.Coroutine) && aggregate.components.len() > 1usize {
             let inner = aggregate.components[1usize]
             visit_nested(Projection.opaque(inner), inner, types, mut active, mut path, mut result)
         } else if owning_handle(current, types) && !aggregate.generic_arguments.is_empty() {

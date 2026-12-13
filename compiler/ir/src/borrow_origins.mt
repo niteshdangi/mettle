@@ -1622,6 +1622,17 @@ fn transfer(mut state: State, read function: BorrowFunction, read types: TypeSto
                 let _ = value.join(source)
             }
         },
+        BorrowOp.Cast => {
+            for o in 0usize..instruction.operands.len() {
+                let source = value_of(state, instruction.operands[o])
+                let _ = value.join(source)
+                let carried = flat(state, instruction.operands[o])
+                if !carried.is_empty() {
+                    let root = Path.root()
+                    let _ = value.add(root, carried)
+                }
+            }
+        },
         BorrowOp.OwnerUnsize => {
             if !instruction.operands.is_empty() {
                 let source = flat(state, instruction.operands[0usize])
@@ -1873,7 +1884,7 @@ pub fn origins(read function: BorrowFunction, read types: TypeStore, read progra
                 moved = true
             }
             if !outputs[block].same(state.memory) {
-                outputs[block] = state.memory.duplicate()
+                outputs[block] = core.mem.replace(mut state.memory, Memory.empty())
                 moved = true
             }
         }

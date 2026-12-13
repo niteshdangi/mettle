@@ -5,6 +5,7 @@ import core.iter.Iterator
 import mettle_foundation.{ Phase, Span }
 import mettle_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode }
 import mettle_syntax.macros.{ Edit, Expansion, ExpansionError, Origin }
+import mettle_types.TypeStore
 import super.super.{ CheckError, CheckPhase, Declarations, MacroId, SourceFile, SourceModule, child, declared_module, implicit_module, imported_module, module_step, name, node, parent_scope, source_file, unsupported, inside_module }
 import super.derives.{ append_derives, append_member_extension }
 import super.imports.{ collect_scopes, macro_binding }
@@ -397,7 +398,9 @@ pub fn expand_modules(read sources: List<SourceModule>, read mounts: List<Map<Li
         for _ in 0usize..sources.len() { expansions.push(none) }
         return expansions
     }
-    let (scopes, _) = try collect_scopes(sources, mounts, libraries, true)
+    var macro_store = TypeStore.new()
+    macro_store.intern_generic_params()
+    let (scopes, _) = try collect_scopes(mut macro_store, sources, mounts, libraries, true)
     var file_assembly = with_capacity<List<Span>>(sources.len())
     var item_macros = Map<usize, Map<List<u8>, NodeId>>()
     let no_macros = Map<List<u8>, NodeId>()

@@ -1,7 +1,7 @@
 import alloc.string.{ String, new }
 import mettle_ir.{ Block, Function, Program, Terminator, enumeration }
 import mettle_types.{ DataType, Scalar }
-import super.{ CallerArguments, EmitError, Value, append_data_type, append_enum_type, append_format, append_variant_type, append_product_to_fat_ptr, append_product_type, append_result_type, append_value, is_byte_tail_product, is_llvm_ptr_slot, is_llvm_ptr_type, is_unit_type, lookup_function, needs_place_deref, needs_place_spill, product_to_fat_ptr_kind, slot_data_type, underlying_place_value, value_at }
+import super.{ CallerArguments, EmitError, Value, append_data_type, append_enum_type, append_format, append_variant_type, append_product_to_fat_ptr, append_product_type, append_result_type, append_value, check_product_to_fat_ptr, is_byte_tail_product, is_llvm_ptr_slot, is_llvm_ptr_type, is_unit_type, lookup_function, needs_place_deref, needs_place_spill, slot_data_type, underlying_place_value, value_at }
 import super.calls.{ append_call, append_indirect_call }
 import super.edges.append_terminator_edge_derefs
 
@@ -83,12 +83,12 @@ fn append_edge_owner(mut out: String, read program: Program, payload: DataType, 
     append_format(mut out, f" %invoke.{arm}.{block}, ptr %root{root}\n  store i1 true, ptr %live{root}\n")
 }
 
-pub parent fn append_terminator<region r>(mut out: String, read program: Program, read signature: Function,
+pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, read program: Program, read signature: Function,
     read block: Block, block_id: usize, base: usize,
     mut callers: CallerArguments<region r>): Unit throws EmitError {
     let result = signature.result
     let tracking = signature.track_caller
-    append_terminator_edge_derefs(mut out, program, signature, block, block_id, base)
+    try append_terminator_edge_derefs(mut out, mut allocas, program, signature, block, block_id, base)
     match read block.terminator {
         Terminator.Abort => out.push_str("  call void @llvm.trap()\n  unreachable\n"),
         Terminator.Panic(message) => {
@@ -100,20 +100,20 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
             append_format(mut out, f", 1\n  call void @mettle_rt_panic_message(ptr %panic.message.{block_id}, i64 %panic.length.{block_id}, ptr null, i64 0, i64 0, i64 0)\n  unreachable\n")
         },
         Terminator.CallNever(target, arguments, variadic, span) => {
-            try append_call(mut out, program, signature, block, block_id, base, target, arguments, none, span, tracking, mut callers, variadic: variadic)
+            try append_call(mut out, mut allocas, program, signature, block, block_id, base, target, arguments, none, span, tracking, mut callers, variadic: variadic)
             out.push_str("  unreachable\n")
         },
         Terminator.Invoke(target, arguments, succeeded, failed, span) => {
             let yes = if let present(edge) = succeeded.as_view() { present(edge.block) } else { none }
             let effect_pair: (DataType, DataType)? = match target {
                 mettle_ir.InvokeTarget.Direct(id) | mettle_ir.InvokeTarget.DirectOwned(id, _, _) => {
-                    try append_call(mut out, program, signature, block, block_id, base, id, arguments, none, span, tracking, mut callers)
+                    try append_call(mut out, mut allocas, program, signature, block, block_id, base, id, arguments, none, span, tracking, mut callers)
                     if let present(callee) = lookup_function(program, id), let present(error) = callee.error {
                         present((callee.result, error))
                     } else { none }
                 },
                 mettle_ir.InvokeTarget.Indirect(operand, contract) => {
-                    append_indirect_call(mut out, program, signature, block, block_id, base, operand, contract, arguments, none)
+                    try append_indirect_call(mut out, mut allocas, program, signature, block, block_id, base, operand, contract, arguments, none, span)
                     if contract < program.callables.len(), let present(error) = program.callables[contract].error {
                         let sig = read program.callables[contract]
                         let res = if let present(o) = sig.outcome { program.types.find_outcome_data(o).or_panic() } else { DataType.from_scalar(sig.result) }
@@ -440,9 +440,10 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                     let place_val = underlying_place_value(program, signature, block, block_id, base, returned)
                     let ret_val = if let present(pv) = place_val { pv } else {
                         let actual_ty = slot_data_type(program, signature, block, returned)
-                        append_format(mut out, f"  %coerce.{block_id}.2 = alloca ")
-                        append_data_type(mut out, program, actual_ty)
-                        out.push_str("\n  store ")
+                        append_format(mut allocas, f"  %coerce.{block_id}.2 = alloca ")
+                        append_data_type(mut allocas, program, actual_ty)
+                        allocas.push_str("\n")
+                        out.push_str("  store ")
                         append_data_type(mut out, program, actual_ty)
                         out.push_str(" ")
                         append_value(mut out, value_at(program, block, block_id, base, returned))
@@ -452,10 +453,10 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                     append_effect_return(mut out, program, result, error, ret_val, block_id, false)
                     return
                 }
-                if let present(conv) = product_to_fat_ptr_kind(program, signature, block, result, returned) {
+                if let present(conv) = try check_product_to_fat_ptr(program, signature, block, result, returned, mettle_foundation.Span(0, 0, 0)) {
                     var tag = new()
                     append_format(mut tag, f"coerce.{block_id}.3")
-                    append_product_to_fat_ptr(mut out, program, conv, value_at(program, block, block_id, base, returned), tag.as_text())
+                    append_product_to_fat_ptr(mut out, mut allocas, program, conv, value_at(program, block, block_id, base, returned), tag.as_text())
                     append_effect_return(mut out, program, result, error, Value.Coerced(block_id, 3u8), block_id, false)
                     return
                 }
@@ -483,9 +484,10 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                     return
                 }
                 let actual_ty = slot_data_type(program, signature, block, returned)
-                append_format(mut out, f"  %ret.spill.{block_id} = alloca ")
-                append_data_type(mut out, program, actual_ty)
-                out.push_str("\n  store ")
+                append_format(mut allocas, f"  %ret.spill.{block_id} = alloca ")
+                append_data_type(mut allocas, program, actual_ty)
+                allocas.push_str("\n")
+                out.push_str("  store ")
                 append_data_type(mut out, program, actual_ty)
                 out.push_str(" ")
                 append_value(mut out, value_at(program, block, block_id, base, returned))
@@ -494,10 +496,10 @@ pub parent fn append_terminator<region r>(mut out: String, read program: Program
                 append_format(mut out, f" %ret.spill.{block_id}\n")
                 return
             }
-            if let present(conv) = product_to_fat_ptr_kind(program, signature, block, result, returned) {
+            if let present(conv) = try check_product_to_fat_ptr(program, signature, block, result, returned, mettle_foundation.Span(0, 0, 0)) {
                 var tag = new()
                 append_format(mut tag, f"ret.fat.{block_id}")
-                append_product_to_fat_ptr(mut out, program, conv, value_at(program, block, block_id, base, returned), tag.as_text())
+                append_product_to_fat_ptr(mut out, mut allocas, program, conv, value_at(program, block, block_id, base, returned), tag.as_text())
                 out.push_str("  ret ")
                 append_result_type(mut out, program, result)
                 append_format(mut out, f" %ret.fat.{block_id}\n")

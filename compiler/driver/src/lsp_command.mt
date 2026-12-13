@@ -3,22 +3,29 @@ import std.ffi.os_str_from_text
 import std.io.{ BufRead, Reader, Writer }
 import alloc.vec.List
 import alloc.hash_map.Map
-import alloc.string.String
+import alloc.string.{ String, from_text }
 import core.text.Text
-import mettle_editor.{ LSP_HEADER_BYTES, LspDiagnostic, LspFrame, frame_lsp_message, lsp_diagnostics, lsp_frame_extent, lsp_session, path_from_uri }
+import std.macros.format
+import mettle_editor.{ LSP_HEADER_BYTES, LineIndex, LspDiagnostic, LspFrame, frame_lsp_message, line_index, lsp_diagnostics, lsp_frame_extent, lsp_session, path_from_uri, uri_from_path }
 import mettle_syntax.parse
 import mettle_syntax.macros.Origin
 import mettle_foundation.Span
-import mettle_pipeline.{ CompileError, LoweringError, ModuleLink, SourceFile, SourceModule, active_items, check_modules }
+import mettle_pipeline.{ CompileError, LoweringError, ModuleLink, SourceFile, SourceModule, active_items, check_modules, source_file }
 import super.{ METTLE_VERSION, MacroSource, check_phase_name, phase_name, supported_target }
 
-import super.sources.load_standalone_modules
+import super.sources.{ PackageSources, load_standalone_modules }
 
-fn push_lsp_issue(mut diagnostics: List<LspDiagnostic>, read bytes: [u8], span: Span,
+type DocumentDiagnostics {
+    uri: List<u8>
+    bytes: List<u8>
+    items: List<LspDiagnostic>
+}
+
+fn push_lsp_issue_local(mut diagnostics: List<LspDiagnostic>, read bytes: [u8], span: Span,
     read phase: Text from static, read message: Text): Unit {
-    var begin = if span.source == 0u32 { span.begin as usize } else { 0usize }
+    var begin = span.begin as usize
     if begin > bytes.len() { begin = bytes.len() }
-    var end = if span.source == 0u32 { span.end as usize } else { 0usize }
+    var end = span.end as usize
     if end > bytes.len() { end = bytes.len() }
     if end <= begin {
         end = begin
@@ -33,21 +40,46 @@ fn push_lsp_issue(mut diagnostics: List<LspDiagnostic>, read bytes: [u8], span: 
     diagnostics.push(LspDiagnostic(begin, end, 1usize, read phase, message.as_bytes().to_vec()))
 }
 
-fn lsp_document_diagnostics(read uri: [u8], read bytes: [u8], read library_dir: path.Path): List<LspDiagnostic> throws io.Error {
+fn push_lsp_issue(mut diagnostics: List<LspDiagnostic>, read bytes: [u8], span: Span,
+    read phase: Text from static, read message: Text): Unit {
+    let local_span = if span.source == 0u32 { span } else { Span(0u32, 0u32, 0u32) }
+    push_lsp_issue_local(mut diagnostics, bytes, local_span, phase, message)
+}
+
+fn push_loaded_lsp_issue(mut root_diagnostics: List<LspDiagnostic>, mut extra: List<DocumentDiagnostics>,
+    read loaded: PackageSources, read root_bytes: [u8], span: Span, read phase: Text from static, read message: Text): Unit {
+    if span.source == 0u32 {
+        push_lsp_issue_local(mut root_diagnostics, root_bytes, span, phase, message)
+        return
+    }
+    let idx = span.source as usize
+    if idx < loaded.sources.len() && idx < loaded.paths.len() {
+        let child_bytes = source_file(loaded.sources, idx).bytes.as_slice()
+        let child_uri = uri_from_path(loaded.paths[idx].source.as_os_str().as_bytes())
+        var child_diags = List<LspDiagnostic>()
+        push_lsp_issue_local(mut child_diags, child_bytes, span, phase, message)
+        extra.push(DocumentDiagnostics(take child_uri, child_bytes.to_vec(), take child_diags))
+        return
+    }
+    push_lsp_issue(mut root_diagnostics, root_bytes, span, phase, message)
+}
+
+fn lsp_document_diagnostics(read uri: [u8], read bytes: [u8], read library_dir: path.Path): (List<LspDiagnostic>, List<DocumentDiagnostics>) throws io.Error {
     var diagnostics = List<LspDiagnostic>()
+    var extra = List<DocumentDiagnostics>()
     let parsed = parse(bytes, 0u32)
     if parsed.diagnostics.error_count != 0usize {
         for issue in parsed.diagnostics.issues.as_slice() {
             push_lsp_issue(mut diagnostics, bytes, issue.span, phase_name(issue.phase), issue.message)
         }
-        return take diagnostics
+        return (take diagnostics, take extra)
     }
     let features = List<String>()
     let items = match take capture active_items(bytes, parsed, features, true) {
         success(items) => take items,
         failure(error) => {
             push_lsp_issue(mut diagnostics, bytes, error.span, check_phase_name(error.phase), error.message)
-            return take diagnostics
+            return (take diagnostics, take extra)
         }
     }
     let name = path_from_uri(uri)
@@ -64,19 +96,30 @@ fn lsp_document_diagnostics(read uri: [u8], read bytes: [u8], read library_dir: 
     let expansion = MacroSource(List<u8>(), List<Origin>())
     let present(loaded) = take try load_standalone_modules(take canonical, take module_source, take expansion, features, library_dir, true) else {
         push_lsp_issue(mut diagnostics, bytes, Span(0u32, 0u32, 0u32), "name", "could not load the document's module graph")
-        return take diagnostics
+        return (take diagnostics, take extra)
     }
     match capture check_modules(loaded.sources, loaded.mounts, false, loaded.libraries) {
         failure(CompileError.Check(error)) => {
-            push_lsp_issue(mut diagnostics, bytes, error.span, check_phase_name(error.phase), error.message)
+            push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, error.span, check_phase_name(error.phase), error.message)
         },
         failure(CompileError.Lower(LoweringError.Unsupported(span))) => {
-            push_lsp_issue(mut diagnostics, bytes, span, "feature", "native lowering does not support this construct yet")
+            push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, span, "feature", "native lowering does not support this construct yet")
         },
-        failure(CompileError.Lower(_)) => { throw io.from_kind(io.ErrorKind.InvalidData) },
+        failure(CompileError.Lower(LoweringError.Uninitialized(span))) => {
+            push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, span, "ownership", "use of possibly uninitialized binding")
+        },
+        failure(CompileError.Lower(LoweringError.Borrow(span, _))) => {
+            push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, span, "ownership", "borrow violation")
+        },
+        failure(CompileError.Lower(LoweringError.BorrowGap(span))) => {
+            push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, span, "feature", "native borrow checking does not support this construct yet")
+        },
+        failure(CompileError.Lower(_)) => {
+            push_lsp_issue(mut diagnostics, bytes, Span(0u32, 0u32, 0u32), "internal", "native lowering verification failed")
+        },
         success(_) => ()
     }
-    take diagnostics
+    (take diagnostics, take extra)
 }
 
 fn read_lsp_header(mut input: io.BufferedReader<io.StdinLock>, mut packet: List<u8>): LspFrame? throws io.Error {
@@ -153,18 +196,24 @@ pub parent fn run_lsp(read args: env.ArgsOs): i32 throws io.Error {
         if let present(uri) = take update.changed_uri {
             if let present(document) = session.document(uri.as_slice()) {
                 let bytes = document.contents()
-                let diagnostics = match take capture lsp_document_diagnostics(uri.as_slice(), bytes, library_dir) {
-                    success(diagnostics) => take diagnostics,
+                let (diagnostics, extra) = match take capture lsp_document_diagnostics(uri.as_slice(), bytes, library_dir) {
+                    success(result) => take result,
                     failure(error) => {
                         var diagnostics = List<LspDiagnostic>()
                         let reason = error.message()
                         push_lsp_issue(mut diagnostics, bytes, Span(0u32, 0u32, 0u32), "io", reason.as_text())
-                        take diagnostics
+                        (take diagnostics, List<DocumentDiagnostics>())
                     }
                 }
                 let reply = lsp_diagnostics(uri.as_slice(), document, diagnostics.as_slice())
                 let framed = frame_lsp_message(reply.as_slice())
                 try output.write_all(framed.as_slice())
+                for doc in extra.as_slice() {
+                    let child_lines = line_index(doc.bytes.as_slice().to_vec())
+                    let child_reply = lsp_diagnostics(doc.uri.as_slice(), child_lines, doc.items.as_slice())
+                    let child_framed = frame_lsp_message(child_reply.as_slice())
+                    try output.write_all(child_framed.as_slice())
+                }
                 try output.flush()
             }
         }

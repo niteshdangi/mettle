@@ -57,7 +57,7 @@ fn sort_elem_arg<region r>(mut builder: Builder<region r>, read checked: List<Ch
 
 pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, task: Work): Unit throws LoweringError {
     match task {
-        Work.SortSlice(body_expr, slot_a, target_pt, by_key, is_list, span) => {
+        Work.SortSlice(body_expr, slot_a, target_pt, by_key, is_list, stable, span) => {
             let input = try builder.pop_value(span)
             let (data_ptr, length, elem_pt) = if is_list {
                 let Pointee.Product(list_prod) = target_pt else { throw LoweringError.Inconsistent(span) }
@@ -86,52 +86,114 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
             builder.values.push(data_ptr)
             builder.values.push(length)
             builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
+            let gap_hdr = if stable {
+                let hdr = builder.continuation(none, span)
+                let start_hdr = builder.edge(hdr)
+                builder.close(Terminator.Jump(take start_hdr))
+                hdr
+            } else {
+                let gap_init_hdr = builder.continuation(none, span)
+                let start_gap_init = builder.edge(gap_init_hdr)
+                builder.close(Terminator.Jump(take start_gap_init))
+                builder.enter(gap_init_hdr)
+                let init_len = builder.values[base + 1usize]
+                let init_gap = builder.values[base + 2usize]
+                builder.emit(Operation.Integer(Scalar.Usize, 3u128), Scalar.Usize, span)
+                let three_i = try builder.pop_value(span)
+                builder.emit(Operation.Arithmetic(Arithmetic.Multiply, Scalar.Usize, init_gap.slot, three_i.slot), Scalar.Usize, span)
+                let gap3 = try builder.pop_value(span)
+                builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
+                let one_g = try builder.pop_value(span)
+                builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, gap3.slot, one_g.slot), Scalar.Usize, span)
+                let next_init_gap = try builder.pop_value(span)
+                builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, next_init_gap.slot, init_len.slot), Scalar.Bool, span)
+                let grow_gap = try builder.pop_value(span)
+                let gap_grow_blk = builder.continuation(none, span)
+                let hdr = builder.continuation(none, span)
+                let go_grow = builder.edge(gap_grow_blk)
+                let go_gap_hdr = builder.edge(hdr)
+                builder.close(Terminator.Branch(grow_gap.slot, take go_grow, take go_gap_hdr))
+                builder.enter(gap_grow_blk)
+                let grow_cur_gap = builder.values[base + 2usize]
+                builder.emit(Operation.Integer(Scalar.Usize, 3u128), Scalar.Usize, span)
+                let three_g = try builder.pop_value(span)
+                builder.emit(Operation.Arithmetic(Arithmetic.Multiply, Scalar.Usize, grow_cur_gap.slot, three_g.slot), Scalar.Usize, span)
+                let grow_gap3 = try builder.pop_value(span)
+                builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
+                let one_gg = try builder.pop_value(span)
+                builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, grow_gap3.slot, one_gg.slot), Scalar.Usize, span)
+                builder.values[base + 2usize] = try builder.pop_value(span)
+                let back_gap_init = builder.edge(gap_init_hdr)
+                builder.close(Terminator.Jump(take back_gap_init))
+                hdr
+            }
+            builder.enter(gap_hdr)
+            let cur_gap = builder.values[base + 2usize]
+            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
+            let zero_g = try builder.pop_value(span)
+            builder.emit(Operation.Compare(Comparison.Greater, Scalar.Usize, cur_gap.slot, zero_g.slot), Scalar.Bool, span)
+            let has_gap = try builder.pop_value(span)
+            let gap_body = builder.continuation(none, span)
+            let go_gap_body = builder.edge(gap_body)
+            builder.values.truncate(base)
+            let go_done = builder.edge(done)
+            builder.close(Terminator.Branch(has_gap.slot, take go_gap_body, take go_done))
+            builder.enter(gap_body)
+            let start_i = builder.values[base + 2usize]
+            builder.values.push(start_i)
             let outer_hdr = builder.continuation(none, span)
             let start_outer = builder.edge(outer_hdr)
             builder.close(Terminator.Jump(take start_outer))
             builder.enter(outer_hdr)
             let cur_len = builder.values[base + 1usize]
-            let cur_i = builder.values[base + 2usize]
+            let cur_i = builder.values[base + 3usize]
             builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, cur_i.slot, cur_len.slot), Scalar.Bool, span)
             let has_more = try builder.pop_value(span)
             let outer_body = builder.continuation(none, span)
             let go_body = builder.edge(outer_body)
-            builder.values.truncate(base)
-            let go_done = builder.edge(done)
-            builder.close(Terminator.Branch(has_more.slot, take go_body, take go_done))
+            builder.values.truncate(base + 3usize)
+            let next_gap_blk = builder.continuation(none, span)
+            let go_next_gap = builder.edge(next_gap_blk)
+            builder.close(Terminator.Branch(has_more.slot, take go_body, take go_next_gap))
+            builder.enter(next_gap_blk)
+            let shrink_gap = builder.values[base + 2usize]
+            builder.emit(Operation.Integer(Scalar.Usize, 3u128), Scalar.Usize, span)
+            let three_d = try builder.pop_value(span)
+            builder.emit(Operation.Arithmetic(Arithmetic.Divide, Scalar.Usize, shrink_gap.slot, three_d.slot), Scalar.Usize, span)
+            builder.values[base + 2usize] = try builder.pop_value(span)
+            let back_gap = builder.edge(gap_hdr)
+            builder.close(Terminator.Jump(take back_gap))
             builder.enter(outer_body)
-            let init_j = builder.values[base + 2usize]
+            let init_j = builder.values[base + 3usize]
             builder.values.push(init_j)
             let inner_hdr = builder.continuation(none, span)
             let start_inner = builder.edge(inner_hdr)
             builder.close(Terminator.Jump(take start_inner))
             builder.enter(inner_hdr)
-            let cur_j = builder.values[base + 3usize]
-            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
-            let zero = try builder.pop_value(span)
-            builder.emit(Operation.Compare(Comparison.Greater, Scalar.Usize, cur_j.slot, zero.slot), Scalar.Bool, span)
+            let cur_gap_i = builder.values[base + 2usize]
+            let cur_j = builder.values[base + 4usize]
+            builder.emit(Operation.Compare(Comparison.GreaterEqual, Scalar.Usize, cur_j.slot, cur_gap_i.slot), Scalar.Bool, span)
             let can_step = try builder.pop_value(span)
             let inner_step = builder.continuation(none, span)
             let go_inner = builder.edge(inner_step)
-            builder.values.truncate(base + 3usize)
+            builder.values.truncate(base + 4usize)
             let next_outer = builder.continuation(none, span)
             let go_next_outer = builder.edge(next_outer)
             builder.close(Terminator.Branch(can_step.slot, take go_inner, take go_next_outer))
             builder.enter(next_outer)
-            let adv_i = builder.values[base + 2usize]
+            let adv_i = builder.values[base + 3usize]
             builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
             let one_o = try builder.pop_value(span)
             builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, adv_i.slot, one_o.slot), Scalar.Usize, span)
-            builder.values[base + 2usize] = try builder.pop_value(span)
+            builder.values[base + 3usize] = try builder.pop_value(span)
             let back_outer = builder.edge(outer_hdr)
             builder.close(Terminator.Jump(take back_outer))
             builder.enter(inner_step)
             let dp_s = builder.values[base]
-            let j_s = builder.values[base + 3usize]
-            builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
-            let one_i = try builder.pop_value(span)
-            builder.emit(Operation.Arithmetic(Arithmetic.Subtract, Scalar.Usize, j_s.slot, one_i.slot), Scalar.Usize, span)
-            let prev_s = builder.values[base + 4usize]
+            let gap_s = builder.values[base + 2usize]
+            let j_s = builder.values[base + 4usize]
+            builder.emit(Operation.Arithmetic(Arithmetic.Subtract, Scalar.Usize, j_s.slot, gap_s.slot), Scalar.Usize, span)
+            let prev_s = builder.values[base + 5usize]
             if by_key {
                 let arg_cur = try sort_elem_arg(mut builder, checked, dp_s, j_s.slot, elem_pt, span)
                 let locals = builder.locals.len()
@@ -153,7 +215,7 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
             builder.leave_scope(locals, span, true)
             builder.values.push(key_cur)
             let dp_s = builder.values[base]
-            let prev_s = builder.values[base + 4usize]
+            let prev_s = builder.values[base + 5usize]
             let arg_prev = try sort_elem_arg(mut builder, checked, dp_s, prev_s.slot, elem_pt, span)
             let locals2 = builder.locals.len()
             try builder.bind_raw(slot_a, arg_prev, span, false)
@@ -180,13 +242,13 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
             }
             let do_swap = builder.continuation(none, span)
             let go_swap = builder.edge(do_swap)
-            builder.values.truncate(base + 3usize)
+            builder.values.truncate(base + 4usize)
             let go_break = builder.edge(next_outer)
             builder.close(Terminator.Branch(is_less.slot, take go_swap, take go_break))
             builder.enter(do_swap)
             let dp = builder.values[base]
-            let j_v = builder.values[base + 3usize]
-            let prev_v = builder.values[base + 4usize]
+            let j_v = builder.values[base + 4usize]
+            let prev_v = builder.values[base + 5usize]
             let elem_ty = builder.types.pointee_value_type(elem_pt)
             let p_prev = try sort_elem_ptr(mut builder, dp, prev_v.slot, elem_pt, span)
             let p_cur = try sort_elem_ptr(mut builder, dp, j_v.slot, elem_pt, span)
@@ -198,8 +260,8 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
             let _ = try builder.pop_value(span)
             builder.emit(Operation.Ext(ExtOp.make(6u8, elem_ty, p_cur.slot, v_prev.slot)), Scalar.Unit, span)
             let _ = try builder.pop_value(span)
-            builder.values[base + 3usize] = prev_v
-            builder.values.truncate(base + 4usize)
+            builder.values[base + 4usize] = prev_v
+            builder.values.truncate(base + 5usize)
             let back_inner = builder.edge(inner_hdr)
             builder.close(Terminator.Jump(take back_inner))
         },
@@ -1132,7 +1194,10 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
     var base_opt: Value? = if range.kind.is(NodeKind.Range) { none } else { present(try builder.pop_value(at)) }
     if let present(base) = base_opt, let present(iter_id) = if let present((p, _)) = builder.types.product_place(base.value_type) { present(p) } else if let present(p) = builder.types.product_of(base.value_type) { present(p) } else if let present((p, _)) = builder.types.region_product_of(base.value_type) { present(p) } else { none } {
         let iprod = read checked[iter_id.module_index].products[iter_id.index]
-        let is_list = iprod.fields.len() == 4usize && builder.types.field_pointer_of(iprod.fields[0usize].field_type).is_present()
+        let is_list = iprod.name.as_slice() == b"List" && iprod.fields.len() == 4usize &&
+            iprod.fields[0usize].name.as_slice() == b"ptr" && iprod.fields[1usize].name.as_slice() == b"len" &&
+            iprod.fields[2usize].name.as_slice() == b"cap" && iprod.fields[3usize].name.as_slice() == b"a" &&
+            builder.types.field_pointer_of(iprod.fields[0usize].field_type).is_present()
         let is_map = !iprod.fields.is_empty() && (if let FieldType.Store(ft0) = iprod.fields[0usize].field_type,
             let present(tbl_id) = builder.types.product_of(DataType.Store(ft0)),
             checked[tbl_id.module_index].products[tbl_id.index].fields.len() >= 3usize,
@@ -1275,7 +1340,6 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                             } }
                             let mod_prods = read checked[slots_id.module_index].products
                             var matched_bkt: ProductId? = none
-                            var fallback_bkt: ProductId? = none
                             for pi in 0usize..mod_prods.len() {
                                 let cand = read mod_prods[pi]
                                 if cand.name.as_slice() != b"Bucket" || cand.fields.len() != 2usize { continue }
@@ -1286,11 +1350,9 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                                         matched_bkt = present(cid)
                                         break
                                     }
-                                    if fallback_bkt.is_none() { fallback_bkt = present(cid) }
                                 }
                             }
-                            let chosen_bkt = if matched_bkt.is_present() { matched_bkt } else { fallback_bkt }
-                            if let present(bkt_id) = chosen_bkt {
+                            if let present(bkt_id) = matched_bkt {
                                 present((inner_f, slots_id, bkt_id, mid_opt, true))
                             } else { none }
                         } else { none }
@@ -1515,23 +1577,72 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                 let target_prod = if is_split { find_product_by_name(checked, b"PathBuf") } else { find_product_by_name(checked, b"OsStr") }
                 builder.emit(Operation.SliceLength(raw_bytes.slot), Scalar.Usize, at)
                 let total_len = try builder.pop_value(at)
-                builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
-                let start_i = try builder.pop_value(at)
+                let (start_i, init_finished) = if is_split && iprod.fields.len() >= 3usize {
+                    let s_val = if let present((rp, _)) = builder.types.region_product_of(base.value_type) {
+                        let place_ty = builder.types.place(Pointee.Product(rp), PointerAccess.Read)
+                        builder.emit_value(Operation.Ext(ExtOp.make(3u8, place_ty, base.slot)), place_ty, at)
+                        let pl = try builder.pop_value(at)
+                        builder.emit_value(Operation.LoadField(iter_id, 1usize, pl.slot), DataType.from_scalar(Scalar.Usize), at)
+                        try builder.pop_value(at)
+                    } else if is_place || base.root.is_present() {
+                        let pl = if base.root.is_present() { try builder.read_value(base, at, false) } else { base }
+                        builder.emit_value(Operation.LoadField(iter_id, 1usize, pl.slot), DataType.from_scalar(Scalar.Usize), at)
+                        try builder.pop_value(at)
+                    } else {
+                        builder.emit_value(Operation.Project(iter_id, 1usize, base.slot), DataType.from_scalar(Scalar.Usize), at)
+                        try builder.pop_value(at)
+                    }
+                    let f_val = if let present((rp, _)) = builder.types.region_product_of(base.value_type) {
+                        let place_ty = builder.types.place(Pointee.Product(rp), PointerAccess.Read)
+                        builder.emit_value(Operation.Ext(ExtOp.make(3u8, place_ty, base.slot)), place_ty, at)
+                        let pl = try builder.pop_value(at)
+                        builder.emit_value(Operation.LoadField(iter_id, 2usize, pl.slot), DataType.from_scalar(Scalar.Bool), at)
+                        try builder.pop_value(at)
+                    } else if is_place || base.root.is_present() {
+                        let pl = if base.root.is_present() { try builder.read_value(base, at, false) } else { base }
+                        builder.emit_value(Operation.LoadField(iter_id, 2usize, pl.slot), DataType.from_scalar(Scalar.Bool), at)
+                        try builder.pop_value(at)
+                    } else {
+                        builder.emit_value(Operation.Project(iter_id, 2usize, base.slot), DataType.from_scalar(Scalar.Bool), at)
+                        try builder.pop_value(at)
+                    }
+                    (s_val, present(f_val))
+                } else {
+                    builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
+                    (try builder.pop_value(at), none)
+                }
                 let locals = builder.locals.len()
                 let pending = builder.values.len()
                 let exit = builder.continuation(none, at)
                 builder.values.push(start_i)
                 builder.values.push(total_len)
                 builder.values.push(raw_bytes)
+                if is_split {
+                    if let present(fv) = init_finished {
+                        builder.values.push(fv)
+                    } else {
+                        builder.emit(Operation.Boolean(false), Scalar.Bool, at)
+                    }
+                }
+                let carried_count = if is_split { 4usize } else { 3usize }
+                let seg_slot = pending + carried_count
                 let header = builder.continuation(none, at)
-                let frame = LoopFrame(id.index, header, present(exit), locals, pending, false, 3usize, present(header), builder.owned.len())
+                let frame = LoopFrame(id.index, header, present(exit), locals, pending, false, carried_count, present(header), builder.owned.len())
                 let entry_e = builder.edge(header)
                 builder.close(Terminator.Jump(take entry_e))
                 builder.enter(header)
-                let cur_pos = builder.values[pending]
-                let cur_len = builder.values[pending + 1usize]
-                builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, cur_pos.slot, cur_len.slot), Scalar.Bool, at)
-                let has_more = try builder.pop_value(at)
+                let has_more = if is_split {
+                    let cur_finished = builder.values[pending + 3usize]
+                    builder.emit(Operation.Boolean(false), Scalar.Bool, at)
+                    let false_v = try builder.pop_value(at)
+                    builder.emit(Operation.Compare(Comparison.Equal, Scalar.Bool, cur_finished.slot, false_v.slot), Scalar.Bool, at)
+                    try builder.pop_value(at)
+                } else {
+                    let cur_pos = builder.values[pending]
+                    let cur_len = builder.values[pending + 1usize]
+                    builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, cur_pos.slot, cur_len.slot), Scalar.Bool, at)
+                    try builder.pop_value(at)
+                }
                 let scan_start = builder.continuation(none, at)
                 let scan_e = builder.edge(scan_start)
                 let exit_e = try builder.loop_edge(exit, frame, pending, none, at)
@@ -1539,16 +1650,13 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                 builder.close(Terminator.Branch(has_more.slot, take scan_e, take exit_e))
                 builder.enter(scan_start)
                 let s0 = builder.values[pending]
-                let slen = builder.values[pending + 1usize]
-                let sbytes = builder.values[pending + 2usize]
                 builder.values.push(s0)
                 let scan_loop = builder.continuation(none, at)
                 let sl_e = builder.edge(scan_loop)
                 builder.close(Terminator.Jump(take sl_e))
                 builder.enter(scan_loop)
-                let seg_end = builder.values[pending + 3usize]
+                let seg_end = builder.values[seg_slot]
                 let slen2 = builder.values[pending + 1usize]
-                let sbytes2 = builder.values[pending + 2usize]
                 builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, seg_end.slot, slen2.slot), Scalar.Bool, at)
                 let in_b = try builder.pop_value(at)
                 let check_ch = builder.continuation(none, at)
@@ -1557,7 +1665,7 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                 let g_e = builder.edge(got_seg)
                 builder.close(Terminator.Branch(in_b.slot, take c_e, take g_e))
                 builder.enter(check_ch)
-                let ce = builder.values[pending + 3usize]
+                let ce = builder.values[seg_slot]
                 let cb = builder.values[pending + 2usize]
                 builder.emit_value(Operation.SliceIndex(cb.slot, ce.slot, Scalar.Usize, DataType.from_scalar(Scalar.U8), false), DataType.from_scalar(Scalar.U8), at)
                 let ch = try builder.pop_value(at)
@@ -1570,16 +1678,16 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                 let a_e = builder.edge(adv)
                 builder.close(Terminator.Branch(is_sep.slot, take g2_e, take a_e))
                 builder.enter(adv)
-                let ae = builder.values[pending + 3usize]
+                let ae = builder.values[seg_slot]
                 builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, at)
                 let one = try builder.pop_value(at)
                 builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, ae.slot, one.slot), Scalar.Usize, at)
-                builder.values[pending + 3usize] = try builder.pop_value(at)
+                builder.values[seg_slot] = try builder.pop_value(at)
                 let back_sl = builder.edge(scan_loop)
                 builder.close(Terminator.Jump(take back_sl))
                 builder.enter(got_seg)
                 let seg_begin = builder.values[pending]
-                let seg_stop = builder.values[pending + 3usize]
+                let seg_stop = builder.values[seg_slot]
                 let seg_len = builder.values[pending + 1usize]
                 let seg_bytes = builder.values[pending + 2usize]
                 let slice_ty = builder.types.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous)
@@ -1595,14 +1703,22 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                 let ae_e = builder.edge(at_end_blk)
                 builder.close(Terminator.Branch(has_sep.slot, take p1_e, take ae_e))
                 builder.enter(plus1_blk)
-                let st1 = builder.values[pending + 3usize]
+                if is_split {
+                    builder.emit(Operation.Boolean(false), Scalar.Bool, at)
+                    builder.values[pending + 3usize] = try builder.pop_value(at)
+                }
+                let st1 = builder.values[seg_slot]
                 builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, at)
                 let one2 = try builder.pop_value(at)
                 builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, st1.slot, one2.slot), Scalar.Usize, at)
                 let j_p1 = builder.edge(next_start_blk)
                 builder.close(Terminator.Jump(take j_p1))
                 builder.enter(at_end_blk)
-                let st2 = builder.values[pending + 3usize]
+                if is_split {
+                    builder.emit(Operation.Boolean(true), Scalar.Bool, at)
+                    builder.values[pending + 3usize] = try builder.pop_value(at)
+                }
+                let st2 = builder.values[seg_slot]
                 builder.values.push(st2)
                 let j_ae = builder.edge(next_start_blk)
                 builder.close(Terminator.Jump(take j_ae))
@@ -1685,7 +1801,13 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
             builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, at)
             builder.emit(Operation.SliceLength(base.slot), Scalar.Usize, at)
             present((base, none))
-        } else if let present(list_id) = builder.types.product_or_place(base.value_type), checked[list_id.module_index].products[list_id.index].fields.len() == 4usize,
+        } else if let present(list_id) = builder.types.product_or_place(base.value_type),
+            checked[list_id.module_index].products[list_id.index].name.as_slice() == b"List" &&
+            checked[list_id.module_index].products[list_id.index].fields.len() == 4usize &&
+            checked[list_id.module_index].products[list_id.index].fields[0usize].name.as_slice() == b"ptr" &&
+            checked[list_id.module_index].products[list_id.index].fields[1usize].name.as_slice() == b"len" &&
+            checked[list_id.module_index].products[list_id.index].fields[2usize].name.as_slice() == b"cap" &&
+            checked[list_id.module_index].products[list_id.index].fields[3usize].name.as_slice() == b"a",
             let present(list_pt) = builder.types.field_pointer_of(checked[list_id.module_index].products[list_id.index].fields[0usize].field_type) {
             let elem_pt = list_pt.pointee
             let place = if base.root.is_present() { try builder.read_value(base, at, false) } else { base }

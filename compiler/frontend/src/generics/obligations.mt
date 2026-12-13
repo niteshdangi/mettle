@@ -279,15 +279,10 @@ internal fn dependent_enum_type(read sources: List<SourceModule>, read declarati
 }
 
 internal fn dependent_enum_instance(read declarations: List<Declarations>, origin: EnumId, argument: GenericArgument): EnumId? {
-    for index in 0usize..declarations[origin.module_index].enumerations.len() {
-        let candidate = read declarations[origin.module_index].enumerations[index]
-        if let present(application) = candidate.application.as_view(),
-            application.origin.is(origin) && !application.arguments.is_empty(),
-            application.arguments[0usize].key() == argument.key() {
-            return present(EnumId(origin.module_index, index))
-        }
+    let present(enumeration) = declarations[origin.module_index].unary_enum_instances.get((origin.index, argument.key())) else {
+        return none
     }
-    none
+    present(*enumeration)
 }
 
 internal fn dependent_product_instance(read declarations: List<Declarations>, origin: ProductId, argument: GenericArgument): ProductId? {
@@ -300,7 +295,14 @@ internal fn dependent_product_instance(read declarations: List<Declarations>, or
 internal fn dependent_product2_instance(read store: mettle_types.TypeStore, read declarations: List<Declarations>,
     origin: ProductId, first: Scalar, second: GenericArgument): ProductId? {
     let present(second_ti) = second.find_identity(store) else { return none }
-    let first_ti = mettle_types.TypeIdentity.Store(super.super.types.type_registry.scalar_type(first))
+    let first_id = super.super.types.type_registry.scalar_type(first)
+    if let mettle_types.TypeIdentity.Store(second_id) = second_ti {
+        if let present(product) = declarations[origin.module_index].binary_product_store_instances.get((origin.index, first_id.index, second_id.index)) {
+            return present(*product)
+        }
+        return none
+    }
+    let first_ti = mettle_types.TypeIdentity.Store(first_id)
     for pi in 0usize..declarations[origin.module_index].products.len() {
         if let present(app) = declarations[origin.module_index].products[pi].application.as_view(),
             app.origin.is(origin), app.arguments.len() == 2usize,
@@ -436,13 +438,13 @@ internal fn check_generic_format_argument<region r>(read context: Context<region
     }
     if format_literal_choice(parsed, cursor) {
         let actual = try check_generic_value(context, signature, parameters, mut moved, cursor, false, false)
-        try require_generic_type(actual, GenericType.Store(context.types.store.find_text_data(SliceBacking.Static).or_panic().id()), span)
+        try require_generic_type(context.types.store, actual, GenericType.Store(context.types.store.find_text_data(SliceBacking.Static).or_panic().id()), span)
         return
     }
     if site.kind.is(NodeKind.If) && site.children.end - site.children.begin == 3u32 {
         let cond = child(parsed, site, 0u32)
         let cond_ty = try check_generic_value(context, signature, parameters, mut moved, cond, false, false, present(Scalar.Bool))
-        try require_generic_type(cond_ty, GenericType.Store(mettle_types.store.records.TypeId.bool()), node(parsed, cond).span)
+        try require_generic_type(context.types.store, cond_ty, GenericType.Store(mettle_types.store.records.TypeId.bool()), node(parsed, cond).span)
         let before = moved.slots.as_slice().to_vec()
         try check_generic_format_argument(context, signature, parameters, mut moved, child(parsed, site, 1u32), message)
         var left_slots = core.mem.replace(mut moved.slots, before)
@@ -508,7 +510,7 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
                 if let present(span) = capturing {
                     throw CheckError(CheckPhase.Effects, span, "try/capture requires a typed throwing expression")
                 }
-                return GenericType.OptionalParameter(index)
+                return GenericType.Store(context.types.store.find_optional_generic_param(index).or_panic())
             }
             if shape.error.is_none() &&
                 arguments.children.end - arguments.children.begin == shape.parameters.len() as u32 &&
@@ -534,7 +536,7 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
             if let present(span) = capturing {
                 throw CheckError(CheckPhase.Effects, span, "try/capture requires a typed throwing expression")
             }
-            return GenericType.OptionalParameter(index)
+            return GenericType.Store(context.types.store.find_optional_generic_param(index).or_panic())
         }
         if shape.error.is_none() &&
             arguments.children.end - arguments.children.begin == shape.parameters.len() as u32 &&
@@ -628,7 +630,7 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
             }
             continue
         }
-        try require_generic_type(actual, required, span)
+        try require_generic_type(context.types.store, actual, required, span)
         if let GenericType.Store(tid) = actual, tid.same(mettle_types.store.records.TypeId.never()) {
             if position + 1usize != inputs.len() { throw unsupported(span) }
             completes = false

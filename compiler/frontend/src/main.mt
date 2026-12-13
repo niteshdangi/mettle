@@ -18,7 +18,7 @@ module types;
 module resolution;
 module interface_solving;
 pub module assembly;
-module generics;
+pub module generics;
 
 import declaration.constants;
 import declaration.declaration_signatures.resolve_signatures;
@@ -328,15 +328,13 @@ copy enum CallbackOutput { Parameter(usize), Scalar(Scalar), Deferred(NodeId) }
 copy type CallbackBound { inputs: NodeId; output: CallbackOutput; taking: bool; mutable: bool }
 
 copy enum GenericType {
-    Parameter(usize), ReadInterface(interfaces.InterfaceId),
+    ReadInterface(interfaces.InterfaceId),
     DeferredResult(NodeId), TupleResult(NodeId), DependentProduct(ProductId, usize), DependentProduct2(ProductId, Scalar, usize), CopyProductParameter(ProductId, usize),
-    DependentEnumeration(EnumId, usize), ReadParameter(usize), OptionalParameter(usize),
-    DeferredOutcome(usize, NodeId), Outcome(usize, EffectPayload), CapturedOutcome(GenericPayload, GenericPayload), ReadSliceParameter(usize, usize),
+    DependentEnumeration(EnumId, usize),
+    DeferredOutcome(usize, NodeId), Outcome(usize, EffectPayload), CapturedOutcome(GenericPayload, GenericPayload),
     DeferredParameter(NodeId, bool), DeferredMutParameter(NodeId), MutDependentProduct(ProductId, usize),
-    MutParameter(usize),
     DeferredFormatParameter(NodeId, Span), FormatMessage(ProductId),
     RefCell(usize), OptionalRefCell(usize, usize), RefCellParameter(usize, usize), ReadRefCell(usize, usize),
-    PointerParameter(PointerAccess, usize),
     DirectCallback(usize, CallbackBound), BorrowedProduct(ProductId, usize), BorrowedMutProduct(ProductId, usize),
     BorrowedText(usize), BorrowedBytes(usize),
     ConstArray(Scalar, usize, u8), FixedArray(mettle_types.ScalarArray), ByteHalves(usize, bool), ByteView(usize, bool),
@@ -554,7 +552,7 @@ pub copy enum Binding {
     ConstantArrayIndex(usize), StaticArrayView(usize), ArrayIndex(bool), MutableSliceIndex,
     Construct(ProductId), ConstructRefCell(ProductId), Project(ProductId, usize), ProjectPlace(ProductId, usize), BorrowReceiver(NodeId), SliceLength(bool),
     PartitionPoint(NodeId, usize, ProductId?),
-    SortSlice(NodeId, usize, Pointee, bool, bool),
+    SortSlice(NodeId, usize, Pointee, bool, bool, bool),
     RetainCollection(NodeId, usize, Pointee, bool, bool),
     ResizeWith(NodeId, NodeId, ProductId, Pointee, FunctionId),
     ByteWindows(NodeId, NodeId),
@@ -628,6 +626,11 @@ pub type BodyFacts {
 }
 
 extend BodyFacts {
+    pub static fn empty(): BodyFacts {
+        BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(),
+            Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>(), List<(usize, ValueType)>())
+    }
+
     pub fn expression(id: NodeId): Expression? {
         let index = id.index as usize
         if index < self.first || index - self.first >= self.expressions.len() { return none }
@@ -977,6 +980,8 @@ type Declarations {
     enum_applications: Map<u32, EnumId>
     unary_product_instances: Map<(usize, (usize, usize, usize)), ProductId>
     binary_product_instances: Map<BinaryProductKey, ProductId>
+    binary_product_store_instances: Map<(usize, u32, u32), ProductId>
+    unary_enum_instances: Map<(usize, (usize, usize, usize)), EnumId>
     ref_cells: Map<(usize, usize, usize), ProductId>
     enumerations: List<Enumeration>
     aliases: List<TypeAlias>
@@ -1196,6 +1201,7 @@ type Body {
     addressed_locals: Set<usize>
     addressed_parameters: Set<usize>
     taken_places: Set<(bool, usize)>
+    delayed_locals: Set<usize>
     read_enum_bindings: Set<usize>
     scoped_slice_capture: NodeId?
     propagating: bool
@@ -2070,8 +2076,9 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
             candidates.push(FunctionId(owner, index))
         }
     }
+    let max_rounds = candidates.len() + 2usize
     var round = 0usize
-    while !candidates.is_empty() && round < 8usize {
+    while !candidates.is_empty() && round < max_rounds {
         round += 1usize
         var changed = false
         for id in candidates.as_slice() {
@@ -2115,6 +2122,11 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
             }
         }
         if !changed { break }
+        if round == max_rounds {
+            let first = candidates[0usize]
+            let span = node(source_file(sources, first.module_index).syntax, declarations[first.module_index].functions[first.index].declaration).span
+            throw CheckError(CheckPhase.Type, span, "cyclic return type inference")
+        }
     }
     failed
 }
@@ -2129,13 +2141,13 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     executable: bool, mut detail: String, read libraries: Map<List<u8>, usize> = Map<List<u8>, usize>()): List<CheckedModule> throws CheckError {
     if sources.is_empty() { throw unsupported(Span(0, 0, 0)) }
     var clock = std.time.now()
-    let (scopes, raw_constant_items) = try collect_scopes(sources, mounts, libraries, false)
+    var registry = TypeRegistry.new(sources.len())
+    let (scopes, raw_constant_items) = try collect_scopes(mut registry.store, sources, mounts, libraries, false)
     phase_time("scopes", mut clock)
     var declarations = take scopes
     var constant_items = take raw_constant_items
     // Erased shapes first: owner applications over `any I` (`heap any I`) carry their shape.
     collect_erased_types(sources, mut declarations, mounts, libraries)
-    var registry = TypeRegistry.new(sources.len())
     declare_nominals(sources, declarations, mut registry)
     for shape in 0usize..declarations[0usize].erased_shapes.len() {
         let _ = registry.store.register_native_erased(shape)
@@ -2243,56 +2255,92 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     for cidx in 0usize..constant_items.len() {
         let constant = constant_items[cidx]
         if let ConstantType.StaticProduct(ann_id, _) | ConstantType.Deferred(ann_id) = constant.ty, !constant.elements.is_present() {
+            let is_static_product = if let ConstantType.StaticProduct(_, _) = constant.ty { true } else { false }
             let owner = constant.module_index
             let annotation = node(source_file(sources, owner).syntax, ann_id)
             if let success(dt) = capture signature_type(registry.store, sources, declarations, product_states,
                 mounts[sources[owner].package_index], libraries, owner, annotation, true, true) {
                 let expected_vt = ValueType.from_data(registry.store, dt)
-                let context = Context(source_file(sources, owner), read sources, FunctionId(owner, 0usize), read declarations,
-                    read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
-                    no_type_arguments.as_slice(), read applications.tuples, read registry)
-                match take capture check_body_with_detail(context, constant.initializer, expected_vt, true, false, false, mut detail) {
-                    success(definition) => {
-                        match take definition {
-                            CheckedDefinition.Body(facts, locals, _) => {
-                                deferred_helpers.push((cidx, owner, dt, constant.initializer, locals))
-                                initializers.push(take facts)
-                                continue
-                            },
-                            _ => {}
-                        }
-                    },
-                    failure(error) => {
-                        if let CheckPhase.Type = error.phase {
-                            throw error
-                        }
-                        detail = alloc.string.from_text("")
-                        match take capture check_body_with_detail(context, constant.initializer, expected_vt, false, false, false, mut detail) {
-                            success(definition2) => {
-                                match take definition2 {
-                                    CheckedDefinition.Body(facts2, locals2, _) => {
-                                        deferred_helpers.push((cidx, owner, dt, constant.initializer, locals2))
-                                        initializers.push(take facts2)
-                                        continue
-                                    },
-                                    _ => {}
+                var req_const = true
+                var resolved_helper = false
+                var attempts = 0usize
+                while attempts < 64usize {
+                    attempts += 1usize
+                    let context = Context(source_file(sources, owner), read sources, FunctionId(owner, 0usize), read declarations,
+                        read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
+                        no_type_arguments.as_slice(), read applications.tuples, read registry)
+                    match take capture check_body_with_detail(context, constant.initializer, expected_vt, req_const, false, false, mut detail) {
+                        success(definition) => {
+                            match take definition {
+                                CheckedDefinition.Body(facts, locals, _) => {
+                                    var facts = take facts
+                                    facts.resolve_pending(mut registry.store)
+                                    deferred_helpers.push((cidx, owner, dt, constant.initializer, locals))
+                                    initializers.push(take facts)
+                                    resolved_helper = true
+                                    break
+                                },
+                                CheckedDefinition.Product(request) => {
+                                    let mat = match take request {
+                                        ProductDemand.Binary(req) =>
+                                            capture materialize_binary_product(sources, mut declarations, mut product_states, mounts, libraries, mut registry, mut applications, req),
+                                        ProductDemand.RefCell(core, payload, span) =>
+                                            capture materialize_ref_cell(sources, mut declarations, mut product_states, mounts, libraries, mut registry, core, payload, span),
+                                        ProductDemand.Tuple(t_owner, t_ann, components) =>
+                                            capture materialize_tuple(sources, mut declarations, mut product_states, mounts, libraries,
+                                                mut registry, mut applications, t_owner, t_ann, components.as_slice()),
+                                        ProductDemand.TupleExpr(t_owner, tuple_id, components, span) =>
+                                            capture materialize_tuple_expr(sources, mut declarations, mut product_states, mounts, libraries,
+                                                mut registry, mut applications, t_owner, tuple_id, components.as_slice(), span),
+                                        ProductDemand.GenericApplyProduct(scope, callee_id, span) =>
+                                            capture materialize_generic_apply_product(sources, mut declarations, mut product_states, mounts, libraries,
+                                                mut registry, mut applications, scope, callee_id, span, Map<List<u8>, TypeIdentity>()),
+                                        ProductDemand.DefaultProduct(scope, origin, span) =>
+                                            capture materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
+                                                mut registry, mut applications, origin, none, span, scope),
+                                        ProductDemand.UnaryDefault(origin, argument, span) =>
+                                            capture materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
+                                                mut registry, mut applications, origin, present(argument), span, owner),
+                                        ProductDemand.MultiGeneric(scope, origin, args, span) =>
+                                            capture materialize_multi_generic(sources, mut declarations, mut product_states, mounts, libraries,
+                                                mut registry, mut applications, scope, origin, take args, span),
+                                        ProductDemand.UnaryEnumDefault(origin, argument, span) =>
+                                            capture materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
+                                                mut registry, mut applications, origin, argument, span),
+                                        ProductDemand.GenericMethod(_, _, span) | ProductDemand.GenericConstructor(_, span) | ProductDemand.RegionalWitness(_, _, span) =>
+                                            throw CheckError(CheckPhase.Constant, span, "unresolved demand in deferred constant initializer")
+                                    }
+                                    if let failure(err) = mat { throw err }
+                                    link_all(sources, declarations, libraries, mut registry)
+                                    continue
+                                },
+                                CheckedDefinition.Closure(request) => {
+                                    throw CheckError(CheckPhase.Constant, node(source_file(sources, owner).syntax, request.expression).span,
+                                        "closure is not allowed in deferred constant initializer")
                                 }
-                            },
-                            failure(error2) => {
-                                if let CheckPhase.Type = error2.phase {
-                                    throw error2
-                                }
-                                detail = alloc.string.from_text("")
                             }
+                        },
+                        failure(error) => {
+                            if let CheckPhase.Type = error.phase {
+                                throw error
+                            }
+                            if is_static_product && req_const {
+                                detail = alloc.string.from_text("")
+                                req_const = false
+                                continue
+                            }
+                            throw error
                         }
                     }
                 }
+                if resolved_helper { continue }
+                throw CheckError(CheckPhase.Constant, annotation.span, "deferred constant initializer did not converge")
             }
-            initializers.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>(), List<(usize, ValueType)>()))
+            initializers.push(BodyFacts.empty())
             continue
         }
         if constant.elements.is_present() || (if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct(_, _) | ConstantType.Deferred(_) = constant.ty { true } else { false }) {
-            initializers.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>(), List<(usize, ValueType)>()))
+            initializers.push(BodyFacts.empty())
             continue
         }
         let owner = constant.module_index
@@ -2337,7 +2385,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
         var owner_bodies = with_capacity<BodyFacts>(count)
         var owner_counts = with_capacity<usize>(count)
         for index in 0usize..count {
-            owner_bodies.push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>(), List<(usize, ValueType)>()))
+            owner_bodies.push(BodyFacts.empty())
             owner_counts.push(0usize)
             if !is_lib {
                 let fn_decl = node(source_file(sources, owner).syntax, declarations[owner].functions[index].declaration)
@@ -2372,9 +2420,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
                 match kind { AsyncKind.Constructor(_, _) => true, _ => false }
             } else { false }
             if function.is_c_import() || is_async_ctor {
-                CheckedDefinition.Body(
-                    BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>(), List<(usize, ValueType)>()),
-                    0usize, List<Specialization>())
+                CheckedDefinition.Body(BodyFacts.empty(), 0usize, List<Specialization>())
             } else {
                 let context = Context(source_file(sources, owner), read sources, id, read declarations,
                     read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
@@ -2609,7 +2655,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
             }
         }
         while bodies[owner].len() <= id.index {
-            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>(), List<(usize, ValueType)>()))
+            bodies[owner].push(BodyFacts.empty())
             counts[owner].push(0usize)
         }
         bodies[owner][id.index] = take facts
@@ -2618,7 +2664,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     for owner in 0usize..sources.len() {
         let total = declarations[owner].functions.len()
         while bodies[owner].len() < total {
-            bodies[owner].push(BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>(), List<(usize, ValueType)>()))
+            bodies[owner].push(BodyFacts.empty())
             counts[owner].push(0usize)
         }
     }
@@ -2845,7 +2891,7 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     }
     if !deferred_helpers.is_empty() && !result.is_empty() {
         for (cidx, owner, dt, init_node, locals) in deferred_helpers.as_slice() {
-            var facts = core.mem.replace(mut initializers[cidx], BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(), Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, mettle_types.ScalarArray)>(), List<(usize, ValueType)>()))
+            var facts = core.mem.replace(mut initializers[cidx], BodyFacts.empty())
             if !values.is_empty() {
                 facts.resolve_constants(values)
             }

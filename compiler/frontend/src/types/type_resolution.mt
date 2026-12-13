@@ -10,10 +10,10 @@ import super.super.{ AliasId, AliasState, CheckError, CheckPhase, Declarations, 
 
 internal copy enum TypeBindings { Empty, Outer, Local(usize) }
 
-fn spelled_word(read words: [u8], read word: [u8]): bool {
-    if word.len() > words.len() { return false }
-    for start in 0usize..(words.len() - word.len() + 1usize) {
-        if read words[start..start + word.len()] == word { return true }
+fn owner_has_keyword(read bytes: [u8], read parsed: Parsed, owner_node: SyntaxNode, payload_node: SyntaxNode, read word: [u8]): bool {
+    for ti in owner_node.tokens.begin..payload_node.tokens.begin {
+        let sp = parsed.tokens[ti as usize].span
+        if read bytes[sp.begin as usize..sp.end as usize] == word { return true }
     }
     false
 }
@@ -25,13 +25,13 @@ fn spelled_word(read words: [u8], read word: [u8]): bool {
 internal fn owner_origin(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read libraries: Map<List<u8>, usize>, read bytes: [u8], read parsed: Parsed, owner_node: SyntaxNode, is_pinned: bool): ProductId throws CheckError {
     let payload = node(parsed, child(parsed, owner_node, 0u32))
-    let words = read bytes[owner_node.span.begin as usize..payload.span.begin as usize]
-    let local_owner = spelled_word(words, b"local")
-    let weak_owner = spelled_word(words, b"weak")
+    let local_owner = owner_has_keyword(bytes, parsed, owner_node, payload, b"local")
+    let weak_owner = owner_has_keyword(bytes, parsed, owner_node, payload, b"weak")
+    let heap_owner = owner_has_keyword(bytes, parsed, owner_node, payload, b"heap")
     if is_pinned && weak_owner { throw CheckError(CheckPhase.Type, owner_node.span, "weak handles cannot be pinned") }
-    let module_name = if spelled_word(words, b"heap") { b"boxed".to_vec() } else if local_owner { b"rc".to_vec() } else { b"arc".to_vec() }
+    let module_name = if heap_owner { b"boxed".to_vec() } else if local_owner { b"rc".to_vec() } else { b"arc".to_vec() }
     let type_name = if weak_owner { b"Weak".to_vec() } else if is_pinned { b"Pinned".to_vec() }
-        else if spelled_word(words, b"heap") { b"Heap".to_vec() } else if local_owner { b"LocalShared".to_vec() } else { b"Shared".to_vec() }
+        else if heap_owner { b"Heap".to_vec() } else if local_owner { b"LocalShared".to_vec() } else { b"Shared".to_vec() }
     let present(root) = libraries.get(b"alloc".to_vec()) else {
         throw CheckError(CheckPhase.Name, owner_node.span, "owner types require the alloc library")
     }
@@ -595,7 +595,22 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                         if let present(value) = substituted {
                             work.push(TypeWork.Bind(frame, present(value)))
                         } else if actual.kind.is(NodeKind.TypeSources) || actual.kind.is(NodeKind.TypeBorrow) {
-                            let tid = pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, Pointee.Scalar(Scalar.U8))
+                            let inner_node = if actual.children.end > actual.children.begin {
+                                node(parsed, child(parsed, actual, 0u32))
+                            } else { actual }
+                            let resolved = if let TypeBindings.Local(index) = frame.bindings {
+                                capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                                    mut applications, environments[index].substitutions, TypeWork.Target(frame.scope, inner_node, TypeBindings.Outer, frame.depth, false))
+                            } else {
+                                capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                                    mut applications, outer, TypeWork.Target(frame.scope, inner_node, frame.bindings, frame.depth, false))
+                            }
+                            let access = if let present(op) = actual.operation,
+                                read source.bytes[parsed.tokens[op as usize].span.begin as usize..parsed.tokens[op as usize].span.end as usize] == b"mut" {
+                                PointerAccess.Mut
+                            } else { PointerAccess.Read }
+                            let success(payload) = resolved else { throw unsupported(actual.span) }
+                            let tid = pointer_identity(sources, declarations, libraries, mut registry, access, payload)
                             work.push(TypeWork.Bind(frame, present(TypeIdentity.Store(tid))))
                         } else if byte_slice_annotation(source.bytes.as_slice(), parsed, actual) ||
                             actual.kind.is(NodeKind.TypeSlice) {
@@ -604,7 +619,7 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                             }
                             // `[T]` binds its element; names under local bindings resolve against that application's substitutions.
                             var element = Pointee.Scalar(Scalar.U8)
-                            if actual.kind.is(NodeKind.TypeSlice) {
+                            if actual.kind.is(NodeKind.TypeSlice) && !byte_slice_annotation(source.bytes.as_slice(), parsed, actual) {
                                 let elem = node(parsed, child(parsed, actual, 0u32))
                                 let resolved = if let TypeBindings.Local(index) = frame.bindings {
                                     capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
@@ -613,7 +628,9 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                                     capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                                         mut applications, outer, TypeWork.Target(frame.scope, elem, frame.bindings, frame.depth, false))
                                 }
-                                if let success(found) = resolved, SliceElement.from_pointee(found).is_present() { element = found }
+                                let success(found) = resolved else { throw unsupported(actual.span) }
+                                if SliceElement.from_pointee(found).is_none() { throw unsupported(actual.span) }
+                                element = found
                             }
                             work.push(TypeWork.Bind(frame, present(registry.store.identity_slice(element))))
                         } else if actual.kind.is(NodeKind.TypeErased) {
@@ -868,8 +885,7 @@ internal fn collect_callable_types(mut store: mettle_types.TypeStore, read sourc
     }
     declarations[0usize].callables = take callables
     for id in 0usize..declarations[0usize].callables.len() {
-        let _ = store.register_native_callable(id)
-        if let present(o) = declarations[0usize].callables[id].outcome { let _ = store.outcome_data(o) }
+        let _ = store.define_native_callable(id, read declarations[0usize].callables[id])
         if let present(err) = declarations[0usize].callables[id].error { let _ = store.optional_data(err) }
     }
 }

@@ -529,7 +529,10 @@ internal fn typed_interface_signature(read store: mettle_types.TypeStore, read s
             let base = if input.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, input, 0u32)) } else { input }
             let product = try canonical_format_message(sources, declarations, mounts[sources[owner].package_index], libraries,
                 owner, base, node(parsed, child(parsed, parameter, 0u32)).span)
-            parameters.push(store.find_region_product(product, SliceBacking.Parameter(slot)).or_panic())
+            let present(rp) = store.find_region_product(product, SliceBacking.Parameter(slot)) else {
+                throw unsupported(input.span)
+            }
+            parameters.push(rp)
         } else if shape.region_binder.is_present(), (exclusive || read access == b"read"),
             let present(descriptor) = try region_product_type(store, sources, declarations, layouts,
                 mounts[sources[owner].package_index], libraries, owner, input, shape.region_binder, present(slot), exclusive) {

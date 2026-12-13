@@ -978,7 +978,7 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                         let arg0 = app.arguments[0usize]
                         if context.types.store.identity_is_erased(arg0) { throw unsupported(item.span) }
                         let present(elem_vt) = identity_to_value_type(context, arg0, true) else { throw unsupported(item.span) }
-                        if origin_name == b"List" && scalar_index {
+                        if (origin_name == b"List" || origin_name == b"Deque") && scalar_index {
                             binding = present(Binding.ListIndex(product))
                         }
                         present(elem_vt)

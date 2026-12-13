@@ -298,6 +298,32 @@ fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit
     try expand_loaded(mut loaded, packages, standalone_features, debug_assertions, harness_build)
 }
 
+fn remap_origin_span(read previous: [Origin], span: Span): Span {
+    if previous.is_empty() { return span }
+    let offset = span.begin as usize
+    var best = 0usize
+    for idx in 0usize..previous.len() {
+        if previous[idx].start <= offset { best = idx } else { break }
+    }
+    let entry = previous[best]
+    if let present(inv) = entry.invocation { return inv }
+    let delta = if offset >= entry.start { (offset - entry.start) as u32 } else { 0u32 }
+    let length = if span.end >= span.begin { span.end - span.begin } else { 0u32 }
+    Span(entry.spelling.source, entry.spelling.begin + delta, entry.spelling.begin + delta + length)
+}
+
+fn compose_origins(read previous: [Origin], read current: [Origin]): List<Origin> {
+    var composed = List<Origin>()
+    for entry in current {
+        let spelling = remap_origin_span(previous, entry.spelling)
+        let invocation = if let present(inv) = entry.invocation {
+            present(remap_origin_span(previous, inv))
+        } else { none }
+        composed.push(Origin(entry.start, spelling, invocation, entry.reference))
+    }
+    composed
+}
+
 fn expand_loaded(mut loaded: PackageSources, read packages: [ResolvedPackage],
     read standalone_features: List<String>, debug_assertions: bool, harness_build: bool): bool throws io.Error {
     var feature_sets = List<List<String>>()
@@ -308,6 +334,8 @@ fn expand_loaded(mut loaded: PackageSources, read packages: [ResolvedPackage],
     }
     if harness_build { loaded.root_features = feature_sets[0usize].clone() }
     let no_features = List<String>()
+    var converged = false
+    var last_changed = 0usize
     for _pass in 0usize..32usize {
         var detail = from_text("")
         let expansions = match take capture expand_modules(loaded.sources, loaded.mounts, loaded.libraries,
@@ -325,6 +353,7 @@ fn expand_loaded(mut loaded: PackageSources, read packages: [ResolvedPackage],
             index += 1usize
             let present((expansion, references)) = take candidate else { continue }
             changed = true
+            last_changed = current
             let package_index = loaded.sources[current].package_index
             let features = if package_index < feature_sets.len() { read feature_sets[package_index] } else { read no_features }
             let syntax = parse_expanded(expansion.bytes.as_slice(), current as u32, expansion.assemblies.as_slice())
@@ -352,6 +381,9 @@ fn expand_loaded(mut loaded: PackageSources, read packages: [ResolvedPackage],
             }
             if loaded.paths[current].expansion.origins.is_empty() {
                 loaded.paths[current].expansion = MacroSource(take previous_bytes, take expansion.origins)
+            } else {
+                let composed = compose_origins(loaded.paths[current].expansion.origins.as_slice(), expansion.origins.as_slice())
+                loaded.paths[current].expansion.origins = take composed
             }
             if current == 0usize && harness_build { loaded.root_assemblies = take expansion.assemblies }
             if let failure(error) = capture refresh_inline_items(mut loaded.sources, current, features, debug_assertions) {
@@ -359,7 +391,16 @@ fn expand_loaded(mut loaded: PackageSources, read packages: [ResolvedPackage],
                 return false
             }
         }
-        if !changed { break }
+        if !changed {
+            converged = true
+            break
+        }
+    }
+    if !converged {
+        let error = CheckError(CheckPhase.Macro, Span(last_changed as u32, 0u32, 0u32),
+            "macro expansion did not converge within 32 passes")
+        let _ = try report_module_error(loaded, last_changed, error)
+        return false
     }
     true
 }

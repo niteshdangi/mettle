@@ -809,7 +809,7 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
 }
 
 internal fn check_sort_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
-    closure_arg: NodeId, known_elem: Pointee?, list: ProductId?, by_key: bool, reachable: bool): ValueType? throws CheckError {
+    closure_arg: NodeId, known_elem: Pointee?, list: ProductId?, by_key: bool, stable: bool, reachable: bool): ValueType? throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let closure = node(parsed, ungroup(parsed, closure_arg))
@@ -864,7 +864,7 @@ internal fn check_sort_call<region r>(read context: Context<region r>, mut body:
     body.restore_scope(mark)
     let res = present(ValueType.Concrete(Scalar.Unit))
     let (target_pt, is_list) = if let present(lp) = list { (Pointee.Product(lp), true) } else { (elem_pt, false) }
-    body.record(id, Fact(res, present(Binding.SortSlice(closure_body, slot_a, target_pt, by_key, is_list)), none))
+    body.record(id, Fact(res, present(Binding.SortSlice(closure_body, slot_a, target_pt, by_key, is_list, stable)), none))
     res
 }
 
@@ -988,7 +988,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         let part_res = try check_partition_call(context, mut body, id, arguments, element, present(product), reachable)
         return part_res
     }
-    if (spelling == b"sort_by_key" || spelling == b"sort_unstable_by") && arguments.children.end - arguments.children.begin == 1u32,
+    if (spelling == b"sort_by_key" || spelling == b"sort_unstable_by" || spelling == b"sort_unstable_by_key") && arguments.children.end - arguments.children.begin == 1u32,
         let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
         !application.arguments.is_empty(), let present(pointee) = context.types.store.identity_pointee(application.arguments[0usize]),
         let present(alloc_root) = context.libraries.get(b"alloc".to_vec()),
@@ -1000,7 +1000,8 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         } else {
             let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
         }
-        let sort_res = try check_sort_call(context, mut body, id, child(parsed, arguments, 0u32), present(pointee), present(product), spelling == b"sort_by_key", reachable)
+        let sort_res = try check_sort_call(context, mut body, id, child(parsed, arguments, 0u32), present(pointee), present(product),
+            spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key", spelling == b"sort_by_key", reachable)
         return ReceiverCall.Checked(sort_res)
     }
     if (spelling == b"retain" || spelling == b"retain_mut") && arguments.children.end - arguments.children.begin == 1u32,
@@ -1445,7 +1446,8 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             }
         }
         if (spelling == b"sort_unstable_by" || spelling == b"sort_by_key") && arguments.children.end - arguments.children.begin == 1u32 {
-            let res = try check_sort_call(context, mut body, id, child(parsed, arguments, 0u32), none, present(product), spelling == b"sort_by_key", reachable)
+            let is_by_key = spelling == b"sort_by_key"
+            let res = try check_sort_call(context, mut body, id, child(parsed, arguments, 0u32), none, present(product), is_by_key, is_by_key, reachable)
             return ReceiverCall.Checked(res)
         }
         if spelling == b"cmp" && arguments.children.end - arguments.children.begin == 1u32 {
@@ -2203,7 +2205,24 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                 return try check_partition_call(context, mut body, id, arguments, se, none, reachable)
             }
         }
-        if (spelling == b"sort_by" || spelling == b"sort_unstable_by" || spelling == b"sort_by_key") && arguments.children.end - arguments.children.begin == 1u32 {
+        if (spelling == b"sort_by" || spelling == b"sort_unstable_by" || spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key") && arguments.children.end - arguments.children.begin == 1u32 {
+            let is_mut_slice = match actual {
+                ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut) => true,
+                ValueType.Store(tid) => {
+                    let (_, _, is_mut_view) = store_unwrap_view(context, tid)
+                    is_mut_view
+                },
+                _ => false
+            }
+            if !is_mut_slice {
+                let present(place) = placed.as_view() else {
+                    throw CheckError(CheckPhase.Ownership, receiver_node.span, "sort requires a mutable slice")
+                }
+                if !place.target.writable || place.read_only {
+                    throw CheckError(CheckPhase.Ownership, receiver_node.span, "sort requires a mutable slice")
+                }
+                try loan_place(mut body, place, id, operand, receiver_node.span, reachable, LoanMode.Exclusive)
+            }
             let known_elem: Pointee? = if let present((se, _)) = actual.slice() {
                 match se {
                     SliceElement.Byte => present(Pointee.Scalar(Scalar.U8)),
@@ -2220,7 +2239,8 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                 else if let present(e) = store_enum_id(context, elem_tid) { present(Pointee.Enumeration(e)) }
                 else { present(Pointee.Store(elem_tid)) }
             } else { none }
-            return ReceiverCall.Checked(try check_sort_call(context, mut body, id, child(parsed, arguments, 0u32), known_elem, none, spelling == b"sort_by_key", reachable))
+            return ReceiverCall.Checked(try check_sort_call(context, mut body, id, child(parsed, arguments, 0u32), known_elem, none,
+                spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key", spelling == b"sort_by_key", reachable))
         }
     }
     if view_measure {

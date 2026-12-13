@@ -284,15 +284,6 @@ fn report_check_error(read source: path.PathInput, read bytes: [u8], error: Chec
             phase, "a closure cannot capture a 'format' parameter")
     }
     let message = if detail.is_empty() { error.message } else { read detail }
-    if bytes_equal(phase.as_bytes(), b"constant") && bytes_starts_with(message.as_bytes(), b"integer literal is outside the ") {
-        try write_mapped_issue(mut out, display, bytes, line_starts(bytes), origins, error.span.begin as usize,
-            "constant", "constant value is outside its type range")
-        try write_mapped_issue(mut out, display, bytes, line_starts(bytes), origins, error.span.begin as usize,
-            "type", message)
-        try write_diagnostic_help(mut out, message)
-        try out.flush()
-        return 1
-    }
     try write_mapped_issue(mut out, display, bytes, line_starts(bytes), origins, error.span.begin as usize, phase, message)
     try write_diagnostic_help(mut out, message)
     try out.flush()
@@ -380,7 +371,7 @@ fn report_compile_error(read loaded: PackageSources, error: CompileError, read d
         CompileError.Lower(LoweringError.Borrow(span, _)) => try report_module_error(loaded, span.source as usize,
             CheckError(CheckPhase.Ownership, span, "borrow check failed")),
         CompileError.Lower(LoweringError.BorrowGap(span)) => try report_module_error(loaded, span.source as usize,
-            CheckError(CheckPhase.Ownership, span, "borrow checker cannot translate this construct yet")),
+            CheckError(CheckPhase.Feature, span, "borrow checker cannot translate this construct yet")),
         CompileError.Lower(LoweringError.Uninitialized(span)) => {
             let source = span.source
             let begin = span.begin

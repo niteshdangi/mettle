@@ -465,10 +465,12 @@ internal fn associated_constant_target<region r>(read context: Context<region r>
                     return try inherent_constant_lookup(context, InherentOwner.Text, member_spelling, span)
                 }
             }
-            let entry = decls.parameter_owners[context.owner.index]
-            if entry < decls.function_headers.len() {
-                if let present(recv_owner) = decls.function_headers[entry].method_receiver {
-                    return try inherent_constant_lookup(context, recv_owner.owner, member_spelling, span)
+            if !body.required_constant && context.owner.index < decls.parameter_owners.len() {
+                let entry = decls.parameter_owners[context.owner.index]
+                if entry < decls.function_headers.len() {
+                    if let present(recv_owner) = decls.function_headers[entry].method_receiver {
+                        return try inherent_constant_lookup(context, recv_owner.owner, member_spelling, span)
+                    }
                 }
             }
             let src_mod = read context.sources[context.owner.module_index]
@@ -491,8 +493,13 @@ internal fn associated_constant_target<region r>(read context: Context<region r>
                         }
                     }
                 }
-                if let present(ctor_prod) = decls.function_headers[entry].constructor {
-                    return try inherent_constant_lookup(context, InherentOwner.Product(ctor_prod), member_spelling, span)
+            }
+            if !body.required_constant && context.owner.index < decls.parameter_owners.len() {
+                let entry = decls.parameter_owners[context.owner.index]
+                if entry < decls.function_headers.len() {
+                    if let present(ctor_prod) = decls.function_headers[entry].constructor {
+                        return try inherent_constant_lookup(context, InherentOwner.Product(ctor_prod), member_spelling, span)
+                    }
                 }
             }
         }

@@ -471,7 +471,7 @@ pub parent fn append_store_drop(mut out: String, read program: Program, id: mett
             out.push_str("  call void @llvm.va_end.p0(ptr %object)\n  ret void\n}\n\n")
             return
         },
-        mettle_types.store.records.AggregateKind.Uninit | mettle_types.store.records.AggregateKind.ManualDrop | mettle_types.store.records.AggregateKind.Atomic | mettle_types.store.records.AggregateKind.Coroutine => {
+        mettle_types.store.records.AggregateKind.Uninit | mettle_types.store.records.AggregateKind.ManualDrop | mettle_types.store.records.AggregateKind.Atomic => {
             out.push_str("  ret void\n}\n\n")
             return
         },

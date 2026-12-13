@@ -15,6 +15,7 @@ import super.store_support.{ store_enum_id, store_product_id, store_scalar, stor
 internal fn store_erased_shape<region r>(read context: Context<region r>, tid: TypeId): usize? {
     let store = read context.types.store
     let inner = if store.is_view(tid) { store.view(tid).payload } else { tid }
+    if let present(shape) = store.erased_of(mettle_types.DataType.Store(inner)) { return present(shape) }
     if !store.is_erased(inner) { return none }
     let decl = store.erased(inner).declaration
     let shapes = read context.declarations[0usize].erased_interfaces

@@ -1236,35 +1236,38 @@ fn coherence_add_bounds(read sources: List<SourceModule>, read declarations: Lis
     coherence_add_bound_node(sources, declarations, mounts, libraries, owner, item, mut out)
 }
 
+copy enum CoherenceMatch { Proven, Disproven, Recursive, DepthLimit }
+
 fn coherence_var_bounds_ok(read declarations: List<Declarations>, read arena: List<CoherenceTerm>,
     read subst: List<usize?>, read var_bounds: List<List<CoherenceBound>>,
-    read by_contract: Map<(usize, usize), List<CoherenceImpl>>, vid: usize, depth: usize): bool {
-    if var_bounds[vid].is_empty() { return true }
-    let present(raw_tid) = subst[vid] else { return true }
+    read by_contract: Map<(usize, usize), List<CoherenceImpl>>, vid: usize, mut visited: List<(usize, usize, usize)>): CoherenceMatch {
+    if var_bounds[vid].is_empty() { return CoherenceMatch.Proven }
+    let present(raw_tid) = subst[vid] else { return CoherenceMatch.Proven }
     let tid = coherence_deref(arena, subst, raw_tid)
     match read arena[tid] {
-        CoherenceTerm.Var(_) => { return true },
+        CoherenceTerm.Var(_) => { return CoherenceMatch.Proven },
         _ => {}
     }
+    var outcome = CoherenceMatch.Proven
     for bound in var_bounds[vid].as_slice() {
         match bound {
             CoherenceBound.FunctionPointer => {
                 match read arena[tid] {
                     CoherenceTerm.Callable(_, _, _) => {},
-                    _ => { return false }
+                    _ => { return CoherenceMatch.Disproven }
                 }
             },
             CoherenceBound.Copy => {
                 match read arena[tid] {
                     CoherenceTerm.Product(pm, pi, _) => {
-                        if !declarations[pm].products[pi].copyable { return false }
+                        if !declarations[pm].products[pi].copyable { return CoherenceMatch.Disproven }
                     },
                     CoherenceTerm.Enum(em, ei, _) => {
-                        if !declarations[em].enumerations[ei].copyable { return false }
+                        if !declarations[em].enumerations[ei].copyable { return CoherenceMatch.Disproven }
                     },
-                    CoherenceTerm.Slice(_) => { return false },
+                    CoherenceTerm.Slice(_) => { return CoherenceMatch.Disproven },
                     CoherenceTerm.Borrow(is_mut, _) => {
-                        if is_mut != 0u8 { return false }
+                        if is_mut != 0u8 { return CoherenceMatch.Disproven }
                     },
                     _ => {}
                 }
@@ -1272,8 +1275,13 @@ fn coherence_var_bounds_ok(read declarations: List<Declarations>, read arena: Li
             CoherenceBound.Interface(bm, bi) => {
                 match read arena[tid] {
                     CoherenceTerm.Product(_, _, _) | CoherenceTerm.Enum(_, _, _) => {
-                        if !coherence_term_implements(declarations, arena, subst, var_bounds, by_contract, bm, bi, tid, depth) {
-                            return false
+                        match coherence_term_implements(declarations, arena, subst, var_bounds, by_contract, bm, bi, tid, mut visited) {
+                            CoherenceMatch.Proven => {},
+                            CoherenceMatch.Recursive => {
+                                if let CoherenceMatch.Proven = outcome { outcome = CoherenceMatch.Recursive }
+                            },
+                            CoherenceMatch.DepthLimit => { return CoherenceMatch.DepthLimit },
+                            CoherenceMatch.Disproven => { return CoherenceMatch.Disproven }
                         }
                     },
                     _ => {}
@@ -1281,15 +1289,23 @@ fn coherence_var_bounds_ok(read declarations: List<Declarations>, read arena: Li
             }
         }
     }
-    true
+    outcome
 }
 
 fn coherence_term_implements(read declarations: List<Declarations>, read arena: List<CoherenceTerm>,
     read subst: List<usize?>, read var_bounds: List<List<CoherenceBound>>,
     read by_contract: Map<(usize, usize), List<CoherenceImpl>>,
-    bm: usize, bi: usize, target_tid: usize, depth: usize): bool {
-    if depth >= 6usize { return true }
-    let present(bucket) = by_contract.get((bm, bi)) else { return false }
+    bm: usize, bi: usize, target_tid: usize, mut visited: List<(usize, usize, usize)>): CoherenceMatch {
+    for seen in visited.as_slice() {
+        if seen.0 == bm && seen.1 == bi && seen.2 == target_tid { return CoherenceMatch.Recursive }
+    }
+    if visited.len() >= 64usize { return CoherenceMatch.DepthLimit }
+    visited.push((bm, bi, target_tid))
+    let present(bucket) = by_contract.get((bm, bi)) else {
+        let _ = visited.pop()
+        return CoherenceMatch.Disproven
+    }
+    var saw_depth_limit = false
     for imp in bucket.as_slice() {
         if imp.terms.is_empty() { continue }
         var check_subst = with_capacity<usize?>(subst.len())
@@ -1302,26 +1318,49 @@ fn coherence_term_implements(read declarations: List<Declarations>, read arena: 
             }
             check_subst[v] = none
         }
-        if aliased { return true }
+        if aliased {
+            let _ = visited.pop()
+            return CoherenceMatch.Recursive
+        }
         if !coherence_unify(arena, mut check_subst, imp.terms[0], target_tid) { continue }
-        var all_ok = true
+        var imp_status = CoherenceMatch.Proven
         for v in imp.var_begin..imp.var_end {
-            if !coherence_var_bounds_ok(declarations, arena, check_subst, var_bounds, by_contract, v, depth + 1usize) {
-                all_ok = false
-                break
+            match coherence_var_bounds_ok(declarations, arena, check_subst, var_bounds, by_contract, v, mut visited) {
+                CoherenceMatch.Proven => {},
+                CoherenceMatch.Recursive => {
+                    if let CoherenceMatch.Proven = imp_status { imp_status = CoherenceMatch.Recursive }
+                },
+                CoherenceMatch.DepthLimit => {
+                    imp_status = CoherenceMatch.DepthLimit
+                    break
+                },
+                CoherenceMatch.Disproven => {
+                    imp_status = CoherenceMatch.Disproven
+                    break
+                }
             }
         }
-        if all_ok { return true }
+        match imp_status {
+            CoherenceMatch.Proven | CoherenceMatch.Recursive => {
+                let _ = visited.pop()
+                return imp_status
+            },
+            CoherenceMatch.DepthLimit => { saw_depth_limit = true },
+            CoherenceMatch.Disproven => {}
+        }
     }
-    false
+    let _ = visited.pop()
+    if saw_depth_limit { CoherenceMatch.DepthLimit } else { CoherenceMatch.Disproven }
 }
 
 fn coherence_bounds_satisfied(read declarations: List<Declarations>, read arena: List<CoherenceTerm>,
     read subst: List<usize?>, read var_bounds: List<List<CoherenceBound>>,
     read by_contract: Map<(usize, usize), List<CoherenceImpl>>): bool {
+    var visited = List<(usize, usize, usize)>()
     for vid in 0usize..var_bounds.len() {
-        if !coherence_var_bounds_ok(declarations, arena, subst, var_bounds, by_contract, vid, 0usize) {
-            return false
+        match coherence_var_bounds_ok(declarations, arena, subst, var_bounds, by_contract, vid, mut visited) {
+            CoherenceMatch.Proven | CoherenceMatch.Recursive => {},
+            CoherenceMatch.Disproven | CoherenceMatch.DepthLimit => { return false }
         }
     }
     true

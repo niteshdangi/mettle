@@ -79,17 +79,33 @@ extend LineIndex {
     }
 
     pub mut fn replace(range: TextRange?, read replacement: [u8]): Unit {
-        var next = with_capacity<u8>(replacement.len())
         if let present(area) = range {
             let start = self.offset(area.start)
             let finish = self.offset(area.end)
             let (begin, end) = if start < finish { (start, finish) } else { (finish, start) }
+            let old_len = self.bytes.len()
+            var next = with_capacity<u8>(begin + replacement.len() + (old_len - end))
             next.extend_from_slice(read self.bytes.as_slice()[0usize..begin])
             next.extend_from_slice(replacement)
-            next.extend_from_slice(read self.bytes.as_slice()[end..self.bytes.len()])
-        } else {
-            next.extend_from_slice(replacement)
+            next.extend_from_slice(read self.bytes.as_slice()[end..old_len])
+            let start_line = self.line_at(begin)
+            var next_starts = with_capacity<usize>(self.starts.len() + 1usize)
+            for idx in 0usize..(start_line + 1usize) { let s = self.starts[idx]; next_starts.push(s) }
+            for i in 0usize..replacement.len() {
+                if replacement[i] == b'\n' { next_starts.push(begin + i + 1usize) }
+            }
+            var suffix = start_line + 1usize
+            while suffix < self.starts.len() && self.starts[suffix] <= end { suffix += 1usize }
+            while suffix < self.starts.len() {
+                next_starts.push(self.starts[suffix] - end + begin + replacement.len())
+                suffix += 1usize
+            }
+            self.bytes = take next
+            self.starts = take next_starts
+            return
         }
+        var next = with_capacity<u8>(replacement.len())
+        next.extend_from_slice(replacement)
         let updated = line_index(take next)
         self.bytes = updated.bytes
         self.starts = updated.starts

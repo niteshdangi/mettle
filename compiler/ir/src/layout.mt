@@ -58,7 +58,7 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
             }
             if let present(destructor) = root_item.destructor {
                 let present(destructor_fn) = lookup(program, destructor) else { throw InvalidIr(Violation.Ownership, root_item.span) }
-                if root_item.copyable || destructor_fn.c_symbol.is_present() || destructor_fn.track_caller || destructor_fn.result_source.is_present() || destructor_fn.unsafe_call ||
+                if destructor_fn.blocks.is_empty() || root_item.copyable || destructor_fn.c_symbol.is_present() || destructor_fn.track_caller || destructor_fn.result_source.is_present() || destructor_fn.unsafe_call ||
                     destructor_fn.error.is_present() || !destructor_fn.result.is_scalar(Scalar.Unit) || destructor_fn.parameters.len() != 1usize ||
                     !(if let present(id) = program.types.mut_product_place(destructor_fn.parameters[0usize]) { id.is(root) } else { false }) {
                     throw InvalidIr(Violation.Ownership, root_item.span)

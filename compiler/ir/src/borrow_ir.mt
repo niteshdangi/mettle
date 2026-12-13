@@ -5,7 +5,7 @@
 import alloc.vec.List
 import mettle_foundation.Span
 import mettle_types.TypeStore
-import mettle_types.store.records.{ AggregateKind, ParameterMode, TypeId }
+import mettle_types.store.records.{ AggregateKind, NumericLiteral, ParameterMode, TypeId }
 
 pub copy enum ProjectionKind { Field, Dereference, Slice, Opaque }
 
@@ -168,15 +168,21 @@ pub fn projected_type(read types: TypeStore, root: TypeId, read fields: [Project
             if !is_array(types, current) || !is_array(types, projection.ty) { return none }
             let source = read types.product(current)
             let target = read types.product(projection.ty)
-            if source.components[0usize].index != target.components[0usize].index ||
+            if source.components.is_empty() || target.components.is_empty() ||
+                source.components[0usize].index != target.components[0usize].index ||
                 target.fields.len() != projection.count as usize || projection.index as usize > source.fields.len() ||
                 projection.count as usize > source.fields.len() - projection.index as usize { return none }
             current = projection.ty
         } else if projection.is_dereference() {
-            if !types.is_view(current) && !types.is_pointer(current) { return none }
-            current = types.view(current).payload
+            if types.is_view(current) { current = types.view(current).payload }
+            else if types.is_pointer(current) { current = types.pointer(current).payload }
+            else { return none }
         } else if !projection.ty.is_unknown() && (types.is_slice(current) || is_array(types, current)) {
-            let element = if types.is_slice(current) { types.slice(current).element } else { types.product(current).components[0usize] }
+            let element = if types.is_slice(current) { types.slice(current).element } else {
+                let prod = read types.product(current)
+                if prod.components.is_empty() { return none }
+                prod.components[0usize]
+            }
             if projection.ty.index != element.index { return none }
             current = element
         } else {
@@ -258,6 +264,12 @@ pub type BorrowInstruction {
     pub opaque_type: TypeId
     // A `Constant` that is the integer zero.
     pub zero_constant: bool
+    // A const-generic parameter referenced by a `Constant`, evaluated during specialization.
+    pub constant_parameter: TypeId
+    // Concrete indirect-call / coercion target type substituted during specialization.
+    pub indirect_type: TypeId
+    // Evaluated full-precision integer/floating constant payload.
+    pub numeric: NumericLiteral?
 }
 
 pub copy enum BorrowExit { None, Jump, Branch, Return, Unreachable, Suspend }
@@ -305,6 +317,7 @@ pub type BorrowLocal {
 pub copy type WithinFlow { pub source: usize; pub target: usize }
 
 pub type BorrowFunction {
+    pub name: List<u8>
     pub result: TypeId
     pub parameters: usize
     pub locals: List<BorrowLocal>
@@ -327,6 +340,11 @@ pub type BorrowFunction {
     // Access parameters whose views a called value cannot retain.
     pub call_local_parameters: List<usize>
     pub external: bool
+    // Generic type/const parameters of a template function; empty for concrete functions.
+    pub generic_parameters: List<TypeId>
+    // Generic parameter positions that become view result sources when substituted with views.
+    pub generic_result_sources: List<usize>
+    pub exported_definition: bool
 }
 
 pub copy enum ConstantKind { Address, Aggregate, Repeat, Other }
@@ -354,4 +372,5 @@ pub type BorrowProgram {
     pub functions: List<BorrowFunction>
     pub statics: List<BorrowStatic>
     pub destructors: List<Destructor>
+    pub entry: usize?
 }

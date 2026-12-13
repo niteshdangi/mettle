@@ -212,7 +212,7 @@ fn classify_test(read entry: TestEntry, take poll: TestPoll, take output: List<u
             if signal.is_none(), let present(c) = code, c == harness.USAGE_STATUS {
                 return TestResult(TestVerdict.Infrastructure, from_text("the harness did not know the selected test"), take output, new(), duration, true)
             }
-            let panicked = signal.is_none() && (code == present(101) || (entry.should_panic && entry.panic_message.is_empty() && (code == present(1) || code == present(2))))
+            let panicked = signal.is_none() && code == present(101)
             if entry.should_panic {
                 if let present(sig) = signal, sig != 6 {
                     let desc = harness.signal_description(sig)
@@ -484,7 +484,7 @@ fn doctest_harness_name(read loaded: PackageSources, source_index: usize, local_
 }
 
 fn apply_doctest_overlays(mut loaded: PackageSources, read by_file: List<(usize, List<Doctest>, List<usize>)>,
-    debug_assertions: bool): bool {
+    debug_assertions: bool): (read Text from static, bool)? {
     for (source_index, file_tests, picks) in by_file.as_slice() {
         if picks.is_empty() { continue }
         let original = if !loaded.paths[source_index].expansion.bytes.is_empty() {
@@ -494,21 +494,26 @@ fn apply_doctest_overlays(mut loaded: PackageSources, read by_file: List<(usize,
         }
         let overlaid = doctest_overlay(original, file_tests, picks.as_slice())
         let parsed = parse(overlaid.as_slice(), source_index as u32)
-        if parsed.diagnostics.error_count != 0usize { return false }
+        if parsed.diagnostics.error_count != 0usize {
+            let phase_text = if !parsed.diagnostics.issues.is_empty() {
+                phase_name(parsed.diagnostics.issues[0usize].phase)
+            } else { "parse" }
+            return present((phase_text, false))
+        }
         let items = match take capture active_items(overlaid.as_slice(), parsed, loaded.root_features, debug_assertions) {
             success(items) => take items,
-            failure(_) => { return false }
+            failure(error) => { return present((check_phase_name(error.phase), check_phase_is_checking(error.phase))) }
         }
         let current_source = mut loaded.sources[source_index]
         current_source.items = take items
         current_source.content = present(SourceFile(take overlaid, take parsed, List<(u32, usize)>()))
         loaded.paths[source_index].expansion.bytes.clear()
         loaded.paths[source_index].expansion.origins.clear()
-        if let failure(_) = capture refresh_inline_items(mut loaded.sources, source_index, loaded.root_features, debug_assertions) {
-            return false
+        if let failure(error) = capture refresh_inline_items(mut loaded.sources, source_index, loaded.root_features, debug_assertions) {
+            return present((check_phase_name(error.phase), check_phase_is_checking(error.phase)))
         }
     }
-    true
+    none
 }
 
 fn check_phase_is_checking(phase: CheckPhase): bool {
@@ -518,13 +523,7 @@ fn check_phase_is_checking(phase: CheckPhase): bool {
     }
 }
 
-fn judge_compile_fail(read expected_phase: [u8], error: CompileError): TestResult {
-    let (phase_name_text, is_checking, is_infra) = match error {
-        CompileError.Check(err) => (check_phase_name(err.phase), check_phase_is_checking(err.phase), false),
-        CompileError.Lower(LoweringError.Unsupported(_)) => ("feature", false, false),
-        CompileError.Lower(LoweringError.Uninitialized(_)) => ("ownership", true, false),
-        CompileError.Lower(_) => ("internal", false, true)
-    }
+fn judge_phase(read expected_phase: [u8], read phase_name_text: Text, is_checking: bool, is_infra: bool): TestResult {
     let matched = if expected_phase.is_empty() { is_checking } else { phase_name_text.as_bytes() == expected_phase }
     if !is_infra && matched {
         return TestResult(TestVerdict.Passed, new(), List<u8>(), from_text("failed to compile as declared"), 0u128, true)
@@ -537,6 +536,18 @@ fn judge_compile_fail(read expected_phase: [u8], error: CompileError): TestResul
         format(f"the example does not fail in the expected phase ({w})")
     }
     TestResult(TestVerdict.Failed, take reason, List<u8>(), new(), 0u128, true)
+}
+
+fn judge_compile_fail(read expected_phase: [u8], error: CompileError): TestResult {
+    let (phase_name_text, is_checking, is_infra) = match error {
+        CompileError.Check(err) => (check_phase_name(err.phase), check_phase_is_checking(err.phase), false),
+        CompileError.Lower(LoweringError.Unsupported(_)) => ("feature", false, false),
+        CompileError.Lower(LoweringError.Uninitialized(_)) => ("ownership", true, false),
+        CompileError.Lower(LoweringError.Borrow(_, _)) => ("ownership", true, false),
+        CompileError.Lower(LoweringError.BorrowGap(_)) => ("feature", false, false),
+        CompileError.Lower(_) => ("internal", false, true)
+    }
+    judge_phase(expected_phase, phase_name_text, is_checking, is_infra)
 }
 
 fn run_doctests(read source: path.Path, read entry_name: Text, read pkg_options: ResolveOptions,
@@ -633,9 +644,9 @@ fn run_doctests(read source: path.Path, read entry_name: Text, read pkg_options:
                     by_file.push((src_idx, take copy_list, alloc.vec.from_array([item.local_index])))
                 }
             }
-            if !apply_doctest_overlays(mut loaded, by_file, debug_assertions) {
-                let res = TestResult(TestVerdict.Failed, from_text("the example does not fail in the expected phase (not lex, parse or feature)"),
-                    List<u8>(), new(), started.elapsed().as_nanos(), true)
+            if let present((phase_text, is_checking)) = apply_doctest_overlays(mut loaded, by_file, debug_assertions) {
+                var res = judge_phase(item.test.phase.as_slice(), phase_text, is_checking, false)
+                res.duration = started.elapsed().as_nanos()
                 let _ = core.mem.replace(mut results[idx], present(take res))
                 continue
             }
@@ -682,7 +693,7 @@ fn run_doctests(read source: path.Path, read entry_name: Text, read pkg_options:
                     }
                     by_file.push((src_idx, take copy_list, take picks))
                 }
-                if apply_doctest_overlays(mut loaded, by_file, debug_assertions) {
+                if apply_doctest_overlays(mut loaded, by_file, debug_assertions).is_none() {
                     match take try prepare_test_harness(mut loaded, debug_assertions, true) {
                         present(found) => {
                             if let success(0) = capture build_llvm(loaded, combined_program.as_path(), checks, opt, BuildArtifact.Executable, clang) {
@@ -733,7 +744,7 @@ fn run_doctests(read source: path.Path, read entry_name: Text, read pkg_options:
                                 by_file.push((src_idx, take copy_list, alloc.vec.from_array([item.local_index])))
                             }
                         }
-                        if apply_doctest_overlays(mut loaded, by_file, debug_assertions) {
+                        if apply_doctest_overlays(mut loaded, by_file, debug_assertions).is_none() {
                             match take try prepare_test_harness(mut loaded, debug_assertions, true) {
                                 present(found) => {
                                     if let success(0) = capture build_llvm(loaded, single_program.as_path(), checks, opt, BuildArtifact.Executable, clang) {

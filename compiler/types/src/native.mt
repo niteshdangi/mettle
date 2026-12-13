@@ -3,9 +3,9 @@
 // thin pointers are `ptr<read T>`/`ptr<mut T>` store pointers, as in the seed's TypeStore.
 import alloc.hash_map.Map
 import alloc.vec.List
-import super.{ CopyPayload, DataType, EffectPayload, EnumId, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, ThinPointer, TypeIdentity }
+import super.{ CallableSignature, CopyPayload, DataType, EffectPayload, EnumId, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, ThinPointer, TypeIdentity }
 pub import super.{ id_scalar, scalar_id }
-import super.store.records.{ AggregateKind, BUILTIN_TYPE_COUNT, CallableType, ParameterMode, TypeField, TypeId }
+import super.store.records.{ AggregateKind, BUILTIN_TYPE_COUNT, CallableParameter, CallableType, ParameterMode, TypeField, TypeId }
 import super.store.regions.{ RegionId, RegionScope }
 import super.store.store.{ Entry, EntryKind, TypeStore, entry_ordinal }
 
@@ -68,9 +68,18 @@ pub type NativeNominals {
     pub field_erased_mut_write_of: Map<u32, (ProductId, usize)>
     pub field_erased_pointers: Map<(u8, usize), TypeId>
     pub field_erased_pointer_of: Map<u32, (PointerAccess, usize)>
+    pub generic_params: Map<usize, TypeId>
+    pub generic_param_of: Map<u32, usize>
+    pub read_generic_params: Map<usize, TypeId>
+    pub mut_generic_params: Map<usize, TypeId>
+    pub optional_generic_params: Map<usize, TypeId>
+    pub pointer_generic_params: Map<(u8, usize), TypeId>
+    pub read_slice_generic_params: Map<(usize, usize), TypeId>
+    pub generic_params_interned: bool
     pub pending_products: List<ProductId>
     pub pending_enumerations: List<EnumId>
     pub views_synced: usize
+    pub erasures_synced: usize
 }
 
 extend NativeNominals {
@@ -92,7 +101,10 @@ extend NativeNominals {
             Map<(usize, usize, usize, u8), TypeId>(), Map<u32, (ProductId, usize, PointerAccess)>(),
             Map<(usize, usize, usize), TypeId>(), Map<u32, (ProductId, usize)>(),
             Map<(u8, usize), TypeId>(), Map<u32, (PointerAccess, usize)>(),
-            List<ProductId>(), List<EnumId>(), 0usize)
+            Map<usize, TypeId>(), Map<u32, usize>(),
+            Map<usize, TypeId>(), Map<usize, TypeId>(), Map<usize, TypeId>(),
+            Map<(u8, usize), TypeId>(), Map<(usize, usize), TypeId>(), false,
+            List<ProductId>(), List<EnumId>(), 0usize, 0usize)
     }
 }
 
@@ -290,6 +302,26 @@ extend TypeStore {
         result
     }
 
+    pub mut fn define_native_callable(id: usize, read sig: CallableSignature): TypeId {
+        let tid = self.register_native_callable(id)
+        var params = List<CallableParameter>()
+        for p in sig.parameters.as_slice() {
+            let mode = if self.is_view(p.id()) { self.view(p.id()).mode } else { ParameterMode.Take }
+            params.push(CallableParameter(p.id(), mode, List<u8>()))
+        }
+        let res_tid = if let present(o) = sig.outcome { self.outcome_data(o).id() } else { DataType.from_scalar(sig.result).id() }
+        let err_tid = if let present(err) = sig.error { self.copy_value_type(err).id() } else { TypeId.unknown() }
+        var desc = CallableType.new()
+        desc.parameters = take params
+        desc.result = res_tid
+        desc.abi_result = res_tid
+        desc.error = err_tid
+        desc.unsafe_call = sig.unsafe_call
+        let entry_idx = self.entries[tid.index as usize].index
+        self.callables[entry_idx] = take desc
+        tid
+    }
+
     pub mut fn register_native_erased(shape: usize): TypeId {
         if let present(found) = self.native.erasures.get(shape) { return *found }
         let ptr_u8 = self.pointer_type(TypeId.u8(), ParameterMode.Read)
@@ -311,6 +343,8 @@ extend TypeStore {
         if self.native.read_atomic_of.contains_key(ty.index) || self.native.optional_cell_of.contains_key(ty.index) ||
             self.native.mut_bytes_of.contains_key(ty.index) || self.native.tracked_slice_of.contains_key(ty.index) { return none }
         let present((payload, mode)) = self.view_parts(ty) else { return none }
+        if self.generic_param_slot(payload).is_present() ||
+            (self.is_slice(payload) && self.generic_param_slot(self.slice(payload).element).is_present()) { return none }
         let present(access) = mode_access(mode) else { return none }
         present((self.pointee_form(payload), access))
     }
@@ -330,7 +364,7 @@ extend TypeStore {
     pub fn thin_pointer_parts(ty: TypeId): ThinPointer? {
         if !self.is_pointer(ty) { return none }
         let view = self.view(ty)
-        if self.is_slice(view.payload) || self.is_erased(view.payload) { return none }
+        if self.is_slice(view.payload) || self.is_erased(view.payload) || self.generic_param_slot(view.payload).is_present() { return none }
         let present(access) = mode_access(view.mode) else { return none }
         present(ThinPointer(access, self.pointee_form(view.payload)))
     }
@@ -420,14 +454,20 @@ extend TypeStore {
             }
             let _ = self.field_byte_tail()
             let _ = self.field_mutable_region_bytes()
+            self.intern_generic_params()
         }
-        for e_idx in 0usize..self.native.erasures.len() {
+        for e_idx in self.native.erasures_synced..self.native.erasures.len() {
             let _ = self.field_erased_pointer(PointerAccess.Read, e_idx)
             let _ = self.field_erased_pointer(PointerAccess.Mut, e_idx)
         }
+        self.native.erasures_synced = self.native.erasures.len()
         let stored = self.entries.len()
         for index in self.native.views_synced..stored {
             let ty = self.type_at(index)
+            if self.is_symbolic_generic_type(ty) ||
+                (self.is_slice(ty) && self.generic_param_slot(self.slice(ty).element).is_present()) {
+                continue
+            }
             if self.native_product(ty).is_present() || self.native_enumeration(ty).is_present() || self.is_array(ty) ||
                 self.is_optional(ty) || self.is_product(ty) || self.is_pointer(ty) || self.is_slice(ty) || self.is_erased(ty) {
                 { let copied0 = ty; payloads.push(copied0) }
@@ -866,6 +906,7 @@ extend TypeStore {
     pub fn optional_payload_of(value: DataType): CopyPayload? {
         let DataType.Store(ty) = value else { return none }
         let present(inner) = self.optional_payload(ty) else { return none }
+        if self.generic_param_slot(inner).is_present() { return none }
         present(self.copy_payload_from_type(inner))
     }
 
@@ -1321,7 +1362,7 @@ extend TypeStore {
     }
 
     pub fn is_c_vararg(value: DataType): bool {
-        if self.is_thin_pointer(value) { return true }
+        if self.is_pointer(value.id()) || self.is_thin_pointer(value) { return true }
         value.is_c_vararg()
     }
 
@@ -1535,5 +1576,152 @@ extend TypeStore {
             SliceElement.Text => Pointee.Store(self.native.text_anon)
         }
         present((pt, backing))
+    }
+
+    pub mut fn intern_generic_params() {
+        if self.native.generic_params_interned { return }
+        self.native.generic_params_interned = true
+        for slot in 0usize..16usize {
+            let _ = self.generic_param(slot)
+            let _ = self.read_generic_param(slot)
+            let _ = self.mut_generic_param(slot)
+            let _ = self.optional_generic_param(slot)
+            let _ = self.pointer_generic_param(PointerAccess.Read, slot)
+            let _ = self.pointer_generic_param(PointerAccess.Mut, slot)
+            for r in 0usize..8usize {
+                let _ = self.read_slice_generic_param(slot, r)
+            }
+        }
+    }
+
+    pub mut fn generic_param(slot: usize): TypeId {
+        if let present(found) = self.native.generic_params.get(slot) { return *found }
+        var pname = List<u8>()
+        pname.push(b'T')
+        pname.push(b'0' + (slot % 10usize) as u8)
+        let id = self.declare_parameter(take pname, false, true)
+        let key = id.index
+        { let k = slot; let v = id; let _ = self.native.generic_params.insert(k, v) }
+        { let k = key; let v = slot; let _ = self.native.generic_param_of.insert(k, v) }
+        id
+    }
+
+    pub fn find_generic_param(slot: usize): TypeId? {
+        if let present(found) = self.native.generic_params.get(slot) { present(*found) } else { none }
+    }
+
+    pub fn generic_param_slot(ty: TypeId): usize? {
+        if let present(found) = self.native.generic_param_of.get(ty.index) { present(*found) } else { none }
+    }
+
+    pub mut fn read_generic_param(slot: usize): TypeId {
+        if let present(found) = self.native.read_generic_params.get(slot) { return *found }
+        let tp = self.generic_param(slot)
+        let id = self.view_type(tp, ParameterMode.Read)
+        { let k = slot; let v = id; let _ = self.native.read_generic_params.insert(k, v) }
+        id
+    }
+
+    pub fn find_read_generic_param(slot: usize): TypeId? {
+        if let present(found) = self.native.read_generic_params.get(slot) { present(*found) } else { none }
+    }
+
+    pub fn read_generic_param_slot(ty: TypeId): usize? {
+        if self.is_view(ty), let ParameterMode.Read = self.view(ty).mode {
+            self.generic_param_slot(self.view(ty).payload)
+        } else { none }
+    }
+
+    pub mut fn mut_generic_param(slot: usize): TypeId {
+        if let present(found) = self.native.mut_generic_params.get(slot) { return *found }
+        let tp = self.generic_param(slot)
+        let id = self.view_type(tp, ParameterMode.Mut)
+        { let k = slot; let v = id; let _ = self.native.mut_generic_params.insert(k, v) }
+        id
+    }
+
+    pub fn find_mut_generic_param(slot: usize): TypeId? {
+        if let present(found) = self.native.mut_generic_params.get(slot) { present(*found) } else { none }
+    }
+
+    pub fn mut_generic_param_slot(ty: TypeId): usize? {
+        if self.is_view(ty), let ParameterMode.Mut = self.view(ty).mode {
+            self.generic_param_slot(self.view(ty).payload)
+        } else { none }
+    }
+
+    pub mut fn optional_generic_param(slot: usize): TypeId {
+        if let present(found) = self.native.optional_generic_params.get(slot) { return *found }
+        let tp = self.generic_param(slot)
+        var comps = List<TypeId>()
+        { let copied0 = tp; comps.push(copied0) }
+        let id = self.structural(AggregateKind.Optional, take comps)
+        { let k = slot; let v = id; let _ = self.native.optional_generic_params.insert(k, v) }
+        id
+    }
+
+    pub fn find_optional_generic_param(slot: usize): TypeId? {
+        if let present(found) = self.native.optional_generic_params.get(slot) { present(*found) } else { none }
+    }
+
+    pub fn optional_generic_param_slot(ty: TypeId): usize? {
+        if self.is_optional(ty) && self.product(ty).components.len() == 1usize {
+            self.generic_param_slot(self.product(ty).components[0usize])
+        } else { none }
+    }
+
+    pub mut fn pointer_generic_param(access: PointerAccess, slot: usize): TypeId {
+        let tag = if let PointerAccess.Mut = access { 1u8 } else { 0u8 }
+        if let present(found) = self.native.pointer_generic_params.get((tag, slot)) { return *found }
+        let tp = self.generic_param(slot)
+        let id = self.pointer_type(tp, access_mode(access))
+        { let k = (tag, slot); let v = id; let _ = self.native.pointer_generic_params.insert(k, v) }
+        id
+    }
+
+    pub fn find_pointer_generic_param(access: PointerAccess, slot: usize): TypeId? {
+        let tag = if let PointerAccess.Mut = access { 1u8 } else { 0u8 }
+        if let present(found) = self.native.pointer_generic_params.get((tag, slot)) { present(*found) } else { none }
+    }
+
+    pub fn pointer_generic_param_of(ty: TypeId): (PointerAccess, usize)? {
+        if self.is_pointer(ty), let present(acc) = mode_access(self.pointer(ty).mode),
+            let present(slot) = self.generic_param_slot(self.pointer(ty).payload) {
+            present((acc, slot))
+        } else { none }
+    }
+
+    pub mut fn read_slice_generic_param(slot: usize, region_slot: usize): TypeId {
+        if let present(found) = self.native.read_slice_generic_params.get((slot, region_slot)) { return *found }
+        let tp = self.generic_param(slot)
+        let sl = self.slice_type(tp)
+        let reg = self.backing_region(SliceBacking.Parameter(region_slot))
+        let id = self.view_type(sl, ParameterMode.Read, reg)
+        { let k = (slot, region_slot); let v = id; let _ = self.native.read_slice_generic_params.insert(k, v) }
+        id
+    }
+
+    pub fn find_read_slice_generic_param(slot: usize, region_slot: usize): TypeId? {
+        if let present(found) = self.native.read_slice_generic_params.get((slot, region_slot)) { present(*found) } else { none }
+    }
+
+    pub fn read_slice_generic_param_of(ty: TypeId): (usize, usize)? {
+        if self.is_view(ty), let ParameterMode.Read = self.view(ty).mode {
+            let sl = self.view(ty).payload
+            if self.is_slice(sl), let present(slot) = self.generic_param_slot(self.slice(sl).element),
+                let present(rslot) = self.native.region_params.get(self.view(ty).lifetime.index) {
+                return present((slot, *rslot))
+            }
+        }
+        none
+    }
+
+    pub fn is_symbolic_generic_type(ty: TypeId): bool {
+        self.generic_param_slot(ty).is_present() ||
+        self.read_generic_param_slot(ty).is_present() ||
+        self.mut_generic_param_slot(ty).is_present() ||
+        self.optional_generic_param_slot(ty).is_present() ||
+        self.pointer_generic_param_of(ty).is_present() ||
+        self.read_slice_generic_param_of(ty).is_present()
     }
 }

@@ -31,6 +31,7 @@ import super.super.checking.store_support.{ copy_payload_to_store_id, generic_ar
 
 internal fn concrete_generic_type(read store: mettle_types.TypeStore, value: GenericType): DataType? {
     if let GenericType.Store(id) = value {
+        if store.is_symbolic_generic_type(id) { return none }
         if store.is_text_data(DataType.Store(id)) {
             return store.find_text_data(SliceBacking.Anonymous)
         }
@@ -41,6 +42,7 @@ internal fn concrete_generic_type(read store: mettle_types.TypeStore, value: Gen
 
 fn concrete_generic_type_mut(mut store: mettle_types.TypeStore, value: GenericType): DataType? {
     if let GenericType.Store(id) = value {
+        if store.is_symbolic_generic_type(id) { return none }
         if store.is_text_data(DataType.Store(id)) {
             return present(store.text_data(SliceBacking.Anonymous))
         }
@@ -91,28 +93,35 @@ internal fn substitute(read store: mettle_types.TypeStore, value: GenericType, r
             else { store.find_array_data(array) }
         },
         GenericType.DirectCallback(_, _) => present(DataType.from_scalar(Scalar.Unit)),
-        GenericType.Parameter(index) => generic_value_argument(store, arguments[index]),
-        GenericType.ReadParameter(index) => readonly_generic_type(store, arguments[index], layouts),
-        GenericType.ReadSliceParameter(index, _) => {
-            if let GenericArgument.Store(id) = arguments[index], let present(pt) = store.identity_pointee(TypeIdentity.Store(id)) {
-                if let Pointee.Store(inner_id) = pt {
-                    store.find_backing_view(SliceBacking.Anonymous, SliceElement.Store(inner_id))
-                } else if let present(se) = SliceElement.from_pointee(pt) {
-                    store.find_backing_view(SliceBacking.Anonymous, se)
+        GenericType.Store(tid) => {
+            if let present(index) = store.generic_param_slot(tid) {
+                generic_value_argument(store, arguments[index])
+            } else if let present(index) = store.read_generic_param_slot(tid) {
+                readonly_generic_type(store, arguments[index], layouts)
+            } else if let present((index, _)) = store.read_slice_generic_param_of(tid) {
+                if let GenericArgument.Store(id) = arguments[index], let present(pt) = store.identity_pointee(TypeIdentity.Store(id)) {
+                    if let Pointee.Store(inner_id) = pt {
+                        store.find_backing_view(SliceBacking.Anonymous, SliceElement.Store(inner_id))
+                    } else if let present(se) = SliceElement.from_pointee(pt) {
+                        store.find_backing_view(SliceBacking.Anonymous, se)
+                    } else { none }
                 } else { none }
-            } else { none }
+            } else if let present(index) = store.mut_generic_param_slot(tid) {
+                mutable_generic_type(store, arguments[index], layouts)
+            } else if let present((access, index)) = store.pointer_generic_param_of(tid) {
+                substitute_pointer(store, access, arguments[index], layouts)
+            } else if let present(index) = store.optional_generic_param_slot(tid) {
+                let present(v) = generic_value_argument(store, arguments[index]) else { return none }
+                let present(payload) = store.copy_payload(v) else { return none }
+                store.find_optional_data(payload)
+            } else {
+                concrete_generic_type(store, value)
+            }
         },
-        GenericType.MutParameter(index) => mutable_generic_type(store, arguments[index], layouts),
-        GenericType.PointerParameter(access, index) => substitute_pointer(store, access, arguments[index], layouts),
         GenericType.Outcome(index, error) => {
             let present(value) = generic_value_argument(store, arguments[index]) else { return none }
             let present(ok) = store.effect_payload(value) else { return none }
             store.find_outcome_data(OutcomeType(ok, error))
-        },
-        GenericType.OptionalParameter(index) => {
-            let present(value) = generic_value_argument(store, arguments[index]) else { return none }
-            let present(payload) = store.copy_payload(value) else { return none }
-            store.find_optional_data(payload)
         },
         _ => concrete_generic_type(store, value)
     }
@@ -131,18 +140,33 @@ internal fn substitute_value(read store: mettle_types.TypeStore, value: GenericT
             else { present(ValueType.Array(array)) }
         },
         GenericType.Store(id) => {
-            let dt = DataType.Store(id)
-            if store.is_text_data(dt) { present(ValueType.Text(SliceBacking.Static)) }
-            else { present(ValueType.from_data(store, dt)) }
-        },
-        GenericType.ReadSliceParameter(index, _) => {
-            if let GenericArgument.Store(id) = arguments[index], let present(pt) = store.identity_pointee(TypeIdentity.Store(id)) {
-                if let Pointee.Store(inner_id) = pt {
-                    present(ValueType.TrackedSlice(SliceElement.Store(inner_id), SliceBacking.Anonymous))
-                } else if let present(se) = SliceElement.from_pointee(pt) {
-                    present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
+            if let present((index, _)) = store.read_slice_generic_param_of(id) {
+                if let GenericArgument.Store(arg_id) = arguments[index], let present(pt) = store.identity_pointee(TypeIdentity.Store(arg_id)) {
+                    if let Pointee.Store(inner_id) = pt {
+                        present(ValueType.TrackedSlice(SliceElement.Store(inner_id), SliceBacking.Anonymous))
+                    } else if let present(se) = SliceElement.from_pointee(pt) {
+                        present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
+                    } else { none }
                 } else { none }
-            } else { none }
+            } else if let present(index) = store.optional_generic_param_slot(id) {
+                let present(v) = generic_value_argument(store, arguments[index]) else { return none }
+                let present(payload) = store.copy_payload(v) else { return none }
+                present(ValueType.Optional(payload))
+            } else if let present(index) = store.generic_param_slot(id) {
+                if let present(dt) = generic_value_argument(store, arguments[index]) {
+                    present(ValueType.from_data(store, dt))
+                } else if let present(cp) = generic_arg_optional_payload(store, arguments[index]) {
+                    present(ValueType.Optional(cp))
+                } else { none }
+            } else if store.is_symbolic_generic_type(id) {
+                if let present(dt) = substitute(store, value, arguments, layouts) {
+                    present(ValueType.from_data(store, dt))
+                } else { none }
+            } else {
+                let dt = DataType.Store(id)
+                if store.is_text_data(dt) { present(ValueType.Text(SliceBacking.Static)) }
+                else { present(ValueType.from_data(store, dt)) }
+            }
         },
         GenericType.Outcome(index, error) => {
             let ok = if let present(v) = generic_value_argument(store, arguments[index]) {
@@ -152,18 +176,6 @@ internal fn substitute_value(read store: mettle_types.TypeStore, value: GenericT
                 EffectPayload.Optional(cp)
             } else { return none }
             present(ValueType.Outcome(OutcomeType(ok, error)))
-        },
-        GenericType.OptionalParameter(index) => {
-            let present(v) = generic_value_argument(store, arguments[index]) else { return none }
-            let present(payload) = store.copy_payload(v) else { return none }
-            present(ValueType.Optional(payload))
-        },
-        GenericType.Parameter(index) => {
-            if let present(dt) = generic_value_argument(store, arguments[index]) {
-                present(ValueType.from_data(store, dt))
-            } else if let present(cp) = generic_arg_optional_payload(store, arguments[index]) {
-                present(ValueType.Optional(cp))
-            } else { none }
         },
         _ => {
             if let present(dt) = substitute(store, value, arguments, layouts) {
@@ -184,26 +196,31 @@ fn substitute_mut(mut store: mettle_types.TypeStore, value: GenericType, read ar
             present(if mode == 1u8 { store.place(Pointee.Array(array), PointerAccess.Read) }
                 else if mode == 2u8 { store.place(Pointee.Array(array), PointerAccess.Mut) } else { store.array_data(array) })
         },
-        GenericType.Parameter(index) => generic_value_argument_mut(mut store, arguments[index]),
-        GenericType.ReadParameter(index) => readonly_generic_type_mut(mut store, arguments[index], layouts),
-        GenericType.ReadSliceParameter(index, _) => {
-            if let GenericArgument.Store(id) = arguments[index], let present(pt) = store.identity_pointee(TypeIdentity.Store(id)) {
-                if let Pointee.Store(inner_id) = pt {
-                    present(store.backing_view(SliceBacking.Anonymous, SliceElement.Store(inner_id)))
-                } else if let present(se) = SliceElement.from_pointee(pt) {
-                    present(store.backing_view(SliceBacking.Anonymous, se))
+        GenericType.Store(tid) => {
+            if let present(index) = store.generic_param_slot(tid) {
+                generic_value_argument_mut(mut store, arguments[index])
+            } else if let present(index) = store.read_generic_param_slot(tid) {
+                readonly_generic_type_mut(mut store, arguments[index], layouts)
+            } else if let present((index, _)) = store.read_slice_generic_param_of(tid) {
+                if let GenericArgument.Store(id) = arguments[index], let present(pt) = store.identity_pointee(TypeIdentity.Store(id)) {
+                    if let Pointee.Store(inner_id) = pt {
+                        present(store.backing_view(SliceBacking.Anonymous, SliceElement.Store(inner_id)))
+                    } else if let present(se) = SliceElement.from_pointee(pt) {
+                        present(store.backing_view(SliceBacking.Anonymous, se))
+                    } else { none }
                 } else { none }
-            } else { none }
+            } else if let present(index) = store.optional_generic_param_slot(tid) {
+                let present(v) = generic_value_argument_mut(mut store, arguments[index]) else { return none }
+                let present(payload) = store.copy_payload(v) else { return none }
+                present(store.optional_data(payload))
+            } else {
+                substitute(store, value, arguments, layouts)
+            }
         },
         GenericType.Outcome(index, error) => {
             let present(value) = generic_value_argument_mut(mut store, arguments[index]) else { return none }
             let present(ok) = store.effect_payload(value) else { return none }
             present(store.outcome_data(OutcomeType(ok, error)))
-        },
-        GenericType.OptionalParameter(index) => {
-            let present(value) = generic_value_argument_mut(mut store, arguments[index]) else { return none }
-            let present(payload) = store.copy_payload(value) else { return none }
-            present(store.optional_data(payload))
         },
         _ => substitute(store, value, arguments, layouts)
     }
@@ -217,7 +234,7 @@ internal fn generic_tuple_component<region r>(read context: Context<region r>, o
             throw CheckError(CheckPhase.Type, component.span, "tuple component requires a sized type")
         }
         if generic.bounds[slot].callback.is_present() { throw unsupported(component.span) }
-        return GenericType.Parameter(slot)
+        return GenericType.Store(context.types.store.find_generic_param(slot).or_panic())
     }
     if component.kind.is(NodeKind.TypeOutcome) {
         let parsed = read source.syntax
@@ -898,7 +915,8 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
         let parameter = generic.parameters[index]
         let span = node(parsed, argument).span
         let static_slot = match parameter {
-            GenericType.Parameter(slot) | GenericType.DirectCallback(slot, _) => present(slot),
+            GenericType.Store(tid) => context.types.store.generic_param_slot(tid),
+            GenericType.DirectCallback(slot, _) => present(slot),
             _ => none
         }
         if let present(slot) = static_slot, generic.bounds[slot].static_bound.is_present() {
@@ -993,8 +1011,8 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             } else if let present((SliceElement.Byte, sb)) = context.types.store.tracked_slice_of(result), let SliceBacking.Anonymous | SliceBacking.Static = sb {
                 GenericArgument.Store(context.types.store.find_identity_slice(Pointee.Scalar(Scalar.U8)).or_panic().id())
             } else if let present(cp) = context.types.store.optional_payload_of(result) {
-                if let present(opt_id) = context.types.store.find_identity_optional(cp) { GenericArgument.Store(opt_id.id()) }
-                else { GenericArgument.Store(mettle_types.store.records.TypeId.unit()) }
+                let present(opt_id) = context.types.store.find_identity_optional(cp) else { throw unsupported(span) }
+                GenericArgument.Store(opt_id.id())
             } else {
                 GenericArgument.Store(res_tid)
             }
@@ -1023,7 +1041,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             body.record(argument, Fact(present(ValueType.Concrete(Scalar.Unit)), present(Binding.DirectCallbackArgument), none))
             continue
         }
-        if let GenericType.ReadSliceParameter(slot, region_slot) = parameter {
+        if let GenericType.Store(p_tid) = parameter, let present((slot, region_slot)) = context.types.store.read_slice_generic_param_of(p_tid) {
             let expected_dt = if let present(actual_arg) = inferred[slot],
                 let present(pt) = generic_arg_pointee(context.types.store, actual_arg),
                 let present(se) = SliceElement.from_pointee(pt) {
@@ -1064,8 +1082,9 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             continue
         }
         if let GenericType.FormatMessage(product) = parameter {
-            let view = if let present(v) = context.types.store.find_region_product(product, SliceBacking.Parameter(index)) { v }
-                else { context.types.store.find_region_product(product, SliceBacking.Anonymous).or_panic() }
+            let present(view) = context.types.store.find_region_product(product, SliceBacking.Parameter(index)) else {
+                throw unsupported(span)
+            }
             if let present(value) = try format_argument(context, mut body, argument, view) {
                 let ValueType.RegionProduct(found, _) = value else { throw unsupported(span) }
                 if !product.is(found) {
@@ -1106,7 +1125,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             completes = completes && actual.is_present()
             continue
         }
-        if let GenericType.MutParameter(slot) = parameter {
+        if let GenericType.Store(p_tid) = parameter, let present(slot) = context.types.store.mut_generic_param_slot(p_tid) {
             if let present(identity) = inferred[slot] {
                 let present(view) = mutable_generic_type(context.types.store, identity, context.layouts) else { throw unsupported(span) }
                 completes = (try call_argument(context, mut body, argument, reachable && completes, view)) && completes
@@ -1129,7 +1148,9 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             }
             continue
         }
-        if let GenericType.PointerParameter(access, slot) = parameter, (owner_slot == present(slot) || inferred[slot].is_none()) {
+        if let GenericType.Store(p_tid) = parameter,
+            let present((access, slot)) = context.types.store.pointer_generic_param_of(p_tid),
+            (owner_slot == present(slot) || inferred[slot].is_none()) {
             if node(parsed, argument).kind.is(NodeKind.NamedArgument) { throw unsupported(span) }
             let actual = try expression(context, mut body, argument, reachable && completes)
             if let present(value) = actual {
@@ -1228,38 +1249,40 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                 }
                 present(context.types.store.product_data(try dependent_copy_product(context, mut body, origin, actual, span)))
             },
-            GenericType.PointerParameter(access, slot) => {
-                let present(actual) = inferred[slot] else {
-                    throw CheckError(CheckPhase.Type, span, "cannot infer generic type argument")
-                }
-                let present(concrete) = substitute_pointer(context.types.store, access, actual, context.layouts) else { throw unsupported(span) }
-                present(concrete)
-            },
-            GenericType.Parameter(slot) => match inferred[slot] {
-                present(arg) => {
-                    if let present(product) = generic_arg_product(context.types.store, arg) {
-                        let is_copy = context.declarations[product.module_index].products[product.index].copyable &&
-                            context.layouts[product.module_index][product.index].value_eligible
-                        if !is_copy && !owned_product_value(context.types.store, context.declarations, context.layouts, product) {
-                            throw unsupported(span)
-                        }
-                        present(context.types.store.product_data(product))
-                    } else if let GenericArgument.Store(tid) = arg,
-                        let present(id) = context.types.store.enumeration_of(DataType.Store(tid)) {
-                        let enumeration = read context.declarations[id.module_index].enumerations[id.index]
-                        if (!enumeration.copyable || !enumeration.value_eligible) &&
-                            !(!enumeration.copyable && enumeration.payload_layout.is_present()) {
-                            throw unsupported(span)
-                        }
-                        present(context.types.store.enumeration_data(id))
-                    } else {
-                        generic_value_argument(context.types.store, arg)
-                    }
-                },
-                none => none
-            },
             GenericType.Store(tid) => {
-                if context.types.store.is_text_data(DataType.Store(tid)) {
+                if let present((access, slot)) = context.types.store.pointer_generic_param_of(tid) {
+                    let present(actual) = inferred[slot] else {
+                        throw CheckError(CheckPhase.Type, span, "cannot infer generic type argument")
+                    }
+                    let present(concrete) = substitute_pointer(context.types.store, access, actual, context.layouts) else { throw unsupported(span) }
+                    present(concrete)
+                } else if let present(slot) = context.types.store.generic_param_slot(tid) {
+                    match inferred[slot] {
+                        present(arg) => {
+                            if let present(product) = generic_arg_product(context.types.store, arg) {
+                                let is_copy = context.declarations[product.module_index].products[product.index].copyable &&
+                                    context.layouts[product.module_index][product.index].value_eligible
+                                if !is_copy && !owned_product_value(context.types.store, context.declarations, context.layouts, product) {
+                                    throw unsupported(span)
+                                }
+                                present(context.types.store.product_data(product))
+                            } else if let GenericArgument.Store(arg_tid) = arg,
+                                let present(id) = context.types.store.enumeration_of(DataType.Store(arg_tid)) {
+                                let enumeration = read context.declarations[id.module_index].enumerations[id.index]
+                                if (!enumeration.copyable || !enumeration.value_eligible) &&
+                                    !(!enumeration.copyable && enumeration.payload_layout.is_present()) {
+                                    throw unsupported(span)
+                                }
+                                present(context.types.store.enumeration_data(id))
+                            } else {
+                                generic_value_argument(context.types.store, arg)
+                            }
+                        },
+                        none => none
+                    }
+                } else if context.types.store.is_symbolic_generic_type(tid) {
+                    none
+                } else if context.types.store.is_text_data(DataType.Store(tid)) {
                     context.types.store.find_text_data(SliceBacking.Anonymous)
                 } else if store_scalar(tid).is_present() {
                     none
@@ -1300,7 +1323,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             completes = completes && actual.is_present()
             continue
         }
-        if let GenericType.ReadParameter(slot) = parameter {
+        if let GenericType.Store(p_tid) = parameter, let present(slot) = context.types.store.read_generic_param_slot(p_tid) {
             let expected = if let present(ty) = inferred[slot] {
                 let present(view) = readonly_generic_type(context.types.store, ty, context.layouts) else { throw unsupported(span) }
                 if let present((scalar, access)) = context.types.store.scalar_place(view), let PointerAccess.Read = access { present(ValueType.Concrete(scalar)) } else { none }
@@ -1324,7 +1347,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             completes = completes && actual.is_present()
             continue
         }
-        if let GenericType.Parameter(slot) = parameter {
+        if let GenericType.Store(p_tid) = parameter, let present(slot) = context.types.store.generic_param_slot(p_tid) {
             let actual = try expression(context, mut body, argument, reachable && completes)
             if let present(value) = actual {
                 let present(tid) = value_type_to_store_id(context.types.store, body.integers, value) else {
@@ -1425,7 +1448,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
         }
         let dt = context.types.store.enumeration_data(enumeration)
         (present(dt), ValueType.from_result(context.types.store, dt))
-    } else if let GenericType.ReadSliceParameter(slot, region_slot) = generic.result {
+    } else if let GenericType.Store(res_tid) = generic.result, let present((slot, region_slot)) = context.types.store.read_slice_generic_param_of(res_tid) {
         let present(pt) = generic_arg_pointee(context.types.store, actual_types[slot]) else { throw unsupported(arguments.span) }
         let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(arguments.span) }
         let backing = if let present(b) = region_backings.get(region_slot) { *b } else { SliceBacking.Anonymous }
@@ -1492,8 +1515,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                 for pi in 1usize..origin_params.len() {
                     if origin_params[pi].default_type.is_none() { trailing_defaults = false; break }
                 }
-                if trailing_defaults {
-                    let demand_arg = identity_to_generic_arg(context, missing_wanted[0usize]).or(GenericArgument.Store(mettle_types.store.records.TypeId.u8()))
+                if trailing_defaults, let present(demand_arg) = identity_to_generic_arg(context, missing_wanted[0usize]) {
                     body.product_demand = present(ProductDemand.UnaryDefault(origin, demand_arg, arguments.span))
                     throw unsupported(arguments.span)
                 }
@@ -1520,7 +1542,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
         let dt = if let present(product) = context.types.store.product_of(substituted),
             context.layouts[product.module_index][product.index].region_field.is_present(),
             !generic.parameters.is_empty(),
-            (if let GenericType.MutParameter(_) = generic.parameters[0usize] { true } else { false }) {
+            (if let GenericType.Store(p0) = generic.parameters[0usize] { context.types.store.mut_generic_param_slot(p0).is_present() } else { false }) {
             context.types.store.find_region_product(product, SliceBacking.Parameter(0usize))
         } else {
             present(substituted)
@@ -1756,7 +1778,8 @@ internal fn bound_instance_method<region r>(read context: Context<region r>, rea
     let bytes = context.source.bytes.as_slice()
     let method = try name(bytes, parsed, member)
     let parameter = signature.parameters[param_slot]
-    if let GenericType.MutParameter(index) = parameter,
+    if let GenericType.Store(p_tid) = parameter,
+        let present(index) = context.types.store.mut_generic_param_slot(p_tid),
         let present((contract, _)) = try typed_bound_method(context.declarations, signature.bounds[index], method, member.span) {
         let table = read context.declarations[contract.module_index].interfaces
         let witness = try table.read_instance(contract.index, product, member.span)
@@ -1912,7 +1935,12 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
         types.push(argument.key())
     }
     for dt in read_types.as_slice() {
-        let dk = if let present((p, place_access)) = store.product_place(dt), let PointerAccess.Read = place_access { Pointee.Product(p).identity_key() } else if let present(p) = store.product_of(dt) { Pointee.Product(p).identity_key() } else if let present(p) = store.read_byte_product_of(dt) { Pointee.Product(p).identity_key() } else if let present(SliceBacking.Anonymous | SliceBacking.Static) = store.text_backing_of(dt) { (991usize, 0usize, 0usize) } else if let present((SliceElement.Byte, sb)) = store.tracked_slice_of(dt), let SliceBacking.Anonymous | SliceBacking.Static = sb { (992usize, 0usize, 0usize) } else { (993usize, 0usize, 0usize) }
+        let dk = if let present((p, place_access)) = store.product_place(dt) {
+            match place_access {
+                PointerAccess.Read => Pointee.Product(p).identity_key(),
+                PointerAccess.Mut => (994usize, p.module_index, p.index)
+            }
+        } else if let present(p) = store.product_of(dt) { Pointee.Product(p).identity_key() } else if let present(p) = store.read_byte_product_of(dt) { Pointee.Product(p).identity_key() } else if let present(SliceBacking.Anonymous | SliceBacking.Static) = store.text_backing_of(dt) { (991usize, 0usize, 0usize) } else if let present((SliceElement.Byte, sb)) = store.tracked_slice_of(dt), let SliceBacking.Anonymous | SliceBacking.Static = sb { (992usize, 0usize, 0usize) } else { (993usize, dt.id().index as usize, 0usize) }
         types.push(dk)
     }
     let key = (owner, false, declaration, take types)
@@ -1934,16 +1962,17 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
         var product_index = 0usize
         for value in signature.parameters.as_slice() {
             if let GenericType.ReadInterface(_) = value {
+                if product_index >= read_types.len() { throw unsupported(Span(0, 0, 0)) }
                 let rt = read_types[product_index]
                 parameters.push(rt)
                 product_index += 1usize
             } else if let GenericType.MutDependentProduct(origin, slot) = value {
                 let product = dependent_product_instance(declarations, origin, arguments[slot]).or_panic()
                 parameters.push(store.place(Pointee.Product(product), PointerAccess.Mut))
-            } else if let GenericType.ReadParameter(slot) = value {
+            } else if let GenericType.Store(v_tid) = value, let present(slot) = store.read_generic_param_slot(v_tid) {
                 let present(rt) = readonly_generic_type_mut(mut store, arguments[slot], layouts) else { throw unsupported(Span(0, 0, 0)) }
                 parameters.push(rt)
-            } else if let GenericType.ReadSliceParameter(slot, _) = value {
+            } else if let GenericType.Store(v_tid) = value, let present((slot, _)) = store.read_slice_generic_param_of(v_tid) {
                 let GenericArgument.Store(tid) = arguments[slot] else { throw unsupported(Span(0, 0, 0)) }
                 let present(pt) = store.identity_pointee(TypeIdentity.Store(tid)) else { throw unsupported(Span(0, 0, 0)) }
                 let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(Span(0, 0, 0)) }

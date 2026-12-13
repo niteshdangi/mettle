@@ -247,7 +247,7 @@ copy enum Work {
     CopyOptional(usize, Span, bool), ListEnd(bool, Span),
     Bind(NodeId), Assign(NodeId), Assembly(NodeId), Project(NodeId), SliceLength(Span, bool), SliceIndex(Span, bool),
     PartitionPoint(NodeId, usize, ProductId?, Span), PartitionStep(usize, usize, usize, usize, Span),
-    SortSlice(NodeId, usize, Pointee, bool, bool, Span), SortKeyFirst(NodeId, usize, Pointee, usize, usize, usize, usize, Span),
+    SortSlice(NodeId, usize, Pointee, bool, bool, bool, Span), SortKeyFirst(NodeId, usize, Pointee, usize, usize, usize, usize, Span),
     SortFinishCompare(Pointee, bool, usize, usize, usize, usize, Span),
     RetainCollection(NodeId, usize, Pointee, bool, bool, Span),
     RetainStep(Pointee, bool, usize, usize, usize, Span),
@@ -1346,6 +1346,100 @@ fn lower_to_vec<region r>(mut builder: Builder<region r>, read parsed: Parsed, r
     builder.values.push(list_root_val)
 }
 
+internal fn emit_collection_index<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>,
+    product: ProductId, base: Value, by_address: bool, idx: Value, elem_ty: DataType, span: Span): (Value, DataType) throws LoweringError {
+    let prod = read checked[product.module_index].products[product.index]
+    let ptr_dt = try field_data_type(mut builder.types, prod.fields[0usize].field_type, span)
+    let is_deque = prod.fields.len() >= 4usize &&
+        (try field_data_type(mut builder.types, prod.fields[1usize].field_type, span)).is_scalar(Scalar.Usize) &&
+        (try field_data_type(mut builder.types, prod.fields[2usize].field_type, span)).is_scalar(Scalar.Usize) &&
+        (try field_data_type(mut builder.types, prod.fields[3usize].field_type, span)).is_scalar(Scalar.Usize)
+    if by_address {
+        builder.emit_value(Operation.LoadField(product, 0usize, base.slot), ptr_dt, span)
+    } else {
+        builder.emit_value(Operation.Project(product, 0usize, base.slot), ptr_dt, span)
+    }
+    var ptr_val = try builder.pop_value(span)
+    let len_field = if is_deque { 3usize } else { 1usize }
+    if by_address {
+        builder.emit_value(Operation.LoadField(product, len_field, base.slot), DataType.from_scalar(Scalar.Usize), span)
+    } else {
+        builder.emit_value(Operation.Project(product, len_field, base.slot), DataType.from_scalar(Scalar.Usize), span)
+    }
+    let len_val = try builder.pop_value(span)
+    var cap_opt: Value? = none
+    var head_opt: Value? = none
+    if is_deque {
+        if by_address {
+            builder.emit_value(Operation.LoadField(product, 1usize, base.slot), DataType.from_scalar(Scalar.Usize), span)
+        } else {
+            builder.emit_value(Operation.Project(product, 1usize, base.slot), DataType.from_scalar(Scalar.Usize), span)
+        }
+        cap_opt = present(try builder.pop_value(span))
+        if by_address {
+            builder.emit_value(Operation.LoadField(product, 2usize, base.slot), DataType.from_scalar(Scalar.Usize), span)
+        } else {
+            builder.emit_value(Operation.Project(product, 2usize, base.slot), DataType.from_scalar(Scalar.Usize), span)
+        }
+        head_opt = present(try builder.pop_value(span))
+    }
+    builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, idx.slot, len_val.slot), Scalar.Bool, span)
+    let in_b = try builder.pop_value(span)
+    let static_text = builder.types.text_data(SliceBacking.Static)
+    let base_vals = builder.values.len()
+    builder.values.push(ptr_val)
+    builder.values.push(idx)
+    if let present(c) = cap_opt { builder.values.push(c) }
+    if let present(h) = head_opt { builder.values.push(h) }
+    let ok_b = builder.continuation(none, span)
+    let bad_b = builder.continuation(none, span)
+    let j_ok = builder.edge(ok_b)
+    let j_bad = builder.edge(bad_b)
+    builder.close(Terminator.Branch(in_b.slot, take j_ok, take j_bad))
+    builder.enter(bad_b)
+    builder.emit_value(Operation.StaticView(b"index out of bounds".to_vec(), true), static_text, span)
+    let msg = try builder.pop_value(span)
+    builder.close(Terminator.Panic(msg.slot))
+    builder.enter(ok_b)
+    ptr_val = builder.values[base_vals]
+    var phys_idx = builder.values[base_vals + 1usize]
+    if is_deque {
+        let cap_val = builder.values[base_vals + 2usize]
+        let head_val = builder.values[base_vals + 3usize]
+        builder.values.truncate(base_vals)
+        builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, head_val.slot, phys_idx.slot), Scalar.Usize, span)
+        let sum_val = try builder.pop_value(span)
+        builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, sum_val.slot, cap_val.slot), Scalar.Bool, span)
+        let no_wrap = try builder.pop_value(span)
+        builder.values.push(ptr_val)
+        let done_b = builder.continuation(present(DataType.from_scalar(Scalar.Usize)), span)
+        builder.values.push(sum_val)
+        builder.values.push(cap_val)
+        let nowrap_b = builder.continuation(none, span)
+        let wrap_b = builder.continuation(none, span)
+        let j_nw = builder.edge(nowrap_b)
+        let j_w = builder.edge(wrap_b)
+        builder.close(Terminator.Branch(no_wrap.slot, take j_nw, take j_w))
+        builder.enter(wrap_b)
+        let w_cap = try builder.pop_value(span)
+        let w_sum = try builder.pop_value(span)
+        builder.emit(Operation.Arithmetic(Arithmetic.Subtract, Scalar.Usize, w_sum.slot, w_cap.slot), Scalar.Usize, span)
+        let j_done_w = builder.edge(done_b)
+        builder.close(Terminator.Jump(take j_done_w))
+        builder.enter(nowrap_b)
+        let _ = try builder.pop_value(span)
+        let j_done_nw = builder.edge(done_b)
+        builder.close(Terminator.Jump(take j_done_nw))
+        builder.enter(done_b)
+        phys_idx = try builder.pop_value(span)
+        ptr_val = try builder.pop_value(span)
+    } else {
+        builder.values.truncate(base_vals)
+    }
+    builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_ty, ptr_val.slot, phys_idx.slot)), ptr_dt, span)
+    (try builder.pop_value(span), ptr_dt)
+}
+
 fn lower_list_index<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read checked: List<CheckedModule>, read expressions: BodyFacts,
     read signature: frontend.Function, product: ProductId, id: NodeId, base_id: NodeId, is_place: bool, span: Span): Unit throws LoweringError {
     let idx = try builder.pop_value(span)
@@ -1356,8 +1450,6 @@ fn lower_list_index<region r>(mut builder: Builder<region r>, read source: Sourc
     }
     let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(span) }
     let present(elem_ty) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(span) }
-    let ptr_ty = checked[product.module_index].products[product.index].fields[0usize].field_type
-    let ptr_dt = try field_data_type(mut builder.types, ptr_ty, span)
     let base = if let present((rp, _)) = builder.types.region_product_of(base.value_type) {
         let place_ty = builder.types.place(Pointee.Product(rp), PointerAccess.Read)
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, place_ty, base.slot)), place_ty, span)
@@ -1365,48 +1457,31 @@ fn lower_list_index<region r>(mut builder: Builder<region r>, read source: Sourc
     } else { base }
     let by_address = builder.types.is_read_place(base.value_type) || base.value_type.is(builder.types.place(Pointee.Product(product), PointerAccess.Mut)) ||
         (if let present(pt) = builder.types.pointer_of(base.value_type), let Pointee.Product(pp) = pt.pointee { pp.is(product) } else { false })
-    if by_address {
-        builder.emit_value(Operation.LoadField(product, 0usize, base.slot), ptr_dt, span)
-    } else {
-        builder.emit_value(Operation.Project(product, 0usize, base.slot), ptr_dt, span)
-    }
-    let ptr_val = try builder.pop_value(span)
     if let present(CopyPayload.Product(payload)) = builder.types.optional_payload_of(elem_ty), owns_value(checked, builder.types, elem_ty) {
-        if by_address {
-            builder.emit_value(Operation.LoadField(product, 1usize, base.slot), DataType.from_scalar(Scalar.Usize), span)
-        } else {
-            builder.emit_value(Operation.Project(product, 1usize, base.slot), DataType.from_scalar(Scalar.Usize), span)
-        }
-        let length = try builder.pop_value(span)
-        let slice = builder.types.backing_view(SliceBacking.Anonymous, mettle_types.SliceElement.Optional(CopyPayload.Product(payload)))
-        builder.emit_value(Operation.Ext(ExtOp.make(8u8, slice, ptr_val.slot, length.slot)), slice, span)
-        let view = try builder.pop_value(span)
+        let (elem_ptr, _) = try emit_collection_index(mut builder, checked, product, base, by_address, idx, elem_ty, span)
         let cell = builder.types.optional_cell(payload, PointerAccess.Mut)
-        builder.emit_value(Operation.SliceIndex(view.slot, idx.slot, try idx.scalar(span), cell, false), cell, span)
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, cell, elem_ptr.slot)), cell, span)
         return
     }
     if let present(p) = builder.types.read_product_place(elem_ty) {
-        builder.emit_value(Operation.Ext(ExtOp.make(4u8, builder.types.product_data(p), ptr_val.slot, idx.slot)), ptr_dt, span)
-        let elem_ptr = try builder.pop_value(span)
+        let prod_ty = builder.types.product_data(p)
+        let (elem_ptr, _) = try emit_collection_index(mut builder, checked, product, base, by_address, idx, prod_ty, span)
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, elem_ty, elem_ptr.slot)), elem_ty, span)
         return
     }
     if let present(p) = builder.types.product_of(elem_ty), owns_value(checked, builder.types, elem_ty) {
-        builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_ty, ptr_val.slot, idx.slot)), ptr_dt, span)
-        let elem_ptr = try builder.pop_value(span)
+        let (elem_ptr, _) = try emit_collection_index(mut builder, checked, product, base, by_address, idx, elem_ty, span)
         let rp = builder.types.place(Pointee.Product(p), PointerAccess.Read)
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, rp, elem_ptr.slot)), rp, span)
         return
     }
     if let present(e) = builder.types.enumeration_of(elem_ty), owns_value(checked, builder.types, elem_ty) {
-        builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_ty, ptr_val.slot, idx.slot)), ptr_dt, span)
-        let elem_ptr = try builder.pop_value(span)
+        let (elem_ptr, _) = try emit_collection_index(mut builder, checked, product, base, by_address, idx, elem_ty, span)
         let re = builder.types.place(Pointee.Enumeration(e), PointerAccess.Read)
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, re, elem_ptr.slot)), re, span)
         return
     }
-    builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_ty, ptr_val.slot, idx.slot)), ptr_dt, span)
-    let elem_ptr = try builder.pop_value(span)
+    let (elem_ptr, _) = try emit_collection_index(mut builder, checked, product, base, by_address, idx, elem_ty, span)
     builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem_ty, elem_ptr.slot)), elem_ty, span)
 }
 
@@ -1804,7 +1879,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 try lower_place_work(mut builder, task, source, parsed, expressions, checked, signature, arrays),
             Work.PartitionPoint(_, _, _, _) | Work.PartitionStep(_, _, _, _, _) =>
                 try control_flow.lower_partition(mut builder, checked, task),
-            Work.SortSlice(_, _, _, _, _, _) | Work.SortKeyFirst(_, _, _, _, _, _, _, _) | Work.SortFinishCompare(_, _, _, _, _, _, _) =>
+            Work.SortSlice(_, _, _, _, _, _, _) | Work.SortKeyFirst(_, _, _, _, _, _, _, _) | Work.SortFinishCompare(_, _, _, _, _, _, _) =>
                 try control_flow.lower_partition(mut builder, checked, task),
             Work.RetainCollection(_, _, _, _, _, _) | Work.RetainStep(_, _, _, _, _, _) | Work.ResizeWith(_, _, _, _, _) | Work.ResizeGrowStep(_, _, _, _, _, _) =>
                 try control_flow.lower_partition(mut builder, checked, task),
@@ -2160,18 +2235,30 @@ pub fn check_initialization(read sources: List<SourceModule>, mut checked: List<
     try report_borrows(sources, mut checked)
 }
 
-// The borrow IR checker rejects what it finds. The AST rules still run first, and
-// still cover the bodies this one does not lower. METTLE_NO_BORROW_IR turns it off.
+// Runs the borrow IR checker. Both `check` and `lower` invoke this so semantic
+// acceptance and rejection are identical between checking and compilation.
 fn report_borrows(read sources: List<SourceModule>, mut checked: List<CheckedModule>): Unit throws LoweringError {
-    if checked.is_empty() || !std.env.var_os(std.ffi.os_str_from_text("METTLE_NO_BORROW_IR")).is_none() { return }
+    if checked.is_empty() { return }
     var store = core.mem.replace(mut checked[0usize].types, mettle_types.TypeStore.new())
     var gaps = List<Span>()
     var program = lower_borrow_program(sources, checked, mut store, mut gaps)
+    var has_generic_templates = false
+    for fi in 0usize..program.functions.len() {
+        if !program.functions[fi].generic_parameters.is_empty() { has_generic_templates = true; break }
+    }
+    if has_generic_templates {
+        match take capture mettle_ir.specialize.specialize(program, mut store) {
+            success(specialized) => { program = take specialized },
+            failure(err) => {
+                checked[0usize].types = take store
+                throw LoweringError.Unsupported(err.span)
+            }
+        }
+    }
     let errors = check_program(mut program, store)
     checked[0usize].types = take store
-    // Every gap is listed, so one run shows all that is left to translate.
     for index in 0usize..gaps.len() {
-        print_issue(sources, "borrow checker cannot translate this yet", 0u32, gaps[index])
+        report_lowering_issue(sources, "borrow checker cannot translate this yet", 0u32, gaps[index])
     }
     if !errors.is_empty() { throw LoweringError.Borrow(errors[0usize].span, errors[0usize].violation) }
     if !gaps.is_empty() { throw LoweringError.BorrowGap(gaps[0usize]) }
@@ -2217,6 +2304,7 @@ fn report_lowering_error(read sources: List<SourceModule>, error: LoweringError)
 
 pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>): VerifiedProgram throws LoweringError {
     if sources.len() != checked.len() { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
+    try report_borrows(sources, mut checked)
     var modules = List<Module>()
     var entry: FunctionId? = none
     let arrays = static_array_ids(checked)
@@ -2247,6 +2335,23 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                 }
             }
         }
+        var coro_ctors = Map<usize, Function>()
+        for function in 0usize..facts.functions.len() {
+            let signature = read facts.functions[function]
+            let body_index = signature.body.index as usize
+            if body_index >= source.syntax.nodes.len() { continue }
+            if let present(kind) = facts.async_functions.get(function) {
+                match kind {
+                    AsyncKind.Constructor(coro_id, _) => {
+                        let present(plan) = coro_plans.get(coro_id.index) else { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
+                        let ctor_fn = try lower_async_constructor(plan, coro_id, signature, checked, mut store,
+                            source.syntax.nodes[body_index].span)
+                        let _ = coro_ctors.insert(function, take ctor_fn)
+                    },
+                    _ => {}
+                }
+            }
+        }
         var functions = List<Function>()
         for function in 0usize..facts.functions.len() {
             let signature = read facts.functions[function]
@@ -2264,25 +2369,19 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
             if body_index >= source.syntax.nodes.len() {
                 throw LoweringError.Inconsistent(Span(0, 0, 0))
             }
-            if facts.bodies[function].expression_count() == 0usize {
-                let declaration = signature.declaration.index as usize
-                let decl_span = if declaration < source.syntax.nodes.len() { source.syntax.nodes[declaration].span } else { Span(0, 0, 0) }
-                var parameters = with_capacity<DataType>(signature.parameters.len())
-                for parameter in signature.parameters.as_slice() { parameters.push(parameter) }
-                functions.push(Function(take parameters, signature.result, List<Block>(),
-                    decl_span, signature.inline_hint, signature.track_caller, signature.unsafe_call,
-                    none, signature.error, signature.result_source, List<mettle_ir.OwnedRoot>()))
-                continue
-            }
             if let present(kind) = facts.async_functions.get(function) {
                 match kind {
-                    AsyncKind.Constructor(coro_id, _) => {
-                        let present(plan) = coro_plans.get(coro_id.index) else { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
-                        functions.push(try lower_async_constructor(plan, coro_id, signature, checked, mut store,
-                            source.syntax.nodes[body_index].span))
+                    AsyncKind.Constructor(_, _) => {
+                        let present(ctor_fn) = take coro_ctors.remove(function) else { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
+                        functions.push(take ctor_fn)
                     },
                     AsyncKind.Poll(coro_id, poll_enum, body_error, body_params, body_result) => {
-                        let plan = try plan_coroutine_product(source.syntax, facts.bodies[function], checked, mut store, body_params)
+                        if facts.bodies[function].expression_count() == 0usize {
+                            throw LoweringError.Inconsistent(source.syntax.nodes[body_index].span)
+                        }
+                        let present(plan) = take coro_plans.remove(coro_id.index) else {
+                            throw LoweringError.Inconsistent(source.syntax.nodes[body_index].span)
+                        }
                         var copied_params = with_capacity<DataType>(body_params.len())
                         for p in body_params.as_slice() { copied_params.push(p) }
                         functions.push(try lower_function(sources, index, facts.bodies[function], signature, checked, mut store, arrays,

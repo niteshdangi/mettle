@@ -390,8 +390,10 @@ extend EffectPayload {
         match self {
             EffectPayload.Value(payload) => match payload {
                 CopyPayload.Scalar(scalar) => (0usize, scalar as usize, 0usize),
-                CopyPayload.Product(id) | CopyPayload.ReadProduct(id) => (1usize, id.module_index, id.index),
-                CopyPayload.Enumeration(id) | CopyPayload.ReadEnumeration(id) => (2usize, id.module_index, id.index),
+                CopyPayload.Product(id) => (1usize, id.module_index, id.index),
+                CopyPayload.ReadProduct(id) => (22usize, id.module_index, id.index),
+                CopyPayload.Enumeration(id) => (2usize, id.module_index, id.index),
+                CopyPayload.ReadEnumeration(id) => (23usize, id.module_index, id.index),
                 CopyPayload.Text => (12usize, 0usize, 0usize),
                 CopyPayload.Callable(id) => (13usize, id, 0usize),
                 CopyPayload.Erased(shape) => (17usize, shape, 0usize),
@@ -399,8 +401,10 @@ extend EffectPayload {
             },
             EffectPayload.Optional(payload) => match payload {
                 CopyPayload.Scalar(scalar) => (9usize, scalar as usize, 0usize),
-                CopyPayload.Product(id) | CopyPayload.ReadProduct(id) => (10usize, id.module_index, id.index),
-                CopyPayload.Enumeration(id) | CopyPayload.ReadEnumeration(id) => (11usize, id.module_index, id.index),
+                CopyPayload.Product(id) => (10usize, id.module_index, id.index),
+                CopyPayload.ReadProduct(id) => (24usize, id.module_index, id.index),
+                CopyPayload.Enumeration(id) => (11usize, id.module_index, id.index),
+                CopyPayload.ReadEnumeration(id) => (25usize, id.module_index, id.index),
                 CopyPayload.Callable(id) => (14usize, id, 0usize),
                 CopyPayload.Text => (21usize, 0usize, 0usize),
                 CopyPayload.Erased(shape) => (18usize, shape, 0usize),

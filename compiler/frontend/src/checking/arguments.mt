@@ -746,8 +746,10 @@ internal fn raw_witness_call<region r>(read context: Context<region r>, mut body
     let field_index = place.path.fields[0usize]
     let field = context.layouts[owner.module_index][owner.index].fields[field_index].declaration
     let (_, annotation, _) = try product_member(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, field))
-    let GenericType.PointerParameter(PointerAccess.Mut, 0usize) =
+    let GenericType.Store(field_tid) =
         try dependent_constructor_field(context, application.origin, 0usize, annotation) else { return false }
+    let present((f_acc, f_slot)) = context.types.store.pointer_generic_param_of(field_tid) else { return false }
+    if !(if let PointerAccess.Mut = f_acc { true } else { false }) || f_slot != 0usize { return false }
     let member = node(parsed, child(parsed, callee, 1u32))
     let method = try name(context.source.bytes.as_slice(), parsed, member)
     let mounts = read context.package_mounts[context.sources[application.origin.module_index].package_index]

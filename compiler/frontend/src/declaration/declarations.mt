@@ -21,7 +21,7 @@ import super.super.generics.generic_bodies.generic_type_argument;
 import super.super.resolution.name_lookup.{ declared_module, mounted_module };
 import super.super.BinaryProductKey;
 
-internal fn collect(read sources: List<SourceModule>, index: usize, mut constants: List<Constant>, mut static_count: usize, read mounts: Map<List<u8>, usize>,
+internal fn collect(mut store: mettle_types.TypeStore, read sources: List<SourceModule>, index: usize, mut constants: List<Constant>, mut static_count: usize, read mounts: Map<List<u8>, usize>,
     read libraries: Map<List<u8>, usize>, macro_only: bool): Declarations throws CheckError {
     let source = source_file(sources, index)
     let scope = read sources[index]
@@ -402,7 +402,7 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
             let _ = try super.super.assembly.describe(source, item, true)
             continue
         }
-        let (identifier, header, scope) = try signature_header(bytes, parsed, declaration, has_parent)
+        let (identifier, header, scope) = try signature_header(mut store, bytes, parsed, declaration, has_parent)
         let position = headers.len()
         if constant_names.contains_key(identifier) {
             throw CheckError(CheckPhase.Name, item.span, "duplicate value")
@@ -415,6 +415,7 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
     }
     Declarations(List<Function>(), Map<u32, Set<usize>>(), Map<(usize, u32), FunctionId>(), take headers, List<usize?>(), List<usize>(),
         take products, Map<u32, ProductId>(), Map<u32, EnumId>(), Map<(usize, (usize, usize, usize)), ProductId>(), Map<BinaryProductKey, ProductId>(),
+        Map<(usize, u32, u32), ProductId>(), Map<(usize, (usize, usize, usize)), EnumId>(),
         Map<(usize, usize, usize), ProductId>(),
         take enumerations, take aliases, take type_names, Map<u32, usize>(), List<CallableSignature>(), take names, take constant_names,
         take parameters, Map<List<u8>, Imported>(), take imports, take macros, take interface_table, take implementations,

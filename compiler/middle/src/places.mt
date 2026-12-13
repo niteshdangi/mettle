@@ -1047,8 +1047,12 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                     builder.emit_value(Operation.Ext(ExtOp.make(3u8, view_ty, base.slot)), view_ty, span)
                     base = try builder.pop_value(span)
                 } else if let present(list_id) = builder.types.product_or_place(base.value_type) {
-                    let fields = read checked[list_id.module_index].products[list_id.index].fields
-                    if fields.len() == 4usize, let present(fpt) = builder.types.field_pointer_of(fields[0usize].field_type),
+                    let list_prod = read checked[list_id.module_index].products[list_id.index]
+                    let fields = read list_prod.fields
+                    if list_prod.name.as_slice() == b"List" && fields.len() == 4usize &&
+                        fields[0usize].name.as_slice() == b"ptr" && fields[1usize].name.as_slice() == b"len" &&
+                        fields[2usize].name.as_slice() == b"cap" && fields[3usize].name.as_slice() == b"a",
+                        let present(fpt) = builder.types.field_pointer_of(fields[0usize].field_type),
                         let present(se) = SliceElement.from_pointee(fpt.pointee) {
                         let ptr_dt = try field_data_type(mut builder.types, fields[0usize].field_type, span)
                         let slice_ty = builder.types.backing_view(SliceBacking.Anonymous, se)

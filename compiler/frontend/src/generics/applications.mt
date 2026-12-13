@@ -986,11 +986,7 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
             if let present(application) = header.application.as_view() {
                 let id = ProductId(owner, declarations[owner].products.len())
                 if application.arguments.len() >= 1usize {
-                    let origin_params = read declarations[application.origin.module_index].products[application.origin.index].parameters
-                    var trailing_defaults = true
-                    for pi in 1usize..origin_params.len() {
-                        if origin_params[pi].default_type.is_none() { trailing_defaults = false; break }
-                    }
+                    let trailing_defaults = matches_trailing_defaults(sources, declarations, mounts, libraries, mut registry, application)
                     if application.arguments.len() == 1usize || trailing_defaults {
                         let unary_id = id
                         let _ = declarations[owner].unary_product_instances.insert(
@@ -1000,8 +996,15 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
                 if application.arguments.len() == 2usize {
                     if let present(first) = registry.store.identity_pointee(application.arguments[0usize]),
                         let present(second) = registry.store.identity_pointee(application.arguments[1usize]) {
+                        let bin_id = id
                         let _ = declarations[owner].binary_product_instances.insert(
-                            binary_product_key(application.origin, first, second), id)
+                            binary_product_key(application.origin, first, second), bin_id)
+                    }
+                    if let mettle_types.TypeIdentity.Store(first_id) = application.arguments[0usize],
+                        let mettle_types.TypeIdentity.Store(second_id) = application.arguments[1usize] {
+                        let store_id = id
+                        let _ = declarations[owner].binary_product_store_instances.insert(
+                            (application.origin.index, first_id.index, second_id.index), store_id)
                     }
                 }
             }
@@ -1009,8 +1012,40 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
         }
         let enum_pending = core.mem.replace(mut applications.enum_pending[owner], List<Enumeration>())
         for item in take enum_pending {
+            let eid = EnumId(owner, declarations[owner].enumerations.len())
+            if let present(application) = item.application.as_view(), application.arguments.len() == 1usize {
+                let _ = declarations[owner].unary_enum_instances.insert(
+                    (application.origin.index, application.arguments[0usize].key()), eid)
+            }
             declarations[owner].enumerations.push(take item)
         }
     }
     take applications
+}
+
+internal fn matches_trailing_defaults(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    mut registry: TypeRegistry, read application: ProductApplication): bool {
+    let origin_params = read declarations[application.origin.module_index].products[application.origin.index].parameters
+    let def_mounts = read mounts[sources[application.origin.module_index].package_index]
+    for pi in 1usize..origin_params.len() {
+        let present(def_node) = origin_params[pi].default_type else { return false }
+        if pi < application.arguments.len() {
+            var scope = super.super.types.type_registry.TypeScope.empty()
+            for bi in 0usize..pi {
+                if bi < application.arguments.len() {
+                    scope.bind(origin_params[bi].name.as_slice(), application.arguments[bi].id())
+                }
+            }
+            let success(def_tid) = capture super.super.types.type_registry.resolve_type(
+                sources, declarations, def_mounts, libraries, mut registry, application.origin.module_index, scope, def_node) else {
+                return false
+            }
+            let actual_tid = application.arguments[pi].id()
+            if actual_tid.is_unknown() || def_tid.is_unknown() || actual_tid.index != def_tid.index {
+                return false
+            }
+        }
+    }
+    true
 }

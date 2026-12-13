@@ -562,26 +562,30 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
             let initialized_root = if let present((first, first_root, other_root)) = root_targets {
                 if successor == first { first_root } else { other_root }
             } else { none }
+            var alias_changed = false
             if input[successor].is_none() {
                 if !incoming.is_empty() {
                     let target = successor
                     let _ = alias_inputs.insert(target, take incoming)
+                    alias_changed = true
                 }
             } else if let present(previous) = alias_inputs.get(successor) {
+                var incoming_roots = Map<usize, usize>()
+                for inc_idx in 0usize..incoming.len() {
+                    let (target, actual) = incoming[inc_idx]
+                    let _ = incoming_roots.insert(target, actual.root)
+                }
                 var merged = List<(usize, OwnedAlias)>()
                 for prev_idx in 0usize..previous.len() {
                     let (parameter, loan) = previous[prev_idx]
-                    for inc_idx in 0usize..incoming.len() {
-                        let (target, actual) = incoming[inc_idx]
-                        if parameter == target && loan.root == actual.root {
-                            merged.push((parameter, loan))
-                            break
-                        }
+                    if let present(actual_root) = incoming_roots.get(parameter), loan.root == *actual_root {
+                        merged.push((parameter, loan))
                     }
                 }
                 if merged.len() != previous.len() {
                     let target = successor
                     let _ = alias_inputs.insert(target, take merged)
+                    alias_changed = true
                 }
             }
             let changed = if input[successor].is_none() {
@@ -616,7 +620,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                 changed
             }
             let scheduled = successor
-            if changed && queued.insert(successor) { pending.push(scheduled) }
+            if (changed || alias_changed) && queued.insert(successor) { pending.push(scheduled) }
         }
     }
 }

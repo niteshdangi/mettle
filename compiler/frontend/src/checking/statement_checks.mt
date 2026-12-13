@@ -429,10 +429,16 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
             let second = node(parsed, child(parsed, item, 1u32))
             if second.kind.is(NodeKind.TypeName) || second.kind.is(NodeKind.TypeApply) ||
                 second.kind.is(NodeKind.TypeTuple) || second.kind.is(NodeKind.TypeOptional) ||
-                second.kind.is(NodeKind.TypePointer) || second.kind.is(NodeKind.TypeArray) {
+                second.kind.is(NodeKind.TypePointer) || second.kind.is(NodeKind.TypeArray) ||
+                second.kind.is(NodeKind.TypeSlice) || second.kind.is(NodeKind.TypeBorrow) ||
+                second.kind.is(NodeKind.TypeOutcome) || second.kind.is(NodeKind.TypeSources) ||
+                second.kind.is(NodeKind.TypeErased) || second.kind.is(NodeKind.TypeOpaque) ||
+                second.kind.is(NodeKind.TypeCallable) || second.kind.is(NodeKind.TypeOwner) ||
+                second.kind.is(NodeKind.TypePinned) || second.kind.is(NodeKind.TypeGroup) ||
+                second.kind.is(NodeKind.TypeProjection) || second.kind.is(NodeKind.TypeEffect) {
                 let resolved_sig = capture signature_type(context.types.store, context.sources, context.declarations, context.layouts,
                     context.mounts, context.libraries, context.owner.module_index, second, true, false, false, true)
-                var decl_ty = match resolved_sig {
+                let decl_ty = match resolved_sig {
                     success(v) => present(ValueType.from_data(context.types.store, v)),
                     failure(error) => {
                         if let CheckPhase.Name = error.phase { throw error }
@@ -444,24 +450,16 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                                 throw CheckError(CheckPhase.Name, base.span, "unresolved or inaccessible type")
                             }
                         }
-                        expected_value
-                    }
-                }
-                if decl_ty.is_none() {
-                    let sig_res = context.declarations[context.owner.module_index].functions[context.owner.index].result
-                    if let present(prod) = context.types.store.product_of(sig_res) {
-                        decl_ty = present(ValueType.Product(prod))
+                        throw error
                     }
                 }
                 let idx = body.local_count
                 body.local_count += 1usize
                 if !value_is_owned(context, decl_ty) { let _ = body.addressed_locals.insert(idx + 0usize) }
-                // A scalar with delayed initialization needs the same read
-                // events and CFG pass as a local that can be moved.
-                if let present(ValueType.Concrete(_)) = decl_ty {
-                    let _ = body.taken_places.insert((false, idx))
-                }
-                body.bind_local(try name(bytes, parsed, pattern), Local(decl_ty, Binding.Local(idx), true))
+                // Every delayed-initialization binding needs read/write tracking and definite-init CFG checks.
+                let _ = body.taken_places.insert((false, idx + 0usize))
+                if !writable { let _ = body.delayed_locals.insert(idx + 0usize) }
+                body.bind_local(try name(bytes, parsed, pattern), Local(decl_ty, Binding.Local(idx), writable))
                 body.record(pattern_id, Fact(decl_ty, present(Binding.Local(idx)), none))
                 let unit = present(ValueType.Concrete(Scalar.Unit))
                 body.record(id, Fact(unit, present(Binding.Local(idx)), none))
@@ -1041,7 +1039,14 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
             let indexed = match base_val {
                 present(ValueType.Array(_)) => Binding.ArrayIndex(true),
                 present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)) => Binding.MutableSliceIndex,
-                present(ValueType.Product(prod) | ValueType.ReadProduct(prod)) => Binding.ListIndex(prod),
+                present(ValueType.Product(prod) | ValueType.ReadProduct(prod)) => {
+                    let h = read context.declarations[prod.module_index].products[prod.index]
+                    if let present(app) = h.application.as_view(), !app.arguments.is_empty(),
+                        let oname = context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice(),
+                        oname == b"List" || oname == b"Deque" {
+                        Binding.ListIndex(prod)
+                    } else { throw unsupported(target.span) }
+                },
                 present(ValueType.TrackedSlice(SliceElement.Byte, _) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) =>
                     if node(parsed, ungroup(parsed, base)).kind.is(NodeKind.Field) && place.path.root.parameter &&
                         place.target.writable && !place.read_only { Binding.MutableSliceIndex }
@@ -1055,7 +1060,12 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                         }
                         if store_is_bytes(context, tid) { Binding.MutableSliceIndex } else { Binding.ArrayIndex(true) }
                     } else if let present(prod) = store_product_id(context, tid) {
-                        Binding.ListIndex(prod)
+                        let h = read context.declarations[prod.module_index].products[prod.index]
+                        if let present(app) = h.application.as_view(), !app.arguments.is_empty(),
+                            let oname = context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice(),
+                            oname == b"List" || oname == b"Deque" {
+                            Binding.ListIndex(prod)
+                        } else { throw unsupported(target.span) }
                     } else { throw unsupported(target.span) }
                 },
                 _ => throw unsupported(target.span)
@@ -1162,7 +1172,9 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
         } else if actual.is_present() {
             throw CheckError(CheckPhase.Type, item.span, "assignment requires a value of type Never")
         }
-        if !found.writable {
+        let delayed_init = simple && place.path.fields.is_empty() &&
+            if let Binding.Local(slot) = found.binding { body.delayed_locals.contains(slot) } else { false }
+        if !found.writable && !delayed_init {
             throw CheckError(CheckPhase.Type, item.span, "cannot assign immutable binding more than once")
         }
         binding = present(found.binding)

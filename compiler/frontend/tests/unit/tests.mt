@@ -1742,3 +1742,65 @@ fn macro_caller_location_provenance(): Unit {
         assert(found && resolved, "fixed macro reference did not resolve as a caller location")
     }
 }
+
+@test
+fn seed_generics_infer_complete_and_obligations(): Unit {
+    let span = mettle_foundation.Span(0u32, 0u32, 1u32)
+    var store = mettle_types.TypeStore.new()
+    var env = super.generics.seed_generics.GenericEnvironment.empty(span)
+    let param_t = (capture env.declare_type_parameter(mut store, b"T", true, true, false, false, span)).or_panic()
+    let param_u = (capture env.declare_type_parameter(mut store, b"U", false, true, false, false, span)).or_panic()
+    let param_n = (capture env.declare_const_parameter(mut store, b"N", mettle_types.TypeId.usize(), span)).or_panic()
+    env.set_default(param_u, param_t)
+
+    let pattern_arr = store.array_type(param_t, param_n)
+    let actual_count = store.constant(mettle_types.TypeId.usize(), 6i64)
+    let actual_arr = store.array_type(mettle_types.TypeId.i32(), actual_count)
+
+    var bindings = List<mettle_types.store.records.TypeBinding>()
+    bindings.push(mettle_types.store.records.TypeBinding(param_t, mettle_types.TypeId.unknown()))
+    bindings.push(mettle_types.store.records.TypeBinding(param_u, mettle_types.TypeId.unknown()))
+    bindings.push(mettle_types.store.records.TypeBinding(param_n, mettle_types.TypeId.unknown()))
+
+    let matched = (capture super.generics.seed_generics.infer_generic(mut store, pattern_arr, actual_arr, mut bindings, span)).or_panic()
+    assert(matched, "infer_generic must unify [T; N] against [i32; 6]")
+    let _ = (capture super.generics.seed_generics.complete_generic_bindings(mut store, env, mut bindings, span)).or_panic()
+    assert(bindings[0usize].argument.same(mettle_types.TypeId.i32()), "T must infer to i32")
+    assert(bindings[1usize].argument.same(mettle_types.TypeId.i32()), "default U = T must substitute to i32")
+    assert(store.constant_value(bindings[2usize].argument).or_panic() == 6i64, "N must infer to 6")
+
+    let empty_assumptions = List<mettle_types.TypeId>()
+    let _ = (capture super.generics.seed_generics.check_generic_obligations(mut store, bindings.as_slice(), empty_assumptions.as_slice(), span)).or_panic()
+
+    // A non-Copy product must fail the Copy bound on T.
+    let non_copy = store.declare_product(b"NonCopy".to_vec(), false)
+    store.define_product(non_copy, List<mettle_types.store.records.TypeField>())
+    var bad_bindings = List<mettle_types.store.records.TypeBinding>()
+    bad_bindings.push(mettle_types.store.records.TypeBinding(param_t, non_copy))
+    let failure(_) = capture super.generics.seed_generics.check_generic_obligations(mut store, bad_bindings.as_slice(), empty_assumptions.as_slice(), span) else {
+        core.panic.panic("Copy bound on T must reject non-Copy product")
+    }
+}
+
+@test
+fn seed_generics_constant_expression_types(): Unit {
+    let source = b"type Fixed { data: [u8; 2 + 2 * 3] }\n"
+    let parsed = mettle_syntax.parse(source, 0u32)
+    let file = SourceFile(source.to_vec(), take parsed, List<(u32, usize)>())
+    // Locate the NodeKind.TypeArray node and evaluate its length child via seed_generics.constant_type.
+    var length_node: mettle_syntax.SyntaxNode? = none
+    for index in 0usize..file.syntax.nodes.len() {
+        let candidate = file.syntax.nodes[index]
+        if candidate.kind.is(NodeKind.TypeArray) {
+            length_node = present(node(file.syntax, child(file.syntax, candidate, 1u32)))
+            break
+        }
+    }
+    let expr = length_node.or_panic()
+    var store = mettle_types.TypeStore.new()
+    let empty_names = List<List<u8>>()
+    let empty_types = List<mettle_types.TypeId>()
+    let eval = (capture super.generics.seed_generics.constant_type(mut store, file, none,
+        empty_names.as_slice(), empty_types.as_slice(), expr, mettle_types.TypeId.usize())).or_panic()
+    assert(store.constant_value(eval).or_panic() == 8i64, "2 + 2 * 3 must evaluate to 8 in TypeStore")
+}

@@ -1,13 +1,37 @@
+import alloc.hash_map.Map
 import alloc.vec.List
 import core.text.Text
 import std.{ env, io, path, process }
 import std.ffi.{ os_str, os_str_from_text }
 import std.io.{ BufRead, Writer }
 import std.macros.format
+import mettle_pipeline.{ check_modules, source_file }
+import super.{ ResolveOptions, default_library_dir, load_build_input }
 
 type ServeRequest {
     id_raw: List<u8>
     arguments: List<List<u8>>
+    stop: bool
+}
+
+type ResidentState {
+    library_hashes: Map<List<u8>, u64>
+    module_hashes: Map<List<u8>, u64>
+    check_cache: Map<u64, i32>
+}
+
+extend ResidentState {
+    static fn new(): ResidentState {
+        ResidentState(Map<List<u8>, u64>(), Map<List<u8>, u64>(), Map<u64, i32>())
+    }
+}
+
+fn fnv1a_bytes(seed: u64, read bytes: [u8]): u64 {
+    var hash = seed
+    for b in bytes {
+        hash = (hash ^ (b as u64)).wrapping_mul(1099511628211u64)
+    }
+    hash
 }
 
 copy enum JsonError { Invalid }
@@ -188,6 +212,7 @@ fn parse_serve_request(read bytes: [u8]): ServeRequest throws JsonError {
     if !parser.consume(b'{') { throw JsonError.Invalid }
     var id_raw: List<u8>? = none
     var arguments: List<List<u8>>? = none
+    var stop = false
     if !parser.consume(b'}') {
         loop {
             let key = try parser.string()
@@ -199,6 +224,11 @@ fn parse_serve_request(read bytes: [u8]): ServeRequest throws JsonError {
                 id_raw = present(bytes[start..parser.at].to_vec())
             } else if key.as_slice() == "arguments".as_bytes() {
                 arguments = present(try parser.string_array())
+            } else if key.as_slice() == "stop".as_bytes() {
+                parser.skip()
+                if parser.literal("true".as_bytes()) { stop = true }
+                else if parser.literal("false".as_bytes()) { stop = false }
+                else { throw JsonError.Invalid }
             } else {
                 try parser.skip_value(0usize)
             }
@@ -212,14 +242,15 @@ fn parse_serve_request(read bytes: [u8]): ServeRequest throws JsonError {
         present(raw) => take raw,
         none => "null".as_bytes().to_vec()
     }
-    let present(args) = take arguments else {
-        return ServeRequest(take resolved_id, List<List<u8>>())
+    if stop {
+        return ServeRequest(take resolved_id, List<List<u8>>(), true)
     }
-    ServeRequest(take resolved_id, take args)
+    let present(args) = take arguments else {
+        throw JsonError.Invalid
+    }
+    ServeRequest(take resolved_id, take args, false)
 }
 
-// Escapes into a buffer: the native compiler mistypes `write_json_text` called
-// through this function's `Writer` parameter.
 fn json_escaped(read bytes: [u8]): List<u8> {
     let hex = b"0123456789abcdef"
     var out = List<u8>()
@@ -236,7 +267,8 @@ fn json_escaped(read bytes: [u8]): List<u8> {
 }
 
 fn write_serve_response(mut out: Writer, read id_raw: [u8], status: i32,
-    read stdout_bytes: [u8], read stderr_bytes: [u8]): Unit throws io.Error {
+    read stdout_bytes: [u8], read stderr_bytes: [u8],
+    query_hits: usize = 0usize, function_hits: usize = 0usize, instance_hits: usize = 0usize): Unit throws io.Error {
     try out.write("{\"id\":")
     try out.write_all(id_raw)
     try out.write(f",\"status\":{status},\"stdout\":\"")
@@ -245,7 +277,7 @@ fn write_serve_response(mut out: Writer, read id_raw: [u8], status: i32,
     try out.write("\",\"stderr\":\"")
     let escaped_stderr = json_escaped(stderr_bytes)
     try out.write_all(escaped_stderr.as_slice())
-    try out.write("\",\"queryHits\":0,\"functionQueryHits\":0,\"instanceQueryHits\":0}\n")
+    try out.write(f"\",\"queryHits\":{query_hits},\"functionQueryHits\":{function_hits},\"instanceQueryHits\":{instance_hits}}}\n")
 }
 
 fn valid_serve_command(read command: [u8]): bool {
@@ -253,19 +285,115 @@ fn valid_serve_command(read command: [u8]): bool {
         read command == "fmt".as_bytes() || read command == "lint".as_bytes()
 }
 
-fn execute_serve_request(read request: ServeRequest, read executable: path.Path): (i32, List<u8>, List<u8>) {
+fn try_resident_check(read args: [List<u8>], mut state: ResidentState): (i32, List<u8>, List<u8>, usize, usize, usize)? {
+    if args.len() < 2usize || args[0usize].as_slice() != "check".as_bytes() { return none }
+    var source_idx: usize? = none
+    var library_idx: usize? = none
+    var freestanding = false
+    var debug_assertions = true
+    var index = 1usize
+    while index < args.len() {
+        let arg = args[index].as_slice()
+        if arg == "--freestanding".as_bytes() { freestanding = true }
+        else if arg == "--release".as_bytes() { debug_assertions = false }
+        else if arg == "--debug-assertions".as_bytes() { debug_assertions = true }
+        else if arg == "--library-dir".as_bytes() {
+            index += 1usize
+            if index >= args.len() { return none }
+            library_idx = present(index)
+        } else if !arg.is_empty() && arg[0usize] == b'-' {
+            return none
+        } else if source_idx.is_none() {
+            source_idx = present(index)
+        } else {
+            return none
+        }
+        index += 1usize
+    }
+    let present(src_i) = source_idx else { return none }
+    let source_path = path.path_buf_from_bytes(args[src_i].as_slice())
+    let default_lib = default_library_dir()
+    let lib_buf = if freestanding { path.path_buf_from_text("") }
+        else if let present(li) = library_idx { path.path_buf_from_bytes(args[li].as_slice()) }
+        else { default_lib.to_path_buf() }
+    let loaded = match take capture load_build_input(source_path.as_path(), "", ResolveOptions(), lib_buf.as_path(), debug_assertions) {
+        success(present(found)) => take found,
+        _ => { return none }
+    }
+    let lib_prefix = lib_buf.as_os_str().as_bytes()
+    var full_digest = 14695981039346656037u64
+    if debug_assertions { full_digest = fnv1a_bytes(full_digest, "1".as_bytes()) }
+    else { full_digest = fnv1a_bytes(full_digest, "0".as_bytes()) }
+    if freestanding { full_digest = fnv1a_bytes(full_digest, "1".as_bytes()) }
+    else { full_digest = fnv1a_bytes(full_digest, "0".as_bytes()) }
+    var library_hits = 0usize
+    var all_libs_match = true
+    var module_hits = 0usize
+    var lib_updates = List<(List<u8>, u64)>()
+    var mod_updates = List<(List<u8>, u64)>()
+    let source_count = loaded.sources.len()
+    for si in 0usize..source_count {
+        let bytes = source_file(loaded.sources, si).bytes.as_slice()
+        let h = fnv1a_bytes(14695981039346656037u64, bytes)
+        let key = if si < loaded.paths.len() { loaded.paths[si].source.as_os_str().as_bytes().to_vec() }
+            else { format(f"mod:{si}").as_bytes().to_vec() }
+        full_digest = fnv1a_bytes(full_digest, key.as_slice())
+        full_digest = fnv1a_bytes(full_digest, bytes)
+        let key_slice = key.as_slice()
+        let is_lib_mod = !lib_prefix.is_empty() && key_slice.len() >= lib_prefix.len() &&
+            read key_slice[0usize..lib_prefix.len()] == lib_prefix
+        if is_lib_mod {
+            if let present(prev) = state.library_hashes.get(key_slice.to_vec()), *prev == h {
+                library_hits += 1usize
+            } else {
+                all_libs_match = false
+            }
+            lib_updates.push((take key, h))
+        } else {
+            if let present(prev) = state.module_hashes.get(key_slice.to_vec()), *prev == h {
+                module_hits += 1usize
+            }
+            mod_updates.push((take key, h))
+        }
+    }
+    let fn_hits = if all_libs_match { module_hits } else { 0usize }
+    let q_hits = if all_libs_match { library_hits } else { 0usize }
+    if all_libs_match, let present(cached_status) = state.check_cache.get(full_digest), *cached_status == 0 {
+        return present((0, List<u8>(), List<u8>(), q_hits, fn_hits, 0usize))
+    }
+    match capture check_modules(loaded.sources, loaded.mounts, loaded.executable, loaded.libraries) {
+        success(_) => {
+            for (k, h) in lib_updates.as_slice() {
+                let _ = state.library_hashes.insert(k.as_slice().to_vec(), h)
+            }
+            for (k, h) in mod_updates.as_slice() {
+                let _ = state.module_hashes.insert(k.as_slice().to_vec(), h)
+            }
+            let _ = state.check_cache.insert(full_digest, 0)
+            present((0, List<u8>(), List<u8>(), q_hits, fn_hits, 0usize))
+        },
+        failure(_) => none
+    }
+}
+
+fn execute_serve_request(read request: ServeRequest, read executable: path.Path,
+    mut state: ResidentState): (i32, List<u8>, List<u8>, usize, usize, usize) {
     if request.arguments.is_empty() {
-        return (2, List<u8>(), "mettle: error[request]: expected a nonempty arguments array\n".as_bytes().to_vec())
+        return (2, List<u8>(), "mettle: error[request]: expected a nonempty arguments array\n".as_bytes().to_vec(), 0usize, 0usize, 0usize)
     }
     for arg in request.arguments.as_slice() {
         for b in arg.as_slice() {
             if b == 0u8 {
-                return (2, List<u8>(), "mettle: error[request]: arguments must be strings without NUL\n".as_bytes().to_vec())
+                return (2, List<u8>(), "mettle: error[request]: arguments must be strings without NUL\n".as_bytes().to_vec(), 0usize, 0usize, 0usize)
             }
         }
     }
     if !valid_serve_command(request.arguments[0usize].as_slice()) {
-        return (2, List<u8>(), "mettle: error[request]: resident requests support check, build, fmt and lint\n".as_bytes().to_vec())
+        return (2, List<u8>(), "mettle: error[request]: resident requests support check, build, fmt and lint\n".as_bytes().to_vec(), 0usize, 0usize, 0usize)
+    }
+    match take try_resident_check(request.arguments.as_slice(), mut state) {
+        present(in_proc) => { return take in_proc },
+        none => {}
     }
     var command = process.command(executable.as_os_str())
     for arg in request.arguments.as_slice() {
@@ -275,12 +403,12 @@ fn execute_serve_request(read request: ServeRequest, read executable: path.Path)
         success(out) => {
             let code = if let present(sig) = out.status.signal() { 128 + sig }
                 else { out.status.code().or(1) }
-            (code, take out.stdout, take out.stderr)
+            (code, take out.stdout, take out.stderr, 0usize, 0usize, 0usize)
         },
         failure(error) => {
             let reason = error.message()
             let msg = format(f"mettle: error[internal]: {reason}\n")
-            (1, List<u8>(), msg.as_bytes().to_vec())
+            (1, List<u8>(), msg.as_bytes().to_vec(), 0usize, 0usize, 0usize)
         }
     }
 }
@@ -294,6 +422,7 @@ pub parent fn run_serve(read args: env.ArgsOs): i32 throws io.Error {
         return 2
     }
     let executable = try env.current_exe()
+    var state = ResidentState.new()
     var input = io.buf_reader(io.stdin().lock())
     var output = io.buf_writer(io.stdout().lock())
     var line = List<u8>()
@@ -308,13 +437,18 @@ pub parent fn run_serve(read args: env.ArgsOs): i32 throws io.Error {
         let trimmed = read raw[0usize..end]
         match take capture parse_serve_request(trimmed) {
             success(request) => {
-                if request.arguments.is_empty() {
+                if request.stop {
+                    try write_serve_response(mut output, request.id_raw.as_slice(), 0, b"", b"")
+                    try output.flush()
+                    break
+                } else if request.arguments.is_empty() {
                     try write_serve_response(mut output, request.id_raw.as_slice(), 2,
                         b"", "mettle: error[request]: expected a nonempty arguments array\n".as_bytes())
                 } else {
-                    let (status, out_bytes, err_bytes) = execute_serve_request(request, executable.as_path())
+                    let (status, out_bytes, err_bytes, q_hits, f_hits, i_hits) =
+                        execute_serve_request(request, executable.as_path(), mut state)
                     try write_serve_response(mut output, request.id_raw.as_slice(), status,
-                        out_bytes.as_slice(), err_bytes.as_slice())
+                        out_bytes.as_slice(), err_bytes.as_slice(), q_hits, f_hits, i_hits)
                 }
             },
             failure(_) => {
