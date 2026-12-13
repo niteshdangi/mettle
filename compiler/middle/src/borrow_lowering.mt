@@ -3,7 +3,7 @@
 import alloc.hash_map.Set
 import alloc.vec.List
 import mettle_foundation.Span
-import mettle_frontend.{ AsyncKind, Binding, BodyFacts, CheckedModule, SourceFile, SourceModule, source_file }
+import mettle_frontend.{ AsyncKind, Binding, BodyFacts, CheckedModule, FunctionBodyState, SourceFile, SourceModule, source_file }
 import mettle_frontend as frontend
 import mettle_ir.borrow_ir.{ BorrowBlock, BorrowExit, BorrowFunction, BorrowInstruction, BorrowLocal, BorrowOp,
     BorrowProgram, BorrowStatic, BorrowTerminator, BorrowValue, Destructor, Place, Projection, ValueAccess,
@@ -2481,15 +2481,27 @@ pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read c
             let is_async_ctor = if let present(kind) = facts.async_functions.get(function),
                 let AsyncKind.Constructor(_, _) = *kind { true } else { false }
             let is_reused = reused_functions.contains((module_index + 0usize, function + 0usize))
-            if !is_reused && function < facts.bodies.len() && facts.bodies[function].expression_count() != 0usize &&
-                !signature.is_c_import() {
-                match take capture lower_body(source, facts.bodies[function], context, signature, index, mut types, mut closures) {
-                    success(body) => { lowered = present(take body) },
-                    failure(gap) => { let at = gap.span; gaps.push(at) }
-                }
-            } else if !is_reused && has_source_body && !is_async_ctor {
-                let gap_span = span
-                gaps.push(gap_span)
+            let body_state = if is_reused {
+                FunctionBodyState.Cached
+            } else if function < facts.body_states.len() {
+                facts.body_states[function]
+            } else {
+                FunctionBodyState.Deferred
+            }
+            match body_state {
+                FunctionBodyState.Checked => {
+                    if function < facts.bodies.len() && facts.bodies[function].expression_count() != 0usize &&
+                        !signature.is_c_import() {
+                        match take capture lower_body(source, facts.bodies[function], context, signature, index, mut types, mut closures) {
+                            success(body) => { lowered = present(take body) },
+                            failure(gap) => { let at = gap.span; gaps.push(at) }
+                        }
+                    } else if has_source_body && !is_async_ctor {
+                        let gap_span = span
+                        gaps.push(gap_span)
+                    }
+                },
+                FunctionBodyState.Cached | FunctionBodyState.Deferred | FunctionBodyState.DeclarationOnly => {}
             }
             match take lowered {
                 present(body) => { functions.push(take body) },

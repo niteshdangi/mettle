@@ -1447,6 +1447,7 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
     mut outcome_drop_keys: Set<(usize, usize, usize, usize, usize, usize)>, mut outcome_drops: List<mettle_types.OutcomeType>,
     mut store_drop_seen: Set<u32>, mut store_drops: List<mettle_types.TypeId>): (bool, bool, bool) throws EmitError {
     var storage = List<(usize, DataType)>()
+    var storage_aligns = Map<usize, u64>()
     // Enums whose payloads pass through memory in this function; each gets one scratch slot.
     var enum_slots = List<EnumId>()
     var enum_seen = Set<(usize, usize)>()
@@ -1586,6 +1587,17 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
                     }
                 },
                 Operation.Ext(ext) => {
+                    if (ext.kind == 5u8 || (ext.kind == 6u8 && ext.flags == 2u8)) && ext.a >= block.parameters.len() {
+                        let ext_ty = ext.decode_type()
+                        if let present(lay) = mettle_types.store.layout.object_layout(program.types, ext_ty.id()),
+                            lay.alignment > 16u64 {
+                            let target_idx = base + (ext.a - block.parameters.len())
+                            let prev_align = if let present(cur) = storage_aligns.get(target_idx) { *cur } else { 0u64 }
+                            if lay.alignment > prev_align {
+                                let _ = storage_aligns.insert(target_idx, lay.alignment)
+                            }
+                        }
+                    }
                     if ext.kind == 16u8 {
                         if rotate_widths.insert(ext.scalar.integer_width() + 1000u32) {
                             let ty = llvm_type(ext.scalar)
@@ -1817,6 +1829,9 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
             for (index, value) in storage.as_slice() {
                 append_format(mut out, f"  %v{index} = alloca ")
                 append_data_type(mut out, program, value)
+                if let present(align) = storage_aligns.get(index) {
+                    append_format(mut out, f", align {*align}")
+                }
                 out.push_str("\n")
             }
             for eid in enum_slots.as_slice() {

@@ -812,6 +812,7 @@ fn can_inline_sort_closure<region r>(read context: Context<region r>, closure_ar
     let parsed = read context.source.syntax
     let closure = node(parsed, ungroup(parsed, closure_arg))
     if !closure.kind.is(NodeKind.Closure) || closure.children.end - closure.children.begin != 3u32 { return false }
+    if node(parsed, child(parsed, closure, 1u32)).kind.is(NodeKind.TypeEffect) { return false }
     let inputs = node(parsed, child(parsed, closure, 0u32))
     let expected_params = if by_key { 1u32 } else { 2u32 }
     if inputs.children.end - inputs.children.begin != expected_params { return false }
@@ -880,7 +881,8 @@ internal fn check_sort_call<region r>(read context: Context<region r>, mut body:
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let closure = node(parsed, ungroup(parsed, closure_arg))
-    if !closure.kind.is(NodeKind.Closure) || closure.children.end - closure.children.begin != 3u32 {
+    if !closure.kind.is(NodeKind.Closure) || closure.children.end - closure.children.begin != 3u32 ||
+        node(parsed, child(parsed, closure, 1u32)).kind.is(NodeKind.TypeEffect) {
         let _ = try expression(context, mut body, closure_arg, reachable, false, false, none, false, false, true)
         throw CheckError(CheckPhase.Type, closure.span, "sort comparator must be a closure")
     }
@@ -933,6 +935,24 @@ internal fn check_sort_call<region r>(read context: Context<region r>, mut body:
         let present(cmp_mod) = declared_module(context.sources, *core_root, b"cmp".to_vec()) else { throw unsupported(closure.span) }
         let present(found_ord) = context.declarations[cmp_mod.index].type_names.get(b"Ordering".to_vec()) else { throw unsupported(closure.span) }
         let NominalType.Enumeration(ord_id) = *found_ord else { throw unsupported(closure.span) }
+        let ret_ann = node(parsed, child(parsed, closure, 1u32))
+        let ret_matches = match capture product_pointee(context.sources, context.declarations, context.mounts, context.libraries, context.owner.module_index, none, ret_ann) {
+            success(Pointee.Enumeration(ret_enum)) => ret_enum.is(ord_id),
+            success(_) => false,
+            failure(_) => match capture signature_type(context.types.store, context.sources, context.declarations, context.layouts,
+                context.mounts, context.libraries, context.owner.module_index, ret_ann, true, false, false, true) {
+                success(ret_dt) => if let present(ret_enum) = context.types.store.enumeration_of(ret_dt) { ret_enum.is(ord_id) } else { false },
+                failure(err) => {
+                    match err.phase {
+                        CheckPhase.Feature => false,
+                        _ => { throw err }
+                    }
+                }
+            }
+        }
+        if !ret_matches {
+            throw CheckError(CheckPhase.Type, ret_ann.span, "sort comparator must return Ordering")
+        }
         let exp_ord = ValueType.Enumeration(ord_id)
         let res_o = try expression(context, mut body, closure_body, reachable, false, false, present(exp_ord))
         try require_value_type(context, mut body, res_o, exp_ord, node(parsed, closure_body).span)

@@ -270,9 +270,8 @@ fn check_phase_name(phase: CheckPhase): read Text from static {
     }
 }
 
-fn report_check_error(read source: path.PathInput, read bytes: [u8], error: CheckError,
-    read origins: [Origin], read detail: Text = ""): i32 throws io.Error {
-    var out = io.buf_writer(io.stderr())
+fn write_check_error(mut out: Writer, read source: path.PathInput, read bytes: [u8], error: CheckError,
+    read origins: [Origin], read detail: Text = ""): Unit throws io.Error {
     let phase = check_phase_name(error.phase)
     let canonical = capture fs.canonicalize(source)
     let display = match read canonical {
@@ -286,6 +285,12 @@ fn report_check_error(read source: path.PathInput, read bytes: [u8], error: Chec
     let message = if detail.is_empty() { error.message } else { read detail }
     try write_mapped_issue(mut out, display, bytes, line_starts(bytes), origins, error.span.begin as usize, phase, message)
     try write_diagnostic_help(mut out, message)
+}
+
+fn report_check_error(read source: path.PathInput, read bytes: [u8], error: CheckError,
+    read origins: [Origin], read detail: Text = ""): i32 throws io.Error {
+    var out = io.buf_writer(io.stderr())
+    try write_check_error(mut out, source, bytes, error, origins, detail)
     try out.flush()
     1
 }
@@ -319,7 +324,7 @@ fn check_source(read source: path.Path, read features: List<String>, read librar
     try check_loaded(loaded, true)
 }
 
-fn report_module_error(read loaded: PackageSources, index: usize, error: CheckError, read detail: Text = ""): i32 throws io.Error {
+fn write_module_error(mut out: Writer, read loaded: PackageSources, index: usize, error: CheckError, read detail: Text = ""): Unit throws io.Error {
     let file = loaded.sources[index].file
     let path = read loaded.paths[file]
     let origins = path.expansion.origins.as_slice()
@@ -328,10 +333,17 @@ fn report_module_error(read loaded: PackageSources, index: usize, error: CheckEr
         var description = from_text("")
         diagnostic_names.describe_name(source_file(loaded.sources, file), error, mut description)
         if !description.is_empty() {
-            return try report_check_error(path.source.as_path(), original, error, origins, description.as_text())
+            return try write_check_error(mut out, path.source.as_path(), original, error, origins, description.as_text())
         }
     }
-    try report_check_error(path.source.as_path(), original, error, origins, detail)
+    try write_check_error(mut out, path.source.as_path(), original, error, origins, detail)
+}
+
+fn report_module_error(read loaded: PackageSources, index: usize, error: CheckError, read detail: Text = ""): i32 throws io.Error {
+    var out = io.buf_writer(io.stderr())
+    try write_module_error(mut out, loaded, index, error, detail)
+    try out.flush()
+    1
 }
 
 fn check_loaded(read loaded: PackageSources, executable: bool): i32 throws io.Error {
@@ -342,44 +354,55 @@ fn check_loaded(read loaded: PackageSources, executable: bool): i32 throws io.Er
     }
 }
 
-fn report_compile_error(read loaded: PackageSources, error: CompileError, read detail: Text = ""): i32 throws io.Error {
+fn write_compile_error(mut out: Writer, read loaded: PackageSources, error: CompileError, read detail: Text = ""): Unit throws io.Error {
     match error {
-        CompileError.Check(error) => try report_module_error(loaded, error.span.source as usize, error, detail),
-        CompileError.Lower(LoweringError.Unsupported(span)) => try report_module_error(loaded, span.source as usize,
+        CompileError.Check(error) => try write_module_error(mut out, loaded, error.span.source as usize, error, detail),
+        CompileError.Lower(LoweringError.Unsupported(span)) => try write_module_error(mut out, loaded, span.source as usize,
             CheckError(CheckPhase.Feature, span, "native lowering does not support this construct yet")),
         CompileError.Lower(LoweringError.Invalid(error)) => {
-            let _ = try report_module_error(loaded, error.span.source as usize, CheckError(CheckPhase.Feature, error.span, "internal compiler error: invalid IR"))
+            try write_module_error(mut out, loaded, error.span.source as usize, CheckError(CheckPhase.Feature, error.span, "internal compiler error: invalid IR"))
             let source = error.span.source
             let begin = error.span.begin
             let end = error.span.end
             let violation = error.violation as u32
-            io.eprint(f"mettle: error[internal]: invalid IR (violation {violation}, source {source}:{begin}..{end})\n")
-            1
+            try out.write_line(f"mettle: error[internal]: invalid IR (violation {violation}, source {source}:{begin}..{end})")
         },
         CompileError.Lower(LoweringError.Inconsistent(span)) => {
-            let _ = try report_module_error(loaded, span.source as usize, CheckError(CheckPhase.Feature, span, "internal compiler error: inconsistent lowering facts"))
+            try write_module_error(mut out, loaded, span.source as usize, CheckError(CheckPhase.Feature, span, "internal compiler error: inconsistent lowering facts"))
             let source = span.source
             let begin = span.begin
             let end = span.end
-            io.eprint(f"mettle: error[internal]: inconsistent lowering facts at source {source}:{begin}..{end}\n")
-            1
+            try out.write_line(f"mettle: error[internal]: inconsistent lowering facts at source {source}:{begin}..{end}")
         },
         CompileError.Lower(LoweringError.DelayedBinding(span, repeated)) => {
             let message = if repeated { "cannot assign immutable binding more than once" } else { "binding may be uninitialized" }
-            try report_module_error(loaded, span.source as usize, CheckError(CheckPhase.Type, span, message))
+            try write_module_error(mut out, loaded, span.source as usize, CheckError(CheckPhase.Type, span, message))
         },
-        CompileError.Lower(LoweringError.Borrow(span, _)) => try report_module_error(loaded, span.source as usize,
+        CompileError.Lower(LoweringError.Borrow(span, _)) => try write_module_error(mut out, loaded, span.source as usize,
             CheckError(CheckPhase.Ownership, span, "borrow check failed")),
-        CompileError.Lower(LoweringError.BorrowGap(span)) => try report_module_error(loaded, span.source as usize,
+        CompileError.Lower(LoweringError.BorrowGap(span)) => try write_module_error(mut out, loaded, span.source as usize,
             CheckError(CheckPhase.Feature, span, "borrow checker cannot translate this construct yet")),
         CompileError.Lower(LoweringError.Uninitialized(span)) => {
             let source = span.source
             let begin = span.begin
             let end = span.end
-            io.eprint(f"mettle: error[ownership]: uninitialized value at source {source}:{begin}..{end}\n")
-            1
+            try out.write_line(f"mettle: error[ownership]: uninitialized value at source {source}:{begin}..{end}")
         }
     }
+}
+
+fn report_compile_error(read loaded: PackageSources, error: CompileError, read detail: Text = ""): i32 throws io.Error {
+    var out = io.buf_writer(io.stderr())
+    try write_compile_error(mut out, loaded, error, detail)
+    try out.flush()
+    1
+}
+
+internal fn format_compile_error(read loaded: PackageSources, error: CompileError, read detail: Text = ""): List<u8> throws io.Error {
+    var sink = List<u8>()
+    try write_compile_error(mut sink, loaded, error, detail)
+    try sink.flush()
+    take sink
 }
 
 fn check_graph(read graph: PackageGraph, read library_dir: path.Path, debug_assertions: bool): i32 throws io.Error {

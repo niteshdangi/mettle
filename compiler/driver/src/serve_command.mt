@@ -7,8 +7,8 @@ import std.ffi.{ os_str, os_str_from_text }
 import std.io.{ BufRead, Writer }
 import std.macros.format
 import mettle_packages.{ ResolveOptions, resolve_with }
-import mettle_pipeline.{ QueryCache, check_modules_with_queries }
-import super.{ default_library_dir, is_supported_target, package_input }
+import mettle_pipeline.{ CompileError, LoweringError, QueryCache, check_modules_with_detail, check_modules_with_queries }
+import super.{ default_library_dir, format_compile_error, is_supported_target, package_input }
 import super.sources.{ load_graph, load_single_graph }
 
 type ServeRequest {
@@ -429,17 +429,41 @@ fn try_resident_check(read args: [List<u8>], mut state: ResidentState): (i32, Li
     }
     var detail = from_text("")
     if no_cache {
-        var ephemeral = QueryCache.new()
-        return match capture check_modules_with_queries(loaded.sources, loaded.mounts,
-            loaded.executable, mut detail, loaded.libraries, config_digest, mut ephemeral) {
+        return match capture check_modules_with_detail(loaded.sources, loaded.mounts,
+            loaded.executable, mut detail, loaded.libraries) {
             success(_) => present((0, List<u8>(), List<u8>(), 0usize, 0usize, 0usize)),
-            failure(_) => none
+            failure(error) => match take capture format_compile_error(loaded, error, detail.as_text()) {
+                success(err_bytes) => present((1, List<u8>(), take err_bytes, 0usize, 0usize, 0usize)),
+                failure(_) => none
+            }
         }
     }
     match capture check_modules_with_queries(loaded.sources, loaded.mounts,
         loaded.executable, mut detail, loaded.libraries, config_digest, mut state.queries) {
-        success(stats) => present((0, List<u8>(), List<u8>(), stats.library_hits, stats.function_hits, stats.instance_hits)),
-        failure(_) => none
+        success(stats) => present((0, List<u8>(), List<u8>(), stats.library_import_hits, stats.function_hits, stats.instance_hits)),
+        failure(error) => {
+            let is_remap_miss = match error {
+                CompileError.Lower(LoweringError.BorrowGap(sp)) => sp.source == 0u32 && sp.begin == 0u32 && sp.end == 0u32,
+                _ => false
+            }
+            if is_remap_miss {
+                // Reset poisoned query cache and rebuild in-process so subsequent checks benefit.
+                state.queries = QueryCache.new()
+                var retry_detail = from_text("")
+                return match capture check_modules_with_queries(loaded.sources, loaded.mounts,
+                    loaded.executable, mut retry_detail, loaded.libraries, config_digest, mut state.queries) {
+                    success(stats) => present((0, List<u8>(), List<u8>(), stats.library_import_hits, stats.function_hits, stats.instance_hits)),
+                    failure(retry_err) => match take capture format_compile_error(loaded, retry_err, retry_detail.as_text()) {
+                        success(err_bytes) => present((1, List<u8>(), take err_bytes, 0usize, 0usize, 0usize)),
+                        failure(_) => none
+                    }
+                }
+            }
+            match take capture format_compile_error(loaded, error, detail.as_text()) {
+                success(err_bytes) => present((1, List<u8>(), take err_bytes, 0usize, 0usize, 0usize)),
+                failure(_) => none
+            }
+        }
     }
 }
 

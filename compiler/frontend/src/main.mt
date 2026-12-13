@@ -778,6 +778,13 @@ pub type CheckedConstantArray {
     pub static_storage: bool
 }
 
+pub copy enum FunctionBodyState {
+    Checked,
+    Cached,
+    Deferred,
+    DeclarationOnly
+}
+
 pub type CheckedModule {
     pub constant_arrays: List<CheckedConstantArray>
     pub statics: List<(mettle_types.StaticInitializer, Span)>
@@ -786,6 +793,7 @@ pub type CheckedModule {
     pub products: List<Product>
     pub enumerations: List<Enumeration>
     pub bodies: List<BodyFacts>
+    pub body_states: List<FunctionBodyState>
     pub async_functions: Map<usize, AsyncKind>
     pub entry: usize?
     pub erased_shapes: List<mettle_types.ErasedShape>
@@ -2132,9 +2140,17 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
 }
 
 pub copy type QueryStats {
-    pub library_hits: usize
+    pub library_import_hits: usize
+    pub library_function_hits: usize
     pub function_hits: usize
     pub instance_hits: usize
+}
+
+fn set_body_state(mut body_states: List<List<FunctionBodyState>>, owner: usize, index: usize, state: FunctionBodyState): Unit {
+    while body_states[owner].len() <= index {
+        body_states[owner].push(FunctionBodyState.Deferred)
+    }
+    body_states[owner][index] = state
 }
 
 type FunctionQueryEntry {
@@ -2770,14 +2786,20 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
     var enqueued = Set<(usize, usize)>()
     var instances = Map<(usize, bool, usize, List<(usize, usize, usize)>), FunctionId>()
     var bodies = with_capacity<List<BodyFacts>>(sources.len())
+    var body_states = with_capacity<List<FunctionBodyState>>(sources.len())
     var counts = with_capacity<List<usize>>(sources.len())
     for owner in 0usize..sources.len() {
         let count = declarations[owner].functions.len()
         let is_lib = library_packages.contains(sources[owner].package_index)
         var owner_bodies = with_capacity<BodyFacts>(count)
+        var owner_states = with_capacity<FunctionBodyState>(count)
         var owner_counts = with_capacity<usize>(count)
         for index in 0usize..count {
             owner_bodies.push(BodyFacts.empty())
+            let is_decl_only = declarations[owner].functions[index].is_c_import() || (if let present(kind) = declarations[owner].async_functions.get(index) {
+                match kind { AsyncKind.Constructor(_, _) => true, _ => false }
+            } else { false })
+            owner_states.push(if is_decl_only { FunctionBodyState.DeclarationOnly } else { FunctionBodyState.Deferred })
             owner_counts.push(0usize)
             if !is_lib {
                 let fn_decl = node(source_file(sources, owner).syntax, declarations[owner].functions[index].declaration)
@@ -2797,23 +2819,27 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
             }
         }
         bodies.push(take owner_bodies)
+        body_states.push(take owner_states)
         counts.push(take owner_counts)
     }
-    var declared_product_counts = with_capacity<usize>(sources.len())
-    var declared_enum_counts = with_capacity<usize>(sources.len())
-    for owner in 0usize..sources.len() {
-        declared_product_counts.push(declarations[owner].products.len())
-        declared_enum_counts.push(declarations[owner].enumerations.len())
+    if record_queries {
+        var declared_product_counts = with_capacity<usize>(sources.len())
+        var declared_enum_counts = with_capacity<usize>(sources.len())
+        for owner in 0usize..sources.len() {
+            declared_product_counts.push(declarations[owner].products.len())
+            declared_enum_counts.push(declarations[owner].enumerations.len())
+        }
+        registry.store.seal_declared_nominals(declared_product_counts.as_slice(), declared_enum_counts.as_slice())
     }
-    registry.store.seal_declared_nominals(declared_product_counts.as_slice(), declared_enum_counts.as_slice())
     phase_time("defaults and setup", mut clock)
-    var query_stats = QueryStats(0usize, 0usize, 0usize)
+    var query_stats = QueryStats(0usize, 0usize, 0usize, 0usize)
     var cur_lib_digests = Map<List<u8>, u64>()
     var eligible_concrete = Set<(usize, usize)>()
     var cur_body_hashes = Map<(usize, usize), u64>()
     var decl_fingerprint = 0u64
     var can_reuse = false
     var reusable_lib_pkgs = Set<usize>()
+    var reused_lib_pkgs = Set<usize>()
     var dirty_fns = Set<(usize, usize)>()
     var reusable_instances = Set<(usize, bool, usize, List<(usize, usize, usize)>)>()
     var reused_spec_keys = List<(usize, bool, usize, List<(usize, usize, usize)>)>()
@@ -2972,6 +2998,7 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                 let is_lib_fn = library_packages.contains(sources[owner].package_index)
                 if !is_lib_fn || reusable_lib_pkgs.contains(sources[owner].package_index) {
                     let first_reuse = reused_fns.insert((owner + 0usize, id.index + 0usize))
+                    set_body_state(mut body_states, owner, id.index, FunctionBodyState.Cached)
                     var lib_walk = List<(usize, usize)>()
                     for callee in pe.callees.as_slice() {
                         let c0 = callee.0
@@ -2980,7 +3007,11 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                             pending.push_back(DefinitionWork(FunctionId(c0 + 0usize, c1 + 0usize), List<GenericArgument>()))
                         } else if c0 < sources.len() && reusable_lib_pkgs.contains(sources[c0].package_index) &&
                             prev.functions.contains_key((c0 + 0usize, c1 + 0usize)) && reused_fns.insert((c0 + 0usize, c1 + 0usize)) {
-                            query_stats.library_hits += 1usize
+                            set_body_state(mut body_states, c0, c1, FunctionBodyState.Cached)
+                            query_stats.library_function_hits += 1usize
+                            if reused_lib_pkgs.insert(sources[c0].package_index + 0usize) {
+                                query_stats.library_import_hits += 1usize
+                            }
                             lib_walk.push((c0 + 0usize, c1 + 0usize))
                         }
                     }
@@ -2995,7 +3026,11 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                                 let lc1 = lcallee.1
                                 if lc0 < sources.len() && reusable_lib_pkgs.contains(sources[lc0].package_index) &&
                                     prev.functions.contains_key((lc0 + 0usize, lc1 + 0usize)) && reused_fns.insert((lc0 + 0usize, lc1 + 0usize)) {
-                                    query_stats.library_hits += 1usize
+                                    set_body_state(mut body_states, lc0, lc1, FunctionBodyState.Cached)
+                                    query_stats.library_function_hits += 1usize
+                                    if reused_lib_pkgs.insert(sources[lc0].package_index + 0usize) {
+                                        query_stats.library_import_hits += 1usize
+                                    }
                                     lib_walk.push((lc0 + 0usize, lc1 + 0usize))
                                 }
                             }
@@ -3004,7 +3039,10 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                     let _ = next_functions.insert((owner + 0usize, id.index + 0usize), clone_fn_entry(pe))
                     if first_reuse {
                         if is_lib_fn {
-                            query_stats.library_hits += 1usize
+                            query_stats.library_function_hits += 1usize
+                            if reused_lib_pkgs.insert(sources[owner].package_index + 0usize) {
+                                query_stats.library_import_hits += 1usize
+                            }
                         } else {
                             query_stats.function_hits += 1usize
                         }
@@ -3013,12 +3051,12 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                 }
             }
         }
+        let is_decl_only_fn = declarations[owner].functions[id.index].is_c_import() || (if let present(kind) = declarations[owner].async_functions.get(id.index) {
+            match kind { AsyncKind.Constructor(_, _) => true, _ => false }
+        } else { false })
         let checked = {
             let function = read declarations[owner].functions[id.index]
-            let is_async_ctor = if let present(kind) = declarations[owner].async_functions.get(id.index) {
-                match kind { AsyncKind.Constructor(_, _) => true, _ => false }
-            } else { false }
-            if function.is_c_import() || is_async_ctor {
+            if is_decl_only_fn {
                 CheckedDefinition.Body(BodyFacts.empty(), 0usize, List<Specialization>())
             } else {
                 let context = Context(source_file(sources, owner), read sources, id, read declarations,
@@ -3172,12 +3210,25 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
             let effect = request.effect
             let prev_reused_len = reused_spec_keys.len()
             let target = try intern_specialization(mut registry.store, take request, sources, product_states,
-                mut declarations, mut instances, mut pending, reusable_instances, mut reused_spec_keys, mut new_instance_keys)
+                mut declarations, mut instances, mut pending, record_queries, reusable_instances, mut reused_spec_keys, mut new_instance_keys)
             let _ = enqueued.insert((target.module_index, target.index))
             if record_queries {
                 if reused_spec_keys.len() > prev_reused_len {
                     let rk = clone_spec_key(reused_spec_keys[reused_spec_keys.len() - 1usize])
                     let _ = reused_fns.insert((target.module_index + 0usize, target.index + 0usize))
+                    set_body_state(mut body_states, target.module_index, target.index, FunctionBodyState.Cached)
+                    if target.module_index < sources.len() && library_packages.contains(sources[target.module_index].package_index) &&
+                        reused_lib_pkgs.insert(sources[target.module_index].package_index + 0usize) {
+                        query_stats.library_import_hits += 1usize
+                    }
+                    if let present(prev) = queries.snapshot.as_view(), let present(ie) = prev.instances.get(rk) {
+                        for ic in ie.callees.as_slice() {
+                            if ic.0 < sources.len() && library_packages.contains(sources[ic.0].package_index) &&
+                                reused_lib_pkgs.insert(sources[ic.0].package_index + 0usize) {
+                                query_stats.library_import_hits += 1usize
+                            }
+                        }
+                    }
                     let _ = all_instance_keys.insert((target.module_index, target.index), clone_spec_key(rk))
                     fn_spec_callees.push(take rk)
                 } else if let present(nk) = new_instance_keys.get((target.module_index, target.index)) {
@@ -3326,6 +3377,8 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
             counts[owner].push(0usize)
         }
         bodies[owner][id.index] = take facts
+        set_body_state(mut body_states, owner, id.index,
+            if is_decl_only_fn { FunctionBodyState.DeclarationOnly } else { FunctionBodyState.Checked })
         counts[owner][id.index] = count
     }
     for owner in 0usize..sources.len() {
@@ -3333,6 +3386,9 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
         while bodies[owner].len() < total {
             bodies[owner].push(BodyFacts.empty())
             counts[owner].push(0usize)
+        }
+        while body_states[owner].len() < total {
+            body_states[owner].push(FunctionBodyState.Deferred)
         }
     }
     phase_time("check bodies", mut clock)
@@ -3452,6 +3508,7 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
         entry = present(index)
     }
     bodies.reverse()
+    body_states.reverse()
     product_states.reverse()
     {
         var await_edges = Map<(usize, usize), List<(ProductId, Span)>>()
@@ -3527,6 +3584,7 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
     for scope in take declarations {
         let locals = read counts[result.len()]
         var scope_bodies = bodies.pop().or_panic()
+        let scope_states = body_states.pop().or_panic()
         if !values.is_empty() {
             for index in 0usize..scope_bodies.len() {
                 scope_bodies[index].resolve_constants(values)
@@ -3553,7 +3611,7 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
             core.mem.replace(mut registry.store, mettle_types.TypeStore.new())
         } else { mettle_types.TypeStore.new() }
         result.push(CheckedModule(take arrays, take storage, take scope.callables, take functions, take products, take scope.enumerations,
-            take scope_bodies, take scope.async_functions, if result.is_empty() { entry } else { none }, take scope.erased_shapes, take store,
+            take scope_bodies, take scope_states, take scope.async_functions, if result.is_empty() { entry } else { none }, take scope.erased_shapes, take store,
             Map<usize, FunctionId>()))
     }
     if !deferred_helpers.is_empty() && !result.is_empty() {
@@ -3566,6 +3624,7 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
             result[owner].functions.push(Function(init_node, init_node, dt, List<DataType>(), false, locals,
                 InlineHint.Default, false, false, none, none, none, none, List<usize>()))
             result[owner].bodies.push(take facts)
+            result[owner].body_states.push(FunctionBodyState.Checked)
             let _ = result[0usize].constant_helpers.insert(cidx, FunctionId(owner, fn_idx))
         }
     }

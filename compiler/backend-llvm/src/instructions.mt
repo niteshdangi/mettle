@@ -173,7 +173,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
     }
     if k == 6u8 {
         let ty = op.decode_type()
-        let vol = if op.flags != 0u8 { " volatile" } else { "" }
+        let vol = if (op.flags & 1u8) != 0u8 { " volatile" } else { "" }
         if !is_unit_type(ty) {
             if is_bool_type(ty) {
                 let deref = needs_place_deref(program, function, block, ty, op.b)

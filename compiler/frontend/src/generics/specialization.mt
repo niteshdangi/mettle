@@ -1889,6 +1889,7 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
     read layouts: List<List<ProductState>>, mut declarations: List<Declarations>,
     mut instances: Map<(usize, bool, usize, List<(usize, usize, usize)>), FunctionId>,
     mut pending: Deque<DefinitionWork>,
+    record_queries: bool,
     read reusable_instances: Set<(usize, bool, usize, List<(usize, usize, usize)>)>,
     mut reused_keys: List<(usize, bool, usize, List<(usize, usize, usize)>)>,
     mut new_instance_keys: Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>): FunctionId throws CheckError {
@@ -1928,16 +1929,21 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
                 take parameters, false, 0usize, InlineHint.Default, false, false, none, none, none, none, List<usize>()))
             let default_index = index
             let _ = declarations[owner].interface_defaults.insert(take default_index, (definition, instance))
-            let stable_ok = store.is_declared_product(self_type) && store.is_declared_product(other_type)
-            let is_reusable = stable_ok && reusable_instances.contains(key)
-            let key_copy = (key.0, key.1, key.2, key.3.as_slice().to_vec())
-            let _ = instances.insert(take key, FunctionId(owner, index))
-            if is_reusable {
-                reused_keys.push(take key_copy)
-            } else {
-                if stable_ok {
-                    let _ = new_instance_keys.insert((owner, index), take key_copy)
+            if record_queries {
+                let stable_ok = store.is_declared_product(self_type) && store.is_declared_product(other_type)
+                let is_reusable = stable_ok && reusable_instances.contains(key)
+                let key_copy = (key.0, key.1, key.2, key.3.as_slice().to_vec())
+                let _ = instances.insert(take key, FunctionId(owner, index))
+                if is_reusable {
+                    reused_keys.push(take key_copy)
+                } else {
+                    if stable_ok {
+                        let _ = new_instance_keys.insert((owner, index), take key_copy)
+                    }
+                    pending.push_back(DefinitionWork(FunctionId(owner, index), List<GenericArgument>()))
                 }
+            } else {
+                let _ = instances.insert(take key, FunctionId(owner, index))
                 pending.push_back(DefinitionWork(FunctionId(owner, index), List<GenericArgument>()))
             }
             return FunctionId(owner, index)
@@ -1959,32 +1965,34 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
     let key = (owner, false, declaration, take types)
     if let present(existing) = instances.get(key) { return *existing }
     var stable_types = List<(usize, usize, usize)>()
-    var stable_ok = true
-    for argument in explicit.as_slice() {
-        match argument {
-            GenericArgument.Store(tid) => {
-                stable_types.push((950usize, 0usize, 0usize))
-                if !store.push_structural_type_key(tid, mut stable_types) {
+    var stable_ok = record_queries
+    if record_queries {
+        for argument in explicit.as_slice() {
+            match argument {
+                GenericArgument.Store(tid) => {
+                    stable_types.push((950usize, 0usize, 0usize))
+                    if !store.push_structural_type_key(tid, mut stable_types) {
+                        stable_ok = false
+                        break
+                    }
+                },
+                GenericArgument.Constant(sc, val) => {
+                    stable_types.push((952usize, sc as usize, val as usize))
+                    stable_types.push((953usize, (val >> 64u128) as usize, 0usize))
+                },
+                GenericArgument.DirectCallback(_) => {
                     stable_ok = false
                     break
                 }
-            },
-            GenericArgument.Constant(sc, val) => {
-                stable_types.push((952usize, sc as usize, val as usize))
-                stable_types.push((953usize, (val >> 64u128) as usize, 0usize))
-            },
-            GenericArgument.DirectCallback(_) => {
-                stable_ok = false
-                break
             }
         }
-    }
-    if stable_ok {
-        for dt in read_types.as_slice() {
-            stable_types.push((951usize, 0usize, 0usize))
-            if !store.push_structural_type_key(dt.id(), mut stable_types) {
-                stable_ok = false
-                break
+        if stable_ok {
+            for dt in read_types.as_slice() {
+                stable_types.push((951usize, 0usize, 0usize))
+                if !store.push_structural_type_key(dt.id(), mut stable_types) {
+                    stable_ok = false
+                    break
+                }
             }
         }
     }

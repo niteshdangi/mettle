@@ -655,7 +655,7 @@ fn compatible_fat_ptr(read program: Program, expected: DataType, actual: DataTyp
     compatible_byte_fat_ptr(program, expected, actual)
 }
 
-fn backing_array_byte_size(arr: ScalarArray): u64? {
+fn backing_array_layout(arr: ScalarArray): (u64, u64)? {
     let elem_bytes = match arr.element {
         Scalar.U8 => 1u64,
         Scalar.U16 => 2u64,
@@ -664,7 +664,18 @@ fn backing_array_byte_size(arr: ScalarArray): u64? {
         Scalar.U128 => 16u64,
         _ => { return none }
     }
-    present((arr.count as u64) * elem_bytes)
+    present(((arr.count as u64) * elem_bytes, elem_bytes))
+}
+
+fn is_local_storage_slot(read block: Block, slot: usize): bool {
+    let params = block.parameters.len()
+    if slot < params { return false }
+    let instr = slot - params
+    if instr >= block.instructions.len() { return false }
+    match read block.instructions[instr].operation {
+        Operation.LocalStorage(_, _) => true,
+        _ => false
+    }
 }
 
 fn ext6_pointee_matches_stored(read program: Program, pointee: Pointee, stored_ty: DataType): bool {
@@ -681,14 +692,7 @@ fn ext6_pointee_matches_stored(read program: Program, pointee: Pointee, stored_t
             if let present(sid) = program.types.enumeration_of(stored_ty) { id.is(sid) } else { false }
         },
         Pointee.Array(arr) => {
-            if let present(sarr) = program.types.array_of(stored_ty) {
-                return arr.is(sarr)
-            }
-            if let present(cap) = backing_array_byte_size(arr),
-                let present(lay) = mettle_types.store.layout.object_layout(program.types, stored_ty.id()) {
-                return lay.size <= cap
-            }
-            false
+            if let present(sarr) = program.types.array_of(stored_ty) { arr.is(sarr) } else { false }
         },
         Pointee.Optional(payload) => {
             if let present(sp) = program.types.optional_payload_of(stored_ty) {
@@ -960,13 +964,27 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         return result
     }
     if k == 6u8 {
-        if ext.flags > 1u8 || ext.a >= values.len() || ext.b >= values.len() {
+        if ext.flags > 2u8 || ext.a >= values.len() || ext.b >= values.len() {
             throw InvalidIr(Violation.Operand, span)
         }
         let stored_ty = ext.decode_type()
         try verify_ext_decoded_type(program, stored_ty, span)
         let dest_ty = values[ext.a]
-        if !(is_pointer_like(program, dest_ty) || is_enum_place_value(program, dest_ty)) ||
+        if ext.flags == 2u8 {
+            // Explicit raw backing-storage spill (emitted only for LocalStorage arrays).
+            var raw_ok = false
+            if is_local_storage_slot(block, ext.a),
+                let present(place_info) = program.types.place_of(dest_ty) {
+                let (pointee, access) = place_info
+                if let Pointee.Array(arr) = pointee, let PointerAccess.Mut = access,
+                    let present((cap, arr_align)) = backing_array_layout(arr),
+                    let present(lay) = mettle_types.store.layout.object_layout(program.types, stored_ty.id()) {
+                    let needed_align = if lay.alignment > 16u64 { 16u64 } else { lay.alignment }
+                    raw_ok = lay.size <= cap && needed_align <= arr_align
+                }
+            }
+            if !raw_ok { throw InvalidIr(Violation.Operand, span) }
+        } else if !(is_pointer_like(program, dest_ty) || is_enum_place_value(program, dest_ty)) ||
             !ext6_dest_compatible(program, dest_ty, stored_ty) {
             throw InvalidIr(Violation.Operand, span)
         }

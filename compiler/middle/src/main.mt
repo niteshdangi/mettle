@@ -114,10 +114,10 @@ internal fn store_builtin_scalar(id: TypeId): Scalar? {
 
 internal fn store_backing_array(size: u64, align: u64): ScalarArray {
     if size == 0u64 { return ScalarArray(Scalar.U8, 1usize) }
-    if align >= 16u64 && (size % 16u64) == 0u64 { return ScalarArray(Scalar.U128, (size / 16u64) as usize) }
-    if align >= 8u64 && (size % 8u64) == 0u64 { return ScalarArray(Scalar.U64, (size / 8u64) as usize) }
-    if align >= 4u64 && (size % 4u64) == 0u64 { return ScalarArray(Scalar.U32, (size / 4u64) as usize) }
-    if align >= 2u64 && (size % 2u64) == 0u64 { return ScalarArray(Scalar.U16, (size / 2u64) as usize) }
+    if align >= 16u64 { return ScalarArray(Scalar.U128, ((size + 15u64) / 16u64) as usize) }
+    if align >= 8u64 { return ScalarArray(Scalar.U64, ((size + 7u64) / 8u64) as usize) }
+    if align >= 4u64 { return ScalarArray(Scalar.U32, ((size + 3u64) / 4u64) as usize) }
+    if align >= 2u64 { return ScalarArray(Scalar.U16, ((size + 1u64) / 2u64) as usize) }
     ScalarArray(Scalar.U8, size as usize)
 }
 
@@ -138,7 +138,7 @@ internal fn spill_store_value<region r>(mut builder: Builder<region r>, read che
     let arr = store_backing_array(lay.size, lay.alignment)
     let place = try emit_zero_array_place(mut builder, arr, span)
     if lay.size > 0u64 {
-        builder.emit(Operation.Ext(ExtOp.make(6u8, value.value_type, place.slot, value.slot)), Scalar.Unit, span)
+        builder.emit(Operation.Ext(ExtOp.make(6u8, value.value_type, place.slot, value.slot, 0usize, 2u8)), Scalar.Unit, span)
         let _ = try builder.pop_value(span)
     }
     (place, lay.size)
@@ -2294,6 +2294,7 @@ fn report_borrows_with_queries(read sources: List<SourceModule>, mut checked: Li
     var offsets = List<usize>()
     var program = lower_borrow_program_with_reused(sources, checked, mut store, mut gaps, reused_fns, mut offsets)
     var cached_summaries = List<FunctionEffects?>()
+    var remap_failed = false
     if !reused_fns.is_empty() {
         for _ in 0usize..program.functions.len() { cached_summaries.push(none) }
         for m in 0usize..checked.len() {
@@ -2314,11 +2315,15 @@ fn report_borrows_with_queries(read sources: List<SourceModule>, mut checked: Li
                         cached_summaries[idx] = present(take eff)
                     },
                     none => {
-                        gaps.push(Span(0, 0, 0))
+                        remap_failed = true
                     }
                 }
             }
         }
+    }
+    if remap_failed {
+        checked[0usize].types = take store
+        throw LoweringError.BorrowGap(Span(0, 0, 0))
     }
     var out_summaries = List<FunctionEffects>()
     let errors = check_program_with_summaries(mut program, store, cached_summaries, mut out_summaries)
