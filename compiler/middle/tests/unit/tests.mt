@@ -35,13 +35,14 @@ fn lower_mounted_test(read app: [u8], read library: [u8]): VerifiedProgram throw
 fn lower_dependent_copy_pointer_product(): Unit throws LoweringError {
     let app = b"copy type Handle<T: unsized> { pointer: ptr<mut T> }\nfn wrap<T: unsized>(p: ptr<mut T>): Handle<T> { Handle(p) }\nfn forward<T: unsized>(p: Handle<T>): Handle<T> { p }\nfn thin(p: Handle<u8>): Handle<u8> { forward<u8>(p) }\nfn wide(mut bytes: [u8]): i32 { let wrapped: Handle<[u8]> = wrap<[u8]>((mut bytes) as ptr<mut [u8]>); let returned = forward<[u8]>(wrapped); let view = unsafe { read *returned.pointer }; if view.len() == 2usize && view[1usize] == 22u8 { 0 } else { 1 } }\nfn main(): i32 { var bytes = [20u8, 22u8]; wide(mut bytes) }"
     let verified = try lower_mounted_test(app, b"")
-    let unit = read verified.program().modules[0usize]
-    let DataType.Product(thin) = unit.functions[0usize].result else { core.panic.panic("expected nominal thin wrapper") }
-    let wide_pointer = DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut)
+    let program = verified.program()
+    let unit = read program.modules[0usize]
+    let present(thin) = program.types.product_of(unit.functions[0usize].result) else { core.panic.panic("expected nominal thin wrapper") }
+    let wide_pointer = program.types.byte_slice_pointer(mettle_types.PointerAccess.Mut)
     var wide: ProductId? = none
     for function in unit.functions.as_slice() {
-        if let DataType.Product(id) = function.result, function.parameters.len() == 1usize,
-            function.parameters[0usize].is(DataType.Product(id)),
+        if let present(id) = program.types.product_of(function.result), function.parameters.len() == 1usize,
+            function.parameters[0usize].is(program.types.product_data(id)),
             let present(product) = unit.products[id.index].as_view(), product.fields[0usize].is(wide_pointer) {
             wide = present(id)
         }
@@ -53,8 +54,9 @@ fn lower_dependent_copy_pointer_product(): Unit throws LoweringError {
 fn lower_dependent_byte_slice_pointer(): Unit throws LoweringError {
     let app = b"fn forward<T: unsized>(p: ptr<mut T>): ptr<mut T> { p }\nfn thin(p: ptr<mut u8>): ptr<mut u8> { forward<u8>(p) }\nfn inspect(mut bytes: [u8]): i32 { let p = forward<[u8]>((mut bytes) as ptr<mut [u8]>); let length = unsafe { (read *p).len() }; let view = unsafe { read *p }; if length == 2usize && view[1usize] == 22u8 { 0 } else { 1 } }\nfn main(): i32 { var bytes = [20u8, 22u8]; inspect(mut bytes) }"
     let verified = try lower_mounted_test(app, b"")
-    let mut_bytes = DataType.ByteSlicePointer(mettle_types.PointerAccess.Mut)
-    let mut_byte = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
+    let program = verified.program()
+    let mut_bytes = program.types.byte_slice_pointer(mettle_types.PointerAccess.Mut)
+    let mut_byte = program.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
     var thin = 0usize
     var wide = false
     let functions = read verified.program().modules[0usize].functions
@@ -118,9 +120,11 @@ fn lower_owned_regional_cursor(): Unit throws LoweringError {
     let app = b"type Cursor<region r> { values: read [usize] from r; index: usize }\nextend<region r> Cursor<region r> { mut fn next(): usize { let value = self.values[self.index]; self.index += 1usize; value } }\nfn sum<region r>(read values: [usize] from r): usize { var cursor = Cursor(read values, 0usize); cursor.next() + cursor.next() }\nfn main(): i32 { let entries = [7usize, 11usize]; if sum(read entries[..]) == 18usize { 0 } else { 1 } }"
     let verified = try lower_mounted_test(app, b"")
     var keeps_region = false
-    for function in verified.program().modules[0usize].functions.as_slice() {
+    let program = verified.program()
+    for function in program.modules[0usize].functions.as_slice() {
         for root in function.owned.as_slice() {
-            if let DataType.RegionProduct(_, mettle_types.SliceBacking.Parameter(0usize)) = root.value_type {
+            if let present((_, backing)) = program.types.region_product_of(root.value_type),
+                let mettle_types.SliceBacking.Parameter(0usize) = backing {
                 keeps_region = true
             }
         }
@@ -135,19 +139,21 @@ fn lower_readonly_regional_product_fields(): Unit throws LoweringError {
         b"")
     let program = verified.program()
     let size = read program.modules[0usize].functions[0usize]
-    let DataType.Place(Pointee.Product(cursor), PointerAccess.Read) = size.parameters[0usize] else {
+    let present(cursor) = program.types.read_product_place(size.parameters[0usize]) else {
         core.panic.panic("regional owner must enter the function as a readonly place")
     }
-    let DataType.Product(id) = mettle_ir.nominal_product(program, cursor).or_panic().fields[0usize] else {
+    let present(id) = program.types.product_of(mettle_ir.nominal_product(program, cursor).or_panic().fields[0usize]) else {
         core.panic.panic("the nested storage must retain its product identity")
     }
-    assert(mettle_ir.nominal_product(program, cursor).or_panic().fields[2usize].is(DataType.Place(Pointee.Product(ProductId(0usize, 0usize)), PointerAccess.Read)),
+    assert(mettle_ir.nominal_product(program, cursor).or_panic().fields[2usize].is(program.types.place(Pointee.Product(ProductId(0usize, 0usize)), PointerAccess.Read)),
         "a stored readonly reference must retain its pointee identity")
     let fields = read mettle_ir.nominal_product(program, id).or_panic().fields
-    let DataType.TrackedSlice(SliceElement.Product(entry), SliceBacking.Anonymous) = fields[1usize] else {
+    let present((el1, sb1)) = program.types.tracked_slice_of(fields[1usize]) else {
         core.panic.panic("the non-Copy slice element must keep its nominal identity")
     }
-    assert(fields[0usize].is(DataType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) && entry.is(ProductId(0usize, 0usize)),
+    let SliceElement.Product(entry) = el1 else { core.panic.panic("the non-Copy slice element must keep its nominal identity") }
+    let SliceBacking.Anonymous = sb1 else { core.panic.panic("the non-Copy slice element must keep its nominal identity") }
+    assert(fields[0usize].is(program.types.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic()) && entry.is(ProductId(0usize, 0usize)),
         "both readonly fields must retain their element types")
 }
 
@@ -158,7 +164,7 @@ fn lower_concrete_specialized_destructor(): Unit throws LoweringError {
         b"copy type T {}\npub type Guard<T> { value: T; other: usize; drop { self.other = core.mem.size_of<T>() + core.mem.size_of<Self>() } }\npub alias Guard32 = Guard<i32>")
     let program = verified.program()
     let user = read program.modules[0usize].functions[0usize]
-    let DataType.Product(product) = user.parameters[0usize] else { core.panic.panic("expected an owned specialized parameter") }
+    let present(product) = program.types.product_of(user.parameters[0usize]) else { core.panic.panic("expected an owned specialized parameter") }
     let specialized = mettle_ir.product(program, product).or_panic()
     let destructor_id = specialized.destructor
     let destructor = destructor_id.or_panic()
@@ -208,7 +214,7 @@ fn forward_nominal_raw_pointer(): Unit throws LoweringError {
         b"pub copy type Bucket<T> { value: T }")
     let program = verified.program()
     let output = program.modules[0usize].functions[0usize].result
-    let DataType.Pointer(pointer) = output else { core.panic.panic("expected a raw pointer return") }
+    let present(pointer) = program.types.pointer_of(output) else { core.panic.panic("expected a raw pointer return") }
     let Pointee.Product(id) = pointer.pointee else { core.panic.panic("nominal pointee was erased") }
     assert(id.module_index == 1usize, "pointer must retain its defining module")
 }
@@ -220,14 +226,14 @@ fn lower_nominal_pointer_fields(): Unit throws LoweringError {
         b"pub copy type Node { pub next: ptr<mut Node> }\npub copy type Target<T> { value: T }\npub type Guard<A> { pointer: ptr<mut A>; drop { let _ = self.pointer } }\npub alias Guard32 = Guard<Target<i32>>")
     let program = verified.program()
     let function = read program.modules[0usize].functions[0usize]
-    let DataType.Pointer(pointer) = function.result else { core.panic.panic("expected a pointer result") }
+    let present(pointer) = program.types.pointer_of(function.result) else { core.panic.panic("expected a pointer result") }
     let Pointee.Product(node) = pointer.pointee else { core.panic.panic("expected a nominal pointee") }
     let layout = mettle_ir.product(program, node).or_panic()
-    let exact = DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Product(node)))
+    let exact = program.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Product(node)))
     assert(node.module_index == 1usize && layout.fields[0usize].is(exact) &&
         function.parameters[0usize].is(exact) && function.result.is(exact),
         "recursive pointer must retain exact access and pointee in storage and transport")
-    let DataType.Product(guard) = program.modules[0usize].functions[1usize].parameters[0usize] else {
+    let present(guard) = program.types.product_of(program.modules[0usize].functions[1usize].parameters[0usize]) else {
         core.panic.panic("expected a specialized owner")
     }
     assert(mettle_ir.product(program, guard).or_panic().destructor.is_present(),
@@ -271,12 +277,12 @@ fn lower_throwing_copy_tuple(): Unit throws LoweringError {
         b"import dependency.{Layout, Pair, extent}\nfn readback(fail: bool): i32 throws i32 { let pair: Pair = try extent<u8>(fail); (pair.0.size + pair.1) as i32 }\nfn main(): i32 { 0 }",
         b"pub copy type Layout { pub size: usize }\npub alias Pair = (Layout, usize)\npub fn extent<T>(fail: bool): (Layout, usize) throws i32 { if fail { throw 7i32 } else { (Layout(16usize), 26usize) } }")
     let program = verified.program()
-    let DataType.Product(product) = program.modules[1usize].functions[0usize].result else {
+    let present(product) = program.types.product_of(program.modules[1usize].functions[0usize].result) else {
         core.panic.panic("expected a structural tuple result")
     }
     let tuple = mettle_ir.product(program, product).or_panic()
-    let DataType.Product(layout) = tuple.fields[0usize] else { core.panic.panic("lost the nominal tuple element") }
-    assert(layout.module_index == 1usize && tuple.copyable && tuple.fields[1usize].is(DataType.Scalar(Scalar.Usize)),
+    let present(layout) = program.types.product_of(tuple.fields[0usize]) else { core.panic.panic("lost the nominal tuple element") }
+    assert(layout.module_index == 1usize && tuple.copyable && tuple.fields[1usize].is(DataType.from_scalar(Scalar.Usize)),
         "throwing specialization must preserve ordered element identities")
     let mounts = alloc.vec.from_array([Map<List<u8>, usize>()])
     let source = b"copy type Layout { size: usize }\ncopy type Other { size: usize }\nfn wrong<T>(): (Layout, usize) throws i32 { (Other(16usize), 26usize) }"
@@ -365,7 +371,7 @@ fn lower_dependent_owned_result(): Unit throws LoweringError {
     let program = verified.program()
     let consumer = read program.modules[0usize].functions[0usize]
     let expected = program.modules[0usize].functions[1usize].parameters[0usize]
-    let DataType.Product(product) = expected else { core.panic.panic("expected a concrete owner result") }
+    let present(product) = program.types.product_of(expected) else { core.panic.panic("expected a concrete owner result") }
     let owner = mettle_ir.product(program, product).or_panic()
     assert(!owner.copyable && owner.destructor.is_present(), "dependent result must retain its destructor")
     var constructed = false
@@ -446,7 +452,7 @@ fn lower_new_dependent_owner_with_destructor(): Unit throws LoweringError {
     for block in consumer.blocks.as_slice() {
         for instruction in block.instructions.as_slice() {
             if let Operation.DropOwned(root) = instruction.operation {
-                let DataType.Product(product) = consumer.owned[root].value_type else {
+                let present(product) = program.types.product_of(consumer.owned[root].value_type) else {
                     core.panic.panic("expected the inferred owner")
                 }
                 let destructor_id = mettle_ir.product(program, product).or_panic().destructor
@@ -539,7 +545,7 @@ fn lower_destructor_raw_witness_call(): Unit throws LoweringError {
         b"import dependency.{Global, Guard, Layout, make}\nfn dispose(p: ptr<mut u8>, layout: Layout, allocator: ptr<mut Global>): Unit { let guard = unsafe { make<Global>(p, layout, allocator) }; let _ = take guard }\nfn register(take guard: Guard<Global>): Unit { let _ = take guard }\nfn main(): i32 { 42 }",
         b"pub copy type Layout { size: usize }\npub unsafe interface Allocator { mut unsafe fn deallocate(p: ptr<mut u8>, layout: Layout): Unit; }\npub copy type Global { count: usize }\nunsafe extend Global implements Allocator { mut unsafe fn deallocate(p: ptr<mut u8>, layout: Layout): Unit { self.count = layout.size } }\npub type Guard<A: Allocator> { p: ptr<mut u8>; layout: Layout; a: ptr<mut A>; drop { if self.layout.size != 0usize { unsafe { (*self.a).deallocate(self.p, self.layout) } } } }\npub unsafe const fn make<A: Allocator>(p: ptr<mut u8>, layout: Layout, a: ptr<mut A>): Guard<A> { Guard(p, layout, a) }")
     let program = verified.program()
-    let DataType.Product(guard) = program.modules[0usize].functions[1usize].parameters[0usize] else {
+    let present(guard) = program.types.product_of(program.modules[0usize].functions[1usize].parameters[0usize]) else {
         core.panic.panic("expected a specialized owner")
     }
     let product = mettle_ir.product(program, guard).or_panic()
@@ -550,11 +556,11 @@ fn lower_destructor_raw_witness_call(): Unit throws LoweringError {
             match read instruction.operation {
                 Operation.RawWitnessCall(target, field, arguments) => {
                     let witness = read program.modules[target.module_index].functions[target.index]
-                    let DataType.Place(Pointee.Product(allocator), PointerAccess.Mut) = witness.parameters[0usize] else {
+                    let present(allocator) = program.types.mut_product_place(witness.parameters[0usize]) else {
                         core.panic.panic("expected a mutable witness receiver")
                     }
                     assert(field == 2usize && arguments.len() == 3usize && witness.unsafe_call &&
-                        product.fields[field].is(DataType.Pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Product(allocator)))),
+                        product.fields[field].is(program.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Product(allocator)))),
                         "destructor did not select the exact unsafe allocator witness")
                     match read block.instructions[arguments[0usize] - block.parameters.len()].operation {
                         Operation.LoadField(_, 2usize, _) => { return },
@@ -613,7 +619,7 @@ fn readonly_enum_field_match_keeps_owned_payloads_borrowed(): Unit throws Loweri
     let function = read verified.program().modules[0usize].functions[1usize]
     for block in function.blocks.as_slice() {
         if let Terminator.BranchReadVariant(_, 2usize, _, yes, _) = block.terminator {
-            let DataType.Place(Pointee.Product(_), PointerAccess.Read) = function.blocks[yes.block].parameters[0usize] else {
+            let present(_) = program.types.read_product_place(function.blocks[yes.block].parameters[0usize]) else {
                 core.panic.panic("readonly match copied an owned payload")
             }
             return

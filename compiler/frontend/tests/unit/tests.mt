@@ -396,8 +396,8 @@ fn transparent_scalar_tuple_aliases(): Unit {
     let holder = read entry.products[0usize]
     let FieldType.Product(first) = holder.fields[0usize].field_type else { panic("expected scalar tuple field") }
     let FieldType.Product(swapped) = holder.fields[1usize].field_type else { panic("expected reordered tuple field") }
-    let DataType.Product(result) = entry.functions[0usize].result else { panic("expected scalar tuple result") }
-    let DataType.Place(Pointee.Product(parameter), PointerAccess.Read) = entry.functions[1usize].parameters[0usize] else { panic("expected borrowed tuple") }
+    let present(result) = entry.types.product_of(entry.functions[0usize].result) else { panic("expected scalar tuple result") }
+    let present(parameter) = entry.types.read_product_place(entry.functions[1usize].parameters[0usize]) else { panic("expected borrowed tuple") }
     assert(first.is(result) && first.is(parameter) && !first.is(swapped), "tuple identity must depend on ordered resolved types")
     let tuple = read checked[first.module_index].products[first.index]
     let reordered = read checked[swapped.module_index].products[swapped.index]
@@ -499,7 +499,7 @@ fn aliases_and_applications_share_identity(): Unit {
     let origin = b"alias Element = u32\npub copy type Box<T, U = Element> { first: T; second: U }\npub alias Item = Box<Element>"
     let checked = (capture check_alias_test_modules(entry, origin)).or_panic()
     let nested = read checked[0usize].functions[1usize]
-    let DataType.Product(result) = nested.result else { panic("expected nested concrete product") }
+    let present(result) = checked[0usize].types.product_of(nested.result) else { panic("expected nested concrete product") }
     let present(layout) = checked[result.module_index].products[result.index].layout else { panic("expected nested layout") }
     assert(layout.size == 12u64 && layout.alignment == 4u64, "default must resolve in the template's definition scope")
 
@@ -543,7 +543,7 @@ fn aliases_of_owned_tuple_layouts(): Unit {
     assert(layout.size == 32u64 && tuple.fields[3usize].offset == 24u64 &&
         !tuple.copyable && !tuple.value_eligible && tuple.read_eligible,
         "a readable tuple with owned fields must retain its non-Copy layout")
-    assert(checked.functions[1usize].parameters[0usize].is(DataType.Place(Pointee.Product(ProductId(0usize, 2usize)), PointerAccess.Read)),
+    assert(checked.functions[1usize].parameters[0usize].is(checked.types.place(Pointee.Product(ProductId(0usize, 2usize)), PointerAccess.Read)),
         "borrowed tuple argument must retain the concrete tuple identity")
 }
 
@@ -561,7 +561,7 @@ fn mutable_product_places(): Unit {
     let replace = read checked.bodies[1usize]
     let main = read checked.bodies[2usize]
     assert(main.local_is_addressed(0usize), "product mutation must use addressable storage")
-    let DataType.Place(Pointee.Product(product), PointerAccess.Mut) = checked.functions[1usize].parameters[0usize] else { panic("expected a product place parameter") }
+    let present(product) = checked.types.mut_product_place(checked.functions[1usize].parameters[0usize]) else { panic("expected a product place parameter") }
     assert(product.index == 1usize, "mut parameter lost its nominal product")
     var projected = 0usize
     for position in replace.first..(replace.first + replace.expressions.len()) {
@@ -611,7 +611,7 @@ fn inherent_static_call_identity(): Unit {
         if !parsed.nodes[position].kind.is(NodeKind.Call) { continue }
         let present(fact) = run.expression(NodeId(position as u32)) else { panic("static call has no expression fact") }
         let present(Binding.Function(target)) = fact.binding else { panic("static call did not resolve to a function") }
-        let DataType.Product(result) = checked.functions[target.index].result else { panic("static call lost its nominal result") }
+        let present(result) = checked.types.product_of(checked.functions[target.index].result) else { panic("static call lost its nominal result") }
         assert(result.index == count, "same-named static methods resolved to the wrong product")
         count += 1usize
     }
@@ -895,10 +895,11 @@ fn mixed_product_region_storage_declarations(): Unit {
 fn check_multiple_regional_slice_fields(): Unit {
     let source = b"copy type Views<region r> { first: read [u8] from r; second: read [u8] from r }\nfn split<region r>(read bytes: [u8] from r): Views<region r> { Views(bytes, bytes) }\nfn size(read views: Views): usize { views.first.len() + views.second.len() }"
     let (_, checked) = (capture check_test_source(source)).or_panic()
-    let DataType.RegionProduct(result, mettle_types.SliceBacking.Parameter(0usize)) =
-        checked.functions[0usize].result else { panic("construction lost its declared backing") }
-    let DataType.Place(Pointee.Product(parameter), PointerAccess.Read) =
-        checked.functions[1usize].parameters[0usize] else { panic("readonly parameter lost place access") }
+    let present((result, res_backing)) =
+        checked.types.region_product_of(checked.functions[0usize].result) else { panic("construction lost its declared backing") }
+    let mettle_types.SliceBacking.Parameter(0usize) = res_backing else { panic("construction lost its declared backing") }
+    let present(parameter) =
+        checked.types.read_product_place(checked.functions[1usize].parameters[0usize]) else { panic("readonly parameter lost place access") }
     assert(result.is(parameter) && checked.products[result.index].fields.len() == 2usize,
         "both slice fields must share the same regional product")
 }
@@ -963,7 +964,7 @@ fn generic_static_unsized_exact_specialization(): Unit {
         failure(error) => { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
     }
     assert(checked.functions.len() == 5usize, "distinct nominal and slice arguments must not share an instance")
-    let DataType.Product(result) = checked.functions[1usize].result else { panic("expected a nominal generic result") }
+    let present(result) = checked.types.product_of(checked.functions[1usize].result) else { panic("expected a nominal generic result") }
     assert(result.index == 2usize, "generic result must keep its declared type")
 }
 
@@ -1087,8 +1088,8 @@ fn typed_unsafe_interface_contract(): Unit {
     valid.extend_from_slice(witness)
     let (_, checked) = (capture check_test_source(valid.as_slice())).or_panic()
     let grow = read checked.functions[1usize]
-    let DataType.Place(Pointee.Product(_), PointerAccess.Mut) = grow.parameters[0usize] else { panic("lost the mutable receiver") }
-    let DataType.Pointer(_) = grow.result else { panic("lost the raw pointer result") }
+    let present(_) = checked.types.mut_product_place(grow.parameters[0usize]) else { panic("lost the mutable receiver") }
+    let present(_) = checked.types.pointer_of(grow.result) else { panic("lost the raw pointer result") }
     assert(grow.error.is_present() && grow.unsafe_call, "lost the typed error or unsafe function contract")
     let cases = [
         "fn compatible(mut other: Global): bool { true }\nmut unsafe fn grow(p: ptr<mut u8>, layout: Layout): ptr<mut u8> throws Fault { p }",
@@ -1219,7 +1220,7 @@ fn applied_product_annotation_identity(): Unit {
     let FieldType.Product(nested) = checked.products[wrapped.index].fields[0usize].field_type else {
         panic("expected substituted nested application")
     }
-    let DataType.Place(Pointee.Product(parameter), PointerAccess.Read) = checked.functions[0usize].parameters[0usize] else {
+    let present(parameter) = checked.types.read_product_place(checked.functions[0usize].parameters[0usize]) else {
         panic("expected concrete parameter")
     }
     assert(first.is(same) && first.is(nested) && first.is(parameter) && !first.is(other),
@@ -1276,7 +1277,7 @@ fn enum_payload_layout_preserves_nested_owned_fields(): Unit {
     )).or_panic()
     let present(layout) = checked.enumerations[0usize].payload_layout else { panic("missing owned enum layout") }
     assert(layout.size == 80u64 && layout.alignment == 16u64, "nested enum payload lost its layout")
-    let DataType.Product(owner) = checked.enumerations[0usize].variants[1usize].types[0usize] else {
+    let present(owner) = checked.types.product_of(checked.enumerations[0usize].variants[1usize].types[0usize]) else {
         panic("owned variant lost its nominal payload")
     }
     assert(!checked.products[owner.index].copyable, "owned variant payload was promoted to Copy")
