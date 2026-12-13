@@ -168,6 +168,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
         throw CheckError(CheckPhase.Type, item.span, "a 'format' parameter can only be forwarded to another 'format' parameter or used as a method receiver")
     }
     let present(root) = place_key(found.binding) else { return none }
+    let delayed = !root.parameter && body.delayed_locals.contains(root.index)
     var read_only = if !found.writable, let present(ValueType.ReadProduct(_)) = found.scalar { true }
     else if !found.writable, let present(ValueType.Store(tid)) = found.scalar,
         context.types.store.is_view(tid) && !mode_is_mut(context.types.store.view(tid).mode) { true }
@@ -178,7 +179,8 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
         if let present(_) = context.types.store.mut_product_place(parameter) { false }
         else { context.types.store.is_read_place(parameter) || context.types.store.is_receiver_borrow(parameter) || value_is_owned(context, found.scalar) ||
             context.types.store.read_atomic_of(parameter).is_present() }
-    } else if let present(ValueType.Product(id)) = found.scalar,
+    } else if delayed { false }
+    else if let present(ValueType.Product(id)) = found.scalar,
         !context.layouts[id.module_index][id.index].value_eligible &&
         !value_is_owned(context, present(ValueType.Product(id))) { false }
     else { !found.writable && value_is_owned(context, found.scalar) }
@@ -217,12 +219,12 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
                         ValueType.Concrete(scalar) => scalar.has_scalar_storage(),
                         _ => false
                     }
-                    let binding = if (target.writable || read_only) &&
+                    let binding = if (target.writable || delayed || read_only) &&
                         (if let ValueType.Callable(_) = value { true }
                          else if val_is_ptr { true }
                          else { !place_eligible && !value_is_owned(context, present(value)) }) {
                         Binding.LoadField(owner, index)
-                    } else if (target.writable || read_only || (!context.layouts[owner.module_index][owner.index].value_eligible &&
+                    } else if (target.writable || delayed || read_only || (!context.layouts[owner.module_index][owner.index].value_eligible &&
                         !value_is_owned(context, present(ValueType.Product(owner))))) &&
                         place_eligible && !(read_only && static_bytes) {
                         Binding.ProjectPlace(owner, index)
@@ -321,12 +323,12 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
             ValueType.Concrete(scalar) => scalar.has_scalar_storage(),
             _ => false
         }
-        let binding = if (target.writable || read_only) &&
+        let binding = if (target.writable || delayed || read_only) &&
             (if let ValueType.Callable(_) = value { true }
              else if val_is_ptr { true }
              else { !place_eligible && !value_is_owned(context, present(value)) }) {
             Binding.LoadField(owner, index)
-        } else if (target.writable || read_only || (!context.layouts[owner.module_index][owner.index].value_eligible &&
+        } else if (target.writable || delayed || read_only || (!context.layouts[owner.module_index][owner.index].value_eligible &&
             !value_is_owned(context, present(ValueType.Product(owner))))) &&
             place_eligible && !(read_only && static_bytes) {
             Binding.ProjectPlace(owner, index)

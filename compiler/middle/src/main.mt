@@ -858,8 +858,8 @@ fn eval_simple_index<region r>(mut builder: Builder<region r>, read source: Sour
         builder.emit(take operation, sc, span)
         return try builder.pop_value(span)
     }
-    if idx_node.kind.is(NodeKind.Field) {
-        let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, idx_id)
+    if idx_node.kind.is(NodeKind.Field) || idx_node.kind.is(NodeKind.Index) {
+        let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, idx_id, false)
         return try builder.load(place, span)
     }
     if idx_node.kind.is(NodeKind.Call) {

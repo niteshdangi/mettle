@@ -1415,6 +1415,19 @@ extend Table {
         none
     }
 
+    // Any witness method registered for `method_name` across instances of `interface_index`.
+    pub fn some_witness_method(interface_index: usize, read method_name: List<u8>): FunctionId? {
+        var values = self.declarations[interface_index].ordinary.values()
+        while let present(index) = values.next() {
+            if let present(target) = self.instances[*index].methods.get(method_name) { return present(*target) }
+        }
+        var fallbacks = self.declarations[interface_index].fallbacks.values()
+        while let present(index) = fallbacks.next() {
+            if let present(target) = self.instances[*index].methods.get(method_name) { return present(*target) }
+        }
+        none
+    }
+
     pub fn instance_methods(instance: usize): read Map<List<u8>, FunctionId> from self { read self.instances[instance].methods }
 
     pub fn read_method(instance: usize, read method: List<u8>): FunctionId {

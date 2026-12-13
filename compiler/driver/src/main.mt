@@ -324,7 +324,7 @@ fn check_source(read source: path.Path, read features: List<String>, read librar
     try check_loaded(loaded, true)
 }
 
-fn write_module_error(mut out: Writer, read loaded: PackageSources, index: usize, error: CheckError, read detail: Text = ""): Unit throws io.Error {
+fn write_module_error(mut out: List<u8>, read loaded: PackageSources, index: usize, error: CheckError, read detail: Text = ""): Unit throws io.Error {
     let file = loaded.sources[index].file
     let path = read loaded.paths[file]
     let origins = path.expansion.origins.as_slice()
@@ -340,8 +340,10 @@ fn write_module_error(mut out: Writer, read loaded: PackageSources, index: usize
 }
 
 fn report_module_error(read loaded: PackageSources, index: usize, error: CheckError, read detail: Text = ""): i32 throws io.Error {
-    var out = io.buf_writer(io.stderr())
-    try write_module_error(mut out, loaded, index, error, detail)
+    var sink = List<u8>()
+    try write_module_error(mut sink, loaded, index, error, detail)
+    var out = io.stderr()
+    try out.write_all(sink.as_slice())
     try out.flush()
     1
 }
@@ -354,7 +356,7 @@ fn check_loaded(read loaded: PackageSources, executable: bool): i32 throws io.Er
     }
 }
 
-fn write_compile_error(mut out: Writer, read loaded: PackageSources, error: CompileError, read detail: Text = ""): Unit throws io.Error {
+fn write_compile_error(mut out: List<u8>, read loaded: PackageSources, error: CompileError, read detail: Text = ""): Unit throws io.Error {
     match error {
         CompileError.Check(error) => try write_module_error(mut out, loaded, error.span.source as usize, error, detail),
         CompileError.Lower(LoweringError.Unsupported(span)) => try write_module_error(mut out, loaded, span.source as usize,
@@ -365,14 +367,16 @@ fn write_compile_error(mut out: Writer, read loaded: PackageSources, error: Comp
             let begin = error.span.begin
             let end = error.span.end
             let violation = error.violation as u32
-            try out.write_line(f"mettle: error[internal]: invalid IR (violation {violation}, source {source}:{begin}..{end})")
+            let line = format(f"mettle: error[internal]: invalid IR (violation {violation}, source {source}:{begin}..{end})\n")
+            out.extend_from_slice(line.as_text().as_bytes())
         },
         CompileError.Lower(LoweringError.Inconsistent(span)) => {
             try write_module_error(mut out, loaded, span.source as usize, CheckError(CheckPhase.Feature, span, "internal compiler error: inconsistent lowering facts"))
             let source = span.source
             let begin = span.begin
             let end = span.end
-            try out.write_line(f"mettle: error[internal]: inconsistent lowering facts at source {source}:{begin}..{end}")
+            let line = format(f"mettle: error[internal]: inconsistent lowering facts at source {source}:{begin}..{end}\n")
+            out.extend_from_slice(line.as_text().as_bytes())
         },
         CompileError.Lower(LoweringError.DelayedBinding(span, repeated)) => {
             let message = if repeated { "cannot assign immutable binding more than once" } else { "binding may be uninitialized" }
@@ -386,14 +390,16 @@ fn write_compile_error(mut out: Writer, read loaded: PackageSources, error: Comp
             let source = span.source
             let begin = span.begin
             let end = span.end
-            try out.write_line(f"mettle: error[ownership]: uninitialized value at source {source}:{begin}..{end}")
+            let line = format(f"mettle: error[ownership]: uninitialized value at source {source}:{begin}..{end}\n")
+            out.extend_from_slice(line.as_text().as_bytes())
         }
     }
 }
 
 fn report_compile_error(read loaded: PackageSources, error: CompileError, read detail: Text = ""): i32 throws io.Error {
-    var out = io.buf_writer(io.stderr())
-    try write_compile_error(mut out, loaded, error, detail)
+    let sink = try format_compile_error(loaded, error, detail)
+    var out = io.stderr()
+    try out.write_all(sink.as_slice())
     try out.flush()
     1
 }
@@ -401,7 +407,6 @@ fn report_compile_error(read loaded: PackageSources, error: CompileError, read d
 internal fn format_compile_error(read loaded: PackageSources, error: CompileError, read detail: Text = ""): List<u8> throws io.Error {
     var sink = List<u8>()
     try write_compile_error(mut sink, loaded, error, detail)
-    try sink.flush()
     take sink
 }
 

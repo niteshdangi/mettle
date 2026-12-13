@@ -1154,7 +1154,7 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
         List<LoopScope>(), none, 0usize, false, unsafe_context, false,
         Map<(u32, usize), NodeId>(), none, Set<usize>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(),
-        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), Set<usize>(), none, false, none, false, true,
+        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), Set<usize>(), Set<usize>(), Set<u32>(), none, false, none, false, true,
         alloc.string.from_text(""), none)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
@@ -1212,7 +1212,7 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
         List<LoopScope>(), none, 0usize, required_constant, unsafe_context, node(parsed, root).kind.is(NodeKind.DefaultValue),
         Map<(u32, usize), NodeId>(), none, Set<usize>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(),
-        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), Set<usize>(), none, false, none, asynchronous, false,
+        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), Set<usize>(), Set<usize>(), Set<u32>(), none, false, none, asynchronous, false,
         alloc.string.from_text(""), none)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }

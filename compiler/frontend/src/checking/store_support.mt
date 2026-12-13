@@ -1,9 +1,10 @@
 import alloc.vec.List
 import mettle_foundation.Span
+import mettle_syntax.NodeId
 import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
 import mettle_types.store.records.{ ParameterMode, TypeId }
 import mettle_types.TypeStore
-import super.super.{ Body, CheckError, CheckPhase, Context, GenericArgument, IntegerTypes, ValueType, require_type }
+import super.super.{ Binding, Body, CheckError, CheckPhase, Context, GenericArgument, IntegerTypes, ValueType, checked_fact, require_type, ungroup }
 
 internal fn copy_payload_to_pointee(payload: mettle_types.CopyPayload): Pointee? {
     match payload {
@@ -568,6 +569,7 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
             let vp = read store.pointer(tid)
             let acc_mut = if let PointerAccess.Mut = acc { true } else { false }
             if acc_mut != mode_is_mut(vp.mode) { return false }
+            if vp.payload.same(TypeId.usize()) { return true }
             if !store.is_pointer(vp.payload) { return false }
             let inner_v = ValueType.Store(context.types.store.thin_pointer(inner_ptr).id())
             if store_is_expected {
@@ -716,4 +718,32 @@ internal fn store_cast_allowed<region r>(read context: Context<region r>, source
 
 internal fn store_generic_arg<region r>(read context: Context<region r>, tid: TypeId): GenericArgument {
     GenericArgument.Store(tid)
+}
+
+internal fn is_mutable_slice_value<region r>(read context: Context<region r>, read body: Body, expr_id: NodeId, actual: ValueType): bool {
+    match actual {
+        ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut) => true,
+        ValueType.TrackedSlice(_, _) => {
+            let parsed = read context.source.syntax
+            let unwrapped = ungroup(parsed, expr_id)
+            if body.mut_slice_nodes.contains(unwrapped.index) { true }
+            else if let present(rf) = checked_fact(body, unwrapped) {
+                match rf.binding {
+                    present(Binding.Ext(39u8, _, _, _, _)) => true,
+                    present(Binding.Local(slot)) => body.mut_slice_locals.contains(slot),
+                    _ => false
+                }
+            } else { false }
+        },
+        ValueType.Store(tid) => {
+            let dt = DataType.Store(tid)
+            if context.types.store.mutable_bytes_of(dt).is_present() { true }
+            else if let present(PointerAccess.Mut) = context.types.store.byte_slice_pointer_of(dt) { true }
+            else {
+                let (inner, is_view, is_mut_view) = store_unwrap_view(context, tid)
+                is_view && is_mut_view && context.types.store.is_slice(inner)
+            }
+        },
+        _ => false
+    }
 }

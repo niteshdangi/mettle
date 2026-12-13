@@ -12,7 +12,7 @@ import super.super.generics.obligations.{ dependent_copy_product, dependent_enum
 import super.patterns.coerce_placeholder_value
 import super.arguments.{ call_argument_value, place_argument }
 import super.super.generics.specialization.substitute_value
-import super.erasure.{ erased_method, store_erased_shape }
+import super.erasure.{ erased_method, erased_method_in, store_erased_shape }
 import super.receiver_calls.{ ReceiverCall, check_receiver_call, check_sort_call }
 import super.store_support.{ copy_payload_to_store_id, generic_arg_erased, generic_arg_is_slice, generic_arg_is_text, generic_arg_optional_payload, generic_arg_pointee, generic_arg_product, generic_arg_scalar, generic_arg_slice_element, identity_to_generic_arg, identity_to_value_type, mode_is_mut, mode_is_read, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_text, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_scalar, value_type_to_store_id }
 import super.super.interface_solving.interfaces
@@ -725,9 +725,15 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                     let store = read context.types.store
                     let (inner, _, _) = store_unwrap_view(context, tid)
                     if let present(shape) = store_erased_shape(context, inner) {
+                        let iface_ann = node(parsed, child(parsed, callee, 1u32))
                         let m_sp = try name(bytes, parsed, node(parsed, child(parsed, callee, 2u32)))
                         let argc = (arguments.children.end - arguments.children.begin) as usize
-                        if argc >= 1usize, let present((owner, slot, _)) = erased_method(context, shape, m_sp) {
+                        let resolved_erased = match take capture interface_application(context.sources, context.declarations,
+                            context.mounts, context.libraries, scope, iface_ann) {
+                            success((contract, _)) => erased_method_in(context, shape, contract, m_sp),
+                            failure(_) => erased_method(context, shape, m_sp)
+                        }
+                        if argc >= 1usize, let present((owner, slot, _)) = resolved_erased {
                             let method = read context.declarations[0usize].erased_shapes[owner].methods[slot]
                             if method.unavailable.is_empty() && argc - 1usize == method.parameters.len() {
                                 let recv_id = child(parsed, arguments, 0u32)
@@ -2939,20 +2945,29 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
         Binding.ThrowingCall(target, error, value_receiver)
     } else if value_receiver { Binding.ValueReceiverCall(target) } else { Binding.Function(target) }
     let result = if completes && !signature.result.is_scalar(Scalar.Never) {
-        let is_ctor = {
-            let target_scope = read context.declarations[target.module_index]
-            let hdr_idx = target_scope.parameter_owners[target.index]
-            hdr_idx < target_scope.function_headers.len() && target_scope.function_headers[hdr_idx].constructor.is_present()
+        let target_scope = read context.declarations[target.module_index]
+        let hdr_idx_opt: usize? = {
+            let guess = target_scope.parameter_owners[target.index]
+            if guess < target_scope.definition_ids.len(), target_scope.definition_ids[guess] == present(target.index) {
+                present(guess)
+            } else {
+                var found_hi: usize? = none
+                for hi in 0usize..target_scope.definition_ids.len() {
+                    if target_scope.definition_ids[hi] == present(target.index) { found_hi = present(hi); break }
+                }
+                found_hi
+            }
         }
+        let is_ctor = if let present(hdr_idx) = hdr_idx_opt {
+            hdr_idx < target_scope.function_headers.len() && target_scope.function_headers[hdr_idx].constructor.is_present()
+        } else { false }
         var res_val = if is_ctor, let present(p) = context.types.store.mut_product_place(signature.result) {
             ValueType.Product(p)
         } else { result_value }
         if let ValueType.Store(rtid) = res_val,
             let present(pt) = context.types.store.thin_pointer_parts(rtid),
             let Pointee.Scalar(Scalar.U8 | Scalar.Usize) = pt.pointee {
-            let target_scope = read context.declarations[target.module_index]
-            let hdr_idx = target_scope.parameter_owners[target.index]
-            if hdr_idx < target_scope.function_headers.len() {
+            if let present(hdr_idx) = hdr_idx_opt, hdr_idx < target_scope.function_headers.len() {
                 let target_src = source_file(context.sources, target.module_index)
                 let target_parsed = read target_src.syntax
                 let target_bytes = target_src.bytes.as_slice()

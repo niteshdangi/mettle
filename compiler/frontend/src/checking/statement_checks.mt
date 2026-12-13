@@ -2,13 +2,13 @@ import alloc.hash_map.Set
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, EffectPayload, OutcomeType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
-import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, IndirectEffect, Local, SourceFile, SpecializedEffect, ValueType, annotation_nominal, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, expression, finish_expression, function_target, module_target, name, node, operator_span, optional_cell_deref, place_key, receiver_loan_initializer, require_cell_result_source, require_type, scalar_array_annotation, signature_type, source_file, tagged_expression, ungroup, unsupported }
+import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, GenericArgument, IndirectEffect, Local, SourceFile, SpecializedEffect, ValueType, annotation_nominal, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, expression, finish_expression, function_target, module_target, name, node, operator_span, optional_cell_deref, place_key, receiver_loan_initializer, require_cell_result_source, require_type, scalar_array_annotation, signature_type, source_file, tagged_expression, ungroup, unsupported }
 import super.patterns.{ bind_copy_tuple_pattern, bind_variant_payload, coerce_placeholder_value, is_mut_borrow_expr, optional_pattern, pattern_variant }
 import super.loans.{ LoanMode, PlacePath, PlaceRoot }
 import super.places.{ loan_place }
 import super.super.assembly
 import super.erasure.{ erased_argument, store_erased_shape }
-import super.store_support.{ require_value_type, store_deref_info, store_enum_id, store_index_info, store_is_bytes, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
+import super.store_support.{ is_mutable_slice_value, require_value_type, store_deref_info, store_enum_id, store_index_info, store_is_bytes, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 
 fn assembly_accepts_value<region r>(read context: Context<region r>, mut body: Body, class: assembly.RegisterClass, value: ValueType, span: Span): Unit throws CheckError {
     match value {
@@ -441,7 +441,6 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                 let decl_ty = match resolved_sig {
                     success(v) => present(ValueType.from_data(context.types.store, v)),
                     failure(error) => {
-                        if let CheckPhase.Name = error.phase { throw error }
                         if second.kind.is(NodeKind.TypeApply), second.children.end > second.children.begin {
                             let base = node(parsed, child(parsed, second, 0u32))
                             if base.kind.is(NodeKind.TypeName),
@@ -450,7 +449,21 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                                 throw CheckError(CheckPhase.Name, base.span, "unresolved or inaccessible type")
                             }
                         }
-                        throw error
+                        let has_generic_context = !context.type_arguments.is_empty() ||
+                            context.declarations[context.owner.module_index].member_substitutions.contains_key(context.owner.index)
+                        var generic_ty: ValueType? = none
+                        if has_generic_context,
+                            let success(GenericArgument.Store(tid)) = capture super.super.generics.specialization.generic_call_argument(context, second) {
+                            let candidate = ValueType.from_data(context.types.store, DataType.Store(tid))
+                            let bogus_fallback = second.kind.is(NodeKind.TypeApply) &&
+                                if let ValueType.Concrete(Scalar.U8) = candidate { true } else { false }
+                            if !bogus_fallback { generic_ty = present(candidate) }
+                        }
+                        if generic_ty.is_present() {
+                            generic_ty
+                        } else {
+                            throw error
+                        }
                     }
                 }
                 let idx = body.local_count
@@ -892,6 +905,9 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                 let present(Binding.Local(source)) = place.binding {
                 local_binding = Binding.MutableAlias(source)
             }
+            if let present(lt) = local_type, is_mutable_slice_value(context, body, init_cursor, lt) {
+                let _ = body.mut_slice_locals.insert(index + 0usize)
+            }
             body.bind_local(take identifier, Local(local_type, local_binding, writable || is_mut_deref || is_mut_ref || is_mut_borrow))
             binding = if let present(contract) = inject_callable {
                 present(Binding.OptionalCallableLocal(index, contract))
@@ -1172,10 +1188,16 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
         } else if actual.is_present() {
             throw CheckError(CheckPhase.Type, item.span, "assignment requires a value of type Never")
         }
-        let delayed_init = simple && place.path.fields.is_empty() &&
-            if let Binding.Local(slot) = found.binding { body.delayed_locals.contains(slot) } else { false }
+        let delayed_init = simple && !place.path.root.parameter && body.delayed_locals.contains(place.path.root.index)
         if !found.writable && !delayed_init {
             throw CheckError(CheckPhase.Type, item.span, "cannot assign immutable binding more than once")
+        }
+        if simple && place.path.fields.is_empty(), let Binding.Local(slot) = found.binding {
+            if let present(av) = actual, is_mutable_slice_value(context, body, rhs, av) {
+                let _ = body.mut_slice_locals.insert(slot + 0usize)
+            } else if body.mut_slice_locals.contains(slot) {
+                let _ = body.mut_slice_locals.remove(slot)
+            }
         }
         binding = present(found.binding)
         if actual.is_present() && found.scalar.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }

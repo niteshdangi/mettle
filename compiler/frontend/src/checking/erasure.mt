@@ -163,6 +163,27 @@ internal fn erased_argument<region r>(read context: Context<region r>, mut body:
     actual.is_present()
 }
 
+// The shape method a call on an erased receiver selects for a specific qualified interface,
+// searching `shape` and its parent shapes for `contract` before selecting `method`.
+internal fn erased_method_in<region r>(read context: Context<region r>, shape: usize,
+    contract: interfaces.InterfaceId, read method: List<u8>): (usize, usize, List<usize>)? {
+    let contracts = read context.declarations[0usize].erased_interfaces
+    if shape < contracts.len() &&
+        contracts[shape].0 == contract.module_index && contracts[shape].1 == contract.index {
+        return erased_method(context, shape, method)
+    }
+    let parents = read context.declarations[0usize].erased_shapes[shape].parents
+    for position in 0usize..parents.len() {
+        if let present((owner, slot, rest)) = erased_method_in(context, parents[position], contract, method) {
+            var path = List<usize>()
+            path.push(position)
+            for step in rest.as_slice() { { let copied0 = step; path.push(copied0) } }
+            return present((owner, slot, take path))
+        }
+    }
+    none
+}
+
 // The shape method a call on an erased receiver selects, searching parents breadth-first; returns
 // the shape that declares it, its slot there, and the upcast path to that shape.
 internal fn erased_method<region r>(read context: Context<region r>, shape: usize, read method: List<u8>): (usize, usize, List<usize>)? {

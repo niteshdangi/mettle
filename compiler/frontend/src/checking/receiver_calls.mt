@@ -10,7 +10,7 @@ import super.patterns.{ coerce_placeholder_value, enum_owner }
 import super.loans.LoanMode
 import super.places.indexed_loan_base
 import super.erasure.{ erased_call, erased_local, store_erased_shape }
-import super.store_support.{ copy_payload_to_store_id, identity_to_generic_arg, identity_to_value_type, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
+import super.store_support.{ copy_payload_to_store_id, identity_to_generic_arg, identity_to_value_type, is_mutable_slice_value, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 import super.super.interface_solving.interfaces
 import super.super.types.nominal_types.{ product_pointee, signature_type }
 
@@ -862,8 +862,12 @@ fn validate_sort_param_annotation<region r>(read context: Context<region r>, par
         }
         return
     }
-    let actual_dt = try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
-        context.mounts, context.libraries, context.owner.module_index, raw, true, false, false, true)
+    let actual_dt = if let success(GenericArgument.Store(tid)) = capture super.super.generics.specialization.generic_call_argument(context, raw) {
+        DataType.Store(tid)
+    } else {
+        try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
+            context.mounts, context.libraries, context.owner.module_index, raw, true, false, false, true)
+    }
     let matches = match expected {
         Pointee.Scalar(s) => if let present(sc) = store_scalar(actual_dt.id()) { sc.is(s) } else { false },
         Pointee.Product(p) => if let present(ap) = context.types.store.product_of(actual_dt) { p.is(ap) } else { false },
@@ -1154,6 +1158,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
         }
         let res = present(ValueType.TrackedSlice(element, SliceBacking.Anonymous))
+        let _ = body.mut_slice_nodes.insert(id.index + 0u32)
         body.record(id, Fact(res, present(Binding.Ext(39u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
         return ReceiverCall.Checked(res)
     }
@@ -1899,8 +1904,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                     ValueType.Array(_) => if let present(place) = placed.as_view() {
                         place.target.writable && !place.read_only
                     } else { false },
-                    ValueType.TrackedSlice(_, _) => if let present(rf) = checked_fact(body, ungroup(parsed, receiver_id)),
-                        let present(Binding.Ext(39u8, _, _, _, _)) = rf.binding { true } else { false },
+                    ValueType.TrackedSlice(_, _) => is_mutable_slice_value(context, body, receiver_id, actual),
                     ValueType.Store(tid) => {
                         if let present((_, _, is_mut)) = store_index_info(context, tid) {
                             if is_mut { true }
@@ -2300,19 +2304,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         }
         if (spelling == b"sort_by" || spelling == b"sort_unstable_by" || spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key") && arguments.children.end - arguments.children.begin == 1u32 &&
             can_inline_sort_closure(context, child(parsed, arguments, 0u32), spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key") {
-            let is_mut_slice = match actual {
-                ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut) => true,
-                ValueType.Store(tid) => {
-                    let dt = DataType.Store(tid)
-                    if context.types.store.mutable_bytes_of(dt).is_present() { true }
-                    else if let present(PointerAccess.Mut) = context.types.store.byte_slice_pointer_of(dt) { true }
-                    else {
-                        let (inner, is_view, is_mut_view) = store_unwrap_view(context, tid)
-                        is_view && is_mut_view && context.types.store.is_slice(inner)
-                    }
-                },
-                _ => false
-            }
+            let is_mut_slice = is_mutable_slice_value(context, body, receiver_id, actual)
             if !is_mut_slice {
                 throw CheckError(CheckPhase.Ownership, receiver_node.span, "sort requires a mutable slice")
             }

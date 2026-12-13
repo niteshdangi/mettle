@@ -333,7 +333,7 @@ extend TypeStore {
         desc.abi_result = res_tid
         desc.error = err_tid
         desc.unsafe_call = sig.unsafe_call
-        let entry_idx = self.entries[tid.index as usize].index
+        let entry_idx = self.entry_index(tid)
         self.callables[entry_idx] = take desc
         tid
     }

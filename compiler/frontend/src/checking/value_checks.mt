@@ -5,7 +5,7 @@ import mettle_foundation.{ Diagnostics, Span }
 import mettle_syntax.{ Kind, NodeId, NodeKind, SyntaxNode, byte_string_length, character_value }
 import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement, TypeIdentity }
 import super.loans.{ LoanMode }
-import super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, Constant, ConstantType, Context, Fact, FunctionId, GenericArgument, Literal, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType, atomic_path, byte_slice_annotation, check_slice_range, checked_place, child, const_array_count, constant_target, constructor_field, enumeration, expression, field_value_base, finish_expression, floating_literal, function_target, generic_call_argument, generic_type_argument, has_generic_extension_member, integer, module_target, name, node, operator_span, owned_product_field_place, place_is_borrowed, place_key, primitive_scalar, product_field, product_pointee, require_borrow_field, require_type, scalar_array_annotation, scalar_type, signature_type, source_file, substitute, take_owned_place, thin_pointer_access, ungroup, unsupported }
+import super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, Constant, ConstantType, Context, Fact, FunctionId, GenericArgument, Literal, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType, atomic_path, byte_slice_annotation, check_slice_range, checked_fact, checked_place, child, const_array_count, constant_target, constructor_field, enumeration, expression, field_value_base, finish_expression, floating_literal, function_target, generic_call_argument, generic_type_argument, has_generic_extension_member, integer, module_target, name, node, operator_span, owned_product_field_place, place_is_borrowed, place_key, primitive_scalar, product_field, product_pointee, require_borrow_field, require_type, scalar_array_annotation, scalar_type, signature_type, source_file, substitute, take_owned_place, thin_pointer_access, ungroup, unsupported }
 import super.super.InherentOwner
 import super.super.resolution.name_lookup.{ associated_constant_target, inherent_constant_lookup }
 import super.patterns.{ enum_owner, enum_type }
@@ -13,7 +13,7 @@ import super.places.{ has_destructor, indexed_loan_base, loan_place }
 import super.super.types.nominal_types.static_read_pointee
 import super.super.types.type_resolution.copy_payload_from_pointee
 import super.super.interface_solving.interfaces
-import super.store_support.{ identity_to_value_type, require_value_type, scalar_to_store, store_cast_allowed, store_deref_info, store_enum_id, store_field_info, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
+import super.store_support.{ identity_to_value_type, is_mutable_slice_value, require_value_type, scalar_to_store, store_cast_allowed, store_deref_info, store_enum_id, store_field_info, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 
 fn resolve_local_binding(read body: Body, read spelling: List<u8>): super.super.Local? {
     if let present(symbol) = body.symbols.get(spelling) {
@@ -717,6 +717,23 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
         let present(place) = try checked_place(context, mut body, indexed_loan_base(parsed, inner_id)),
         let present(ValueType.Array(_)) = place.target.scalar, !place.target.writable {
         throw CheckError(CheckPhase.Ownership, item.span, "mut view requires a mutable place")
+    }
+    if node(parsed, inner_id).kind.is(NodeKind.Index), let present(ValueType.TrackedSlice(_, _)) = val {
+        let idx_base = child(parsed, node(parsed, inner_id), 0u32)
+        if let present(base_fact) = checked_fact(body, ungroup(parsed, idx_base)),
+            let present(base_vt) = base_fact.scalar {
+            let base_mut_slice = is_mutable_slice_value(context, body, idx_base, base_vt)
+            let base_mut_array = if !base_mut_slice && (match base_vt {
+                ValueType.Array(_) => true,
+                ValueType.Store(btid) => context.types.store.is_array(btid),
+                _ => false
+            }), let present(place) = try checked_place(context, mut body, indexed_loan_base(parsed, inner_id)) {
+                place.target.writable && !place.read_only
+            } else { false }
+            if base_mut_slice || base_mut_array {
+                let _ = body.mut_slice_nodes.insert(id.index + 0u32)
+            }
+        }
     }
     let mut_viewed = if deref_mut_chain, let present(ValueType.Product(p)) = val {
         present(ValueType.ReadProduct(p))

@@ -1338,7 +1338,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                     let present(pat_fact) = expressions.expression(pat_id) else { throw LoweringError.Inconsistent(span) }
                     let present(raw_decl_ty) = value_type(mut builder.types, pat_fact) else { throw LoweringError.Inconsistent(span) }
                     let decl_ty = builder.types.stored_type(raw_decl_ty).or(raw_decl_ty)
-                    if let present(Binding.Local(slot)) = fact.binding, let present(op) = item.operation {
+                    if builder.types.product_of(decl_ty).is_none(), let present(Binding.Local(slot)) = fact.binding, let present(op) = item.operation {
                         let keyword = parsed.tokens[op as usize].span
                         let immutable = read source.bytes.as_slice()[keyword.begin as usize..keyword.end as usize] == b"let"
                         if owns_value(checked, builder.types, decl_ty) {

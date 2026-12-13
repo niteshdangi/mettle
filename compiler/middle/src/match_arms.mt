@@ -2,7 +2,7 @@ import alloc.vec.{ List, with_capacity }
 import mettle_foundation.Span
 import mettle_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile }
 import mettle_frontend as frontend
-import mettle_ir.{ Comparison, Edge, ExtOp, Operation, StaticId, Terminator }
+import mettle_ir.{ Comparison, Edge, ExtOp, Instruction, Operation, StaticId, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
 import mettle_types.{ CopyPayload, DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
 import super.{ Builder, LocalValue, LoweringError, Value, Work, child, owns_value, value_type }
@@ -1443,6 +1443,52 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                 builder.enter(missed)
                 if last { builder.close(Terminator.Abort) }
             }
+        } else if let present(source_root) = input.root, parsed.nodes[pattern.index as usize].kind.is(NodeKind.PatternOr),
+            let present(owner) = builder.types.enumeration_of(input.value_type) {
+            var bound_slots = List<usize>()
+            var bound_types = List<DataType>()
+            collect_pattern_bindings(source, parsed, expressions, checked, mut builder.types, pattern, mut bound_slots, mut bound_types, false, present(arm_id), present(input.value_type))
+            var copy_slots = List<usize>()
+            var copy_types = List<DataType>()
+            var owned_pairs = List<(usize, usize)>()
+            for bi in 0usize..bound_slots.len() {
+                let ty = bound_types[bi]
+                if owns_value(checked, builder.types, ty) {
+                    let r = builder.new_root(ty).root.or_panic()
+                    owned_pairs.push((bound_slots[bi], r))
+                } else {
+                    let bs = bound_slots[bi]
+                    copy_slots.push(bs)
+                    copy_types.push(ty)
+                }
+            }
+            let bcount = copy_slots.len()
+            let in_slot = input.slot
+            let in_ty = input.value_type
+            let join_blk = builder.continuation(none, arm.span, false, take copy_types)
+            if !last { builder.values.push(Value(in_slot, in_ty, present(source_root))) }
+            let missed_all = builder.continuation(none, arm.span)
+            try lower_nested_pattern(mut builder, source, parsed, expressions, checked, pattern, Value(in_slot, in_ty, present(source_root)), present(missed_all), mark, present(arm_id))
+            if !last { let _ = builder.values.pop() }
+            var full_args = List<usize>()
+            for bslot in copy_slots.as_slice() {
+                let bpos = try builder.local_position(bslot, arm.span)
+                full_args.push(builder.locals[bpos].value.slot)
+            }
+            for (oslot, dest_r) in owned_pairs.as_slice() {
+                let bpos = try builder.local_position(oslot, arm.span)
+                let src_v = builder.locals[bpos].value
+                let raw = try builder.take_value(src_v, arm.span)
+                builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(dest_r, raw.slot), arm.span))
+            }
+            builder.leave_scope(mark, arm.span, false)
+            let base_edge = builder.edge(join_blk)
+            for ex in base_edge.arguments.as_slice() { full_args.push(ex) }
+            builder.close(Terminator.Jump(Edge(join_blk, take full_args)))
+            let drop_r = if checked[owner.module_index].enumerations[owner.index].has_payloads { none } else { present(source_root) }
+            arms.push((branch_id, pattern, join_blk, bcount, List<usize?>(), drop_r, guard_id, if guard_id.is_present() { present(missed_all) } else { none }, take copy_slots, take owned_pairs, !last && guard_id.is_present(), none))
+            builder.enter(missed_all)
+            if last { builder.close(Terminator.Abort) }
         } else if last {
             let bind_slot = if let present(pf) = expressions.expression(pattern),
                 let present(Binding.Local(s)) = pf.binding { present(s) } else { none }

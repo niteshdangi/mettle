@@ -992,7 +992,8 @@ pub fn register_application_product(read sources: List<SourceModule>, read decla
         store_args.push(ty)
     }
     let instance = registry.store.instantiate_product(origin_ty, take store_args)
-    let has_region = !declarations[id.module_index].products[id.index].regions.is_empty() ||
+    let has_region = (id.index < declarations[id.module_index].products.len() &&
+            !declarations[id.module_index].products[id.index].regions.is_empty()) ||
         !declarations[origin.module_index].products[origin.index].regions.is_empty()
     registry.store.register_native_product(id, { let copied0 = instance; copied0 }, has_region)
     let _ = registry.products.insert((id.module_index, id.index), instance)

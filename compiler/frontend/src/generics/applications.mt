@@ -648,10 +648,25 @@ fn has_type_parameters(read bytes: [u8], read parsed: Parsed, member: SyntaxNode
     false
 }
 
+internal fn collect_constant_root(read parsed: Parsed, member: SyntaxNode, mut roots: List<SyntaxNode>): Unit {
+    var c_offset = 0u32
+    let c_children = member.children.end - member.children.begin
+    while c_offset < c_children {
+        let part = node(parsed, child(parsed, member, c_offset))
+        if !part.kind.is(NodeKind.Visibility) && !part.kind.is(NodeKind.Attribute) && !part.kind.is(NodeKind.Modifier) { break }
+        c_offset += 1u32
+    }
+    if c_offset + 2u32 < c_children {
+        roots.push(node(parsed, child(parsed, member, c_offset + 1u32)))
+    }
+}
+
 internal fn collect_implementation_roots(read bytes: [u8], read parsed: Parsed, members: SyntaxNode, mut roots: List<SyntaxNode>): Unit {
     for position in members.children.begin..members.children.end {
         let member = node(parsed, parsed.children[position as usize])
-        if member.kind.is(NodeKind.AssociatedType) {
+        if member.kind.is(NodeKind.Constant) {
+            collect_constant_root(parsed, member, mut roots)
+        } else if member.kind.is(NodeKind.AssociatedType) {
             let mcount = member.children.end - member.children.begin
             if mcount < 2u32 { continue }
             let value = node(parsed, child(parsed, member, mcount - 1u32))
@@ -764,6 +779,10 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
             let members = implementation.members
             for position in members.children.begin..members.children.end {
                 let member = node(parsed, parsed.children[position as usize])
+                if member.kind.is(NodeKind.Constant) {
+                    collect_constant_root(parsed, member, mut roots)
+                    continue
+                }
                 if !member.kind.is(NodeKind.Function) || has_type_parameters(source.bytes.as_slice(), parsed, member) { continue }
                 for part_pos in member.children.begin..member.children.end {
                     let part = node(parsed, parsed.children[part_pos as usize])
@@ -825,6 +844,10 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
             for position in members.children.begin..members.children.end {
                 let id = parsed.children[position as usize]
                 let member = node(parsed, id)
+                if member.kind.is(NodeKind.Constant) {
+                    collect_constant_root(parsed, member, mut roots)
+                    continue
+                }
                 if !member.kind.is(NodeKind.Function) { continue }
                 var is_generic = false
                 for part_pos in member.children.begin..member.children.end {
@@ -897,9 +920,41 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
                     let inner = if arg_node.kind.is(NodeKind.TypeArgument) && arg_node.children.end > arg_node.children.begin {
                         node(parsed, child(parsed, arg_node, 0u32))
                     } else { arg_node }
-                    if inner.kind.is(NodeKind.TypeApply) || inner.kind.is(NodeKind.TypeTuple) {
+                    if inner.kind.is(NodeKind.TypeApply) || inner.kind.is(NodeKind.TypeTuple) ||
+                        inner.kind.is(NodeKind.TypeOptional) || inner.kind.is(NodeKind.TypeOutcome) ||
+                        inner.kind.is(NodeKind.TypeArray) || inner.kind.is(NodeKind.TypeSlice) ||
+                        inner.kind.is(NodeKind.TypePointer) || inner.kind.is(NodeKind.TypeOwner) ||
+                        inner.kind.is(NodeKind.TypePinned) || inner.kind.is(NodeKind.TypeGroup) {
                         roots.push(inner)
                     }
+                }
+            }
+            if item.kind.is(NodeKind.Closure) && item.children.end - item.children.begin >= 2u32 {
+                let count = item.children.end - item.children.begin
+                let offset = if node(parsed, child(parsed, item, 0u32)).kind.is(NodeKind.Modifier) { 1u32 } else { 0u32 }
+                if offset < count {
+                    let inputs = node(parsed, child(parsed, item, offset))
+                    if inputs.kind.is(NodeKind.Parameters) {
+                        for pos in inputs.children.begin..inputs.children.end {
+                            let param = node(parsed, parsed.children[pos as usize])
+                            let pcount = param.children.end - param.children.begin
+                            if pcount >= 2u32 {
+                                roots.push(node(parsed, child(parsed, param, pcount - 1u32)))
+                            }
+                        }
+                    }
+                    if count == offset + 3u32 {
+                        let ret_node = node(parsed, child(parsed, item, offset + 1u32))
+                        if ret_node.kind.is(NodeKind.TypeEffect) {
+                            for pos in ret_node.children.begin..ret_node.children.end {
+                                roots.push(node(parsed, parsed.children[pos as usize]))
+                            }
+                        } else {
+                            roots.push(ret_node)
+                        }
+                    }
+                    bodies.push(child(parsed, item, count - 1u32))
+                    continue
                 }
             }
             if item.kind.is(NodeKind.Binding) {

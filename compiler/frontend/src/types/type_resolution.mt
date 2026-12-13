@@ -596,22 +596,58 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                         if let present(value) = substituted {
                             work.push(TypeWork.Bind(frame, present(value)))
                         } else if actual.kind.is(NodeKind.TypeSources) || actual.kind.is(NodeKind.TypeBorrow) {
-                            let inner_node = if actual.children.end > actual.children.begin {
+                            let view = if actual.kind.is(NodeKind.TypeSources) && actual.children.end > actual.children.begin {
                                 node(parsed, child(parsed, actual, 0u32))
                             } else { actual }
-                            let resolved = if let TypeBindings.Local(index) = frame.bindings {
-                                capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
-                                    mut applications, environments[index].substitutions, TypeWork.Target(frame.scope, inner_node, TypeBindings.Outer, frame.depth, false))
-                            } else {
-                                capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
-                                    mut applications, outer, TypeWork.Target(frame.scope, inner_node, frame.bindings, frame.depth, false))
-                            }
-                            let access = if let present(op) = actual.operation,
+                            let access = if let present(op) = view.operation,
                                 read source.bytes[parsed.tokens[op as usize].span.begin as usize..parsed.tokens[op as usize].span.end as usize] == b"mut" {
                                 PointerAccess.Mut
                             } else { PointerAccess.Read }
-                            let success(payload) = resolved else { throw unsupported(actual.span) }
-                            let tid = pointer_identity(sources, declarations, libraries, mut registry, access, payload)
+                            var inner_node = if view.kind.is(NodeKind.TypeBorrow) && view.children.end > view.children.begin {
+                                node(parsed, child(parsed, view, 0u32))
+                            } else { view }
+                            while inner_node.kind.is(NodeKind.TypeGroup) && inner_node.children.end > inner_node.children.begin {
+                                inner_node = node(parsed, child(parsed, inner_node, 0u32))
+                            }
+                            let inner_substituted = if inner_node.kind.is(NodeKind.TypeName) && inner_node.children.end - inner_node.children.begin == 1u32 {
+                                let spelling = try name(source.bytes.as_slice(), parsed, node(parsed, child(parsed, inner_node, 0u32)))
+                                match frame.bindings {
+                                    TypeBindings.Empty => none,
+                                    TypeBindings.Outer => if let present(value) = outer.get(spelling) { present(*value) } else { none },
+                                    TypeBindings.Local(index) => if let present(value) = environments[index].substitutions.get(spelling) {
+                                        present(*value)
+                                    } else { none }
+                                }
+                            } else { none }
+                            let is_unsized_target = if let present(sub) = inner_substituted {
+                                registry.store.identity_pointee(sub).is_none()
+                            } else if byte_slice_annotation(source.bytes.as_slice(), parsed, inner_node) ||
+                                inner_node.kind.is(NodeKind.TypeSlice) || inner_node.kind.is(NodeKind.TypeErased) {
+                                true
+                            } else if inner_node.kind.is(NodeKind.TypeName),
+                                let present(NominalType.Text) = try annotation_nominal(sources, declarations,
+                                    mounts[sources[frame.scope].package_index], libraries, frame.scope, inner_node) {
+                                true
+                            } else { false }
+                            let tid = if is_unsized_target {
+                                registry.store.byte_slice_pointer(access).id()
+                            } else if let present(sub) = inner_substituted,
+                                let present(payload) = registry.store.identity_pointee(sub) {
+                                pointer_identity(sources, declarations, libraries, mut registry, access, payload)
+                            } else if inner_node.kind.is(NodeKind.TypeArray) {
+                                let arr = Pointee.Array(try scalar_array_annotation(source.bytes.as_slice(), parsed, inner_node))
+                                pointer_identity(sources, declarations, libraries, mut registry, access, arr)
+                            } else {
+                                let resolved = if let TypeBindings.Local(index) = frame.bindings {
+                                    capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                                        mut applications, environments[index].substitutions, TypeWork.Target(frame.scope, inner_node, TypeBindings.Outer, frame.depth + 1usize, false))
+                                } else {
+                                    capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                                        mut applications, outer, TypeWork.Target(frame.scope, inner_node, frame.bindings, frame.depth + 1usize, false))
+                                }
+                                let success(payload) = resolved else { throw unsupported(actual.span) }
+                                pointer_identity(sources, declarations, libraries, mut registry, access, payload)
+                            }
                             if tid.is_unknown() { throw unsupported(actual.span) }
                             work.push(TypeWork.Bind(frame, present(TypeIdentity.Store(tid))))
                         } else if byte_slice_annotation(source.bytes.as_slice(), parsed, actual) ||
@@ -958,7 +994,6 @@ internal fn fill_erased_shapes(read sources: List<SourceModule>, mut declaration
         let table = read declarations[module_index].interfaces
         let declared = table.method_declarations(index)
         if !declared.is_empty() {
-            let witness = table.some_instance(index)
             for method_id in declared {
                 let item = node(source.syntax, method_id)
                 let success(shape) = capture interfaces.method_shape(source.bytes.as_slice(), source.syntax, item) else {
@@ -985,7 +1020,7 @@ internal fn fill_erased_shapes(read sources: List<SourceModule>, mut declaration
                 let mutable = shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32
                 var parameters = List<DataType>()
                 var result = DataType.from_scalar(Scalar.Unit)
-                if let present(instance) = witness, let present(target) = table.instance_methods(instance).get(shape.name) {
+                if let present(target) = table.some_witness_method(index, shape.name) {
                     let function = read declarations[target.module_index].functions[target.index]
                     for position in 1usize..(if function.parameters.is_empty() { 1usize } else { function.parameters.len() }) {
                         let copied0 = function.parameters[position]
