@@ -69,7 +69,9 @@ pub parent fn verify_initialization(read blocks: List<PendingBlock>): Unit throw
                     if immutable.contains(id) {
                         if let present(previous) = transfers.get((block, id)) {
                             match *previous {
-                                Initialization.Initialized => { throw LoweringError.DelayedBinding(span, true) },
+                                Initialization.Initialized | Initialization.Moved => {
+                                    throw LoweringError.DelayedBinding(span, true)
+                                },
                                 Initialization.Declared => {},
                                 _ => { first_writes.push((block, id, span)) }
                             }

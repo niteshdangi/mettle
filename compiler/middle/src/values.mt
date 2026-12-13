@@ -343,6 +343,30 @@ pub parent fn lower_assignment(mut builder: Builder, read source: SourceFile, re
         while parsed.nodes[target.index as usize].kind.is(NodeKind.Group) {
             target = child(parsed, parsed.nodes[target.index as usize], 0usize)
         }
+        var parent_id = child(parsed, parsed.nodes[target.index as usize], 0usize)
+        while parsed.nodes[parent_id.index as usize].kind.is(NodeKind.Group) {
+            parent_id = child(parsed, parsed.nodes[parent_id.index as usize], 0usize)
+        }
+        if let present(parent_fact) = expressions.expression(parent_id) {
+            let slot = match parent_fact.binding {
+                present(Binding.Local(index)) => present(index),
+                present(Binding.Parameter(index)) => present(signature.local_count + index),
+                _ => none
+            }
+            if let present(root) = slot, let present(first) = builder.split_local(root) {
+                let field = first + member
+                let position = try builder.local_position(field, at)
+                let present(dest) = builder.locals[position].value.root else { throw LoweringError.Inconsistent(at) }
+                if right.root != present(dest) {
+                    builder.blocks[builder.current].instructions.push(Instruction(Operation.DropOwned(dest), at))
+                    let raw = try builder.take_value(right, at)
+                    builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(dest, raw.slot), at))
+                }
+                builder.blocks[builder.current].locals.push(LocalEvent.Assign(field, at))
+                builder.emit(Operation.Unit, Scalar.Unit, at)
+                return
+            }
+        }
         let base = try storage_place(mut builder, source, parsed, checked, expressions, signature, child(parsed, parsed.nodes[target.index as usize], 0usize), true)
         var raw_right = try builder.take_value(right, at)
         if spelling != b"=" {
@@ -420,8 +444,11 @@ pub parent fn lower_assignment(mut builder: Builder, read source: SourceFile, re
             throw LoweringError.Inconsistent(at)
         } else { throw LoweringError.Inconsistent(at) }
     if let present(Binding.Local(slot)) = fact.binding {
-        if spelling != b"=" {
-            let target = parsed.nodes[child(parsed, item, 0usize).index as usize].span
+        let lhs = child(parsed, item, 0usize)
+        let through_alias = if let present(left) = expressions.expression(lhs),
+            let present(Binding.MutableAlias(_)) = left.binding { true } else { false }
+        if spelling != b"=" || through_alias {
+            let target = parsed.nodes[lhs.index as usize].span
             builder.blocks[builder.current].locals.push(LocalEvent.Read(slot, target))
         }
         builder.blocks[builder.current].locals.push(LocalEvent.Assign(slot, at))

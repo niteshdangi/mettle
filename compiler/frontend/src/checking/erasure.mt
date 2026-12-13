@@ -201,11 +201,14 @@ internal fn erased_call<region r>(read context: Context<region r>, mut body: Bod
     if count != method.parameters.len() {
         throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
     }
+    let argument_mark = body.exclusive_loans.mark()
     var completes = subject.is_present()
     for index in 0usize..count {
         let operand = child(parsed, arguments, index as u32)
         completes = (try call_argument(context, mut body, operand, reachable && completes, method.parameters[index])) && completes
     }
+    body.exclusive_loans.release_to(argument_mark)
+    if reachable && completes { try super.calls.erased_effects(context, mut body, id, base, arguments, 0usize, owner, slot) }
     let result = if completes { present(ValueType.from_result(method.result)) } else { none }
     body.record(id, Fact(result, present(Binding.ErasedCall(shape, owner, slot)), none))
     result

@@ -1,4 +1,4 @@
-import alloc.hash_map.Map;
+import alloc.hash_map.{ Map, Set };
 import alloc.vec.{ List, with_capacity };
 import core.iter.Iterator;
 import core.text.Text;
@@ -409,7 +409,7 @@ internal fn collect(read sources: List<SourceModule>, index: usize, mut constant
         headers.push(take header)
         parameters.push(take scope)
     }
-    Declarations(List<Function>(), Map<(usize, u32), FunctionId>(), take headers, List<usize?>(), List<usize>(),
+    Declarations(List<Function>(), Map<u32, Set<usize>>(), Map<(usize, u32), FunctionId>(), take headers, List<usize?>(), List<usize>(),
         take products, Map<u32, ProductId>(), Map<u32, EnumId>(), Map<(usize, (usize, usize, usize)), ProductId>(), Map<BinaryProductKey, ProductId>(),
         Map<(usize, usize, usize), ProductId>(),
         take enumerations, take aliases, take type_names, Map<u32, usize>(), List<CallableSignature>(), take names, take constant_names,

@@ -373,7 +373,7 @@ fn generic_direct_read(value: ValueType?): bool {
 }
 
 internal fn call_argument<region r>(read context: Context<region r>, mut body: Body, argument: NodeId,
-    reachable: bool, parameter: DataType, scoped_bytes: bool = false): bool throws CheckError {
+    reachable: bool, parameter: DataType, scoped_bytes: bool = false, borrowed: bool = false): bool throws CheckError {
     let parsed = read context.source.syntax
     let argument = if node(parsed, argument).kind.is(NodeKind.NamedArgument) {
         child(parsed, node(parsed, argument), 1u32)
@@ -528,7 +528,7 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
             _ => false
         }
         try expression(context, mut body, argument, reachable, parameter.is_byte_view(),
-            false, present(ValueType.from_data(parameter)), false, false, erased_param, false,
+            false, present(ValueType.from_data(parameter)), false, false, erased_param || borrowed, false,
             if parameter.is_byte_view() { ArrayOperand.ReadArgument } else { ArrayOperand.None })
     }
     // Product places are looked up first: the reference compiler cannot lower their nested patterns inside this tuple.

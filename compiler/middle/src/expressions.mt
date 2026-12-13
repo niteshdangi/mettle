@@ -114,6 +114,16 @@ pub parent fn evaluate(mut builder: Builder, read sources: List<SourceModule>, r
         builder.work.push(Work.Evaluate(operand))
         return
     }
+    if item.kind.is(NodeKind.Name), let present(Binding.TakeLocal(slot) | Binding.MutableAlias(slot)) = fact.binding {
+        let position = try builder.local_position(slot, span)
+        builder.blocks[builder.current].locals.push(LocalEvent.Read(slot, span))
+        if let present(Binding.TakeLocal(_)) = fact.binding {
+            builder.blocks[builder.current].locals.push(LocalEvent.Move(slot))
+        }
+        // Preserve the place itself. Loading it would copy the pointee.
+        builder.values.push(builder.locals[position].value)
+        return
+    }
     if let present(Binding.TakeOwned(parameter, index)) = fact.binding {
         let slot_id = if parameter { signature.local_count + index } else { index }
         let unary_op: (bool, bool, bool) = if item.kind.is(NodeKind.Unary), let present(tok) = item.operation {

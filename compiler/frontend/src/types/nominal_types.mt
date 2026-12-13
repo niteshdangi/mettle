@@ -678,7 +678,7 @@ internal fn product_header(read bytes: [u8], read parsed: Parsed, declaration: A
         let id = parsed.children[index as usize]
         let member = node(parsed, id)
         if !member.kind.is(NodeKind.Destructor) { continue }
-        if copyable { throw CheckError(CheckPhase.Type, member.span, "a type with a destructor cannot be Copy") }
+        if copyable { throw CheckError(CheckPhase.Type, item.span, "a type with a destructor cannot be Copy") }
         if destructor.is_present() { throw CheckError(CheckPhase.Name, member.span, "duplicate destructor") }
         destructor = present(id)
     }
@@ -854,6 +854,18 @@ internal fn signature_type(read sources: List<SourceModule>, read declarations: 
         var syntax = node(source.syntax, child(source.syntax, annotation, 0u32))
         while syntax.kind.is(NodeKind.TypeGroup) { syntax = node(source.syntax, child(source.syntax, syntax, 0u32)) }
         if syntax.kind.is(NodeKind.TypeSources) || syntax.kind.is(NodeKind.TypeBorrow) {
+            // Keep the view mode in an optional iterator item. A scalar
+            // payload alone would lose both indirection and exclusivity.
+            let view = if syntax.kind.is(NodeKind.TypeSources) {
+                node(source.syntax, child(source.syntax, syntax, 0u32))
+            } else { syntax }
+            if view.kind.is(NodeKind.TypeBorrow) && view.children.end - view.children.begin == 1u32,
+                let payload = node(source.syntax, child(source.syntax, view, 0u32)),
+                payload.kind.is(NodeKind.TypeName),
+                primitive_scalar(read bytes[payload.span.begin as usize..payload.span.end as usize]).is_present(),
+                let present(tid) = declarations[module_index].typed_annotations.get(view.span.begin) {
+                return DataType.Optional(mettle_types.CopyPayload.Store(*tid))
+            }
             let inner = try signature_type(sources, declarations, layouts, mounts, libraries, module_index, syntax, true, false, true, true)
             return match inner {
                 DataType.Product(id) | DataType.ReadByteProduct(id) =>

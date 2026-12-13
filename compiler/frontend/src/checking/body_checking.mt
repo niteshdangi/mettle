@@ -12,7 +12,7 @@ import super.value_checks.{ check_index, check_name_or_field, value_expression }
 import super.statement_checks.{ check_binding, check_block, statement_expression };
 import super.patterns.{ bind_copy_tuple_pattern, bind_store_tuple_pattern, bind_variant_payload, check_array_pattern, check_match, check_scalar_pattern, check_store_sum_pattern, check_subpattern, coerce_placeholder_value, is_array_or_slice_value, is_store_array_or_slice, join_tuple_or_demand,
     join_tuple_products, join_view_types, pattern_enum, pattern_enum_in_context, pattern_variant, rewrite_branch_result, tuple_has_placeholder };
-import super.loans.{ LoanIndex, LoanMode };
+import super.loans.{ LoanIndex, LoanMode, PlacePath };
 import super.store_support.{ require_value_type, store_enum_id, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_types_compatible, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar };
 import super.super.declaration.constants;
 import super.super.{ ArrayOperand, Binding, Body, BodyFacts, CheckError, CheckPhase, CheckedDefinition, Context, ErasedArgument, Expression, Fact,
@@ -24,7 +24,7 @@ import super.super.FunctionId;
 import super.super.interfaces;
 import super.super.resolution.name_lookup.declared_module;
 import super.super.resolution.intrinsics.operator_span;
-import super.places.{ cell_result_match, checked_fact, checked_place, consuming_operand, loan_place, require_byte_result_source,
+import super.places.{ cell_result_match, checked_fact, checked_place, consuming_operand, loan_place, require_view_result_source,
     require_cell_result_source, ungroup };
 
 pub fn loop_label(read parsed: Parsed, item: SyntaxNode): NodeId? {
@@ -336,7 +336,11 @@ internal fn expression<region r>(read context: Context<region r>, mut body: Body
         NodeKind.If | NodeKind.Match => {
             let value = if item.kind.is(NodeKind.If) {
                 try check_if(context, mut body, item, reachable, byte_view, expected_value)
-            } else { try check_match(context, mut body, id, item, reachable, byte_view, expected_value) }
+            } else {
+                let matched = try check_match(context, mut body, id, item, reachable, byte_view, expected_value)
+                try super.places.finish_match(parsed, mut body, item)
+                matched
+            }
             if let present(ValueType.Array(_)) = value { throw unsupported(item.span) }
             finish_expression(mut body, id, value, none, byte_view)
         },
@@ -369,7 +373,10 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
     let input = child(parsed, item, offset + 1u32)
     let source = node(parsed, input)
     let unit = present(ValueType.Concrete(Scalar.Unit))
-    body.loops.push(LoopScope(id, label_node, unit, false, true))
+    let write_mark = body.exclusive_loans.writes.len()
+    let local_mark = body.local_count
+    body.loops.push(LoopScope(id, label_node, unit, false, true, write_mark, local_mark))
+    body.exclusive_loans.start_loop(id.index + 0u32, local_mark)
     let loan_mark = body.exclusive_loans.mark()
     var tuple_elem_types = List<ValueType>()
     var iterator: FunctionId? = none
@@ -571,7 +578,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
         body.bind_local(take identifier, Local(element, Binding.Local(index), false))
         binding = present(Binding.Local(index))
     }
-    let _ = try expression(context, mut body, child(parsed, item, offset + 2u32),
+    let iteration = try expression(context, mut body, child(parsed, item, offset + 2u32),
         reachable && element.is_present())
     if let present(next) = iterator {
         let slot = if let present(Binding.Local(index)) = binding { present(index) } else { none }
@@ -579,6 +586,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
     }
     body.restore_scope(mark)
     body.exclusive_loans.release_to(loan_mark)
+    try super.places.finish_loop(mut body, id.index, write_mark, true, reachable && element.is_present() && iteration.is_present())
     let _ = body.loops.pop().or_panic()
     finish_expression(mut body, id, if element.is_present() { unit } else { none }, binding, byte_view)
 }
@@ -835,7 +843,10 @@ fn control_expression<region r>(read context: Context<region r>, mut body: Body,
             let isolation = body.loop_isolation
             if !reachable { body.loop_isolation = present(body.loops.len()) }
             let result = if conditional { present(ValueType.Concrete(Scalar.Unit)) } else { none }
-            body.loops.push(LoopScope(id, label_node, result, false, false))
+            let write_mark = body.exclusive_loans.writes.len()
+            let local_mark = body.local_count
+            body.loops.push(LoopScope(id, label_node, result, false, false, write_mark, local_mark))
+            body.exclusive_loans.start_loop(id.index + 0u32, local_mark)
             let mark = body.shadows.len()
             let (condition_completes, literal) = if conditional {
                 let condition = child(parsed, item, offset)
@@ -843,8 +854,10 @@ fn control_expression<region r>(read context: Context<region r>, mut body: Body,
                 try require_value_type(context, mut body, scalar, ValueType.Concrete(Scalar.Bool), item.span)
                 (scalar.is_present(), literal_condition(context.source, condition))
             } else { (true, present(true)) }
-            let _ = try expression(context, mut body, parsed.children[(item.children.end - 1u32) as usize],
-                condition_completes && literal != present(false))
+            let iteration = try expression(context, mut body, parsed.children[(item.children.end - 1u32) as usize],
+                reachable && condition_completes && literal != present(false))
+            try super.places.finish_loop(mut body, id.index, write_mark, condition_completes && literal != present(true),
+                reachable && condition_completes && literal != present(false) && iteration.is_present())
             body.restore_scope(mark)
             let scope = body.loops.pop().or_panic()
             body.loop_isolation = isolation
@@ -857,6 +870,7 @@ fn control_expression<region r>(read context: Context<region r>, mut body: Body,
             binding = present(Binding.Loop(body.loops[target].id))
             if item.kind.is(NodeKind.Break) {
                 let offset = if label_node.is_present() { 1u32 } else { 0u32 }
+                let result_mark = body.exclusive_loans.mark()
                 let actual = if item.children.begin + offset == item.children.end {
                     present(ValueType.Concrete(Scalar.Unit))
                 } else { try expression(context, mut body, child(parsed, item, offset), reachable) }
@@ -867,7 +881,17 @@ fn control_expression<region r>(read context: Context<region r>, mut body: Body,
                 let isolation = body.loop_isolation
                 if reachable && actual.is_present() && target >= isolation.or(0usize) {
                     body.loops[target].exits = true
+                    let scope = body.loops[target]
+                    if item.children.begin + offset < item.children.end {
+                        try super.statement_checks.carry_result(context, mut body, child(parsed, item, offset),
+                            actual, result_mark, scope.local_mark)
+                        body.exclusive_loans.record_result(scope.id.index, result_mark)
+                    }
+                    body.exclusive_loans.record_exit(scope.id.index, scope.write_mark, false)
                 }
+            } else if reachable {
+                let scope = body.loops[target]
+                body.exclusive_loans.record_exit(scope.id.index, scope.write_mark, true)
             }
             none
         },
@@ -901,10 +925,28 @@ fn check_if<region r>(read context: Context<region r>, mut body: Body, item: Syn
             node(parsed, child(parsed, cn, cn.children.end - cn.children.begin - 1u32)).kind.is(NodeKind.None)
         } else { cn.kind.is(NodeKind.None) }
     }
+    // Conditional arms are alternatives. Each starts with the same outside
+    // loans, and any view returned by either reachable arm survives the join.
+    let arm_mark = body.exclusive_loans.mark()
+    let write_mark = body.exclusive_loans.writes.len()
+    let pin_mark = body.exclusive_loans.pin_mark()
     let (result, alternative) = if cons_is_none {
         body.restore_scope(mark)
         let alt = try expression(context, mut body, child(parsed, item, 2), live && literal != present(true), byte_view, false, expected_value)
+        let first_writes = super.places.drain_view_writes(mut body, write_mark)
+        let saved = body.exclusive_loans.snapshot(arm_mark)
+        body.exclusive_loans.release_to(arm_mark)
+        let first_pins = body.exclusive_loans.detach_pins(pin_mark)
         let res = try expression(context, mut body, consequent, live && literal != present(false), byte_view, false, alt)
+        let second_writes = super.places.drain_view_writes(mut body, write_mark)
+        if !live || literal == present(false) || res.is_none() { body.exclusive_loans.release_to(arm_mark) }
+        try super.places.join_view_writes(mut body, second_writes, first_writes,
+            live && literal != present(false) && res.is_present(), live && literal != present(true) && alt.is_present())
+        if !live || literal == present(false) || res.is_none() { let _ = body.exclusive_loans.detach_pins(pin_mark) }
+        if live && literal != present(true) && alt.is_present() {
+            body.exclusive_loans.resume(saved)
+            body.exclusive_loans.attach_pins(first_pins)
+        }
         (res, alt)
     } else {
         let res = try expression(context, mut body, consequent, live && literal != present(false), byte_view, false, expected_value)
@@ -917,9 +959,22 @@ fn check_if<region r>(read context: Context<region r>, mut body: Body, item: Syn
                 !context.declarations[p.module_index].products[p.index].members.kind.is(NodeKind.TypeTuple) &&
                 !context.declarations[p.module_index].products[p.index].members.kind.is(NodeKind.Tuple) { res }
             else { none }
+        let first_writes = super.places.drain_view_writes(mut body, write_mark)
+        let saved = body.exclusive_loans.snapshot(arm_mark)
+        body.exclusive_loans.release_to(arm_mark)
+        let first_pins = body.exclusive_loans.detach_pins(pin_mark)
         let alt = if has_else {
             try expression(context, mut body, child(parsed, item, 2), live && literal != present(true), byte_view, false, alt_expected)
         } else { present(ValueType.Concrete(Scalar.Unit)) }
+        let second_writes = super.places.drain_view_writes(mut body, write_mark)
+        if !live || literal == present(true) || alt.is_none() { body.exclusive_loans.release_to(arm_mark) }
+        try super.places.join_view_writes(mut body, first_writes, second_writes,
+            live && literal != present(false) && res.is_present(), live && literal != present(true) && alt.is_present())
+        if !live || literal == present(true) || alt.is_none() { let _ = body.exclusive_loans.detach_pins(pin_mark) }
+        if live && literal != present(false) && res.is_present() {
+            body.exclusive_loans.resume(saved)
+            body.exclusive_loans.attach_pins(first_pins)
+        }
         (res, alt)
     }
     var joined = if result.is_present() { result } else { alternative }
@@ -1149,7 +1204,7 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
         none, Map<usize, usize>(),
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
         List<LoopScope>(), none, 0usize, false, unsafe_context, false,
-        LoanIndex.new(), none, Set<usize>(), none, Map<u32, List<usize>>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(),
+        LoanIndex.new(), Map<u32, List<(PlacePath, LoanMode)>>(), Map<(u32, usize), NodeId>(), Map<usize, NodeId>(), none, Set<usize>(), none, Map<u32, List<(usize, usize)>>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(),
         Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), none, false, none, false,
         alloc.string.from_text(""), none)
     body.expressions.reserve_exact(count)
@@ -1211,7 +1266,7 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
         cell_return_match, Map<usize, usize>(),
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
         List<LoopScope>(), none, 0usize, required_constant, unsafe_context, node(parsed, root).kind.is(NodeKind.DefaultValue),
-        LoanIndex.new(), none, Set<usize>(), none, Map<u32, List<usize>>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(),
+        LoanIndex.new(), Map<u32, List<(PlacePath, LoanMode)>>(), Map<(u32, usize), NodeId>(), Map<usize, NodeId>(), none, Set<usize>(), none, Map<u32, List<(usize, usize)>>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(),
         Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), none, false, none, asynchronous,
         alloc.string.from_text(""), none)
     body.expressions.reserve_exact(count)
@@ -1292,8 +1347,11 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
             throw error
         }
     }
+    if result.is_present() && result_source.is_present(), let ValueType.ScalarView(_, false) = expected {
+        try require_view_result_source(context, body, root, result_source, true)
+    }
     if result.is_present() && byte_result {
-        try require_byte_result_source(context, body, root, result_source)
+        try require_view_result_source(context, body, root, result_source)
     }
     if result.is_present() && cell_result, let present(source) = result_source {
         try require_cell_result_source(parsed, body, root, source)

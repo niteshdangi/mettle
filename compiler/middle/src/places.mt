@@ -154,7 +154,9 @@ pub parent fn storage_place(mut builder: Builder, read source: SourceFile, read 
                 }
                 let position = try builder.local_position(slot, item.span)
                 let value = builder.locals[position].value
-                if value.root.is_present() { builder.blocks[builder.current].locals.push(LocalEvent.Read(slot, item.span)) }
+                if value.root.is_present() || expressions.local_is_taken(slot) {
+                    builder.blocks[builder.current].locals.push(LocalEvent.Read(slot, item.span))
+                }
                 break value
             },
             present(Binding.Parameter(index)) => {
