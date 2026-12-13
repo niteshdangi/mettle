@@ -1370,6 +1370,13 @@ fn inherit_derived<region r>(read context: Context<region r>, mut body: Body, in
     while let present(next) = pending.pop() {
         let item = node(parsed, next)
         if item.kind.is(NodeKind.Closure) { continue }
+        if item.kind.is(NodeKind.Field) {
+            if item.children.end > item.children.begin {
+                let base = parsed.children[item.children.begin as usize]
+                pending.push(base)
+            }
+            continue
+        }
         if item.kind.is(NodeKind.Name) {
             if let present(entry) = context.resolve(body, try name(bytes, parsed, item)),
                 let Binding.Local(slot) | Binding.MutableAlias(slot) = entry.binding {
@@ -1596,6 +1603,9 @@ fn hold_selected_borrows<region r>(read context: Context<region r>, mut body: Bo
         let item = node(parsed, at)
         let count = item.children.end - item.children.begin
         if count == 0u32 { continue }
+        if item.kind.is(NodeKind.Return) || item.kind.is(NodeKind.Throw) ||
+            item.kind.is(NodeKind.Break) || item.kind.is(NodeKind.Continue) ||
+            item.kind.is(NodeKind.Call) { continue }
         if item.kind.is(NodeKind.Unary) {
             let op = try operator_span(parsed, item)
             let word = read bytes[op.begin as usize..op.end as usize]
@@ -1610,7 +1620,7 @@ fn hold_selected_borrows<region r>(read context: Context<region r>, mut body: Bo
         }
         if item.kind.is(NodeKind.Block) {
             let tail = parsed.children[(item.children.end - 1u32) as usize]
-            pending.push(tail)
+            if !node(parsed, tail).semicolon { pending.push(tail) }
             continue
         }
         let first = if item.kind.is(NodeKind.If) || item.kind.is(NodeKind.Match) { 1u32 } else { 0u32 }

@@ -490,7 +490,7 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                 }
             }
             let base = try builder.read_value(input, span)
-            if base.value_type.is(builder.types.read_byte_product(product)) {
+            if let present(rbp) = builder.types.read_byte_product_of(base.value_type), rbp.is(product) {
                 let anon_bytes = builder.types.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous)
                 if member != 0usize || !result.is(anon_bytes) { throw LoweringError.Inconsistent(span) }
                 builder.emit_value(Operation.ProjectByteTail(product, base.slot), result, span)

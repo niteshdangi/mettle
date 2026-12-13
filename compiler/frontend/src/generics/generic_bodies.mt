@@ -450,6 +450,7 @@ fn same_generic_type(lhs: GenericType, rhs: GenericType): bool {
             a as u32 == b as u32 && left == right,
         (GenericType.TupleResult(left), GenericType.TupleResult(right)) => left.index == right.index,
         (GenericType.DependentProduct(left, a), GenericType.DependentProduct(right, b)) => left.is(right) && a == b,
+        (GenericType.DependentProduct2(left, fs, a), GenericType.DependentProduct2(right, gs, b)) => left.is(right) && fs as u32 == gs as u32 && a == b,
         (GenericType.CopyProductParameter(left, a), GenericType.CopyProductParameter(right, b)) => left.is(right) && a == b,
         (GenericType.DependentEnumeration(left, a), GenericType.DependentEnumeration(right, b)) => left.is(right) && a == b,
         (GenericType.Outcome(a, left), GenericType.Outcome(b, right)) =>
@@ -2922,6 +2923,9 @@ fn use_generic_binding(read store: mettle_types.TypeStore, mut slots: List<bool>
         throw CheckError(CheckPhase.Ownership, span, "an owned place must be moved with take")
     }
     if let GenericType.DependentProduct(_, _) = value, !taking || !owned {
+        throw CheckError(CheckPhase.Ownership, span, "dependent product requires an owned value and a consuming use")
+    }
+    if let GenericType.DependentProduct2(_, _, _) = value, !taking || !owned {
         throw CheckError(CheckPhase.Ownership, span, "dependent product requires an owned value and a consuming use")
     }
     if let GenericType.Parameter(_) = value {

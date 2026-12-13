@@ -990,14 +990,14 @@ pub fn register_tuple_product(read sources: List<SourceModule>, read declaration
         let element: TypeId? = if let present(scalar) = dt.scalar() {
             present(scalar_type(scalar))
         } else if let present(pid) = registry.store.product_of(dt) {
-            registry.product_type(pid)
+            if let present(t) = registry.product_type(pid) { present(t) } else { present(ft_tid) }
         } else if let present(eid) = registry.store.enumeration_of(dt) {
-            registry.enumeration_type(eid)
+            if let present(t) = registry.enumeration_type(eid) { present(t) } else { present(ft_tid) }
         } else if let present((access, shape)) = registry.store.field_erased_pointer_of(field.field_type) {
             if let present(payload) = erased_shape_type(sources, declarations, mut registry, shape) {
                 let mode = if let PointerAccess.Mut = access { ParameterMode.Mut } else { ParameterMode.Read }
                 present(registry.store.pointer_type(payload, mode))
-            } else { none }
+            } else { present(ft_tid) }
         } else if let present(access) = registry.store.byte_slice_pointer_of(dt) {
             let slice = registry.store.slice_type(TypeId.u8())
             let mode = if let PointerAccess.Mut = access { ParameterMode.Mut } else { ParameterMode.Read }
@@ -1006,12 +1006,9 @@ pub fn register_tuple_product(read sources: List<SourceModule>, read declaration
             let count = registry.store.constant(TypeId.usize(), array.count as i64)
             present(registry.store.array_type(scalar_type(array.element), count))
         } else if let present(payload) = registry.store.optional_payload_of(dt) {
-            pointee_type(sources, declarations, libraries, mut registry, Pointee.from_optional(payload))
-        } else if registry.store.text_backing_of(dt).is_present() || registry.store.field_slice_of(field.field_type).is_present() ||
-            registry.store.outcome_of(dt).is_present() || registry.store.callable_of(dt).is_present() ||
-            registry.store.is_byte_tail_field(field.field_type) || registry.store.is_mutable_region_bytes_field(field.field_type) ||
-            registry.store.field_region_product_of(field.field_type).is_present() || registry.store.field_erased_mut_write_of(field.field_type).is_present() {
-            present(TypeId.unknown())
+            if let present(t) = pointee_type(sources, declarations, libraries, mut registry, Pointee.from_optional(payload)) {
+                present(t)
+            } else { present(ft_tid) }
         } else {
             present(ft_tid)
         }

@@ -601,7 +601,7 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
                         }
                     },
                     success(dt) if store.tracked_slice_of(dt).is_present() => {
-                        if let present((SliceElement.Byte, SliceBacking.Anonymous | SliceBacking.Static)) = store.tracked_slice_of(dt) {
+                        if let present((SliceElement.Byte, sb)) = store.tracked_slice_of(dt), let SliceBacking.Anonymous | SliceBacking.Static = sb {
                             parameters[index] = GenericType.Store(store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic().id())
                         }
                     },

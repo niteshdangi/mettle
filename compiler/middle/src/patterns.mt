@@ -702,7 +702,7 @@ pub parent fn field_data_type(mut types: mettle_types.TypeStore, field: FieldTyp
         if let (Pointee.Scalar(Scalar.U8), SliceBacking.Static) = (pointee, backing) {
             return types.tracked_slice(SliceElement.Byte, SliceBacking.Static)
         }
-        if let SliceBacking.Parameter(0usize | 1usize) = backing {
+        if let SliceBacking.Parameter(p) = backing, p == 0usize || p == 1usize {
             let present(element) = SliceElement.from_pointee(pointee) else { throw LoweringError.Inconsistent(span) }
             return types.backing_view(SliceBacking.Anonymous, element)
         }

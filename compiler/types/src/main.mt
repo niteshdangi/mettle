@@ -259,6 +259,7 @@ extend SliceElement {
         match (self, other) {
             (SliceElement.Byte, SliceElement.Byte) => true,
             (SliceElement.Byte, SliceElement.Scalar(s)) | (SliceElement.Scalar(s), SliceElement.Byte) => s.is(Scalar.U8),
+            (SliceElement.Byte, SliceElement.Store(id)) | (SliceElement.Store(id), SliceElement.Byte) => id.same(TypeId.u8()),
             (SliceElement.Scalar(a), SliceElement.Scalar(b)) => a.is(b),
             (SliceElement.Product(a), SliceElement.Product(b)) => a.is(b),
             (SliceElement.Enumeration(a), SliceElement.Enumeration(b)) => a.is(b),

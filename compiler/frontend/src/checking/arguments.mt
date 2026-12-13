@@ -3,7 +3,7 @@ import alloc.vec.List;
 import core.iter.Iterator;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
-import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement };
+import mettle_types.{ DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeId };
 import mettle_types.TypeIdentity;
 import super.patterns.coerce_placeholder_value;
 import super.loans.LoanMode;
@@ -17,7 +17,7 @@ import super.super.generics.obligations.nominal_bound;
 import super.places.{ checked_fact, checked_place, loan_place, optional_cell_source, product_field_index, ungroup };
 import super.body_checking.expression;
 import super.erasure.{ erased_argument, store_erased_shape };
-import super.store_support.{ mode_is_mut, require_value_type, store_generic_arg, store_is_bytes, store_is_text, store_unify, value_type_to_store_id };
+import super.store_support.{ mode_is_mut, require_value_type, store_enum_id, store_generic_arg, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unify, store_unwrap_view, value_type_to_store_id };
 
 internal fn format_literal_choice(read parsed: Parsed, id: NodeId): bool {
     let item = node(parsed, id)
@@ -647,6 +647,18 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
                 SliceElement.Byte => a.element.is(Scalar.U8),
                 _ => false
             },
+            present(ValueType.Store(tid)) => if let present((a, _)) = context.types.store.tracked_slice_of(DataType.Store(tid)) {
+                a.is(b)
+            } else if let present((elem_tid, _, _)) = store_index_info(context, store_unwrap_view(context, tid).0) {
+                match b {
+                    SliceElement.Byte => elem_tid.same(TypeId.u8()),
+                    SliceElement.Scalar(s) => if let present(es) = store_scalar(elem_tid) { es.is(s) } else { false },
+                    SliceElement.Product(p) => if let present(ep) = store_product_id(context, elem_tid) { ep.is(p) } else { false },
+                    SliceElement.Enumeration(e) => if let present(ee) = store_enum_id(context, elem_tid) { ee.is(e) } else { false },
+                    SliceElement.Store(sid) => elem_tid.same(sid),
+                    _ => false
+                }
+            } else { false },
             _ => false
         }
     } else { false }

@@ -223,6 +223,7 @@ internal fn value_is_owned<region r>(read context: Context<region r>, value: Val
 
 internal fn store_product_id<region r>(read context: Context<region r>, tid: TypeId): ProductId? {
     let store = read context.types.store
+    if let present(p) = store.product_of(DataType.Store(tid)) { return present(p) }
     if !store.is_product(tid) { return none }
     if store.is_optional(tid) || store.is_outcome(tid) || store.is_tuple(tid) || store.is_array(tid) || store.is_sum(tid) {
         return none
@@ -256,7 +257,18 @@ internal fn store_enum_id<region r>(read context: Context<region r>, tid: TypeId
 
 internal fn store_value_type<region r>(read context: Context<region r>, tid: TypeId): ValueType {
     let store = read context.types.store
-    if store.is_ordering(DataType.Store(tid)) { return ValueType.AtomicOrdering }
+    let dt = DataType.Store(tid)
+    if let present((id, backing)) = store.exclusive_byte_descriptor_of(dt) { return ValueType.ExclusiveByteDescriptor(id, backing) }
+    if let present((id, backing)) = store.region_product_of(dt) { return ValueType.RegionProduct(id, backing) }
+    if let present((element, backing)) = store.tracked_slice_of(dt) { return ValueType.TrackedSlice(element, backing) }
+    if let present(backing) = store.text_backing_of(dt) {
+        return if let SliceBacking.Temporary(_) = backing { ValueType.Text(SliceBacking.Anonymous) } else { ValueType.Text(backing) }
+    }
+    if let present(backing) = store.mutable_bytes_of(dt) { return ValueType.MutableBytes(backing) }
+    if let present(array) = store.array_of(dt) { return ValueType.Array(array) }
+    if let present(payload) = store.optional_payload_of(dt) { return ValueType.Optional(payload) }
+    if let present(outcome) = store.outcome_of(dt) { return ValueType.Outcome(outcome) }
+    if store.is_ordering(dt) { return ValueType.AtomicOrdering }
     if let present(sc) = store.read_atomic_of(DataType.Store(tid)) { return ValueType.AtomicPlace(sc) }
     if let present(acc) = store.byte_slice_pointer_of(DataType.Store(tid)) { return ValueType.ByteSlicePointer(acc) }
     if let present(id) = store.read_byte_product_of(DataType.Store(tid)) { return ValueType.ReadByteProduct(id) }
@@ -421,6 +433,8 @@ internal fn store_types_compatible(read store: TypeStore, actual: TypeId, expect
         let ap = read store.pointer(actual)
         let ep = read store.pointer(expected)
         if mode_is_mut(ep.mode) && !mode_is_mut(ap.mode) { return false }
+        if (ep.payload.same(TypeId.usize()) && store.is_pointer(ap.payload)) ||
+            (ap.payload.same(TypeId.usize()) && store.is_pointer(ep.payload)) { return true }
         return store_types_compatible(store, ap.payload, ep.payload)
     }
     if let present(e_pay) = store.optional_payload(expected) {

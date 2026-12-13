@@ -21,7 +21,7 @@ import super.super.declaration.declaration_syntax.{ contains_generic_parameter, 
 import super.generic_bodies.{ dependent_product_parts, generic_type_argument, require_call_safety };
 import super.super.resolution.name_lookup.{ function_target, module_target, same_type_identity, static_method_path };
 import super.super.resolution.intrinsics.macro_reference_scope;
-import super.obligations.{ dependent_copy_product, dependent_enum_instance, dependent_product_instance,
+import super.obligations.{ dependent_copy_product, dependent_enum_instance, dependent_product_instance, dependent_product2_instance,
     require_all_concrete_bounds, require_concrete_bounds, typed_bound_method };
 import super.super.checking.places.{ checked_place, ungroup };
 import super.super.checking.body_checking.expression;
@@ -972,7 +972,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             let res_tid = result.id()
             if context.types.store.is_ordering(result) || context.types.store.read_atomic_of(result).is_present() || context.types.store.byte_slice_pointer_of(result).is_present() ||
                 context.types.store.tracked_slice_of(result).is_present() &&
-                !(if let present((SliceElement.Byte, SliceBacking.Anonymous | SliceBacking.Static)) = context.types.store.tracked_slice_of(result) { true } else { false }) ||
+                !(if let present((SliceElement.Byte, sb)) = context.types.store.tracked_slice_of(result), let SliceBacking.Anonymous | SliceBacking.Static = sb { true } else { false }) ||
                 context.types.store.mutable_bytes_of(result).is_present() ||
                 context.types.store.region_product_of(result).is_present() ||
                 context.types.store.exclusive_byte_descriptor_of(result).is_present() {
@@ -980,7 +980,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             }
             let identity = if context.types.store.is_text_data(result) {
                 GenericArgument.Store(context.types.store.find_identity_text().or_panic().id())
-            } else if let present((SliceElement.Byte, SliceBacking.Anonymous | SliceBacking.Static)) = context.types.store.tracked_slice_of(result) {
+            } else if let present((SliceElement.Byte, sb)) = context.types.store.tracked_slice_of(result), let SliceBacking.Anonymous | SliceBacking.Static = sb {
                 GenericArgument.Store(context.types.store.find_identity_slice(Pointee.Scalar(Scalar.U8)).or_panic().id())
             } else if let present(cp) = context.types.store.optional_payload_of(result) {
                 if let present(opt_id) = context.types.store.find_identity_optional(cp) { GenericArgument.Store(opt_id.id()) }
@@ -1152,6 +1152,30 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             continue
         }
         let direct = match parameter {
+            GenericType.DependentProduct2(origin, first, slot) => {
+                if inferred[slot].is_none() {
+                    let actual = try expression(context, mut body, argument, reachable && completes)
+                    if let present(ValueType.Product(prod)) = actual,
+                        let present(app) = context.declarations[prod.module_index].products[prod.index].application.as_view(),
+                        app.origin.is(origin), app.arguments.len() == 2usize {
+                        let identity = identity_to_generic_arg(context, app.arguments[1usize]).or(GenericArgument.Store(mettle_types.store.records.TypeId.u8()))
+                        inferred[slot] = present(identity)
+                    }
+                    completes = completes && actual.is_present()
+                    continue
+                }
+                let present(actual) = inferred[slot] else {
+                    throw CheckError(CheckPhase.Type, span, "cannot infer generic type argument")
+                }
+                let present(product) = dependent_product2_instance(context.types.store, context.declarations, origin, first, actual) else {
+                    throw unsupported(span)
+                }
+                if !owned_product_value(context.types.store, context.declarations, context.layouts, product) &&
+                    context.layouts[product.module_index][product.index].layout.is_none() {
+                    throw unsupported(span)
+                }
+                present(context.types.store.product_data(product))
+            },
             GenericType.DependentProduct(origin, slot) => {
                 if inferred[slot].is_none() {
                     let actual = try expression(context, mut body, argument, reachable && completes)
@@ -1882,7 +1906,7 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
         types.push(argument.key())
     }
     for dt in read_types.as_slice() {
-        let dk = if let present((p, place_access)) = store.product_place(dt), let PointerAccess.Read = place_access { Pointee.Product(p).identity_key() } else if let present(p) = store.product_of(dt) { Pointee.Product(p).identity_key() } else if let present(p) = store.read_byte_product_of(dt) { Pointee.Product(p).identity_key() } else if let present(SliceBacking.Anonymous | SliceBacking.Static) = store.text_backing_of(dt) { (991usize, 0usize, 0usize) } else if let present((SliceElement.Byte, SliceBacking.Anonymous | SliceBacking.Static)) = store.tracked_slice_of(dt) { (992usize, 0usize, 0usize) } else { (993usize, 0usize, 0usize) }
+        let dk = if let present((p, place_access)) = store.product_place(dt), let PointerAccess.Read = place_access { Pointee.Product(p).identity_key() } else if let present(p) = store.product_of(dt) { Pointee.Product(p).identity_key() } else if let present(p) = store.read_byte_product_of(dt) { Pointee.Product(p).identity_key() } else if let present(SliceBacking.Anonymous | SliceBacking.Static) = store.text_backing_of(dt) { (991usize, 0usize, 0usize) } else if let present((SliceElement.Byte, sb)) = store.tracked_slice_of(dt), let SliceBacking.Anonymous | SliceBacking.Static = sb { (992usize, 0usize, 0usize) } else { (993usize, 0usize, 0usize) }
         types.push(dk)
     }
     let key = (owner, false, declaration, take types)
@@ -1925,6 +1949,11 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
                 format_parameters.push(parameters.len())
                 let slot = parameters.len()
                 parameters.push(store.region_product(product, SliceBacking.Parameter(slot)))
+            } else if let GenericType.DependentProduct2(origin, first, slot) = value {
+                let present(prod) = dependent_product2_instance(store, declarations, origin, first, arguments[slot]) else {
+                    throw unsupported(Span(0, 0, 0))
+                }
+                parameters.push(store.product_data(prod))
             } else if let present((origin, slot)) = dependent_product_parts(value) {
                 if let present(prod) = dependent_product_instance(declarations, origin, arguments[slot]) {
                     parameters.push(store.product_data(prod))

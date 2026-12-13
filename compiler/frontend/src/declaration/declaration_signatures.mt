@@ -690,6 +690,9 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                                             if let GenericType.DependentProduct(_, _) = product, !generic.takes[parameter] {
                                                 throw unsupported(annotation.span)
                                             }
+                                            if let GenericType.DependentProduct2(_, _, _) = product, !generic.takes[parameter] {
+                                                throw unsupported(annotation.span)
+                                            }
                                             product
                                         },
                                         failure(_) => GenericType.Store(mettle_types.store.records.TypeId.unit())

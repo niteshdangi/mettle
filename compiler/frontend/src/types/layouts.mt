@@ -885,7 +885,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                     throw CheckError(CheckPhase.Type, span, "product size exceeds target address space")
                 }
                 if !eligible { states[id.module_index][id.index].value_eligible = false }
-                let readable = if let present((_, SliceBacking.Parameter(0usize | 1usize))) = store.field_slice_of(field_type) {
+                let readable = if let present((_, SliceBacking.Parameter(p))) = store.field_slice_of(field_type), p == 0usize || p == 1usize {
                     eligible
                 } else if let present(SliceBacking.Parameter(0usize)) = store.text_backing_of(ft_dt) {
                     eligible

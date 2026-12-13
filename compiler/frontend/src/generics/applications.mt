@@ -781,10 +781,34 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
             collect_implementation_roots(source.bytes.as_slice(), parsed, members, mut roots)
         }
         var bodies = List<NodeId>()
+        var ext_members = List<SyntaxNode>()
         for extension in scope.inherent_extensions.as_slice() {
             let item = node(parsed, extension.id)
             roots.push(node(parsed, child(parsed, item, extension.offset)))
-            let members = node(parsed, child(parsed, item, extension.offset + 1u32))
+            ext_members.push(node(parsed, child(parsed, item, extension.offset + 1u32)))
+        }
+        for extension in scope.generic_extensions.as_slice() {
+            let item = node(parsed, extension.id)
+            let offset = extension.offset
+            if !item.kind.is(NodeKind.Extension) || item.children.end - item.children.begin != offset + 3u32 { continue }
+            let binder = node(parsed, child(parsed, item, offset))
+            let members = node(parsed, child(parsed, item, offset + 2u32))
+            if !binder.kind.is(NodeKind.GenericParameters) || !members.kind.is(NodeKind.Members) { continue }
+            var regions_only = binder.children.end > binder.children.begin
+            for p in binder.children.begin..binder.children.end {
+                let param = node(parsed, parsed.children[p as usize])
+                let present(op) = param.operation else { regions_only = false; break }
+                let marker = parsed.tokens[op as usize].span
+                if read source.bytes.as_slice()[marker.begin as usize..marker.end as usize] != b"region" {
+                    regions_only = false
+                    break
+                }
+            }
+            if !regions_only { continue }
+            roots.push(node(parsed, child(parsed, item, offset + 1u32)))
+            ext_members.push(members)
+        }
+        for members in ext_members.as_slice() {
             for position in members.children.begin..members.children.end {
                 let id = parsed.children[position as usize]
                 let member = node(parsed, id)

@@ -68,6 +68,8 @@ pub type NativeNominals {
     pub field_erased_mut_write_of: Map<u32, (ProductId, usize)>
     pub field_erased_pointers: Map<(u8, usize), TypeId>
     pub field_erased_pointer_of: Map<u32, (PointerAccess, usize)>
+    pub pending_products: List<ProductId>
+    pub pending_enumerations: List<EnumId>
     pub views_synced: usize
 }
 
@@ -89,7 +91,8 @@ extend NativeNominals {
             TypeId.unknown(), TypeId.unknown(),
             Map<(usize, usize, usize, u8), TypeId>(), Map<u32, (ProductId, usize, PointerAccess)>(),
             Map<(usize, usize, usize), TypeId>(), Map<u32, (ProductId, usize)>(),
-            Map<(u8, usize), TypeId>(), Map<u32, (PointerAccess, usize)>(), 0usize)
+            Map<(u8, usize), TypeId>(), Map<u32, (PointerAccess, usize)>(),
+            List<ProductId>(), List<EnumId>(), 0usize)
     }
 }
 
@@ -97,13 +100,19 @@ extend TypeStore {
     pub mut fn register_native_product(id: ProductId, ty: TypeId) {
         let key = ty.index
         let _ = self.native.products.insert((id.module_index, id.index), ty)
-        if !self.native.product_of.contains_key(key) { let _ = self.native.product_of.insert(key, id) }
+        if !self.native.product_of.contains_key(key) {
+            let _ = self.native.product_of.insert(key, ProductId(id.module_index, id.index))
+        }
+        self.native.pending_products.push(id)
     }
 
     pub mut fn register_native_enumeration(id: EnumId, ty: TypeId) {
         let key = ty.index
         let _ = self.native.enumerations.insert((id.module_index, id.index), ty)
-        if !self.native.enumeration_of.contains_key(key) { let _ = self.native.enumeration_of.insert(key, id) }
+        if !self.native.enumeration_of.contains_key(key) {
+            let _ = self.native.enumeration_of.insert(key, EnumId(id.module_index, id.index))
+        }
+        self.native.pending_enumerations.push(id)
     }
 
     pub fn product_id_type(id: ProductId): TypeId? {
@@ -437,82 +446,86 @@ extend TypeStore {
             if self.is_pointer(ty) || self.is_optional(ty) {
                 let _ = self.tracked_slice(SliceElement.Store(ty), SliceBacking.Anonymous)
             }
-            if let present(id) = self.native_enumeration(ty) {
-                var ecomps = List<TypeId>()
-                { let copied0 = ty; ecomps.push(copied0) }
-                let _ = self.structural(AggregateKind.Optional, take ecomps)
-                let erview = self.view_type(ty, ParameterMode.Read)
-                var ercomps = List<TypeId>()
-                { let copied0 = erview; ercomps.push(copied0) }
-                let _ = self.structural(AggregateKind.Optional, take ercomps)
-                let _ = self.tracked_slice(SliceElement.Enumeration(id), SliceBacking.Static)
-                let _ = self.tracked_slice(SliceElement.Enumeration(id), SliceBacking.Anonymous)
-                for p_idx in 0usize..16usize {
-                    let _ = self.tracked_slice(SliceElement.Enumeration(id), SliceBacking.Parameter(p_idx))
-                }
+        }
+        while let present(id) = self.native.pending_enumerations.pop() {
+            let present(ty) = self.enumeration_id_type(id) else { continue }
+            { let copied0 = ty; payloads.push(copied0) }
+            var ecomps = List<TypeId>()
+            { let copied0 = ty; ecomps.push(copied0) }
+            let _ = self.structural(AggregateKind.Optional, take ecomps)
+            let erview = self.view_type(ty, ParameterMode.Read)
+            var ercomps = List<TypeId>()
+            { let copied0 = erview; ercomps.push(copied0) }
+            let _ = self.structural(AggregateKind.Optional, take ercomps)
+            let _ = self.tracked_slice(SliceElement.Enumeration(id), SliceBacking.Static)
+            let _ = self.tracked_slice(SliceElement.Enumeration(id), SliceBacking.Anonymous)
+            for p_idx in 0usize..16usize {
+                let _ = self.tracked_slice(SliceElement.Enumeration(id), SliceBacking.Parameter(p_idx))
             }
-            if let present(id) = self.native_product(ty) {
-                let _ = self.tracked_slice(SliceElement.Product(id), SliceBacking.Static)
-                let _ = self.tracked_slice(SliceElement.Product(id), SliceBacking.Anonymous)
-                let _ = self.region_product(id, SliceBacking.Static)
-                let _ = self.region_product(id, SliceBacking.Anonymous)
-                let _ = self.exclusive_byte_descriptor(id, SliceBacking.Static)
-                let _ = self.exclusive_byte_descriptor(id, SliceBacking.Anonymous)
-                for p_idx in 0usize..16usize {
-                    let pb = SliceBacking.Parameter(p_idx)
-                    let _ = self.tracked_slice(SliceElement.Product(id), pb)
-                    let _ = self.region_product(id, pb)
-                    let _ = self.exclusive_byte_descriptor(id, pb)
-                }
-                let pkey = (id.module_index, id.index)
-                if !self.native.read_byte_products.contains_key(pkey) {
-                    let rb = self.declare_product(b"<read_bytes>".to_vec(), true)
-                    var rfields = List<TypeField>()
-                    { let copied0 = ptr_u8; rfields.push(TypeField.named(b"data", copied0)) }
-                    rfields.push(TypeField.named(b"len", TypeId.usize()))
-                    self.define_product(rb, take rfields)
-                    let rkey = rb.index
-                    { let k = pkey; let v = rb; let _ = self.native.read_byte_products.insert(k, v) }
-                    { let k = rkey; let v = id; let _ = self.native.read_byte_product_of.insert(k, v) }
-                }
-                if !self.native.raw_byte_products.contains_key(pkey) {
-                    let raw = self.declare_product(b"<raw_bytes>".to_vec(), true)
-                    var bfields = List<TypeField>()
-                    { let copied0 = ptr_u8; bfields.push(TypeField.named(b"data", copied0)) }
-                    bfields.push(TypeField.named(b"len", TypeId.usize()))
-                    self.define_product(raw, take bfields)
-                    let bkey = raw.index
-                    { let k = pkey; let v = raw; let _ = self.native.raw_byte_products.insert(k, v) }
-                    { let k = bkey; let v = id; let _ = self.native.raw_byte_product_of.insert(k, v) }
-                }
-                if !self.native.optional_cells.contains_key((id.module_index, id.index, 0u8)) {
-                    var comps = List<TypeId>()
-                    { let copied0 = ty; comps.push(copied0) }
-                    let opt = self.structural(AggregateKind.Optional, take comps)
-                    let prview = self.view_type(ty, ParameterMode.Read)
-                    var prcomps = List<TypeId>()
-                    { let copied0 = prview; prcomps.push(copied0) }
-                    let _ = self.structural(AggregateKind.Optional, take prcomps)
-                    let rview = self.view_type(opt, ParameterMode.Read)
-                    let mview = self.view_type(opt, ParameterMode.Mut)
-                    let rkey = rview.index
-                    let mkey = mview.index
-                    { let k = (id.module_index, id.index, 0u8); let v = rview; let _ = self.native.optional_cells.insert(k, v) }
-                    { let k = (id.module_index, id.index, 1u8); let v = mview; let _ = self.native.optional_cells.insert(k, v) }
-                    { let k = rkey; let v = (id, PointerAccess.Read); let _ = self.native.optional_cell_of.insert(k, v) }
-                    { let k = mkey; let v = (id, PointerAccess.Mut); let _ = self.native.optional_cell_of.insert(k, v) }
-                }
-                let prod_rview = self.view_type(ty, ParameterMode.Read)
-                var rpcomps = List<TypeId>()
-                { let copied0 = prod_rview; rpcomps.push(copied0) }
-                let _ = self.structural(AggregateKind.Optional, take rpcomps)
-                let _ = self.field_region_product(id, 0usize, PointerAccess.Read)
-                let _ = self.field_region_product(id, 0usize, PointerAccess.Mut)
-                let _ = self.field_region_product(id, 1usize, PointerAccess.Read)
-                let _ = self.field_region_product(id, 1usize, PointerAccess.Mut)
-                let _ = self.field_erased_mut_write(id, 0usize)
-                let _ = self.field_erased_mut_write(id, 1usize)
+        }
+        while let present(id) = self.native.pending_products.pop() {
+            let present(ty) = self.product_id_type(id) else { continue }
+            { let copied0 = ty; payloads.push(copied0) }
+            let _ = self.tracked_slice(SliceElement.Product(id), SliceBacking.Static)
+            let _ = self.tracked_slice(SliceElement.Product(id), SliceBacking.Anonymous)
+            let _ = self.region_product(id, SliceBacking.Static)
+            let _ = self.region_product(id, SliceBacking.Anonymous)
+            let _ = self.exclusive_byte_descriptor(id, SliceBacking.Static)
+            let _ = self.exclusive_byte_descriptor(id, SliceBacking.Anonymous)
+            for p_idx in 0usize..16usize {
+                let pb = SliceBacking.Parameter(p_idx)
+                let _ = self.tracked_slice(SliceElement.Product(id), pb)
+                let _ = self.region_product(id, pb)
+                let _ = self.exclusive_byte_descriptor(id, pb)
             }
+            let pkey = (id.module_index, id.index)
+            if !self.native.read_byte_products.contains_key(pkey) {
+                let rb = self.declare_product(b"<read_bytes>".to_vec(), true)
+                var rfields = List<TypeField>()
+                { let copied0 = ptr_u8; rfields.push(TypeField.named(b"data", copied0)) }
+                rfields.push(TypeField.named(b"len", TypeId.usize()))
+                self.define_product(rb, take rfields)
+                let rkey = rb.index
+                { let k = pkey; let v = rb; let _ = self.native.read_byte_products.insert(k, v) }
+                { let k = rkey; let v = id; let _ = self.native.read_byte_product_of.insert(k, v) }
+            }
+            if !self.native.raw_byte_products.contains_key(pkey) {
+                let raw = self.declare_product(b"<raw_bytes>".to_vec(), true)
+                var bfields = List<TypeField>()
+                { let copied0 = ptr_u8; bfields.push(TypeField.named(b"data", copied0)) }
+                bfields.push(TypeField.named(b"len", TypeId.usize()))
+                self.define_product(raw, take bfields)
+                let bkey = raw.index
+                { let k = pkey; let v = raw; let _ = self.native.raw_byte_products.insert(k, v) }
+                { let k = bkey; let v = id; let _ = self.native.raw_byte_product_of.insert(k, v) }
+            }
+            if !self.native.optional_cells.contains_key((id.module_index, id.index, 0u8)) {
+                var comps = List<TypeId>()
+                { let copied0 = ty; comps.push(copied0) }
+                let opt = self.structural(AggregateKind.Optional, take comps)
+                let prview = self.view_type(ty, ParameterMode.Read)
+                var prcomps = List<TypeId>()
+                { let copied0 = prview; prcomps.push(copied0) }
+                let _ = self.structural(AggregateKind.Optional, take prcomps)
+                let rview = self.view_type(opt, ParameterMode.Read)
+                let mview = self.view_type(opt, ParameterMode.Mut)
+                let rkey = rview.index
+                let mkey = mview.index
+                { let k = (id.module_index, id.index, 0u8); let v = rview; let _ = self.native.optional_cells.insert(k, v) }
+                { let k = (id.module_index, id.index, 1u8); let v = mview; let _ = self.native.optional_cells.insert(k, v) }
+                { let k = rkey; let v = (id, PointerAccess.Read); let _ = self.native.optional_cell_of.insert(k, v) }
+                { let k = mkey; let v = (id, PointerAccess.Mut); let _ = self.native.optional_cell_of.insert(k, v) }
+            }
+            let prod_rview = self.view_type(ty, ParameterMode.Read)
+            var rpcomps = List<TypeId>()
+            { let copied0 = prod_rview; rpcomps.push(copied0) }
+            let _ = self.structural(AggregateKind.Optional, take rpcomps)
+            let _ = self.field_region_product(id, 0usize, PointerAccess.Read)
+            let _ = self.field_region_product(id, 0usize, PointerAccess.Mut)
+            let _ = self.field_region_product(id, 1usize, PointerAccess.Read)
+            let _ = self.field_region_product(id, 1usize, PointerAccess.Mut)
+            let _ = self.field_erased_mut_write(id, 0usize)
+            let _ = self.field_erased_mut_write(id, 1usize)
         }
         for index in stored..self.entries.len() {
             let ty = self.type_at(index)

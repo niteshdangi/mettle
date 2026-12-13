@@ -9,7 +9,7 @@ import super.super.interface_solving.interface_conformance.{ require_interface_p
 import super.super.interface_solving.interface_signatures.typed_interface_signature;
 import super.super.interface_solving.interfaces;
 import super.super.{ Body, CheckError, CheckPhase, Context, Declarations, GenericArgument, GenericBounds, GenericMoves, GenericObligations,
-    GenericPayload, GenericSignature, GenericType, InterfaceRequirement, LayoutValue, NominalType, ProductDemand, ProductState, RegionalEquality, SourceModule,
+    GenericPayload, GenericSignature, GenericType, InterfaceRequirement, LayoutValue, NominalType, ProductDemand, ProductState, RegionalEquality, SourceModule, primitive_scalar,
     child, has_byte_tail, merge_generic_slots, name, node, scalar_type, source_file, unsupported };
 import super.super.types.nominal_types.{ annotation_nominal, product_pointee, sourced_borrow };
 import super.super.declaration.declaration_syntax.{ generic_parameter, parameter_annotation };
@@ -196,11 +196,12 @@ internal fn dependent_product_type(read sources: List<SourceModule>, read declar
     let argc = arguments.children.end - arguments.children.begin
     if argc != 1u32 && argc != 2u32 { throw unsupported(annotation.span) }
     var param_index = 0usize
+    var first_scalar: Scalar? = none
     var argument = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
     let slot = if let present(found) = try generic_parameter(source.bytes.as_slice(), parsed, argument, generic.names) {
-        if argc == 2u32 { throw unsupported(annotation.span) }
         found
     } else if argc == 2u32 {
+        first_scalar = primitive_scalar(read source.bytes.as_slice()[argument.span.begin as usize..argument.span.end as usize])
         param_index = 1usize
         argument = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
         let present(found) = try generic_parameter(source.bytes.as_slice(), parsed, argument, generic.names) else {
@@ -237,7 +238,8 @@ internal fn dependent_product_type(read sources: List<SourceModule>, read declar
                 regions.as_slice(), argument.span)
         }
     }
-    if template.copyable { GenericType.CopyProductParameter(origin, slot) }
+    if param_index == 1usize, let present(sc) = first_scalar { GenericType.DependentProduct2(origin, sc, slot) }
+    else if template.copyable { GenericType.CopyProductParameter(origin, slot) }
     else { GenericType.DependentProduct(origin, slot) }
 }
 
@@ -293,6 +295,20 @@ internal fn dependent_product_instance(read declarations: List<Declarations>, or
         return none
     }
     present(*product)
+}
+
+internal fn dependent_product2_instance(read store: mettle_types.TypeStore, read declarations: List<Declarations>,
+    origin: ProductId, first: Scalar, second: GenericArgument): ProductId? {
+    let present(second_ti) = second.find_identity(store) else { return none }
+    let first_ti = mettle_types.TypeIdentity.Store(super.super.types.type_registry.scalar_type(first))
+    for pi in 0usize..declarations[origin.module_index].products.len() {
+        if let present(app) = declarations[origin.module_index].products[pi].application.as_view(),
+            app.origin.is(origin), app.arguments.len() == 2usize,
+            app.arguments[0usize].same(first_ti) && app.arguments[1usize].same(second_ti) {
+            return present(ProductId(origin.module_index, pi))
+        }
+    }
+    none
 }
 
 internal fn dependent_copy_product<region r>(read context: Context<region r>, mut body: Body, origin: ProductId,

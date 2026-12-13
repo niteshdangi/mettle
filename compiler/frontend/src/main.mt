@@ -317,7 +317,7 @@ copy type CallbackBound { inputs: NodeId; output: CallbackOutput; taking: bool; 
 
 copy enum GenericType {
     Parameter(usize), ReadInterface(interfaces.InterfaceId),
-    DeferredResult(NodeId), TupleResult(NodeId), DependentProduct(ProductId, usize), CopyProductParameter(ProductId, usize),
+    DeferredResult(NodeId), TupleResult(NodeId), DependentProduct(ProductId, usize), DependentProduct2(ProductId, Scalar, usize), CopyProductParameter(ProductId, usize),
     DependentEnumeration(EnumId, usize), ReadParameter(usize), OptionalParameter(usize),
     DeferredOutcome(usize, NodeId), Outcome(usize, EffectPayload), CapturedOutcome(GenericPayload, GenericPayload), ReadSliceParameter(usize, usize),
     DeferredParameter(NodeId, bool), DeferredMutParameter(NodeId), MutDependentProduct(ProductId, usize),
@@ -1757,7 +1757,9 @@ fn require_type(read store: mettle_types.TypeStore, mut body: Body, value: Value
             let ap = read store.pointer(atid)
             let e_mut = if let mettle_types.store.records.ParameterMode.Mut = ep.mode { true } else { false }
             let a_mut = if let mettle_types.store.records.ParameterMode.Mut = ap.mode { true } else { false }
-            if (!e_mut || a_mut) && ap.payload.same(ep.payload) { return }
+            if (!e_mut || a_mut) && (ap.payload.same(ep.payload) ||
+                (ep.payload.same(TypeId.usize()) && store.is_pointer(ap.payload)) ||
+                (ap.payload.same(TypeId.usize()) && store.is_pointer(ep.payload))) { return }
         }
         if let ValueType.DoublePointer(aa, _) = actual {
             let ep = read store.pointer(etid)
@@ -1836,7 +1838,7 @@ fn value_field_type(read store: mettle_types.TypeStore, field: FieldType, span: 
                 let Pointee.Scalar(Scalar.U8) = pointee else { throw unsupported(span) }
                 ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)
             },
-            SliceBacking.Parameter(_) => {
+            SliceBacking.Parameter(_) | SliceBacking.Anonymous => {
                 let present(element) = SliceElement.from_pointee(pointee) else { throw unsupported(span) }
                 ValueType.TrackedSlice(element, SliceBacking.Anonymous)
             },
