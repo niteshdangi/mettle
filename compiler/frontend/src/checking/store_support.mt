@@ -1,9 +1,135 @@
 import alloc.vec.List
 import mettle_foundation.Span
-import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
+import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
 import mettle_types.store.records.{ ParameterMode, TypeId }
 import mettle_types.TypeStore
-import super.super.{ Body, CheckError, CheckPhase, Context, GenericArgument, ValueType, require_type }
+import super.super.{ Body, CheckError, CheckPhase, Context, GenericArgument, IntegerTypes, ValueType, require_type }
+
+internal fn copy_payload_to_pointee(payload: mettle_types.CopyPayload): Pointee? {
+    match payload {
+        mettle_types.CopyPayload.Scalar(s) => present(Pointee.Scalar(s)),
+        mettle_types.CopyPayload.Product(p) | mettle_types.CopyPayload.ReadProduct(p) => present(Pointee.Product(p)),
+        mettle_types.CopyPayload.Enumeration(e) | mettle_types.CopyPayload.ReadEnumeration(e) => present(Pointee.Enumeration(e)),
+        mettle_types.CopyPayload.Store(id) => present(Pointee.Store(id)),
+        mettle_types.CopyPayload.Text | mettle_types.CopyPayload.Callable(_) | mettle_types.CopyPayload.Erased(_) => none
+    }
+}
+
+internal fn slice_element_to_pointee(element: SliceElement): Pointee? {
+    match element {
+        SliceElement.Byte => present(Pointee.Scalar(Scalar.U8)),
+        SliceElement.Scalar(s) => present(Pointee.Scalar(s)),
+        SliceElement.Product(p) => present(Pointee.Product(p)),
+        SliceElement.Enumeration(e) => present(Pointee.Enumeration(e)),
+        SliceElement.Store(id) => present(Pointee.Store(id)),
+        SliceElement.Optional(_) | SliceElement.Text => none
+    }
+}
+
+internal fn copy_payload_to_store_id(read store: TypeStore, payload: mettle_types.CopyPayload): TypeId? {
+    let tid = store.find_copy_payload_type(payload)
+    if tid.is_unknown() { none } else { present(tid) }
+}
+
+internal fn value_type_to_store_id(read store: TypeStore, read integers: IntegerTypes, value: ValueType): TypeId? {
+    match value {
+        ValueType.Concrete(s) => present(scalar_to_store(s)),
+        ValueType.Integer(_) => present(scalar_to_store(integers.peek_known(value).or(Scalar.I32))),
+        ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.ReadByteProduct(p) | ValueType.RegionProduct(p, _) | ValueType.MutReceiverResult(p) => store.product_id_type(p),
+        ValueType.Enumeration(e) => store.enumeration_id_type(e),
+        ValueType.Optional(cp) => if let present(dt) = store.find_optional_data(cp) { present(dt.id()) } else { none },
+        ValueType.Erased(shape) => if let present(id) = store.find_identity_erased(shape) { present(id.id()) } else { none },
+        ValueType.Text(_) => if let present(id) = store.find_identity_text() { present(id.id()) } else { none },
+        ValueType.TrackedSlice(se, _) => {
+            if let present(pt) = slice_element_to_pointee(se), let present(id) = store.find_identity_slice(pt) {
+                present(id.id())
+            } else { none }
+        },
+        ValueType.ByteSlicePointer(_) => if let present(id) = store.find_identity_slice(Pointee.Scalar(Scalar.U8)) { present(id.id()) } else { none },
+        ValueType.Store(id) => present(id),
+        _ => none
+    }
+}
+
+internal fn generic_arg_pointee(read store: TypeStore, arg: GenericArgument): Pointee? {
+    let GenericArgument.Store(tid) = arg else { return none }
+    store.identity_pointee(TypeIdentity.Store(tid))
+}
+
+internal fn generic_arg_scalar(arg: GenericArgument): Scalar? {
+    let GenericArgument.Store(tid) = arg else { return none }
+    store_scalar(tid)
+}
+
+internal fn generic_arg_product(read store: TypeStore, arg: GenericArgument): ProductId? {
+    let GenericArgument.Store(tid) = arg else { return none }
+    store.product_of(DataType.Store(tid))
+}
+
+internal fn generic_arg_erased(read store: TypeStore, arg: GenericArgument): usize? {
+    let GenericArgument.Store(tid) = arg else { return none }
+    store.erased_of(DataType.Store(tid))
+}
+
+internal fn generic_arg_is_text(read store: TypeStore, arg: GenericArgument): bool {
+    let GenericArgument.Store(tid) = arg else { return false }
+    store.is_text_data(DataType.Store(tid))
+}
+
+internal fn generic_arg_slice_element(read store: TypeStore, arg: GenericArgument): Pointee? {
+    let GenericArgument.Store(tid) = arg else { return none }
+    store.identity_slice_element(TypeIdentity.Store(tid))
+}
+
+internal fn generic_arg_optional_payload(read store: TypeStore, arg: GenericArgument): mettle_types.CopyPayload? {
+    let GenericArgument.Store(tid) = arg else { return none }
+    store.optional_payload_of(DataType.Store(tid))
+}
+
+internal fn generic_arg_is_slice(read store: TypeStore, arg: GenericArgument): bool {
+    let GenericArgument.Store(tid) = arg else { return false }
+    store.is_slice(tid)
+}
+
+internal fn identity_to_generic_arg<region r>(read context: Context<region r>, identity: TypeIdentity): GenericArgument? {
+    if identity.is_unknown() { none } else { present(GenericArgument.Store(identity.id())) }
+}
+
+internal fn generic_arg_find_identity<region r>(read context: Context<region r>, argument: GenericArgument): TypeIdentity? {
+    if let GenericArgument.Store(id) = argument { present(TypeIdentity.Store(id)) } else { none }
+}
+
+internal fn identity_to_value_type<region r>(read context: Context<region r>, identity: TypeIdentity,
+    read_noncopy: bool = false): ValueType? {
+    let tid = identity.id()
+    let store = read context.types.store
+    if tid.is_unknown() { return none }
+    if store.identity_is_text(identity) { return present(ValueType.Text(SliceBacking.Static)) }
+    if let present(shape) = store.identity_erased_shape(identity) { return present(ValueType.Erased(shape)) }
+    if let present(elem) = store.identity_slice_element(identity) {
+        if let Pointee.Scalar(Scalar.U8) = elem {
+            return present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous))
+        }
+        return if let present(se) = SliceElement.from_pointee(elem) {
+            present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
+        } else { none }
+    }
+    if let present(cp) = store.identity_optional_payload(identity) {
+        return present(ValueType.Optional(cp))
+    }
+    if let present(pt) = store.identity_pointee(identity) {
+        return match pt {
+            Pointee.Scalar(s) => present(ValueType.Concrete(s)),
+            Pointee.Product(p) => {
+                let copyable = context.declarations[p.module_index].products[p.index].copyable
+                present(if read_noncopy && !copyable { ValueType.ReadProduct(p) } else { ValueType.Product(p) })
+            },
+            Pointee.Enumeration(e) => present(ValueType.Enumeration(e)),
+            other => present(ValueType.from_data(store, store.pointee_value_type(other)))
+        }
+    }
+    present(ValueType.Store(tid))
+}
 
 internal fn store_scalar(tid: TypeId): Scalar? {
     match tid.index {
@@ -601,8 +727,5 @@ internal fn store_cast_allowed<region r>(read context: Context<region r>, source
 }
 
 internal fn store_generic_arg<region r>(read context: Context<region r>, tid: TypeId): GenericArgument {
-    if let present(sc) = store_scalar(tid) { return GenericArgument.Named(Pointee.Scalar(sc)) }
-    if let present(p) = store_product_id(context, tid) { return GenericArgument.Named(Pointee.Product(p)) }
-    if let present(e) = store_enum_id(context, tid) { return GenericArgument.Named(Pointee.Enumeration(e)) }
     GenericArgument.Store(tid)
 }

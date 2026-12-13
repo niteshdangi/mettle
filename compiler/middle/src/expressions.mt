@@ -443,14 +443,16 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                                         }
                                         if !matched_field {
                                             for f in pfields.as_slice() {
-                                                if let FieldType.Optional(cp) = f.field_type {
+                                                let FieldType.Store(ftid) = f.field_type
+                                                if let present(cp) = builder.types.optional_payload_of(DataType.Store(ftid)) {
                                                     inferred = present(builder.types.optional_data(cp))
                                                     break
                                                 }
                                             }
                                             if inferred.is_none() {
                                                 for f in pfields.as_slice() {
-                                                    if let FieldType.ByteSlicePointer(acc) = f.field_type {
+                                                    let FieldType.Store(ftid) = f.field_type
+                                                    if let present(acc) = builder.types.byte_slice_pointer_of(DataType.Store(ftid)) {
                                                         inferred = present(builder.types.byte_slice_pointer(acc))
                                                         break
                                                     }

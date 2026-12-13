@@ -5,10 +5,11 @@ import mettle_syntax.{ NodeKind, Parsed, SyntaxNode }
 import mettle_types.{ DataType, EffectPayload, EnumId, FieldType, ObjectLayout, Pointee, PointerAccess, ProductId, ProductLayout, Scalar, SliceBacking, SliceElement }
 import mettle_types.TypeStore
 import super.super.{ CheckError, CheckPhase, Declarations, Enumeration, NominalType, ProductApplication, ProductField, ProductHeader, ProductState, SourceModule, annotation_nominal, child, check_template_field, field_layout, has_byte_tail, name, node, nominal_bound, product_field_type, product_member, product_pointee, source_file, sourced_borrow, thin_pointee, unsupported }
+import super.nominal_types.ensure_field_type
 import super.super.interface_solving.interfaces
 import super.type_resolution.{ effect_payload_read_eligible, effect_payload_value_eligible }
 
-fn product_fields(read store: TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
+fn product_fields(mut store: TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
     owner: ProductId): List<ProductField> throws CheckError {
     let source = source_file(sources, owner.module_index)
@@ -49,12 +50,14 @@ fn product_fields(read store: TypeStore, read sources: List<SourceModule>, read 
             try check_template_field(sources, declarations, mounts, libraries, owner, annotation)
             continue
         }
+        try ensure_field_type(mut store, sources, declarations, mounts, libraries, owner.module_index, present(owner), annotation)
         let field_type = try product_field_type(store, sources, declarations, mounts, libraries, owner.module_index, present(owner), annotation)
-        if let FieldType.Optional(_) | FieldType.Callable(_) = field_type {
+        let FieldType.Store(ft_tid) = field_type
+        if store.optional_payload_of(DataType.Store(ft_tid)).is_present() || store.callable_of(DataType.Store(ft_tid)).is_present() {
             let header = read declarations[owner.module_index].products[owner.index]
             if header.c_layout { throw unsupported(annotation.span) }
         }
-        if let FieldType.ByteTail = field_type {
+        if store.is_byte_tail_field(field_type) {
             let header = read declarations[owner.module_index].products[owner.index]
             if header.copyable || header.c_layout || members.children.end - members.children.begin != 1u32 {
                 throw unsupported(annotation.span)
@@ -151,49 +154,39 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
             layout = ProductLayout.new()
             var types = with_capacity<DataType>(variant.types.len())
             for field in variant.types.as_slice() {
-                let field_type = if let present(scalar) = field.scalar() { FieldType.Scalar(scalar) } else if let present(target) = store.product_of(field) {
+                if let present(target) = store.product_of(field) {
                     if item.copyable && !declarations[target.module_index].products[target.index].copyable {
                         throw CheckError(CheckPhase.Type, span, "Copy enum payload is not Copy")
                     }
                     if item.copyable && !layouts[target.module_index][target.index].value_eligible {
                         throw unsupported(span)
                     }
-                    FieldType.Product(target)
                 } else if let present(target) = store.enumeration_of(field) {
                     let payload = read declarations[target.module_index].enumerations[target.index]
                     if item.copyable && !payload.copyable {
                         throw CheckError(CheckPhase.Type, span, "Copy enum payload is not Copy")
                     }
                     if payload.variants.is_empty() { throw unsupported(span) }
-                    FieldType.Enumeration(target)
-                } else if let present(access) = store.byte_slice_pointer_of(field) {
-                    FieldType.ByteSlicePointer(access)
-                } else if let present(id) = store.callable_of(field) {
-                    FieldType.Callable(id)
                 } else if store.erased_of(field).is_present() || store.read_byte_product_of(field).is_present() ||
                     store.optional_cell_of(field).is_present() || store.is_raw_byte_pointer(field) {
                     throw unsupported(span)
-                } else if let present(payload) = store.optional_payload_of(field) {
-                    FieldType.Optional(payload)
-                } else if let present(array) = store.array_of(field) {
-                    FieldType.Array(array)
-                } else if let present(outcome) = store.outcome_of(field) {
-                    FieldType.Outcome(outcome)
-                } else if let present(SliceBacking.Static) = store.text_backing_of(field) {
-                    FieldType.Text(SliceBacking.Static)
-                } else if store.is_static_bytes_data(field) {
-                    FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static)
-                } else if store.text_backing_of(field).is_present() || store.tracked_slice_of(field).is_present() ||
-                    store.mutable_bytes_of(field).is_present() || store.region_product_of(field).is_present() ||
+                } else if store.text_backing_of(field).is_present() {
+                    if let present(SliceBacking.Static) = store.text_backing_of(field) {}
+                    else { throw unsupported(span) }
+                } else if store.tracked_slice_of(field).is_present() {
+                    if !store.is_static_bytes_data(field) { throw unsupported(span) }
+                } else if store.mutable_bytes_of(field).is_present() || store.region_product_of(field).is_present() ||
                     store.exclusive_byte_descriptor_of(field).is_present() {
                     throw unsupported(span)
-                } else {
-                    let DataType.Store(id) = field
-                    if item.copyable && !store.is_copy(id) {
+                } else if field.scalar().is_none() && store.byte_slice_pointer_of(field).is_none() &&
+                    store.callable_of(field).is_none() && store.optional_payload_of(field).is_none() &&
+                    store.array_of(field).is_none() && store.outcome_of(field).is_none() {
+                    let DataType.Store(fid) = field
+                    if item.copyable && !store.is_copy(fid) {
                         throw CheckError(CheckPhase.Type, span, "Copy enum payload is not Copy")
                     }
-                    FieldType.Store(id)
                 }
+                let field_type = FieldType.Store(field.id())
                 let present(_) = layout.append(try field_layout(layouts, declarations, store, field_type, span)) else {
                     throw CheckError(CheckPhase.Type, span, "enum size exceeds target address space")
                 }
@@ -236,56 +229,57 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 }
                 let target = try product_pointee(sources, declarations, package_mounts, libraries, id.module_index, none, pointee)
                 let Pointee.Product(product) = target else { throw unsupported(pointee.span) }
-                let fat = has_byte_tail(layouts[product.module_index][product.index])
+                let fat = has_byte_tail(store, layouts[product.module_index][product.index])
                 let present(_) = layout.append(ObjectLayout(if fat { 16u64 } else { 8u64 }, 8u64)) else {
                     throw CheckError(CheckPhase.Type, annotation.span, "enum size exceeds target address space")
                 }
                 types.push(if fat { store.read_byte_product(product) } else { store.place(Pointee.Product(product), PointerAccess.Read) })
                 continue
             }
+            try ensure_field_type(mut store, sources, declarations, package_mounts, libraries, id.module_index, none, annotation)
             let ty = try product_field_type(store, sources, declarations, package_mounts, libraries, id.module_index, none, annotation, !item.copyable)
-            let field_type = match ty {
-                FieldType.Scalar(scalar) => {
-                    if scalar.is(Scalar.Never) { throw unsupported(annotation.span) }
-                    DataType.from_scalar(scalar)
-                },
-                FieldType.Enumeration(target) => {
-                    let payload = read declarations[target.module_index].enumerations[target.index]
-                    if item.copyable && !payload.copyable {
-                        throw CheckError(CheckPhase.Type, annotation.span, "Copy enum payload is not Copy")
-                    }
-                    if payload.variants.is_empty() { throw unsupported(annotation.span) }
-                    store.enumeration_data(target)
-                },
-                FieldType.Product(target) => {
-                    if item.copyable && !declarations[target.module_index].products[target.index].copyable {
-                        throw CheckError(CheckPhase.Type, annotation.span, "Copy enum payload is not Copy")
-                    }
-                    if item.copyable && !layouts[target.module_index][target.index].value_eligible {
-                        throw unsupported(annotation.span)
-                    }
-                    store.product_data(target)
-                },
-                FieldType.Optional(payload) => {
-                    if let mettle_types.CopyPayload.Product(target) = payload,
-                        item.copyable && !layouts[target.module_index][target.index].value_eligible { throw unsupported(annotation.span) }
-                    store.optional_data(payload)
-                },
-                FieldType.Text(SliceBacking.Static) => store.text_data(SliceBacking.Static),
-                FieldType.Text(SliceBacking.Anonymous) => store.text_data(SliceBacking.Anonymous),
-                FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) => store.tracked_slice(SliceElement.Byte, SliceBacking.Static),
-                FieldType.ByteSlicePointer(access) => store.byte_slice_pointer(access),
-                FieldType.ErasedPointer(_, shape) => store.erased_data(shape),
-                FieldType.Array(array) => store.array_data(array),
-                FieldType.Outcome(outcome) => store.outcome_data(outcome),
-                FieldType.Callable(callable_id) => store.callable_data(callable_id),
-                FieldType.Store(id) => {
-                    if item.copyable && !store.is_copy(id) {
-                        throw CheckError(CheckPhase.Type, annotation.span, "Copy enum payload is not Copy")
-                    }
-                    DataType.Store(id)
-                },
-                _ => { throw unsupported(annotation.span) }
+            let FieldType.Store(tid) = ty
+            let dt = DataType.Store(tid)
+            let field_type = if let present(scalar) = dt.scalar() {
+                if scalar.is(Scalar.Never) { throw unsupported(annotation.span) }
+                dt
+            } else if let present(target) = store.enumeration_of(dt) {
+                let payload = read declarations[target.module_index].enumerations[target.index]
+                if item.copyable && !payload.copyable {
+                    throw CheckError(CheckPhase.Type, annotation.span, "Copy enum payload is not Copy")
+                }
+                if payload.variants.is_empty() { throw unsupported(annotation.span) }
+                dt
+            } else if let present(target) = store.product_of(dt) {
+                if item.copyable && !declarations[target.module_index].products[target.index].copyable {
+                    throw CheckError(CheckPhase.Type, annotation.span, "Copy enum payload is not Copy")
+                }
+                if item.copyable && !layouts[target.module_index][target.index].value_eligible {
+                    throw unsupported(annotation.span)
+                }
+                dt
+            } else if let present(payload) = store.optional_payload_of(dt) {
+                if let mettle_types.CopyPayload.Product(target) = payload,
+                    item.copyable && !layouts[target.module_index][target.index].value_eligible { throw unsupported(annotation.span) }
+                dt
+            } else if let present((_, shape)) = store.field_erased_pointer_of(ty) {
+                store.erased_data(shape)
+            } else if store.text_backing_of(dt).is_present() || store.is_static_bytes_data(dt) ||
+                store.byte_slice_pointer_of(dt).is_present() || store.array_of(dt).is_present() ||
+                store.outcome_of(dt).is_present() || store.callable_of(dt).is_present() {
+                dt
+            } else if store.field_pointer_of(ty).is_present() {
+                dt
+            } else {
+                if store.is_byte_tail_field(ty) || store.is_mutable_region_bytes_field(ty) ||
+                    store.field_region_product_of(ty).is_present() || store.field_erased_mut_write_of(ty).is_present() ||
+                    store.tracked_slice_of(dt).is_present() {
+                    throw unsupported(annotation.span)
+                }
+                if item.copyable && !store.is_copy(tid) {
+                    throw CheckError(CheckPhase.Type, annotation.span, "Copy enum payload is not Copy")
+                }
+                dt
             }
             let present(_) = layout.append(try field_layout(layouts, declarations, store, ty, annotation.span)) else {
                 throw CheckError(CheckPhase.Type, annotation.span, "enum size exceeds target address space")
@@ -328,12 +322,12 @@ copy enum StorageUser {
     Product(ProductId, bool, bool), Enumeration(EnumId)
 }
 
-fn storage_gate_open(gate: StorageGate, read states: List<List<ProductState>>,
+fn storage_gate_open(read store: mettle_types.TypeStore, gate: StorageGate, read states: List<List<ProductState>>,
     read declarations: List<Declarations>): bool {
     match gate {
         StorageGate.Value(id) => states[id.module_index][id.index].value_eligible,
         StorageGate.Read(id) => states[id.module_index][id.index].read_eligible,
-        StorageGate.Thin(id) => thin_pointee(Pointee.Product(id), states),
+        StorageGate.Thin(id) => thin_pointee(store, Pointee.Product(id), states),
         StorageGate.Enumeration(id) => declarations[id.module_index].enumerations[id.index].value_eligible
     }
 }
@@ -345,10 +339,10 @@ fn storage_gate_key(gate: StorageGate): (usize, usize, bool) {
     }
 }
 
-fn add_storage_dependency(mut users: Map<(usize, usize, bool), List<(StorageGate, StorageUser)>>,
+fn add_storage_dependency(read store: mettle_types.TypeStore, mut users: Map<(usize, usize, bool), List<(StorageGate, StorageUser)>>,
     gate: StorageGate, user: StorageUser, read states: List<List<ProductState>>,
     read declarations: List<Declarations>): Unit {
-    if !storage_gate_open(gate, states, declarations) { return }
+    if !storage_gate_open(store, gate, states, declarations) { return }
     let key = storage_gate_key(gate)
     let present(edges) = users.get_mut(key) else {
         let _ = users.insert(key, alloc.vec.from_array([(gate, user)]))
@@ -366,12 +360,12 @@ fn prune_product_storage(read store: mettle_types.TypeStore, mut states: List<Li
             for field in state.fields.as_slice() {
                 let unsupported_reference = if let present(pointer) = store.field_pointer_of(field.field_type),
                     let Pointee.Product(target) = pointer.pointee {
-                    !thin_pointee(Pointee.Product(target), states)
-                } else { match field.field_type {
-                    FieldType.RegionProduct(target, _, PointerAccess.Read) => !states[target.module_index][target.index].read_eligible,
-                    FieldType.RegionProduct(target, _, PointerAccess.Mut) => !thin_pointee(Pointee.Product(target), states),
-                    _ => false
-                } }
+                    !thin_pointee(store, Pointee.Product(target), states)
+                } else if let present((target, _, PointerAccess.Read)) = store.field_region_product_of(field.field_type) {
+                    !states[target.module_index][target.index].read_eligible
+                } else if let present((target, _, PointerAccess.Mut)) = store.field_region_product_of(field.field_type) {
+                    !thin_pointee(store, Pointee.Product(target), states)
+                } else { false }
                 if unsupported_reference {
                     invalid.push(StorageUser.Product(ProductId(owner, index), true, true))
                     break
@@ -391,45 +385,47 @@ fn prune_product_storage(read store: mettle_types.TypeStore, mut states: List<Li
             for field in state.fields.as_slice() {
                 if let present(pointer) = store.field_pointer_of(field.field_type),
                     let Pointee.Product(target) = pointer.pointee {
-                    add_storage_dependency(mut users, StorageGate.Thin(target), both, states, declarations)
-                } else { match field.field_type {
-                    FieldType.RegionProduct(target, _, PointerAccess.Read) =>
-                        add_storage_dependency(mut users, StorageGate.Read(target), both, states, declarations),
-                    FieldType.RegionProduct(target, _, PointerAccess.Mut) =>
-                        add_storage_dependency(mut users, StorageGate.Thin(target), both, states, declarations),
-                    FieldType.Optional(mettle_types.CopyPayload.Product(target)) =>
-                        add_storage_dependency(mut users, StorageGate.Value(target), both, states, declarations),
-                    FieldType.Product(target) => {
-                        add_storage_dependency(mut users, StorageGate.Value(target),
+                    add_storage_dependency(store, mut users, StorageGate.Thin(target), both, states, declarations)
+                } else if let present((target, _, PointerAccess.Read)) = store.field_region_product_of(field.field_type) {
+                    add_storage_dependency(store, mut users, StorageGate.Read(target), both, states, declarations)
+                } else if let present((target, _, PointerAccess.Mut)) = store.field_region_product_of(field.field_type) {
+                    add_storage_dependency(store, mut users, StorageGate.Thin(target), both, states, declarations)
+                } else {
+                    let FieldType.Store(ft_tid) = field.field_type
+                    let dt = DataType.Store(ft_tid)
+                    if let present(mettle_types.CopyPayload.Product(target)) = store.optional_payload_of(dt) {
+                        add_storage_dependency(store, mut users, StorageGate.Value(target), both, states, declarations)
+                    } else if let present(target) = store.product_of(dt) {
+                        add_storage_dependency(store, mut users, StorageGate.Value(target),
                             StorageUser.Product(id, true, read_needs_value), states, declarations)
                         if !read_needs_value && state.read_eligible {
-                            add_storage_dependency(mut users, StorageGate.Read(target),
+                            add_storage_dependency(store, mut users, StorageGate.Read(target),
                                 StorageUser.Product(id, false, true), states, declarations)
                         }
-                    },
-                    FieldType.Enumeration(target) | FieldType.Optional(mettle_types.CopyPayload.Enumeration(target)) =>
-                        add_storage_dependency(mut users, StorageGate.Enumeration(target), both, states, declarations),
-                    FieldType.Outcome(outcome) => {
+                    } else if let present(target) = store.enumeration_of(dt) {
+                        add_storage_dependency(store, mut users, StorageGate.Enumeration(target), both, states, declarations)
+                    } else if let present(mettle_types.CopyPayload.Enumeration(target)) = store.optional_payload_of(dt) {
+                        add_storage_dependency(store, mut users, StorageGate.Enumeration(target), both, states, declarations)
+                    } else if let present(outcome) = store.outcome_of(dt) {
                         for arm in [outcome.ok, outcome.err] {
                             match arm {
                                 EffectPayload.Value(mettle_types.CopyPayload.Product(target)) => {
-                                    add_storage_dependency(mut users, StorageGate.Value(target),
+                                    add_storage_dependency(store, mut users, StorageGate.Value(target),
                                         StorageUser.Product(id, true, read_needs_value), states, declarations)
                                     if !read_needs_value && state.read_eligible {
-                                        add_storage_dependency(mut users, StorageGate.Read(target),
+                                        add_storage_dependency(store, mut users, StorageGate.Read(target),
                                             StorageUser.Product(id, false, true), states, declarations)
                                     }
                                 },
                                 EffectPayload.Optional(mettle_types.CopyPayload.Product(target)) =>
-                                    add_storage_dependency(mut users, StorageGate.Value(target), both, states, declarations),
+                                    add_storage_dependency(store, mut users, StorageGate.Value(target), both, states, declarations),
                                 EffectPayload.Value(mettle_types.CopyPayload.Enumeration(target)) | EffectPayload.Optional(mettle_types.CopyPayload.Enumeration(target)) =>
-                                    add_storage_dependency(mut users, StorageGate.Enumeration(target), both, states, declarations),
+                                    add_storage_dependency(store, mut users, StorageGate.Enumeration(target), both, states, declarations),
                                 _ => {}
                             }
                         }
-                    },
-                    _ => {}
-                } }
+                    }
+                }
             }
         }
         for index in 0usize..declarations[owner].enumerations.len() {
@@ -439,16 +435,16 @@ fn prune_product_storage(read store: mettle_types.TypeStore, mut states: List<Li
             for variant in item.variants.as_slice() {
                 for field in variant.types.as_slice() {
                     if let present(target) = store.product_of(field) {
-                        add_storage_dependency(mut users, StorageGate.Read(target), user, states, declarations)
+                        add_storage_dependency(store, mut users, StorageGate.Read(target), user, states, declarations)
                     } else if let present(target) = store.enumeration_of(field) {
-                        add_storage_dependency(mut users, StorageGate.Enumeration(target), user, states, declarations)
+                        add_storage_dependency(store, mut users, StorageGate.Enumeration(target), user, states, declarations)
                     } else if let present(payload) = store.optional_payload_of(field) {
                         let gate = match payload {
                             mettle_types.CopyPayload.Product(target) => StorageGate.Read(target),
                             mettle_types.CopyPayload.Enumeration(target) => StorageGate.Enumeration(target),
                             _ => { continue }
                         }
-                        add_storage_dependency(mut users, gate, user, states, declarations)
+                        add_storage_dependency(store, mut users, gate, user, states, declarations)
                     }
                 }
             }
@@ -472,7 +468,7 @@ fn prune_product_storage(read store: mettle_types.TypeStore, mut states: List<Li
         }
         if let present(edges) = users.get(key) {
             for (gate, dependent) in edges.as_slice() {
-                if !storage_gate_open(gate, states, declarations) { invalid.push(dependent) }
+                if !storage_gate_open(store, gate, states, declarations) { invalid.push(dependent) }
             }
         }
     }
@@ -495,7 +491,7 @@ internal fn layout_products(read sources: List<SourceModule>, mut declarations: 
                 let tuple = core.mem.replace(mut declarations[module_index].products[index].tuple_fields, none)
                 match take tuple {
                     present(fields) => take fields,
-                    none => try product_fields(store, sources, declarations, package_mounts, libraries, ProductId(module_index, index))
+                    none => try product_fields(mut store, sources, declarations, package_mounts, libraries, ProductId(module_index, index))
                 }
             }
             let header = read declarations[module_index].products[index]
@@ -506,13 +502,26 @@ internal fn layout_products(read sources: List<SourceModule>, mut declarations: 
             var exclusive = false
             if regional {
                 for field in fields.as_slice() {
-                    match field.field_type {
-                        FieldType.RegionProduct(_, 0usize, PointerAccess.Mut) | FieldType.ErasedMutWrite(_, 0usize) => { exclusive = true },
-                        FieldType.RegionProduct(_, 0usize, PointerAccess.Read) => {},
-                        FieldType.Slice(_, SliceBacking.Parameter(0usize)) | FieldType.Text(SliceBacking.Parameter(0usize)) | FieldType.Product(_) | FieldType.Scalar(_) => {},
-                        FieldType.Enumeration(_) | FieldType.Array(_) | FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) | FieldType.Text(SliceBacking.Static) | FieldType.Text(SliceBacking.Anonymous) | FieldType.Optional(_) | FieldType.Store(_) => {},
-                        _ => { regional = false; break }
-                    }
+                    let ft = field.field_type
+                    let FieldType.Store(ft_tid) = ft
+                    let dt = DataType.Store(ft_tid)
+                    if (if let present((_, 0usize, PointerAccess.Mut)) = store.field_region_product_of(ft) { true } else { false }) ||
+                        (if let present((_, 0usize)) = store.field_erased_mut_write_of(ft) { true } else { false }) {
+                        exclusive = true
+                    } else if let present((_, 0usize, PointerAccess.Read)) = store.field_region_product_of(ft) {
+                    } else if let present((_, SliceBacking.Parameter(0usize))) = store.field_slice_of(ft) {
+                    } else if let present(SliceBacking.Parameter(0usize)) = store.text_backing_of(dt) {
+                    } else if store.product_of(dt).is_present() || dt.scalar().is_present() ||
+                        store.enumeration_of(dt).is_present() || store.array_of(dt).is_present() ||
+                        store.is_static_bytes_data(dt) ||
+                        (if let present(SliceBacking.Static | SliceBacking.Anonymous) = store.text_backing_of(dt) { true } else { false }) ||
+                        store.optional_payload_of(dt).is_present() ||
+                        (!store.field_region_product_of(ft).is_present() && !store.field_erased_mut_write_of(ft).is_present() &&
+                         !store.field_slice_of(ft).is_present() && !store.text_backing_of(dt).is_present() &&
+                         !store.is_byte_tail_field(ft) && !store.is_mutable_region_bytes_field(ft) &&
+                         !store.byte_slice_pointer_of(dt).is_present() && !store.outcome_of(dt).is_present() &&
+                         !store.callable_of(dt).is_present() && !store.field_erased_pointer_of(ft).is_present()) {
+                    } else { regional = false; break }
                 }
             }
             regional = regional && (exclusive || header.destructor.is_none())
@@ -543,7 +552,7 @@ internal fn layout_products(read sources: List<SourceModule>, mut declarations: 
             if states[owner][index].region_field.is_none() { continue }
             var valid = true
             for field in states[owner][index].fields.as_slice() {
-                if let FieldType.Slice(Pointee.Product(element), SliceBacking.Parameter(_)) = field.field_type,
+                if let present((Pointee.Product(element), SliceBacking.Parameter(_))) = store.field_slice_of(field.field_type),
                     !states[element.module_index][element.index].read_eligible {
                     valid = false
                     break
@@ -571,7 +580,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
         match task {
             LayoutWork.StartProduct(id, span) => {
                 let state = read states[id.module_index][id.index]
-                if state.layout.is_present() || has_byte_tail(state) { continue }
+                if state.layout.is_present() || has_byte_tail(store, state) { continue }
                 if state.entered { throw CheckError(CheckPhase.Type, span, "recursive by-value product has no finite layout") }
                 states[id.module_index][id.index].entered = true
                 work.push(LayoutWork.Product(LayoutFrame(id, 0usize, ProductLayout.new())))
@@ -628,16 +637,23 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                     }
                     for annotation in field_nodes.as_slice() {
                         if (try enum_borrow_payload(source.bytes.as_slice(), parsed, item, annotation)).is_present() { continue }
-                        match try product_field_type(store, sources, declarations, package_mounts, libraries,
-                            id.module_index, none, annotation, !item.copyable) {
-                            FieldType.Product(target) | FieldType.Optional(mettle_types.CopyPayload.Product(target)) =>
-                                work.push(LayoutWork.StartProduct(target, annotation.span)),
-                            FieldType.Enumeration(target) | FieldType.Optional(mettle_types.CopyPayload.Enumeration(target)) => {
-                                if declarations[target.module_index].enumerations[target.index].has_payloads {
-                                    work.push(LayoutWork.StartEnum(target, annotation.span))
-                                }
-                            },
-                            _ => {}
+                        try ensure_field_type(mut store, sources, declarations, package_mounts, libraries, id.module_index, none, annotation)
+                        let ft = try product_field_type(store, sources, declarations, package_mounts, libraries,
+                            id.module_index, none, annotation, !item.copyable)
+                        let FieldType.Store(ft_tid) = ft
+                        let dt = DataType.Store(ft_tid)
+                        if let present(target) = store.product_of(dt) {
+                            work.push(LayoutWork.StartProduct(target, annotation.span))
+                        } else if let present(mettle_types.CopyPayload.Product(target)) = store.optional_payload_of(dt) {
+                            work.push(LayoutWork.StartProduct(target, annotation.span))
+                        } else if let present(target) = store.enumeration_of(dt) {
+                            if declarations[target.module_index].enumerations[target.index].has_payloads {
+                                work.push(LayoutWork.StartEnum(target, annotation.span))
+                            }
+                        } else if let present(mettle_types.CopyPayload.Enumeration(target)) = store.optional_payload_of(dt) {
+                            if declarations[target.module_index].enumerations[target.index].has_payloads {
+                                work.push(LayoutWork.StartEnum(target, annotation.span))
+                            }
                         }
                     }
                 }
@@ -715,16 +731,21 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                     continue
                 }
                 let field_type = states[id.module_index][id.index].fields[next].field_type
+                let FieldType.Store(ft_tid) = field_type
+                let ft_dt = DataType.Store(ft_tid)
                 let declaration = states[id.module_index][id.index].fields[next].declaration
                 let parsed = read source_file(sources, id.module_index).syntax
                 let span = node(parsed, declaration).span
-                let dependency = match field_type {
-                    FieldType.Product(target) | FieldType.Optional(mettle_types.CopyPayload.Product(target)) | FieldType.ErasedMutWrite(target, _) => present(target),
-                    _ => none
-                }
+                let dependency: ProductId? = if let present(target) = store.product_of(ft_dt) {
+                    present(target)
+                } else if let present(mettle_types.CopyPayload.Product(target)) = store.optional_payload_of(ft_dt) {
+                    present(target)
+                } else if let present((target, _)) = store.field_erased_mut_write_of(field_type) {
+                    present(target)
+                } else { none }
                 if let present(target) = dependency {
                     let target_state = read states[target.module_index][target.index]
-                    if has_byte_tail(target_state) { throw unsupported(span) }
+                    if has_byte_tail(store, target_state) { throw unsupported(span) }
                     if target_state.layout.is_none() {
                         work.push(LayoutWork.Product(frame))
                         work.push(LayoutWork.StartProduct(target, span))
@@ -736,28 +757,28 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                             declarations[id.module_index].products[id.index].declaration).span
                         throw CheckError(CheckPhase.Type, decl_span, "Copy product field is not Copy")
                     }
-                    if let FieldType.Optional(_) = field_type,
+                    if store.optional_payload_of(ft_dt).is_present(),
                         declarations[id.module_index].products[id.index].copyable && !target_state.value_eligible {
                         throw unsupported(span)
                     }
                     if target_state.region_field.is_present(),
-                        let FieldType.Product(_) = field_type,
+                        store.product_of(ft_dt).is_present(),
                         states[id.module_index][id.index].region_field.is_none(),
                         declarations[id.module_index].products[id.index].regions.len() == 1usize {
                         states[id.module_index][id.index].region_field = present(next)
                     }
-                    if let FieldType.ErasedMutWrite(_, 0usize) = field_type,
+                    if let present((_, 0usize)) = store.field_erased_mut_write_of(field_type),
                         states[id.module_index][id.index].region_field.is_none() {
                         states[id.module_index][id.index].region_field = present(next)
                     }
                 }
-                if let FieldType.Outcome(outcome) = field_type {
+                if let present(outcome) = store.outcome_of(ft_dt) {
                     var waiting = false
                     for arm in [outcome.ok, outcome.err] {
                         match arm {
                             EffectPayload.Value(mettle_types.CopyPayload.Product(target)) | EffectPayload.Optional(mettle_types.CopyPayload.Product(target)) => {
                                 let target_state = read states[target.module_index][target.index]
-                                if has_byte_tail(target_state) { throw unsupported(span) }
+                                if has_byte_tail(store, target_state) { throw unsupported(span) }
                                 if target_state.layout.is_none() {
                                     if !waiting { work.push(LayoutWork.Product(frame)) }
                                     work.push(LayoutWork.StartProduct(target, span))
@@ -792,7 +813,10 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                     }
                     if waiting { continue }
                 }
-                if let FieldType.Enumeration(target) | FieldType.Optional(mettle_types.CopyPayload.Enumeration(target)) = field_type {
+                let enum_dep: EnumId? = if let present(t) = store.enumeration_of(ft_dt) { present(t) }
+                    else if let present(mettle_types.CopyPayload.Enumeration(t)) = store.optional_payload_of(ft_dt) { present(t) }
+                    else { none }
+                if let present(target) = enum_dep {
                     let enumeration = read declarations[target.module_index].enumerations[target.index]
                     if declarations[id.module_index].products[id.index].copyable && !enumeration.copyable {
                         let decl_span = node(source_file(sources, id.module_index).syntax,
@@ -807,43 +831,51 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                 }
                 let eligible = if let present(target) = dependency {
                     states[target.module_index][target.index].value_eligible
-                } else {
-                    match field_type {
-                        FieldType.Scalar(scalar) => !scalar.is(Scalar.Never),
-                        FieldType.Enumeration(target) => declarations[target.module_index].enumerations[target.index].value_eligible &&
-                            !declarations[id.module_index].products[id.index].destructor.is_present(),
-                        FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) | FieldType.Text(SliceBacking.Static) | FieldType.Text(SliceBacking.Anonymous) | FieldType.Optional(_) | FieldType.Callable(_) | FieldType.ByteSlicePointer(_) | FieldType.Array(_) | FieldType.Store(_) => true,
-                        FieldType.ErasedPointer(_, _) => true,
-                        FieldType.Outcome(outcome) =>
-                            effect_payload_value_eligible(outcome.ok, states, declarations) &&
-                            effect_payload_value_eligible(outcome.err, states, declarations),
-                        FieldType.Text(SliceBacking.Parameter(0usize)) => {
-                            if states[id.module_index][id.index].region_field.is_none() {
-                                states[id.module_index][id.index].region_field = present(next)
-                            }
-                            true
-                        },
-                        FieldType.Slice(pointee, SliceBacking.Parameter(0usize)) => {
-                            if SliceElement.from_pointee(pointee).is_none() { false }
-                            else {
-                                if states[id.module_index][id.index].region_field.is_none() {
-                                    states[id.module_index][id.index].region_field = present(next)
-                                }
-                                true
-                            }
-                        },
-                        FieldType.Slice(pointee, SliceBacking.Parameter(1usize)) => SliceElement.from_pointee(pointee).is_present(),
-                        FieldType.RegionProduct(_, 0usize, _) => {
-                            if states[id.module_index][id.index].region_field.is_none() {
-                                states[id.module_index][id.index].region_field = present(next)
-                            }
-                            false
-                        },
-                        _ => false
+                } else if let present(scalar) = ft_dt.scalar() {
+                    !scalar.is(Scalar.Never)
+                } else if let present(target) = store.enumeration_of(ft_dt) {
+                    declarations[target.module_index].enumerations[target.index].value_eligible &&
+                        !declarations[id.module_index].products[id.index].destructor.is_present()
+                } else if let present(outcome) = store.outcome_of(ft_dt) {
+                    effect_payload_value_eligible(outcome.ok, states, declarations) &&
+                    effect_payload_value_eligible(outcome.err, states, declarations)
+                } else if let present(SliceBacking.Parameter(0usize)) = store.text_backing_of(ft_dt) {
+                    if states[id.module_index][id.index].region_field.is_none() {
+                        states[id.module_index][id.index].region_field = present(next)
                     }
+                    true
+                } else if let present((pointee, SliceBacking.Parameter(0usize))) = store.field_slice_of(field_type) {
+                    if SliceElement.from_pointee(pointee).is_none() { false }
+                    else {
+                        if states[id.module_index][id.index].region_field.is_none() {
+                            states[id.module_index][id.index].region_field = present(next)
+                        }
+                        true
+                    }
+                } else if let present((pointee, SliceBacking.Parameter(1usize))) = store.field_slice_of(field_type) {
+                    SliceElement.from_pointee(pointee).is_present()
+                } else if let present((_, 0usize, _)) = store.field_region_product_of(field_type) {
+                    if states[id.module_index][id.index].region_field.is_none() {
+                        states[id.module_index][id.index].region_field = present(next)
+                    }
+                    false
+                } else if store.is_byte_tail_field(field_type) || store.is_mutable_region_bytes_field(field_type) ||
+                    store.field_region_product_of(field_type).is_present() || store.field_erased_mut_write_of(field_type).is_present() ||
+                    store.field_slice_of(field_type).is_present() && !store.is_static_bytes_data(ft_dt) ||
+                    store.text_backing_of(ft_dt).is_present() && !(if let present(SliceBacking.Static | SliceBacking.Anonymous) = store.text_backing_of(ft_dt) { true } else { false }) {
+                    false
+                } else {
+                    true
                 }
-                if let FieldType.Store(tid) = field_type,
-                    declarations[id.module_index].products[id.index].copyable && !store.is_copy(tid) {
+                if store.product_of(ft_dt).is_none() && store.enumeration_of(ft_dt).is_none() &&
+                    store.optional_payload_of(ft_dt).is_none() && store.outcome_of(ft_dt).is_none() &&
+                    ft_dt.scalar().is_none() && store.byte_slice_pointer_of(ft_dt).is_none() &&
+                    store.array_of(ft_dt).is_none() && store.callable_of(ft_dt).is_none() &&
+                    !store.is_static_bytes_data(ft_dt) && !store.text_backing_of(ft_dt).is_present() &&
+                    !store.field_slice_of(field_type).is_present() && !store.field_region_product_of(field_type).is_present() &&
+                    !store.field_erased_mut_write_of(field_type).is_present() && !store.field_erased_pointer_of(field_type).is_present() &&
+                    !store.is_byte_tail_field(field_type) && !store.is_mutable_region_bytes_field(field_type) &&
+                    declarations[id.module_index].products[id.index].copyable && !store.is_copy(ft_tid) {
                     let decl_span = node(source_file(sources, id.module_index).syntax,
                         declarations[id.module_index].products[id.index].declaration).span
                     throw CheckError(CheckPhase.Type, decl_span, "Copy product field is not Copy")
@@ -853,21 +885,26 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                     throw CheckError(CheckPhase.Type, span, "product size exceeds target address space")
                 }
                 if !eligible { states[id.module_index][id.index].value_eligible = false }
-                let readable = if let FieldType.Slice(_, SliceBacking.Parameter(0usize)) | FieldType.Slice(_, SliceBacking.Parameter(1usize)) | FieldType.Text(SliceBacking.Parameter(0usize)) = field_type {
+                let readable = if let present((_, SliceBacking.Parameter(0usize | 1usize))) = store.field_slice_of(field_type) {
                     eligible
-                } else if let FieldType.RegionProduct(_, 0usize, _) = field_type {
+                } else if let present(SliceBacking.Parameter(0usize)) = store.text_backing_of(ft_dt) {
+                    eligible
+                } else if let present((_, 0usize, _)) = store.field_region_product_of(field_type) {
                     true
                 } else if let present(target) = dependency {
                     states[target.module_index][target.index].read_eligible
                 } else if declarations[id.module_index].products[id.index].destructor.is_present() {
-                    eligible && if let FieldType.Slice(_, SliceBacking.Parameter(_)) | FieldType.Text(SliceBacking.Parameter(_)) = field_type { false } else { true }
-                } else if let FieldType.Outcome(outcome) = field_type {
-                        effect_payload_read_eligible(outcome.ok, states, declarations) &&
-                        effect_payload_read_eligible(outcome.err, states, declarations)
-                    }
-                    else if let FieldType.Slice(_, SliceBacking.Parameter(_)) | FieldType.Text(SliceBacking.Parameter(_)) = field_type { false }
-                    else if let FieldType.Array(_) = field_type { true }
-                    else { eligible }
+                    eligible && !store.field_slice_of(field_type).is_present() && !store.text_backing_of(ft_dt).is_present() ||
+                        eligible && (store.is_static_bytes_data(ft_dt) || (if let present(SliceBacking.Static | SliceBacking.Anonymous) = store.text_backing_of(ft_dt) { true } else { false }))
+                } else if let present(outcome) = store.outcome_of(ft_dt) {
+                    effect_payload_read_eligible(outcome.ok, states, declarations) &&
+                    effect_payload_read_eligible(outcome.err, states, declarations)
+                } else if (store.field_slice_of(field_type).is_present() && !store.is_static_bytes_data(ft_dt)) ||
+                    (store.text_backing_of(ft_dt).is_present() && !(if let present(SliceBacking.Static | SliceBacking.Anonymous) = store.text_backing_of(ft_dt) { true } else { false })) {
+                    false
+                } else if store.array_of(ft_dt).is_present() {
+                    true
+                } else { eligible }
                 if !readable { states[id.module_index][id.index].read_eligible = false }
                 states[id.module_index][id.index].fields[next].offset = offset
                 frame.next += 1usize

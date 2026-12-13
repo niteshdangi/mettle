@@ -3,7 +3,7 @@ import alloc.vec.{ List, with_capacity };
 import core.iter.Iterator;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeKind, SyntaxNode };
-import mettle_types.{ EffectPayload, FieldType, ObjectLayout, Pointee, PointerAccess, ProductLayout, Scalar, SliceBacking };
+import mettle_types.{ DataType, EffectPayload, FieldType, ObjectLayout, OutcomeType, Pointee, PointerAccess, ProductLayout, Scalar, SliceBacking };
 import mettle_types.TypeIdentity;
 import mettle_types.{ TypeId, TypeStore };
 import super.super.{ Body, CheckError, CheckPhase, Context, Declarations, GenericArgument, GenericLayouts, LayoutValue, NominalType,
@@ -120,15 +120,16 @@ fn generic_layout_value<region r>(read context: Context<region r>, mut instances
     }
     let pointee = try product_pointee(context.sources, context.declarations, mounts, context.libraries, scope, none, annotation)
     let (key, field, copyable) = match pointee {
-        Pointee.Scalar(scalar) => ((0usize, scalar as usize, 0usize), FieldType.Scalar(scalar), true),
-        Pointee.Product(id) => ((1usize, id.module_index, id.index), FieldType.Product(id),
+        Pointee.Scalar(scalar) => ((0usize, scalar as usize, 0usize), FieldType.Store(DataType.from_scalar(scalar).id()), true),
+        Pointee.Product(id) => ((1usize, id.module_index, id.index), FieldType.Store(context.types.store.product_data(id).id()),
             context.declarations[id.module_index].products[id.index].copyable),
-        Pointee.Enumeration(id) => ((2usize, id.module_index, id.index), FieldType.Enumeration(id),
+        Pointee.Enumeration(id) => ((2usize, id.module_index, id.index), FieldType.Store(context.types.store.enumeration_data(id).id()),
             context.declarations[id.module_index].enumerations[id.index].copyable),
         Pointee.Store(id) => (pointee.identity_key(), FieldType.Store(id), context.types.store.is_copy(id)),
         other => {
             let payload = other.optional_payload().or_panic()
-            (other.identity_key(), FieldType.Optional(payload), optional_payload_copyable(context.declarations, context.types.store, payload))
+            (other.identity_key(), FieldType.Store(context.types.store.find_optional_data(payload).or_panic().id()),
+                optional_payload_copyable(context.declarations, context.types.store, payload))
         }
     }
     LayoutValue(key, try field_layout(context.layouts, context.declarations, context.types.store, field, annotation.span), copyable)
@@ -161,15 +162,25 @@ fn effect_payload_needs_drop(read declarations: List<Declarations>, read store: 
 }
 
 fn field_type_needs_drop(read declarations: List<Declarations>, read store: TypeStore, field: FieldType): bool {
-    match field {
-        FieldType.Product(p) | FieldType.ErasedMutWrite(p, _) => !declarations[p.module_index].products[p.index].copyable,
-        FieldType.Enumeration(e) => !declarations[e.module_index].enumerations[e.index].copyable,
-        FieldType.Optional(payload) => !optional_payload_copyable(declarations, store, payload),
-        FieldType.Store(id) => !store.is_copy(id),
-        FieldType.Outcome(outcome) =>
-            effect_payload_needs_drop(declarations, store, outcome.ok) || effect_payload_needs_drop(declarations, store, outcome.err),
-        _ => false
+    let FieldType.Store(id) = field
+    let dt = DataType.Store(id)
+    if let present((p, _)) = store.field_erased_mut_write_of(field) {
+        return !declarations[p.module_index].products[p.index].copyable
     }
+    if store.is_byte_tail_field(field) || store.is_mutable_region_bytes_field(field) ||
+        store.field_region_product_of(field).is_present() || store.field_erased_pointer_of(field).is_present() ||
+        store.field_slice_of(field).is_present() || store.text_backing_of(dt).is_present() ||
+        store.byte_slice_pointer_of(dt).is_present() || store.callable_of(dt).is_present() ||
+        store.array_of(dt).is_present() {
+        return false
+    }
+    if let present(p) = store.product_of(dt) { return !declarations[p.module_index].products[p.index].copyable }
+    if let present(e) = store.enumeration_of(dt) { return !declarations[e.module_index].enumerations[e.index].copyable }
+    if let present(payload) = store.optional_payload_of(dt) { return !optional_payload_copyable(declarations, store, payload) }
+    if let present(outcome) = store.outcome_of(dt) {
+        return effect_payload_needs_drop(declarations, store, outcome.ok) || effect_payload_needs_drop(declarations, store, outcome.err)
+    }
+    !store.is_copy(id)
 }
 
 fn annotation_needs_drop<region r>(read context: Context<region r>, annotation: SyntaxNode): bool throws CheckError {
@@ -212,19 +223,16 @@ fn annotation_needs_drop<region r>(read context: Context<region r>, annotation: 
             origin < context.declarations[context.owner.module_index].function_headers.len(),
             let present(signature) = context.declarations[context.owner.module_index].function_headers[origin].generics.as_view(),
             let present(index) = try generic_parameter(bytes, parsed, current, signature.names) {
-            return match context.type_arguments[index] {
-                GenericArgument.Named(pt) | GenericArgument.Optional(pt) => pointee_needs_drop(context.declarations, context.types.store, pt),
-                GenericArgument.Store(id) => !context.types.store.is_copy(id),
-                _ => false
-            }
+            return if let GenericArgument.Store(id) = context.type_arguments[index],
+                let present(pt) = context.types.store.identity_pointee(TypeIdentity.Store(id)) {
+                pointee_needs_drop(context.declarations, context.types.store, pt)
+            } else { false }
         }
         if let present(subs) = context.declarations[context.owner.module_index].member_substitutions.get(context.owner.index),
             let present(ident) = subs.get(sp) {
-            return match *ident {
-                TypeIdentity.Named(pt) | TypeIdentity.Optional(pt) => pointee_needs_drop(context.declarations, context.types.store, pt),
-                TypeIdentity.Store(id) => !context.types.store.is_copy(id),
-                _ => false
-            }
+            return if let present(pt) = context.types.store.identity_pointee(*ident) {
+                pointee_needs_drop(context.declarations, context.types.store, pt)
+            } else { false }
         }
     }
     if current.kind.is(NodeKind.TypeApply) &&
@@ -299,45 +307,52 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
             if origin < scope.function_headers.len(),
                 let present(signature) = scope.function_headers[origin].generics.as_view(),
                 let present(ti) = try generic_parameter(bytes, parsed, annotation, signature.names) {
-                let layout = match context.type_arguments[ti] {
-                    GenericArgument.Named(Pointee.Scalar(s)) => s.hosted_layout(),
-                    GenericArgument.Named(Pointee.Product(p)) => {
-                        if let present(pl) = context.layouts[p.module_index][p.index].layout { pl }
-                        else if dynamic_val { ObjectLayout(0u64, 1u64) }
-                        else { throw CheckError(CheckPhase.Type, annotation.span, "unsized product has no static layout") }
-                    },
-                    GenericArgument.Named(Pointee.Enumeration(e)) => {
-                        let en = read context.declarations[e.module_index].enumerations[e.index]
-                        if !en.has_payloads { en.representation.hosted_layout() }
-                        else if let present(el) = en.payload_layout { el }
-                        else if dynamic_val { ObjectLayout(0u64, 1u64) }
-                        else { throw unsupported(annotation.span) }
-                    },
-                    GenericArgument.Named(Pointee.Store(tid)) => {
-                        if let present(sl) = mettle_types.store.layout.object_layout(context.types.store, tid) {
-                            ObjectLayout(sl.size, sl.alignment)
-                        } else if dynamic_val { ObjectLayout(0u64, 1u64) }
-                        else { throw CheckError(CheckPhase.Type, annotation.span, "unsized type has no static layout") }
-                    },
-                    GenericArgument.Named(other) =>
-                        try field_layout(context.layouts, context.declarations, context.types.store, FieldType.Optional(other.optional_payload().or_panic()), annotation.span),
-                    GenericArgument.Optional(pointee) =>
-                        try field_layout(context.layouts, context.declarations, context.types.store, FieldType.Optional(try copy_payload_from_pointee(pointee, annotation.span)), annotation.span),
-                    GenericArgument.Erased(_) => {
-                        if !dynamic_val { throw CheckError(CheckPhase.Type, annotation.span, "erased value has no static layout") }
-                        // The operand supplies the actual layout at runtime.
-                        ObjectLayout(0u64, 1u64)
-                    },
-                    GenericArgument.Text | GenericArgument.Slice(_) => ObjectLayout(16u64, 8u64),
+                let arg = context.type_arguments[ti]
+                let store = read context.types.store
+                let layout = match arg {
                     GenericArgument.DirectCallback(_) => ObjectLayout(8u64, 8u64),
-                    GenericArgument.Store(tid) => {
-                        if let present(sl) = mettle_types.store.layout.object_layout(context.types.store, tid) {
-                            ObjectLayout(sl.size, sl.alignment)
-                        } else if dynamic_val { ObjectLayout(0u64, 1u64) }
-                        else { throw CheckError(CheckPhase.Type, annotation.span, "unsized type has no static layout") }
-                    },
                     GenericArgument.Constant(_, _) => {
                         throw CheckError(CheckPhase.Type, annotation.span, "expected a type argument")
+                    },
+                    GenericArgument.Store(tid) => {
+                        let ident = TypeIdentity.Store(tid)
+                        if store.identity_is_text(ident) || store.identity_slice_element(ident).is_present() {
+                            ObjectLayout(16u64, 8u64)
+                        } else if store.identity_erased_shape(ident).is_present() {
+                            if !dynamic_val { throw CheckError(CheckPhase.Type, annotation.span, "erased value has no static layout") }
+                            ObjectLayout(0u64, 1u64)
+                        } else if let present(cp) = store.identity_optional_payload(ident) {
+                            try optional_payload_layout(context.layouts, context.declarations, store, cp, annotation.span)
+                        } else if let present(pt) = store.identity_pointee(ident) {
+                            match pt {
+                                Pointee.Scalar(s) => s.hosted_layout(),
+                                Pointee.Product(p) => {
+                                    if let present(pl) = context.layouts[p.module_index][p.index].layout { pl }
+                                    else if dynamic_val { ObjectLayout(0u64, 1u64) }
+                                    else { throw CheckError(CheckPhase.Type, annotation.span, "unsized product has no static layout") }
+                                },
+                                Pointee.Enumeration(e) => {
+                                    let en = read context.declarations[e.module_index].enumerations[e.index]
+                                    if !en.has_payloads { en.representation.hosted_layout() }
+                                    else if let present(el) = en.payload_layout { el }
+                                    else if dynamic_val { ObjectLayout(0u64, 1u64) }
+                                    else { throw unsupported(annotation.span) }
+                                },
+                                Pointee.Store(id) => {
+                                    if let present(sl) = mettle_types.store.layout.object_layout(store, id) {
+                                        ObjectLayout(sl.size, sl.alignment)
+                                    } else if dynamic_val { ObjectLayout(0u64, 1u64) }
+                                    else { throw CheckError(CheckPhase.Type, annotation.span, "unsized type has no static layout") }
+                                },
+                                other =>
+                                    try optional_payload_layout(context.layouts, context.declarations, store, other.optional_payload().or_panic(), annotation.span)
+                            }
+                        } else {
+                            if let present(sl) = mettle_types.store.layout.object_layout(store, tid) {
+                                ObjectLayout(sl.size, sl.alignment)
+                            } else if dynamic_val { ObjectLayout(0u64, 1u64) }
+                            else { throw CheckError(CheckPhase.Type, annotation.span, "unsized type has no static layout") }
+                        }
                     }
                 }
                 return present(if size { layout.size } else { layout.alignment })
@@ -345,40 +360,43 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
         }
         if let present(subs) = context.declarations[context.owner.module_index].member_substitutions.get(context.owner.index),
             let present(ident) = subs.get(sp) {
-            let layout = match *ident {
-                TypeIdentity.Named(Pointee.Scalar(s)) => s.hosted_layout(),
-                TypeIdentity.Named(Pointee.Product(p)) => {
-                    if let present(pl) = context.layouts[p.module_index][p.index].layout { pl }
-                    else if dynamic_val { ObjectLayout(0u64, 1u64) }
-                    else { throw CheckError(CheckPhase.Type, annotation.span, "unsized product has no static layout") }
-                },
-                TypeIdentity.Named(Pointee.Enumeration(e)) => {
-                    let en = read context.declarations[e.module_index].enumerations[e.index]
-                    if !en.has_payloads { en.representation.hosted_layout() }
-                    else if let present(el) = en.payload_layout { el }
-                    else if dynamic_val { ObjectLayout(0u64, 1u64) }
-                    else { throw unsupported(annotation.span) }
-                },
-                TypeIdentity.Optional(pointee) =>
-                    try field_layout(context.layouts, context.declarations, context.types.store, FieldType.Optional(try copy_payload_from_pointee(pointee, annotation.span)), annotation.span),
-                TypeIdentity.Named(Pointee.Store(tid)) => {
-                    if let present(sl) = mettle_types.store.layout.object_layout(context.types.store, tid) {
-                        ObjectLayout(sl.size, sl.alignment)
-                    } else if dynamic_val { ObjectLayout(0u64, 1u64) }
-                    else { throw CheckError(CheckPhase.Type, annotation.span, "unsized type has no static layout") }
-                },
-                TypeIdentity.Named(other) => try field_layout(context.layouts, context.declarations, context.types.store, FieldType.Optional(other.optional_payload().or_panic()), annotation.span),
-                TypeIdentity.ErasedView(_) => {
-                    if !dynamic_val { throw CheckError(CheckPhase.Type, annotation.span, "erased value has no static layout") }
-                    ObjectLayout(0u64, 1u64)
-                },
-                TypeIdentity.Store(tid) => {
-                    if let present(sl) = mettle_types.store.layout.object_layout(context.types.store, tid) {
-                        ObjectLayout(sl.size, sl.alignment)
-                    } else if dynamic_val { ObjectLayout(0u64, 1u64) }
-                    else { throw CheckError(CheckPhase.Type, annotation.span, "unsized type has no static layout") }
-                },
-                TypeIdentity.Text | TypeIdentity.Slice(_) | TypeIdentity.Erased => ObjectLayout(16u64, 8u64)
+            let store = read context.types.store
+            let layout = if store.identity_is_text(*ident) || store.identity_slice_element(*ident).is_present() || ident.is_unknown() {
+                ObjectLayout(16u64, 8u64)
+            } else if store.identity_erased_shape(*ident).is_present() {
+                if !dynamic_val { throw CheckError(CheckPhase.Type, annotation.span, "erased value has no static layout") }
+                ObjectLayout(0u64, 1u64)
+            } else if let present(cp) = store.identity_optional_payload(*ident) {
+                try optional_payload_layout(context.layouts, context.declarations, store, cp, annotation.span)
+            } else if let present(pt) = store.identity_pointee(*ident) {
+                match pt {
+                    Pointee.Scalar(s) => s.hosted_layout(),
+                    Pointee.Product(p) => {
+                        if let present(pl) = context.layouts[p.module_index][p.index].layout { pl }
+                        else if dynamic_val { ObjectLayout(0u64, 1u64) }
+                        else { throw CheckError(CheckPhase.Type, annotation.span, "unsized product has no static layout") }
+                    },
+                    Pointee.Enumeration(e) => {
+                        let en = read context.declarations[e.module_index].enumerations[e.index]
+                        if !en.has_payloads { en.representation.hosted_layout() }
+                        else if let present(el) = en.payload_layout { el }
+                        else if dynamic_val { ObjectLayout(0u64, 1u64) }
+                        else { throw unsupported(annotation.span) }
+                    },
+                    Pointee.Store(tid) => {
+                        if let present(sl) = mettle_types.store.layout.object_layout(store, tid) {
+                            ObjectLayout(sl.size, sl.alignment)
+                        } else if dynamic_val { ObjectLayout(0u64, 1u64) }
+                        else { throw CheckError(CheckPhase.Type, annotation.span, "unsized type has no static layout") }
+                    },
+                    other => try optional_payload_layout(context.layouts, context.declarations, store, other.optional_payload().or_panic(), annotation.span)
+                }
+            } else {
+                let tid = ident.id()
+                if let present(sl) = mettle_types.store.layout.object_layout(store, tid) {
+                    ObjectLayout(sl.size, sl.alignment)
+                } else if dynamic_val { ObjectLayout(0u64, 1u64) }
+                else { throw CheckError(CheckPhase.Type, annotation.span, "unsized type has no static layout") }
             }
             return present(if size { layout.size } else { layout.alignment })
         }
@@ -405,47 +423,54 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                     if ti >= context.type_arguments.len() { break }
                     let arg = context.type_arguments[ti]
                     if let GenericArgument.Constant(_, _) = arg { continue }
+                    let store = read context.types.store
                     let (lay, cop) = match arg {
-                        GenericArgument.Named(Pointee.Scalar(s)) => (s.hosted_layout(), true),
-                        GenericArgument.Named(Pointee.Product(p)) => {
-                            let present(pl) = context.layouts[p.module_index][p.index].layout else {
-                                throw CheckError(CheckPhase.Type, annotation.span, "unsized product has no static layout")
-                            }
-                            (pl, context.declarations[p.module_index].products[p.index].copyable)
-                        },
-                        GenericArgument.Named(Pointee.Enumeration(e)) => {
-                            let en = read context.declarations[e.module_index].enumerations[e.index]
-                            let lay = if !en.has_payloads { en.representation.hosted_layout() } else {
-                                let present(el) = en.payload_layout else { throw unsupported(annotation.span) }
-                                el
-                            }
-                            (lay, en.copyable)
-                        },
-                        GenericArgument.Named(Pointee.Store(tid)) => {
-                            let lay = try store_object_layout(context.types.store, tid, annotation.span)
-                            (lay, context.types.store.is_copy(tid))
-                        },
-                        GenericArgument.Named(other) => {
-                            let payload = other.optional_payload().or_panic()
-                            (try field_layout(context.layouts, context.declarations, context.types.store, FieldType.Optional(payload), annotation.span),
-                                optional_payload_copyable(context.declarations, context.types.store, payload))
-                        },
-                        GenericArgument.Optional(pointee) => {
-                            let payload = try copy_payload_from_pointee(pointee, annotation.span)
-                            (try field_layout(context.layouts, context.declarations, context.types.store, FieldType.Optional(payload), annotation.span),
-                                optional_payload_copyable(context.declarations, context.types.store, payload))
-                        },
-                        GenericArgument.Erased(_) => { throw unsupported(annotation.span) },
-                        GenericArgument.Text | GenericArgument.Slice(_) => (ObjectLayout(16u64, 8u64), true),
                         GenericArgument.DirectCallback(_) => (ObjectLayout(8u64, 8u64), true),
-                        GenericArgument.Store(tid) => {
-                            let present(sl) = mettle_types.store.layout.object_layout(context.types.store, tid) else {
-                                throw CheckError(CheckPhase.Type, annotation.span, "unsized type has no static layout")
-                            }
-                            (ObjectLayout(sl.size, sl.alignment), context.types.store.is_copy(tid))
-                        },
                         GenericArgument.Constant(_, _) => {
                             throw CheckError(CheckPhase.Type, annotation.span, "expected a type argument")
+                        },
+                        GenericArgument.Store(tid) => {
+                            let ident = TypeIdentity.Store(tid)
+                            if store.identity_erased_shape(ident).is_present() {
+                                throw unsupported(annotation.span)
+                            } else if store.identity_is_text(ident) || store.identity_slice_element(ident).is_present() {
+                                (ObjectLayout(16u64, 8u64), true)
+                            } else if let present(cp) = store.identity_optional_payload(ident) {
+                                (try optional_payload_layout(context.layouts, context.declarations, store, cp, annotation.span),
+                                    optional_payload_copyable(context.declarations, store, cp))
+                            } else if let present(pt) = store.identity_pointee(ident) {
+                                match pt {
+                                    Pointee.Scalar(s) => (s.hosted_layout(), true),
+                                    Pointee.Product(p) => {
+                                        let present(pl) = context.layouts[p.module_index][p.index].layout else {
+                                            throw CheckError(CheckPhase.Type, annotation.span, "unsized product has no static layout")
+                                        }
+                                        (pl, context.declarations[p.module_index].products[p.index].copyable)
+                                    },
+                                    Pointee.Enumeration(e) => {
+                                        let en = read context.declarations[e.module_index].enumerations[e.index]
+                                        let lay = if !en.has_payloads { en.representation.hosted_layout() } else {
+                                            let present(el) = en.payload_layout else { throw unsupported(annotation.span) }
+                                            el
+                                        }
+                                        (lay, en.copyable)
+                                    },
+                                    Pointee.Store(id) => {
+                                        let lay = try store_object_layout(store, id, annotation.span)
+                                        (lay, store.is_copy(id))
+                                    },
+                                    other => {
+                                        let payload = other.optional_payload().or_panic()
+                                        (try optional_payload_layout(context.layouts, context.declarations, store, payload, annotation.span),
+                                            optional_payload_copyable(context.declarations, store, payload))
+                                    }
+                                }
+                            } else {
+                                let present(sl) = mettle_types.store.layout.object_layout(store, tid) else {
+                                    throw CheckError(CheckPhase.Type, annotation.span, "unsized type has no static layout")
+                                }
+                                (ObjectLayout(sl.size, sl.alignment), store.is_copy(tid))
+                            }
                         }
                     }
                     let _ = bindings.insert(signature.names[ti].as_slice().to_vec(), LayoutValue(arg.key(), lay, cop))
@@ -453,40 +478,40 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                 }
             }
             if let present(subs) = context.declarations[context.owner.module_index].member_substitutions.get(context.owner.index) {
+                let store = read context.types.store
                 for entry in subs {
                     if bindings.contains_key(entry.key) { continue }
-                    let (key, lay, cop) = match entry.value {
-                        TypeIdentity.Named(Pointee.Scalar(s)) => ((0usize, 0usize, s as u32 as usize), s.hosted_layout(), true),
-                        TypeIdentity.Named(Pointee.Product(p)) => {
-                            let present(pl) = context.layouts[p.module_index][p.index].layout else {
-                                throw CheckError(CheckPhase.Type, annotation.span, "unsized product has no static layout")
+                    let (key, lay, cop) = if let present(cp) = store.identity_optional_payload(entry.value) {
+                        (entry.value.key(), try optional_payload_layout(context.layouts, context.declarations, store, cp, annotation.span),
+                            optional_payload_copyable(context.declarations, store, cp))
+                    } else if let present(pt) = store.identity_pointee(entry.value) {
+                        match pt {
+                            Pointee.Scalar(s) => ((0usize, 0usize, s as u32 as usize), s.hosted_layout(), true),
+                            Pointee.Product(p) => {
+                                let present(pl) = context.layouts[p.module_index][p.index].layout else {
+                                    throw CheckError(CheckPhase.Type, annotation.span, "unsized product has no static layout")
+                                }
+                                ((1usize, p.module_index, p.index), pl, context.declarations[p.module_index].products[p.index].copyable)
+                            },
+                            Pointee.Enumeration(e) => {
+                                let en = read context.declarations[e.module_index].enumerations[e.index]
+                                let lay = if !en.has_payloads { en.representation.hosted_layout() } else {
+                                    let present(el) = en.payload_layout else { throw unsupported(annotation.span) }
+                                    el
+                                }
+                                ((2usize, e.module_index, e.index), lay, en.copyable)
+                            },
+                            Pointee.Store(tid) => {
+                                let lay = try store_object_layout(store, tid, annotation.span)
+                                (entry.value.key(), lay, store.is_copy(tid))
+                            },
+                            other => {
+                                let payload = other.optional_payload().or_panic()
+                                (entry.value.key(), try optional_payload_layout(context.layouts, context.declarations, store, payload, annotation.span),
+                                    optional_payload_copyable(context.declarations, store, payload))
                             }
-                            ((1usize, p.module_index, p.index), pl, context.declarations[p.module_index].products[p.index].copyable)
-                        },
-                        TypeIdentity.Named(Pointee.Enumeration(e)) => {
-                            let en = read context.declarations[e.module_index].enumerations[e.index]
-                            let lay = if !en.has_payloads { en.representation.hosted_layout() } else {
-                                let present(el) = en.payload_layout else { throw unsupported(annotation.span) }
-                                el
-                            }
-                            ((2usize, e.module_index, e.index), lay, en.copyable)
-                        },
-                        TypeIdentity.Store(tid) | TypeIdentity.Named(Pointee.Store(tid)) => {
-                            let lay = try store_object_layout(context.types.store, tid, annotation.span)
-                            (entry.value.key(), lay, context.types.store.is_copy(tid))
-                        },
-                        TypeIdentity.Named(other) => {
-                            let payload = other.optional_payload().or_panic()
-                            (entry.value.key(), try field_layout(context.layouts, context.declarations, context.types.store, FieldType.Optional(payload), annotation.span),
-                                optional_payload_copyable(context.declarations, context.types.store, payload))
-                        },
-                        TypeIdentity.Optional(pointee) => {
-                            let payload = try copy_payload_from_pointee(pointee, annotation.span)
-                            (entry.value.key(), try field_layout(context.layouts, context.declarations, context.types.store, FieldType.Optional(payload), annotation.span),
-                                optional_payload_copyable(context.declarations, context.types.store, payload))
-                        },
-                        _ => ((4usize, 0usize, 0usize), ObjectLayout(16u64, 8u64), true)
-                    }
+                        }
+                    } else { ((4usize, 0usize, 0usize), ObjectLayout(16u64, 8u64), true) }
                     let _ = bindings.insert(entry.key.as_slice().to_vec(), LayoutValue(key, lay, cop))
                 }
             }
@@ -508,7 +533,7 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
             let source = node(parsed, child(parsed, actual, 0u32)).span
             if read bytes[source.begin as usize..source.end as usize] != b"static" { throw unsupported(source) }
         }
-        FieldType.Product(id)
+        FieldType.Store(context.types.store.product_data(id).id())
     } else {
         match capture product_field_type(context.types.store, context.sources, context.declarations, context.mounts, context.libraries,
             context.owner.module_index, none, annotation) {
@@ -528,78 +553,97 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
 
 internal fn field_layout(read layouts: List<List<ProductState>>, read declarations: List<Declarations>,
     read store: TypeStore, field_type: FieldType, span: Span): ObjectLayout throws CheckError {
-    match field_type {
-        FieldType.Scalar(scalar) => scalar.hosted_layout(),
-        FieldType.Array(array) => {
-            let present(layout) = array.hosted_layout() else {
-                throw CheckError(CheckPhase.Type, span, "array size exceeds target address space")
-            }
-            layout
-        },
-        FieldType.Callable(_) => ObjectLayout(8u64, 8u64),
-        FieldType.RegionProduct(_, _, PointerAccess.Mut) => ObjectLayout(8u64, 8u64),
-        FieldType.RegionProduct(target, _, PointerAccess.Read) =>
-            if has_byte_tail(layouts[target.module_index][target.index]) { ObjectLayout(16u64, 8u64) }
-            else { ObjectLayout(8u64, 8u64) },
-        FieldType.Text(_) | FieldType.Slice(_, _) | FieldType.MutableRegionBytes | FieldType.ByteSlicePointer(_) | FieldType.ErasedPointer(_, _) =>
-            ObjectLayout(16u64, 8u64),
-        FieldType.Enumeration(target) => {
-            let item = read declarations[target.module_index].enumerations[target.index]
-            if !item.has_payloads { item.representation.hosted_layout() }
-            else {
-                let layout = item.payload_layout
-                let present(layout) = layout else { throw unsupported(span) }
-                layout
-            }
-        },
-        FieldType.Product(target) | FieldType.ErasedMutWrite(target, _) => {
-            let present(layout) = layouts[target.module_index][target.index].layout else {
-                throw CheckError(CheckPhase.Type, span, "unsized product has no static layout")
-            }
-            layout
-        },
-        FieldType.ByteTail => { throw CheckError(CheckPhase.Type, span, "unsized byte slice has no static layout") },
-        FieldType.Optional(payload) => {
-            let data = match payload {
-                mettle_types.CopyPayload.Scalar(scalar) => scalar.hosted_layout(),
-                mettle_types.CopyPayload.Enumeration(target) => {
-                    let item = read declarations[target.module_index].enumerations[target.index]
-                    if !item.has_payloads { item.representation.hosted_layout() }
-                    else { let layout = item.payload_layout; layout.or_panic() }
-                },
-                mettle_types.CopyPayload.Product(target) => {
-                    let present(layout) = layouts[target.module_index][target.index].layout else {
-                        throw CheckError(CheckPhase.Type, span, "optional payload must be sized")
-                    }
-                    layout
-                },
-                mettle_types.CopyPayload.ReadProduct(_) | mettle_types.CopyPayload.ReadEnumeration(_) => ObjectLayout(8u64, 8u64),
-                mettle_types.CopyPayload.Callable(_) => ObjectLayout(8u64, 8u64),
-                mettle_types.CopyPayload.Text | mettle_types.CopyPayload.Erased(_) => ObjectLayout(16u64, 8u64),
-                mettle_types.CopyPayload.Store(id) => try store_object_layout(store, id, span)
-            }
-            let present(tagged) = data.tagged_optional() else {
-                throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
-            }
-            tagged
-        },
-        FieldType.Store(id) => {
-            if let present(pointer) = store.thin_pointer_parts(id),
-                let Pointee.Product(target) = pointer.pointee,
-                has_byte_tail(layouts[target.module_index][target.index]) {
-                return ObjectLayout(16u64, 8u64)
-            }
-            try store_object_layout(store, id, span)
-        },
-        FieldType.Outcome(outcome) => {
-            let ok = try effect_payload_layout(layouts, declarations, store, outcome.ok, span)
-            let err = try effect_payload_layout(layouts, declarations, store, outcome.err, span)
-            let present(tagged) = ok.tagged_outcome(err) else {
-                throw CheckError(CheckPhase.Type, span, "Outcome size exceeds target address space")
-            }
-            tagged
+    let FieldType.Store(id) = field_type
+    let dt = DataType.Store(id)
+    if let present(scalar) = dt.scalar() { return scalar.hosted_layout() }
+    if let present(array) = store.array_of(dt) {
+        let present(layout) = array.hosted_layout() else {
+            throw CheckError(CheckPhase.Type, span, "array size exceeds target address space")
+        }
+        return layout
+    }
+    if store.callable_of(dt).is_present() { return ObjectLayout(8u64, 8u64) }
+    if let present((target, _, access)) = store.field_region_product_of(field_type) {
+        return match access {
+            PointerAccess.Mut => ObjectLayout(8u64, 8u64),
+            PointerAccess.Read => if has_byte_tail(store, layouts[target.module_index][target.index]) { ObjectLayout(16u64, 8u64) }
+                else { ObjectLayout(8u64, 8u64) }
         }
     }
+    if store.text_backing_of(dt).is_present() || store.field_slice_of(field_type).is_present() ||
+        store.is_mutable_region_bytes_field(field_type) || store.byte_slice_pointer_of(dt).is_present() ||
+        store.field_erased_pointer_of(field_type).is_present() {
+        return ObjectLayout(16u64, 8u64)
+    }
+    if let present(target) = store.enumeration_of(dt) {
+        let item = read declarations[target.module_index].enumerations[target.index]
+        if !item.has_payloads { return item.representation.hosted_layout() }
+        let present(layout) = item.payload_layout else { throw unsupported(span) }
+        return layout
+    }
+    if let present(target) = store.product_of(dt) {
+        let present(layout) = layouts[target.module_index][target.index].layout else {
+            throw CheckError(CheckPhase.Type, span, "unsized product has no static layout")
+        }
+        return layout
+    }
+    if let present((target, _)) = store.field_erased_mut_write_of(field_type) {
+        let present(layout) = layouts[target.module_index][target.index].layout else {
+            throw CheckError(CheckPhase.Type, span, "unsized product has no static layout")
+        }
+        return layout
+    }
+    if store.is_byte_tail_field(field_type) {
+        throw CheckError(CheckPhase.Type, span, "unsized byte slice has no static layout")
+    }
+    if let present(payload) = store.optional_payload_of(dt) {
+        return try optional_payload_layout(layouts, declarations, store, payload, span)
+    }
+    if let present(outcome) = store.outcome_of(dt) {
+        return try outcome_layout(layouts, declarations, store, outcome, span)
+    }
+    if let present(pointer) = store.thin_pointer_parts(id),
+        let Pointee.Product(target) = pointer.pointee,
+        has_byte_tail(store, layouts[target.module_index][target.index]) {
+        return ObjectLayout(16u64, 8u64)
+    }
+    try store_object_layout(store, id, span)
+}
+
+internal fn optional_payload_layout(read layouts: List<List<ProductState>>, read declarations: List<Declarations>,
+    read store: TypeStore, payload: mettle_types.CopyPayload, span: Span): ObjectLayout throws CheckError {
+    let data = match payload {
+        mettle_types.CopyPayload.Scalar(scalar) => scalar.hosted_layout(),
+        mettle_types.CopyPayload.Enumeration(target) => {
+            let item = read declarations[target.module_index].enumerations[target.index]
+            if !item.has_payloads { item.representation.hosted_layout() }
+            else { let layout = item.payload_layout; layout.or_panic() }
+        },
+        mettle_types.CopyPayload.Product(target) => {
+            let present(layout) = layouts[target.module_index][target.index].layout else {
+                throw CheckError(CheckPhase.Type, span, "optional payload must be sized")
+            }
+            layout
+        },
+        mettle_types.CopyPayload.ReadProduct(_) | mettle_types.CopyPayload.ReadEnumeration(_) => ObjectLayout(8u64, 8u64),
+        mettle_types.CopyPayload.Callable(_) => ObjectLayout(8u64, 8u64),
+        mettle_types.CopyPayload.Text | mettle_types.CopyPayload.Erased(_) => ObjectLayout(16u64, 8u64),
+        mettle_types.CopyPayload.Store(inner_id) => try store_object_layout(store, inner_id, span)
+    }
+    let present(tagged) = data.tagged_optional() else {
+        throw CheckError(CheckPhase.Type, span, "Optional size exceeds target address space")
+    }
+    tagged
+}
+
+internal fn outcome_layout(read layouts: List<List<ProductState>>, read declarations: List<Declarations>,
+    read store: TypeStore, outcome: mettle_types.OutcomeType, span: Span): ObjectLayout throws CheckError {
+    let ok = try effect_payload_layout(layouts, declarations, store, outcome.ok, span)
+    let err = try effect_payload_layout(layouts, declarations, store, outcome.err, span)
+    let present(tagged) = ok.tagged_outcome(err) else {
+        throw CheckError(CheckPhase.Type, span, "Outcome size exceeds target address space")
+    }
+    tagged
 }
 
 fn effect_payload_layout(read layouts: List<List<ProductState>>, read declarations: List<Declarations>,

@@ -19,18 +19,18 @@ import super.generic_bodies.{ check_generic_value, generic_payload, generic_regi
     require_generic_type };
 import super.specialization.{ require_generic_bounds, static_argument };
 import super.super.checking.body_checking.expression;
-import super.super.checking.store_support.{ store_enum_id, store_product_id, store_scalar };
+import super.super.checking.store_support.{ generic_arg_erased, generic_arg_is_slice, generic_arg_is_text, generic_arg_optional_payload, generic_arg_pointee, generic_arg_product, generic_arg_slice_element, store_enum_id, store_product_id, store_scalar };
 
 internal fn require_product_argument_bounds<region r>(read context: Context<region r>, scope: usize,
     bounds: SyntaxNode, argument: LayoutValue, span: Span): Unit throws CheckError {
-    let identity = if argument.key.0 == 1usize { TypeIdentity.Named(Pointee.Product(ProductId(argument.key.1, argument.key.2))) }
-        else if argument.key.0 == 2usize { TypeIdentity.Named(Pointee.Enumeration(EnumId(argument.key.1, argument.key.2))) }
-        else { TypeIdentity.Erased }
-    try require_nominal_argument_bounds(context.sources, context.declarations, context.package_mounts, context.libraries,
+    let identity = if argument.key.0 == 1usize { context.types.store.find_identity_named(Pointee.Product(ProductId(argument.key.1, argument.key.2))).or(TypeIdentity.unknown()) }
+        else if argument.key.0 == 2usize { context.types.store.find_identity_named(Pointee.Enumeration(EnumId(argument.key.1, argument.key.2))).or(TypeIdentity.unknown()) }
+        else { TypeIdentity.unknown() }
+    try require_nominal_argument_bounds(context.types.store, context.sources, context.declarations, context.package_mounts, context.libraries,
         scope, bounds, identity, span)
 }
 
-internal fn require_nominal_argument_bounds(read sources: List<SourceModule>, read declarations: List<Declarations>,
+internal fn require_nominal_argument_bounds(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     scope: usize, bounds: SyntaxNode, argument: TypeIdentity, span: Span): Unit throws CheckError {
     let definition = source_file(sources, scope)
@@ -39,10 +39,10 @@ internal fn require_nominal_argument_bounds(read sources: List<SourceModule>, re
     for position in bounds.children.begin..bounds.children.end {
         let bound = node(parsed, parsed.children[position as usize])
         let word = read definition.bytes[bound.span.begin as usize..bound.span.end as usize]
-        if word == b"unsized" || word == b"Copy" || word == b"Static" || word == b"Sized" ||
+        if word == b"unsized" || word == b"Sized" || word == b"Static" || word == b"Copy" ||
             word == b"Transferable" || word == b"Shareable" ||
             word == b"Thin" || word == b"Unpin" || word == b"Freeze" { continue }
-        let TypeIdentity.Named(pointee) = argument else { continue }
+        let present(pointee) = store.identity_pointee(argument) else { continue }
         let target = match pointee {
             Pointee.Product(product) => interfaces.Target.Product(product),
             Pointee.Scalar(scalar) => interfaces.Target.Scalar(scalar),
@@ -64,7 +64,7 @@ internal fn nominal_bound(read sources: List<SourceModule>, read declarations: L
     contract
 }
 
-internal fn resolve_generic_obligations(read sources: List<SourceModule>, read declarations: List<Declarations>,
+internal fn resolve_generic_obligations(mut store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>, scope: usize,
     read bounds: List<GenericBounds>, subject: usize,
     read regions: List<List<u8>>, read names: List<List<u8>>): GenericObligations throws CheckError {
@@ -124,10 +124,10 @@ internal fn resolve_generic_obligations(read sources: List<SourceModule>, read d
                     if !pointee.kind.is(NodeKind.TypeName) { continue }
                     let identity = if let present(NominalType.Text) = try annotation_nominal(sources, declarations,
                         mounts, libraries, scope, pointee) {
-                        TypeIdentity.Text
+                        store.identity_text()
                     } else {
                         match capture product_pointee(sources, declarations, mounts, libraries, scope, none, pointee) {
-                            success(p) => TypeIdentity.Named(p),
+                            success(p) => store.identity_named(p),
                             failure(_) => { continue }
                         }
                     }
@@ -396,13 +396,13 @@ internal fn check_generic_format_argument<region r>(read context: Context<region
     }
     if format_literal_choice(parsed, cursor) {
         let actual = try check_generic_value(context, signature, parameters, mut moved, cursor, false, false)
-        try require_generic_type(actual, GenericType.StaticText, span)
+        try require_generic_type(actual, GenericType.Store(context.types.store.find_text_data(SliceBacking.Static).or_panic().id()), span)
         return
     }
     if site.kind.is(NodeKind.If) && site.children.end - site.children.begin == 3u32 {
         let cond = child(parsed, site, 0u32)
         let cond_ty = try check_generic_value(context, signature, parameters, mut moved, cond, false, false, present(Scalar.Bool))
-        try require_generic_type(cond_ty, GenericType.Scalar(Scalar.Bool), node(parsed, cond).span)
+        try require_generic_type(cond_ty, GenericType.Store(mettle_types.store.records.TypeId.bool()), node(parsed, cond).span)
         let before = moved.slots.as_slice().to_vec()
         try check_generic_format_argument(context, signature, parameters, mut moved, child(parsed, site, 1u32), message)
         var left_slots = core.mem.replace(mut moved.slots, before)
@@ -417,9 +417,13 @@ internal fn check_generic_format_argument<region r>(read context: Context<region
     }
     let actual = try check_generic_value(context, signature, parameters, mut moved, cursor, false, false, none, true)
     match actual {
-        GenericType.Scalar(Scalar.Never) => {},
-        GenericType.Product(p) | GenericType.ReadProduct(p) => {
-            if !p.is(message) {
+        GenericType.Store(tid) if tid.same(mettle_types.store.records.TypeId.never()) => {},
+        GenericType.Store(tid) => {
+            if let present(p) = store_product_id(context, tid) {
+                if !p.is(message) {
+                    throw CheckError(CheckPhase.Type, span, "argument does not match the expected format message type")
+                }
+            } else {
                 throw CheckError(CheckPhase.Type, span, "argument does not match the expected format message type")
             }
         },
@@ -472,13 +476,12 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
                     context.package_mounts[context.sources[contract.module_index].package_index],
                     context.libraries, contract.module_index, annotation) {
                 let value = try check_generic_value(context, signature, parameters, mut moved, argument, false, false, none, true)
-                let actual = match value {
-                    GenericType.Product(id) | GenericType.ReadProduct(id) | GenericType.ReadByteProduct(id) => interfaces.Target.Product(id),
-                    GenericType.Scalar(scalar) => interfaces.Target.Scalar(scalar),
-                    GenericType.Enumeration(id) => interfaces.Target.Enumeration(id),
-                    _ => { throw unsupported(span) }
-                }
-                try require_interface_proof(context.sources, context.declarations, context.layouts, context.libraries, bound,
+                let GenericType.Store(tid) = value else { throw unsupported(span) }
+                let actual = if let present(id) = store_product_id(context, tid) { interfaces.Target.Product(id) }
+                    else if let present(scalar) = store_scalar(tid) { interfaces.Target.Scalar(scalar) }
+                    else if let present(id) = store_enum_id(context, tid) { interfaces.Target.Enumeration(id) }
+                    else { throw unsupported(span) }
+                try require_interface_proof(context.types.store, context.sources, context.declarations, context.layouts, context.libraries, bound,
                     actual, Map<usize, Pointee>(), span)
                 continue
             }
@@ -493,11 +496,19 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
             }
             continue
         }
-        let (required, scalar) = if let present((id, place_access)) = context.types.store.product_place(inputs[position]), let PointerAccess.Read = place_access { (GenericType.ReadProduct(id), none) } else if let present(scalar) = inputs[position].scalar() { (GenericType.Scalar(scalar), present(scalar)) } else if let present(id) = context.types.store.read_byte_product_of(inputs[position]) { (GenericType.ReadByteProduct(id), none) } else if let present((SliceElement.Byte, SliceBacking.Anonymous)) = context.types.store.tracked_slice_of(inputs[position]) { (GenericType.Bytes, none) } else if let present(SliceBacking.Anonymous) = context.types.store.text_backing_of(inputs[position]) { (GenericType.StaticText, none) } else { throw unsupported(span) }
+        let (required, scalar) = if let present((_, _)) = context.types.store.product_place(inputs[position]) { (GenericType.Store(inputs[position].id()), none) }
+            else if let present(scalar) = inputs[position].scalar() { (GenericType.Store(inputs[position].id()), present(scalar)) }
+            else if context.types.store.read_byte_product_of(inputs[position]).is_present() { (GenericType.Store(inputs[position].id()), none) }
+            else if let present((SliceElement.Byte, SliceBacking.Anonymous)) = context.types.store.tracked_slice_of(inputs[position]) { (GenericType.Store(inputs[position].id()), none) }
+            else if let present(SliceBacking.Anonymous) = context.types.store.text_backing_of(inputs[position]) {
+                (GenericType.Store(context.types.store.find_text_data(SliceBacking.Static).or_panic().id()), none)
+            } else { throw unsupported(span) }
         let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, false, scalar)
         let borrowed = match (required, actual) {
-            (GenericType.Bytes, GenericType.BorrowedBytes(origin)) => present(origin),
-            (GenericType.StaticText, GenericType.BorrowedText(origin)) => present(origin),
+            (GenericType.Store(rtid), GenericType.BorrowedBytes(origin)) =>
+                if let present((SliceElement.Byte, _)) = context.types.store.tracked_slice_of(DataType.Store(rtid)) { present(origin) } else { none },
+            (GenericType.Store(rtid), GenericType.BorrowedText(origin)) =>
+                if context.types.store.is_text_data(DataType.Store(rtid)) { present(origin) } else { none },
             _ => none
         }
         if let present(origin) = borrowed {
@@ -507,7 +518,7 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
             continue
         }
         try require_generic_type(actual, required, span)
-        if let GenericType.Scalar(Scalar.Never) = actual {
+        if let GenericType.Store(tid) = actual, tid.same(mettle_types.store.records.TypeId.never()) {
             if position + 1usize != inputs.len() { throw unsupported(span) }
             completes = false
         }
@@ -522,12 +533,12 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
     } else {
         if error.is_present() { throw CheckError(CheckPhase.Effects, method.span, "throwing call requires try or capture") }
         if completes {
-            if output.is_scalar(Scalar.Never) { return GenericType.Scalar(Scalar.Never) }
+            if output.is_scalar(Scalar.Never) { return GenericType.Store(mettle_types.store.records.TypeId.never()) }
             let present(payload) = context.types.store.effect_payload(output) else { throw unsupported(method.span) }
-            return try generic_payload(payload, method.span)
+            return try generic_payload(context.types.store, payload, method.span)
         }
     }
-    GenericType.Scalar(Scalar.Never)
+    GenericType.Store(mettle_types.store.records.TypeId.never())
 }
 
 internal fn require_abstract_interface(read bounds: GenericBounds, read requirement: InterfaceRequirement,
@@ -551,9 +562,7 @@ internal fn require_abstract_interface(read bounds: GenericBounds, read requirem
             if let present(value) = provided.read_equalities.get(equality.key) {
                 let actual: RegionalEquality = *value
                 if region_arguments[required.region_slot] == actual.region_slot {
-                    let (kind, owner, index) = required.pointee.key()
-                    let (actual_kind, actual_owner, actual_index) = actual.pointee.key()
-                    if kind == actual_kind && owner == actual_owner && index == actual_index { continue }
+                    if required.pointee.same(actual.pointee) { continue }
                 }
             }
             entails = false
@@ -567,7 +576,7 @@ internal fn require_abstract_interface(read bounds: GenericBounds, read requirem
     throw CheckError(CheckPhase.Type, span, "generic type argument does not satisfy the required interface")
 }
 
-fn requirement_positional_arguments(read obligation: InterfaceRequirement, target: interfaces.Target,
+fn requirement_positional_arguments<region r>(read context: Context<region r>, read obligation: InterfaceRequirement, target: interfaces.Target,
     read all_arguments: [GenericArgument]): List<Pointee>? throws CheckError {
     var positional = with_capacity<Pointee>(obligation.positional.len())
     for pos in 0usize..obligation.positional.len() {
@@ -577,18 +586,8 @@ fn requirement_positional_arguments(read obligation: InterfaceRequirement, targe
         }
         let slot = obligation.positional[pos]
         if slot < all_arguments.len() {
-            let arg_pt = match all_arguments[slot] {
-                GenericArgument.Named(pt) => pt,
-                GenericArgument.Store(id) => Pointee.Store(id),
-                GenericArgument.Optional(pt) => match pt {
-                    Pointee.Scalar(s) => Pointee.Optional(mettle_types.CopyPayload.Scalar(s)),
-                    Pointee.Product(p) => Pointee.Optional(mettle_types.CopyPayload.Product(p)),
-                    Pointee.Enumeration(e) => Pointee.Optional(mettle_types.CopyPayload.Enumeration(e)),
-                    Pointee.Store(tid) => Pointee.Optional(mettle_types.CopyPayload.Store(tid)),
-                    other => other
-                },
-                _ => { return none }
-            }
+            let GenericArgument.Store(tid) = all_arguments[slot] else { return none }
+            let arg_pt = context.types.store.pointee_form(tid)
             positional.push(arg_pt)
         } else if slot == obligation.subject {
             positional.push(target.pointee())
@@ -612,12 +611,14 @@ fn erased_shape_implements<region r>(read context: Context<region r>, shape: usi
 
 internal fn require_concrete_bounds<region r>(read context: Context<region r>, read bounds: GenericBounds, actual: GenericArgument,
     span: Span, read all_arguments: List<GenericArgument> = List<GenericArgument>()): Unit throws CheckError {
-    let unsized = match actual {
-        GenericArgument.Erased(_) | GenericArgument.Text | GenericArgument.Slice(_) => true,
-        GenericArgument.Named(Pointee.Product(id)) => has_byte_tail(context.layouts[id.module_index][id.index]),
-        GenericArgument.Store(id) => mettle_types.store.layout.object_layout(context.types.store, id).is_none(),
-        _ => false
-    }
+    let store = read context.types.store
+    let unsized = if generic_arg_erased(store, actual).is_present() || generic_arg_is_text(store, actual) || generic_arg_is_slice(store, actual) {
+        true
+    } else if let present(id) = generic_arg_product(store, actual) {
+        has_byte_tail(store, context.layouts[id.module_index][id.index])
+    } else if let GenericArgument.Store(id) = actual {
+        mettle_types.store.layout.object_layout(store, id).is_none()
+    } else { false }
     if bounds.thin && unsized {
         throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy Thin")
     }
@@ -631,7 +632,7 @@ internal fn require_concrete_bounds<region r>(read context: Context<region r>, r
     if !has_resolved_obligations(bounds) { return }
     let obligations = generic_obligations(bounds)
     if obligations.is_empty() { return }
-    if let GenericArgument.Erased(shape) = actual {
+    if let present(shape) = generic_arg_erased(store, actual) {
         for obligation in obligations {
             if !obligation.read_equalities.is_empty() || !obligation.positional.is_empty() || !obligation.equalities.is_empty() {
                 throw unsupported(span)
@@ -642,32 +643,25 @@ internal fn require_concrete_bounds<region r>(read context: Context<region r>, r
         }
         return
     }
-    let target = match actual {
-        GenericArgument.Named(Pointee.Product(product)) => interfaces.Target.Product(product),
-        GenericArgument.Named(Pointee.Scalar(scalar)) => interfaces.Target.Scalar(scalar),
-        GenericArgument.Named(Pointee.Enumeration(id)) => interfaces.Target.Enumeration(id),
-        GenericArgument.Store(id) => {
-            if let present(product) = store_product_id(context, id) { interfaces.Target.Product(product) }
-            else if let present(en) = store_enum_id(context, id) { interfaces.Target.Enumeration(en) }
-            else if let present(sc) = store_scalar(id) { interfaces.Target.Scalar(sc) }
-            else { throw unsupported(span) }
-        },
-        GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => {
-            if bounds.unsized { return }
-            throw unsupported(span)
-        },
-        _ => { throw unsupported(span) }
-    }
+    let target = if let present(Pointee.Scalar(Scalar.U8)) = generic_arg_slice_element(store, actual) {
+        if bounds.unsized { return }
+        throw unsupported(span)
+    } else if let GenericArgument.Store(id) = actual {
+        if let present(product) = store_product_id(context, id) { interfaces.Target.Product(product) }
+        else if let present(en) = store_enum_id(context, id) { interfaces.Target.Enumeration(en) }
+        else if let present(sc) = store_scalar(id) { interfaces.Target.Scalar(sc) }
+        else { throw unsupported(span) }
+    } else { throw unsupported(span) }
     for obligation in obligations {
         if !obligation.read_equalities.is_empty() { throw unsupported(span) }
         let contract = obligation.contract
         if obligation.positional.is_empty() {
-            try require_interface_proof(context.sources, context.declarations, context.layouts, context.libraries,
+            try require_interface_proof(context.types.store, context.sources, context.declarations, context.layouts, context.libraries,
                 contract, target, obligation.equalities, span)
         } else {
-            match take try requirement_positional_arguments(obligation, target, all_arguments.as_slice()) {
+            match take try requirement_positional_arguments(context, obligation, target, all_arguments.as_slice()) {
                 present(positional) => {
-                    try require_interface_proof(context.sources, context.declarations, context.layouts, context.libraries,
+                    try require_interface_proof(context.types.store, context.sources, context.declarations, context.layouts, context.libraries,
                         contract, target, obligation.equalities, span, take positional)
                 },
                 none => {}
@@ -695,19 +689,23 @@ fn bound_mentions_thread(read bytes: [u8], read parsed: mettle_syntax.Parsed, bo
 }
 
 fn thread_denied_identity<region r>(read context: Context<region r>, argument: TypeIdentity, is_shared: bool): bool {
-    match argument {
-        TypeIdentity.Named(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
-        TypeIdentity.Slice(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
-        TypeIdentity.Optional(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
-        TypeIdentity.Named(Pointee.Optional(mettle_types.CopyPayload.Product(id))) => thread_denied_product(context, id, is_shared),
-        TypeIdentity.Named(Pointee.Optional(mettle_types.CopyPayload.ReadProduct(id))) => thread_denied_product(context, id, true),
-        TypeIdentity.Store(id) => {
-            if context.types.store.is_pointer(id) { return true }
-            if let present(product) = store_product_id(context, id) { return thread_denied_product(context, product, is_shared) }
-            false
-        },
-        _ => false
+    let tid = argument.id()
+    let store = read context.types.store
+    if store.is_pointer(tid) { return true }
+    if let present(cp) = store.identity_optional_payload(argument) {
+        return match cp {
+            mettle_types.CopyPayload.Product(id) => thread_denied_product(context, id, is_shared),
+            mettle_types.CopyPayload.ReadProduct(id) => thread_denied_product(context, id, true),
+            _ => false
+        }
     }
+    if let present(Pointee.Product(id)) = store.identity_slice_element(argument) {
+        return thread_denied_product(context, id, is_shared)
+    }
+    if let present(product) = store_product_id(context, tid) {
+        return thread_denied_product(context, product, is_shared)
+    }
+    false
 }
 
 fn thread_declaration_in<region r>(read context: Context<region r>, id: ProductId, origin: ProductId,
@@ -796,21 +794,30 @@ fn thread_denied_product<region r>(read context: Context<region r>, product: Pro
             }
         }
         let layout = read context.layouts[id.module_index][id.index]
+        let store = read context.types.store
         for field in layout.fields.as_slice() {
-            match field.field_type {
-                mettle_types.FieldType.ErasedPointer(_, _) => { return true },
-                mettle_types.FieldType.Store(tid) => {
-                    if context.types.store.is_pointer(tid) { return true }
-                    if let present(inner) = store_product_id(context, tid) { pending.push((inner, is_shared)) }
-                },
-                mettle_types.FieldType.ByteSlicePointer(_) => { return true },
-                mettle_types.FieldType.Product(inner) => pending.push((inner, is_shared)),
-                mettle_types.FieldType.Optional(mettle_types.CopyPayload.Product(inner)) => pending.push((inner, is_shared)),
-                mettle_types.FieldType.RegionProduct(inner, _, PointerAccess.Mut) => pending.push((inner, is_shared)),
-                mettle_types.FieldType.RegionProduct(inner, _, PointerAccess.Read) => pending.push((inner, true)),
-                mettle_types.FieldType.Optional(mettle_types.CopyPayload.ReadProduct(inner)) => pending.push((inner, true)),
-                mettle_types.FieldType.Slice(Pointee.Product(inner), SliceBacking.Parameter(_)) => pending.push((inner, true)),
-                _ => {}
+            if store.field_erased_pointer_of(field.field_type).is_present() { return true }
+            let mettle_types.FieldType.Store(tid) = field.field_type
+            let dt = DataType.Store(tid)
+            if store.byte_slice_pointer_of(dt).is_present() { return true }
+            if let present((_, _, PointerAccess.Mut)) = store.field_region_product_of(field.field_type) {
+                if let present((inner, _, _)) = store.field_region_product_of(field.field_type) {
+                    pending.push((inner, is_shared))
+                }
+            } else if let present((inner, _, PointerAccess.Read)) = store.field_region_product_of(field.field_type) {
+                pending.push((inner, true))
+            } else if let present((Pointee.Product(inner), SliceBacking.Parameter(_))) = store.field_slice_of(field.field_type) {
+                pending.push((inner, true))
+            } else if store.is_pointer(tid) {
+                return true
+            } else if let present(inner) = store.product_of(dt) {
+                pending.push((inner, is_shared))
+            } else if let present(mettle_types.CopyPayload.Product(inner)) = store.optional_payload_of(dt) {
+                pending.push((inner, is_shared))
+            } else if let present(mettle_types.CopyPayload.ReadProduct(inner)) = store.optional_payload_of(dt) {
+                pending.push((inner, true))
+            } else if let present(inner) = store_product_id(context, tid) {
+                pending.push((inner, is_shared))
             }
         }
     }
@@ -818,19 +825,21 @@ fn thread_denied_product<region r>(read context: Context<region r>, product: Pro
 }
 
 internal fn thread_denied<region r>(read context: Context<region r>, actual: GenericArgument, is_shared: bool): bool {
-    match actual {
-        GenericArgument.Named(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
-        GenericArgument.Named(Pointee.Optional(mettle_types.CopyPayload.Product(id))) => thread_denied_product(context, id, is_shared),
-        GenericArgument.Slice(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
-        GenericArgument.Optional(Pointee.Product(id)) => thread_denied_product(context, id, is_shared),
-        GenericArgument.Named(Pointee.Optional(mettle_types.CopyPayload.ReadProduct(id))) => thread_denied_product(context, id, true),
-        GenericArgument.Store(id) => {
-            if context.types.store.is_pointer(id) { return true }
-            if let present(product) = store_product_id(context, id) { return thread_denied_product(context, product, is_shared) }
-            false
-        },
-        _ => false
+    let store = read context.types.store
+    let GenericArgument.Store(id) = actual else { return false }
+    if store.is_pointer(id) { return true }
+    if let present(cp) = store.optional_payload_of(DataType.Store(id)) {
+        return match cp {
+            mettle_types.CopyPayload.Product(pid) => thread_denied_product(context, pid, is_shared),
+            mettle_types.CopyPayload.ReadProduct(pid) => thread_denied_product(context, pid, true),
+            _ => false
+        }
     }
+    if let present(Pointee.Product(pid)) = store.identity_slice_element(TypeIdentity.Store(id)) {
+        return thread_denied_product(context, pid, is_shared)
+    }
+    if let present(product) = store_product_id(context, id) { return thread_denied_product(context, product, is_shared) }
+    false
 }
 
 fn marker_declaration_in_raw(read sources: List<SourceModule>, read declarations: List<Declarations>,
@@ -872,7 +881,7 @@ fn marker_declaration_raw(read sources: List<SourceModule>, read declarations: L
     marker_declaration_in_raw(sources, declarations, mounts, libraries, origin, scope.nominal_implementations.as_slice(), expected_marker)
 }
 
-internal fn unpin_denied_product_raw(read sources: List<SourceModule>, read declarations: List<Declarations>,
+internal fn unpin_denied_product_raw(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>, product: ProductId): bool {
     var pending = List<ProductId>()
@@ -894,10 +903,12 @@ internal fn unpin_denied_product_raw(read sources: List<SourceModule>, read decl
         }
         let layout = read layouts[id.module_index][id.index]
         for field in layout.fields.as_slice() {
-            match field.field_type {
-                mettle_types.FieldType.Product(inner) | mettle_types.FieldType.Optional(mettle_types.CopyPayload.Product(inner)) =>
-                    pending.push(inner),
-                _ => {}
+            let mettle_types.FieldType.Store(ftid) = field.field_type
+            let dt = DataType.Store(ftid)
+            if let present(inner) = store.product_of(dt) {
+                pending.push(inner)
+            } else if let present(mettle_types.CopyPayload.Product(inner)) = store.optional_payload_of(dt) {
+                pending.push(inner)
             }
         }
     }
@@ -905,21 +916,22 @@ internal fn unpin_denied_product_raw(read sources: List<SourceModule>, read decl
 }
 
 internal fn unpin_denied_product<region r>(read context: Context<region r>, product: ProductId): bool {
-    unpin_denied_product_raw(context.sources, context.declarations, context.layouts, context.package_mounts, context.libraries, product)
+    unpin_denied_product_raw(context.types.store, context.sources, context.declarations, context.layouts, context.package_mounts, context.libraries, product)
 }
 
 internal fn unpin_denied<region r>(read context: Context<region r>, actual: GenericArgument): bool {
-    match actual {
-        GenericArgument.Named(Pointee.Product(id)) => unpin_denied_product(context, id),
-        GenericArgument.Named(Pointee.Optional(mettle_types.CopyPayload.Product(id))) => unpin_denied_product(context, id),
-        GenericArgument.Slice(Pointee.Product(id)) => unpin_denied_product(context, id),
-        GenericArgument.Optional(Pointee.Product(id)) => unpin_denied_product(context, id),
-        GenericArgument.Store(id) => if let present(product) = store_product_id(context, id) { unpin_denied_product(context, product) } else { false },
-        _ => false
+    let store = read context.types.store
+    let GenericArgument.Store(id) = actual else { return false }
+    if let present(mettle_types.CopyPayload.Product(pid)) = store.optional_payload_of(DataType.Store(id)) {
+        return unpin_denied_product(context, pid)
     }
+    if let present(Pointee.Product(pid)) = store.identity_slice_element(TypeIdentity.Store(id)) {
+        return unpin_denied_product(context, pid)
+    }
+    if let present(product) = store_product_id(context, id) { unpin_denied_product(context, product) } else { false }
 }
 
-internal fn freeze_denied_product_raw(read sources: List<SourceModule>, read declarations: List<Declarations>,
+internal fn freeze_denied_product_raw(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>, product: ProductId): bool {
     var pending = List<ProductId>()
@@ -941,10 +953,12 @@ internal fn freeze_denied_product_raw(read sources: List<SourceModule>, read dec
         }
         let layout = read layouts[id.module_index][id.index]
         for field in layout.fields.as_slice() {
-            match field.field_type {
-                mettle_types.FieldType.Product(inner) | mettle_types.FieldType.Optional(mettle_types.CopyPayload.Product(inner)) =>
-                    pending.push(inner),
-                _ => {}
+            let mettle_types.FieldType.Store(ftid) = field.field_type
+            let dt = DataType.Store(ftid)
+            if let present(inner) = store.product_of(dt) {
+                pending.push(inner)
+            } else if let present(mettle_types.CopyPayload.Product(inner)) = store.optional_payload_of(dt) {
+                pending.push(inner)
             }
         }
     }
@@ -952,22 +966,24 @@ internal fn freeze_denied_product_raw(read sources: List<SourceModule>, read dec
 }
 
 internal fn freeze_denied_product<region r>(read context: Context<region r>, product: ProductId): bool {
-    freeze_denied_product_raw(context.sources, context.declarations, context.layouts, context.package_mounts, context.libraries, product)
+    freeze_denied_product_raw(context.types.store, context.sources, context.declarations, context.layouts, context.package_mounts, context.libraries, product)
 }
 
 internal fn freeze_denied<region r>(read context: Context<region r>, actual: GenericArgument): bool {
-    match actual {
-        GenericArgument.Named(Pointee.Product(id)) => freeze_denied_product(context, id),
-        GenericArgument.Named(Pointee.Optional(mettle_types.CopyPayload.Product(id))) => freeze_denied_product(context, id),
-        GenericArgument.Slice(Pointee.Product(id)) => freeze_denied_product(context, id),
-        GenericArgument.Optional(Pointee.Product(id)) => freeze_denied_product(context, id),
-        GenericArgument.Store(id) => if let present(product) = store_product_id(context, id) { freeze_denied_product(context, product) } else { false },
-        _ => false
+    let store = read context.types.store
+    let GenericArgument.Store(id) = actual else { return false }
+    if let present(mettle_types.CopyPayload.Product(pid)) = store.optional_payload_of(DataType.Store(id)) {
+        return freeze_denied_product(context, pid)
     }
+    if let present(Pointee.Product(pid)) = store.identity_slice_element(TypeIdentity.Store(id)) {
+        return freeze_denied_product(context, pid)
+    }
+    if let present(product) = store_product_id(context, id) { freeze_denied_product(context, product) } else { false }
 }
 
 internal fn check_thread_bounds<region r>(read context: Context<region r>, read generic: GenericSignature,
     read actual_types: List<GenericArgument>, span: Span): Unit throws CheckError {
+    let store = read context.types.store
     for i in 0usize..generic.bounds.len() {
         if i >= actual_types.len() { break }
         let bound = read generic.bounds[i]
@@ -977,11 +993,11 @@ internal fn check_thread_bounds<region r>(read context: Context<region r>, read 
         if bound.shareable && thread_denied(context, actual_types[i], true) {
             throw CheckError(CheckPhase.Type, span, "unsatisfied interface bound 'Shareable'")
         }
-        let unsized = match actual_types[i] {
-            GenericArgument.Erased(_) | GenericArgument.Text | GenericArgument.Slice(_) => true,
-            GenericArgument.Named(Pointee.Product(id)) => has_byte_tail(context.layouts[id.module_index][id.index]),
-            _ => false
-        }
+        let unsized = if generic_arg_erased(store, actual_types[i]).is_present() || generic_arg_is_text(store, actual_types[i]) || generic_arg_is_slice(store, actual_types[i]) {
+            true
+        } else if let present(id) = generic_arg_product(store, actual_types[i]) {
+            has_byte_tail(store, context.layouts[id.module_index][id.index])
+        } else { false }
         if bound.thin && unsized {
             throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy Thin")
         }

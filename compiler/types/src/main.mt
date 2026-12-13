@@ -418,6 +418,11 @@ extend OutcomeType {
 }
 
 extend DataType {
+    pub fn id(): TypeId {
+        let DataType.Store(id) = self
+        id
+    }
+
     pub fn is(other: DataType): bool {
         let DataType.Store(left) = self
         let DataType.Store(right) = other
@@ -533,31 +538,26 @@ extend Pointee {
     }
 }
 
-pub copy enum TypeIdentity { Named(Pointee), Text, Slice(Pointee), Optional(Pointee), Erased,
-    // An `any I` type argument with its erased shape (Declarations.erased_shapes); `Erased` alone is an unknown argument.
-    ErasedView(usize),
-    // Canonical TypeStore identity for types outside the closed enum.
-    Store(TypeId) }
+pub copy enum TypeIdentity { Store(TypeId) }
 extend TypeIdentity {
+    pub static fn unknown(): TypeIdentity { TypeIdentity.Store(TypeId.unknown()) }
+
+    pub fn id(): TypeId {
+        let TypeIdentity.Store(id) = self
+        id
+    }
+
+    pub fn is_unknown(): bool { self.id().is_unknown() }
+
+    pub fn same(other: TypeIdentity): bool { self.id().same(other.id()) }
+
     pub fn key(): (usize, usize, usize) {
-        match self {
-            TypeIdentity.Named(value) => value.identity_key(),
-            TypeIdentity.Slice(value) => value.identity_key(3usize),
-            TypeIdentity.Text => (6usize, 0usize, 0usize),
-            TypeIdentity.Optional(value) => value.identity_key(7usize),
-            TypeIdentity.Erased => (16usize, 0usize, 0usize),
-            TypeIdentity.ErasedView(shape) => (17usize, shape, 0usize),
-            TypeIdentity.Store(id) => (18usize, id.index as usize, 0usize)
-        }
+        let TypeIdentity.Store(id) = self
+        (18usize, id.index as usize, 0usize)
     }
 }
 
 pub copy enum FieldType {
-    Scalar(Scalar), ByteSlicePointer(PointerAccess), Product(ProductId), Enumeration(EnumId),
-    Optional(CopyPayload), Outcome(OutcomeType), Text(SliceBacking), Slice(Pointee, SliceBacking), RegionProduct(ProductId, usize, PointerAccess),
-    ErasedMutWrite(ProductId, usize), MutableRegionBytes, ByteTail, Callable(usize), Array(ScalarArray),
-    // `ptr<access any I>` in a generic owner (`Heap<any I>.p`): data pointer and method table, like DataType.Erased.
-    ErasedPointer(PointerAccess, usize),
     // Field represented directly by its TypeStore TypeId.
     Store(TypeId)
 }

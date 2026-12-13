@@ -3,7 +3,8 @@ import alloc.vec.List
 import mettle_foundation.{ Diagnostics, Span }
 import mettle_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode, character_value }
 import mettle_types.{ DataType, EffectPayload, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeId }
-import super.super.{ Binding, Body, CellSource, CheckError, CheckPhase, Context, Fact, Local, ModuleVisibility, NominalType, ProductDemand, TupleComponent, ValueType, checked_fact, checked_place, child, enumeration, expression, integer, macro_reference_scope, module_path_target, module_target, name, node, operator_span, optional_cell_match, owned_product_value, require_cell_result_source, require_type, take_owned_place, tuple_key, ungroup, unsupported, visible_at }
+import super.super.{ Binding, Body, CellSource, CheckError, CheckPhase, Context, Fact, Local, ModuleVisibility, NominalType, ProductDemand, ValueType, checked_fact, checked_place, child, enumeration, expression, integer, macro_reference_scope, module_path_target, module_target, name, node, operator_span, optional_cell_match, owned_product_value, require_cell_result_source, require_type, take_owned_place, ungroup, unsupported, visible_at }
+import super.super.types.type_resolution.tuple_key_from_values
 import super.loans.LoanMode
 import super.store_support.{ require_value_type, store_enum_id, store_enum_variant, store_index_info, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_types_compatible, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 
@@ -361,8 +362,8 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
     present(ordinal)
 }
 
-internal fn collect_tuple_pattern<region r>(read context: Context<region r>, id: NodeId, ty: TupleComponent,
-    mut entries: List<(NodeId, TupleComponent)>, mut names: Set<List<u8>>): Unit throws CheckError {
+internal fn collect_tuple_pattern<region r>(read context: Context<region r>, id: NodeId, ty: ValueType,
+    mut entries: List<(NodeId, ValueType)>, mut names: Set<List<u8>>): Unit throws CheckError {
     let parsed = read context.source.syntax
     let pattern = node(parsed, id)
     if pattern.kind.is(NodeKind.PatternWildcard) { return }
@@ -391,7 +392,7 @@ internal fn collect_tuple_pattern<region r>(read context: Context<region r>, id:
         return
     }
     if !pattern.kind.is(NodeKind.PatternTuple) { throw unsupported(pattern.span) }
-    if let TupleComponent.Pointee(Pointee.Store(tid)) = ty {
+    if let ValueType.Store(tid) = ty {
         if let present(elems) = store_tuple_components(context, tid) {
             if (pattern.children.end - pattern.children.begin) as usize != elems.len() {
                 throw CheckError(CheckPhase.Type, pattern.span, "pattern length does not match")
@@ -400,14 +401,14 @@ internal fn collect_tuple_pattern<region r>(read context: Context<region r>, id:
             for index in 0usize..elems.len() {
                 let element = child(parsed, pattern, index as u32)
                 if node(parsed, element).kind.is(NodeKind.PatternWildcard) { continue }
-                try collect_tuple_pattern(context, element, TupleComponent.Pointee(Pointee.Store(elems[index])), mut entries, mut names)
+                try collect_tuple_pattern(context, element, ValueType.Store(elems[index]), mut entries, mut names)
             }
             return
         }
     }
     let product = match ty {
-        TupleComponent.Pointee(Pointee.Product(p)) => p,
-        TupleComponent.Pointee(Pointee.Store(tid)) => {
+        ValueType.Product(p) => p,
+        ValueType.Store(tid) => {
             if let present(p) = store_product_id(context, tid) { p }
             else { throw CheckError(CheckPhase.Type, pattern.span, "tuple pattern requires a tuple value") }
         },
@@ -418,7 +419,7 @@ internal fn collect_tuple_pattern<region r>(read context: Context<region r>, id:
         throw CheckError(CheckPhase.Type, pattern.span, "tuple pattern requires a tuple value")
     }
     let layout = read context.layouts[product.module_index][product.index]
-    if !layout.value_eligible && layout.layout.is_none() && !owned_product_value(context.declarations, context.layouts, product) {
+    if !layout.value_eligible && layout.layout.is_none() && !owned_product_value(context.types.store, context.declarations, context.layouts, product) {
         throw unsupported(pattern.span)
     }
     if (pattern.children.end - pattern.children.begin) as usize != layout.fields.len() {
@@ -428,20 +429,40 @@ internal fn collect_tuple_pattern<region r>(read context: Context<region r>, id:
     for index in 0usize..layout.fields.len() {
         let element = child(parsed, pattern, index as u32)
         if node(parsed, element).kind.is(NodeKind.PatternWildcard) { continue }
-        let value = match layout.fields[index].field_type {
-            FieldType.Scalar(scalar) => TupleComponent.Pointee(Pointee.Scalar(scalar)),
-            FieldType.Product(product) => TupleComponent.Pointee(Pointee.Product(product)),
-            FieldType.Enumeration(enum_id) => TupleComponent.Pointee(Pointee.Enumeration(enum_id)),
-            FieldType.Outcome(outcome) => TupleComponent.Outcome(outcome),
-            FieldType.Optional(payload) => TupleComponent.Optional(payload),
-            FieldType.Text(SliceBacking.Static) => TupleComponent.StaticText,
-            FieldType.Text(SliceBacking.Anonymous) => TupleComponent.BorrowedText,
-            FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) => TupleComponent.StaticBytes,
-            FieldType.ByteSlicePointer(PointerAccess.Mut) => TupleComponent.MutBytes,
-            FieldType.ByteSlicePointer(PointerAccess.Read) => TupleComponent.StaticBytes,
-            FieldType.Store(tid) => TupleComponent.Pointee(Pointee.Store(tid)),
-            _ => { throw unsupported(node(parsed, element).span) }
-        }
+        let FieldType.Store(ftid) = layout.fields[index].field_type
+        let store = read context.types.store
+        let dt = DataType.Store(ftid)
+        let value = if let present(scalar) = dt.scalar() {
+            ValueType.Concrete(scalar)
+        } else if let present(prod) = store.product_of(dt) {
+            ValueType.Product(prod)
+        } else if let present(en) = store.enumeration_of(dt) {
+            ValueType.Enumeration(en)
+        } else if let present(oc) = store.outcome_of(dt) {
+            ValueType.Outcome(oc)
+        } else if let present(cp) = store.optional_payload_of(dt) {
+            ValueType.Optional(cp)
+        } else if store.is_text_data(dt) {
+            match store.text_backing_of(dt) {
+                present(SliceBacking.Static) => ValueType.Text(SliceBacking.Static),
+                present(SliceBacking.Anonymous) => ValueType.Text(SliceBacking.Anonymous),
+                _ => throw unsupported(node(parsed, element).span)
+            }
+        } else if static_bytes_field(store, layout.fields[index].field_type) {
+            ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)
+        } else if let present(PointerAccess.Mut) = store.byte_slice_pointer_of(dt) {
+            ValueType.ByteSlicePointer(PointerAccess.Mut)
+        } else if let present(PointerAccess.Read) = store.byte_slice_pointer_of(dt) {
+            ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)
+        } else if !store.is_byte_tail_field(layout.fields[index].field_type) &&
+            !store.is_mutable_region_bytes_field(layout.fields[index].field_type) &&
+            store.field_region_product_of(layout.fields[index].field_type).is_none() &&
+            store.field_erased_mut_write_of(layout.fields[index].field_type).is_none() &&
+            store.field_erased_pointer_of(layout.fields[index].field_type).is_none() &&
+            store.field_slice_of(layout.fields[index].field_type).is_none() &&
+            store.array_of(dt).is_none() && !store.is_callable(ftid) {
+            ValueType.Store(ftid)
+        } else { throw unsupported(node(parsed, element).span) }
         try collect_tuple_pattern(context, element, value, mut entries, mut names)
     }
 }
@@ -450,15 +471,15 @@ internal fn bind_copy_tuple_pattern<region r>(read context: Context<region r>, m
     product: ProductId, register_bindings: bool = true): Unit throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
-    var entries = List<(NodeId, TupleComponent)>()
+    var entries = List<(NodeId, ValueType)>()
     var names = Set<List<u8>>()
-    try collect_tuple_pattern(context, id, TupleComponent.Pointee(Pointee.Product(product)), mut entries, mut names)
+    try collect_tuple_pattern(context, id, ValueType.Product(product), mut entries, mut names)
     for (element, ty) in entries.as_slice() {
         let pattern = node(parsed, element)
         if pattern.kind.is(NodeKind.PatternLiteral) || pattern.kind.is(NodeKind.PatternRange) {
             let entry_sc = match ty {
-                TupleComponent.Pointee(Pointee.Scalar(scalar)) => present(scalar),
-                TupleComponent.Pointee(Pointee.Store(tid)) => store_scalar(tid),
+                ValueType.Concrete(scalar) => present(scalar),
+                ValueType.Store(tid) => store_scalar(tid),
                 _ => none
             }
             if let present(scalar) = entry_sc {
@@ -467,13 +488,13 @@ internal fn bind_copy_tuple_pattern<region r>(read context: Context<region r>, m
             }
         }
         if pattern.kind.is(NodeKind.PatternArray) {
-            let _ = try check_array_pattern(context, mut body, element, ty.value_type(), false, register_bindings)
+            let _ = try check_array_pattern(context, mut body, element, ty, false, register_bindings)
             continue
         }
         if pattern.kind.is(NodeKind.PatternVariant) {
-            if let TupleComponent.Pointee(Pointee.Enumeration(owner)) = ty {
+            if let ValueType.Enumeration(owner) = ty {
                 let _ = try pattern_variant(context, mut body, element, owner, true, false, register_bindings)
-            } else if let TupleComponent.Optional(payload) = ty {
+            } else if let ValueType.Optional(payload) = ty {
                 let arity = pattern.children.end - pattern.children.begin
                 if arity > 0u32 {
                     let tag = node(parsed, child(parsed, pattern, 0u32)).span
@@ -482,7 +503,7 @@ internal fn bind_copy_tuple_pattern<region r>(read context: Context<region r>, m
                         let _ = try bind_variant_payload(context, mut body, pattern, context.types.store.copy_value_type(payload), true, false, register_bindings)
                     }
                 }
-            } else if let TupleComponent.Pointee(Pointee.Store(tid)) = ty {
+            } else if let ValueType.Store(tid) = ty {
                 if let present(owner) = store_enum_id(context, tid) {
                     let _ = try pattern_variant(context, mut body, element, owner, true, false, register_bindings)
                 } else if let present(opt_tid) = context.types.store.optional_payload(tid) {
@@ -500,7 +521,7 @@ internal fn bind_copy_tuple_pattern<region r>(read context: Context<region r>, m
             }
             continue
         }
-        let value = present(ty.value_type())
+        let value = present(ty)
         let binding = if pattern.kind.is(NodeKind.Name) {
             let spelling = try name(bytes, parsed, pattern)
             if register_bindings {
@@ -917,7 +938,10 @@ internal fn tuple_has_placeholder<region r>(read context: Context<region r>, val
     let kind = context.declarations[id.module_index].products[id.index].members.kind
     if !kind.is(NodeKind.Tuple) { return false }
     for field in context.layouts[id.module_index][id.index].fields.as_slice() {
-        if let FieldType.Optional(mettle_types.CopyPayload.Scalar(Scalar.Usize)) = field.field_type { return true }
+        let FieldType.Store(ftid) = field.field_type
+        if let present(mettle_types.CopyPayload.Scalar(Scalar.Usize)) = context.types.store.optional_payload_of(DataType.Store(ftid)) {
+            return true
+        }
     }
     false
 }
@@ -953,10 +977,11 @@ fn rewrite_tuple_product<region r>(read context: Context<region r>, mut body: Bo
             body.record(id, Fact(present(ValueType.Product(target)), present(Binding.Construct(target)), none))
             for i in 0usize..fields.len() {
                 let elem_id = child(parsed, item, i as u32)
-                match fields[i].field_type {
-                    FieldType.Optional(cp) => { rewrite_optional_branch(context, mut body, elem_id, cp) },
-                    FieldType.Product(sub_p) => { rewrite_tuple_product(context, mut body, elem_id, sub_p) },
-                    _ => {}
+                let FieldType.Store(ftid) = fields[i].field_type
+                if let present(cp) = context.types.store.optional_payload_of(DataType.Store(ftid)) {
+                    rewrite_optional_branch(context, mut body, elem_id, cp)
+                } else if let present(sub_p) = context.types.store.product_of(DataType.Store(ftid)) {
+                    rewrite_tuple_product(context, mut body, elem_id, sub_p)
                 }
             }
         },
@@ -1095,21 +1120,31 @@ internal fn coerce_placeholder_value<region r>(read context: Context<region r>, 
     }
 }
 
-fn field_to_tuple_component(field: FieldType): TupleComponent? {
-    match field {
-        FieldType.Scalar(s) => present(TupleComponent.Pointee(Pointee.Scalar(s))),
-        FieldType.Product(p) => present(TupleComponent.Pointee(Pointee.Product(p))),
-        FieldType.Enumeration(e) => present(TupleComponent.Pointee(Pointee.Enumeration(e))),
-        FieldType.Outcome(o) => present(TupleComponent.Outcome(o)),
-        FieldType.Optional(cp) => present(TupleComponent.Optional(cp)),
-        FieldType.Text(SliceBacking.Static) => present(TupleComponent.StaticText),
-        FieldType.Text(SliceBacking.Anonymous) => present(TupleComponent.BorrowedText),
-        FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) => present(TupleComponent.StaticBytes),
-        FieldType.ByteSlicePointer(PointerAccess.Mut) => present(TupleComponent.MutBytes),
-        FieldType.ByteSlicePointer(PointerAccess.Read) => present(TupleComponent.StaticBytes),
-        FieldType.Store(tid) => present(TupleComponent.Pointee(Pointee.Store(tid))),
-        _ => none
+fn field_to_tuple_value(read store: mettle_types.TypeStore, field: FieldType): ValueType? {
+    let FieldType.Store(tid) = field
+    let dt = DataType.Store(tid)
+    if let present(s) = dt.scalar() { return present(ValueType.Concrete(s)) }
+    if let present(p) = store.product_of(dt) { return present(ValueType.Product(p)) }
+    if let present(e) = store.enumeration_of(dt) { return present(ValueType.Enumeration(e)) }
+    if let present(o) = store.outcome_of(dt) { return present(ValueType.Outcome(o)) }
+    if let present(cp) = store.optional_payload_of(dt) { return present(ValueType.Optional(cp)) }
+    if store.is_text_data(dt) {
+        return match store.text_backing_of(dt) {
+            present(SliceBacking.Static) => present(ValueType.Text(SliceBacking.Static)),
+            present(SliceBacking.Anonymous) => present(ValueType.Text(SliceBacking.Anonymous)),
+            _ => none
+        }
     }
+    if static_bytes_field(store, field) { return present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) }
+    if let present(PointerAccess.Mut) = store.byte_slice_pointer_of(dt) { return present(ValueType.ByteSlicePointer(PointerAccess.Mut)) }
+    if let present(PointerAccess.Read) = store.byte_slice_pointer_of(dt) { return present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) }
+    if !store.is_byte_tail_field(field) && !store.is_mutable_region_bytes_field(field) &&
+        store.field_region_product_of(field).is_none() && store.field_erased_mut_write_of(field).is_none() &&
+        store.field_erased_pointer_of(field).is_none() && store.field_slice_of(field).is_none() &&
+        store.array_of(dt).is_none() && !store.is_callable(tid) {
+        return present(ValueType.Store(tid))
+    }
+    none
 }
 
 internal fn join_tuple_products<region r>(read context: Context<region r>, left: ProductId, right: ProductId): ValueType? {
@@ -1121,44 +1156,55 @@ internal fn join_tuple_products<region r>(read context: Context<region r>, left:
     let lf = read context.layouts[left.module_index][left.index].fields
     let rf = read context.layouts[right.module_index][right.index].fields
     if lf.len() != rf.len() { return none }
+    let store = read context.types.store
     var l_ph = 0usize
     var r_ph = 0usize
     var l_only = false
     var r_only = false
-    var merged = List<TupleComponent>()
+    var merged = List<ValueType>()
     var can_merge = true
     for i in 0usize..lf.len() {
         let a = lf[i].field_type
         let b = rf[i].field_type
-        let a_ph = if let FieldType.Optional(mettle_types.CopyPayload.Scalar(Scalar.Usize)) = a { true } else { false }
-        let b_ph = if let FieldType.Optional(mettle_types.CopyPayload.Scalar(Scalar.Usize)) = b { true } else { false }
+        let FieldType.Store(ax) = a
+        let FieldType.Store(ay) = b
+        let dtx = DataType.Store(ax)
+        let dty = DataType.Store(ay)
+        let a_ph = if let present(mettle_types.CopyPayload.Scalar(Scalar.Usize)) = store.optional_payload_of(dtx) { true } else { false }
+        let b_ph = if let present(mettle_types.CopyPayload.Scalar(Scalar.Usize)) = store.optional_payload_of(dty) { true } else { false }
         if a_ph { l_ph += 1usize }
         if b_ph { r_ph += 1usize }
         if a_ph && !b_ph { r_only = true }
         if b_ph && !a_ph { l_only = true }
-        let ok = match (a, b) {
-            (FieldType.Optional(_), FieldType.Optional(_)) => a_ph || b_ph || match (a, b) {
-                (FieldType.Optional(x), FieldType.Optional(y)) => x.same_value_type(y),
-                _ => false
-            },
-            (FieldType.Scalar(x), FieldType.Scalar(y)) => x.is(y),
-            (FieldType.Product(x), FieldType.Product(y)) => x.is(y),
-            (FieldType.Enumeration(x), FieldType.Enumeration(y)) => x.is(y),
-            (FieldType.Outcome(x), FieldType.Outcome(y)) => x.is(y),
-            (FieldType.Text(x), FieldType.Text(y)) => (if let SliceBacking.Parameter(_) = x { false } else { true }) && (if let SliceBacking.Parameter(_) = y { false } else { true }),
-            (FieldType.Slice(_, _), FieldType.Slice(_, _)) => static_bytes_field(a) && static_bytes_field(b),
-            (FieldType.ByteSlicePointer(ax), FieldType.ByteSlicePointer(ay)) => (ax as u32) == (ay as u32),
-            (FieldType.Store(ax), FieldType.Store(ay)) => store_types_compatible(context.types.store, ax, ay),
-            _ => false
+        let ok = if let present(ox) = store.optional_payload_of(dtx), let present(oy) = store.optional_payload_of(dty) {
+            a_ph || b_ph || ox.same_value_type(oy)
+        } else if let present(sx) = dtx.scalar(), let present(sy) = dty.scalar() {
+            sx.is(sy)
+        } else if let present(px) = store.product_of(dtx), let present(py) = store.product_of(dty) {
+            px.is(py)
+        } else if let present(ex) = store.enumeration_of(dtx), let present(ey) = store.enumeration_of(dty) {
+            ex.is(ey)
+        } else if let present(ocx) = store.outcome_of(dtx), let present(ocy) = store.outcome_of(dty) {
+            ocx.is(ocy)
+        } else if store.is_text_data(dtx) && store.is_text_data(dty) {
+            (if let present(SliceBacking.Parameter(_)) = store.text_backing_of(dtx) { false } else { true }) &&
+                (if let present(SliceBacking.Parameter(_)) = store.text_backing_of(dty) { false } else { true })
+        } else if store.field_slice_of(a).is_present() && store.field_slice_of(b).is_present() {
+            static_bytes_field(store, a) && static_bytes_field(store, b)
+        } else if let present(bax) = store.byte_slice_pointer_of(dtx), let present(bay) = store.byte_slice_pointer_of(dty) {
+            (bax as u32) == (bay as u32)
+        } else {
+            store_types_compatible(store, ax, ay)
         }
         if !ok { return none }
+        let a_static_text = if let present(SliceBacking.Static) = store.text_backing_of(dtx) { true } else { false }
+        let b_anon_text = if let present(SliceBacking.Anonymous) = store.text_backing_of(dty) { true } else { false }
         let chosen = if a_ph { b }
-            else if (if let FieldType.Text(SliceBacking.Static) = a { true } else { false }) && (if let FieldType.Text(SliceBacking.Anonymous) = b { true } else { false }) { b }
+            else if a_static_text && b_anon_text { b }
             else { a }
-        if let present(c) = field_to_tuple_component(chosen) { merged.push(c) } else { can_merge = false }
+        if let present(c) = field_to_tuple_value(store, chosen) { merged.push(c) } else { can_merge = false }
     }
-    if l_only && r_only && can_merge {
-        let key = tuple_key(merged.as_slice())
+    if l_only && r_only && can_merge, let present(key) = tuple_key_from_values(store, merged.as_slice()) {
         if let present(found) = context.tuples.get(key) { return present(ValueType.Product(*found)) }
     }
     present(ValueType.Product(if r_ph < l_ph { right } else { left }))
@@ -1171,22 +1217,27 @@ internal fn join_tuple_or_demand<region r>(read context: Context<region r>, mut 
         let lf = read context.layouts[left.module_index][left.index].fields
         let rf = read context.layouts[right.module_index][right.index].fields
         if lf.len() == rf.len() {
+            let store = read context.types.store
             var l_only = false
             var r_only = false
-            var merged = List<TupleComponent>()
+            var merged = List<ValueType>()
             var ok = true
             for i in 0usize..lf.len() {
                 let a = lf[i].field_type
                 let b = rf[i].field_type
-                let a_ph = if let FieldType.Optional(mettle_types.CopyPayload.Scalar(Scalar.Usize)) = a { true } else { false }
-                let b_ph = if let FieldType.Optional(mettle_types.CopyPayload.Scalar(Scalar.Usize)) = b { true } else { false }
+                let FieldType.Store(ax) = a
+                let FieldType.Store(ay) = b
+                let a_ph = if let present(mettle_types.CopyPayload.Scalar(Scalar.Usize)) = store.optional_payload_of(DataType.Store(ax)) { true } else { false }
+                let b_ph = if let present(mettle_types.CopyPayload.Scalar(Scalar.Usize)) = store.optional_payload_of(DataType.Store(ay)) { true } else { false }
                 if a_ph && !b_ph { r_only = true }
                 if b_ph && !a_ph { l_only = true }
-                if let present(c) = field_to_tuple_component(if a_ph { b } else { a }) { merged.push(c) } else { ok = false }
+                if let present(c) = field_to_tuple_value(store, if a_ph { b } else { a }) { merged.push(c) } else { ok = false }
             }
             if l_only && r_only && ok {
-                let key = tuple_key(merged.as_slice())
-                if context.tuples.get(key).is_none() {
+                let missing = if let present(key) = tuple_key_from_values(store, merged.as_slice()) {
+                    context.tuples.get(key).is_none()
+                } else { true }
+                if missing {
                     let decl = context.declarations[left.module_index].products[left.index].declaration
                     body.product_demand = present(ProductDemand.TupleExpr(left.module_index, decl, take merged, span))
                     throw unsupported(span)
@@ -2178,8 +2229,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
     let owner = try pattern_enum_in_context(context, input, node(parsed, scrutinee).span)
     let read_payload = explicit_read || (!taking && value_is_owned(context, input))
     if read_payload && !explicit_read, let present(fact) = checked_fact(body, ungroup(parsed, scrutinee)),
-        let present(Binding.Local(_) | Binding.Parameter(_) | Binding.Project(_, _) |
-            Binding.ProjectPlace(_, _) | Binding.LoadField(_, _)) = fact.binding,
+        let present(Binding.Local(_) | Binding.Parameter(_) | Binding.Project(_, _) | Binding.ProjectPlace(_, _) | Binding.LoadField(_, _)) = fact.binding,
         let present(place) = try checked_place(context, mut body, scrutinee, true) {
         try body.check_unloaned(place.path.root, place.path.fields.as_slice(), source.span, reachable, LoanMode.Shared)
         if reachable { body.exclusive_loans.acquire(place.path, LoanMode.Shared) }
@@ -2290,6 +2340,6 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
 }
 
 // `[u8] from static` fields: the only slice fields tuple components merge.
-fn static_bytes_field(field: FieldType): bool {
-    if let FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) = field { true } else { false }
+fn static_bytes_field(read store: mettle_types.TypeStore, field: FieldType): bool {
+    if let present((Pointee.Scalar(Scalar.U8), SliceBacking.Static)) = store.field_slice_of(field) { true } else { false }
 }

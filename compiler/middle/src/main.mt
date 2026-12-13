@@ -853,43 +853,38 @@ fn eval_simple_index<region r>(mut builder: Builder<region r>, read source: Sour
 }
 
 fn type_name_bytes(read checked: List<CheckedModule>, read types: mettle_types.TypeStore, identity: TypeIdentity): List<u8> {
-    let pointee = match identity {
-        TypeIdentity.Text => { return b"Text".to_vec() },
-        TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { return b"any".to_vec() },
-        TypeIdentity.Store(id) => {
-            if !checked.is_empty() && types.contains(id) {
-                return types.name(id).as_slice().to_vec()
-            }
-            return b"store".to_vec()
-        },
-        TypeIdentity.Named(value) | TypeIdentity.Slice(value) | TypeIdentity.Optional(value) => value
-    }
-    let spelling: List<u8> = match pointee {
-        Pointee.Scalar(scalar) => scalar.spelling().as_bytes().to_vec(),
-        Pointee.Product(id) => checked[id.module_index].products[id.index].name.as_slice().to_vec(),
-        Pointee.Enumeration(id) => checked[id.module_index].enumerations[id.index].name.as_slice().to_vec(),
-        Pointee.Store(id) => {
-            if !checked.is_empty() && types.contains(id) {
-                types.name(id).as_slice().to_vec()
-            } else { b"store".to_vec() }
-        },
-        Pointee.Optional(CopyPayload.Store(id)) => {
-            if !checked.is_empty() && types.contains(id) {
-                var name = types.name(id).as_slice().to_vec()
-                name.push(b'?')
-                take name
-            } else { b"Optional".to_vec() }
-        },
-        _ => { return b"Optional".to_vec() }
-    }
-    if let TypeIdentity.Slice(_) = identity {
-        var bytes = with_capacity<u8>(spelling.len() + 2usize)
+    let tid = identity.id()
+    if types.is_text_data(DataType.Store(tid)) { return b"Text".to_vec() }
+    if tid.is_unknown() || types.erased_of(DataType.Store(tid)).is_present() { return b"any".to_vec() }
+    if types.is_slice(tid) {
+        let elem = type_name_bytes(checked, types, TypeIdentity.Store(types.slice(tid).element))
+        var bytes = with_capacity<u8>(elem.len() + 2usize)
         bytes.push(b'[')
-        bytes.extend_from_slice(spelling.as_slice())
+        bytes.extend_from_slice(elem.as_slice())
         bytes.push(b']')
         return take bytes
     }
-    take spelling
+    if let present(id) = types.product_of(DataType.Store(tid)) {
+        return checked[id.module_index].products[id.index].name.as_slice().to_vec()
+    }
+    if let present(id) = types.enumeration_of(DataType.Store(tid)) {
+        return checked[id.module_index].enumerations[id.index].name.as_slice().to_vec()
+    }
+    if let present(scalar) = mettle_types.id_scalar(tid) {
+        return scalar.spelling().as_bytes().to_vec()
+    }
+    if let present(cp) = types.optional_payload_of(DataType.Store(tid)) {
+        if let CopyPayload.Store(inner) = cp, !checked.is_empty() && types.contains(inner) {
+            var name = types.name(inner).as_slice().to_vec()
+            name.push(b'?')
+            return take name
+        }
+        return b"Optional".to_vec()
+    }
+    if !checked.is_empty() && types.contains(tid) {
+        return types.name(tid).as_slice().to_vec()
+    }
+    b"store".to_vec()
 }
 
 fn schedule_array_index<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read checked: List<CheckedModule>, read expressions: BodyFacts,
@@ -1387,7 +1382,8 @@ fn unwrap_byte_list_chain(read checked: List<CheckedModule>, read types: mettle_
             let Pointee.Scalar(Scalar.U8) = fpt.pointee {
             return present(take chain)
         }
-        if cf.len() == 1usize, let FieldType.Product(inner) = cf[0usize].field_type {
+        if cf.len() == 1usize, let FieldType.Store(ft0) = cf[0usize].field_type,
+            let present(inner) = types.product_of(DataType.Store(ft0)) {
             cur = inner
             depth += 1usize
         } else { break }
@@ -2225,15 +2221,13 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                 var found_bt = false
                 var depth = 0usize
                 while depth < 8usize {
-                    match cur_ft {
-                        FieldType.ByteTail => { found_bt = true; break },
-                        FieldType.Product(inner) => {
-                            let ip = read checked[inner.module_index].products[inner.index]
-                            if ip.fields.len() == 1usize { cur_ft = ip.fields[0usize].field_type; depth += 1usize }
-                            else { break }
-                        },
-                        _ => { break }
-                    }
+                    if store.is_byte_tail_field(cur_ft) { found_bt = true; break }
+                    let FieldType.Store(cft) = cur_ft
+                    if let present(inner) = store.product_of(DataType.Store(cft)) {
+                        let ip = read checked[inner.module_index].products[inner.index]
+                        if ip.fields.len() == 1usize { cur_ft = ip.fields[0usize].field_type; depth += 1usize }
+                        else { break }
+                    } else { break }
                 }
                 found_bt
             } else { false }
@@ -2243,11 +2237,11 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
             }
             if product.layout.is_none() {
                 if product.fields.len() != 1usize { throw LoweringError.Inconsistent(span) }
-                let FieldType.ByteTail = product.fields[0usize].field_type else { throw LoweringError.Inconsistent(span) }
+                if !store.is_byte_tail_field(product.fields[0usize].field_type) { throw LoweringError.Inconsistent(span) }
                 products.push(present(Product(List<DataType>(), span, true, none, true, none)))
                 continue
             }
-            if product.fields.len() == 1usize, let FieldType.MutableRegionBytes = product.fields[0usize].field_type {
+            if product.fields.len() == 1usize && store.is_mutable_region_bytes_field(product.fields[0usize].field_type) {
                 let mut_bytes_ty = store.mutable_bytes(SliceBacking.Anonymous)
                 products.push(present(Product(alloc.vec.from_array([mut_bytes_ty]),
                     span, false, present(0usize), false, none)))

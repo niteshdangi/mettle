@@ -13,11 +13,11 @@ import super.statement_checks.{ check_binding, check_block, statement_expression
 import super.patterns.{ bind_copy_tuple_pattern, bind_store_tuple_pattern, bind_variant_payload, check_array_pattern, check_match, check_scalar_pattern, check_store_sum_pattern, check_subpattern, coerce_placeholder_value, is_array_or_slice_value, is_store_array_or_slice, join_tuple_or_demand,
     join_tuple_products, join_view_types, pattern_enum, pattern_enum_in_context, pattern_variant, rewrite_branch_result, tuple_has_placeholder };
 import super.loans.{ LoanIndex, LoanMode };
-import super.store_support.{ require_value_type, store_enum_id, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_types_compatible, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar };
+import super.store_support.{ copy_payload_to_store_id, generic_arg_erased, generic_arg_is_slice, generic_arg_is_text, generic_arg_optional_payload, generic_arg_pointee, generic_arg_product, generic_arg_scalar, generic_arg_slice_element, identity_to_value_type, require_value_type, scalar_to_store, store_enum_id, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_types_compatible, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar, value_type_to_store_id };
 import super.super.declaration.constants;
 import super.super.{ ArrayOperand, Binding, Body, BodyFacts, CheckError, CheckPhase, CheckedDefinition, Context, ErasedArgument, Expression, Fact,
     IntegerType, IntegerTypes, Literal, Local, LoopScope, MutArgument, NominalType, ProductDemand, Shadow, SourceFile, Specialization,
-    TupleComponent, ValueType, child, integer, name, node, owned_product_value, ref_cell_payload, require_type, unsupported,
+    ValueType, child, integer, name, node, owned_product_value, ref_cell_payload, require_type, unsupported,
     value_field_type };
 import super.super.declaration.declaration_syntax.enumeration;
 import super.super.FunctionId;
@@ -139,7 +139,7 @@ internal fn tagged_expression<region r>(read context: Context<region r>, mut bod
     let ty = ValueType.from_data(context.types.store, payload)
     let operand = child(parsed, item, 0u32)
     let actual = if item.kind.is(NodeKind.Present), let present(product) = context.types.store.product_of(payload),
-        ref_cell_payload(context.declarations, context.layouts, product).is_present() {
+        ref_cell_payload(context.types.store, context.declarations, context.layouts, product).is_present() {
         try consuming_operand(context, mut body, operand, reachable, present(ty))
     } else { try expression(context, mut body, operand, reachable, false, false, present(ty)) }
     if !coerce_placeholder_value(context, mut body, operand, actual, ty) {
@@ -196,26 +196,26 @@ fn tuple_expression<region r>(read context: Context<region r>, mut body: Body, i
         present(*existing)
     } else { none }
     let present(product) = resolved_product else {
-        var components = List<TupleComponent>()
+        var components = List<ValueType>()
         var completes = true
         for index in item.children.begin..item.children.end {
             let operand = parsed.children[index as usize]
             if node(parsed, operand).kind.is(NodeKind.None) {
-                components.push(TupleComponent.Optional(mettle_types.CopyPayload.Scalar(Scalar.Usize)))
+                components.push(ValueType.Optional(mettle_types.CopyPayload.Scalar(Scalar.Usize)))
                 continue
             }
             let actual = try expression(context, mut body, operand, reachable && completes)
             let present(val) = actual else { completes = false; continue }
             let comp = match val {
-                ValueType.Concrete(s) => present(TupleComponent.Pointee(Pointee.Scalar(s))),
-                ValueType.Integer(_) => present(TupleComponent.Pointee(Pointee.Scalar(body.integers.known(val).or(Scalar.I32)))),
-                ValueType.Product(p) | ValueType.ReadProduct(p) => present(TupleComponent.Pointee(Pointee.Product(p))),
-                ValueType.Enumeration(e) => present(TupleComponent.Pointee(Pointee.Enumeration(e))),
-                ValueType.Optional(cp) => present(TupleComponent.Optional(cp)),
-                ValueType.Outcome(oc) => present(TupleComponent.Outcome(oc)),
-                ValueType.Text(SliceBacking.Static) => present(TupleComponent.StaticText),
-                ValueType.Text(SliceBacking.Anonymous) | ValueType.Text(SliceBacking.Parameter(_)) => present(TupleComponent.BorrowedText),
-                ValueType.Store(tid) => present(TupleComponent.Pointee(Pointee.Store(tid))),
+                ValueType.Concrete(s) => present(ValueType.Concrete(s)),
+                ValueType.Integer(_) => present(ValueType.Concrete(body.integers.known(val).or(Scalar.I32))),
+                ValueType.Product(p) | ValueType.ReadProduct(p) => present(ValueType.Product(p)),
+                ValueType.Enumeration(e) => present(ValueType.Enumeration(e)),
+                ValueType.Optional(cp) => present(ValueType.Optional(cp)),
+                ValueType.Outcome(oc) => present(ValueType.Outcome(oc)),
+                ValueType.Text(SliceBacking.Static) => present(ValueType.Text(SliceBacking.Static)),
+                ValueType.Text(SliceBacking.Anonymous) | ValueType.Text(SliceBacking.Parameter(_)) => present(ValueType.Text(SliceBacking.Anonymous)),
+                ValueType.Store(tid) => present(ValueType.Store(tid)),
                 _ => none
             }
             let present(c) = comp else { throw unsupported(node(parsed, operand).span) }
@@ -230,7 +230,7 @@ fn tuple_expression<region r>(read context: Context<region r>, mut body: Body, i
         throw CheckError(CheckPhase.Type, item.span, "expected a tuple type")
     }
     let state = read context.layouts[product.module_index][product.index]
-    if !state.value_eligible && state.layout.is_none() && !owned_product_value(context.declarations, context.layouts, product) {
+    if !state.value_eligible && state.layout.is_none() && !owned_product_value(context.types.store, context.declarations, context.layouts, product) {
         throw unsupported(item.span)
     }
     if (item.children.end - item.children.begin) as usize != state.fields.len() {
@@ -240,7 +240,7 @@ fn tuple_expression<region r>(read context: Context<region r>, mut body: Body, i
     for index in 0usize..state.fields.len() {
         let operand = child(parsed, item, index as u32)
         let span = node(parsed, operand).span
-        let expected = try value_field_type(state.fields[index].field_type, span)
+        let expected = try value_field_type(context.types.store, state.fields[index].field_type, span)
         let actual = if value_is_owned(context, present(expected)) {
             try consuming_operand(context, mut body, operand, reachable && completes, present(expected))
         } else {
@@ -441,16 +441,11 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                         let header = read context.declarations[product.module_index].products[product.index]
                         if let present(app) = header.application.as_view(), !app.arguments.is_empty() {
                             let is_set = context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"Set"
-                            match app.arguments[0usize] {
-                                TypeIdentity.Named(Pointee.Scalar(s)) => present(ValueType.Concrete(s)),
-                                TypeIdentity.Named(Pointee.Product(p)) =>
-                                    present(if is_set && !context.declarations[p.module_index].products[p.index].copyable { ValueType.ReadProduct(p) } else { ValueType.Product(p) }),
-                                TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
-                                TypeIdentity.Named(other) => present(ValueType.from_data(context.types.store, context.types.store.pointee_value_type(other))),
-                                TypeIdentity.Optional(p) => present(ValueType.Optional(try copy_payload_from_pointee(p, source.span))),
-                                TypeIdentity.Text => present(ValueType.Text(SliceBacking.Static)),
-                                TypeIdentity.Store(id) => present(ValueType.Store(id)),
-                                TypeIdentity.Slice(_) | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => present(ValueType.Concrete(Scalar.U8))
+                            let arg0 = app.arguments[0usize]
+                            if context.types.store.identity_is_erased(arg0) || context.types.store.identity_slice_element(arg0).is_present() {
+                                present(ValueType.Concrete(Scalar.U8))
+                            } else {
+                                identity_to_value_type(context, arg0, is_set)
                             }
                         } else { throw CheckError(CheckPhase.Type, item.span, "for requires a concrete range or array") }
                     } else { throw CheckError(CheckPhase.Type, item.span, "for requires a concrete range or array") }
@@ -481,7 +476,8 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                     let header = read context.declarations[product.module_index].products[product.index]
                     let map_bucket = {
                         let pfields = read context.layouts[product.module_index][product.index].fields
-                        if !pfields.is_empty(), let FieldType.Product(tbl) = pfields[0usize].field_type {
+                        if !pfields.is_empty(), let FieldType.Store(pft0) = pfields[0usize].field_type,
+                            let present(tbl) = context.types.store.product_of(DataType.Store(pft0)) {
                             let tfields = read context.layouts[tbl.module_index][tbl.index].fields
                             if tfields.len() >= 2usize,
                                 let present(ptr0) = context.types.store.field_pointer_of(tfields[0usize].field_type),
@@ -499,16 +495,11 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                         present(ValueType.ReadProduct(bucket))
                     } else if let present(app) = header.application.as_view(), !app.arguments.is_empty() {
                         let is_set = context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"Set"
-                        match app.arguments[0usize] {
-                            TypeIdentity.Named(Pointee.Scalar(s)) => present(ValueType.Concrete(s)),
-                            TypeIdentity.Named(Pointee.Product(p)) =>
-                                present(if is_set && !context.declarations[p.module_index].products[p.index].copyable { ValueType.ReadProduct(p) } else { ValueType.Product(p) }),
-                            TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
-                            TypeIdentity.Named(other) => present(ValueType.from_data(context.types.store, context.types.store.pointee_value_type(other))),
-                            TypeIdentity.Optional(p) => present(ValueType.Optional(try copy_payload_from_pointee(p, source.span))),
-                            TypeIdentity.Text => present(ValueType.Text(SliceBacking.Static)),
-                            TypeIdentity.Store(id) => present(ValueType.Store(id)),
-                            TypeIdentity.Slice(_) | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => present(ValueType.Concrete(Scalar.U8))
+                        let arg0 = app.arguments[0usize]
+                        if context.types.store.identity_is_erased(arg0) || context.types.store.identity_slice_element(arg0).is_present() {
+                            present(ValueType.Concrete(Scalar.U8))
+                        } else {
+                            identity_to_value_type(context, arg0, is_set)
                         }
                     } else if header.name.as_slice() == b"Chars" {
                         present(ValueType.Concrete(Scalar.Char))
@@ -1032,7 +1023,7 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
                 hdr.name.as_slice() == b"List<u8>" || (
                     if let present(app) = hdr.application.as_view(), !app.arguments.is_empty(),
                         context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"List",
-                        let TypeIdentity.Named(Pointee.Scalar(Scalar.U8)) = app.arguments[0usize] { true } else { false }
+                        app.arguments[0usize].id().same(mettle_types.store.records.TypeId.u8()) { true } else { false }
                 )
             } else { false })
         let r_bytes = right.is_bytes() ||
@@ -1043,7 +1034,7 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
                 hdr.name.as_slice() == b"List<u8>" || (
                     if let present(app) = hdr.application.as_view(), !app.arguments.is_empty(),
                         context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"List",
-                        let TypeIdentity.Named(Pointee.Scalar(Scalar.U8)) = app.arguments[0usize] { true } else { false }
+                        app.arguments[0usize].id().same(mettle_types.store.records.TypeId.u8()) { true } else { false }
                 )
             } else { false })
         let l_text = left.is_text() || (if let ValueType.Store(tid) = left { store_is_text(context, tid) } else { false })

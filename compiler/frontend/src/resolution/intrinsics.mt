@@ -8,7 +8,7 @@ import super.super.{ Binding, Body, CheckError, CheckPhase, CheckedDefinition, C
     byte_input_source, child, has_byte_tail, name, node, require_type, scalar_type, unsupported };
 import super.super.types.type_resolution.copy_payload_from_pointee;
 import super.super.types.nominal_types.{ annotation_nominal, atomic_scalar, product_pointee };
-import super.super.types.layout_queries.field_layout;
+import super.super.types.layout_queries.{ field_layout, optional_payload_layout, outcome_layout };
 import super.super.declaration.declaration_syntax.generic_parameter;
 import super.super.generics.generic_bodies.{ generic_type_argument, require_call_safety };
 import super.name_lookup.{ declared_module, function_target, imported_module, module_target, shadows_library };
@@ -250,9 +250,11 @@ internal fn caller_location<region r>(read context: Context<region r>, callee: S
     let Pointee.Product(id) = target else { throw invalid }
     let state = read context.layouts[id.module_index][id.index]
     if !state.value_eligible || state.fields.len() != 3usize { throw invalid }
-    let FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) = state.fields[0usize].field_type else { throw invalid }
-    let FieldType.Scalar(Scalar.U64) = state.fields[1usize].field_type else { throw invalid }
-    let FieldType.Scalar(Scalar.U64) = state.fields[2usize].field_type else { throw invalid }
+    let present((Pointee.Scalar(Scalar.U8), SliceBacking.Static)) = context.types.store.field_slice_of(state.fields[0usize].field_type) else { throw invalid }
+    let FieldType.Store(ft1) = state.fields[1usize].field_type
+    if !DataType.Store(ft1).is_scalar(Scalar.U64) { throw invalid }
+    let FieldType.Store(ft2) = state.fields[2usize].field_type
+    if !DataType.Store(ft2).is_scalar(Scalar.U64) { throw invalid }
     id
 }
 
@@ -338,12 +340,17 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
             let success(sp) = take capture name(context.source.bytes.as_slice(), parsed, node(parsed, child(parsed, inner, 0u32))),
             let present(ident) = subs.get(sp) {
             let ident_val = *ident
-            match ident_val {
-                TypeIdentity.Named(pt) => present(pt),
-                TypeIdentity.Optional(pt) => present(Pointee.from_optional(try copy_payload_from_pointee(pt, inner.span))),
-                TypeIdentity.Store(tid) => present(Pointee.Store(tid)),
-                TypeIdentity.Slice(pt) => present(pt),
-                _ => present(Pointee.Scalar(Scalar.U8))
+            let store = read context.types.store
+            if let present(cp) = store.identity_optional_payload(ident_val) {
+                present(Pointee.from_optional(cp))
+            } else if let present(pt) = store.identity_slice_element(ident_val) {
+                present(pt)
+            } else if let present(pt) = store.identity_pointee(ident_val) {
+                present(pt)
+            } else if ident_val.is_unknown() || store.identity_is_erased(ident_val) || store.identity_is_text(ident_val) {
+                present(Pointee.Scalar(Scalar.U8))
+            } else {
+                present(Pointee.Store(ident_val.id()))
             }
         } else if inner.kind.is(NodeKind.TypeApply) || !context.type_arguments.is_empty() && inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32 && {
             let scope = read context.declarations[context.owner.module_index]
@@ -352,13 +359,21 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
                 let success(present(_)) = capture generic_parameter(context.source.bytes.as_slice(), parsed, inner, gs.names) { true } else { false }
         } {
             let resolved_arg = try generic_call_argument(context, inner)
-            match resolved_arg {
-                GenericArgument.Named(pt) => present(pt),
-                GenericArgument.Optional(pt) => present(Pointee.from_optional(try copy_payload_from_pointee(pt, inner.span))),
-                GenericArgument.Store(tid) => present(Pointee.Store(tid)),
-                GenericArgument.Slice(pt) => present(pt),
-                _ => present(Pointee.Scalar(Scalar.U8))
-            }
+            let store = read context.types.store
+            if let GenericArgument.Store(tid) = resolved_arg {
+                let ident = TypeIdentity.Store(tid)
+                if let present(cp) = store.identity_optional_payload(ident) {
+                    present(Pointee.from_optional(cp))
+                } else if let present(pt) = store.identity_slice_element(ident) {
+                    present(pt)
+                } else if let present(pt) = store.identity_pointee(ident) {
+                    present(pt)
+                } else if ident.is_unknown() || store.identity_is_erased(ident) || store.identity_is_text(ident) {
+                    present(Pointee.Scalar(Scalar.U8))
+                } else {
+                    present(Pointee.Store(tid))
+                }
+            } else { present(Pointee.Scalar(Scalar.U8)) }
         } else if let success(scalar) = capture scalar_type(context.source.bytes.as_slice(), inner), scalar.has_scalar_storage() {
             present(Pointee.Scalar(scalar))
         } else if let success(pt) = capture product_pointee(context.sources, context.declarations, context.mounts,
@@ -998,21 +1013,21 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             let ann = try generic_type_argument(parsed, child(parsed, types, 0u32))
             let ga = try generic_call_argument(context, ann)
             let acc = if is_wpm { PointerAccess.Mut } else { PointerAccess.Read }
-            let pt = match ga {
-                GenericArgument.Named(p) => p,
-                GenericArgument.Optional(p) => Pointee.from_optional(try copy_payload_from_pointee(p, ann.span)),
-                GenericArgument.Store(tid) => {
-                    let candidate = Pointee.Store(tid)
+            let GenericArgument.Store(tid) = ga else { throw unsupported(ann.span) }
+            let pt = if let present(cp) = context.types.store.optional_payload_of(DataType.Store(tid)) {
+                Pointee.from_optional(cp)
+            } else if let present(p) = context.types.store.identity_pointee(TypeIdentity.Store(tid)) {
+                if let Pointee.Store(inner_tid) = p {
+                    let candidate = Pointee.Store(inner_tid)
                     if context.types.store.find_thin_pointer(mettle_types.ThinPointer(acc, candidate)).is_present() {
                         candidate
-                    } else if context.types.store.is_pointer(tid) {
+                    } else if context.types.store.is_pointer(inner_tid) {
                         Pointee.Scalar(Scalar.Usize)
                     } else {
                         throw unsupported(ann.span)
                     }
-                },
-                _ => throw unsupported(ann.span)
-            }
+                } else { p }
+            } else { throw unsupported(ann.span) }
             let res = if av.is_present() {
                 present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(acc, pt))))
             } else { none }
@@ -1150,11 +1165,11 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                             else { throw unsupported(node(parsed, operand).span) }
                         },
                         ValueType.Optional(cp) => {
-                            let lay = try field_layout(context.layouts, context.declarations, context.types.store, FieldType.Optional(cp), node(parsed, operand).span)
+                            let lay = try optional_payload_layout(context.layouts, context.declarations, context.types.store, cp, node(parsed, operand).span)
                             lay.size
                         },
                         ValueType.Outcome(oc) => {
-                            let lay = try field_layout(context.layouts, context.declarations, context.types.store, FieldType.Outcome(oc), node(parsed, operand).span)
+                            let lay = try outcome_layout(context.layouts, context.declarations, context.types.store, oc, node(parsed, operand).span)
                             lay.size
                         },
                         ValueType.Store(tid) => {
@@ -1183,7 +1198,8 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 throw unsupported(pointer.span)
             }
             let access = first_ptr.access
-            let FieldType.Scalar(Scalar.Usize) = parts.fields[1usize].field_type else { throw unsupported(pointer.span) }
+            let FieldType.Store(pft1) = parts.fields[1usize].field_type
+            if !DataType.Store(pft1).is_scalar(Scalar.Usize) { throw unsupported(pointer.span) }
             let value = try expression(context, mut body, operand, reachable)
             // Chained tests: the reference compiler cannot lower these nested patterns inside a tuple match.
             let valid = !value.is_present() || match access {
@@ -1232,7 +1248,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
         }
         let Pointee.Product(product) = try product_pointee(context.sources, context.declarations, context.mounts,
             context.libraries, context.owner.module_index, none, inner) else { throw unsupported(inner.span) }
-        if !has_byte_tail(context.layouts[product.module_index][product.index]) {
+        if !has_byte_tail(context.types.store, context.layouts[product.module_index][product.index]) {
             let value = try expression(context, mut body, operand, reachable)
             let result = if value.is_present() {
                 present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(acc, Pointee.Product(product)))))

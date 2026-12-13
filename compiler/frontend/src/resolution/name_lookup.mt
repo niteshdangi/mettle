@@ -12,6 +12,7 @@ import super.super.declaration.declaration_syntax.enumeration;
 import super.super.generics.generic_bodies.dependent_product_parts;
 import super.intrinsics.intrinsic_root;
 import super.super.checking.places.field_value_base;
+import super.super.checking.store_support.generic_arg_find_identity;
 
 internal fn inside_module(read sources: List<SourceModule>, from: usize, boundary: usize): bool {
     var scope = from
@@ -218,7 +219,8 @@ internal fn constructor_target<region r>(read context: Context<region r>, scope:
     let owner = read context.declarations[scope]
     if scope == context.owner.module_index && spelling.as_slice() == b"Self",
         let present(substitutions) = owner.member_substitutions.get(context.owner.index),
-        let present(found) = substitutions.get(spelling), let TypeIdentity.Named(Pointee.Product(product)) = *found {
+        let present(found) = substitutions.get(spelling),
+        let present(product) = context.types.store.product_of(DataType.Store(found.id())) {
         return present(product)
     }
     if owner.names.contains_key(spelling) || owner.constant_names.contains_key(spelling) { return none }
@@ -234,20 +236,8 @@ internal fn constructor_target<region r>(read context: Context<region r>, scope:
     }
 }
 
-fn same_pointee(a: Pointee, b: Pointee): bool {
-    a.identity_key() == b.identity_key()
-}
-
 internal fn same_type_identity(a: TypeIdentity, b: TypeIdentity): bool {
-    match (a, b) {
-        (TypeIdentity.Named(x), TypeIdentity.Named(y)) => same_pointee(x, y),
-        (TypeIdentity.Optional(x), TypeIdentity.Optional(y)) => same_pointee(x, y),
-        (TypeIdentity.Slice(x), TypeIdentity.Slice(y)) => same_pointee(x, y),
-        (TypeIdentity.Text, TypeIdentity.Text) | (TypeIdentity.Erased, TypeIdentity.Erased) => true,
-        (TypeIdentity.ErasedView(x), TypeIdentity.ErasedView(y)) => x == y,
-        (TypeIdentity.Store(x), TypeIdentity.Store(y)) => x.same(y),
-        _ => false
-    }
+    a.same(b)
 }
 
 internal fn generated_constructor<region r>(read context: Context<region r>, nominal: ProductId?, span: Span,
@@ -279,15 +269,7 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
                 else if let present(gsig) = gen_opt {
                     for ni in 0usize..gsig.names.len() {
                         if gsig.names[ni].as_slice() == pname && ni < context.type_arguments.len() {
-                            matched = present(match context.type_arguments[ni] {
-                                GenericArgument.Named(pt) => TypeIdentity.Named(pt),
-                                GenericArgument.Optional(pt) => TypeIdentity.Optional(pt),
-                                GenericArgument.Slice(pt) => TypeIdentity.Slice(pt),
-                                GenericArgument.Erased(shape) => TypeIdentity.ErasedView(shape),
-                                GenericArgument.Store(id) => TypeIdentity.Store(id),
-                                GenericArgument.Text => TypeIdentity.Text,
-                                _ => TypeIdentity.Named(Pointee.Scalar(Scalar.U8))
-                            })
+                            matched = generic_arg_find_identity(context, context.type_arguments[ni])
                             break
                         }
                     }
@@ -301,7 +283,7 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
                 } else if owner.interface_defaults.contains_key(context.owner.index) {
                     let fn_params = read owner.functions[context.owner.index].parameters
                     if !fn_params.is_empty() {
-                        self_ti = if let present((p, _)) = context.types.store.product_place(fn_params[0usize]) { present(TypeIdentity.Named(Pointee.Product(p))) } else if let present(p) = context.types.store.product_of(fn_params[0usize]) { present(TypeIdentity.Named(Pointee.Product(p))) } else if let present(p) = context.types.store.read_byte_product_of(fn_params[0usize]) { present(TypeIdentity.Named(Pointee.Product(p))) } else { none }
+                        self_ti = if let present((p, _)) = context.types.store.product_place(fn_params[0usize]) { context.types.store.find_identity_named(Pointee.Product(p)) } else if let present(p) = context.types.store.product_of(fn_params[0usize]) { context.types.store.find_identity_named(Pointee.Product(p)) } else if let present(p) = context.types.store.read_byte_product_of(fn_params[0usize]) { context.types.store.find_identity_named(Pointee.Product(p)) } else { none }
                     }
                 }
                 if let present(st) = self_ti {
@@ -341,12 +323,12 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
                 id = result
             }
         }
-        if has_byte_tail(context.layouts[id.module_index][id.index]) {
+        if has_byte_tail(context.types.store, context.layouts[id.module_index][id.index]) {
             throw CheckError(CheckPhase.Type, span, "cannot construct an unsized product by value")
         }
         let state = read context.layouts[id.module_index][id.index]
         if !state.value_eligible && state.region_field.is_none() && state.layout.is_none() &&
-            !owned_product_value(context.declarations, context.layouts, id) { throw unsupported(span) }
+            !owned_product_value(context.types.store, context.declarations, context.layouts, id) { throw unsupported(span) }
         present(id)
     } else { none }
 }
@@ -375,15 +357,17 @@ internal fn static_method_path<region r>(read context: Context<region r>, mut bo
     var product = try constructor_target(context, scope, spelling, owner.span)
     if scope == context.owner.module_index {
         let declarations = read context.declarations[scope]
-        if let present(substitutions) = declarations.member_substitutions.get(context.owner.index),
-            let present(found) = substitutions.get(spelling), let TypeIdentity.Named(Pointee.Product(actual)) = *found {
+        if let present(subs) = context.declarations[scope].member_substitutions.get(context.owner.index),
+            let present(found) = subs.get(spelling),
+            let present(actual) = context.types.store.product_of(DataType.Store(found.id())) {
             product = present(actual)
         } else if !context.type_arguments.is_empty() {
             let header = read declarations.function_headers[declarations.parameter_owners[context.owner.index]]
             if let present(generic) = header.generics.as_view() {
                 for slot in 0usize..generic.names.len() {
                     if generic.names[slot] == spelling,
-                        let GenericArgument.Named(Pointee.Product(actual)) = context.type_arguments[slot] {
+                        let GenericArgument.Store(tid) = context.type_arguments[slot],
+                        let present(actual) = context.types.store.product_of(DataType.Store(tid)) {
                         product = present(actual)
                     }
                 }
@@ -404,7 +388,7 @@ internal fn static_method_path<region r>(read context: Context<region r>, mut bo
             return present(method)
         }
         let method_name = try name(bytes, parsed, member)
-        if super.super.generics.materialization.has_generic_extension_member(context.sources, context.declarations,
+        if super.super.generics.materialization.has_generic_extension_member(context.types.store, context.sources, context.declarations,
             context.package_mounts, context.libraries, actual, method_name, false) {
             body.product_demand = present(ProductDemand.GenericMethod(actual, take method_name, callee.span))
             throw unsupported(callee.span)

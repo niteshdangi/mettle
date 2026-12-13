@@ -1,7 +1,7 @@
 import alloc.hash_map.Set
 import alloc.vec.List
 import mettle_foundation.Span
-import mettle_types.{ AssemblyOperand, AssemblyOptions, AssemblyPiece, AssemblyRegister, CallableSignature, CopyPayload, DataType, EffectPayload, EnumId, EnumRepresentation, InlineHint, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeIdentity }
+import mettle_types.{ AssemblyOperand, AssemblyOptions, AssemblyPiece, AssemblyRegister, CallableSignature, CopyPayload, DataType, EffectPayload, EnumId, EnumRepresentation, InlineHint, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeId, TypeIdentity }
 import super.{ Arithmetic, ArrayArgument, Assembly, Block, Edge, Enumeration, ExtOp, Function, FunctionId, Instruction, InvalidIr, InvokeTarget, Module, Operation, OwnedRoot, Product, Program, Shift, StaticArray, StaticId, StaticStorage, Terminator, VariantFields, Violation, product, verify }
 
 @test
@@ -946,7 +946,7 @@ fn reject_invalid_integer_representation(): Unit {
         Operation.Integer(Scalar.U8, 256),
         Operation.Integer(Scalar.Char, 0xd800),
         Operation.Integer(Scalar.Char, 0x110000),
-        Operation.TypeIdentity(TypeIdentity.Named(Pointee.Product(ProductId(0usize, 0usize)))),
+        Operation.TypeIdentity(TypeIdentity.Store(TypeId(999u32))),
         Operation.Arithmetic(Arithmetic.Add, Scalar.U32, 0, 0),
         Operation.TrailingZeros(Scalar.I8, 0),
         Operation.WrappingSub(Scalar.I8, 0, 0),

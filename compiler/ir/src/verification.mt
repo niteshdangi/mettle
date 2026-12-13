@@ -1042,13 +1042,21 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 DataType.from_scalar(scalar)
             },
             Operation.TypeIdentity(identity) => {
-                let valid = match identity {
-                    TypeIdentity.Named(Pointee.Product(id)) => nominal_product(program, id).is_present(),
-                    TypeIdentity.Slice(Pointee.Product(id)) => nominal_product(program, id).is_present() && !has_byte_tail(program, id),
-                    TypeIdentity.Named(Pointee.Enumeration(id)) | TypeIdentity.Slice(Pointee.Enumeration(id)) =>
-                        enumeration(program, id).is_present(),
-                    _ => true
-                }
+                let tid = identity.id()
+                let valid = if !tid.is_unknown() && !program.types.contains(tid) {
+                    false
+                } else if let present(id) = program.types.product_of(DataType.Store(tid)) {
+                    nominal_product(program, id).is_present()
+                } else if let present(id) = program.types.enumeration_of(DataType.Store(tid)) {
+                    enumeration(program, id).is_present()
+                } else if program.types.is_slice(tid) {
+                    let elem = DataType.Store(program.types.slice(tid).element)
+                    if let present(id) = program.types.product_of(elem) {
+                        nominal_product(program, id).is_present() && !has_byte_tail(program, id)
+                    } else if let present(id) = program.types.enumeration_of(elem) {
+                        enumeration(program, id).is_present()
+                    } else { true }
+                } else { true }
                 if !valid { throw InvalidIr(Violation.Operand, span) }
                 DataType.from_scalar(Scalar.U64)
             },

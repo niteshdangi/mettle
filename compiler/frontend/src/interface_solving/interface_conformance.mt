@@ -39,7 +39,7 @@ fn unwind_marker(read sources: List<SourceModule>, read declarations: List<Decla
     none
 }
 
-internal fn require_interface_proof(read sources: List<SourceModule>, read declarations: List<Declarations>,
+internal fn require_interface_proof(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read libraries: Map<List<u8>, usize>, contract: interfaces.InterfaceId,
     target: interfaces.Target, read equalities: Map<usize, Pointee>, span: Span,
     take positional: List<Pointee> = List<Pointee>()): Unit throws CheckError {
@@ -70,11 +70,12 @@ internal fn require_interface_proof(read sources: List<SourceModule>, read decla
             throw unsupported(span)
         }
         for field in state.fields.as_slice() {
-            match field.field_type {
-                FieldType.Scalar(_) => {},
-                FieldType.Product(child) => pending.push(child),
-                _ => { throw unsupported(span) }
-            }
+            let FieldType.Store(ftid) = field.field_type
+            let dt = DataType.Store(ftid)
+            if dt.scalar().is_present() {
+            } else if let present(child) = store.product_of(dt) {
+                pending.push(child)
+            } else { throw unsupported(span) }
         }
     }
 }
@@ -157,7 +158,7 @@ fn require_implementation_owner(read sources: List<SourceModule>, read libraries
     }
 }
 
-internal fn register_nominal_implementations(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+internal fn register_nominal_implementations(read store: mettle_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>): Unit throws CheckError {
     for owner in 0usize..sources.len() {
@@ -226,9 +227,9 @@ internal fn register_nominal_implementations(read sources: List<SourceModule>, m
                 Pointee.Scalar(scalar) => (interfaces.Target.Scalar(scalar), none, false, false),
                 Pointee.Product(product) => {
                     let state = read layouts[product.module_index][product.index]
-                    let tail = has_byte_tail(state)
+                    let tail = has_byte_tail(store, state)
                     if !state.value_eligible && !tail && state.layout.is_none() &&
-                        !owned_product_value(declarations, layouts, product) { throw unsupported(annotation.span) }
+                        !owned_product_value(store, declarations, layouts, product) { throw unsupported(annotation.span) }
                     (interfaces.Target.Product(product), present(product), tail,
                         sources[product.module_index].package_index == package_index)
                 },
@@ -332,7 +333,7 @@ internal fn register_nominal_implementations(read sources: List<SourceModule>, m
                         let header = read declarations[id.module_index].products[id.index]
                         let state = read layouts[id.module_index][id.index]
                         if !header.regions.is_empty() || state.region_field.is_present() ||
-                            (!state.value_eligible && !owned_product_value(declarations, layouts, id)) {
+                            (!state.value_eligible && !owned_product_value(store, declarations, layouts, id)) {
                             throw unsupported(annotation.span)
                         }
                     } else if let Pointee.Enumeration(id) = ty {
@@ -347,7 +348,7 @@ internal fn register_nominal_implementations(read sources: List<SourceModule>, m
     }
 }
 
-internal fn check_associated_bounds(read sources: List<SourceModule>, read declarations: List<Declarations>,
+internal fn check_associated_bounds(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>): Unit throws CheckError {
     var pending = Map<(usize, usize), List<AssociatedRequirement>>()
@@ -436,7 +437,7 @@ internal fn check_associated_bounds(read sources: List<SourceModule>, read decla
                     }
                     let _ = equalities.insert(equality.key, ty)
                 }
-                try require_interface_proof(sources, declarations, layouts, libraries, bound, target, equalities, implementation.span)
+                try require_interface_proof(store, sources, declarations, layouts, libraries, bound, target, equalities, implementation.span)
             }
         }
     }
@@ -627,7 +628,7 @@ internal fn implement_typed_interface(read store: mettle_types.TypeStore, read s
                 },
                 interfaces.Target.Product(product) => {
                     let state = read layouts[product.module_index][product.index]
-                    if !state.value_eligible && !owned_product_value(declarations, layouts, product) { throw unsupported(member.span) }
+                    if !state.value_eligible && !owned_product_value(store, declarations, layouts, product) { throw unsupported(member.span) }
                     store.place(Pointee.Product(product), PointerAccess.Read)
                 },
                 interfaces.Target.Enumeration(id) => store.enumeration_data(id)
@@ -651,7 +652,7 @@ internal fn implement_typed_interface(read store: mettle_types.TypeStore, read s
                 throw unsupported(annotation.span)
             }
             if !result.is(store.product_data(product)) { throw mismatch }
-            if !owned_product_value(declarations, layouts, receiver_product) { throw unsupported(receiver_annotation.span) }
+            if !owned_product_value(store, declarations, layouts, receiver_product) { throw unsupported(receiver_annotation.span) }
             (alloc.vec.from_array([store.product_data(receiver_product)]), result, none, none)
         } else {
             let inst = present((implementation.definition, implementation.index))
@@ -932,7 +933,7 @@ internal fn register_generic_implementations_for(read store: mettle_types.TypeSt
     }
 }
 
-internal fn register_generic_implementations(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+internal fn register_generic_implementations(read store: mettle_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     mut defaults: List<InterfaceDefault>): Unit {
     var by_origin = Map<(usize, usize), List<(usize, ActiveItem)>>()
@@ -1026,7 +1027,7 @@ internal fn register_generic_implementations(read sources: List<SourceModule>, m
                     if rhs.kind.is(NodeKind.TypeName) && rhs.children.end - rhs.children.begin == 1u32,
                         let success(sp) = take capture name(bytes, parsed, node(parsed, child(parsed, rhs, 0u32))),
                         let present(found) = substitutions.get(sp),
-                        let TypeIdentity.Named(p) = *found {
+                        let present(p) = store.identity_pointee(*found) {
                         let _ = assoc_values.insert(take aname, p)
                     } else if let success(p) = capture product_pointee(sources, declarations, module_mounts, libraries, ext_owner, none, rhs) {
                         let _ = assoc_values.insert(take aname, p)
@@ -1037,7 +1038,7 @@ internal fn register_generic_implementations(read sources: List<SourceModule>, m
                 if actual.kind.is(NodeKind.TypeName) && actual.children.end - actual.children.begin == 1u32,
                     let success(sp) = take capture name(bytes, parsed, node(parsed, child(parsed, actual, 0u32))),
                     let present(found) = substitutions.get(sp),
-                    let TypeIdentity.Named(p) = *found {
+                    let present(p) = store.identity_pointee(*found) {
                     supplied.push(p)
                 } else if let success(p) = capture product_pointee(sources, declarations, module_mounts, libraries, ext_owner, none, actual) {
                     supplied.push(p)
@@ -1053,7 +1054,7 @@ internal fn register_generic_implementations(read sources: List<SourceModule>, m
                 if param.operation.is_present() || param.children.end - param.children.begin < 2u32 { continue }
                 let success(pname) = take capture name(bytes, parsed, node(parsed, child(parsed, param, 0u32))) else { continue }
                 let present(found_sub) = substitutions.get(pname) else { continue }
-                let TypeIdentity.Named(pt) = *found_sub else { continue }
+                let present(pt) = store.identity_pointee(*found_sub) else { continue }
                 let sub_target = match pt {
                     Pointee.Product(p) => interfaces.Target.Product(p),
                     Pointee.Scalar(s) => interfaces.Target.Scalar(s),
@@ -1095,7 +1096,7 @@ internal fn register_generic_implementations(read sources: List<SourceModule>, m
             if rhs.kind.is(NodeKind.TypeName) && rhs.children.end - rhs.children.begin == 1u32,
                 let success(sp) = take capture name(bytes, parsed, node(parsed, child(parsed, rhs, 0u32))),
                 let present(found) = substitutions.get(sp),
-                let TypeIdentity.Named(p) = *found {
+                let present(p) = store.identity_pointee(*found) {
                 let _ = assoc_values.insert(take aname, p)
             } else if let success(p) = capture product_pointee(sources, declarations, module_mounts, libraries, ext_owner, none, rhs) {
                 let _ = assoc_values.insert(take aname, p)

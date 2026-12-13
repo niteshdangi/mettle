@@ -17,7 +17,7 @@ import super.super.generics.obligations.nominal_bound;
 import super.places.{ checked_fact, checked_place, loan_place, optional_cell_source, product_field_index, ungroup };
 import super.body_checking.expression;
 import super.erasure.{ erased_argument, store_erased_shape };
-import super.store_support.{ mode_is_mut, require_value_type, store_generic_arg, store_is_bytes, store_is_text, store_unify };
+import super.store_support.{ mode_is_mut, require_value_type, store_generic_arg, store_is_bytes, store_is_text, store_unify, value_type_to_store_id };
 
 internal fn format_literal_choice(read parsed: Parsed, id: NodeId): bool {
     let item = node(parsed, id)
@@ -128,35 +128,31 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
                     if let present(val) = actual {
                         let gen_arg: GenericArgument? = match val {
                             ValueType.Text(_) | ValueType.ReadByteProduct(_) => none,
-                            ValueType.Concrete(sc) => present(GenericArgument.Named(Pointee.Scalar(sc))),
                             ValueType.Integer(_) => {
                                 let sc = body.integers.known(val).or(Scalar.I32)
                                 try require_type(context.types.store, mut body, actual, ValueType.Concrete(sc), node(parsed, hole_expr).span)
-                                present(GenericArgument.Named(Pointee.Scalar(sc)))
+                                if let present(tid) = value_type_to_store_id(context.types.store, body.integers, ValueType.Concrete(sc)) {
+                                    present(GenericArgument.Store(tid))
+                                } else { none }
                             },
                             ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.MutReceiverResult(p) | ValueType.RegionProduct(p, _) => {
                                 let is_byte_display = context.layouts[p.module_index][p.index].fields.len() == 1usize &&
-                                    (if let FieldType.RegionProduct(bp, 0usize, PointerAccess.Read) = context.layouts[p.module_index][p.index].fields[0usize].field_type {
+                                    (if let present((bp, 0usize, PointerAccess.Read)) = context.types.store.field_region_product_of(context.layouts[p.module_index][p.index].fields[0usize].field_type) {
                                         context.layouts[bp.module_index][bp.index].layout.is_none()
                                     } else { false })
                                 if context.declarations[p.module_index].products[p.index].name.as_slice() == b"String" || is_byte_display { none }
-                                else { present(GenericArgument.Named(Pointee.Product(p))) }
+                                else if let present(tid) = value_type_to_store_id(context.types.store, body.integers, val) {
+                                    present(GenericArgument.Store(tid))
+                                } else { none }
                             },
-                            ValueType.Enumeration(e) => present(GenericArgument.Named(Pointee.Enumeration(e))),
-                            ValueType.Optional(cp) => match cp {
-                                mettle_types.CopyPayload.Scalar(s) => present(GenericArgument.Optional(Pointee.Scalar(s))),
-                                mettle_types.CopyPayload.Product(p) | mettle_types.CopyPayload.ReadProduct(p) =>
-                                    present(GenericArgument.Optional(Pointee.Product(p))),
-                                mettle_types.CopyPayload.Enumeration(e) | mettle_types.CopyPayload.ReadEnumeration(e) =>
-                                    present(GenericArgument.Optional(Pointee.Enumeration(e))),
-                                mettle_types.CopyPayload.Store(tid) =>
-                                    present(GenericArgument.Optional(Pointee.Store(tid))),
-                                _ => { throw unsupported(node(parsed, hole_expr).span) }
-                            },
-                            ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => present(GenericArgument.Slice(Pointee.Scalar(Scalar.U8))),
                             ValueType.Store(tid) => {
                                 if store_is_text(context, tid) { none }
-                                else { present(store_generic_arg(context, tid)) }
+                                else { present(GenericArgument.Store(tid)) }
+                            },
+                            ValueType.Concrete(_) | ValueType.Enumeration(_) | ValueType.Optional(_) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => {
+                                if let present(tid) = value_type_to_store_id(context.types.store, body.integers, val) {
+                                    present(GenericArgument.Store(tid))
+                                } else { throw unsupported(node(parsed, hole_expr).span) }
                             },
                             _ => throw unsupported(node(parsed, hole_expr).span)
                         }
@@ -701,7 +697,7 @@ internal fn raw_witness_call<region r>(read context: Context<region r>, mut body
     if destructor.module_index != context.owner.module_index || destructor.index != context.owner.index { return false }
     let present(application) = product.application.as_view() else { return false }
     if application.arguments.len() != 1usize { return false }
-    let TypeIdentity.Named(Pointee.Product(pointee)) = application.arguments[0usize] else { return false }
+    let present(pointee) = context.types.store.product_of(DataType.Store(application.arguments[0usize].id())) else { return false }
     let pointer = child(parsed, dereference, 0u32)
     let present(place) = try checked_place(context, mut body, pointer) else { return false }
     if !place.path.root.parameter || place.path.root.index != 0usize || place.path.fields.len() != 1usize { return false }

@@ -3401,8 +3401,8 @@ fn hash_list_element(read checked: List<CheckedModule>, read types: mettle_types
     let def = read checked[prod.module_index].products[prod.index]
     if def.name.as_slice() == b"List" && def.fields.len() == 4usize,
         let present(fpt) = types.field_pointer_of(def.fields[0usize].field_type),
-        let FieldType.Scalar(Scalar.Usize) = def.fields[1usize].field_type,
-        let FieldType.Scalar(Scalar.Usize) = def.fields[2usize].field_type {
+        let FieldType.Store(ft1) = def.fields[1usize].field_type, DataType.Store(ft1).is_scalar(Scalar.Usize),
+        let FieldType.Store(ft2) = def.fields[2usize].field_type, DataType.Store(ft2).is_scalar(Scalar.Usize) {
         return present(fpt.pointee)
     }
     none
@@ -3412,7 +3412,8 @@ fn hash_list_element(read checked: List<CheckedModule>, read types: mettle_types
 fn hash_string_list(read checked: List<CheckedModule>, read types: mettle_types.TypeStore, prod: ProductId): ProductId? {
     let def = read checked[prod.module_index].products[prod.index]
     if def.name.as_slice() == b"String" && def.fields.len() == 1usize,
-        let FieldType.Product(inner) = def.fields[0usize].field_type,
+        let FieldType.Store(ft0) = def.fields[0usize].field_type,
+        let present(inner) = types.product_of(DataType.Store(ft0)),
         let present(Pointee.Scalar(Scalar.U8)) = hash_list_element(checked, types, inner) {
         return present(inner)
     }
@@ -3424,10 +3425,10 @@ fn hash_opaque_product(read checked: List<CheckedModule>, read types: mettle_typ
     if def.copyable { return false }
     for field in def.fields.as_slice() {
         if types.field_pointer_of(field.field_type).is_present() { return true }
-        match field.field_type {
-            FieldType.ErasedPointer(_, _) | FieldType.ByteSlicePointer(_) | FieldType.ErasedMutWrite(_, _) => { return true },
-            _ => {}
-        }
+        let FieldType.Store(ftid) = field.field_type
+        if types.field_erased_pointer_of(field.field_type).is_present() ||
+            types.byte_slice_pointer_of(DataType.Store(ftid)).is_present() ||
+            types.field_erased_mut_write_of(field.field_type).is_present() { return true }
     }
     false
 }
@@ -4762,7 +4763,7 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
             let is_ptr_len = if builder.types.product_of(operand.value_type).is_present(), fields.len() == 2usize {
                 if let present(fpt) = builder.types.field_pointer_of(fields[0usize].field_type),
                     let Pointee.Scalar(Scalar.U8) = fpt.pointee,
-                    let FieldType.Scalar(Scalar.Usize) = fields[1usize].field_type {
+                    let FieldType.Store(ft1) = fields[1usize].field_type, DataType.Store(ft1).is_scalar(Scalar.Usize) {
                     present(fpt.access)
                 } else { none }
             } else { none }
@@ -5388,7 +5389,8 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
         let present(first_prod) = builder.types.product_of(st_iter) else { throw LoweringError.Inconsistent(span) }
         var iter_prod = first_prod
         while checked[iter_prod.module_index].products[iter_prod.index].fields.len() == 1usize {
-            let FieldType.Product(next_prod) = checked[iter_prod.module_index].products[iter_prod.index].fields[0usize].field_type else {
+            let FieldType.Store(ift0) = checked[iter_prod.module_index].products[iter_prod.index].fields[0usize].field_type
+            let present(next_prod) = builder.types.product_of(DataType.Store(ift0)) else {
                 throw LoweringError.Inconsistent(span)
             }
             builder.emit_value(Operation.ProjectStorage(iter_prod, 0usize, iter_place.slot), builder.types.place(Pointee.Product(next_prod), PointerAccess.Read), span)

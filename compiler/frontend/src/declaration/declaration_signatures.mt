@@ -31,7 +31,7 @@ internal fn register_product_destructor(read store: mettle_types.TypeStore, read
     let owner = product.module_index
     let header = read declarations[owner].products[product.index]
     let present(destructor) = header.destructor else { return }
-    if !header.parameters.is_empty() || !owned_product_value(declarations, layouts, product) { return }
+    if !header.parameters.is_empty() || !owned_product_value(store, declarations, layouts, product) { return }
     let body = child(parsed, node(parsed, destructor), 0u32)
     let index = declarations[owner].functions.len()
     var substitutions = Map<List<u8>, TypeIdentity>()
@@ -42,7 +42,7 @@ internal fn register_product_destructor(read store: mettle_types.TypeStore, read
             let _ = substitutions.insert(template.parameters[pi].name.as_slice().to_vec(), argument)
         }
     }
-    let _ = substitutions.insert(b"Self".to_vec(), TypeIdentity.Named(Pointee.Product(product)))
+    let _ = substitutions.insert(b"Self".to_vec(), store.find_identity_named(Pointee.Product(product)).or_panic())
     let signature_index = index
     let _ = declarations[owner].member_substitutions.insert(signature_index, take substitutions)
     var bindings = Map<List<u8>, usize>()
@@ -247,11 +247,11 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
     try resolve_superinterfaces(sources, mut declarations, mounts, libraries)
     try check_safe_typed_contracts(store, sources, declarations, layouts, mounts, libraries)
     try check_implementation_coherence(sources, declarations, mounts, libraries)
-    try register_nominal_implementations(sources, mut declarations, layouts, mounts, libraries)
+    try register_nominal_implementations(store, sources, mut declarations, layouts, mounts, libraries)
     try check_overlapping_constructors(sources, declarations, mounts, libraries)
     var interface_defaults = List<InterfaceDefault>()
-    register_generic_implementations(sources, mut declarations, mounts, libraries, mut interface_defaults)
-    match capture check_associated_bounds(sources, declarations, layouts, mounts, libraries) {
+    register_generic_implementations(store, sources, mut declarations, mounts, libraries, mut interface_defaults)
+    match capture check_associated_bounds(store, sources, declarations, layouts, mounts, libraries) {
         success(_) => {},
         failure(error) => { throw error }
     }
@@ -262,7 +262,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
             let parameters = read declarations[origin.module_index].products[origin.index].parameters
             for index in 0usize..parameters.len() {
                 let present(bounds) = parameters[index].bound else { continue }
-                match capture require_nominal_argument_bounds(sources, declarations, mounts, libraries, origin.module_index,
+                    match capture require_nominal_argument_bounds(store, sources, declarations, mounts, libraries, origin.module_index,
                     bounds, application.arguments[index], application.span) {
                     success(_) => {},
                     failure(error) => {
@@ -583,7 +583,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                     }
                 }
                 let signature = read declarations[module_index].function_headers[index].generics.as_view().or_panic()
-                let resolved = match take capture resolve_generic_obligations(sources, declarations, module_mounts, libraries, module_index,
+                let resolved = match take capture resolve_generic_obligations(mut store, sources, declarations, module_mounts, libraries, module_index,
                     signature.bounds, parameter, signature.regions, signature.names) {
                     success(r) => take r,
                     failure(error) => {
@@ -605,10 +605,8 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                         } else {
                             match capture signature_type(store, sources, declarations, layouts, module_mounts, libraries, module_index,
                                 annotation, true, true, false, true) {
-                                success(dt) if store.product_of(dt).is_present() => present(GenericType.Product(store.product_of(dt).or_panic())),
-                                success(dt) if store.enumeration_of(dt).is_present() => present(GenericType.Enumeration(store.enumeration_of(dt).or_panic())),
-                                success(dt) if dt.scalar().is_present() => { let scalar = dt.scalar().or_panic(); present(GenericType.Scalar(scalar)) },
-                                _ => present(GenericType.Scalar(Scalar.Unit))
+                                success(dt) if store.product_of(dt).is_present() || store.enumeration_of(dt).is_present() || dt.scalar().is_present() => present(GenericType.Store(dt.id())),
+                                _ => present(GenericType.Store(mettle_types.store.records.TypeId.unit()))
                             }
                         }
                     } else { none }
@@ -630,7 +628,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                         } else if let GenericType.DeferredMutParameter(id) = generic.parameters[parameter] {
                             let annotation = node(parsed, id)
                             let resolved = if annotation.kind.is(NodeKind.TypeSlice) {
-                                GenericType.ByteSlicePointer(PointerAccess.Mut)
+                                GenericType.Store(store.byte_slice_pointer(PointerAccess.Mut).id())
                             } else if annotation.kind.is(NodeKind.TypeApply),
                                 let success(dependent) = capture dependent_product_type(sources, declarations, mounts, libraries, module_index, generic, annotation, false),
                                 let present((origin, slot)) = dependent_product_parts(dependent),
@@ -639,10 +637,10 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                             } else {
                                 match capture signature_type(store, sources, declarations, layouts,
                                     module_mounts, libraries, module_index, annotation, true, false, false, true) {
-                                    success(dt) if store.product_of(dt).is_present() => GenericType.MutProduct(store.product_of(dt).or_panic()),
-                                    success(dt) if dt.scalar().is_present() => { let scalar = dt.scalar().or_panic(); GenericType.Scalar(scalar) },
-                                    success(dt) if store.enumeration_of(dt).is_present() => GenericType.Enumeration(store.enumeration_of(dt).or_panic()),
-                                    _ => GenericType.Scalar(Scalar.Unit)
+                                    success(dt) if store.product_of(dt).is_present() => GenericType.Store(store.place(Pointee.Product(store.product_of(dt).or_panic()), PointerAccess.Mut).id()),
+                                    success(dt) if dt.scalar().is_present() => GenericType.Store(store.place(Pointee.Scalar(dt.scalar().or_panic()), PointerAccess.Mut).id()),
+                                    success(dt) if store.enumeration_of(dt).is_present() => GenericType.Store(dt.id()),
+                                    _ => GenericType.Store(mettle_types.store.records.TypeId.unit())
                                 }
                             }
                             resolved_parameters.push((parameter, resolved))
@@ -683,8 +681,8 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                             } else if annotation.kind.is(NodeKind.TypeApply) {
                                 if by_read {
                                     if let present(product) = declarations[module_index].product_applications.get(annotation.span.begin) {
-                                        GenericType.ReadProduct(*product)
-                                    } else { GenericType.Scalar(Scalar.Unit) }
+                                        GenericType.Store(store.place(Pointee.Product(*product), PointerAccess.Read).id())
+                                    } else { GenericType.Store(mettle_types.store.records.TypeId.unit()) }
                                 } else {
                                     match capture dependent_product_type(sources, declarations, mounts, libraries, module_index, generic, annotation, false) {
                                         success(product) => {
@@ -693,55 +691,51 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                                             }
                                             product
                                         },
-                                        failure(_) => GenericType.Scalar(Scalar.Unit)
+                                        failure(_) => GenericType.Store(mettle_types.store.records.TypeId.unit())
                                     }
                                 }
                             } else if by_read {
                                 if annotation.kind.is(NodeKind.TypeSlice) && annotation.children.end - annotation.children.begin == 1u32 {
                                     if byte_slice_annotation(bytes, parsed, annotation) {
-                                        GenericType.Bytes
+                                        GenericType.Store(store.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).id())
                                     } else {
                                         let elem = node(parsed, child(parsed, annotation, 0u32))
                                         match capture signature_type(store, sources, declarations, layouts, module_mounts, libraries,
                                             module_index, elem, true, false, false, true) {
                                             success(resolved_elem) => {
-                                                if let present(se) = store.slice_element_from_data(resolved_elem) { GenericType.ReadSlice(se) }
-                                                else { GenericType.ByteSlicePointer(PointerAccess.Read) }
+                                                if let present(se) = store.slice_element_from_data(resolved_elem) { GenericType.Store(store.backing_view(SliceBacking.Anonymous, se).id()) }
+                                                else { GenericType.Store(store.byte_slice_pointer(PointerAccess.Read).id()) }
                                             },
-                                            failure(_) => GenericType.ByteSlicePointer(PointerAccess.Read)
+                                            failure(_) => GenericType.Store(store.byte_slice_pointer(PointerAccess.Read).id())
                                         }
                                     }
                                 } else if annotation.kind.is(NodeKind.TypeSources) || annotation.kind.is(NodeKind.TypeErased) ||
                                     annotation.kind.is(NodeKind.TypeBorrow) || annotation.kind.is(NodeKind.TypeSlice) ||
                                     annotation.kind.is(NodeKind.TypeOptional) || annotation.kind.is(NodeKind.TypeTuple) ||
                                     annotation.kind.is(NodeKind.TypePointer) || annotation.kind.is(NodeKind.TypeArray) {
-                                    GenericType.Scalar(Scalar.Unit)
+                                    GenericType.Store(mettle_types.store.records.TypeId.unit())
                                 } else if annotation.kind.is(NodeKind.TypeName),
                                     let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, annotation) {
-                                    GenericType.StaticText
+                                    GenericType.Store(store.text_data(SliceBacking.Static).id())
                                 } else {
                                     match capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, annotation) {
                                         success(Pointee.Product(product)) => {
-                                            if has_byte_tail(layouts[product.module_index][product.index]) { GenericType.ReadByteProduct(product) }
-                                            else { GenericType.ReadProduct(product) }
+                                            if has_byte_tail(store, layouts[product.module_index][product.index]) { GenericType.Store(store.read_byte_product(product).id()) }
+                                            else { GenericType.Store(store.place(Pointee.Product(product), PointerAccess.Read).id()) }
                                         },
-                                        success(Pointee.Enumeration(id)) => GenericType.Enumeration(id),
-                                        success(Pointee.Scalar(scalar)) => GenericType.Scalar(scalar),
-                                        success(_) => GenericType.Scalar(Scalar.Unit),
-                                        failure(_) => GenericType.Scalar(Scalar.Unit)
+                                        success(Pointee.Enumeration(id)) => GenericType.Store(store.enumeration_data(id).id()),
+                                        success(Pointee.Scalar(scalar)) => GenericType.Store(DataType.from_scalar(scalar).id()),
+                                        success(_) => GenericType.Store(mettle_types.store.records.TypeId.unit()),
+                                        failure(_) => GenericType.Store(mettle_types.store.records.TypeId.unit())
                                     }
                                 }
                             } else {
                                 match capture signature_type(store, sources, declarations, layouts, module_mounts, libraries,
                                     module_index, annotation, true, false, false, true) {
-                                    success(dt) if store.product_of(dt).is_present() => GenericType.Product(store.product_of(dt).or_panic()),
-                                    success(dt) if store.enumeration_of(dt).is_present() => GenericType.Enumeration(store.enumeration_of(dt).or_panic()),
-                                    success(dt) if store.optional_payload_of(dt).is_present() => GenericType.Optional(store.optional_payload_of(dt).or_panic()),
-                                    success(dt) if dt.scalar().is_present() => { let scalar = dt.scalar().or_panic(); GenericType.Scalar(scalar) },
-                                    success(dt) if store.byte_slice_pointer_of(dt).is_present() => GenericType.ByteSlicePointer(store.byte_slice_pointer_of(dt).or_panic()),
-                                    success(dt) if store.tracked_slice_of(dt).is_present() || store.text_backing_of(dt).is_present() || store.mutable_bytes_of(dt).is_present() || store.region_product_of(dt).is_present() || store.exclusive_byte_descriptor_of(dt).is_present() => GenericType.Scalar(Scalar.Unit),
-                                    success(DataType.Store(tid)) => if store.is_pointer(tid) { GenericType.Store(tid) } else { GenericType.Scalar(Scalar.Unit) },
-                                    _ => GenericType.Scalar(Scalar.Unit)
+                                    success(dt) if store.product_of(dt).is_present() || store.enumeration_of(dt).is_present() ||
+                                        store.optional_payload_of(dt).is_present() || dt.scalar().is_present() ||
+                                        store.byte_slice_pointer_of(dt).is_present() || store.is_pointer(dt.id()) => GenericType.Store(dt.id()),
+                                    _ => GenericType.Store(mettle_types.store.records.TypeId.unit())
                                 }
                             }
                             resolved_parameters.push((parameter, resolved))
@@ -783,7 +777,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                             } else if let success(enumeration) = capture dependent_enum_type(sources, declarations, mounts,
                                 libraries, module_index, generic, annotation) {
                                 present(enumeration)
-                            } else { present(GenericType.Scalar(Scalar.Unit)) }
+                            } else { present(GenericType.Store(mettle_types.store.records.TypeId.unit())) }
                         } else if annotation.kind.is(NodeKind.TypeOptional),
                             let present(slot) = try generic_parameter(bytes, parsed,
                                 node(parsed, child(parsed, annotation, 0u32)), generic.names) {
@@ -791,18 +785,14 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                         } else {
                             match capture signature_type(store, sources, declarations, layouts, module_mounts, libraries, module_index,
                                 annotation, true, true, false, true) {
-                                success(dt) if store.product_of(dt).is_present() => present(GenericType.Product(store.product_of(dt).or_panic())),
-                                success(dt) if store.enumeration_of(dt).is_present() => present(GenericType.Enumeration(store.enumeration_of(dt).or_panic())),
-                                success(dt) if store.optional_payload_of(dt).is_present() => present(GenericType.Optional(store.optional_payload_of(dt).or_panic())),
-                                success(dt) if dt.scalar().is_present() => { let scalar = dt.scalar().or_panic(); present(GenericType.Scalar(scalar)) },
-                                success(dt) if store.byte_slice_pointer_of(dt).is_present() => present(GenericType.ByteSlicePointer(store.byte_slice_pointer_of(dt).or_panic())),
+                                success(dt) if store.product_of(dt).is_present() || store.enumeration_of(dt).is_present() ||
+                                    store.optional_payload_of(dt).is_present() || dt.scalar().is_present() ||
+                                    store.byte_slice_pointer_of(dt).is_present() || store.is_pointer(dt.id()) => present(GenericType.Store(dt.id())),
                                 success(dt) if store.text_backing_of(dt).is_present() => {
-                                    if let present(SliceBacking.Static) = store.text_backing_of(dt) { present(GenericType.StaticText) }
-                                    else { present(GenericType.Scalar(Scalar.Unit)) }
+                                    if let present(SliceBacking.Static) = store.text_backing_of(dt) { present(GenericType.Store(store.text_data(SliceBacking.Static).id())) }
+                                    else { present(GenericType.Store(mettle_types.store.records.TypeId.unit())) }
                                 },
-                                success(dt) if store.tracked_slice_of(dt).is_present() || store.mutable_bytes_of(dt).is_present() || store.region_product_of(dt).is_present() || store.exclusive_byte_descriptor_of(dt).is_present() => present(GenericType.Scalar(Scalar.Unit)),
-                                success(DataType.Store(tid)) => if store.is_pointer(tid) { present(GenericType.Store(tid)) } else { present(GenericType.Scalar(Scalar.Unit)) },
-                                _ => present(GenericType.Scalar(Scalar.Unit))
+                                _ => present(GenericType.Store(mettle_types.store.records.TypeId.unit()))
                             }
                         }
                     } else { none }
@@ -860,7 +850,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                 let receiver_type = match method_receiver.owner {
                     InherentOwner.Product(product) => {
                         let state = read layouts[product.module_index][product.index]
-                        let byte_tail = has_byte_tail(state)
+                        let byte_tail = has_byte_tail(store, state)
                         if !state.value_eligible && !byte_tail && !state.read_eligible && state.layout.is_none() {
                             throw unsupported(node(parsed, header.declaration).span)
                         }
@@ -1029,7 +1019,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                         parameters.push(store.text_data(SliceBacking.Anonymous))
                         continue
                     }
-                    if let present(NominalType.Product(id)) = nominal, has_byte_tail(layouts[id.module_index][id.index]) {
+                    if let present(NominalType.Product(id)) = nominal, has_byte_tail(store, layouts[id.module_index][id.index]) {
                         if access == b"take" {
                             throw CheckError(CheckPhase.Type, annotation.span, "unsized product requires a readonly view")
                         }
@@ -1097,7 +1087,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                 if foreign && !store.is_c_value(resolved) { throw unsupported(annotation.span) }
                 if access == b"take", let present(product) = store.product_of(resolved),
                     !layouts[product.module_index][product.index].value_eligible &&
-                    !owned_product_value(declarations, layouts, product) {
+                    !owned_product_value(store, declarations, layouts, product) {
                     throw unsupported(annotation.span)
                 }
                 if access == b"read" {
@@ -1146,7 +1136,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                     scalar.has_scalar_storage() {
                     present(store.place(Pointee.Scalar(scalar), PointerAccess.Read))
                 } else {
-                    let id = try receiver_borrow_product(sources, declarations, layouts, module_mounts, libraries,
+                    let id = try receiver_borrow_product(store, sources, declarations, layouts, module_mounts, libraries,
                         module_index, present(product), inner)
                     present(read_product_type(store, id, layouts[id.module_index][id.index]))
                 }
@@ -1192,7 +1182,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                         let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, inner) {
                         present(store.text_data(SliceBacking.Anonymous))
                     } else if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, inner) {
-                        present(if has_byte_tail(layouts[id.module_index][id.index]) { store.read_byte_product(id) } else { store.place(Pointee.Product(id), PointerAccess.Read) })
+                        present(if has_byte_tail(store, layouts[id.module_index][id.index]) { store.read_byte_product(id) } else { store.place(Pointee.Product(id), PointerAccess.Read) })
                     } else {
                         present(store.byte_slice_pointer(PointerAccess.Read))
                     }
@@ -1219,12 +1209,12 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                         let AliasState.ResolvedBorrow(access, pt) = declarations[id.module_index].aliases[id.index].state {
                         present(match pt {
                             Pointee.Scalar(s) => if let PointerAccess.Mut = access { store.place(Pointee.Scalar(s), PointerAccess.Mut) } else { store.place(Pointee.Scalar(s), PointerAccess.Read) },
-                            Pointee.Product(p) => if has_byte_tail(layouts[p.module_index][p.index]) { store.read_byte_product(p) } else if let PointerAccess.Mut = access { store.place(Pointee.Product(p), PointerAccess.Mut) } else { store.place(Pointee.Product(p), PointerAccess.Read) },
+                            Pointee.Product(p) => if has_byte_tail(store, layouts[p.module_index][p.index]) { store.read_byte_product(p) } else if let PointerAccess.Mut = access { store.place(Pointee.Product(p), PointerAccess.Mut) } else { store.place(Pointee.Product(p), PointerAccess.Read) },
                             Pointee.Enumeration(e) => if let PointerAccess.Mut = access { store.enumeration_data(e) } else { store.place(Pointee.Enumeration(e), PointerAccess.Read) },
                             _ => store.byte_slice_pointer(access)
                         })
                     } else if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, module_mounts, libraries, module_index, none, view) {
-                        present(if has_byte_tail(layouts[id.module_index][id.index]) { store.read_byte_product(id) } else { store.place(Pointee.Product(id), PointerAccess.Read) })
+                        present(if has_byte_tail(store, layouts[id.module_index][id.index]) { store.read_byte_product(id) } else { store.place(Pointee.Product(id), PointerAccess.Read) })
                     } else { present(store.byte_slice_pointer(PointerAccess.Read)) }
                 } else if let present(binder) = header.region_binder, let present(source) = region_source,
                     annotation.kind.is(NodeKind.TypeSources) && annotation.children.end - annotation.children.begin == 2u32,
@@ -1236,7 +1226,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                     let AliasState.ResolvedBorrow(access, pt) = declarations[id.module_index].aliases[id.index].state {
                     present(match pt {
                         Pointee.Scalar(s) => if let PointerAccess.Mut = access { store.place(Pointee.Scalar(s), PointerAccess.Mut) } else { store.place(Pointee.Scalar(s), PointerAccess.Read) },
-                        Pointee.Product(p) => if has_byte_tail(layouts[p.module_index][p.index]) { store.read_byte_product(p) } else if let PointerAccess.Mut = access { store.place(Pointee.Product(p), PointerAccess.Mut) } else { store.place(Pointee.Product(p), PointerAccess.Read) },
+                        Pointee.Product(p) => if has_byte_tail(store, layouts[p.module_index][p.index]) { store.read_byte_product(p) } else if let PointerAccess.Mut = access { store.place(Pointee.Product(p), PointerAccess.Mut) } else { store.place(Pointee.Product(p), PointerAccess.Read) },
                         Pointee.Enumeration(e) => if let PointerAccess.Mut = access { store.enumeration_data(e) } else { store.place(Pointee.Enumeration(e), PointerAccess.Read) },
                         _ => store.byte_slice_pointer(access)
                     })
@@ -1326,7 +1316,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                     take poll_indices, true, present(ObjectLayout(16u64, 8u64)), true,
                     Map<List<u8>, usize>(), none, List<ProductParameter>(), none))
                 let coro_product = ProductId(module_index, base_product_count + new_products.len())
-                let coro_fields = alloc.vec.from_array([ProductField(b"state".to_vec(), FieldType.Scalar(Scalar.I32), 0u64, false, header.declaration)])
+                let coro_fields = alloc.vec.from_array([ProductField(b"state".to_vec(), FieldType.Store(DataType.from_scalar(Scalar.I32).id()), 0u64, false, header.declaration)])
                 new_products.push(ProductHeader(header.declaration, b"Coroutine".to_vec(),
                     node(parsed, header.declaration), Map<List<u8>, usize>(), List<ProductParameter>(),
                     none, none, false, false, ModuleVisibility.Private, none, none, 0u8))
@@ -1458,7 +1448,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                         }
                     } else if let present(payload) = try receiver_borrow_payload(bytes, parsed, annotation) {
                         let present(_) = receiver_product else { throw unsupported(annotation.span) }
-                        let product = try receiver_borrow_product(sources, declarations, layouts, module_mounts,
+                        let product = try receiver_borrow_product(store, sources, declarations, layouts, module_mounts,
                             libraries, module_index, receiver_product, node(parsed, payload))
                         let _ = results.insert(id.index, read_product_type(store, product, layouts[product.module_index][product.index]))
                     } else if annotation.kind.is(NodeKind.TypeApply) {
@@ -1494,7 +1484,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
             if let present(p) = method_owners.get((module_index, index)),
                 let present(slot) = declarations[module_index].definition_ids[index] {
                 var substitutions = Map<List<u8>, TypeIdentity>()
-                let _ = substitutions.insert(b"Self".to_vec(), TypeIdentity.Named(Pointee.Product(*p)))
+                let _ = substitutions.insert(b"Self".to_vec(), store.identity_named(Pointee.Product(*p)))
                 let _ = declarations[module_index].member_substitutions.insert(slot, take substitutions)
             }
         }

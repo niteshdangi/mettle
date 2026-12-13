@@ -7,7 +7,7 @@ import alloc.vec.List;
 import core.iter.Iterator;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
-import mettle_types.{ EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, TypeIdentity };
+import mettle_types.{ DataType, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, TypeIdentity };
 import mettle_types.store.records.{ AggregateKind, CallableParameter, CallableType, ErasedType, ParameterMode, TypeBinding,
     TypeField, TypeId, VariantType };
 import mettle_types.store.regions.RegionId;
@@ -813,25 +813,19 @@ fn text_type(read sources: List<SourceModule>, read declarations: List<Declarati
 
 pub fn identity_type(read sources: List<SourceModule>, read declarations: List<Declarations>, read libraries: Map<List<u8>, usize>,
     mut registry: TypeRegistry, value: TypeIdentity): TypeId? {
-    match value {
-        TypeIdentity.Named(pointee) => pointee_type(sources, declarations, libraries, mut registry, pointee),
-        TypeIdentity.Text => {
-            let present(text) = text_type(sources, declarations, libraries, registry) else { return none }
-            present(registry.store.view_type(text, ParameterMode.Read))
-        },
-        TypeIdentity.Slice(pointee) => {
-            let present(element) = pointee_type(sources, declarations, libraries, mut registry, pointee) else { return none }
-            let slice = registry.store.slice_type(element)
-            present(registry.store.view_type(slice, ParameterMode.Read))
-        },
-        TypeIdentity.Optional(pointee) => {
-            let present(payload) = pointee_type(sources, declarations, libraries, mut registry, pointee) else { return none }
-            present(optional_of(mut registry, payload))
-        },
-        TypeIdentity.ErasedView(shape) => erased_shape_type(sources, declarations, mut registry, shape),
-        TypeIdentity.Store(id) => present(id),
-        TypeIdentity.Erased => none
+    let tid = value.id()
+    if tid.is_unknown() { return none }
+    if registry.store.is_text_data(DataType.Store(tid)) {
+        let present(text) = text_type(sources, declarations, libraries, registry) else { return none }
+        return present(registry.store.view_type(text, ParameterMode.Read))
     }
+    if registry.store.is_slice(tid) {
+        return present(registry.store.view_type(tid, ParameterMode.Read))
+    }
+    if let present(shape) = registry.store.erased_of(DataType.Store(tid)) {
+        return erased_shape_type(sources, declarations, mut registry, shape)
+    }
+    present(tid)
 }
 
 // Names every interned generic application by the store instance of its origin. Applications may
@@ -898,30 +892,35 @@ pub fn link_tuples(read sources: List<SourceModule>, read declarations: List<Dec
                 var elements = List<TypeId>()
                 var complete = true
                 for field in fields.as_slice() {
-                    let element: TypeId? = match field.field_type {
-                        FieldType.Scalar(scalar) => present(scalar_type(scalar)),
-                        FieldType.Product(id) => registry.product_type(id),
-                        FieldType.Enumeration(id) => registry.enumeration_type(id),
-                        FieldType.ErasedPointer(access, shape) => {
-                            if let present(payload) = erased_shape_type(sources, declarations, mut registry, shape) {
-                                let mode = if let PointerAccess.Mut = access { ParameterMode.Mut } else { ParameterMode.Read }
-                                present(registry.store.pointer_type(payload, mode))
-                            } else { none }
-                        },
-                        FieldType.ByteSlicePointer(access) => {
-                            let slice = registry.store.slice_type(TypeId.u8())
+                    let FieldType.Store(ft_tid) = field.field_type
+                    let dt = mettle_types.DataType.Store(ft_tid)
+                    let element: TypeId? = if let present(scalar) = dt.scalar() {
+                        present(scalar_type(scalar))
+                    } else if let present(id) = registry.store.product_of(dt) {
+                        registry.product_type(id)
+                    } else if let present(id) = registry.store.enumeration_of(dt) {
+                        registry.enumeration_type(id)
+                    } else if let present((access, shape)) = registry.store.field_erased_pointer_of(field.field_type) {
+                        if let present(payload) = erased_shape_type(sources, declarations, mut registry, shape) {
                             let mode = if let PointerAccess.Mut = access { ParameterMode.Mut } else { ParameterMode.Read }
-                            present(registry.store.pointer_type(slice, mode))
-                        },
-                        FieldType.Array(array) => {
-                            let count = registry.store.constant(TypeId.usize(), array.count as i64)
-                            present(registry.store.array_type(scalar_type(array.element), count))
-                        },
-                        FieldType.Optional(payload) => {
-                            pointee_type(sources, declarations, libraries, mut registry, Pointee.from_optional(payload))
-                        },
-                        FieldType.Store(id) => present(id),
-                        _ => present(TypeId.unknown())
+                            present(registry.store.pointer_type(payload, mode))
+                        } else { none }
+                    } else if let present(access) = registry.store.byte_slice_pointer_of(dt) {
+                        let slice = registry.store.slice_type(TypeId.u8())
+                        let mode = if let PointerAccess.Mut = access { ParameterMode.Mut } else { ParameterMode.Read }
+                        present(registry.store.pointer_type(slice, mode))
+                    } else if let present(array) = registry.store.array_of(dt) {
+                        let count = registry.store.constant(TypeId.usize(), array.count as i64)
+                        present(registry.store.array_type(scalar_type(array.element), count))
+                    } else if let present(payload) = registry.store.optional_payload_of(dt) {
+                        pointee_type(sources, declarations, libraries, mut registry, Pointee.from_optional(payload))
+                    } else if registry.store.text_backing_of(dt).is_present() || registry.store.field_slice_of(field.field_type).is_present() ||
+                        registry.store.outcome_of(dt).is_present() || registry.store.callable_of(dt).is_present() ||
+                        registry.store.is_byte_tail_field(field.field_type) || registry.store.is_mutable_region_bytes_field(field.field_type) ||
+                        registry.store.field_region_product_of(field.field_type).is_present() || registry.store.field_erased_mut_write_of(field.field_type).is_present() {
+                        present(TypeId.unknown())
+                    } else {
+                        present(ft_tid)
                     }
                     if let present(ty) = element { elements.push(ty) } else { complete = false }
                 }
@@ -994,30 +993,35 @@ pub fn register_tuple_product(read sources: List<SourceModule>, read declaration
     if registry.products.contains_key((id.module_index, id.index)) { return }
     var elements = List<TypeId>()
     for field in fields {
-        let element: TypeId? = match field.field_type {
-            FieldType.Scalar(scalar) => present(scalar_type(scalar)),
-            FieldType.Product(pid) => registry.product_type(pid),
-            FieldType.Enumeration(eid) => registry.enumeration_type(eid),
-            FieldType.ErasedPointer(access, shape) => {
-                if let present(payload) = erased_shape_type(sources, declarations, mut registry, shape) {
-                    let mode = if let PointerAccess.Mut = access { ParameterMode.Mut } else { ParameterMode.Read }
-                    present(registry.store.pointer_type(payload, mode))
-                } else { none }
-            },
-            FieldType.ByteSlicePointer(access) => {
-                let slice = registry.store.slice_type(TypeId.u8())
+        let FieldType.Store(ft_tid) = field.field_type
+        let dt = mettle_types.DataType.Store(ft_tid)
+        let element: TypeId? = if let present(scalar) = dt.scalar() {
+            present(scalar_type(scalar))
+        } else if let present(pid) = registry.store.product_of(dt) {
+            registry.product_type(pid)
+        } else if let present(eid) = registry.store.enumeration_of(dt) {
+            registry.enumeration_type(eid)
+        } else if let present((access, shape)) = registry.store.field_erased_pointer_of(field.field_type) {
+            if let present(payload) = erased_shape_type(sources, declarations, mut registry, shape) {
                 let mode = if let PointerAccess.Mut = access { ParameterMode.Mut } else { ParameterMode.Read }
-                present(registry.store.pointer_type(slice, mode))
-            },
-            FieldType.Array(array) => {
-                let count = registry.store.constant(TypeId.usize(), array.count as i64)
-                present(registry.store.array_type(scalar_type(array.element), count))
-            },
-            FieldType.Optional(payload) => {
-                pointee_type(sources, declarations, libraries, mut registry, Pointee.from_optional(payload))
-            },
-            FieldType.Store(tid) => present(tid),
-            _ => present(TypeId.unknown())
+                present(registry.store.pointer_type(payload, mode))
+            } else { none }
+        } else if let present(access) = registry.store.byte_slice_pointer_of(dt) {
+            let slice = registry.store.slice_type(TypeId.u8())
+            let mode = if let PointerAccess.Mut = access { ParameterMode.Mut } else { ParameterMode.Read }
+            present(registry.store.pointer_type(slice, mode))
+        } else if let present(array) = registry.store.array_of(dt) {
+            let count = registry.store.constant(TypeId.usize(), array.count as i64)
+            present(registry.store.array_type(scalar_type(array.element), count))
+        } else if let present(payload) = registry.store.optional_payload_of(dt) {
+            pointee_type(sources, declarations, libraries, mut registry, Pointee.from_optional(payload))
+        } else if registry.store.text_backing_of(dt).is_present() || registry.store.field_slice_of(field.field_type).is_present() ||
+            registry.store.outcome_of(dt).is_present() || registry.store.callable_of(dt).is_present() ||
+            registry.store.is_byte_tail_field(field.field_type) || registry.store.is_mutable_region_bytes_field(field.field_type) ||
+            registry.store.field_region_product_of(field.field_type).is_present() || registry.store.field_erased_mut_write_of(field.field_type).is_present() {
+            present(TypeId.unknown())
+        } else {
+            present(ft_tid)
         }
         let present(ty) = element else { return }
         elements.push(ty)

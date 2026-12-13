@@ -135,7 +135,7 @@ internal fn resolve_interface_contracts(read store: mettle_types.TypeStore, read
             for (id, borrowed) in annotations {
                 let annotation = node(parsed, id)
                 if borrowed {
-                    let product = try receiver_borrow_product(sources, declarations, layouts, module_mounts,
+                    let product = try receiver_borrow_product(store, sources, declarations, layouts, module_mounts,
                         libraries, owner, none, annotation)
                     products.push(read_product_type(store, product, layouts[product.module_index][product.index]))
                 } else {
@@ -157,7 +157,7 @@ fn pointee_interface_type(read store: mettle_types.TypeStore, pointee: Pointee, 
             else { DataType.from_scalar(scalar) }
         },
         Pointee.Product(product) => {
-            if has_byte_tail(layouts[product.module_index][product.index]) { store.read_byte_product(product) }
+            if has_byte_tail(store, layouts[product.module_index][product.index]) { store.read_byte_product(product) }
             else if read access == b"read" { store.place(Pointee.Product(product), PointerAccess.Read) }
             else if read access == b"mut" { store.place(Pointee.Product(product), PointerAccess.Mut) }
             else { store.product_data(product) }
@@ -251,8 +251,8 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
             return match subject {
                 interfaces.Target.Product(product) => {
                     let state = read layouts[product.module_index][product.index]
-                    let byte_tail = has_byte_tail(state)
-                    if !state.value_eligible && !owned_product_value(declarations, layouts, product) &&
+                    let byte_tail = has_byte_tail(store, state)
+                    if !state.value_eligible && !owned_product_value(store, declarations, layouts, product) &&
                         state.layout.is_none() && !byte_tail { throw unsupported(node_syntax.span) }
                     if byte_tail { store.read_byte_product(product) }
                     else if read access == b"read" { store.place(Pointee.Product(product), PointerAccess.Read) }
@@ -432,7 +432,7 @@ internal fn typed_interface_signature(read store: mettle_types.TypeStore, read s
             let key = (origin.index, Pointee.Product(id).identity_key())
             if let present(result) = declarations[origin.module_index].unary_product_instances.get(key),
                 !declarations[id.module_index].products[id.index].application.is_present() &&
-                owned_product_value(declarations, layouts, id) && owned_product_value(declarations, layouts, *result) {
+                owned_product_value(store, declarations, layouts, id) && owned_product_value(store, declarations, layouts, *result) {
                 return (alloc.vec.from_array([store.product_data(id)]), store.product_data(*result), none, none)
             }
         }
@@ -484,8 +484,8 @@ internal fn typed_interface_signature(read store: mettle_types.TypeStore, read s
                 let param = match subject {
                     interfaces.Target.Product(id) => {
                         let state = read layouts[id.module_index][id.index]
-                        let byte_tail = has_byte_tail(state)
-                        if !state.value_eligible && !owned_product_value(declarations, layouts, id) &&
+                        let byte_tail = has_byte_tail(store, state)
+                        if !state.value_eligible && !owned_product_value(store, declarations, layouts, id) &&
                             state.layout.is_none() && !byte_tail {
                             throw unsupported(annotation.span)
                         }
@@ -536,7 +536,7 @@ internal fn typed_interface_signature(read store: mettle_types.TypeStore, read s
                 let state = read layouts[id.module_index][id.index]
                 if state.fields.len() != 1usize || state.region_field != present(0usize) ||
                     !declarations[id.module_index].products[id.index].copyable { throw unsupported(input.span) }
-                let FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Parameter(0usize)) = state.fields[0usize].field_type else {
+                let present((Pointee.Scalar(Scalar.U8), SliceBacking.Parameter(0usize))) = store.field_slice_of(state.fields[0usize].field_type) else {
                     throw unsupported(input.span)
                 }
             }

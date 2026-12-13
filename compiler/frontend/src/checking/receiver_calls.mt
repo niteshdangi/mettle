@@ -4,13 +4,13 @@ import core.text.Text
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, EffectPayload, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
-import super.super.{ Binding, CheckError, CheckPhase, CheckedPlace, ConstantType, Context, Body, Fact, FunctionId, GenericArgument, InherentOwner, IntegerMethod, MutArgument, NominalType, ProductDemand, TupleComponent, ValueType, append_usize_decimal, bound_instance_method, check_pointer_method, checked_fact, checked_place, child, constant_target, consuming_operand, copy_payload_from_pointee, declared_module, default_witness_method, dependent_product_instance, encode_hash_type, enumeration, expression, field_value_base, finish_expression, has_generic_extension_member, inherent_instance_target, inherent_method_declaration, loan_place, module_target, name, node, operator_span, place_argument, pointer_method, raw_witness_call, record_read_wrappers, ref_cell_payload, require_call_safety, require_type, scalar_witness_method, specialize_consuming_method, specialize_read_call, take_owned_place, ungroup, unsupported }
+import super.super.{ Binding, CheckError, CheckPhase, CheckedPlace, ConstantType, Context, Body, Fact, FunctionId, GenericArgument, InherentOwner, IntegerMethod, MutArgument, NominalType, ProductDemand, ValueType, append_usize_decimal, bound_instance_method, check_pointer_method, checked_fact, checked_place, child, constant_target, consuming_operand, copy_payload_from_pointee, declared_module, default_witness_method, dependent_product_instance, encode_hash_type, enumeration, expression, field_value_base, finish_expression, has_generic_extension_member, inherent_instance_target, inherent_method_declaration, loan_place, module_target, name, node, operator_span, place_argument, pointer_method, raw_witness_call, record_read_wrappers, ref_cell_payload, require_call_safety, require_type, scalar_witness_method, specialize_consuming_method, specialize_read_call, take_owned_place, tuple_key_from_values, ungroup, unsupported }
 import super.super.resolution.intrinsics.{ pointer_pointee, require_pointer_value_type }
 import super.patterns.{ coerce_placeholder_value, enum_owner }
 import super.loans.LoanMode
 import super.places.indexed_loan_base
 import super.erasure.{ erased_call, erased_local, store_erased_shape }
-import super.store_support.{ require_value_type, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
+import super.store_support.{ copy_payload_to_store_id, identity_to_generic_arg, identity_to_value_type, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 import super.super.interface_solving.interfaces
 import super.super.types.nominal_types.product_pointee
 
@@ -46,18 +46,27 @@ internal fn partition_predicate<region r>(read context: Context<region r>, argum
                 let field = node(parsed, child(parsed, annotation, index as u32))
                 let actual = try product_pointee(context.sources, context.declarations, context.mounts,
                     context.libraries, context.owner.module_index, none, field)
-                let expected = match fields[index].field_type {
-                    FieldType.Scalar(scalar) => Pointee.Scalar(scalar),
-                    FieldType.Product(id) => Pointee.Product(id),
-                    FieldType.Enumeration(id) => Pointee.Enumeration(id),
-                    FieldType.Store(id) => {
-                        if let present(sc) = store_scalar(id) { Pointee.Scalar(sc) }
-                        else if let present(p) = store_product_id(context, id) { Pointee.Product(p) }
-                        else if let present(e) = store_enum_id(context, id) { Pointee.Enumeration(e) }
-                        else { Pointee.Store(id) }
-                    },
-                    _ => { throw unsupported(field.span) }
-                }
+                let FieldType.Store(id) = fields[index].field_type
+                let store = read context.types.store
+                let expected = if let present(scalar) = DataType.Store(id).scalar() {
+                    Pointee.Scalar(scalar)
+                } else if let present(pid) = store.product_of(DataType.Store(id)) {
+                    Pointee.Product(pid)
+                } else if let present(eid) = store.enumeration_of(DataType.Store(id)) {
+                    Pointee.Enumeration(eid)
+                } else if !store.is_byte_tail_field(fields[index].field_type) &&
+                    !store.is_mutable_region_bytes_field(fields[index].field_type) &&
+                    store.field_region_product_of(fields[index].field_type).is_none() &&
+                    store.field_erased_mut_write_of(fields[index].field_type).is_none() &&
+                    store.field_erased_pointer_of(fields[index].field_type).is_none() &&
+                    store.field_slice_of(fields[index].field_type).is_none() &&
+                    store.array_of(DataType.Store(id)).is_none() &&
+                    store.optional_payload_of(DataType.Store(id)).is_none() &&
+                    store.outcome_of(DataType.Store(id)).is_none() &&
+                    store.byte_slice_pointer_of(DataType.Store(id)).is_none() &&
+                    !store.is_text_data(DataType.Store(id)) && !store.is_callable(id) {
+                    Pointee.Store(id)
+                } else { throw unsupported(field.span) }
                 matches = matches && actual.identity_key() == expected.identity_key()
             }
             matches
@@ -130,14 +139,11 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                     let present(app) = context.declarations[map_prod.module_index].products[map_prod.index].application.as_view(),
                     context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"Map",
                     app.arguments.len() >= 2usize {
-                    let val_expected = match app.arguments[1usize] {
-                        TypeIdentity.Named(Pointee.Scalar(s)) => present(ValueType.Concrete(s)),
-                        TypeIdentity.Named(Pointee.Product(p)) => present(ValueType.Product(p)),
-                        TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
-                        TypeIdentity.Optional(p) => present(ValueType.Optional(try copy_payload_from_pointee(p, item.span))),
-                        TypeIdentity.Text => present(ValueType.Text(SliceBacking.Static)),
-                        TypeIdentity.Store(tid) => present(store_value_type(context, tid)),
-                        _ => none
+                    let arg1 = app.arguments[1usize]
+                    let val_expected = if context.types.store.identity_is_erased(arg1) || context.types.store.identity_slice_element(arg1).is_present() {
+                        none
+                    } else {
+                        identity_to_value_type(context, arg1)
                     }
                     let key_id = child(parsed, inner_args, 0u32)
                     let val_id = child(parsed, arguments, 0u32)
@@ -929,7 +935,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
     }
     if spelling == b"partition_point",
         let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
-        !application.arguments.is_empty(), let TypeIdentity.Named(pointee) = application.arguments[0usize],
+        !application.arguments.is_empty(), let present(pointee) = context.types.store.identity_pointee(application.arguments[0usize]),
         let present(element) = SliceElement.from_pointee(pointee),
         let present(alloc_root) = context.libraries.get(b"alloc".to_vec()),
         let present(vector) = declared_module(context.sources, *alloc_root, b"vec".to_vec()),
@@ -946,7 +952,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
     }
     if (spelling == b"sort_by_key" || spelling == b"sort_unstable_by") && arguments.children.end - arguments.children.begin == 1u32,
         let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
-        !application.arguments.is_empty(), let TypeIdentity.Named(pointee) = application.arguments[0usize],
+        !application.arguments.is_empty(), let present(pointee) = context.types.store.identity_pointee(application.arguments[0usize]),
         let present(alloc_root) = context.libraries.get(b"alloc".to_vec()),
         let present(vector) = declared_module(context.sources, *alloc_root, b"vec".to_vec()),
         vector.index == application.origin.module_index,
@@ -962,7 +968,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
     }
     if (spelling == b"retain" || spelling == b"retain_mut") && arguments.children.end - arguments.children.begin == 1u32,
         let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
-        !application.arguments.is_empty(), let TypeIdentity.Named(pointee) = application.arguments[0usize],
+        !application.arguments.is_empty(), let present(pointee) = context.types.store.identity_pointee(application.arguments[0usize]),
         let present(alloc_root) = context.libraries.get(b"alloc".to_vec()),
         let present(vec_mod) = declared_module(context.sources, *alloc_root, b"vec".to_vec()),
         let present(deq_mod) = declared_module(context.sources, *alloc_root, b"vec_deque".to_vec()),
@@ -983,7 +989,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
     }
     if spelling == b"resize_with" && arguments.children.end - arguments.children.begin == 2u32,
         let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
-        !application.arguments.is_empty(), let TypeIdentity.Named(pointee) = application.arguments[0usize],
+        !application.arguments.is_empty(), let present(pointee) = context.types.store.identity_pointee(application.arguments[0usize]),
         let present(alloc_root) = context.libraries.get(b"alloc".to_vec()),
         let present(vec_mod) = declared_module(context.sources, *alloc_root, b"vec".to_vec()),
         vec_mod.index == application.origin.module_index,
@@ -1000,7 +1006,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
     }
     if spelling == b"as_mut_slice" && arguments.children.begin == arguments.children.end,
         let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
-        !application.arguments.is_empty(), let TypeIdentity.Named(pointee) = application.arguments[0usize],
+        !application.arguments.is_empty(), let present(pointee) = context.types.store.identity_pointee(application.arguments[0usize]),
         let present(element) = SliceElement.from_pointee(pointee),
         !(if let SliceElement.Byte = element { true } else { false }),
         let present(alloc_root) = context.libraries.get(b"alloc".to_vec()),
@@ -1041,15 +1047,9 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                     encode_hash_type(a0vt)
                 } else if !context.type_arguments.is_empty() {
                     let ga0 = context.type_arguments[0usize]
-                    let vt0 = match ga0 {
-                        GenericArgument.Named(Pointee.Scalar(s)) => present(ValueType.Concrete(s)),
-                        GenericArgument.Named(Pointee.Product(p)) => present(ValueType.Product(p)),
-                        GenericArgument.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
-                        GenericArgument.Text => present(ValueType.Text(SliceBacking.Static)),
-                        GenericArgument.Slice(Pointee.Scalar(Scalar.U8)) => present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)),
-                        GenericArgument.Store(tid) => present(store_value_type(context, tid)),
-                        _ => none
-                    }
+                    let vt0 = if let GenericArgument.Store(tid) = ga0 {
+                        identity_to_value_type(context, TypeIdentity.Store(tid))
+                    } else { none }
                     if let present(v) = vt0 { encode_hash_type(v) } else { none }
                 } else { none }
             } {
@@ -1079,7 +1079,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             if let present(d) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, hm.as_slice().to_vec())),
                 let present(fi) = context.declarations[d.module_index].definition_ids[d.index] {
                 present(FunctionId(d.module_index, fi))
-            } else if has_generic_extension_member(context.sources, context.declarations, context.package_mounts,
+            } else if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                 context.libraries, product, b"hash".to_vec(), false) {
                 body.product_demand = present(ProductDemand.GenericMethod(product, take hm, callee.span))
                 throw unsupported(callee.span)
@@ -1139,7 +1139,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             if let present(d) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, wm.as_slice().to_vec())),
                 let present(fi) = context.declarations[d.module_index].definition_ids[d.index] {
                 present(FunctionId(d.module_index, fi))
-            } else if has_generic_extension_member(context.sources, context.declarations, context.package_mounts,
+            } else if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                 context.libraries, product, b"write_to".to_vec(), false) {
                 body.product_demand = present(ProductDemand.GenericMethod(product, take wm, callee.span))
                 throw unsupported(callee.span)
@@ -1220,7 +1220,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             throw CheckError(CheckPhase.Ownership, callee.span, "cannot invoke a destructor directly")
         }
         if arguments.children.begin == arguments.children.end &&
-            ref_cell_payload(context.declarations, context.layouts, product).is_present() {
+            ref_cell_payload(context.types.store, context.declarations, context.layouts, product).is_present() {
             if spelling == b"try_borrow_unguarded" {
                 try super.super.require_call_safety(true, body.unsafe_context, callee.span)
             } else if spelling == b"get_mut", let present(place) = placed.as_view(), !place.target.writable {
@@ -1229,15 +1229,16 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         }
         if (spelling == b"borrow_mut" || spelling == b"borrow" || spelling == b"try_borrow_mut" || spelling == b"try_borrow") &&
             arguments.children.begin == arguments.children.end,
-            let present(pt) = ref_cell_payload(context.declarations, context.layouts, product),
+            let present(pt) = ref_cell_payload(context.types.store, context.declarations, context.layouts, product),
             let present(core_root) = context.libraries.get(b"core".to_vec()),
             let present(cell_mod) = declared_module(context.sources, *core_root, b"cell".to_vec()) {
             let is_try = spelling == b"try_borrow_mut" || spelling == b"try_borrow"
             let is_mut = spelling == b"borrow_mut" || spelling == b"try_borrow_mut"
             let guard_name = if is_mut { b"RefMut".to_vec() } else { b"Ref".to_vec() }
             if let present(found_guard) = context.declarations[cell_mod.index].type_names.get(guard_name),
-                let NominalType.Product(guard_origin) = *found_guard {
-                let elem_ga = GenericArgument.Named(pt)
+                let NominalType.Product(guard_origin) = *found_guard,
+                let present(guard_id) = context.types.store.find_identity_named(pt) {
+                let elem_ga = GenericArgument.Store(guard_id.id())
                 let present(guard_prod) = dependent_product_instance(context.declarations, guard_origin, elem_ga) else {
                     body.product_demand = present(ProductDemand.UnaryDefault(guard_origin, elem_ga, callee.span))
                     throw unsupported(callee.span)
@@ -1266,24 +1267,28 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             let present(cell_mod) = declared_module(context.sources, *core_root, b"cell".to_vec()),
             app.origin.module_index == cell_mod.index,
             context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"Cell" {
-            let elem_vt_opt: ValueType? = match app.arguments[0usize] {
-                TypeIdentity.Named(Pointee.Scalar(s)) => present(ValueType.Concrete(s)),
-                TypeIdentity.Named(Pointee.Product(p)) =>
-                    if spelling != b"get" || context.declarations[p.module_index].products[p.index].copyable {
-                        present(ValueType.Product(p))
-                    } else { none },
-                TypeIdentity.Named(Pointee.Enumeration(e)) =>
-                    if spelling != b"get" || context.declarations[e.module_index].enumerations[e.index].copyable {
-                        present(ValueType.Enumeration(e))
-                    } else { none },
-                TypeIdentity.Optional(p) =>
-                    present(ValueType.Optional(try copy_payload_from_pointee(p, callee.span))),
-                TypeIdentity.Store(tid) =>
-                    if spelling != b"get" || context.types.store.is_copy(tid) {
-                        present(store_value_type(context, tid))
-                    } else { none },
-                _ => none
-            }
+            let arg0 = app.arguments[0usize]
+            let store = read context.types.store
+            let elem_vt_opt: ValueType? = if let present(cp) = store.identity_optional_payload(arg0) {
+                present(ValueType.Optional(cp))
+            } else if let present(pt) = store.identity_pointee(arg0) {
+                match pt {
+                    Pointee.Scalar(s) => present(ValueType.Concrete(s)),
+                    Pointee.Product(p) =>
+                        if spelling != b"get" || context.declarations[p.module_index].products[p.index].copyable {
+                            present(ValueType.Product(p))
+                        } else { none },
+                    Pointee.Enumeration(e) =>
+                        if spelling != b"get" || context.declarations[e.module_index].enumerations[e.index].copyable {
+                            present(ValueType.Enumeration(e))
+                        } else { none },
+                    Pointee.Store(tid) =>
+                        if spelling != b"get" || store.is_copy(tid) {
+                            present(store_value_type(context, tid))
+                        } else { none },
+                    _ => none
+                }
+            } else { none }
             if let present(elem_vt) = elem_vt_opt {
                 if let present(place) = placed.as_view() {
                     try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared)
@@ -1321,13 +1326,8 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 let guard_name = if is_mut { b"RefMut".to_vec() } else { b"Ref".to_vec() }
                 if let present(found_guard) = context.declarations[cell_mod.index].type_names.get(guard_name),
                     let NominalType.Product(guard_origin) = *found_guard {
-                    let ga = match arg0 {
-                        TypeIdentity.Named(pt) => present(GenericArgument.Named(pt)),
-                        TypeIdentity.Optional(pt) => present(GenericArgument.Optional(pt)),
-                        TypeIdentity.Slice(pt) => present(GenericArgument.Slice(pt)),
-                        TypeIdentity.Text => present(GenericArgument.Text),
-                        TypeIdentity.Store(tid) => present(store_generic_arg(context, tid)),
-                        _ => none
+                    let ga = if context.types.store.identity_erased_shape(arg0).is_present() { none } else {
+                        identity_to_generic_arg(context, arg0)
                     }
                     if let present(elem_ga) = ga {
                         let present(guard_prod) = dependent_product_instance(context.declarations, guard_origin, elem_ga) else {
@@ -1352,14 +1352,16 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 }
             }
             if (origin_name == b"RefMut" || origin_name == b"Ref") && (spelling == b"get_mut" || spelling == b"get_ref") {
-                let inner_res = match arg0 {
-                    TypeIdentity.Named(Pointee.Product(p)) =>
-                        present(if spelling == b"get_mut" { ValueType.Product(p) } else { ValueType.ReadProduct(p) }),
-                    TypeIdentity.Named(Pointee.Scalar(s)) => present(ValueType.Concrete(s)),
-                    TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
-                    TypeIdentity.Store(tid) => present(store_value_type(context, tid)),
-                    _ => none
-                }
+                let inner_res = if let present(pt) = context.types.store.identity_pointee(arg0) {
+                    match pt {
+                        Pointee.Product(p) =>
+                            present(if spelling == b"get_mut" { ValueType.Product(p) } else { ValueType.ReadProduct(p) }),
+                        Pointee.Scalar(s) => present(ValueType.Concrete(s)),
+                        Pointee.Enumeration(e) => present(ValueType.Enumeration(e)),
+                        Pointee.Store(tid) => present(store_value_type(context, tid)),
+                        _ => none
+                    }
+                } else { none }
                 if inner_res.is_present() {
                     body.record(id, Fact(inner_res, present(Binding.Ext(15u8, 4u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
                     return ReceiverCall.Checked(inner_res)
@@ -1369,23 +1371,25 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         if (spelling == b"last" || spelling == b"first") && arguments.children.begin == arguments.children.end,
             let present(app) = context.declarations[product.module_index].products[product.index].application.as_view(),
             !app.arguments.is_empty() {
-            let opt_cp = match app.arguments[0usize] {
-                TypeIdentity.Named(Pointee.Scalar(s)) => present(mettle_types.CopyPayload.Scalar(s)),
-                TypeIdentity.Named(Pointee.Product(p)) =>
-                    present(if context.declarations[p.module_index].products[p.index].copyable {
-                        mettle_types.CopyPayload.Product(p)
-                    } else {
-                        mettle_types.CopyPayload.ReadProduct(p)
-                    }),
-                TypeIdentity.Named(Pointee.Enumeration(e)) =>
-                    present(if context.declarations[e.module_index].enumerations[e.index].copyable {
-                        mettle_types.CopyPayload.Enumeration(e)
-                    } else {
-                        mettle_types.CopyPayload.ReadEnumeration(e)
-                    }),
-                TypeIdentity.Store(tid) => present(mettle_types.CopyPayload.Store(tid)),
-                _ => none
-            }
+            let opt_cp = if let present(pt) = context.types.store.identity_pointee(app.arguments[0usize]) {
+                match pt {
+                    Pointee.Scalar(s) => present(mettle_types.CopyPayload.Scalar(s)),
+                    Pointee.Product(p) =>
+                        present(if context.declarations[p.module_index].products[p.index].copyable {
+                            mettle_types.CopyPayload.Product(p)
+                        } else {
+                            mettle_types.CopyPayload.ReadProduct(p)
+                        }),
+                    Pointee.Enumeration(e) =>
+                        present(if context.declarations[e.module_index].enumerations[e.index].copyable {
+                            mettle_types.CopyPayload.Enumeration(e)
+                        } else {
+                            mettle_types.CopyPayload.ReadEnumeration(e)
+                        }),
+                    Pointee.Store(tid) => present(mettle_types.CopyPayload.Store(tid)),
+                    _ => none
+                }
+            } else { none }
             if let present(cp) = opt_cp {
                 if let present(place) = placed.as_view() {
                     try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared)
@@ -1416,7 +1420,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 return ReceiverCall.Checked(res)
             }
         }
-        if has_generic_extension_member(context.sources, context.declarations, context.package_mounts,
+        if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
             context.libraries, product, try name(bytes, parsed, member), false) {
             let method_name = try name(bytes, parsed, member)
             body.product_demand = present(ProductDemand.GenericMethod(product, take method_name, callee.span))
@@ -1544,11 +1548,9 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             try loan_place(mut body, place, receiver_id, operand, receiver_node.span, reachable, LoanMode.Exclusive)
         }
         let split_flags: u8 = if is_mut && is_arr && placed.is_present() { 2u8 } else { is_mut as u8 }
-        let comp = if is_mut { TupleComponent.MutBytes } else if is_txt { TupleComponent.StaticText } else { TupleComponent.StaticBytes }
-        var key = List<(usize, usize, usize)>()
-        comp.append_key(mut key)
-        comp.append_key(mut key)
-        if let present(tuple_id) = context.tuples.get(key) {
+        let comp = if is_mut { ValueType.ByteSlicePointer(PointerAccess.Mut) } else if is_txt { ValueType.Text(SliceBacking.Static) } else { ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) }
+        if let present(key) = tuple_key_from_values(context.types.store, [comp, comp]),
+            let present(tuple_id) = context.tuples.get(key) {
             let res = present(ValueType.Product(*tuple_id))
             body.record(id, Fact(res, present(Binding.Ext(33u8, split_flags, receiver_id, mid_id, NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
@@ -1606,28 +1608,19 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
     }
     if !body.required_constant && spelling == b"to_vec",
         let present(actual) = input, arguments.children.begin == arguments.children.end {
-        let elem_arg = if actual.is_bytes() { present(GenericArgument.Named(Pointee.Scalar(Scalar.U8))) }
+        let elem_arg = if actual.is_bytes() { present(GenericArgument.Store(mettle_types.store.records.TypeId.u8())) }
             else if let present((se, _)) = actual.slice() {
-                match se {
-                    SliceElement.Byte => present(GenericArgument.Named(Pointee.Scalar(Scalar.U8))),
-                    SliceElement.Scalar(s) => present(GenericArgument.Named(Pointee.Scalar(s))),
-                    SliceElement.Product(p) => present(GenericArgument.Named(Pointee.Product(p))),
-                    SliceElement.Enumeration(e) => present(GenericArgument.Named(Pointee.Enumeration(e))),
-                    SliceElement.Optional(cp) => match cp {
-                        mettle_types.CopyPayload.Scalar(s) => present(GenericArgument.Optional(Pointee.Scalar(s))),
-                        mettle_types.CopyPayload.Product(p) | mettle_types.CopyPayload.ReadProduct(p) => present(GenericArgument.Optional(Pointee.Product(p))),
-                        mettle_types.CopyPayload.Enumeration(e) | mettle_types.CopyPayload.ReadEnumeration(e) => present(GenericArgument.Optional(Pointee.Enumeration(e))),
-                        mettle_types.CopyPayload.Store(id) => present(GenericArgument.Optional(Pointee.Store(id))),
-                        mettle_types.CopyPayload.Text | mettle_types.CopyPayload.Callable(_) | mettle_types.CopyPayload.Erased(_) => none
-                    },
-                    SliceElement.Store(id) => present(GenericArgument.Store(id)),
-                    SliceElement.Text => none
-                }
+                if let SliceElement.Optional(cp) = se {
+                    if let present(dt) = context.types.store.find_optional_data(cp) { present(GenericArgument.Store(dt.id())) } else { none }
+                } else if let present(pt) = slice_element_to_pointee(se),
+                    let present(id) = context.types.store.find_identity_named(pt) {
+                    present(GenericArgument.Store(id.id()))
+                } else { none }
             } else if let ValueType.Store(tid) = actual {
                 let (inner, _, _) = store_unwrap_view(context, tid)
-                if store_is_bytes(context, inner) { present(GenericArgument.Named(Pointee.Scalar(Scalar.U8))) }
+                if store_is_bytes(context, inner) { present(GenericArgument.Store(mettle_types.store.records.TypeId.u8())) }
                 else if let present((elem_tid, _, _)) = store_index_info(context, inner) {
-                    present(store_generic_arg(context, elem_tid))
+                    present(GenericArgument.Store(elem_tid))
                 } else { none }
             } else { none }
         // Owned elements are cloned one by one through the element's own clone method.
@@ -1645,7 +1638,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             if let present(d) = context.declarations[p.module_index].inherent_methods.get((0u8, p.index, b"clone".to_vec())),
                 let present(fi) = context.declarations[d.module_index].definition_ids[d.index] {
                 clone_fn = present(FunctionId(d.module_index, fi))
-            } else if has_generic_extension_member(context.sources, context.declarations, context.package_mounts,
+            } else if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                 context.libraries, p, b"clone".to_vec(), false) {
                 body.product_demand = present(ProductDemand.GenericMethod(p, b"clone".to_vec(), callee.span))
                 throw unsupported(callee.span)
@@ -2131,15 +2124,16 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                     throw CheckError(CheckPhase.Type, node(parsed, arg0).span, "split pattern must be Text or char")
                 }
             }
-            var key = List<(usize, usize, usize)>()
-            TupleComponent.StaticText.append_key(mut key)
-            TupleComponent.StaticText.append_key(mut key)
-            let present(tuple_id) = context.tuples.get(key) else {
+            let comp = ValueType.Text(SliceBacking.Static)
+            let tuple_id = if let present(key) = tuple_key_from_values(context.types.store, [comp, comp]),
+                let present(tid) = context.tuples.get(key) {
+                *tid
+            } else {
                 body.product_demand = present(ProductDemand.TupleExpr(context.owner.module_index, id,
-                    alloc.vec.from_array([TupleComponent.StaticText, TupleComponent.StaticText]), item.span))
+                    alloc.vec.from_array([comp, comp]), item.span))
                 throw unsupported(item.span)
             }
-            let res = if av.is_present() { present(ValueType.Optional(mettle_types.CopyPayload.Product(*tuple_id))) } else { none }
+            let res = if av.is_present() { present(ValueType.Optional(mettle_types.CopyPayload.Product(tuple_id))) } else { none }
             body.record(id, Fact(res, present(Binding.TextSplit(3u8, receiver_id, arg0)), none))
             return ReceiverCall.Checked(res)
         }
@@ -2820,17 +2814,17 @@ fn check_float_receiver<region r>(read context: Context<region r>, mut body: Bod
         }
     }
     if spelling == b"sin_cos" && argc == 0u32 {
-        var key = List<(usize, usize, usize)>()
-        let c0 = TupleComponent.Pointee(Pointee.Scalar(sc))
-        let c1 = TupleComponent.Pointee(Pointee.Scalar(sc))
-        c0.append_key(mut key)
-        c1.append_key(mut key)
-        let present(tuple_id) = context.tuples.get(key) else {
+        let c0 = ValueType.Concrete(sc)
+        let c1 = ValueType.Concrete(sc)
+        let tuple_id = if let present(key) = tuple_key_from_values(context.types.store, [c0, c1]),
+            let present(tid) = context.tuples.get(key) {
+            *tid
+        } else {
             body.product_demand = present(ProductDemand.TupleExpr(context.owner.module_index, id,
                 alloc.vec.from_array([c0, c1]), member))
             throw unsupported(member)
         }
-        let res = present(ValueType.Product(*tuple_id))
+        let res = present(ValueType.Product(tuple_id))
         body.record(id, Fact(res, present(Binding.Ext(44u8, 55u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
         return present(ReceiverCall.Checked(res))
     }
@@ -2936,17 +2930,17 @@ fn check_scalar_receiver<region r>(read context: Context<region r>, mut body: Bo
             try require_value_type(context, mut body, av, exp_arg, node(parsed, arg0).span)
             completes = av.is_present()
         }
-        var key = List<(usize, usize, usize)>()
-        let c0 = TupleComponent.Pointee(Pointee.Scalar(sc))
-        let c1 = TupleComponent.Pointee(Pointee.Scalar(Scalar.Bool))
-        c0.append_key(mut key)
-        c1.append_key(mut key)
-        let present(tuple_id) = context.tuples.get(key) else {
+        let c0 = ValueType.Concrete(sc)
+        let c1 = ValueType.Concrete(Scalar.Bool)
+        let tuple_id = if let present(key) = tuple_key_from_values(context.types.store, [c0, c1]),
+            let present(tid) = context.tuples.get(key) {
+            *tid
+        } else {
             body.product_demand = present(ProductDemand.TupleExpr(context.owner.module_index, id,
                 alloc.vec.from_array([c0, c1]), member))
             throw unsupported(member)
         }
-        let res = if completes { present(ValueType.Product(*tuple_id)) } else { none }
+        let res = if completes { present(ValueType.Product(tuple_id)) } else { none }
         let arg0 = if expected_argc >= 1u32 { child(parsed, arguments, 0u32) } else { NodeId(0u32) }
         body.record(id, Fact(res, present(Binding.ScalarMethod(op, receiver_id, arg0, NodeId(0u32))), none))
         return present(ReceiverCall.Checked(res))
@@ -2957,17 +2951,17 @@ fn check_scalar_receiver<region r>(read context: Context<region r>, mut body: Bo
         let exp_arg = ValueType.Concrete(sc)
         let av = try expression(context, mut body, arg0, reachable, false, false, present(exp_arg))
         try require_value_type(context, mut body, av, exp_arg, node(parsed, arg0).span)
-        var key = List<(usize, usize, usize)>()
-        let c0 = TupleComponent.Pointee(Pointee.Scalar(sc))
-        let c1 = TupleComponent.Pointee(Pointee.Scalar(Scalar.Bool))
-        c0.append_key(mut key)
-        c1.append_key(mut key)
-        let present(tuple_id) = context.tuples.get(key) else {
+        let c0 = ValueType.Concrete(sc)
+        let c1 = ValueType.Concrete(Scalar.Bool)
+        let tuple_id = if let present(key) = tuple_key_from_values(context.types.store, [c0, c1]),
+            let present(tid) = context.tuples.get(key) {
+            *tid
+        } else {
             body.product_demand = present(ProductDemand.TupleExpr(context.owner.module_index, id,
                 alloc.vec.from_array([c0, c1]), member))
             throw unsupported(member)
         }
-        let res = if av.is_present() { present(ValueType.Product(*tuple_id)) } else { none }
+        let res = if av.is_present() { present(ValueType.Product(tuple_id)) } else { none }
         let kind: u8 = if spelling == b"overflowing_add" { 9u8 } else if spelling == b"overflowing_sub" { 10u8 } else { 11u8 }
         body.record(id, Fact(res, present(Binding.Ext(kind, 1u8, receiver_id, arg0, NodeId(0u32))), none))
         return present(ReceiverCall.Checked(res))

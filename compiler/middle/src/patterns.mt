@@ -693,30 +693,39 @@ pub parent fn lower_pattern_test<region r>(mut builder: Builder<region r>, read 
 }
 
 pub parent fn field_data_type(mut types: mettle_types.TypeStore, field: FieldType, span: Span): DataType throws LoweringError {
-    match field {
-        FieldType.Scalar(scalar) => DataType.from_scalar(scalar),
-        FieldType.Array(array) => types.array_data(array),
-        FieldType.Product(target) => types.product_data(target),
-        FieldType.Enumeration(target) => types.enumeration_data(target),
-        FieldType.Slice(Pointee.Scalar(Scalar.U8), SliceBacking.Static) => types.tracked_slice(SliceElement.Byte, SliceBacking.Static),
-        FieldType.Text(SliceBacking.Static) => types.text_data(SliceBacking.Static),
-        FieldType.Text(SliceBacking.Anonymous) => types.text_data(SliceBacking.Anonymous),
-        FieldType.Text(SliceBacking.Parameter(0usize)) => types.text_data(SliceBacking.Anonymous),
-        FieldType.Slice(pointee, SliceBacking.Parameter(0usize)) | FieldType.Slice(pointee, SliceBacking.Parameter(1usize)) => {
-            let present(element) = SliceElement.from_pointee(pointee) else { throw LoweringError.Inconsistent(span) }
-            types.backing_view(SliceBacking.Anonymous, element)
-        },
-        FieldType.RegionProduct(target, 0usize, PointerAccess.Read) => types.place(Pointee.Product(target), PointerAccess.Read),
-        FieldType.RegionProduct(target, 0usize, PointerAccess.Mut) => types.place(Pointee.Product(target), PointerAccess.Mut),
-        FieldType.ErasedMutWrite(target, 0usize) => types.product_data(target),
-        FieldType.Optional(payload) => types.optional_data(payload),
-        FieldType.Outcome(outcome) => types.outcome_data(outcome),
-        FieldType.Callable(id) => types.callable_data(id),
-        FieldType.ByteSlicePointer(access) => types.byte_slice_pointer(access),
-        FieldType.ErasedPointer(_, shape) => types.erased_data(shape),
-        FieldType.Store(id) => DataType.Store(id),
-        _ => { throw LoweringError.Inconsistent(span) }
+    let FieldType.Store(id) = field
+    let dt = DataType.Store(id)
+    if let present(SliceBacking.Parameter(0usize)) = types.text_backing_of(dt) {
+        return types.text_data(SliceBacking.Anonymous)
     }
+    if let present((pointee, backing)) = types.field_slice_of(field) {
+        if let (Pointee.Scalar(Scalar.U8), SliceBacking.Static) = (pointee, backing) {
+            return types.tracked_slice(SliceElement.Byte, SliceBacking.Static)
+        }
+        if let SliceBacking.Parameter(0usize | 1usize) = backing {
+            let present(element) = SliceElement.from_pointee(pointee) else { throw LoweringError.Inconsistent(span) }
+            return types.backing_view(SliceBacking.Anonymous, element)
+        }
+        throw LoweringError.Inconsistent(span)
+    }
+    if let present((target, 0usize, PointerAccess.Read)) = types.field_region_product_of(field) {
+        return types.place(Pointee.Product(target), PointerAccess.Read)
+    }
+    if let present((target, 0usize, PointerAccess.Mut)) = types.field_region_product_of(field) {
+        return types.place(Pointee.Product(target), PointerAccess.Mut)
+    }
+    if let present((target, 0usize)) = types.field_erased_mut_write_of(field) {
+        return types.product_data(target)
+    }
+    if let present((_, shape)) = types.field_erased_pointer_of(field) {
+        return types.erased_data(shape)
+    }
+    if types.field_region_product_of(field).is_present() || types.field_erased_mut_write_of(field).is_present() ||
+        types.is_byte_tail_field(field) || types.is_mutable_region_bytes_field(field) ||
+        types.text_backing_of(dt).is_present() && !(if let present(SliceBacking.Static | SliceBacking.Anonymous) = types.text_backing_of(dt) { true } else { false }) {
+        throw LoweringError.Inconsistent(span)
+    }
+    dt
 }
 
 pub parent fn split_owned_product<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, product: ProductId,

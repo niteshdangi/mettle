@@ -484,7 +484,7 @@ fn generic_annotation(read bytes: [u8], read parsed: Parsed, annotation: SyntaxN
     if let present(index) = try generic_parameter(bytes, parsed, annotation, names) {
         return GenericType.Parameter(index)
     }
-    GenericType.Scalar(try scalar_type(bytes, annotation))
+    GenericType.Store(DataType.from_scalar(try scalar_type(bytes, annotation)).id())
 }
 
 internal fn generic_parameter(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode, read names: List<List<u8>>): usize? throws CheckError {
@@ -551,7 +551,7 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
             found = true
             continue
         }
-        parameters.push(GenericType.Scalar(Scalar.Unit))
+        parameters.push(GenericType.Store(mettle_types.store.records.TypeId.unit()))
     }
     if !found { return none }
     let item = node(parsed, header.declaration)
@@ -560,7 +560,7 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
     for index in 0usize..header.parameters.len() {
         let parameter = node(parsed, header.parameters[index])
         try require_literal_default(bytes, parsed, parameter)
-        if let GenericType.Scalar(_) = parameters[index] {
+        if let GenericType.ReadInterface(_) = parameters[index] {} else {
             let offset = parameter_annotation(parsed, parameter)
             let ann = node(parsed, child(parsed, parameter, offset))
             let mode = if let present(op) = parameter.operation {
@@ -568,44 +568,48 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
                 read bytes[sp.begin as usize..sp.end as usize]
             } else { b"" }
             if mode.is_empty(), let success(sc) = capture scalar_type(bytes, ann) {
-                parameters[index] = GenericType.Scalar(sc)
+                parameters[index] = GenericType.Store(DataType.from_scalar(sc).id())
             } else if mode == b"read" && byte_slice_annotation(bytes, parsed, ann) {
-                parameters[index] = GenericType.Bytes
+                parameters[index] = GenericType.Store(store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic().id())
             } else if mode == b"read" && ann.kind.is(NodeKind.TypeSlice) {
                 if ann.children.end - ann.children.begin == 1u32,
                     let success(resolved_elem) = capture signature_type(store, sources, declarations, layouts, mounts, libraries,
                         owner, node(parsed, child(parsed, ann, 0u32)), true, false, false, true),
                     let present(se) = store.slice_element_from_data(resolved_elem) {
-                    parameters[index] = GenericType.ReadSlice(se)
+                    parameters[index] = GenericType.Store(store.find_backing_view(SliceBacking.Anonymous, se).or_panic().id())
                 } else {
-                    parameters[index] = GenericType.ByteSlicePointer(PointerAccess.Read)
+                    parameters[index] = GenericType.Store(store.byte_slice_pointer(PointerAccess.Read).id())
                 }
             } else if mode == b"read" && ann.kind.is(NodeKind.TypeName),
                 let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, owner, ann) {
-                parameters[index] = GenericType.StaticText
+                parameters[index] = GenericType.Store(store.find_text_data(SliceBacking.Static).or_panic().id())
             } else {
                 match capture signature_type(store, sources, declarations, layouts, mounts, libraries, owner, ann, true, false, mode == b"read", true) {
-                    success(dt) if dt.scalar().is_present() => { let sc = dt.scalar().or_panic(); parameters[index] = if mode == b"mut" { GenericType.MutScalar(sc) } else { GenericType.Scalar(sc) } },
-                    success(dt) if store.product_of(dt).is_present() => {
-                        let p = store.product_of(dt).or_panic()
-                        parameters[index] = if mode == b"mut" { GenericType.MutProduct(p) }
-                            else if mode == b"read" { GenericType.ReadProduct(p) }
-                            else { GenericType.Product(p) }
+                    success(dt) if mode == b"mut" => {
+                        if let present(place) = store.as_place(dt) {
+                            parameters[index] = GenericType.Store(place.id())
+                        } else if dt.scalar().is_present() {
+                            parameters[index] = GenericType.Store(dt.id())
+                        }
                     },
-                    success(view) if store.read_product_place(view).is_present() => { let p = store.read_product_place(view).or_panic(); parameters[index] = GenericType.ReadProduct(p) },
-                    success(dt) if store.read_byte_product_of(dt).is_present() => { parameters[index] = GenericType.ReadByteProduct(store.read_byte_product_of(dt).or_panic()) },
-                    success(dt) if store.tracked_slice_of(dt).is_present() => {
-                        if let present((SliceElement.Byte, SliceBacking.Anonymous | SliceBacking.Static)) = store.tracked_slice_of(dt) { parameters[index] = GenericType.Bytes }
-                    },
+                    success(dt) if store.is_ordering(dt) || store.read_atomic_of(dt).is_present() ||
+                        store.mutable_bytes_of(dt).is_present() || store.region_product_of(dt).is_present() ||
+                        store.exclusive_byte_descriptor_of(dt).is_present() => {},
                     success(dt) if store.text_backing_of(dt).is_present() => {
-                        if let present(SliceBacking.Anonymous | SliceBacking.Static) = store.text_backing_of(dt) { parameters[index] = GenericType.StaticText }
+                        if let present(SliceBacking.Anonymous | SliceBacking.Static) = store.text_backing_of(dt) {
+                            parameters[index] = GenericType.Store(store.find_text_data(SliceBacking.Static).or_panic().id())
+                        }
                     },
-                    success(dt) if store.enumeration_of(dt).is_present() => { parameters[index] = GenericType.Enumeration(store.enumeration_of(dt).or_panic()) },
-                    success(dt) if store.optional_payload_of(dt).is_present() => { parameters[index] = GenericType.Optional(store.optional_payload_of(dt).or_panic()) },
-                    success(dt) if store.byte_slice_pointer_of(dt).is_present() || store.is_ordering(dt) || store.read_atomic_of(dt).is_present() => {},
-                    success(dt) if store.mutable_bytes_of(dt).is_present() || store.region_product_of(dt).is_present() || store.exclusive_byte_descriptor_of(dt).is_present() => {},
-                    success(DataType.Store(tid)) => {
-                        if store.is_pointer(tid) { parameters[index] = GenericType.Store(tid) }
+                    success(dt) if store.tracked_slice_of(dt).is_present() => {
+                        if let present((SliceElement.Byte, SliceBacking.Anonymous | SliceBacking.Static)) = store.tracked_slice_of(dt) {
+                            parameters[index] = GenericType.Store(store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic().id())
+                        }
+                    },
+                    success(dt) if dt.scalar().is_present() || store.product_of(dt).is_present() ||
+                        store.read_product_place(dt).is_present() || store.read_byte_product_of(dt).is_present() ||
+                        store.enumeration_of(dt).is_present() || store.optional_payload_of(dt).is_present() ||
+                        store.is_pointer(dt.id()) => {
+                        parameters[index] = GenericType.Store(dt.id())
                     },
                     _ => {}
                 }
@@ -614,27 +618,20 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
         takes.push(false)
     }
     let result_node = node(parsed, header.result)
-    let result = if result_node.kind.is(NodeKind.Block) { GenericType.Scalar(Scalar.Unit) }
+    let result = if result_node.kind.is(NodeKind.Block) { GenericType.Store(mettle_types.store.records.TypeId.unit()) }
         else {
             match capture signature_type(store, sources, declarations, layouts, mounts, libraries, owner, result_node, true, true, false, true) {
-                success(dt) if store.product_of(dt).is_present() => GenericType.Product(store.product_of(dt).or_panic()),
-                success(view) if store.read_product_place(view).is_present() => { let p = store.read_product_place(view).or_panic(); GenericType.ReadProduct(p) },
-                success(dt) if store.read_byte_product_of(dt).is_present() => GenericType.ReadByteProduct(store.read_byte_product_of(dt).or_panic()),
-                success(dt) if store.enumeration_of(dt).is_present() => GenericType.Enumeration(store.enumeration_of(dt).or_panic()),
-                success(dt) if store.optional_payload_of(dt).is_present() => GenericType.Optional(store.optional_payload_of(dt).or_panic()),
-                success(dt) if dt.scalar().is_present() => { let s = dt.scalar().or_panic(); GenericType.Scalar(s) },
-                success(dt) if store.byte_slice_pointer_of(dt).is_present() => GenericType.ByteSlicePointer(store.byte_slice_pointer_of(dt).or_panic()),
-                success(dt) if store.tracked_slice_of(dt).is_present() || store.text_backing_of(dt).is_present() || store.mutable_bytes_of(dt).is_present() || store.region_product_of(dt).is_present() || store.exclusive_byte_descriptor_of(dt).is_present() => GenericType.Scalar(Scalar.Unit),
-                success(DataType.Store(tid)) => if store.is_pointer(tid) { GenericType.Store(tid) } else { GenericType.Scalar(Scalar.Unit) },
-                _ => GenericType.Scalar(Scalar.Unit)
+                success(dt) if store.product_of(dt).is_present() || store.read_product_place(dt).is_present() ||
+                    store.read_byte_product_of(dt).is_present() || store.enumeration_of(dt).is_present() ||
+                    store.optional_payload_of(dt).is_present() || dt.scalar().is_present() ||
+                    store.byte_slice_pointer_of(dt).is_present() || store.is_pointer(dt.id()) => GenericType.Store(dt.id()),
+                _ => GenericType.Store(mettle_types.store.records.TypeId.unit())
             }
         }
     let error = if let present(id) = header.error {
         let annotation = node(parsed, id)
         match capture signature_type(store, sources, declarations, layouts, mounts, libraries, owner, annotation, true, true, false, true) {
-            success(dt) if store.product_of(dt).is_present() => present(GenericType.Product(store.product_of(dt).or_panic())),
-            success(dt) if store.enumeration_of(dt).is_present() => present(GenericType.Enumeration(store.enumeration_of(dt).or_panic())),
-            success(dt) if dt.scalar().is_present() => { let s = dt.scalar().or_panic(); present(GenericType.Scalar(s)) },
+            success(dt) if store.product_of(dt).is_present() || store.enumeration_of(dt).is_present() || dt.scalar().is_present() => present(GenericType.Store(dt.id())),
             _ => present(GenericType.DeferredResult(id))
         }
     } else { none }

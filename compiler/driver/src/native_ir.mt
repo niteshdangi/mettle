@@ -248,21 +248,8 @@ fn append_data_type(mut out: String, read types: mettle_types.TypeStore, ty: Dat
 }
 
 fn append_type_identity(mut out: String, identity: TypeIdentity): Unit {
-    match identity {
-        TypeIdentity.Named(pointee) => append_pointee(mut out, pointee),
-        TypeIdentity.Text => out.push_str("Text"),
-        TypeIdentity.Slice(pointee) => {
-            out.push('[')
-            append_pointee(mut out, pointee)
-            out.push(']')
-        },
-        TypeIdentity.Optional(pointee) => {
-            append_pointee(mut out, pointee)
-            out.push('?')
-        },
-        TypeIdentity.Erased | TypeIdentity.ErasedView(_) => out.push_str("any"),
-        TypeIdentity.Store(id) => append_format(mut out, f"store#{id.index}")
-    }
+    let id = identity.id()
+    append_format(mut out, f"store#{id.index}")
 }
 
 fn append_ordering(mut out: String, order: AtomicOrdering): Unit {

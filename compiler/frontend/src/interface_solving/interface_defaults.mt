@@ -191,7 +191,7 @@ internal fn specialize_consuming_method<region r>(read context: Context<region r
         throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
     }
     let receiver_span = node(parsed, base).span
-    if !owned_product_value(context.declarations, context.layouts, self_type) {
+    if !owned_product_value(context.types.store, context.declarations, context.layouts, self_type) {
         throw unsupported(receiver_span)
     }
     if !temporary && (try take_owned_place(context, mut body, base, base, reachable, true)).is_none() {
@@ -205,7 +205,7 @@ internal fn specialize_consuming_method<region r>(read context: Context<region r
         return none
     }
     let present(ValueType.Product(other_type)) = actual else { throw unsupported(span) }
-    if !owned_product_value(context.declarations, context.layouts, other_type) { throw unsupported(span) }
+    if !owned_product_value(context.types.store, context.declarations, context.layouts, other_type) { throw unsupported(span) }
     let _ = try context.declarations[contract.module_index].interfaces.read_instance(contract.index, other_type, span)
     let result = if let present(origin) = template {
         let key = binary_product_key(origin, Pointee.Product(self_type), Pointee.Product(other_type))
@@ -213,7 +213,7 @@ internal fn specialize_consuming_method<region r>(read context: Context<region r
             body.product_demand = present(ProductDemand.Binary(BinaryProductDemand(origin, self_type, other_type, span)))
             throw unsupported(span)
         }
-        if !owned_product_value(context.declarations, context.layouts, *product) { throw unsupported(span) }
+        if !owned_product_value(context.types.store, context.declarations, context.layouts, *product) { throw unsupported(span) }
         *product
     } else { other_type }
     if reachable { try body.exclusive_loans.check_activation(mark, member.span) }

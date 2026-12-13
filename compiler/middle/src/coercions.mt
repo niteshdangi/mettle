@@ -89,21 +89,19 @@ fn optional_usize_to_optional<region r>(mut builder: Builder<region r>, read che
     try builder.pop_value(span)
 }
 
-fn product_has_byte_tail(read checked: List<CheckedModule>, p: ProductId): bool {
+fn product_has_byte_tail(read types: mettle_types.TypeStore, read checked: List<CheckedModule>, p: ProductId): bool {
     let product = read checked[p.module_index].products[p.index]
     if !(product.layout.is_none() && product.fields.len() == 1usize) { return false }
     var cur_ft = product.fields[0usize].field_type
     var depth = 0usize
     while depth < 8usize {
-        match cur_ft {
-            FieldType.ByteTail => { return true },
-            FieldType.Product(inner) => {
-                let ip = read checked[inner.module_index].products[inner.index]
-                if ip.fields.len() == 1usize { cur_ft = ip.fields[0usize].field_type; depth += 1usize }
-                else { return false }
-            },
-            _ => { return false }
-        }
+        if types.is_byte_tail_field(cur_ft) { return true }
+        let FieldType.Store(ftid) = cur_ft
+        if let present(inner) = types.product_of(DataType.Store(ftid)) {
+            let ip = read checked[inner.module_index].products[inner.index]
+            if ip.fields.len() == 1usize { cur_ft = ip.fields[0usize].field_type; depth += 1usize }
+            else { return false }
+        } else { return false }
     }
     false
 }
@@ -155,7 +153,7 @@ fn optional_to_byte_slice_pointer<region r>(mut builder: Builder<region r>, read
         builder.emit_value(Operation.ByteSliceToRaw(acc, bv.slot), expected, span)
     } else if let present(p) = builder.types.product_or_place(inner.value_type) {
         let is_pl = builder.types.product_of(inner.value_type).is_none()
-        if product_has_byte_tail(checked, p) {
+        if product_has_byte_tail(builder.types, checked, p) {
             builder.emit_value(Operation.ProjectByteTail(p, inner.slot), anon_bytes, span)
             let bv = try builder.pop_value(span)
             builder.emit_value(Operation.ByteSliceToRaw(acc, bv.slot), expected, span)
@@ -186,7 +184,7 @@ fn optional_to_byte_slice_pointer<region r>(mut builder: Builder<region r>, read
             if pfields.len() == 2usize,
                 let present(fp0) = builder.types.field_pointer_of(pfields[0usize].field_type),
                 let Pointee.Scalar(Scalar.U8) = fp0.pointee,
-                let FieldType.Scalar(Scalar.Usize) = pfields[1usize].field_type {
+                let FieldType.Store(ft1) = pfields[1usize].field_type, DataType.Store(ft1).is_scalar(Scalar.Usize) {
                 let ptr_dt = try field_data_type(mut builder.types, pfields[0usize].field_type, span)
                 builder.emit_value(Operation.Project(p, 0usize, inner.slot), ptr_dt, span)
                 let pv = try builder.pop_value(span)
@@ -653,7 +651,8 @@ pub parent fn coerce_call_arg<region r>(mut builder: Builder<region r>, read che
                     builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, pv.slot)), pty, span)
                     return present(try builder.pop_value(span))
                 }
-                if let FieldType.Product(fp) = sfields[fi].field_type, fp.is(target_p) {
+                let FieldType.Store(sft) = sfields[fi].field_type
+                if let present(fp) = builder.types.product_of(DataType.Store(sft)), fp.is(target_p) {
                     let cur_v = if value.root.is_present() { try builder.read_value(value, span, !builder.types.is_read_place(pty)) }
                         else if is_pl { value }
                         else {
@@ -830,7 +829,7 @@ pub parent fn coerce_value_to<region r>(mut builder: Builder<region r>, read che
             let afields = read checked[ap.module_index].products[ap.index].fields
             if afields.len() == 2usize,
                 builder.types.field_pointer_of(afields[0usize].field_type).is_present(),
-                let FieldType.Scalar(Scalar.Usize) = afields[1usize].field_type {
+                let FieldType.Store(aft1) = afields[1usize].field_type, DataType.Store(aft1).is_scalar(Scalar.Usize) {
                 let ptr_dt = try field_data_type(mut builder.types, afields[0usize].field_type, span)
                 builder.emit_value(Operation.Project(ap, 0usize, value.slot), ptr_dt, span)
                 let pv = try builder.pop_value(span)
@@ -846,7 +845,7 @@ pub parent fn coerce_value_to<region r>(mut builder: Builder<region r>, read che
             let afields = read checked[ap.module_index].products[ap.index].fields
             if afields.len() == 2usize,
                 builder.types.field_pointer_of(afields[0usize].field_type).is_present(),
-                let FieldType.Scalar(Scalar.Usize) = afields[1usize].field_type {
+                let FieldType.Store(aft1) = afields[1usize].field_type, DataType.Store(aft1).is_scalar(Scalar.Usize) {
                 let ptr_dt = try field_data_type(mut builder.types, afields[0usize].field_type, span)
                 builder.emit_value(Operation.Project(ap, 0usize, value.slot), ptr_dt, span)
                 let pv = try builder.pop_value(span)

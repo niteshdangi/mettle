@@ -11,7 +11,7 @@ import super.places.{ indexed_loan_base, loan_place }
 import super.super.types.nominal_types.static_read_pointee
 import super.super.types.type_resolution.copy_payload_from_pointee
 import super.super.interface_solving.interfaces
-import super.store_support.{ require_value_type, scalar_to_store, store_cast_allowed, store_deref_info, store_enum_id, store_field_info, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
+import super.store_support.{ identity_to_value_type, require_value_type, scalar_to_store, store_cast_allowed, store_deref_info, store_enum_id, store_field_info, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 
 fn resolve_local_binding(read body: Body, read spelling: List<u8>): super.super.Local? {
     if let present(symbol) = body.symbols.get(spelling) {
@@ -916,23 +916,9 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                     if let present(app) = header.application.as_view(), !app.arguments.is_empty(),
                         let origin_name = context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice(),
                         origin_name == b"List" || origin_name == b"Deque" {
-                        let elem_vt = match app.arguments[0usize] {
-                            TypeIdentity.Named(Pointee.Scalar(s)) => ValueType.Concrete(s),
-                            TypeIdentity.Named(Pointee.Product(p)) => {
-                                let copyable = context.declarations[p.module_index].products[p.index].copyable
-                                if copyable { ValueType.Product(p) } else { ValueType.ReadProduct(p) }
-                            },
-                            TypeIdentity.Named(Pointee.Enumeration(e)) => ValueType.Enumeration(e),
-                            TypeIdentity.Named(other) => ValueType.from_data(context.types.store, context.types.store.pointee_value_type(other)),
-                            TypeIdentity.Optional(p) => ValueType.Optional(try copy_payload_from_pointee(p, item.span)),
-                            TypeIdentity.Text => ValueType.Text(SliceBacking.Static),
-                            TypeIdentity.Slice(pt) => {
-                                let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(item.span) }
-                                ValueType.TrackedSlice(se, SliceBacking.Anonymous)
-                            },
-                            TypeIdentity.Store(id) => ValueType.Store(id),
-                            TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(item.span) }
-                        }
+                        let arg0 = app.arguments[0usize]
+                        if context.types.store.identity_is_erased(arg0) { throw unsupported(item.span) }
+                        let present(elem_vt) = identity_to_value_type(context, arg0, true) else { throw unsupported(item.span) }
                         if origin_name == b"List" && scalar_index {
                             binding = present(Binding.ListIndex(product))
                         }
@@ -940,37 +926,27 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                     } else if let present(app) = header.application.as_view(), app.arguments.len() >= 2usize,
                         context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"Map" {
                         is_map_index = true
-                        map_key_expected = match app.arguments[0usize] {
-                            TypeIdentity.Named(Pointee.Scalar(s)) => present(ValueType.Concrete(s)),
-                            TypeIdentity.Named(Pointee.Product(p)) => present(ValueType.Product(p)),
-                            TypeIdentity.Named(Pointee.Enumeration(e)) => present(ValueType.Enumeration(e)),
-                            TypeIdentity.Text => present(ValueType.Text(SliceBacking.Static)),
-                            TypeIdentity.Store(id) => present(ValueType.Store(id)),
-                            _ => none
-                        }
-                        let val_vt = match app.arguments[1usize] {
-                            TypeIdentity.Named(Pointee.Scalar(s)) => ValueType.Concrete(s),
-                            TypeIdentity.Named(Pointee.Product(p)) => {
-                                let copyable = context.declarations[p.module_index].products[p.index].copyable
-                                if copyable { ValueType.Product(p) } else { ValueType.ReadProduct(p) }
-                            },
-                            TypeIdentity.Named(Pointee.Enumeration(e)) => ValueType.Enumeration(e),
-                            TypeIdentity.Named(other) => ValueType.from_data(context.types.store, context.types.store.pointee_value_type(other)),
-                            TypeIdentity.Optional(p) => ValueType.Optional(try copy_payload_from_pointee(p, item.span)),
-                            TypeIdentity.Text => ValueType.Text(SliceBacking.Static),
-                            TypeIdentity.Slice(pt) => {
-                                let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(item.span) }
-                                ValueType.TrackedSlice(se, SliceBacking.Anonymous)
-                            },
-                            TypeIdentity.Store(id) => ValueType.Store(id),
-                            TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(item.span) }
-                        }
+                        let key_id = app.arguments[0usize]
+                        map_key_expected = if context.types.store.identity_is_text(key_id) {
+                            present(ValueType.Text(SliceBacking.Static))
+                        } else if let present(pt) = context.types.store.identity_pointee(key_id) {
+                            match pt {
+                                Pointee.Scalar(s) => present(ValueType.Concrete(s)),
+                                Pointee.Product(p) => present(ValueType.Product(p)),
+                                Pointee.Enumeration(e) => present(ValueType.Enumeration(e)),
+                                Pointee.Store(id) => present(ValueType.Store(id)),
+                                _ => none
+                            }
+                        } else { none }
+                        let arg1 = app.arguments[1usize]
+                        if context.types.store.identity_is_erased(arg1) { throw unsupported(item.span) }
+                        let present(val_vt) = identity_to_value_type(context, arg1, true) else { throw unsupported(item.span) }
                         if scalar_index {
                             if let present(d) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, b"get".to_vec())) {
                                 if let present(fi) = context.declarations[d.module_index].definition_ids[d.index] {
                                     binding = present(Binding.MapIndex(FunctionId(d.module_index, fi), child(parsed, item, 0u32), subscript))
                                 }
-                            } else if has_generic_extension_member(context.sources, context.declarations, context.package_mounts,
+                            } else if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                                 context.libraries, product, b"get".to_vec(), false) {
                                 body.product_demand = present(ProductDemand.GenericMethod(product, b"get".to_vec(), item.span))
                                 throw unsupported(item.span)
@@ -1186,10 +1162,12 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                 let (field_index, value) = try product_field(context, product, item)
                 if borrowed { try require_borrow_field(value, item.span) }
                 let field_type = context.layouts[product.module_index][product.index].fields[field_index].field_type
+                let FieldType.Store(ftid) = field_type
                 let value = if let ValueType.RegionProduct(_, backing) = actual {
-                    if let FieldType.Text(SliceBacking.Parameter(_)) = field_type {
+                    if let present(SliceBacking.Parameter(_)) = context.types.store.text_backing_of(DataType.Store(ftid)) {
                         if let SliceBacking.Temporary(_) = backing { value } else { ValueType.Text(backing) }
-                    } else if let FieldType.Slice(_, SliceBacking.Parameter(_)) = field_type, let present((element, _)) = value.slice() {
+                    } else if let present((_, SliceBacking.Parameter(_))) = context.types.store.field_slice_of(field_type),
+                        let present((element, _)) = value.slice() {
                         ValueType.TrackedSlice(element, backing)
                     } else { value }
                 } else { value }

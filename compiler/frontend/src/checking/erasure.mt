@@ -245,12 +245,12 @@ fn owner_unsize<region r>(read context: Context<region r>, source: ProductId, ta
     let from_fields = read context.layouts[source.module_index][source.index].fields
     let to_fields = read context.layouts[target.module_index][target.index].fields
     if from_fields.is_empty() || from_fields.len() != to_fields.len() { return none }
-    let TypeIdentity.ErasedView(shape) = to.arguments[0usize] else { return none }
-    let TypeIdentity.Named(payload) = from.arguments[0usize] else { return none }
+    let present(shape) = context.types.store.identity_erased_shape(to.arguments[0usize]) else { return none }
+    let present(payload) = context.types.store.identity_pointee(from.arguments[0usize]) else { return none }
     let present(pointee_ptr) = context.types.store.field_pointer_of(from_fields[0usize].field_type) else { return none }
     let PointerAccess.Mut = pointee_ptr.access else { return none }
     let pointee = pointee_ptr.pointee
-    let FieldType.ErasedPointer(PointerAccess.Mut, field_shape) = to_fields[0usize].field_type else { return none }
+    let present((PointerAccess.Mut, field_shape)) = context.types.store.field_erased_pointer_of(to_fields[0usize].field_type) else { return none }
     if field_shape != shape || pointee.identity_key() != payload.identity_key() { return none }
     for index in 1usize..from.arguments.len() {
         if from.arguments[index].key() != to.arguments[index].key() { return none }
@@ -294,5 +294,5 @@ internal fn erased_owner<region r>(read context: Context<region r>, target: Prod
     if target.module_index >= context.declarations.len() || target.index >= context.declarations[target.module_index].products.len() { return false }
     let present(to) = context.declarations[target.module_index].products[target.index].application.as_view() else { return false }
     if to.arguments.is_empty() { return false }
-    if let TypeIdentity.ErasedView(_) = to.arguments[0usize] { owner_origin(context, to.origin) } else { false }
+    if context.types.store.identity_erased_shape(to.arguments[0usize]).is_present() { owner_origin(context, to.origin) } else { false }
 }

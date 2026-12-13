@@ -354,13 +354,13 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
     while let present((owner, member, value, at)) = steps.pop() {
         let base_val = builder.types.stored_type(value).or(value)
         let field_ft = checked[owner.module_index].products[owner.index].fields[member].field_type
-        if let FieldType.RegionProduct(target, 0usize, PointerAccess.Mut) = field_ft {
+        if let present((target, 0usize, PointerAccess.Mut)) = builder.types.field_region_product_of(field_ft) {
             let result = if builder.types.is_read_place(address.value_type) { builder.types.place(Pointee.Product(target), PointerAccess.Read) } else { builder.types.place(Pointee.Product(target), PointerAccess.Mut) }
             builder.emit_value(Operation.LoadField(owner, member, address.slot), result, at)
             address = try builder.pop_value(at)
             continue
         }
-        if let FieldType.RegionProduct(target, 0usize, PointerAccess.Read) = field_ft {
+        if let present((target, 0usize, PointerAccess.Read)) = builder.types.field_region_product_of(field_ft) {
             let result = builder.types.place(Pointee.Product(target), PointerAccess.Read)
             builder.emit_value(Operation.LoadField(owner, member, address.slot), result, at)
             address = try builder.pop_value(at)
@@ -510,13 +510,14 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                     builder.emit_value(Operation.LoadField(product, member, deref_base.slot), base_res, span)
                 }
             } else if builder.types.is_read_place(base.value_type) || base.value_type.is(builder.types.place(Pointee.Product(product), PointerAccess.Mut)) {
-                if let FieldType.Optional(mettle_types.CopyPayload.Product(payload)) = field,
+                let FieldType.Store(ftid) = field
+                if let present(mettle_types.CopyPayload.Product(payload)) = builder.types.optional_payload_of(DataType.Store(ftid)),
                     owns_value(checked, builder.types, builder.types.product_data(payload)) {
                     let view = builder.types.optional_cell(payload, PointerAccess.Mut)
                     builder.emit_value(Operation.ProjectStorage(product, member, base.slot), view, span)
                     return
                 }
-                if let FieldType.RegionProduct(_, _, PointerAccess.Read) = field {
+                if let present((_, _, PointerAccess.Read)) = builder.types.field_region_product_of(field) {
                     builder.emit_value(Operation.LoadField(product, member, base.slot), result, span)
                     return
                 }

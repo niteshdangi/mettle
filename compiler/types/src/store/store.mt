@@ -730,6 +730,15 @@ extend TypeStore {
         result
     }
 
+    pub fn find_slice_type(element: TypeId): TypeId? {
+        if let present(existing) = self.lookup.slices.get(element.index) { return present(TypeId(BUILTIN_TYPE_COUNT + *existing)) }
+        for index in self.lookup.synced..self.entries.len() {
+            let ty = self.type_at(index)
+            if self.is_slice(ty) && self.slice(ty).element.same(element) { return present(ty) }
+        }
+        none
+    }
+
     pub fn slice(ty: TypeId): read SliceType from self { read self.slices[self.entry_index(ty)] }
 
     pub mut fn regional_product(origin: TypeId, take fields_input: List<TypeField>, take arguments: List<RegionId>,

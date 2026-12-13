@@ -3,7 +3,7 @@
 // thin pointers are `ptr<read T>`/`ptr<mut T>` store pointers, as in the seed's TypeStore.
 import alloc.hash_map.Map
 import alloc.vec.List
-import super.{ CopyPayload, DataType, EffectPayload, EnumId, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, ThinPointer }
+import super.{ CopyPayload, DataType, EffectPayload, EnumId, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, ThinPointer, TypeIdentity }
 pub import super.{ id_scalar, scalar_id }
 import super.store.records.{ AggregateKind, BUILTIN_TYPE_COUNT, CallableType, ParameterMode, TypeField, TypeId }
 import super.store.regions.{ RegionId, RegionScope }
@@ -60,6 +60,14 @@ pub type NativeNominals {
     pub region_product_of: Map<u32, (ProductId, SliceBacking)>
     pub exclusive_byte_descriptors: Map<(usize, usize, u32), TypeId>
     pub exclusive_byte_descriptor_of: Map<u32, (ProductId, SliceBacking)>
+    pub field_byte_tail: TypeId
+    pub field_mutable_region_bytes: TypeId
+    pub field_region_products: Map<(usize, usize, usize, u8), TypeId>
+    pub field_region_product_of: Map<u32, (ProductId, usize, PointerAccess)>
+    pub field_erased_mut_writes: Map<(usize, usize, usize), TypeId>
+    pub field_erased_mut_write_of: Map<u32, (ProductId, usize)>
+    pub field_erased_pointers: Map<(u8, usize), TypeId>
+    pub field_erased_pointer_of: Map<u32, (PointerAccess, usize)>
 }
 
 extend NativeNominals {
@@ -76,7 +84,11 @@ extend NativeNominals {
             Map<u32, TypeId>(), Map<u32, SliceBacking>(),
             Map<((usize, usize, usize), u32), TypeId>(), Map<u32, (SliceElement, SliceBacking)>(),
             Map<(usize, usize, u32), TypeId>(), Map<u32, (ProductId, SliceBacking)>(),
-            Map<(usize, usize, u32), TypeId>(), Map<u32, (ProductId, SliceBacking)>())
+            Map<(usize, usize, u32), TypeId>(), Map<u32, (ProductId, SliceBacking)>(),
+            TypeId.unknown(), TypeId.unknown(),
+            Map<(usize, usize, usize, u8), TypeId>(), Map<u32, (ProductId, usize, PointerAccess)>(),
+            Map<(usize, usize, usize), TypeId>(), Map<u32, (ProductId, usize)>(),
+            Map<(u8, usize), TypeId>(), Map<u32, (PointerAccess, usize)>())
     }
 }
 
@@ -394,12 +406,26 @@ extend TypeStore {
                 }
             }
         }
+        let _ = self.field_byte_tail()
+        let _ = self.field_mutable_region_bytes()
+        for e_idx in 0usize..self.native.erasures.len() {
+            let _ = self.field_erased_pointer(PointerAccess.Read, e_idx)
+            let _ = self.field_erased_pointer(PointerAccess.Mut, e_idx)
+        }
         let stored = self.entries.len()
         for index in 0usize..stored {
             let ty = self.type_at(index)
             if self.native_product(ty).is_present() || self.native_enumeration(ty).is_present() || self.is_array(ty) ||
                 self.is_optional(ty) || self.is_product(ty) || self.is_pointer(ty) || self.is_slice(ty) || self.is_erased(ty) {
                 { let copied0 = ty; payloads.push(copied0) }
+            }
+            if self.is_array(ty) || self.is_erased(ty) {
+                let _ = self.slice_type(ty)
+            }
+            if self.is_pointer(ty) || self.is_optional(ty) || self.is_array(ty) {
+                var opt_comps = List<TypeId>()
+                { let copied0 = ty; opt_comps.push(copied0) }
+                let _ = self.structural(AggregateKind.Optional, take opt_comps)
             }
             if self.is_product(ty) && !self.native_product(ty).is_present() && !self.native_enumeration(ty).is_present() {
                 let _ = self.tracked_slice(SliceElement.Store(ty), SliceBacking.Anonymous)
@@ -472,6 +498,12 @@ extend TypeStore {
                 var rpcomps = List<TypeId>()
                 { let copied0 = prod_rview; rpcomps.push(copied0) }
                 let _ = self.structural(AggregateKind.Optional, take rpcomps)
+                let _ = self.field_region_product(id, 0usize, PointerAccess.Read)
+                let _ = self.field_region_product(id, 0usize, PointerAccess.Mut)
+                let _ = self.field_region_product(id, 1usize, PointerAccess.Read)
+                let _ = self.field_region_product(id, 1usize, PointerAccess.Mut)
+                let _ = self.field_erased_mut_write(id, 0usize)
+                let _ = self.field_erased_mut_write(id, 1usize)
             }
         }
         for payload in payloads.as_slice() {
@@ -1234,5 +1266,217 @@ extend TypeStore {
     pub fn is_c_vararg(value: DataType): bool {
         if self.is_thin_pointer(value) { return true }
         value.is_c_vararg()
+    }
+
+    pub mut fn identity_named(pointee: Pointee): TypeIdentity {
+        TypeIdentity.Store(self.pointee_type(pointee))
+    }
+
+    pub fn find_identity_named(pointee: Pointee): TypeIdentity? {
+        if let present(tid) = self.find_pointee(pointee) { present(TypeIdentity.Store(tid)) } else { none }
+    }
+
+    pub mut fn identity_slice(pointee: Pointee): TypeIdentity {
+        let elem = self.pointee_type(pointee)
+        if elem.is_unknown() { TypeIdentity.unknown() } else { TypeIdentity.Store(self.slice_type(elem)) }
+    }
+
+    pub fn find_identity_slice(pointee: Pointee): TypeIdentity? {
+        let present(elem) = self.find_pointee(pointee) else { return none }
+        if let present(tid) = self.find_slice_type(elem) { present(TypeIdentity.Store(tid)) } else { none }
+    }
+
+    pub mut fn identity_optional(payload: CopyPayload): TypeIdentity {
+        TypeIdentity.Store(self.optional_data(payload).id())
+    }
+
+    pub fn find_identity_optional(payload: CopyPayload): TypeIdentity? {
+        if let present(dt) = self.find_optional_data(payload) { present(TypeIdentity.Store(dt.id())) } else { none }
+    }
+
+    pub mut fn identity_text(): TypeIdentity {
+        TypeIdentity.Store(self.text_data(SliceBacking.Static).id())
+    }
+
+    pub fn find_identity_text(): TypeIdentity? {
+        if let present(dt) = self.find_text_data(SliceBacking.Static) { present(TypeIdentity.Store(dt.id())) } else { none }
+    }
+
+    pub mut fn identity_erased(shape: usize): TypeIdentity {
+        TypeIdentity.Store(self.register_native_erased(shape))
+    }
+
+    pub fn find_identity_erased(shape: usize): TypeIdentity? {
+        if let present(found) = self.native.erasures.get(shape) { present(TypeIdentity.Store(*found)) } else { none }
+    }
+
+    pub fn identity_is_text(identity: TypeIdentity): bool {
+        self.is_text_data(DataType.Store(identity.id()))
+    }
+
+    pub fn identity_erased_shape(identity: TypeIdentity): usize? {
+        self.erased_of(DataType.Store(identity.id()))
+    }
+
+    pub fn identity_is_erased(identity: TypeIdentity): bool {
+        let tid = identity.id()
+        tid.is_unknown() || self.erased_of(DataType.Store(tid)).is_present()
+    }
+
+    pub fn identity_slice_element(identity: TypeIdentity): Pointee? {
+        let tid = identity.id()
+        if self.is_slice(tid) { present(self.pointee_form(self.slice(tid).element)) } else { none }
+    }
+
+    pub fn identity_optional_payload(identity: TypeIdentity): CopyPayload? {
+        self.optional_payload_of(DataType.Store(identity.id()))
+    }
+
+    pub fn identity_pointee(identity: TypeIdentity): Pointee? {
+        let tid = identity.id()
+        if tid.is_unknown() || self.is_text_data(DataType.Store(tid)) || self.is_slice(tid) ||
+            self.erased_of(DataType.Store(tid)).is_present() { return none }
+        present(self.pointee_form(tid))
+    }
+
+    pub mut fn field_byte_tail(): FieldType {
+        if self.native.field_byte_tail.is_unknown() {
+            self.native.field_byte_tail = self.declare_product(b"<byte_tail>".to_vec(), false)
+        }
+        FieldType.Store(self.native.field_byte_tail)
+    }
+
+    pub fn find_field_byte_tail(): FieldType? {
+        if self.native.field_byte_tail.is_unknown() { none } else { present(FieldType.Store(self.native.field_byte_tail)) }
+    }
+
+    pub fn is_byte_tail_field(field: FieldType): bool {
+        if let FieldType.Store(ty) = field {
+            !self.native.field_byte_tail.is_unknown() && ty.same(self.native.field_byte_tail)
+        } else { false }
+    }
+
+    pub mut fn field_mutable_region_bytes(): FieldType {
+        if self.native.field_mutable_region_bytes.is_unknown() {
+            self.native.field_mutable_region_bytes = self.declare_product(b"<mut_region_bytes>".to_vec(), false)
+        }
+        FieldType.Store(self.native.field_mutable_region_bytes)
+    }
+
+    pub fn find_field_mutable_region_bytes(): FieldType? {
+        if self.native.field_mutable_region_bytes.is_unknown() { none } else { present(FieldType.Store(self.native.field_mutable_region_bytes)) }
+    }
+
+    pub fn is_mutable_region_bytes_field(field: FieldType): bool {
+        if let FieldType.Store(ty) = field {
+            !self.native.field_mutable_region_bytes.is_unknown() && ty.same(self.native.field_mutable_region_bytes)
+        } else { false }
+    }
+
+    pub mut fn field_region_product(id: ProductId, reg: usize, access: PointerAccess): FieldType {
+        let tag = if let PointerAccess.Mut = access { 1u8 } else { 0u8 }
+        let key = (id.module_index, id.index, reg, tag)
+        if let present(found) = self.native.field_region_products.get(key) { return FieldType.Store(*found) }
+        let tid = self.declare_product(b"<field_region_product>".to_vec(), false)
+        let tkey = tid.index
+        { let k = key; let v = tid; let _ = self.native.field_region_products.insert(k, v) }
+        { let k = tkey; let v = (id, reg, access); let _ = self.native.field_region_product_of.insert(k, v) }
+        FieldType.Store(tid)
+    }
+
+    pub fn find_field_region_product(id: ProductId, reg: usize, access: PointerAccess): FieldType? {
+        let tag = if let PointerAccess.Mut = access { 1u8 } else { 0u8 }
+        if let present(found) = self.native.field_region_products.get((id.module_index, id.index, reg, tag)) {
+            present(FieldType.Store(*found))
+        } else { none }
+    }
+
+    pub fn field_region_product_of(field: FieldType): (ProductId, usize, PointerAccess)? {
+        if let FieldType.Store(ty) = field, let present(found) = self.native.field_region_product_of.get(ty.index) {
+            present(*found)
+        } else { none }
+    }
+
+    pub mut fn field_erased_mut_write(id: ProductId, reg: usize): FieldType {
+        let key = (id.module_index, id.index, reg)
+        if let present(found) = self.native.field_erased_mut_writes.get(key) { return FieldType.Store(*found) }
+        let tid = self.declare_product(b"<erased_mut_write>".to_vec(), false)
+        let tkey = tid.index
+        { let k = key; let v = tid; let _ = self.native.field_erased_mut_writes.insert(k, v) }
+        { let k = tkey; let v = (id, reg); let _ = self.native.field_erased_mut_write_of.insert(k, v) }
+        FieldType.Store(tid)
+    }
+
+    pub fn find_field_erased_mut_write(id: ProductId, reg: usize): FieldType? {
+        if let present(found) = self.native.field_erased_mut_writes.get((id.module_index, id.index, reg)) {
+            present(FieldType.Store(*found))
+        } else { none }
+    }
+
+    pub fn field_erased_mut_write_of(field: FieldType): (ProductId, usize)? {
+        if let FieldType.Store(ty) = field, let present(found) = self.native.field_erased_mut_write_of.get(ty.index) {
+            present(*found)
+        } else { none }
+    }
+
+    pub mut fn field_erased_pointer(access: PointerAccess, shape: usize): FieldType {
+        let tag = if let PointerAccess.Mut = access { 1u8 } else { 0u8 }
+        let key = (tag, shape)
+        if let present(found) = self.native.field_erased_pointers.get(key) { return FieldType.Store(*found) }
+        let tid = self.declare_product(b"<erased_ptr>".to_vec(), true)
+        let tkey = tid.index
+        { let k = key; let v = tid; let _ = self.native.field_erased_pointers.insert(k, v) }
+        { let k = tkey; let v = (access, shape); let _ = self.native.field_erased_pointer_of.insert(k, v) }
+        FieldType.Store(tid)
+    }
+
+    pub fn find_field_erased_pointer(access: PointerAccess, shape: usize): FieldType? {
+        let tag = if let PointerAccess.Mut = access { 1u8 } else { 0u8 }
+        if let present(found) = self.native.field_erased_pointers.get((tag, shape)) {
+            present(FieldType.Store(*found))
+        } else { none }
+    }
+
+    pub fn field_erased_pointer_of(field: FieldType): (PointerAccess, usize)? {
+        if let FieldType.Store(ty) = field, let present(found) = self.native.field_erased_pointer_of.get(ty.index) {
+            present(*found)
+        } else { none }
+    }
+
+    pub fn field_slice_element(pointee: Pointee): SliceElement {
+        match pointee {
+            Pointee.Scalar(Scalar.U8) => SliceElement.Byte,
+            Pointee.Scalar(s) => SliceElement.Scalar(s),
+            Pointee.Product(p) => SliceElement.Product(p),
+            Pointee.Enumeration(e) => SliceElement.Enumeration(e),
+            Pointee.Optional(cp) => SliceElement.Optional(cp),
+            Pointee.Store(id) => SliceElement.Store(id),
+            Pointee.Array(a) => SliceElement.Store(self.find_array_data(a).or_panic().id())
+        }
+    }
+
+    pub mut fn field_slice(pointee: Pointee, backing: SliceBacking): FieldType {
+        let elem = self.field_slice_element(pointee)
+        FieldType.Store(self.tracked_slice(elem, backing).id())
+    }
+
+    pub fn find_field_slice(pointee: Pointee, backing: SliceBacking): FieldType? {
+        let elem = self.field_slice_element(pointee)
+        if let present(dt) = self.find_tracked_slice(elem, backing) { present(FieldType.Store(dt.id())) } else { none }
+    }
+
+    pub fn field_slice_of(field: FieldType): (Pointee, SliceBacking)? {
+        let FieldType.Store(ty) = field else { return none }
+        let present((se, backing)) = self.tracked_slice_of(DataType.Store(ty)) else { return none }
+        let pt = match se {
+            SliceElement.Byte => Pointee.Scalar(Scalar.U8),
+            SliceElement.Scalar(s) => Pointee.Scalar(s),
+            SliceElement.Product(p) => Pointee.Product(p),
+            SliceElement.Enumeration(e) => Pointee.Enumeration(e),
+            SliceElement.Optional(cp) => Pointee.Optional(cp),
+            SliceElement.Store(id) => Pointee.Store(id),
+            SliceElement.Text => Pointee.Store(self.native.text_anon)
+        }
+        present((pt, backing))
     }
 }

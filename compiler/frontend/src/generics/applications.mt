@@ -96,27 +96,32 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
                 registry.store.optional_data(try copy_payload_from_pointee(pointee, inner.span))
             } else if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32,
                 let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), parsed, node(parsed, child(parsed, annotation, 0u32))))) {
-                match *argument {
-                    TypeIdentity.Named(Pointee.Scalar(scalar)) => DataType.from_scalar(scalar),
-                    TypeIdentity.Named(Pointee.Product(product)) => {
-                        let base = declarations[product.module_index].products.len()
-                        let p_copy = if product.index < base { declarations[product.module_index].products[product.index].copyable }
-                            else { applications.pending[product.module_index][product.index - base].copyable }
-                        copyable = copyable && p_copy
-                        registry.store.product_data(product)
-                    },
-                    TypeIdentity.Named(Pointee.Enumeration(enumeration)) => {
-                        let base = declarations[enumeration.module_index].enumerations.len()
-                        let e_copy = if enumeration.index < base { declarations[enumeration.module_index].enumerations[enumeration.index].copyable }
-                            else { applications.enum_pending[enumeration.module_index][enumeration.index - base].copyable }
-                        copyable = copyable && e_copy
-                        registry.store.enumeration_data(enumeration)
-                    },
-                    TypeIdentity.Named(other) => registry.store.pointee_value_type(other),
-                    TypeIdentity.Optional(pointee) => registry.store.optional_data(try copy_payload_from_pointee(pointee, annotation.span)),
-                    TypeIdentity.Store(tid) => DataType.Store(tid),
-                    TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(annotation.span) }
-                }
+                let ident = *argument
+                if let present(cp) = registry.store.identity_optional_payload(ident) {
+                    registry.store.optional_data(cp)
+                } else if let present(pt) = registry.store.identity_pointee(ident) {
+                    match pt {
+                        Pointee.Scalar(scalar) => DataType.from_scalar(scalar),
+                        Pointee.Product(product) => {
+                            let base = declarations[product.module_index].products.len()
+                            let p_copy = if product.index < base { declarations[product.module_index].products[product.index].copyable }
+                                else { applications.pending[product.module_index][product.index - base].copyable }
+                            copyable = copyable && p_copy
+                            registry.store.product_data(product)
+                        },
+                        Pointee.Enumeration(enumeration) => {
+                            let base = declarations[enumeration.module_index].enumerations.len()
+                            let e_copy = if enumeration.index < base { declarations[enumeration.module_index].enumerations[enumeration.index].copyable }
+                                else { applications.enum_pending[enumeration.module_index][enumeration.index - base].copyable }
+                            copyable = copyable && e_copy
+                            registry.store.enumeration_data(enumeration)
+                        },
+                        other => registry.store.pointee_value_type(other)
+                    }
+                } else if !ident.is_unknown() && !registry.store.identity_is_text(ident) &&
+                    registry.store.identity_slice_element(ident).is_none() && !registry.store.identity_is_erased(ident) {
+                    DataType.Store(ident.id())
+                } else { throw unsupported(annotation.span) }
             } else {
                 match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                     mut applications, substitutions, TypeWork.Target(owner, annotation, TypeBindings.Outer, depth + 1usize, false)) {
@@ -146,17 +151,17 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
     applications.enum_pending[owner][slot].copyable = copyable
 }
 
-internal fn ref_cell_header(read sources: List<SourceModule>, core: usize, payload: Pointee): ProductHeader {
+internal fn ref_cell_header(mut store: mettle_types.TypeStore, read sources: List<SourceModule>, core: usize, payload: Pointee): ProductHeader {
     let parsed = read source_file(sources, core).syntax
     let root = parsed.root
     let declaration = root.or_panic()
     let fields = alloc.vec.from_array([
-        ProductField(List<u8>(), FieldType.Scalar(Scalar.Isize), 0u64, false, declaration),
+        ProductField(List<u8>(), FieldType.Store(DataType.from_scalar(Scalar.Isize).id()), 0u64, false, declaration),
         ProductField(List<u8>(), match payload {
-            Pointee.Scalar(scalar) => FieldType.Scalar(scalar),
-            Pointee.Product(product) => FieldType.Product(product),
-            Pointee.Enumeration(enumeration) => FieldType.Enumeration(enumeration),
-            other => FieldType.Optional(other.optional_payload().or_panic())
+            Pointee.Scalar(scalar) => FieldType.Store(DataType.from_scalar(scalar).id()),
+            Pointee.Product(product) => FieldType.Store(store.product_data(product).id()),
+            Pointee.Enumeration(enumeration) => FieldType.Store(store.enumeration_data(enumeration).id()),
+            other => FieldType.Store(store.optional_data(other.optional_payload().or_panic()).id())
         }, 0u64, false, declaration)
     ])
     ProductHeader(declaration, b"core.cell.RefCell".to_vec(), node(parsed, declaration), Map<List<u8>, usize>(),
@@ -171,7 +176,7 @@ internal fn intern_ref_cell(read sources: List<SourceModule>, mut declarations: 
     let id = ProductId(core, declarations[core].products.len() + applications.pending[core].len())
     let entry = id
     let _ = declarations[core].ref_cells.insert(take key, entry)
-    var header = ref_cell_header(sources, core, payload)
+    var header = ref_cell_header(mut registry.store, sources, core, payload)
     register_tuple_product(sources, declarations, libraries, mut registry, id, header.tuple_fields.as_view().or_panic().as_slice())
     applications.pending[core].push(take header)
     id
@@ -229,38 +234,61 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
         let application = applications.pending[owner][slot].application.as_view().or_panic()
         let header = read declarations[owner].products[application.origin.index]
         if header.name.as_slice() == b"RefCell" {
-            fields.push(ProductField(b"borrow".to_vec(), FieldType.Scalar(Scalar.Isize), 0u64, false, header.declaration))
+            fields.push(ProductField(b"borrow".to_vec(), FieldType.Store(DataType.from_scalar(Scalar.Isize).id()), 0u64, false, header.declaration))
         }
         let payload = if !application.arguments.is_empty() {
-            match application.arguments[0usize] {
-                TypeIdentity.Named(Pointee.Scalar(scalar)) => FieldType.Scalar(scalar),
-                TypeIdentity.Named(Pointee.Product(product)) => FieldType.Product(product),
-                TypeIdentity.Named(Pointee.Enumeration(enumeration)) => FieldType.Enumeration(enumeration),
-                TypeIdentity.Named(other) => FieldType.Optional(other.optional_payload().or_panic()),
-                TypeIdentity.Optional(pointee) => FieldType.Optional(try copy_payload_from_pointee(pointee, application.span)),
-                TypeIdentity.Store(tid) => FieldType.Store(tid),
-                TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => FieldType.Scalar(Scalar.Unit)
-            }
-        } else { FieldType.Scalar(Scalar.Unit) }
+            let arg0 = application.arguments[0usize]
+            if let present(cp) = registry.store.identity_optional_payload(arg0) {
+                FieldType.Store(registry.store.optional_data(cp).id())
+            } else if let present(pt) = registry.store.identity_pointee(arg0) {
+                match pt {
+                    Pointee.Scalar(scalar) => FieldType.Store(DataType.from_scalar(scalar).id()),
+                    Pointee.Product(product) => FieldType.Store(registry.store.product_data(product).id()),
+                    Pointee.Enumeration(enumeration) => FieldType.Store(registry.store.enumeration_data(enumeration).id()),
+                    other => FieldType.Store(registry.store.optional_data(other.optional_payload().or_panic()).id())
+                }
+            } else if arg0.is_unknown() || registry.store.identity_is_text(arg0) ||
+                registry.store.identity_slice_element(arg0).is_present() || registry.store.identity_is_erased(arg0) {
+                FieldType.Store(DataType.from_scalar(Scalar.Unit).id())
+            } else { FieldType.Store(arg0.id()) }
+        } else { FieldType.Store(DataType.from_scalar(Scalar.Unit).id()) }
         fields.push(ProductField(b"value".to_vec(), payload, 0u64, false, header.declaration))
         if header.name.as_slice() == b"MaybeUninit" && !application.arguments.is_empty() {
-            let copyable = match application.arguments[0usize] {
-                TypeIdentity.Named(Pointee.Scalar(_)) => true,
-                TypeIdentity.Named(Pointee.Product(product) | Pointee.Optional(mettle_types.CopyPayload.Product(product))) | TypeIdentity.Optional(Pointee.Product(product)) => {
-                    let base = declarations[product.module_index].products.len()
-                    if product.index < base { declarations[product.module_index].products[product.index].copyable }
-                    else { applications.pending[product.module_index][product.index - base].copyable }
-                },
-                TypeIdentity.Named(Pointee.Enumeration(enumeration) | Pointee.Optional(mettle_types.CopyPayload.Enumeration(enumeration))) | TypeIdentity.Optional(Pointee.Enumeration(enumeration)) => {
-                    let base = declarations[enumeration.module_index].enumerations.len()
-                    if enumeration.index < base { declarations[enumeration.module_index].enumerations[enumeration.index].copyable }
-                    else { applications.enum_pending[enumeration.module_index][enumeration.index - base].copyable }
-                },
-                TypeIdentity.Optional(Pointee.Scalar(_)) | TypeIdentity.Named(_) => true,
-                TypeIdentity.Optional(_) => false,
-                TypeIdentity.Store(tid) => registry.store.is_copy(tid),
-                TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => false
-            }
+            let arg0 = application.arguments[0usize]
+            let copyable = if let present(cp) = registry.store.identity_optional_payload(arg0) {
+                match cp {
+                    mettle_types.CopyPayload.Scalar(_) => true,
+                    mettle_types.CopyPayload.Product(product) => {
+                        let base = declarations[product.module_index].products.len()
+                        if product.index < base { declarations[product.module_index].products[product.index].copyable }
+                        else { applications.pending[product.module_index][product.index - base].copyable }
+                    },
+                    mettle_types.CopyPayload.Enumeration(enumeration) => {
+                        let base = declarations[enumeration.module_index].enumerations.len()
+                        if enumeration.index < base { declarations[enumeration.module_index].enumerations[enumeration.index].copyable }
+                        else { applications.enum_pending[enumeration.module_index][enumeration.index - base].copyable }
+                    },
+                    _ => false
+                }
+            } else if let present(pt) = registry.store.identity_pointee(arg0) {
+                match pt {
+                    Pointee.Product(product) => {
+                        let base = declarations[product.module_index].products.len()
+                        if product.index < base { declarations[product.module_index].products[product.index].copyable }
+                        else { applications.pending[product.module_index][product.index - base].copyable }
+                    },
+                    Pointee.Enumeration(enumeration) => {
+                        let base = declarations[enumeration.module_index].enumerations.len()
+                        if enumeration.index < base { declarations[enumeration.module_index].enumerations[enumeration.index].copyable }
+                        else { applications.enum_pending[enumeration.module_index][enumeration.index - base].copyable }
+                    },
+                    Pointee.Store(tid) => registry.store.is_copy(tid),
+                    _ => true
+                }
+            } else if arg0.is_unknown() || registry.store.identity_is_text(arg0) ||
+                registry.store.identity_slice_element(arg0).is_present() || registry.store.identity_is_erased(arg0) {
+                false
+            } else { registry.store.is_copy(arg0.id()) }
             applications.pending[owner][slot].copyable = copyable
         }
         let application = core.mem.replace(mut applications.pending[owner][slot].application, none).or_panic()
@@ -281,19 +309,18 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
             let target = node(definition.syntax, child(definition.syntax, annotation, 0u32))
             let spelling = read definition.bytes[target.span.begin as usize..target.span.end as usize]
             if let present(argument) = substitutions.get(spelling.to_vec()) {
-                match *argument {
-                    TypeIdentity.ErasedView(shape) => FieldType.ErasedPointer(access, shape),
-                    TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased => FieldType.ByteSlicePointer(access),
-                    TypeIdentity.Named(pointee) =>
-                        FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, access, pointee)),
-                    TypeIdentity.Optional(pointee) =>
-                        FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, access,
-                            Pointee.from_optional(try copy_payload_from_pointee(pointee, target.span)))),
-                    TypeIdentity.Store(tid) =>
-                        FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, access, Pointee.Store(tid)))
+                let arg = *argument
+                if let present(shape) = registry.store.identity_erased_shape(arg) {
+                    registry.store.field_erased_pointer(access, shape)
+                } else if arg.is_unknown() || registry.store.identity_is_text(arg) || registry.store.identity_slice_element(arg).is_present() {
+                    FieldType.Store(registry.store.byte_slice_pointer(access).id())
+                } else if let present(pointee) = registry.store.identity_pointee(arg) {
+                    FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, access, pointee))
+                } else {
+                    FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, access, Pointee.Store(arg.id())))
                 }
             } else if target.kind.is(NodeKind.TypeSlice) {
-                FieldType.ByteSlicePointer(access)
+                FieldType.Store(registry.store.byte_slice_pointer(access).id())
             } else if target.kind.is(NodeKind.TypePointer) {
                 FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, access, Pointee.Scalar(Scalar.Usize)))
             } else {
@@ -305,18 +332,20 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
             let inner = node(definition.syntax, child(definition.syntax, annotation, 0u32))
             if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32,
                 let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, inner, 0u32))))) {
-                match *argument {
-                    TypeIdentity.Named(pointee) | TypeIdentity.Optional(pointee) => FieldType.Optional(try copy_payload_from_pointee(pointee, inner.span)),
-                    TypeIdentity.Store(tid) => if registry.store.is_pointer(tid) { FieldType.Store(tid) } else { FieldType.Optional(mettle_types.CopyPayload.Store(tid)) },
-                    TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(inner.span) }
-                }
+                let arg = *argument
+                if let present(cp) = registry.store.identity_optional_payload(arg) {
+                    FieldType.Store(registry.store.optional_data(cp).id())
+                } else if let present(pointee) = registry.store.identity_pointee(arg) {
+                    if let Pointee.Store(tid) = pointee, registry.store.is_pointer(tid) { FieldType.Store(tid) }
+                    else { FieldType.Store(registry.store.optional_data(try copy_payload_from_pointee(pointee, inner.span)).id()) }
+                } else { throw unsupported(inner.span) }
             } else {
                 match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                     mut applications, substitutions, TypeWork.Target(owner, inner, TypeBindings.Outer, depth + 1usize, false)) {
                     Pointee.Scalar(Scalar.Never) => { throw unsupported(inner.span) },
-                    Pointee.Scalar(scalar) => FieldType.Optional(mettle_types.CopyPayload.Scalar(scalar)),
-                    Pointee.Product(product) => FieldType.Optional(mettle_types.CopyPayload.Product(product)),
-                    Pointee.Enumeration(enumeration) => FieldType.Optional(mettle_types.CopyPayload.Enumeration(enumeration)),
+                    Pointee.Scalar(scalar) => FieldType.Store(registry.store.optional_data(mettle_types.CopyPayload.Scalar(scalar)).id()),
+                    Pointee.Product(product) => FieldType.Store(registry.store.optional_data(mettle_types.CopyPayload.Product(product)).id()),
+                    Pointee.Enumeration(enumeration) => FieldType.Store(registry.store.optional_data(mettle_types.CopyPayload.Enumeration(enumeration)).id()),
                     _ => { throw unsupported(inner.span) }
                 }
             }
@@ -332,24 +361,26 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                         mut applications, substitutions, TypeWork.Target(owner, elem_node, TypeBindings.Outer, depth + 1usize, false)),
                         !(if let Pointee.Scalar(Scalar.U8) = elem_pt { true } else { false }),
                         mettle_types.SliceElement.from_pointee(elem_pt).is_present() {
-                        FieldType.Slice(elem_pt, SliceBacking.Parameter(1usize))
+                        registry.store.field_slice(elem_pt, SliceBacking.Parameter(1usize))
                     } else {
-                        FieldType.ByteSlicePointer(PointerAccess.Read)
+                        FieldType.Store(registry.store.byte_slice_pointer(PointerAccess.Read).id())
                     }
                 } else {
-                    FieldType.ByteSlicePointer(PointerAccess.Read)
+                    FieldType.Store(registry.store.byte_slice_pointer(PointerAccess.Read).id())
                 }
             } else if pointee.kind.is(NodeKind.TypeErased) || is_text {
-                FieldType.ByteSlicePointer(PointerAccess.Read)
+                FieldType.Store(registry.store.byte_slice_pointer(PointerAccess.Read).id())
             } else if pointee.kind.is(NodeKind.TypeName) && pointee.children.end - pointee.children.begin == 1u32,
                 let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, pointee, 0u32))))) {
-                match *argument {
-                    TypeIdentity.ErasedView(shape) => FieldType.ErasedPointer(PointerAccess.Read, shape),
-                    TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased => FieldType.ByteSlicePointer(PointerAccess.Read),
-                    TypeIdentity.Named(pt) | TypeIdentity.Optional(pt) =>
-                        FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, pt)),
-                    TypeIdentity.Store(tid) =>
-                        FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, Pointee.Store(tid)))
+                let arg = *argument
+                if let present(shape) = registry.store.identity_erased_shape(arg) {
+                    registry.store.field_erased_pointer(PointerAccess.Read, shape)
+                } else if arg.is_unknown() || registry.store.identity_is_text(arg) || registry.store.identity_slice_element(arg).is_present() {
+                    FieldType.Store(registry.store.byte_slice_pointer(PointerAccess.Read).id())
+                } else if let present(pt) = registry.store.identity_pointee(arg) {
+                    FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, pt))
+                } else {
+                    FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, Pointee.Store(arg.id())))
                 }
             } else if let success(pt) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                 mut applications, substitutions, TypeWork.Target(owner, pointee, TypeBindings.Outer, depth + 1usize, false)) {
@@ -365,70 +396,74 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 if let present(index) = template.regions.get(spelling) { present(*index) } else { none }
             } else { none }
             if pointee.kind.is(NodeKind.TypeSlice) || pointee.kind.is(NodeKind.TypeErased) {
-                FieldType.ByteSlicePointer(PointerAccess.Mut)
+                FieldType.Store(registry.store.byte_slice_pointer(PointerAccess.Mut).id())
             } else if pointee.kind.is(NodeKind.TypeName) && pointee.children.end - pointee.children.begin == 1u32,
                 let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, pointee, 0u32))))) {
-                match *argument {
-                    TypeIdentity.ErasedView(shape) => FieldType.ErasedPointer(PointerAccess.Mut, shape),
-                    TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased => FieldType.ByteSlicePointer(PointerAccess.Mut),
-                    TypeIdentity.Named(Pointee.Product(product)) =>
-                        if let present(index) = binder { FieldType.RegionProduct(product, index, PointerAccess.Mut) }
-                        else { FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Mut, Pointee.Product(product))) },
-                    TypeIdentity.Named(pt) | TypeIdentity.Optional(pt) =>
-                        FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Mut, pt)),
-                    TypeIdentity.Store(tid) =>
-                        FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Mut, Pointee.Store(tid)))
+                let arg = *argument
+                if let present(shape) = registry.store.identity_erased_shape(arg) {
+                    registry.store.field_erased_pointer(PointerAccess.Mut, shape)
+                } else if arg.is_unknown() || registry.store.identity_is_text(arg) || registry.store.identity_slice_element(arg).is_present() {
+                    FieldType.Store(registry.store.byte_slice_pointer(PointerAccess.Mut).id())
+                } else if let present(Pointee.Product(product)) = registry.store.identity_pointee(arg) {
+                    if let present(index) = binder { registry.store.field_region_product(product, index, PointerAccess.Mut) }
+                    else { FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Mut, Pointee.Product(product))) }
+                } else if let present(pt) = registry.store.identity_pointee(arg) {
+                    FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Mut, pt))
+                } else {
+                    FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Mut, Pointee.Store(arg.id())))
                 }
             } else if let success(pt) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                 mut applications, substitutions, TypeWork.Target(owner, pointee, TypeBindings.Outer, depth + 1usize, false)) {
                 if let Pointee.Product(product) = pt, let present(index) = binder {
-                    FieldType.RegionProduct(product, index, PointerAccess.Mut)
+                    registry.store.field_region_product(product, index, PointerAccess.Mut)
                 } else { FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Mut, pt)) }
             } else {
                 FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
             }
         } else if annotation.kind.is(NodeKind.TypeArray) {
-            FieldType.Array(try scalar_array_annotation(definition.bytes.as_slice(), definition.syntax, annotation))
+            FieldType.Store(registry.store.array_data(try scalar_array_annotation(definition.bytes.as_slice(), definition.syntax, annotation)).id())
         } else if annotation.kind.is(NodeKind.TypeCallable) {
             FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
         } else if let present(scalar) = try atomic_scalar_field(sources, declarations, mounts[sources[owner].package_index], libraries, owner, annotation) {
-            FieldType.Scalar(scalar)
+            FieldType.Store(DataType.from_scalar(scalar).id())
         } else if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32,
             let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, annotation, 0u32))))) {
-            match *argument {
-                TypeIdentity.Named(Pointee.Scalar(scalar)) => FieldType.Scalar(scalar),
-                TypeIdentity.Named(Pointee.Product(product)) => FieldType.Product(product),
-                TypeIdentity.Named(Pointee.Enumeration(enumeration)) => FieldType.Enumeration(enumeration),
-                TypeIdentity.Named(other) => FieldType.Optional(other.optional_payload().or_panic()),
-                TypeIdentity.Optional(pointee) => FieldType.Optional(try copy_payload_from_pointee(pointee, annotation.span)),
-                TypeIdentity.Store(tid) => FieldType.Store(tid),
-                TypeIdentity.Slice(_) | TypeIdentity.Text | TypeIdentity.Erased | TypeIdentity.ErasedView(_) => { throw unsupported(annotation.span) }
-            }
+            let arg = *argument
+            if let present(cp) = registry.store.identity_optional_payload(arg) {
+                FieldType.Store(registry.store.optional_data(cp).id())
+            } else if let present(pt) = registry.store.identity_pointee(arg) {
+                match pt {
+                    Pointee.Scalar(scalar) => FieldType.Store(DataType.from_scalar(scalar).id()),
+                    Pointee.Product(product) => FieldType.Store(registry.store.product_data(product).id()),
+                    Pointee.Enumeration(enumeration) => FieldType.Store(registry.store.enumeration_data(enumeration).id()),
+                    other => FieldType.Store(registry.store.optional_data(other.optional_payload().or_panic()).id())
+                }
+            } else if arg.is_unknown() || registry.store.identity_is_text(arg) ||
+                registry.store.identity_slice_element(arg).is_present() || registry.store.identity_is_erased(arg) {
+                throw unsupported(annotation.span)
+            } else { FieldType.Store(arg.id()) }
         } else {
             match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                 mut applications, substitutions, TypeWork.Target(owner, annotation, TypeBindings.Outer, depth + 1usize, false)) {
-                Pointee.Scalar(scalar) => FieldType.Scalar(scalar),
-                Pointee.Product(product) => FieldType.Product(product),
-                Pointee.Enumeration(enumeration) => FieldType.Enumeration(enumeration),
-                other => FieldType.Optional(other.optional_payload().or_panic())
+                Pointee.Scalar(scalar) => FieldType.Store(DataType.from_scalar(scalar).id()),
+                Pointee.Product(product) => FieldType.Store(registry.store.product_data(product).id()),
+                Pointee.Enumeration(enumeration) => FieldType.Store(registry.store.enumeration_data(enumeration).id()),
+                other => FieldType.Store(registry.store.optional_data(other.optional_payload().or_panic()).id())
             }
         }
         // A direct type parameter makes Copy conditional on its concrete field type.
         if applications.pending[owner][slot].copyable && annotation.kind.is(NodeKind.TypeName) &&
             substitutions.contains_key(definition.bytes.as_slice()[annotation.span.begin as usize..annotation.span.end as usize].to_vec()) {
-            let field_copy = match ty {
-                FieldType.Product(p) => {
-                    let base = declarations[p.module_index].products.len()
-                    if p.index < base { declarations[p.module_index].products[p.index].copyable }
-                    else { applications.pending[p.module_index][p.index - base].copyable }
-                },
-                FieldType.Enumeration(e) => {
-                    let base = declarations[e.module_index].enumerations.len()
-                    if e.index < base { declarations[e.module_index].enumerations[e.index].copyable }
-                    else { applications.enum_pending[e.module_index][e.index - base].copyable }
-                },
-                _ => true
-            }
+            let FieldType.Store(ty_id) = ty
+            let field_copy = if let present(p) = registry.store.product_of(DataType.Store(ty_id)) {
+                let base = declarations[p.module_index].products.len()
+                if p.index < base { declarations[p.module_index].products[p.index].copyable }
+                else { applications.pending[p.module_index][p.index - base].copyable }
+            } else if let present(e) = registry.store.enumeration_of(DataType.Store(ty_id)) {
+                let base = declarations[e.module_index].enumerations.len()
+                if e.index < base { declarations[e.module_index].enumerations[e.index].copyable }
+                else { applications.enum_pending[e.module_index][e.index - base].copyable }
+            } else { true }
             if !field_copy { applications.pending[owner][slot].copyable = false }
         }
         fields.push(ProductField(take spelling, ty, 0u64, exported, field_id))
@@ -618,7 +653,7 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     read constants: List<Constant>, mut registry: TypeRegistry): ProductApplications throws CheckError {
     var applications = ProductApplications(Map<(usize, usize, List<(usize, usize, usize)>), ProductId>(),
-        List<List<ProductHeader>>(), Map<List<(usize, usize, usize)>, ProductId>(), List<(ProductId, usize)>(),
+        List<List<ProductHeader>>(), Map<List<u32>, ProductId>(), List<(ProductId, usize)>(),
         Map<(usize, usize, List<(usize, usize, usize)>), EnumId>(), List<List<Enumeration>>(), List<(EnumId, usize)>())
     for _ in 0usize..sources.len() {
         applications.pending.push(List<ProductHeader>())
@@ -869,8 +904,9 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
                         wrapper.copyable || wrapper.destructor.is_present() { continue }
                 }
                 let origin = try consuming_result_origin(sources, declarations, mounts, libraries, bound.module_index, shape)
+                let receiver_arg = registry.store.identity_named(Pointee.Product(resolved_receiver))
                 let _ = intern_product_application(sources, declarations, libraries, mut registry, mut applications, origin,
-                    alloc.vec.from_array([TypeIdentity.Named(Pointee.Product(resolved_receiver))]), result.span, 0usize)
+                    alloc.vec.from_array([receiver_arg]), result.span, 0usize)
             }
         }
     }
@@ -900,8 +936,8 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
                     }
                 }
                 if application.arguments.len() == 2usize {
-                    if let TypeIdentity.Named(first) = application.arguments[0usize],
-                        let TypeIdentity.Named(second) = application.arguments[1usize] {
+                    if let present(first) = registry.store.identity_pointee(application.arguments[0usize]),
+                        let present(second) = registry.store.identity_pointee(application.arguments[1usize]) {
                         let _ = declarations[owner].binary_product_instances.insert(
                             binary_product_key(application.origin, first, second), id)
                     }

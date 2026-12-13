@@ -1108,8 +1108,8 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
         let fields = read checked[p.module_index].products[p.index].fields
         if checked[p.module_index].products[p.index].name.as_slice() == b"List" && fields.len() == 4usize,
             let present(fpt) = builder.types.field_pointer_of(fields[0usize].field_type),
-            let FieldType.Scalar(Scalar.Usize) = fields[1usize].field_type,
-            let FieldType.Scalar(Scalar.Usize) = fields[2usize].field_type {
+            let FieldType.Store(ft1) = fields[1usize].field_type, DataType.Store(ft1).is_scalar(Scalar.Usize),
+            let FieldType.Store(ft2) = fields[2usize].field_type, DataType.Store(ft2).is_scalar(Scalar.Usize) {
             let elem_pt = fpt.pointee
             var l_pl = try builder.read_value(left, at)
             if builder.types.stored_type(l_pl.value_type).is_none() {
@@ -1656,7 +1656,8 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
                 found_list = present(cur_p)
                 break
             }
-            if cf.len() == 1usize, let FieldType.Product(inner) = cf[0usize].field_type {
+            if cf.len() == 1usize, let FieldType.Store(ft0) = cf[0usize].field_type,
+                let present(inner) = builder.types.product_of(DataType.Store(ft0)) {
                 cur_p = inner
                 depth += 1usize
             } else { break }
@@ -1664,7 +1665,8 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
         let b_eq = if let present(list_p) = found_list {
             var walk_p = elem_p
             while !walk_p.is(list_p) {
-                let FieldType.Product(inner) = checked[walk_p.module_index].products[walk_p.index].fields[0usize].field_type else { break }
+                let FieldType.Store(wft) = checked[walk_p.module_index].products[walk_p.index].fields[0usize].field_type
+                let present(inner) = builder.types.product_of(DataType.Store(wft)) else { break }
                 builder.emit_value(Operation.ProjectStorage(walk_p, 0usize, lp.slot), builder.types.place(Pointee.Product(inner), PointerAccess.Read), at)
                 lp = try builder.pop_value(at)
                 builder.emit_value(Operation.ProjectStorage(walk_p, 0usize, rp.slot), builder.types.place(Pointee.Product(inner), PointerAccess.Read), at)
@@ -1725,14 +1727,16 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
         }
         var all_scalar = !fields.is_empty() && left.root.is_none() && right.root.is_none()
         for f in fields.as_slice() {
-            if let FieldType.Scalar(_) = f.field_type {} else { all_scalar = false; break }
+            let FieldType.Store(ftid) = f.field_type
+            if DataType.Store(ftid).scalar().is_present() {} else { all_scalar = false; break }
         }
         if all_scalar {
             let l_is_place = builder.types.stored_type(left.value_type).is_present()
             let r_is_place = builder.types.stored_type(right.value_type).is_present()
             var acc: Value? = none
             for fi in 0usize..fields.len() {
-                let FieldType.Scalar(sc) = fields[fi].field_type else { throw LoweringError.Inconsistent(at) }
+                let FieldType.Store(ftid) = fields[fi].field_type
+                let present(sc) = DataType.Store(ftid).scalar() else { throw LoweringError.Inconsistent(at) }
                 if l_is_place { builder.emit_value(Operation.LoadField(p, fi, left.slot), DataType.from_scalar(sc), at) }
                 else { builder.emit_value(Operation.Project(p, fi, left.slot), DataType.from_scalar(sc), at) }
                 let lf = try builder.pop_value(at)
@@ -2582,7 +2586,7 @@ fn lower_format_recipe<region r>(mut builder: Builder<region r>, read source: So
                 try builder.pop_value(span)
             } else if let present((rp, _)) = builder.types.region_product_of(hv.value_type),
                 checked[rp.module_index].products[rp.index].fields.len() == 1usize,
-                let FieldType.RegionProduct(bp, 0usize, PointerAccess.Read) = checked[rp.module_index].products[rp.index].fields[0usize].field_type,
+                let present((bp, 0usize, PointerAccess.Read)) = builder.types.field_region_product_of(checked[rp.module_index].products[rp.index].fields[0usize].field_type),
                 checked[bp.module_index].products[bp.index].layout.is_none() {
                 let place_v = if let present(r) = hv.root {
                     track_temp_format_root(mut builder, r)

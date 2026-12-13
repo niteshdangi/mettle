@@ -66,7 +66,7 @@ internal fn product_field_index<region r>(read context: Context<region r>, produ
 internal fn product_field<region r>(read context: Context<region r>, product: ProductId, field: SyntaxNode): (usize, ValueType) throws CheckError {
     let index = try product_field_index(context, product, field)
     let member = context.layouts[product.module_index][product.index].fields[index].field_type
-    (index, try value_field_type(member, field.span))
+    (index, try value_field_type(context.types.store, member, field.span))
 }
 
 internal fn constructor_field<region r>(read context: Context<region r>, read body: Body,
@@ -139,7 +139,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
                 if let present(owner) = store_product_id(context, ptr_rec.payload) {
                     let (index, value) = try product_field(context, owner, projection)
                     let field_type = context.layouts[owner.module_index][owner.index].fields[index].field_type
-                    let mutable_field = if let FieldType.RegionProduct(_, _, PointerAccess.Mut) = field_type { true } else { false }
+                    let mutable_field = if let present((_, _, PointerAccess.Mut)) = context.types.store.field_region_product_of(field_type) { true } else { false }
                     borrowed_field = borrowed_field || mutable_field
                     if mutable_field && !target.writable { read_only = true }
                     if let ValueType.ReadProduct(_) = value { read_only = true }
@@ -193,7 +193,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
                 if ro_view { read_only = true }
                 let (index, value) = try product_field(context, owner, projection)
                 let field_type = context.layouts[owner.module_index][owner.index].fields[index].field_type
-                let mutable_field = if let FieldType.RegionProduct(_, _, PointerAccess.Mut) = field_type { true } else { false }
+                let mutable_field = if let present((_, _, PointerAccess.Mut)) = context.types.store.field_region_product_of(field_type) { true } else { false }
                 borrowed_field = borrowed_field || mutable_field
                 if mutable_field && !target.writable { read_only = true }
                 if let ValueType.ReadProduct(_) = value { read_only = true }
@@ -227,8 +227,12 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
             present(ValueType.RegionProduct(owner, _)) => {
                 let member = try product_field_index(context, owner, projection)
                 let field = context.layouts[owner.module_index][owner.index].fields[member].field_type
-                if let FieldType.Slice(_, SliceBacking.Parameter(_)) | FieldType.Text(SliceBacking.Parameter(_)) | FieldType.RegionProduct(_, _, PointerAccess.Read) = field { return none }
-                if let FieldType.Product(nested) = field,
+                let FieldType.Store(ftid) = field
+                let store = read context.types.store
+                if let present((_, SliceBacking.Parameter(_))) = store.field_slice_of(field) { return none }
+                if let present(SliceBacking.Parameter(_)) = store.text_backing_of(DataType.Store(ftid)) { return none }
+                if let present((_, _, PointerAccess.Read)) = store.field_region_product_of(field) { return none }
+                if let present(nested) = store.product_of(DataType.Store(ftid)),
                     context.layouts[nested.module_index][nested.index].region_field.is_present() { return none }
                 owner
             },
@@ -239,7 +243,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
         }
         let (index, value) = try product_field(context, owner, projection)
         let field_type = context.layouts[owner.module_index][owner.index].fields[index].field_type
-        let mutable_field = if let FieldType.RegionProduct(_, _, PointerAccess.Mut) = field_type { true } else { false }
+        let mutable_field = if let present((_, _, PointerAccess.Mut)) = context.types.store.field_region_product_of(field_type) { true } else { false }
         borrowed_field = borrowed_field || mutable_field
         if mutable_field && !target.writable { read_only = true }
         if let ValueType.ReadProduct(_) = value { read_only = true }
