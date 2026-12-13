@@ -236,7 +236,7 @@ fn is_windows(): bool { true }
 @cfg(not(target_os = "windows"))
 fn is_windows(): bool { false }
 
-fn fs_path_from_uri(read uri: [u8]): List<u8> {
+pub fn fs_path_from_uri(read uri: [u8]): List<u8> {
     var p = path_from_uri(uri)
     if is_windows() && p.len() >= 3 && p[0usize] == b'/' && is_ascii_alpha(p[1usize]) && p[2usize] == b':' {
         var trimmed = with_capacity<u8>(p.len() - 1)

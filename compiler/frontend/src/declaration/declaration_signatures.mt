@@ -3,7 +3,7 @@ import alloc.vec.{ List, with_capacity }
 import mettle_foundation.Span
 import mettle_syntax.{ IndexRange, Kind, NodeId, NodeKind, Parsed }
 import mettle_types.{ DataType, EffectPayload, EnumId, EnumRepresentation, FieldType, InlineHint, ObjectLayout, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
-import super.super.{ ActiveItem, AliasState, AsyncKind, CheckError, CheckPhase, Constant, ConstantType, Declarations, EnumVariant, Enumeration, Function, FunctionDeclaration, FunctionId, GenericObligations, GenericType, InherentOwner, ModuleVisibility, NominalType, ProductField, ProductHeader, ProductParameter, ProductState, SourceModule, annotation_nominal, atomic_annotation, atomic_scalar_field, bare_signature, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, constructor_header, dependent_enum_type, dependent_product_type, enumeration, generic_parameter, generic_type_argument, has_byte_tail, imported_module, name, node, optional_cell_annotation, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, receiver_borrow_payload, receiver_borrow_product, ref_cell_application, region_product_type, require_nominal_argument_bounds, resolve_generic_obligations, scalar_array_annotation, scalar_type, signature_header, signature_type, single_read_payload, source_file, sourced_borrow, unsupported }
+import super.super.{ ActiveItem, AliasState, AsyncKind, CheckError, CheckPhase, Constant, ConstantType, Declarations, EnumVariant, Enumeration, Function, FunctionDeclaration, FunctionId, GenericObligations, GenericType, InherentOwner, ModuleVisibility, NominalType, ProductField, ProductHeader, ProductParameter, ProductState, SourceModule, annotation_nominal, atomic_annotation, atomic_scalar_field, bare_signature, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, constructor_header, dependent_enum_type, dependent_product_type, enumeration, generic_parameter, generic_type_argument, has_byte_tail, imported_module, name, node, optional_cell_annotation, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, receiver_borrow_payload, receiver_borrow_product, ref_cell_application, region_product_type, region_product_type_mut, require_nominal_argument_bounds, resolve_generic_obligations, scalar_array_annotation, scalar_type, signature_header, signature_type, single_read_payload, source_file, sourced_borrow, unsupported }
 import super.declaration_syntax.item_visibility
 import super.super.types.nominal_types.static_read_pointee
 import super.super.interface_solving.interfaces
@@ -697,6 +697,44 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
             }
         }
     }
+    for m in 0usize..declarations.len() {
+        let iface_source = source_file(sources, m)
+        let iface_parsed = read iface_source.syntax
+        let iface_bytes = iface_source.bytes.as_slice()
+        for iface_idx in 0usize..declarations[m].interfaces.declaration_count() {
+            if let present(methods) = declarations[m].interfaces.typed_methods(iface_idx) {
+                for mkey in methods.keys() {
+                    let member = *methods.get(mkey).or_panic()
+                    if let success(shape) = capture interfaces.method_shape(iface_bytes, iface_parsed, node(iface_parsed, member)) {
+                        var has_param_region = shape.region_binder.is_present()
+                        if !has_param_region {
+                            for pid in shape.parameters.as_slice() {
+                                if parameter_annotation(iface_parsed, node(iface_parsed, pid)) == 2u32 {
+                                    has_param_region = true
+                                    break
+                                }
+                            }
+                        }
+                        if has_param_region {
+                            let has_receiver = (shape.receiver_mode as u32 != interfaces.Receiver.Static as u32) as usize
+                            for slot in 0usize..(shape.parameters.len() + has_receiver) {
+                                store.demand_param_region(slot)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for h_idx in 0usize..declarations[m].function_headers.len() {
+            if declarations[m].function_headers[h_idx].region_binder.is_present() {
+                let pcount = declarations[m].parameters[h_idx].len()
+                for slot in 0usize..(pcount + 1usize) {
+                    store.demand_param_region(slot)
+                }
+            }
+        }
+    }
+    store.intern_native_views()
     for module_index in 0usize..sources.len() {
         let source = source_file(sources, module_index)
         let parsed = read source.syntax
@@ -1046,7 +1084,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                         module_index, base, node(parsed, child(parsed, parameter, 0u32)).span)
                     let slot = parameters.len()
                     let format_type = if annotation.kind.is(NodeKind.TypeApply) {
-                        let present(resolved) = try region_product_type(store, sources, declarations, layouts,
+                        let present(resolved) = try region_product_type_mut(mut store, sources, declarations, layouts,
                             module_mounts, libraries, module_index, annotation, header.region_binder, present(slot)) else {
                             throw unsupported(annotation.span)
                         }
@@ -1094,7 +1132,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                     continue
                 }
                 if let present(binder_id) = header.region_binder, access == b"read" || access == b"" {
-                    if let present(descriptor) = try region_product_type(store, sources, declarations, layouts, module_mounts,
+                    if let present(descriptor) = try region_product_type_mut(mut store, sources, declarations, layouts, module_mounts,
                         libraries, module_index, annotation, header.region_binder, present(parameters.len())) {
                         if let present(index) = store.region_parameter_of(descriptor) {
                             if region_source.is_present() { throw unsupported(annotation.span) }
@@ -1461,12 +1499,12 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                         _ => store.byte_slice_pointer(access)
                     })
                 } else {
-                    try region_product_type(store, sources, declarations, layouts, module_mounts, libraries, module_index,
+                    try region_product_type_mut(mut store, sources, declarations, layouts, module_mounts, libraries, module_index,
                         annotation, header.region_binder, region_source)
                 }
             } else if !foreign, let present(method) = header.method_receiver,
                 let InherentOwner.Text = method.owner, let interfaces.Receiver.Read = method.access {
-                let descriptor = try region_product_type(store, sources, declarations, layouts, module_mounts, libraries,
+                let descriptor = try region_product_type_mut(mut store, sources, declarations, layouts, module_mounts, libraries,
                     module_index, annotation, none, none, false, true)
                 if let present(descriptor_dt) = descriptor, let present((_, SliceBacking.Parameter(_))) = store.region_product_of(descriptor_dt) {
                     parameters[0usize] = store.text_data(SliceBacking.Parameter(0usize))
@@ -1478,7 +1516,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                     let receiver_annotation = node(parsed, receiver_type), receiver_annotation.kind.is(NodeKind.TypeSources),
                     (try name(bytes, parsed, node(parsed, child(parsed, receiver_annotation, 1u32)))).as_slice() ==
                     (try name(bytes, parsed, node(parsed, binder_id))).as_slice() { present(binder_id) } else { none }
-                try region_product_type(store, sources, declarations, layouts, module_mounts, libraries, module_index,
+                try region_product_type_mut(mut store, sources, declarations, layouts, module_mounts, libraries, module_index,
                     annotation, binder, present(0usize), false, true)
             } else { none }
             let result = if let present(product) = header.constructor { store.place(Pointee.Product(product), PointerAccess.Mut) }

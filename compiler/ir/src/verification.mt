@@ -588,16 +588,48 @@ fn is_fat_ptr_like(read program: Program, ty: DataType): bool {
     false
 }
 
+fn nominal_byte_product(read program: Program, ty: DataType): ProductId? {
+    if let present(id) = program.types.read_byte_product_of(ty) { return present(id) }
+    if let present((id, _)) = program.types.exclusive_byte_descriptor_of(ty) { return present(id) }
+    if let present(id) = program.types.raw_byte_pointer_product(ty) { return present(id) }
+    if let present((id, _)) = program.types.product_place(ty) {
+        if has_byte_tail(program, id) { return present(id) }
+    }
+    if let present(id) = program.types.product_of(ty) {
+        if has_byte_tail(program, id) { return present(id) }
+    }
+    if let present((id, _)) = program.types.region_product_of(ty) {
+        if has_byte_tail(program, id) { return present(id) }
+    }
+    none
+}
+
+fn is_mut_byte_fat_ptr(read program: Program, ty: DataType): bool {
+    if let present(PointerAccess.Mut) = program.types.byte_slice_pointer_of(ty) { return true }
+    if program.types.mutable_bytes_of(ty).is_present() ||
+        program.types.exclusive_byte_descriptor_of(ty).is_present() ||
+        program.types.is_raw_byte_pointer(ty) { return true }
+    if let present((id, PointerAccess.Mut)) = program.types.product_place(ty) { return has_byte_tail(program, id) }
+    false
+}
+
 fn is_byte_fat_ptr(read program: Program, ty: DataType): bool {
     if program.types.byte_slice_pointer_of(ty).is_present() { return true }
     if program.types.read_byte_product_of(ty).is_present() || program.types.is_raw_byte_pointer(ty) { return true }
     if program.types.mutable_bytes_of(ty).is_present() ||
         program.types.exclusive_byte_descriptor_of(ty).is_present() || program.types.is_text_data(ty) { return true }
     if let present((SliceElement.Byte, _)) = program.types.tracked_slice_of(ty) { return true }
-    if let present((id, _)) = program.types.product_place(ty) { return has_byte_tail(program, id) }
-    if let present(id) = program.types.product_of(ty) { return has_byte_tail(program, id) }
-    if let present((id, _)) = program.types.region_product_of(ty) { return has_byte_tail(program, id) }
-    false
+    nominal_byte_product(program, ty).is_present()
+}
+
+fn compatible_byte_fat_ptr(read program: Program, expected: DataType, actual: DataType): bool {
+    if !is_byte_fat_ptr(program, expected) || !is_byte_fat_ptr(program, actual) { return false }
+    if is_mut_byte_fat_ptr(program, expected) && !is_mut_byte_fat_ptr(program, actual) { return false }
+    if let present(ep) = nominal_byte_product(program, expected),
+        let present(ap) = nominal_byte_product(program, actual) {
+        return ep.is(ap)
+    }
+    true
 }
 
 fn compatible_fat_ptr(read program: Program, expected: DataType, actual: DataType): bool {
@@ -609,8 +641,9 @@ fn compatible_fat_ptr(read program: Program, expected: DataType, actual: DataTyp
                 SliceElement.Scalar(es) => match a_elem { SliceElement.Scalar(as_) => es.is(as_), SliceElement.Byte => es.is(Scalar.U8), _ => false },
                 SliceElement.Product(ep) => match a_elem { SliceElement.Product(ap) => ep.is(ap), _ => false },
                 SliceElement.Enumeration(ee) => match a_elem { SliceElement.Enumeration(ae) => ee.is(ae), _ => false },
-                SliceElement.Store(et) => match a_elem { SliceElement.Store(at) => et.same(at), _ => false },
-                _ => false
+                SliceElement.Optional(ep) => match a_elem { SliceElement.Optional(ap) => ep.same_value_type(ap), _ => false },
+                SliceElement.Text => match a_elem { SliceElement.Text => true, _ => false },
+                SliceElement.Store(et) => match a_elem { SliceElement.Store(at) => et.same(at), _ => false }
             }
         }
         return match e_elem {
@@ -619,7 +652,7 @@ fn compatible_fat_ptr(read program: Program, expected: DataType, actual: DataTyp
             _ => false
         }
     }
-    is_byte_fat_ptr(program, expected) && is_byte_fat_ptr(program, actual)
+    compatible_byte_fat_ptr(program, expected, actual)
 }
 
 fn backing_array_byte_size(arr: ScalarArray): u64? {
@@ -697,6 +730,7 @@ fn ext6_dest_compatible(read program: Program, dest_ty: DataType, stored_ty: Dat
         let writable = match cell_access { PointerAccess.Mut => true, PointerAccess.Read => false }
         if !writable { return false }
         return match program.types.optional_payload_of(stored_ty) {
+            present(CopyPayload.Product(inner_pid)) => cell_prod.is(inner_pid),
             present(CopyPayload.Store(tid)) => if let present(pid) = program.types.product_of(DataType.Store(tid)) { cell_prod.is(pid) } else { false },
             _ => if let present(pid) = program.types.product_of(stored_ty) { cell_prod.is(pid) } else { false }
         }

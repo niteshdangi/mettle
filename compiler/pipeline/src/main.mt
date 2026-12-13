@@ -59,33 +59,70 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
 pub fn check_modules_with_queries(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
     executable: bool, mut detail: alloc.string.String, read libraries: Map<List<u8>, usize>,
     config_fingerprint: u64, mut queries: QueryCache): QueryStats throws CompileError {
-    let (checked_raw, next_snapshot, stats, reused_fns, spec_keys_by_fn) = match take capture frontend.check_modules_with_queries(
+    let (checked_raw, next_snapshot_raw, stats, reused_fns, spec_keys_by_fn) = match take capture frontend.check_modules_with_queries(
         sources, mounts, executable, mut detail, libraries, config_fingerprint, queries.frontend) {
         success(tuple) => take tuple,
         failure(error) => throw CompileError.Check(error)
     }
     var checked = take checked_raw
+    var next_snapshot = take next_snapshot_raw
     var next_borrows = match take capture check_initialization_with_queries(
         sources, mut checked, reused_fns, spec_keys_by_fn, queries.borrows, true) {
         success(summaries) => take summaries,
         failure(error) => throw lowering_error(error)
     }
-    // Preserve cached borrow summaries for carried-forward library functions and transitive specializations.
+    // Validate canonicalizable borrow summaries and remap carried-forward entries into next_borrows.store.
     let kept_fns = next_snapshot.function_keys()
     for fn_k in kept_fns.as_slice() {
         let m = fn_k.0
         let f = fn_k.1
-        if !next_borrows.fn_effects.contains_key((m + 0usize, f + 0usize)),
-            let present(eff) = queries.borrows.fn_effects.get((m + 0usize, f + 0usize)) {
-            let _ = next_borrows.fn_effects.insert((m + 0usize, f + 0usize), eff.duplicate())
+        let has_new = next_borrows.fn_effects.contains_key((m + 0usize, f + 0usize))
+        if has_new {
+            let valid = if let present(eff) = next_borrows.fn_effects.get((m + 0usize, f + 0usize)) {
+                eff.can_canonicalize_types(next_borrows.store)
+            } else { false }
+            if !valid {
+                let _ = next_borrows.fn_effects.remove((m + 0usize, f + 0usize))
+                next_snapshot.remove_function(m, f)
+            }
+        } else {
+            let remapped = if let present(eff) = queries.borrows.fn_effects.get((m + 0usize, f + 0usize)) {
+                eff.remap_types(queries.borrows.store, mut next_borrows.store)
+            } else { none }
+            match take remapped {
+                present(eff) => {
+                    let _ = next_borrows.fn_effects.insert((m + 0usize, f + 0usize), take eff)
+                },
+                none => {
+                    next_snapshot.remove_function(m, f)
+                }
+            }
         }
     }
     let kept_specs = next_snapshot.instance_keys()
     for sp_k in kept_specs.as_slice() {
-        if !next_borrows.spec_effects.contains_key(sp_k),
-            let present(eff) = queries.borrows.spec_effects.get(sp_k) {
-            let sk_copy = (sp_k.0, sp_k.1, sp_k.2, sp_k.3.as_slice().to_vec())
-            let _ = next_borrows.spec_effects.insert(take sk_copy, eff.duplicate())
+        let has_new = next_borrows.spec_effects.contains_key(sp_k)
+        if has_new {
+            let valid = if let present(eff) = next_borrows.spec_effects.get(sp_k) {
+                eff.can_canonicalize_types(next_borrows.store)
+            } else { false }
+            if !valid {
+                let _ = next_borrows.spec_effects.remove(sp_k)
+                next_snapshot.remove_instance(sp_k)
+            }
+        } else {
+            let remapped = if let present(eff) = queries.borrows.spec_effects.get(sp_k) {
+                eff.remap_types(queries.borrows.store, mut next_borrows.store)
+            } else { none }
+            match take remapped {
+                present(eff) => {
+                    let sk_copy = (sp_k.0, sp_k.1, sp_k.2, sp_k.3.as_slice().to_vec())
+                    let _ = next_borrows.spec_effects.insert(take sk_copy, take eff)
+                },
+                none => {
+                    next_snapshot.remove_instance(sp_k)
+                }
+            }
         }
     }
     queries.frontend.commit(take next_snapshot)

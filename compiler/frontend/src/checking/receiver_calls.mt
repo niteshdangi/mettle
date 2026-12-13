@@ -823,8 +823,12 @@ fn can_inline_sort_closure<region r>(read context: Context<region r>, closure_ar
     }
     if by_key {
         let ret_ann = node(parsed, child(parsed, closure, 1u32))
-        let success(Pointee.Scalar(_)) = capture product_pointee(context.sources, context.declarations, context.mounts, context.libraries, context.owner.module_index, none, ret_ann) else {
+        let success(Pointee.Scalar(key_scalar)) = capture product_pointee(context.sources, context.declarations, context.mounts, context.libraries, context.owner.module_index, none, ret_ann) else {
             return false
+        }
+        match key_scalar {
+            Scalar.F32 | Scalar.F64 | Scalar.Never => { return false },
+            _ => {}
         }
     }
     true
@@ -832,9 +836,23 @@ fn can_inline_sort_closure<region r>(read context: Context<region r>, closure_ar
 
 fn validate_sort_param_annotation<region r>(read context: Context<region r>, param: SyntaxNode, expected: Pointee): Unit throws CheckError {
     let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    if let present(op) = param.operation {
+        let sp = parsed.tokens[op as usize].span
+        let mode = read bytes[sp.begin as usize..sp.end as usize]
+        if mode == b"mut" || mode == b"take" {
+            throw CheckError(CheckPhase.Type, param.span, "sort comparator parameter cannot be mutable")
+        }
+    }
     if param.children.end - param.children.begin != 2u32 { return }
     let ann = node(parsed, child(parsed, param, 1u32))
     let raw = if ann.kind.is(NodeKind.TypeBorrow) && ann.children.end - ann.children.begin >= 1u32 {
+        if let present(op) = ann.operation {
+            let sp = parsed.tokens[op as usize].span
+            if read bytes[sp.begin as usize..sp.end as usize] == b"mut" {
+                throw CheckError(CheckPhase.Type, ann.span, "sort comparator parameter cannot be mutable")
+            }
+        }
         node(parsed, child(parsed, ann, 0u32))
     } else { ann }
     if let success(actual_pt) = capture product_pointee(context.sources, context.declarations, context.mounts, context.libraries, context.owner.module_index, none, raw) {
@@ -876,7 +894,12 @@ internal fn check_sort_call<region r>(read context: Context<region r>, mut body:
         pt
     } else {
         let ann0 = node(parsed, child(parsed, p0, 1u32))
-        try product_pointee(context.sources, context.declarations, context.mounts, context.libraries, context.owner.module_index, none, ann0)
+        let raw0 = if ann0.kind.is(NodeKind.TypeBorrow) && ann0.children.end - ann0.children.begin >= 1u32 {
+            node(parsed, child(parsed, ann0, 0u32))
+        } else { ann0 }
+        let pt = try product_pointee(context.sources, context.declarations, context.mounts, context.libraries, context.owner.module_index, none, raw0)
+        try validate_sort_param_annotation(context, p0, pt)
+        pt
     }
     let elem_vt = match elem_pt {
         Pointee.Scalar(s) => ValueType.Concrete(s),
@@ -1499,12 +1522,6 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 body.record(id, Fact(res, none, none))
                 return ReceiverCall.Checked(res)
             }
-        }
-        if (spelling == b"sort_unstable_by" || spelling == b"sort_by_key") && arguments.children.end - arguments.children.begin == 1u32 &&
-            can_inline_sort_closure(context, child(parsed, arguments, 0u32), spelling == b"sort_by_key") {
-            let is_by_key = spelling == b"sort_by_key"
-            let res = try check_sort_call(context, mut body, id, child(parsed, arguments, 0u32), none, present(product), is_by_key, is_by_key, reachable)
-            return ReceiverCall.Checked(res)
         }
         if spelling == b"cmp" && arguments.children.end - arguments.children.begin == 1u32 {
             let arg0 = child(parsed, arguments, 0u32)
@@ -2266,36 +2283,43 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             let is_mut_slice = match actual {
                 ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut) => true,
                 ValueType.Store(tid) => {
-                    let (_, _, is_mut_view) = store_unwrap_view(context, tid)
-                    is_mut_view
+                    let dt = DataType.Store(tid)
+                    if context.types.store.mutable_bytes_of(dt).is_present() { true }
+                    else if let present(PointerAccess.Mut) = context.types.store.byte_slice_pointer_of(dt) { true }
+                    else {
+                        let (inner, is_view, is_mut_view) = store_unwrap_view(context, tid)
+                        is_view && is_mut_view && context.types.store.is_slice(inner)
+                    }
                 },
                 _ => false
             }
             if !is_mut_slice {
-                let present(place) = placed.as_view() else {
-                    throw CheckError(CheckPhase.Ownership, receiver_node.span, "sort requires a mutable slice")
-                }
-                if !place.target.writable || place.read_only {
-                    throw CheckError(CheckPhase.Ownership, receiver_node.span, "sort requires a mutable slice")
-                }
-                try loan_place(mut body, place, id, operand, receiver_node.span, reachable, LoanMode.Exclusive)
+                throw CheckError(CheckPhase.Ownership, receiver_node.span, "sort requires a mutable slice")
             }
-            let known_elem: Pointee? = if let present((se, _)) = actual.slice() {
-                match se {
-                    SliceElement.Byte => present(Pointee.Scalar(Scalar.U8)),
-                    SliceElement.Scalar(s) => present(Pointee.Scalar(s)),
-                    SliceElement.Product(p) => present(Pointee.Product(p)),
-                    SliceElement.Enumeration(e) => present(Pointee.Enumeration(e)),
-                    SliceElement.Store(tid) => present(Pointee.Store(tid)),
-                    _ => none
-                }
-            } else if let ValueType.Store(tid) = actual,
-                let present((elem_tid, _, _)) = store_index_info(context, store_unwrap_view(context, tid).0) {
-                if let present(s) = store_scalar(elem_tid) { present(Pointee.Scalar(s)) }
-                else if let present(p) = store_product_id(context, elem_tid) { present(Pointee.Product(p)) }
-                else if let present(e) = store_enum_id(context, elem_tid) { present(Pointee.Enumeration(e)) }
-                else { present(Pointee.Store(elem_tid)) }
-            } else { none }
+            let known_elem: Pointee? = match actual {
+                ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(_) => present(Pointee.Scalar(Scalar.U8)),
+                ValueType.Store(tid) => {
+                    let dt = DataType.Store(tid)
+                    if context.types.store.mutable_bytes_of(dt).is_present() || context.types.store.byte_slice_pointer_of(dt).is_present() {
+                        present(Pointee.Scalar(Scalar.U8))
+                    } else if let present((elem_tid, _, _)) = store_index_info(context, store_unwrap_view(context, tid).0) {
+                        if let present(s) = store_scalar(elem_tid) { present(Pointee.Scalar(s)) }
+                        else if let present(p) = store_product_id(context, elem_tid) { present(Pointee.Product(p)) }
+                        else if let present(e) = store_enum_id(context, elem_tid) { present(Pointee.Enumeration(e)) }
+                        else { present(Pointee.Store(elem_tid)) }
+                    } else { none }
+                },
+                _ => if let present((se, _)) = actual.slice() {
+                    match se {
+                        SliceElement.Byte => present(Pointee.Scalar(Scalar.U8)),
+                        SliceElement.Scalar(s) => present(Pointee.Scalar(s)),
+                        SliceElement.Product(p) => present(Pointee.Product(p)),
+                        SliceElement.Enumeration(e) => present(Pointee.Enumeration(e)),
+                        SliceElement.Store(tid) => present(Pointee.Store(tid)),
+                        _ => none
+                    }
+                } else { none }
+            }
             return ReceiverCall.Checked(try check_sort_call(context, mut body, id, child(parsed, arguments, 0u32), known_elem, none,
                 spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key",
                 spelling == b"sort_by" || spelling == b"sort_by_key", reachable))

@@ -965,6 +965,47 @@ internal fn region_product_type(read store: mettle_types.TypeStore, read sources
     store.find_region_product(product, backing)
 }
 
+internal fn region_product_type_mut(mut store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read layouts: List<List<ProductState>>, read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
+    owner: usize, annotation: SyntaxNode, binder: NodeId?, source: usize?, exclusive: bool = false,
+    receiver_source: bool = false): DataType? throws CheckError {
+    if !annotation.kind.is(NodeKind.TypeApply) { return none }
+    let file = source_file(sources, owner)
+    let parsed = read file.syntax
+    let bytes = file.bytes.as_slice()
+    let arguments = node(parsed, child(parsed, annotation, 1u32))
+    if arguments.children.end - arguments.children.begin != 1u32 { return none }
+    let actual = node(parsed, child(parsed, arguments, 0u32))
+    if !actual.kind.is(NodeKind.TypeRegionArgument) || actual.children.end - actual.children.begin != 1u32 { return none }
+    let base = node(parsed, child(parsed, annotation, 0u32))
+    let present(NominalType.Product(product)) = try annotation_nominal(sources, declarations,
+        mounts, libraries, owner, base) else { return none }
+    let state = read layouts[product.module_index][product.index]
+    if exclusive {
+        if state.fields.len() != 1usize { return none }
+        if !store.is_mutable_region_bytes_field(state.fields[0usize].field_type) { return none }
+    } else if state.region_field.is_none() {
+        return none
+    }
+    let origin = node(parsed, child(parsed, actual, 0u32))
+    let spelling = read bytes[origin.span.begin as usize..origin.span.end as usize]
+    let backing = if spelling == b"static" {
+        SliceBacking.Static
+    } else if receiver_source && spelling == b"self" {
+        SliceBacking.Parameter(0usize)
+    } else if let present(binder_id) = binder, let present(index) = source,
+        (try name(bytes, parsed, origin)).as_slice() == (try name(bytes, parsed, node(parsed, binder_id))).as_slice() {
+        SliceBacking.Parameter(index)
+    } else {
+        throw CheckError(CheckPhase.Region, origin.span, "unknown region or view source")
+    }
+    if exclusive {
+        let SliceBacking.Parameter(_) = backing else { throw unsupported(origin.span) }
+        return present(store.exclusive_byte_descriptor(product, SliceBacking.Anonymous))
+    }
+    present(store.region_product(product, backing))
+}
+
 internal fn thin_pointee(read store: mettle_types.TypeStore, target: Pointee, read layouts: List<List<ProductState>>): bool {
     match target {
         Pointee.Scalar(_) => true,

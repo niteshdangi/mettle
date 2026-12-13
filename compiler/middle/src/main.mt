@@ -2214,13 +2214,15 @@ fn static_array_ids(read checked: List<CheckedModule>): Map<usize, usize> {
 pub type BorrowSummaryCache {
     pub fn_effects: Map<(usize, usize), FunctionEffects>
     pub spec_effects: Map<(usize, bool, usize, List<(usize, usize, usize)>), FunctionEffects>
+    pub store: mettle_types.TypeStore
 }
 
 extend BorrowSummaryCache {
     pub static fn new(): BorrowSummaryCache {
         BorrowSummaryCache(
             Map<(usize, usize), FunctionEffects>(),
-            Map<(usize, bool, usize, List<(usize, usize, usize)>), FunctionEffects>()
+            Map<(usize, bool, usize, List<(usize, usize, usize)>), FunctionEffects>(),
+            mettle_types.TypeStore.new()
         )
     }
 }
@@ -2299,26 +2301,41 @@ fn report_borrows_with_queries(read sources: List<SourceModule>, mut checked: Li
                 if !reused_fns.contains((m + 0usize, f + 0usize)) { continue }
                 let idx = offsets[m] + f
                 if idx >= cached_summaries.len() { continue }
+                var remapped: FunctionEffects? = none
                 if let present(sk) = spec_keys_by_fn.get((m + 0usize, f + 0usize)) {
                     if let present(eff) = prev_summaries.spec_effects.get(sk) {
-                        cached_summaries[idx] = present(eff.duplicate())
+                        remapped = eff.remap_types(prev_summaries.store, mut store)
                     }
                 } else if let present(eff) = prev_summaries.fn_effects.get((m + 0usize, f + 0usize)) {
-                    cached_summaries[idx] = present(eff.duplicate())
+                    remapped = eff.remap_types(prev_summaries.store, mut store)
+                }
+                match take remapped {
+                    present(eff) => {
+                        cached_summaries[idx] = present(take eff)
+                    },
+                    none => {
+                        gaps.push(Span(0, 0, 0))
+                    }
                 }
             }
         }
     }
     var out_summaries = List<FunctionEffects>()
     let errors = check_program_with_summaries(mut program, store, cached_summaries, mut out_summaries)
-    checked[0usize].types = take store
     for index in 0usize..gaps.len() {
         report_lowering_issue(sources, "borrow checker cannot translate this yet", 0u32, gaps[index])
     }
-    if !errors.is_empty() { throw LoweringError.Borrow(errors[0usize].span, errors[0usize].violation) }
-    if !gaps.is_empty() { throw LoweringError.BorrowGap(gaps[0usize]) }
+    if !errors.is_empty() {
+        checked[0usize].types = take store
+        throw LoweringError.Borrow(errors[0usize].span, errors[0usize].violation)
+    }
+    if !gaps.is_empty() {
+        checked[0usize].types = take store
+        throw LoweringError.BorrowGap(gaps[0usize])
+    }
     var next_cache = BorrowSummaryCache.new()
     if record_summaries {
+        next_cache.store = take store
         for m in 0usize..checked.len() {
             for f in 0usize..checked[m].functions.len() {
                 let idx = offsets[m] + f
@@ -2331,6 +2348,8 @@ fn report_borrows_with_queries(read sources: List<SourceModule>, mut checked: Li
                 }
             }
         }
+    } else {
+        checked[0usize].types = take store
     }
     take next_cache
 }

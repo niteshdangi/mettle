@@ -85,6 +85,8 @@ pub type NativeNominals {
     pub demand_param_regions: Map<usize, bool>
     pub synced_param_regions: Map<usize, bool>
     pub in_primitive_init: bool
+    pub declared_product_counts: List<usize>
+    pub declared_enum_counts: List<usize>
     pub views_synced: usize
     pub erasures_synced: usize
 }
@@ -114,6 +116,7 @@ extend NativeNominals {
             List<ProductId>(), List<ProductId>(), List<EnumId>(),
             List<ProductId>(), List<ProductId>(), List<EnumId>(),
             Map<usize, bool>(), Map<usize, bool>(), false,
+            List<usize>(), List<usize>(),
             0usize, 0usize)
     }
 }
@@ -539,9 +542,12 @@ extend TypeStore {
             if self.product_id_type(ProductId(p_mod, p_idx)).is_none() { continue }
             let _ = self.region_product(ProductId(p_mod, p_idx), SliceBacking.Static)
             let _ = self.region_product(ProductId(p_mod, p_idx), SliceBacking.Anonymous)
+            let _ = self.region_product(ProductId(p_mod, p_idx), SliceBacking.Parameter(0usize))
             let _ = self.exclusive_byte_descriptor(ProductId(p_mod, p_idx), SliceBacking.Static)
             let _ = self.exclusive_byte_descriptor(ProductId(p_mod, p_idx), SliceBacking.Anonymous)
+            let _ = self.exclusive_byte_descriptor(ProductId(p_mod, p_idx), SliceBacking.Parameter(0usize))
             for rp_idx in used_param_regions.as_slice() {
+                if rp_idx == 0usize { continue }
                 let pb = SliceBacking.Parameter(rp_idx)
                 let _ = self.region_product(ProductId(p_mod, p_idx), pb)
                 let _ = self.exclusive_byte_descriptor(ProductId(p_mod, p_idx), pb)
@@ -605,6 +611,17 @@ extend TypeStore {
             let k = p_idx
             let _ = self.native.synced_param_regions.insert(k, true)
             let pb = SliceBacking.Parameter(p_idx)
+            if p_idx >= 16usize {
+                let _ = self.text_data(pb)
+                let _ = self.mutable_bytes(pb)
+                let _ = self.tracked_slice(SliceElement.Byte, pb)
+                let _ = self.tracked_slice(SliceElement.Text, pb)
+                for index in 1u32..19u32 {
+                    if let present(sc) = id_scalar(TypeId(index)), sc.has_scalar_storage() || sc.is(Scalar.Unit) {
+                        let _ = self.tracked_slice(SliceElement.Scalar(sc), pb)
+                    }
+                }
+            }
             for ki in 0usize..old_known_enums {
                 let id = self.native.known_enumerations[ki]
                 let _ = self.tracked_slice(SliceElement.Enumeration(id), pb)
@@ -979,6 +996,11 @@ extend TypeStore {
 
     pub fn outcome_of(value: DataType): OutcomeType? {
         if let DataType.Store(ty) = value, let present(found) = self.native.outcome_of.get(ty.index) { present(*found) } else { none }
+    }
+
+    pub mut fn demand_param_region(index: usize): Unit {
+        let k = index
+        let _ = self.native.demand_param_regions.insert(k, true)
     }
 
     pub mut fn backing_region(backing: SliceBacking): RegionId {
@@ -1778,5 +1800,286 @@ extend TypeStore {
         self.optional_generic_param_slot(ty).is_present() ||
         self.pointer_generic_param_of(ty).is_present() ||
         self.read_slice_generic_param_of(ty).is_present()
+    }
+
+    pub mut fn seal_declared_nominals(read products: [usize], read enums: [usize]) {
+        self.native.declared_product_counts = products.to_vec()
+        self.native.declared_enum_counts = enums.to_vec()
+    }
+
+    pub fn is_declared_product(pid: ProductId): bool {
+        pid.module_index < self.native.declared_product_counts.len() &&
+        pid.index < self.native.declared_product_counts[pid.module_index]
+    }
+
+    pub fn is_declared_enum(eid: EnumId): bool {
+        eid.module_index < self.native.declared_enum_counts.len() &&
+        eid.index < self.native.declared_enum_counts[eid.module_index]
+    }
+
+    fn canonical_region_backing(reg: RegionId): SliceBacking? {
+        if reg.is_unspecified() { return present(SliceBacking.Anonymous) }
+        if reg.is_static() { return present(SliceBacking.Static) }
+        if let present(idx) = self.native.region_params.get(reg.index) {
+            return present(SliceBacking.Parameter(*idx))
+        }
+        none
+    }
+
+    pub fn push_structural_type_key(ty: TypeId, mut out: List<(usize, usize, usize)>, depth: usize = 0usize): bool {
+        if depth > 32usize { return false }
+        if ty.is_unknown() || ty.index < 19u32 {
+            out.push((900usize, ty.index as usize, 0usize))
+            return true
+        }
+        let dt = DataType.Store(ty)
+        if let present(pid) = self.native_product(ty) {
+            if !self.is_declared_product(pid) { return false }
+            out.push((901usize, pid.module_index, pid.index))
+            return true
+        }
+        if let present(eid) = self.native_enumeration(ty) {
+            if !self.is_declared_enum(eid) { return false }
+            out.push((902usize, eid.module_index, eid.index))
+            return true
+        }
+        if let present((pid, backing)) = self.region_product_of(dt) {
+            if !self.is_declared_product(pid) { return false }
+            let present((bk0, bk1)) = canonical_backing_key(backing) else { return false }
+            out.push((903usize, pid.module_index, pid.index))
+            out.push((bk0, bk1, 0usize))
+            return true
+        }
+        if let present((pid, backing)) = self.exclusive_byte_descriptor_of(dt) {
+            if !self.is_declared_product(pid) { return false }
+            let present((bk0, bk1)) = canonical_backing_key(backing) else { return false }
+            out.push((904usize, pid.module_index, pid.index))
+            out.push((bk0, bk1, 0usize))
+            return true
+        }
+        if let present(pid) = self.read_byte_product_of(dt) {
+            if !self.is_declared_product(pid) { return false }
+            out.push((905usize, pid.module_index, pid.index))
+            return true
+        }
+        if self.is_raw_byte_pointer(dt) {
+            if let present(pid) = self.raw_byte_pointer_product(dt) {
+                if !self.is_declared_product(pid) { return false }
+                out.push((906usize, pid.module_index, pid.index))
+            } else {
+                out.push((907usize, 0usize, 0usize))
+            }
+            return true
+        }
+        if let present((pid, access)) = self.optional_cell_of(dt) {
+            if !self.is_declared_product(pid) { return false }
+            let tag = if let PointerAccess.Mut = access { 1usize } else { 0usize }
+            out.push((908usize, pid.module_index, pid.index))
+            out.push((tag, 0usize, 0usize))
+            return true
+        }
+        if let present(backing) = self.text_backing_of(dt) {
+            let present((bk0, bk1)) = canonical_backing_key(backing) else { return false }
+            out.push((909usize, bk0, bk1))
+            return true
+        }
+        if let present(backing) = self.mutable_bytes_of(dt) {
+            let present((bk0, bk1)) = canonical_backing_key(backing) else { return false }
+            out.push((910usize, bk0, bk1))
+            return true
+        }
+        if let present(sc) = self.read_atomic_of(dt) {
+            out.push((911usize, sc as usize, 0usize))
+            return true
+        }
+        if let present(access) = self.byte_slice_pointer_of(dt) {
+            let tag = if let PointerAccess.Mut = access { 1usize } else { 0usize }
+            out.push((912usize, tag, 0usize))
+            return true
+        }
+        if !self.native.ordering.is_unknown() && ty.same(self.native.ordering) {
+            out.push((920usize, 0usize, 0usize))
+            return true
+        }
+        if self.is_view(ty) {
+            let v = self.view(ty)
+            let present(backing) = self.canonical_region_backing(v.lifetime) else { return false }
+            let present((bk0, bk1)) = canonical_backing_key(backing) else { return false }
+            out.push((913usize, v.mode.ordinal() as usize, bk0))
+            out.push((bk1, 0usize, 0usize))
+            return self.push_structural_type_key(v.payload, mut out, depth + 1usize)
+        }
+        if self.is_pointer(ty) {
+            let p = self.pointer(ty)
+            out.push((914usize, p.mode.ordinal() as usize, 0usize))
+            return self.push_structural_type_key(p.payload, mut out, depth + 1usize)
+        }
+        if self.is_slice(ty) {
+            let elem = self.slice(ty).element
+            out.push((915usize, 0usize, 0usize))
+            return self.push_structural_type_key(elem, mut out, depth + 1usize)
+        }
+        if let present((elem, count)) = self.array_parts(ty) {
+            out.push((916usize, count as usize, 0usize))
+            return self.push_structural_type_key(elem, mut out, depth + 1usize)
+        }
+        if self.is_optional(ty) {
+            let comps = read self.product(ty).components
+            if comps.is_empty() { return false }
+            let inner = comps[0usize]
+            out.push((917usize, 0usize, 0usize))
+            return self.push_structural_type_key(inner, mut out, depth + 1usize)
+        }
+        if self.is_outcome(ty) {
+            let comps = read self.product(ty).components
+            if comps.len() < 2usize { return false }
+            let c0 = comps[0usize]
+            let c1 = comps[1usize]
+            out.push((918usize, 0usize, 0usize))
+            if !self.push_structural_type_key(c0, mut out, depth + 1usize) { return false }
+            return self.push_structural_type_key(c1, mut out, depth + 1usize)
+        }
+        if self.is_tuple(ty) {
+            let comps = read self.product(ty).components
+            out.push((919usize, comps.len(), 0usize))
+            for idx in 0usize..comps.len() {
+                if !self.push_structural_type_key(comps[idx], mut out, depth + 1usize) { return false }
+            }
+            return true
+        }
+        false
+    }
+
+    pub fn can_canonicalize_type(ty: TypeId): bool {
+        var scratch = List<(usize, usize, usize)>()
+        self.push_structural_type_key(ty, mut scratch, 0usize)
+    }
+
+    pub mut fn remap_type_from(read other: TypeStore, ty: TypeId, depth: usize = 0usize): TypeId? {
+        if depth > 32usize { return none }
+        if ty.is_unknown() || ty.index < 19u32 { return present(ty) }
+        let dt = DataType.Store(ty)
+        if let present(pid) = other.native_product(ty) {
+            if !other.is_declared_product(pid) || !self.is_declared_product(pid) { return none }
+            return self.product_id_type(pid)
+        }
+        if let present(eid) = other.native_enumeration(ty) {
+            if !other.is_declared_enum(eid) || !self.is_declared_enum(eid) { return none }
+            return self.enumeration_id_type(eid)
+        }
+        if let present((pid, backing)) = other.region_product_of(dt) {
+            if !other.is_declared_product(pid) || !self.is_declared_product(pid) { return none }
+            let present(_) = canonical_backing_key(backing) else { return none }
+            if self.product_id_type(pid).is_none() { return none }
+            return present(self.region_product(pid, backing).id())
+        }
+        if let present((pid, backing)) = other.exclusive_byte_descriptor_of(dt) {
+            if !other.is_declared_product(pid) || !self.is_declared_product(pid) { return none }
+            let present(_) = canonical_backing_key(backing) else { return none }
+            if self.product_id_type(pid).is_none() { return none }
+            return present(self.exclusive_byte_descriptor(pid, backing).id())
+        }
+        if let present(pid) = other.read_byte_product_of(dt) {
+            if !other.is_declared_product(pid) || !self.is_declared_product(pid) { return none }
+            if !self.native.read_byte_products.contains_key((pid.module_index, pid.index)) { return none }
+            return present(self.read_byte_product(pid).id())
+        }
+        if other.is_raw_byte_pointer(dt) {
+            if let present(pid) = other.raw_byte_pointer_product(dt) {
+                if !other.is_declared_product(pid) || !self.is_declared_product(pid) { return none }
+                if !self.native.raw_byte_products.contains_key((pid.module_index, pid.index)) { return none }
+                return present(self.raw_byte_pointer(present(pid)).id())
+            }
+            if self.native.raw_byte_none.is_unknown() { return none }
+            return present(self.raw_byte_pointer(none).id())
+        }
+        if let present((pid, access)) = other.optional_cell_of(dt) {
+            if !other.is_declared_product(pid) || !self.is_declared_product(pid) { return none }
+            let tag = if let PointerAccess.Mut = access { 1u8 } else { 0u8 }
+            if !self.native.optional_cells.contains_key((pid.module_index, pid.index, tag)) { return none }
+            return present(self.optional_cell(pid, access).id())
+        }
+        if let present(backing) = other.text_backing_of(dt) {
+            let present(_) = canonical_backing_key(backing) else { return none }
+            return present(self.text_data(backing).id())
+        }
+        if let present(backing) = other.mutable_bytes_of(dt) {
+            let present(_) = canonical_backing_key(backing) else { return none }
+            return present(self.mutable_bytes(backing).id())
+        }
+        if let present(sc) = other.read_atomic_of(dt) {
+            if !self.native.atomic_reads.contains_key(sc as usize) { return none }
+            return present(self.read_atomic_pointer(sc).id())
+        }
+        if let present(access) = other.byte_slice_pointer_of(dt) {
+            let found = if let PointerAccess.Mut = access { self.native.byte_slice_mut } else { self.native.byte_slice_read }
+            if found.is_unknown() { return none }
+            return present(found)
+        }
+        if !other.native.ordering.is_unknown() && ty.same(other.native.ordering) {
+            if self.native.ordering.is_unknown() { return none }
+            return present(self.native.ordering)
+        }
+        if other.is_view(ty) {
+            let v = other.view(ty)
+            let present(backing) = other.canonical_region_backing(v.lifetime) else { return none }
+            let present(_) = canonical_backing_key(backing) else { return none }
+            let present(np) = self.remap_type_from(other, v.payload, depth + 1usize) else { return none }
+            let nr = self.backing_region(backing)
+            return present(self.view_type(np, v.mode, nr))
+        }
+        if other.is_pointer(ty) {
+            let p = other.pointer(ty)
+            let present(np) = self.remap_type_from(other, p.payload, depth + 1usize) else { return none }
+            return present(self.pointer_type(np, p.mode))
+        }
+        if other.is_slice(ty) {
+            let elem = other.slice(ty).element
+            let present(ne) = self.remap_type_from(other, elem, depth + 1usize) else { return none }
+            return present(self.slice_type(ne))
+        }
+        if let present((elem, count)) = other.array_parts(ty) {
+            let present(ne) = self.remap_type_from(other, elem, depth + 1usize) else { return none }
+            var comps = List<TypeId>()
+            { let copied0 = ne; comps.push(copied0) }
+            return present(self.structural(AggregateKind.Array, take comps, count as u32))
+        }
+        if other.is_optional(ty) {
+            let comps = read other.product(ty).components
+            if comps.is_empty() { return none }
+            let present(ni) = self.remap_type_from(other, comps[0usize], depth + 1usize) else { return none }
+            var ncomps = List<TypeId>()
+            { let copied0 = ni; ncomps.push(copied0) }
+            return present(self.structural(AggregateKind.Optional, take ncomps))
+        }
+        if other.is_outcome(ty) {
+            let comps = read other.product(ty).components
+            if comps.len() < 2usize { return none }
+            let present(n0) = self.remap_type_from(other, comps[0usize], depth + 1usize) else { return none }
+            let present(n1) = self.remap_type_from(other, comps[1usize], depth + 1usize) else { return none }
+            var ncomps = List<TypeId>()
+            { let copied0 = n0; ncomps.push(copied0) }
+            { let copied1 = n1; ncomps.push(copied1) }
+            return present(self.structural(AggregateKind.Outcome, take ncomps))
+        }
+        if other.is_tuple(ty) {
+            let comps = read other.product(ty).components
+            var ncomps = List<TypeId>()
+            for idx in 0usize..comps.len() {
+                let present(nc) = self.remap_type_from(other, comps[idx], depth + 1usize) else { return none }
+                { let copied0 = nc; ncomps.push(copied0) }
+            }
+            return present(self.structural(AggregateKind.Tuple, take ncomps))
+        }
+        none
+    }
+}
+
+fn canonical_backing_key(backing: SliceBacking): (usize, usize)? {
+    match backing {
+        SliceBacking.Static => present((1usize, 0usize)),
+        SliceBacking.Anonymous => present((2usize, 0usize)),
+        SliceBacking.Parameter(idx) => present((3usize, idx)),
+        SliceBacking.Temporary(_) => none
     }
 }

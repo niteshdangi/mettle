@@ -6,7 +6,7 @@ import alloc.hash_map.Map
 import alloc.string.{ String, from_text }
 import core.text.Text
 import std.macros.format
-import mettle_editor.{ LSP_HEADER_BYTES, LineIndex, LspDiagnostic, LspFrame, LspSession, frame_lsp_message, line_index, lsp_diagnostics, lsp_frame_extent, lsp_session, path_from_uri, uri_from_path }
+import mettle_editor.{ LSP_HEADER_BYTES, LineIndex, LspDiagnostic, LspFrame, LspSession, frame_lsp_message, fs_path_from_uri, line_index, lsp_diagnostics, lsp_frame_extent, lsp_session, uri_from_path }
 import mettle_syntax.parse
 import mettle_syntax.macros.Origin
 import mettle_foundation.Span
@@ -64,20 +64,82 @@ fn push_loaded_lsp_issue(mut root_diagnostics: List<LspDiagnostic>, mut extra: L
     push_lsp_issue(mut root_diagnostics, root_bytes, span, phase, message)
 }
 
+fn canonical_path_for_uri(read uri: [u8]): path.PathBuf throws io.Error {
+    let raw_path = fs_path_from_uri(uri)
+    let source = path.path_buf_from_bytes(raw_path.as_slice())
+    match take capture fs.canonicalize(source) {
+        success(absolute) => take absolute,
+        failure(error) => {
+            if !error.kind().is(io.ErrorKind.NotFound) { throw error }
+            if source.is_absolute() { source.to_path_buf() } else { (try env.current_dir()).join(source) }
+        }
+    }
+}
+
+fn canonical_uri_for(read uri: [u8]): List<u8> throws io.Error {
+    let canonical = try canonical_path_for_uri(uri)
+    uri_from_path(canonical.as_os_str().as_bytes())
+}
+
+fn find_open_uri_by_canonical(read session: LspSession, read target_canon: [u8]): List<u8>? throws io.Error {
+    let uris = session.open_document_uris()
+    for open_uri in uris.as_slice() {
+        let open_canon = try canonical_uri_for(open_uri.as_slice())
+        if open_canon.as_slice() == target_canon {
+            return present(open_uri.as_slice().to_vec())
+        }
+    }
+    none
+}
+
+fn static_phase_name(read phase: Text): read Text from static {
+    let b = phase.as_bytes()
+    if b == b"lex" { "lex" }
+    else if b == b"parse" { "parse" }
+    else if b == b"feature" { "feature" }
+    else if b == b"limit" { "limit" }
+    else if b == b"name" { "name" }
+    else if b == b"type" { "type" }
+    else if b == b"signature" { "signature" }
+    else if b == b"attribute" { "attribute" }
+    else if b == b"macro" { "macro" }
+    else if b == b"effects" { "effects" }
+    else if b == b"region" { "region" }
+    else if b == b"constant" { "constant" }
+    else if b == b"unsafe" { "unsafe" }
+    else if b == b"ownership" { "ownership" }
+    else if b == b"assembly" { "assembly" }
+    else { "internal" }
+}
+
+fn clone_lsp_diagnostic(read d: LspDiagnostic): LspDiagnostic {
+    LspDiagnostic(d.begin, d.end, d.severity, static_phase_name(d.phase), d.message.as_slice().to_vec())
+}
+
+fn push_unique_diagnostic(mut out: List<LspDiagnostic>, read d: LspDiagnostic): Unit {
+    for existing in out.as_slice() {
+        if existing.begin == d.begin && existing.end == d.end && existing.severity == d.severity &&
+            existing.phase.as_bytes() == d.phase.as_bytes() &&
+            existing.message.as_slice() == d.message.as_slice() {
+            return
+        }
+    }
+    out.push(clone_lsp_diagnostic(d))
+}
+
+fn push_unique_uri(mut list: List<List<u8>>, read uri: [u8]): Unit {
+    for existing in list.as_slice() {
+        if existing.as_slice() == uri { return }
+    }
+    list.push(uri.to_vec())
+}
+
 fn open_document_overrides(read session: LspSession): Map<path.PathBuf, List<u8>> throws io.Error {
     var overrides = Map<path.PathBuf, List<u8>>()
     let uris = session.open_document_uris()
     for open_uri in uris.as_slice() {
         if let present(doc) = session.document(open_uri.as_slice()) {
-            let raw_path = path_from_uri(open_uri.as_slice())
-            let source = path.path_buf_from_bytes(raw_path.as_slice())
-            let canonical = match take capture fs.canonicalize(source) {
-                success(absolute) => take absolute,
-                failure(error) => {
-                    if !error.kind().is(io.ErrorKind.NotFound) { throw error }
-                    if source.is_absolute() { source.to_path_buf() } else { (try env.current_dir()).join(source) }
-                }
-            }
+            let canonical = try canonical_path_for_uri(open_uri.as_slice())
             let _ = overrides.insert(take canonical, doc.contents().to_vec())
         }
     }
@@ -104,15 +166,7 @@ fn lsp_document_diagnostics(read uri: [u8], read bytes: [u8], read library_dir: 
             return (take diagnostics, take extra, take dep_uris, false)
         }
     }
-    let name = path_from_uri(uri)
-    let source = path.path_buf_from_bytes(name.as_slice())
-    let canonical = match take capture fs.canonicalize(source) {
-        success(absolute) => take absolute,
-        failure(error) => {
-            if !error.kind().is(io.ErrorKind.NotFound) { throw error }
-            if source.is_absolute() { source.to_path_buf() } else { (try env.current_dir()).join(source) }
-        }
-    }
+    let canonical = try canonical_path_for_uri(uri)
     let module_source = SourceModule(present(SourceFile(bytes.to_vec(), take parsed, List<(u32, usize)>())),
         0usize, Map<List<u8>, ModuleLink>(), 0usize, none, take items)
     let expansion = MacroSource(List<u8>(), List<Origin>())
@@ -203,7 +257,8 @@ pub parent fn run_lsp(read args: env.ArgsOs): i32 throws io.Error {
     var output = io.buf_writer(io.stdout().lock())
     var packet = List<u8>()
     var session = lsp_session()
-    var published_deps = Map<List<u8>, List<List<u8>>>()
+    var own_diagnostics = Map<List<u8>, List<LspDiagnostic>>()
+    var root_extra = Map<List<u8>, List<DocumentDiagnostics>>()
     var graph_deps = Map<List<u8>, List<List<u8>>>()
     while !session.finished() {
         let present(frame) = try read_lsp_header(mut input, mut packet) else { break }
@@ -223,34 +278,38 @@ pub parent fn run_lsp(read args: env.ArgsOs): i32 throws io.Error {
             try output.flush()
         }
         if let present(changed) = take update.changed_uri {
+            let changed_canon = try canonical_uri_for(changed.as_slice())
             let overrides = try open_document_overrides(session)
             var to_check = List<List<u8>>()
-            to_check.push(changed.as_slice().to_vec())
+            to_check.push(changed_canon.as_slice().to_vec())
             for root_key in graph_deps.keys() {
-                if root_key.as_slice() == changed.as_slice() { continue }
-                if session.document(root_key.as_slice()).is_none() { continue }
+                if root_key.as_slice() == changed_canon.as_slice() { continue }
+                if (try find_open_uri_by_canonical(session, root_key.as_slice())).is_none() { continue }
                 if let present(deps) = graph_deps.get(root_key) {
                     for dep in deps.as_slice() {
-                        if dep.as_slice() == changed.as_slice() {
-                            to_check.push(root_key.as_slice().to_vec())
+                        if dep.as_slice() == changed_canon.as_slice() {
+                            push_unique_uri(mut to_check, root_key.as_slice())
                             break
                         }
                     }
                 }
             }
-            for target_uri in to_check.as_slice() {
-                let prev_deps = match take published_deps.remove(target_uri.as_slice().to_vec()) {
+            var dirty_targets = List<List<u8>>()
+            for target_canon in to_check.as_slice() {
+                push_unique_uri(mut dirty_targets, target_canon.as_slice())
+                if let present(prev_extra) = take root_extra.remove(target_canon.as_slice().to_vec()) {
+                    for old_doc in prev_extra.as_slice() {
+                        push_unique_uri(mut dirty_targets, old_doc.uri.as_slice())
+                    }
+                }
+                let prev_graph_deps = match take graph_deps.remove(target_canon.as_slice().to_vec()) {
                     present(list) => take list,
                     none => List<List<u8>>()
                 }
-                let prev_graph_deps = match take graph_deps.remove(target_uri.as_slice().to_vec()) {
-                    present(list) => take list,
-                    none => List<List<u8>>()
-                }
-                var new_deps = List<List<u8>>()
-                if let present(document) = session.document(target_uri.as_slice()) {
+                let open_uri = try find_open_uri_by_canonical(session, target_canon.as_slice())
+                if let present(client_uri) = open_uri.as_view(), let present(document) = session.document(client_uri.as_slice()) {
                     let bytes = document.contents()
-                    let (diagnostics, extra, deps, graph_loaded) = match take capture lsp_document_diagnostics(target_uri.as_slice(), bytes, library_dir, overrides) {
+                    let (diagnostics, extra, deps, graph_loaded) = match take capture lsp_document_diagnostics(client_uri.as_slice(), bytes, library_dir, overrides) {
                         success(result) => take result,
                         failure(error) => {
                             var diagnostics = List<LspDiagnostic>()
@@ -261,47 +320,51 @@ pub parent fn run_lsp(read args: env.ArgsOs): i32 throws io.Error {
                     }
                     if graph_loaded {
                         if !deps.is_empty() {
-                            let _ = graph_deps.insert(target_uri.as_slice().to_vec(), take deps)
+                            let _ = graph_deps.insert(target_canon.as_slice().to_vec(), take deps)
                         }
                     } else if !prev_graph_deps.is_empty() {
-                        let _ = graph_deps.insert(target_uri.as_slice().to_vec(), take prev_graph_deps)
+                        let _ = graph_deps.insert(target_canon.as_slice().to_vec(), take prev_graph_deps)
                     }
-                    let reply = lsp_diagnostics(target_uri.as_slice(), document, diagnostics.as_slice())
-                    let framed = frame_lsp_message(reply.as_slice())
-                    try output.write_all(framed.as_slice())
+                    let _ = own_diagnostics.insert(target_canon.as_slice().to_vec(), take diagnostics)
                     for doc in extra.as_slice() {
-                        if session.document(doc.uri.as_slice()).is_present() { continue }
-                        let child_lines = line_index(doc.bytes.as_slice().to_vec())
-                        let child_reply = lsp_diagnostics(doc.uri.as_slice(), child_lines, doc.items.as_slice())
-                        let child_framed = frame_lsp_message(child_reply.as_slice())
-                        try output.write_all(child_framed.as_slice())
-                        new_deps.push(doc.uri.as_slice().to_vec())
+                        push_unique_uri(mut dirty_targets, doc.uri.as_slice())
                     }
+                    if !extra.is_empty() {
+                        let _ = root_extra.insert(target_canon.as_slice().to_vec(), take extra)
+                    }
+                } else {
+                    let _ = own_diagnostics.remove(target_canon.as_slice().to_vec())
                 }
-                if !new_deps.is_empty() {
-                    let _ = published_deps.insert(target_uri.as_slice().to_vec(), take new_deps)
+            }
+            for dirty_canon in dirty_targets.as_slice() {
+                var merged = List<LspDiagnostic>()
+                if let present(own) = own_diagnostics.get(dirty_canon) {
+                    for d in own.as_slice() { push_unique_diagnostic(mut merged, d) }
                 }
-                let empty_lines = line_index(List<u8>())
-                let empty_items = List<LspDiagnostic>()
-                for old_uri in prev_deps.as_slice() {
-                    if session.document(old_uri.as_slice()).is_present() { continue }
-                    var still_active = false
-                    for root_key in published_deps.keys() {
-                        if let present(dep_list) = published_deps.get(root_key) {
-                            for dep in dep_list.as_slice() {
-                                if dep.as_slice() == old_uri.as_slice() {
-                                    still_active = true
-                                    break
-                                }
+                var fallback_bytes = List<u8>()
+                for root_key in root_extra.keys() {
+                    if let present(docs) = root_extra.get(root_key) {
+                        for doc in docs.as_slice() {
+                            if doc.uri.as_slice() == dirty_canon.as_slice() {
+                                if fallback_bytes.is_empty() { fallback_bytes = doc.bytes.as_slice().to_vec() }
+                                for d in doc.items.as_slice() { push_unique_diagnostic(mut merged, d) }
                             }
                         }
-                        if still_active { break }
                     }
-                    if !still_active {
-                        let clear_reply = lsp_diagnostics(old_uri.as_slice(), empty_lines, empty_items.as_slice())
-                        let clear_framed = frame_lsp_message(clear_reply.as_slice())
-                        try output.write_all(clear_framed.as_slice())
-                    }
+                }
+                let open_uri = try find_open_uri_by_canonical(session, dirty_canon.as_slice())
+                if let present(client_uri) = open_uri.as_view(), let present(document) = session.document(client_uri.as_slice()) {
+                    let reply = lsp_diagnostics(client_uri.as_slice(), document, merged.as_slice())
+                    let framed = frame_lsp_message(reply.as_slice())
+                    try output.write_all(framed.as_slice())
+                } else {
+                    let publish_uri = if dirty_canon.as_slice() == changed_canon.as_slice() {
+                        changed.as_slice()
+                    } else { dirty_canon.as_slice() }
+                    let child_lines = line_index(take fallback_bytes)
+                    let reply = lsp_diagnostics(publish_uri, child_lines, merged.as_slice())
+                    let framed = frame_lsp_message(reply.as_slice())
+                    try output.write_all(framed.as_slice())
                 }
             }
             try output.flush()

@@ -39,7 +39,7 @@ pub import declaration.declaration_syntax.explicit_receiver;
 import types.nominal_types.{ annotation_nominal, atomic_annotation, atomic_scalar_field, byte_slice_annotation, byte_slice_parameter,
     canonical_format_message, check_template_field, concrete_nominal, field_effect_payload, optional_cell_annotation,
     product_field_type, product_member, product_pointee, read_product_type, receiver_borrow_product, ref_cell_application,
-    region_product_type, signature_type, single_read_payload, sourced_borrow, thin_pointee };
+    region_product_type, region_product_type_mut, signature_type, single_read_payload, sourced_borrow, thin_pointee };
 pub import types.nominal_types.receiver_borrow_payload;
 import generics.applications.{ all_default_parameters, binary_product_key, collect_product_applications, intern_enum_application,
     intern_product_application, intern_ref_cell };
@@ -2171,6 +2171,14 @@ extend QuerySnapshot {
         }
         out
     }
+
+    pub mut fn remove_function(module_index: usize, fn_index: usize): Unit {
+        let _ = self.functions.remove((module_index + 0usize, fn_index + 0usize))
+    }
+
+    pub mut fn remove_instance(read key: (usize, bool, usize, List<(usize, usize, usize)>)): Unit {
+        let _ = self.instances.remove(key)
+    }
 }
 
 pub type QueryCache {
@@ -2791,6 +2799,13 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
         bodies.push(take owner_bodies)
         counts.push(take owner_counts)
     }
+    var declared_product_counts = with_capacity<usize>(sources.len())
+    var declared_enum_counts = with_capacity<usize>(sources.len())
+    for owner in 0usize..sources.len() {
+        declared_product_counts.push(declarations[owner].products.len())
+        declared_enum_counts.push(declarations[owner].enumerations.len())
+    }
+    registry.store.seal_declared_nominals(declared_product_counts.as_slice(), declared_enum_counts.as_slice())
     phase_time("defaults and setup", mut clock)
     var query_stats = QueryStats(0usize, 0usize, 0usize)
     var cur_lib_digests = Map<List<u8>, u64>()
@@ -3170,6 +3185,8 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                     fn_spec_callees.push(clone_spec_key(nk))
                 } else if let present(ek) = all_instance_keys.get((target.module_index, target.index)) {
                     fn_spec_callees.push(clone_spec_key(ek))
+                } else {
+                    let _ = had_side_effects.insert((id.module_index, id.index))
                 }
             }
             let binding = match effect {
@@ -3200,6 +3217,7 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                         present(Binding.RawWitnessCall(t, _, _)) => present(t),
                         present(Binding.Await(t, _)) => present(t),
                         present(Binding.IteratorLoop(t, _)) => present(t),
+                        present(Binding.ResizeWith(_, _, _, _, t)) => present(t),
                         _ => none
                     }
                     if let present(t) = ref_fn {
@@ -3251,7 +3269,7 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                             pending.push_back(DefinitionWork(wf, List<GenericArgument>()))
                         }
                     }
-                    if let present(Binding.Construct(p) | Binding.ConstructRefCell(p)) = expr.binding,
+                    if let present(Binding.Construct(p) | Binding.ConstructRefCell(p) | Binding.ResizeWith(_, _, p, _, _)) = expr.binding,
                         seen_prods.insert((p.module_index, p.index)) {
                         prod_queue.push(p)
                     }

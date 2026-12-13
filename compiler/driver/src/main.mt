@@ -513,6 +513,8 @@ fn run_check(read args: env.ArgsOs): i32 throws io.Error {
             if profile.same(os_str_from_text("debug")) { debug = present(true) }
             else if profile.same(os_str_from_text("release")) { debug = present(false) }
             else { return check_usage() }
+        } else if arg.same(os_str_from_text("--no-cache")) {
+            // Accepted for CLI parity with `mettle serve` resident checks.
         } else {
             match package.parse(args, mut position) {
                 PackageOption.Invalid => { return check_usage() },
