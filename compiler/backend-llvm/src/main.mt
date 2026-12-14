@@ -2160,6 +2160,24 @@ fn append_atomic_compare_exchange(mut out: String): Unit {
     out.push_str("  ret { i1, ptr, ptr } %result\ninvalid:\n  call void @mettle_rt_panic(i32 1)\n  unreachable\n}\n\n")
 }
 
+fn report_emit_error(module_index: usize, index: usize, error: EmitError): Unit {
+    // Opt-in, so ordinary diagnostics stay unchanged: set METTLE_LOWERING_NOTES.
+    if std.env.var_os(std.ffi.os_str_from_text("METTLE_LOWERING_NOTES")).is_none() { return }
+    let span = match error {
+        EmitError.MissingCallerSite(at) => at,
+        EmitError.CheckedOverflow(_, at) => at,
+        EmitError.UnsupportedArithmetic(_, at) => at,
+        EmitError.InvalidIr(at) => at
+    }
+    let kind = match error {
+        EmitError.MissingCallerSite(_) => "missing caller site",
+        EmitError.CheckedOverflow(_, _) => "checked overflow",
+        EmitError.UnsupportedArithmetic(_, _) => "unsupported arithmetic",
+        EmitError.InvalidIr(_) => "invalid IR"
+    }
+    std.io.eprint(f"mettle: note: code generation {kind} in function {module_index}.{index} at source {span.source}:{span.begin}..{span.end}\n")
+}
+
 pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
     read paths: List<List<u8>>, read sites: List<CallerSite>): String throws EmitError {
     let program = verified.program()
@@ -2191,6 +2209,7 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
     var has_overflow = false
     var has_drop_glue = false
     var has_frame = false
+    var first_error: EmitError? = none
     var can_abort = false
     var imports = Set<List<u8>>()
     for module_ir in program.modules.as_slice() {
@@ -2341,15 +2360,24 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
                 continue
             }
             has_frame = has_frame || !function.owned.is_empty()
-            let (panics, overflow_ops, aborts) = try append_function(mut out, program, FunctionId(module_index, index),
+            // Keep going after a failed function so one run reports every one.
+            let (panics, overflow_ops, aborts) = match take capture append_function(mut out, program, FunctionId(module_index, index),
                 function, checks, mut callers, mut cttz_widths, mut rotate_widths, mut float_casts, mut identities, mut repeat_types, mut array_copy,
                 mut atomic_load, mut atomic_compare_exchange, mut cell_replacements, mut opt_drops, mut outcome_drop_keys, mut outcome_drops,
-                mut store_drop_seen, mut store_drops)
+                mut store_drop_seen, mut store_drops) {
+                success(flags) => flags,
+                failure(error) => {
+                    report_emit_error(module_index, index, error)
+                    if first_error.is_none() { first_error = present(error) }
+                    continue
+                }
+            }
             can_panic = can_panic || panics
             has_overflow = has_overflow || overflow_ops
             can_abort = can_abort || aborts
         }
     }
+    if let present(error) = first_error { throw error }
     for owner in 0usize..program.modules.len() {
         let products = read program.modules[owner].products
         for index in 0usize..products.len() {

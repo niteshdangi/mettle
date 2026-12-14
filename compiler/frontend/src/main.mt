@@ -3210,6 +3210,19 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
         let had_requests = !requests.is_empty()
         var fn_callees = List<(usize, usize)>()
         var fn_callee_seen = Set<(usize, usize)>()
+        // An async constructor has no body of its own: its body is the poll function, so reaching one reaches the other.
+        let ctor_poll: FunctionId? = if let present(kind) = declarations[owner].async_functions.get(id.index) {
+            match kind { AsyncKind.Constructor(_, poll) => present(poll), _ => none }
+        } else { none }
+        if let present(poll) = ctor_poll {
+            if record_queries && cur_body_hashes.contains_key((poll.module_index, poll.index)) &&
+                fn_callee_seen.insert((poll.module_index, poll.index)) {
+                fn_callees.push((poll.module_index, poll.index))
+            }
+            if enqueued.insert((poll.module_index, poll.index)) {
+                pending.push_back(DefinitionWork(poll, List<GenericArgument>()))
+            }
+        }
         var fn_spec_callees = List<(usize, bool, usize, List<(usize, usize, usize)>)>()
         for request in take requests {
             let call = request.call

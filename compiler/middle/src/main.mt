@@ -2463,7 +2463,8 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
             if let present(kind) = facts.async_functions.get(function) {
                 match kind {
                     AsyncKind.Constructor(coro_id, _) => {
-                        let present(plan) = coro_plans.get(coro_id.index) else { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
+                        // No plan means the poll body was never checked, so nothing reaches this constructor.
+                        let present(plan) = coro_plans.get(coro_id.index) else { continue }
                         let ctor_fn = try lower_async_constructor(plan, coro_id, signature, checked, mut store,
                             source.syntax.nodes[body_index].span)
                         let _ = coro_ctors.insert(function, take ctor_fn)
@@ -2492,8 +2493,19 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
             if let present(kind) = facts.async_functions.get(function) {
                 match kind {
                     AsyncKind.Constructor(_, _) => {
-                        let present(ctor_fn) = take coro_ctors.remove(function) else { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
-                        functions.push(take ctor_fn)
+                        match take coro_ctors.remove(function) {
+                            present(ctor_fn) => functions.push(take ctor_fn),
+                            none => {
+                                // Unreached constructor (its poll body was never checked): keep a bodiless declaration.
+                                let declaration = signature.declaration.index as usize
+                                let decl_span = if declaration < source.syntax.nodes.len() { source.syntax.nodes[declaration].span } else { Span(0, 0, 0) }
+                                var parameters = with_capacity<DataType>(signature.parameters.len())
+                                for parameter in signature.parameters.as_slice() { parameters.push(parameter) }
+                                functions.push(Function(take parameters, signature.result, List<Block>(),
+                                    decl_span, signature.inline_hint, signature.track_caller, signature.unsafe_call,
+                                    none, signature.error, signature.result_source, List<mettle_ir.OwnedRoot>()))
+                            }
+                        }
                     },
                     AsyncKind.Poll(coro_id, poll_enum, body_error, body_params, body_result) => {
                         if facts.bodies[function].expression_count() == 0usize {
