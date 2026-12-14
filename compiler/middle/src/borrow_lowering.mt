@@ -9,7 +9,7 @@ import mettle_frontend as frontend
 import mettle_ir.borrow_ir.{ BorrowBlock, BorrowExit, BorrowFunction, BorrowInstruction, BorrowLocal, BorrowOp,
     BorrowProgram, BorrowStatic, BorrowTerminator, BorrowValue, Destructor, Place, Projection, ValueAccess,
     WithinFlow, projected_type }
-import mettle_ir.borrow_views.static_view
+import mettle_ir.borrow_views.{ static_view, only_static_views }
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, ProductId }
 import mettle_types.store.records.{ AggregateKind, ParameterMode, TypeId }
@@ -236,6 +236,35 @@ fn declared_origins(read file: SourceFile, read source: frontend.Function): List
     names
 }
 
+// Whether a function's result spelling names a region (`Borrowed<region self>`): such a result
+// borrows its inputs even where its erased type only looks static.
+fn spells_region(read file: SourceFile, read source: frontend.Function): bool {
+    let declaration = node(file, source.declaration)
+    var start: u32? = none
+    for index in 0usize..arity(declaration) {
+        let part = node(file, child(file.syntax, declaration, index))
+        if part.kind.is(NodeKind.Parameters) { start = present(part.span.end) }
+    }
+    let present(begin) = start else { return true }
+    let end = if source.body.index != source.declaration.index { node(file, source.body).span.begin } else { declaration.span.end }
+    if end <= begin || end as usize > file.bytes.len() { return true }
+    let spelled = read file.bytes.as_slice()[begin as usize..end as usize]
+    var at = 0usize
+    while at < spelled.len() {
+        let byte = spelled[at]
+        let letter = (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') || byte == b'_' || (byte >= b'0' && byte <= b'9')
+        if !letter { at += 1usize; continue }
+        let first = at
+        while at < spelled.len() {
+            let next = spelled[at]
+            if !((next >= b'a' && next <= b'z') || (next >= b'A' && next <= b'Z') || next == b'_' || (next >= b'0' && next <= b'9')) { break }
+            at += 1usize
+        }
+        if spelled[first..at].to_vec().as_slice() == b"region".as_slice() { return true }
+    }
+    false
+}
+
 // Which parameters a returned view may come from.
 fn result_sources(mut function: BorrowFunction, read file: SourceFile, read source: frontend.Function, read types: mettle_types.TypeStore): Unit {
     // Results with no view in their type may still be one in representation (a nullable pointer for an
@@ -273,7 +302,10 @@ fn result_sources(mut function: BorrowFunction, read file: SourceFile, read sour
     let erased = origins.is_empty() && erased_only(types, function.result)
     // A result whose only views are static (a diagnostic's `read Text from static` message) links no
     // input to the result; the callee side drops such returns too (borrow_origins `returned`).
-    if origins.is_empty() && !function.result.is_unknown() && static_views_only(types, function.result) &&
+    // A declared result type with no region parameters (`Parsed` holding `Diag { read Text from static }`
+    // in a list) can hold only static views, though their regions are left unwritten in its fields.
+    if origins.is_empty() && !function.result.is_unknown() &&
+        (static_views_only(types, function.result) || (only_static_views(function.result, types) && !spells_region(file, source))) &&
         !mentions_parameter(types, function.result, 0u32) && !erased_only(types, function.result) { return }
     // A result with no view, no erased payload and no type parameter, in type or in lowered form,
     // carries nothing borrowed from its inputs, as in the seed's region pass.
@@ -1175,6 +1207,10 @@ fn attempt(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, 
     let item = node(source, id)
     if arity(item) != 1usize || state.error.is_unknown() { throw Unsupported(item.span, 894u32) }
     let outcome = try expression(mut state, source, facts, context, mut types, child(source.syntax, item, 0usize))
+    // A call already typed by its success value (an optional `T?` looks like a two-way product too).
+    if !types.is_outcome(outcome.ty), let present(expected) = fact_type(mut types, facts, id), expected.index == outcome.ty.index {
+        return outcome
+    }
     if !types.is_product(outcome.ty) || types.product(outcome.ty).variants.len() != 2usize {
         if let present(expected) = fact_type(mut types, facts, id), expected.index == outcome.ty.index {
             return outcome
@@ -1752,6 +1788,19 @@ fn name_use_type(read source: SourceFile, read facts: BodyFacts, mut types: mett
     none
 }
 
+// Whether any expression below a node carries a fact of this body.
+fn typed_within(read source: SourceFile, read facts: BodyFacts, root: NodeId): bool {
+    var pending = List<NodeId>()
+    let top = node(source, root)
+    for index in 0usize..arity(top) { pending.push(child(source.syntax, top, index)) }
+    while let present(current) = pending.pop() {
+        if facts.expression(current).is_present() { return true }
+        let part = node(source, current)
+        for index in 0usize..arity(part) { pending.push(child(source.syntax, part, index)) }
+    }
+    false
+}
+
 fn closure(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, read context: Context, mut types: mettle_types.TypeStore, id: NodeId): BorrowValue throws Unsupported {
     let item = node(source, id)
     if arity(item) == 0usize { throw Unsupported(item.span, 1352u32) }
@@ -1761,6 +1810,14 @@ fn closure(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, 
         return state.emit(BorrowOp.Constant, TypeId.unknown(), ValueAccess.Owned, List<BorrowValue>(), none, item.span)
     }
     let body_id = child(source.syntax, item, arity(item) - 1usize)
+    // A literal handed to a generic callable (`stream_state(cell, fn(): T { ... })`) gets a function
+    // of its own, whose facts hold its body; this body typed only the literal itself.
+    if !typed_within(source, facts, body_id) {
+        if std.env.var_os(std.ffi.os_str_from_text("METTLE_LOWERING_NOTES")).is_present() {
+            std.io.eprint(f"mettle: note: function literal checked on its own at {item.span.begin}\n")
+        }
+        return state.emit(BorrowOp.Constant, TypeId.unknown(), ValueAccess.Owned, List<BorrowValue>(), none, item.span)
+    }
     var taking = false
     var parameter_list: NodeId? = none
     var shadowed = List<List<u8>>()
@@ -2362,8 +2419,9 @@ fn call(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, rea
     var result = context.signatures[index].result
     // A generic result instantiated to a type holding no view (`to_vec` on `[u8]` gives `List<u8>`)
     // carries nothing borrowed; its uninstantiated `List<T>` would link it to the receiver's storage.
+    // The facts type a throwing call by its success value; the call itself still yields the outcome.
     if let present(found) = fact_type(mut types, facts, id), mentions_parameter(types, result, 0u32),
-        !found.is_unknown(), !mentions_parameter(types, found, 0u32), !lowered_view(types, found, 0u32),
+        !found.is_unknown(), types.is_outcome(result) == types.is_outcome(found), !mentions_parameter(types, found, 0u32), !lowered_view(types, found, 0u32),
         !types.contains_views(found, true) {
         result = found
     }
@@ -2569,8 +2627,17 @@ fn unary(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, re
     if spelled.as_slice() == b"read" || spelled.as_slice() == b"mut" {
         let is_mut = spelled.as_slice() == b"mut"
         state.exclusive = is_mut
-        let place = try lower_place(mut state, source, facts, context, mut types, operand)
+        var place = try lower_place(mut state, source, facts, context, mut types, operand)
         state.exclusive = false
+        // `read state` on a local that already holds a view reborrows through it (a `present(state)`
+        // binding of an optional cell), not the local's own storage.
+        if let present(held) = state.place_type(types, place), types.is_view(held),
+            !is_mut || (if let ParameterMode.Mut = types.view(held).mode { true } else { false }),
+            place.fields.is_empty() || !place.fields[place.fields.len() - 1usize].is_dereference() {
+            place.project(Projection.dereference())
+            let op = if is_mut { BorrowOp.ViewMut } else { BorrowOp.ViewRead }
+            return state.emit(op, held, ValueAccess.Owned, List<BorrowValue>(), present(take place), item.span)
+        }
         // An argument such as `mut state` may carry no fact of its own: use the place's type.
         var raw_ty = if let present(found) = fact_type(mut types, facts, id) { found }
             else if let present(found) = state.place_type(types, place) { found }
