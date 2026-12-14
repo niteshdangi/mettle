@@ -143,12 +143,55 @@ fn view_free_in(ty: TypeId, read types: TypeStore, mut active: List<TypeId>): bo
 // True when `ty` holds views and every one of them is a static view, so a value of it can
 // return only static loans.
 pub fn only_static_views(ty: TypeId, read types: TypeStore): bool {
-    let entries = view_paths(ty, types)
-    if entries.is_empty() { return false }
-    for index in 0usize..entries.len() {
-        if !static_region(types, view_or_erased_region(types, entries[index].ty)) { return false }
+    if view_paths(ty, types).is_empty() { return false }
+    var active = List<TypeId>()
+    static_only_in(ty, types, mut active, false)
+}
+
+// A declared product or enum with no region or type parameters can hold only static views:
+// the frontend rejects any other. Views and erased values written into its fields may still
+// carry no region of their own here.
+fn static_only_in(ty: TypeId, read types: TypeStore, mut active: List<TypeId>, region_free: bool): bool {
+    if !types.contains(ty) { return false }
+    for index in 0usize..active.len() {
+        if active[index].index == ty.index { return true }
     }
-    true
+    if types.is_view(ty) {
+        let lifetime = types.view(ty).lifetime
+        return static_region(types, lifetime) || (region_free && lifetime.is_unspecified())
+    }
+    if types.is_erased(ty) {
+        let bound = types.erased(ty).bound
+        return static_region(types, bound) || (region_free && bound.is_unspecified())
+    }
+    if types.is_slice(ty) {
+        { let copied0 = ty; active.push(copied0) }
+        let fixed = static_only_in(types.slice(ty).element, types, mut active, region_free)
+        let _ = active.pop()
+        return fixed
+    }
+    if !types.is_product(ty) { return true }
+    { let copied0 = ty; active.push(copied0) }
+    let aggregate = read types.product(ty)
+    var fixed = true
+    if is_kind(types, ty, AggregateKind.Coroutine) {
+        fixed = false
+    } else if owning_handle(ty, types) && !aggregate.generic_arguments.is_empty() {
+        fixed = static_only_in(aggregate.generic_arguments[0usize], types, mut active, region_free)
+    } else if is_kind(types, ty, AggregateKind.Array) && !aggregate.array_count.is_unknown() && !aggregate.components.is_empty() {
+        fixed = static_only_in(aggregate.components[0usize], types, mut active, region_free)
+    } else {
+        let declared = region_free || ((is_kind(types, ty, AggregateKind.Product) || is_kind(types, ty, AggregateKind.Enumeration))
+            && aggregate.region_arguments.is_empty() && aggregate.region_origin.is_unknown() && aggregate.generic_arguments.is_empty())
+        for index in 0usize..aggregate.fields.len() {
+            if fixed && !static_only_in(aggregate.fields[index].ty, types, mut active, declared) { fixed = false }
+        }
+        for index in 0usize..aggregate.generic_arguments.len() {
+            if fixed && !static_only_in(aggregate.generic_arguments[index], types, mut active, region_free) { fixed = false }
+        }
+    }
+    let _ = active.pop()
+    fixed
 }
 
 // Whether one view path's type is a view (or erased value) bounded by the static region.

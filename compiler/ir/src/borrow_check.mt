@@ -563,7 +563,8 @@ fn note_escape(read function: BorrowFunction, read types: TypeStore, root: i64):
             else { String.from_utf8_lossy(b"<unknown>".as_slice()) }
         let d = spelled.as_text()
         let fixed = super.borrow_views.static_view(types, entries[index].ty)
-        std.io.eprint(f"mettle: note:   view path {index}: {d} static {fixed}\n")
+        let lifetime = if types.is_view(entries[index].ty) { types.view(entries[index].ty).lifetime.index as i64 } else { -1i64 }
+        std.io.eprint(f"mettle: note:   view path {index}: {d} static {fixed} region {lifetime}\n")
     }
 }
 

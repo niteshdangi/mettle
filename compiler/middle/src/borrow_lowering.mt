@@ -246,6 +246,13 @@ extend Lowering {
         id
     }
 
+    // Memory reached through a raw pointer: static storage that may be written, one local per use.
+    mut fn unchecked_local(index: usize, ty: TypeId, span: Span): usize {
+        let id = self.function.locals.len()
+        self.function.locals.push(BorrowLocal(b"<pointee>".to_vec(), ty, true, span, ParameterMode.Value, 0usize, 0u32, true, index))
+        id
+    }
+
     mut fn static_local(index: usize, ty: TypeId, mut_storage: bool, span: Span): usize {
         for slot in 0usize..self.function.locals.len() {
             if self.function.locals[slot].static_storage && self.function.locals[slot].static_index == index {
@@ -371,6 +378,13 @@ fn lower_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
     }
     if item.kind.is(NodeKind.Unary) && operator_text(source, item).as_slice() == b"*" {
         var place = try lower_place(mut state, source, facts, context, mut types, child(source.syntax, item, 0usize))
+        // Memory behind a raw pointer is unchecked, as in the seed: reading the pointer is the
+        // only tracked use, and what it points at lives outside any local's storage.
+        if let present(base) = state.place_type(types, place), types.is_pointer(base), !types.is_view(base) {
+            let _ = state.emit(BorrowOp.Load, base, ValueAccess.Owned, List<BorrowValue>(), present(take place), item.span)
+            let pointee = types.pointer(base).payload
+            return Place.of_local(state.unchecked_local(context.literal_static, pointee, item.span))
+        }
         // A pattern binding of a view's referent already holds the value: `*found` names it as is.
         let derefs = if let present(base) = state.place_type(types, place) { types.is_view(base) || types.is_pointer(base) } else { true }
         if derefs { place.project(Projection.dereference()) }
@@ -2490,6 +2504,14 @@ fn lower_body(read source: SourceFile, read facts: BodyFacts, read context: Cont
     let declaration = node(source, signature.declaration)
     var function = empty_function(context.signatures[index], signature, span)
     function.declaration_only = false
+    // The declared name, for notes and traces.
+    for position in 0usize..arity(declaration) {
+        let part = node(source, child(source.syntax, declaration, position))
+        if part.kind.is(NodeKind.Name) {
+            function.name = text(source, part.span)
+            break
+        }
+    }
     // An `Outcome<T, E>` parameter is declared nominally; patterns need its structural variants.
     for p in 0usize..function.locals.len() {
         function.locals[p].ty = canonical(mut types, DataType.Store(function.locals[p].ty))
