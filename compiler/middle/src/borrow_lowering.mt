@@ -1204,6 +1204,17 @@ fn iterate(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, 
         var place = try lower_place(mut state, source, facts, context, mut types, borrowed_operand(source, sequence_id))
         let ty = try through_views(state, types, mut place, item.span)
         var element_type = element_of(types, ty)
+        // A map's loop variable is its bucket (`entry.key`, `entry.value`), not its first type argument:
+        // the checker's fact for the pattern names the product each step reads.
+        var pattern_type = fact_type(mut types, facts, pattern)
+        if pattern_type.is_none() && node(source, pattern).kind.is(NodeKind.Name) {
+            let wanted = text(source, node(source, pattern).span)
+            pattern_type = name_use_type(source, facts, mut types, child(source.syntax, item, offset + 2usize), wanted.as_slice(), 0u32)
+        }
+        if !types.is_slice(ty), let present(pt) = pattern_type {
+            let payload = if types.is_view(pt) { types.view(pt).payload } else { pt }
+            if types.is_product(payload) && !fat_pair(types, payload) && element_type.index != payload.index { element_type = payload }
+        }
         if element_type.is_unknown() {
             if let present(Binding.IteratorLoop(next_fn, _)) = binding_of(facts, id),
                 next_fn.module_index < context.offsets.len() {
