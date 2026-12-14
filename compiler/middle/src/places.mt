@@ -614,6 +614,22 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                 } else {
                     builder.emit_value(Operation.LoadField(product, member, base.slot), base_res, span)
                 }
+            } else if let present(array_ty) = (if let present(st) = builder.types.stored_type(result) { present(st) } else { present(result) }),
+                builder.types.array_of(array_ty).is_present(), builder.types.as_place(base.value_type).is_present() {
+                // An array field cannot be projected out of a value: spill the value and
+                // address the field in storage.
+                try builder.address(base, span)
+                let spilled = try builder.pop_value(span)
+                let present(place) = builder.types.as_read_place(array_ty) else { throw LoweringError.Inconsistent(span) }
+                let read_base = builder.types.place(Pointee.Product(product), PointerAccess.Read)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, read_base, spilled.slot)), read_base, span)
+                let read_spill = try builder.pop_value(span)
+                builder.emit_value(Operation.ProjectStorage(product, member, read_spill.slot), place, span)
+                if builder.types.stored_type(result).is_none() {
+                    let address = try builder.pop_value(span)
+                    let loaded = try builder.load(address, span)
+                    builder.values.push(loaded)
+                }
             } else { builder.emit_value(Operation.Project(product, member, base.slot), result, span) }
         },
         Work.SliceLength(span, empty) => {

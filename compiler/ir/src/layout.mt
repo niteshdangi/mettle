@@ -311,7 +311,7 @@ pub parent fn verify_layouts(read program: Program): List<List<LayoutFacts?>> th
                     if finish {
                         var result = ProductLayout.new()
                         var address_only = false
-                        var plain_storage = item.destructor.is_none() && item.region_field.is_none()
+                        var plain_storage = item.destructor.is_none()
                         for field in item.fields.as_slice() {
                             address_only = (try append_field_layout(program, layouts, mut result, field, item.span)) || address_only
                             if plain_storage {
@@ -381,6 +381,12 @@ pub parent fn verify_layouts(read program: Program): List<List<LayoutFacts?>> th
 // values even when their layout is address-only.
 fn plain_field(read program: Program, read layouts: List<List<LayoutFacts?>>, field: DataType): bool {
     if program.types.array_of(field).is_present() { return true }
+    // Borrowed views and raw pointers are plain bits: copying them copies no owner.
+    if program.types.text_backing_of(field).is_present() || program.types.tracked_slice_of(field).is_present() { return true }
+    if program.types.is_thin_pointer(field) || program.types.place_of(field).is_present() { return true }
+    if let present((_, _)) = program.types.region_product_of(field), let present((owner, slot)) = layout_node(program, field) {
+        return if let present(layout) = layouts[owner][slot] { layout.plain_storage } else { false }
+    }
     if let present(child) = program.types.product_of(field) {
         return if let present(layout) = layouts[child.module_index][child.index] { layout.plain_storage } else { false }
     }

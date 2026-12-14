@@ -322,10 +322,19 @@ pub parent fn lower_pattern_work<region r>(mut builder: Builder<region r>, task:
                 },
                 present(Binding.Local(slot)) => {
                     let addressable = value.root.is_none() && builder.types.as_place(value.value_type).is_present()
-                    let stored = if expressions.local_is_addressed(slot) && addressable {
-                        try builder.address(value, at)
+                    let spill = expressions.local_is_addressed(slot) && addressable
+                    // An owned value bound by `let` must sit in an owned root, or a later
+                    // drop in the same scope sees a live unrooted owner.
+                    let rooted = if !spill && value.root.is_none() && owns_value(checked, builder.types, value.value_type) {
+                        let vty = value.value_type
+                        builder.values.push(value)
+                        try builder.protect(vty, at)
                         try builder.pop_value(at)
                     } else { value }
+                    let stored = if spill {
+                        try builder.address(rooted, at)
+                        try builder.pop_value(at)
+                    } else { rooted }
                     try builder.bind_maybe_split(expressions, checked, slot, stored, at)
                 },
                 present(Binding.TuplePattern) => {

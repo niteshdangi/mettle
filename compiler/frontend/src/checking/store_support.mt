@@ -1,10 +1,10 @@
 import alloc.vec.List
 import mettle_foundation.Span
-import mettle_syntax.NodeId
+import mettle_syntax.{ NodeId, NodeKind }
 import mettle_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
 import mettle_types.store.records.{ ParameterMode, TypeId }
 import mettle_types.TypeStore
-import super.super.{ Binding, Body, CheckError, CheckPhase, Context, GenericArgument, IntegerTypes, ValueType, checked_fact, require_type, ungroup }
+import super.super.{ Binding, Body, CheckError, CheckPhase, Context, GenericArgument, IntegerTypes, ValueType, checked_fact, child, node, require_type, ungroup }
 
 internal fn copy_payload_to_pointee(payload: mettle_types.CopyPayload): Pointee? {
     match payload {
@@ -726,7 +726,14 @@ internal fn is_mutable_slice_value<region r>(read context: Context<region r>, re
         ValueType.TrackedSlice(_, _) => {
             let parsed = read context.source.syntax
             let unwrapped = ungroup(parsed, expr_id)
-            if body.mut_slice_nodes.contains(unwrapped.index) { true }
+            let un = node(parsed, unwrapped)
+            let bytes = context.source.bytes.as_slice()
+            // `mut base[a..b]` borrows the indexed slice mutably: look through the `mut`.
+            let through_mut = if un.kind.is(NodeKind.Unary) && un.children.end > un.children.begin && un.span.end - un.span.begin >= 3u32 &&
+                read bytes[un.span.begin as usize..un.span.begin as usize + 3usize] == b"mut" {
+                body.mut_slice_nodes.contains(ungroup(parsed, child(parsed, un, 0u32)).index)
+            } else { false }
+            if through_mut || body.mut_slice_nodes.contains(unwrapped.index) { true }
             else if let present(rf) = checked_fact(body, unwrapped) {
                 match rf.binding {
                     present(Binding.Ext(39u8, _, _, _, _)) => true,
