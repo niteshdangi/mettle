@@ -490,6 +490,24 @@ pub parent fn verify_indirect(read program: Program, read values: List<DataType>
     (res, signature.error)
 }
 
+// A call through slot `method` of the erased `subject`: its result and the failure it throws.
+pub parent fn verify_erased_call(read program: Program, read values: List<DataType>, subject: usize,
+    method: usize, read arguments: List<usize>, span: Span): (DataType, DataType?) throws InvalidIr {
+    if subject >= values.len() { throw InvalidIr(Violation.CallTarget, span) }
+    let present(shape) = program.types.erased_of(values[subject]) else { throw InvalidIr(Violation.CallTarget, span) }
+    if shape >= program.erased.len() || method >= program.erased[shape].methods.len() {
+        throw InvalidIr(Violation.CallTarget, span)
+    }
+    let signature = read program.erased[shape].methods[method]
+    if arguments.len() != signature.parameters.len() { throw InvalidIr(Violation.ArgumentCount, span) }
+    for index in 0usize..arguments.len() {
+        if arguments[index] >= values.len() || !program.types.data_accepts(signature.parameters[index], values[arguments[index]]) {
+            throw InvalidIr(Violation.ArgumentType, span)
+        }
+    }
+    (signature.result, signature.error)
+}
+
 fn verify_assembly(read values: List<DataType>, read assembly: Assembly, span: Span): DataType throws InvalidIr {
     if assembly.outputs.is_empty() || (assembly.options.pure && !assembly.options.nomem) {
         throw InvalidIr(Violation.Operand, span)
@@ -2054,19 +2072,10 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 DataType.from_scalar(Scalar.Unit)
             },
             Operation.ErasedCall(subject, method, arguments) => {
-                if subject >= values.len() { throw InvalidIr(Violation.CallTarget, span) }
-                let present(shape) = program.types.erased_of(values[subject]) else { throw InvalidIr(Violation.CallTarget, span) }
-                if shape >= program.erased.len() || method >= program.erased[shape].methods.len() {
-                    throw InvalidIr(Violation.CallTarget, span)
-                }
-                let signature = read program.erased[shape].methods[method]
-                if arguments.len() != signature.parameters.len() { throw InvalidIr(Violation.ArgumentCount, span) }
-                for index in 0usize..arguments.len() {
-                    if arguments[index] >= values.len() || !program.types.data_accepts(signature.parameters[index], values[arguments[index]]) {
-                        throw InvalidIr(Violation.ArgumentType, span)
-                    }
-                }
-                signature.result
+                let (result, error) = try verify_erased_call(program, values, subject, method, arguments, span)
+                // A throwing slot is dispatched only by an invoke terminator.
+                if error.is_present() { throw InvalidIr(Violation.Effect, span) }
+                result
             },
             Operation.ErasedUpcast(subject, parent) => {
                 if subject >= values.len() { throw InvalidIr(Violation.Operand, span) }

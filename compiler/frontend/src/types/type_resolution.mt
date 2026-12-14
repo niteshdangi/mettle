@@ -1005,7 +1005,7 @@ internal fn fill_erased_shapes(read sources: List<SourceModule>, mut declaration
                     append_bytes(mut message, b"' is not available through 'any ")
                     append_bytes(mut message, shapes[cursor].name.as_slice())
                     append_bytes(mut message, b"'")
-                    methods.push(mettle_types.ErasedMethod(take method_name, false, List<DataType>(), DataType.from_scalar(Scalar.Unit), take message))
+                    methods.push(mettle_types.ErasedMethod(take method_name, false, List<DataType>(), DataType.from_scalar(Scalar.Unit), take message, none))
                     continue
                 }
                 for parameter in shape.parameters.as_slice() {
@@ -1020,6 +1020,7 @@ internal fn fill_erased_shapes(read sources: List<SourceModule>, mut declaration
                 let mutable = shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32
                 var parameters = List<DataType>()
                 var result = DataType.from_scalar(Scalar.Unit)
+                var error: DataType? = none
                 if let present(target) = table.some_witness_method(index, shape.name) {
                     let function = read declarations[target.module_index].functions[target.index]
                     for position in 1usize..(if function.parameters.is_empty() { 1usize } else { function.parameters.len() }) {
@@ -1027,8 +1028,9 @@ internal fn fill_erased_shapes(read sources: List<SourceModule>, mut declaration
                         parameters.push(copied0)
                     }
                     result = function.result
+                    error = function.error
                 }
-                methods.push(mettle_types.ErasedMethod(shape.name.as_slice().to_vec(), mutable, take parameters, result, List<u8>()))
+                methods.push(mettle_types.ErasedMethod(shape.name.as_slice().to_vec(), mutable, take parameters, result, List<u8>(), error))
             }
         }
         shapes[cursor].methods = take methods

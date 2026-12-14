@@ -2242,6 +2242,8 @@ pub fn check_initialization_with_queries(read sources: List<SourceModule>, mut c
     var store = if checked.is_empty() { mettle_types.TypeStore.new() }
         else { core.mem.replace(mut checked[0usize].types, mettle_types.TypeStore.new()) }
     var first_error: LoweringError? = none
+    // With METTLE_LOWERING_NOTES set, keep going after a failed function so one run lists every one.
+    let keep_going = std.env.var_os(std.ffi.os_str_from_text("METTLE_LOWERING_NOTES")).is_present()
     for index in 0usize..checked.len() {
         let facts = read checked[index]
         for function in 0usize..facts.bodies.len() {
@@ -2252,23 +2254,26 @@ pub fn check_initialization_with_queries(read sources: List<SourceModule>, mut c
                 match take capture lower_function(sources, index, body, signature, checked, mut store, arrays) {
                     success(lowered) => {
                         if let failure(error) = capture mettle_ir.verify_result_initialization(lowered, checked[id.module_index].products[id.index].fields.len()) {
-                            first_error = present(LoweringError.Invalid(error))
-                            break
+                            report_lowering_error(sources, LoweringError.Invalid(error))
+                            if first_error.is_none() { first_error = present(LoweringError.Invalid(error)) }
+                            if !keep_going { break }
                         }
                     },
                     failure(error) => {
-                        first_error = present(error)
-                        break
+                        report_lowering_error(sources, error)
+                        if first_error.is_none() { first_error = present(error) }
+                        if !keep_going { break }
                     }
                 }
             } else if body.has_place_takes() {
                 if let failure(error) = take capture lower_function(sources, index, body, signature, checked, mut store, arrays) {
-                    first_error = present(error)
-                    break
+                    report_lowering_error(sources, error)
+                    if first_error.is_none() { first_error = present(error) }
+                    if !keep_going { break }
                 }
             }
         }
-        if first_error.is_present() { break }
+        if first_error.is_present() && !keep_going { break }
     }
     if !checked.is_empty() { checked[0usize].types = take store }
     if let present(error) = first_error { throw error }

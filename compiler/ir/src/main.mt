@@ -127,7 +127,7 @@ pub type Assembly {
 
 pub type Instruction { pub operation: Operation; pub span: Span }
 pub type Edge { pub block: usize; pub arguments: List<usize> }
-pub copy enum InvokeTarget { Direct(FunctionId), DirectOwned(FunctionId, usize?, usize?), Indirect(usize, usize) }
+pub copy enum InvokeTarget { Direct(FunctionId), DirectOwned(FunctionId, usize?, usize?), Indirect(usize, usize), Erased(usize, usize) }
 pub enum Terminator {
     Return(usize), Raise(usize), Jump(Edge), Branch(usize, Edge, Edge), Abort, Panic(usize),
     CallNever(FunctionId, List<usize>, List<DataType>, Span), Invoke(InvokeTarget, List<usize>, Edge?, Edge, Span),

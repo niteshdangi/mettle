@@ -644,6 +644,8 @@ pub type ErasedMethod {
     pub result: DataType
     // Non-empty: why a call through the erased view is rejected (async methods).
     pub unavailable: alloc.vec.List<u8>
+    // The typed failure the method throws, if any; a call through the view propagates or captures it.
+    pub error: DataType?
 }
 
 // The dispatch shape of `any I`: I's methods in declaration order, then one slot per direct parent
@@ -692,7 +694,7 @@ extend ErasedMethod {
     pub fn duplicate(): ErasedMethod {
         var parameters = alloc.vec.List<DataType>()
         for parameter in self.parameters.as_slice() { { let copied0 = parameter; parameters.push(copied0) } }
-        ErasedMethod(self.name.as_slice().to_vec(), self.mutable, take parameters, self.result, self.unavailable.as_slice().to_vec())
+        ErasedMethod(self.name.as_slice().to_vec(), self.mutable, take parameters, self.result, self.unavailable.as_slice().to_vec(), self.error)
     }
 }
 

@@ -784,6 +784,16 @@ fn transfer_borrow(mut state: State, read types: TypeStore, read instruction: Bo
     let _ = { let copied0 = id; state.points[block][at].defines.insert(copied0) }
 }
 
+// The field a variant constructor's operand lands in. A constructor whose type has no such
+// variant (its result type was not resolved to the enum) falls back to the operand position.
+fn variant_field(read types: TypeStore, ty: TypeId, number: i64, field: usize): u32 {
+    let variants = read types.product(ty).variants
+    if number >= 0i64 && (number as usize) < variants.len() && field < variants[number as usize].fields.len() {
+        return variants[number as usize].fields[field]
+    }
+    field as u32
+}
+
 fn transfer_construct(read state: State, read types: TypeStore, read instruction: BorrowInstruction,
     mut value: ViewOrigins): Unit {
     let ty = instruction.result.ty
@@ -791,7 +801,7 @@ fn transfer_construct(read state: State, read types: TypeStore, read instruction
         let source = value_of(state, instruction.operands[field])
         for e in 0usize..source.entries.len() {
             let index = if let BorrowOp.VariantConstruct = instruction.op {
-                types.product(ty).variants[instruction.number as usize].fields[field]
+                variant_field(types, ty, instruction.number, field)
             } else if types.product(ty).layout.union_type { instruction.number as u32 } else { field as u32 }
             let repeated = if let BorrowOp.ArrayRepeat = instruction.op { true } else { false }
             let step = if repeated || compact_array(types, ty) { Projection.opaque(types.product(ty).components[0usize]) } else { Projection.field(index) }
@@ -2026,6 +2036,7 @@ fn absent_return(mut state: State, read function: BorrowFunction, read types: Ty
     let present(found) = definition else { return false }
     let instruction = read function.blocks[found.block].instructions[found.index]
     if let BorrowOp.VariantConstruct = instruction.op, !path.is_empty(), path.steps[0usize].is_field() {
+        if instruction.number < 0i64 || instruction.number as usize >= types.product(instruction.result.ty).variants.len() { return false }
         let variant = read types.product(instruction.result.ty).variants[instruction.number as usize]
         for f in 0usize..variant.fields.len() {
             if variant.fields[f] == path.steps[0usize].index { return false }

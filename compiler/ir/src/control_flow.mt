@@ -4,7 +4,7 @@ import mettle_foundation.Span
 import mettle_types.{ CopyPayload, DataType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
 import super.{ Block, Edge, Function, InvalidIr, InvokeTarget, Operation, Program, Terminator, Violation, enumeration, is_owned, read_variant_field }
 import super.ownership.product_holds_region_borrow
-import super.verification.{ cell_result_source, compatible_operand, lookup, owned_root, result_edge_payload, verify_call, verify_indirect, verify_outcome, verify_payload }
+import super.verification.{ cell_result_source, compatible_operand, lookup, owned_root, result_edge_payload, verify_call, verify_erased_call, verify_indirect, verify_outcome, verify_payload }
 
 fn verify_edge(read program: Program, read function: Function, read values: List<DataType>, read live: Map<u32, usize>, read edge: Edge, span: Span,
     payload: DataType? = none): Unit throws InvalidIr {
@@ -208,7 +208,9 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                 InvokeTarget.Indirect(operand, contract) => {
                     let (result, error) = try verify_indirect(program, values, operand, contract, arguments, span)
                     (result, if let present(error) = error { present(program.types.copy_value_type(error)) } else { none })
-                }
+                },
+                InvokeTarget.Erased(subject, method) =>
+                    try verify_erased_call(program, values, subject, method, arguments, span)
             }
             let present(error) = effect else { throw InvalidIr(Violation.Effect, span) }
             let present(outer) = function.error else { throw InvalidIr(Violation.Effect, span) }

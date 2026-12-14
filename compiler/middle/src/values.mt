@@ -2218,6 +2218,26 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
                 shape = next
             }
             let result = checked[0usize].erased_shapes[owner].methods[slot].result
+            if let present(error) = checked[0usize].erased_shapes[owner].methods[slot].error {
+                // A throwing slot dispatches like an indirect throwing call: the failure edge propagates.
+                let invoked = value_type(mut builder.types, fact)
+                try builder.invoke(mettle_ir.InvokeTarget.Erased(target_slot, slot), take arguments, invoked, error, item.span)
+                if !builder.blocks[builder.current].terminator.is_present() {
+                    let keeps_borrow = if let present(r) = invoked { returns_borrowed_view(builder.types, checked, r) } else { false }
+                    if !keeps_borrow {
+                        for tr in temp_borrowed_roots.as_slice() {
+                            builder.blocks[builder.current].instructions.push(Instruction(Operation.DropOwned(tr), item.span))
+                        }
+                    }
+                    for fr in temp_forget_roots.as_slice() {
+                        builder.emit_value(Operation.MoveOwned(fr), builder.owned[fr].value_type, item.span)
+                        let mv = try builder.pop_value(item.span)
+                        builder.emit(Operation.Ext(ExtOp.make(24u8, DataType.from_scalar(Scalar.Unit), mv.slot)), Scalar.Unit, item.span)
+                        let _ = try builder.pop_value(item.span)
+                    }
+                }
+                return
+            }
             builder.emit_value(Operation.ErasedCall(target_slot, slot, take arguments), result, item.span)
             if !returns_borrowed_view(builder.types, checked, result) {
                 for tr in temp_borrowed_roots.as_slice() {

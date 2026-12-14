@@ -748,7 +748,8 @@ fn append_invoke_target(mut out: String, read target: InvokeTarget): Unit {
             if let present(r) = err { append_format(mut out, f"root#{r}") } else { out.push('_') }
             out.push(')')
         },
-        InvokeTarget.Indirect(callee, contract) => append_format(mut out, f"indirect %{callee} callable#{contract}")
+        InvokeTarget.Indirect(callee, contract) => append_format(mut out, f"indirect %{callee} callable#{contract}"),
+        InvokeTarget.Erased(subject, method) => append_format(mut out, f"erased %{subject} slot#{method}")
     }
 }
 

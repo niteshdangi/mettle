@@ -349,7 +349,8 @@ pub parent fn append_indirect_call(mut out: String, mut allocas: String, read pr
 // Erased dispatch (port of bootstrap/lowering/erasure.cpp): load method `method` from the table half
 // of the erased view and call it with the data half as receiver.
 pub parent fn append_erased_call(mut out: String, mut allocas: String, read program: Program, read caller: Function, read block: Block, block_id: usize,
-    base: usize, subject: usize, shape: usize, method: usize, read arguments: List<usize>, index: usize): Unit {
+    base: usize, subject: usize, shape: usize, method: usize, read arguments: List<usize>, index: usize, invoked: bool = false): Unit {
+    // `invoked`: the call ends its block as an invoke, so its tagged result is `%invoke.{block_id}`.
     let signature = read program.erased[shape].methods[method]
     append_format(mut out, f"  %ecall.data.{index} = extractvalue {{ ptr, ptr }} ")
     append_value(mut out, value_at(program, block, block_id, base, subject))
@@ -385,9 +386,11 @@ pub parent fn append_erased_call(mut out: String, mut allocas: String, read prog
             }
         } else { deref_positions.push(0u8) }
     }
-    if is_unit_type(signature.result) { out.push_str("  ") } else { append_format(mut out, f"  %v{index} = ") }
+    let error = if invoked { signature.error } else { none }
+    if error.is_present() { append_format(mut out, f"  %invoke.{block_id} = ") }
+    else if is_unit_type(signature.result) { out.push_str("  ") } else { append_format(mut out, f"  %v{index} = ") }
     out.push_str("call ")
-    append_result_type(mut out, program, signature.result, none)
+    append_result_type(mut out, program, signature.result, error)
     append_format(mut out, f" %ecall.fn.{index}(ptr %ecall.data.{index}")
     for position in 0usize..signature.parameters.len() {
         let parameter = signature.parameters[position]

@@ -12,7 +12,7 @@ import super.super.generics.obligations.{ dependent_copy_product, dependent_enum
 import super.patterns.coerce_placeholder_value
 import super.arguments.{ call_argument_value, place_argument }
 import super.super.generics.specialization.substitute_value
-import super.erasure.{ erased_method, erased_method_in, store_erased_shape }
+import super.erasure.{ erased_effect, erased_method, erased_method_in, store_erased_shape }
 import super.receiver_calls.{ ReceiverCall, check_receiver_call, check_sort_call }
 import super.store_support.{ copy_payload_to_store_id, generic_arg_erased, generic_arg_is_slice, generic_arg_is_text, generic_arg_optional_payload, generic_arg_pointee, generic_arg_product, generic_arg_scalar, generic_arg_slice_element, identity_to_generic_arg, identity_to_value_type, mode_is_mut, mode_is_read, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_text, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_scalar, value_type_to_store_id }
 import super.super.interface_solving.interfaces
@@ -733,7 +733,9 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                             success((contract, _)) => erased_method_in(context, shape, contract, m_sp),
                             failure(_) => erased_method(context, shape, m_sp)
                         }
-                        if argc >= 1usize, let present((owner, slot, _)) = resolved_erased {
+                        if argc >= 1usize, let present(found) = resolved_erased {
+                            let owner = found.0
+                            let slot = found.1
                             let method = read context.declarations[0usize].erased_shapes[owner].methods[slot]
                             if method.unavailable.is_empty() && argc - 1usize == method.parameters.len() {
                                 let recv_id = child(parsed, arguments, 0u32)
@@ -744,6 +746,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                                     completes = (try call_argument(context, mut body, operand, reachable && completes, method.parameters[ai])) && completes
                                 }
                                 let res = if completes { present(ValueType.from_result(store, method.result)) } else { none }
+                                if let present(error) = method.error { try erased_effect(mut body, error, node(parsed, id).span) }
                                 body.record(id, Fact(res, present(Binding.ErasedCall(shape, owner, slot)), none))
                                 return DirectCallTarget.Checked(res)
                             }

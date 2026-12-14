@@ -3,7 +3,7 @@
 import alloc.vec.List;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode };
-import mettle_types.{ ErasedTable, FieldType, FunctionRef, Pointee, PointerAccess, ProductId, Scalar, TypeId, TypeIdentity };
+import mettle_types.{ DataType, ErasedTable, FieldType, FunctionRef, Pointee, PointerAccess, ProductId, Scalar, TypeId, TypeIdentity };
 import super.super.{ Binding, Body, CheckError, CheckPhase, Context, ErasedArgument, Fact, ValueType, child, declared_module, name, node };
 import super.super.interface_solving.interfaces;
 import super.super.resolution.intrinsics.operator_span;
@@ -229,8 +229,18 @@ internal fn erased_call<region r>(read context: Context<region r>, mut body: Bod
         completes = (try call_argument(context, mut body, operand, reachable && completes, method.parameters[index])) && completes
     }
     let result = if completes { present(ValueType.from_result(context.types.store, method.result)) } else { none }
+    if let present(error) = method.error { try erased_effect(mut body, error, node(parsed, id).span) }
     body.record(id, Fact(result, present(Binding.ErasedCall(shape, owner, slot)), none))
     result
+}
+
+// A call through an erased slot whose method throws `error`: it must sit under `try`, which
+// propagates the failure (capturing one through the view is not supported yet).
+internal fn erased_effect(mut body: Body, error: DataType, span: Span): Unit throws CheckError {
+    if !body.propagating {
+        throw CheckError(CheckPhase.Effects, span, "throwing call requires try or capture")
+    }
+    try body.add_effect(error, span)
 }
 
 fn blocked_shape<region r>(read context: Context<region r>, shape: usize): bool {

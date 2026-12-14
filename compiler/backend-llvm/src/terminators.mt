@@ -2,7 +2,7 @@ import alloc.string.{ String, new }
 import mettle_ir.{ Block, Function, Program, Terminator, enumeration }
 import mettle_types.{ DataType, Scalar }
 import super.{ CallerArguments, EmitError, Value, append_data_type, append_enum_type, append_format, append_variant_type, append_product_to_fat_ptr, append_product_type, append_result_type, append_value, check_product_to_fat_ptr, is_byte_tail_product, is_llvm_ptr_slot, is_llvm_ptr_type, is_unit_type, lookup_function, needs_place_deref, needs_place_spill, slot_data_type, underlying_place_value, value_at }
-import super.calls.{ append_call, append_indirect_call }
+import super.calls.{ append_call, append_erased_call, append_indirect_call }
 import super.edges.append_terminator_edge_derefs
 
 fn append_effect_return(mut out: String, read program: Program, result: DataType, error: DataType,
@@ -119,6 +119,14 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
                         let res = if let present(o) = sig.outcome { program.types.find_outcome_data(o).or_panic() } else { DataType.from_scalar(sig.result) }
                         present((res, program.types.copy_value_type(error)))
                     } else { none }
+                },
+                mettle_ir.InvokeTarget.Erased(subject, method) => {
+                    let present(shape) = program.types.erased_of(slot_data_type(program, signature, block, subject)) else { throw EmitError.InvalidIr(span) }
+                    if shape >= program.erased.len() || method >= program.erased[shape].methods.len() { throw EmitError.InvalidIr(span) }
+                    append_erased_call(mut out, mut allocas, program, signature, block, block_id, base, subject, shape, method, arguments,
+                        base + block.instructions.len(), true)
+                    let slot_sig = read program.erased[shape].methods[method]
+                    if let present(error) = slot_sig.error { present((slot_sig.result, error)) } else { none }
                 }
             }
             let present((result, error)) = effect_pair else {
