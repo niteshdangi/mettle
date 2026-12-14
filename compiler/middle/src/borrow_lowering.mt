@@ -1609,6 +1609,19 @@ fn used_names(read source: SourceFile, read facts: BodyFacts, read context: Cont
 
 // A closure value captures views (or, for `take fn`, the values); its body is a
 // function over that environment.
+// The type the facts give a use of `name` inside `root`, searched depth first.
+fn name_use_type(read source: SourceFile, read facts: BodyFacts, mut types: mettle_types.TypeStore, root: NodeId, read name: [u8], depth: u32): TypeId? {
+    if depth > 64u32 { return none }
+    let item = node(source, root)
+    if item.kind.is(NodeKind.Name) && text(source, item.span).as_slice() == name {
+        return fact_type(mut types, facts, root)
+    }
+    for index in 0usize..arity(item) {
+        if let present(found) = name_use_type(source, facts, mut types, child(source.syntax, item, index), name, depth + 1u32) { return present(found) }
+    }
+    none
+}
+
 fn closure(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, read context: Context, mut types: mettle_types.TypeStore, id: NodeId): BorrowValue throws Unsupported {
     let item = node(source, id)
     if arity(item) == 0usize { throw Unsupported(item.span, 1352u32) }
@@ -1694,6 +1707,12 @@ fn closure(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, 
                 index < types.callable(callable).parameters.len() {
                 let declared = types.callable(callable).parameters[index].ty
                 if !declared.is_unknown() { typed = present(canonical(types, DataType.Store(declared))) }
+            }
+            // A function literal checked as a function of its own leaves its parameters untyped here,
+            // but the body's uses of a parameter carry its type.
+            if typed.is_none() {
+                let wanted = text(source, node(source, child(source.syntax, parameter, 0usize)).span)
+                typed = name_use_type(source, facts, mut types, body_id, wanted.as_slice(), 0u32)
             }
             if typed.is_none() && std.env.var_os(std.ffi.os_str_from_text("METTLE_LOWERING_NOTES")).is_present() {
                 let has_fact = facts.expression(parameter_id).is_present()
@@ -2804,7 +2823,7 @@ pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read c
                         !signature.is_c_import() {
                         match take capture lower_body(source, facts.bodies[function], context, signature, index, mut types, mut closures) {
                             success(body) => { lowered = present(take body) },
-                            failure(gap) => { let at = gap.span; gaps.push(at); note_gap(gap) }
+                            failure(gap) => { let at = gap.span; gaps.push(at); note_gap(gap, source) }
                         }
                     } else if has_source_body && !is_async_ctor {
                         let gap_span = span
@@ -2864,7 +2883,18 @@ fn note_type(read what: [u8], read types: mettle_types.TypeStore, ty: TypeId): U
 
 // With METTLE_LOWERING_NOTES set, names the lowering step that could not translate a body
 // (code is its line in borrow_lowering.mt when the codes were assigned).
-fn note_gap(gap: Unsupported): Unit {
+fn note_gap(gap: Unsupported, read source: SourceFile): Unit {
     if std.env.var_os(std.ffi.os_str_from_text("METTLE_LOWERING_NOTES")).is_none() { return }
-    std.io.eprint(f"mettle: note: borrow gap code {gap.code} at source {gap.span.source}:{gap.span.begin}\n")
+    // The source line holding the gap, so the note can be found without the module table.
+    let bytes = source.bytes.as_slice()
+    var first = gap.span.begin as usize
+    if first > bytes.len() { first = bytes.len() }
+    var last = first
+    while first > 0usize && bytes[first - 1usize] != b'\n' { first -= 1usize }
+    while last < bytes.len() && bytes[last] != b'\n' { last += 1usize }
+    var line = 1usize
+    for at in 0usize..first { if bytes[at] == b'\n' { line += 1usize } }
+    let shown = String.from_utf8_lossy(bytes[first..last])
+    let text = shown.as_text()
+    std.io.eprint(f"mettle: note: borrow gap code {gap.code} at source {gap.span.source}:{gap.span.begin} line {line}: {text}\n")
 }
