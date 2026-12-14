@@ -3,6 +3,7 @@
 // analyzed body is then checked. The seed's reuse of summaries across
 // compilations has no counterpart here yet.
 import alloc.vec.List
+import alloc.string.String
 import mettle_types.TypeStore
 import super.borrow_ir.{ BorrowConstant, BorrowFunction, BorrowLocal, BorrowOp, BorrowProgram, BorrowStatic,
     ConstantKind }
@@ -128,6 +129,12 @@ fn with_static_origins(mut program: BorrowProgram, index: usize, read types: Typ
     true
 }
 
+fn trace_function(read program: BorrowProgram, index: usize, rank: usize, steps: usize, millis: u128): Unit {
+    let name = String.from_utf8_lossy(program.functions[index].name.as_slice())
+    let text = name.as_text()
+    std.io.eprint(f"mettle: borrow trace function {index} rank {rank} steps {steps} ms {millis} {text}\n")
+}
+
 fn limit_error(read program: BorrowProgram, index: usize, mut errors: List<LoanError>): Unit {
     errors.push(LoanError(LoanViolation.Limit, program.functions[index].span))
 }
@@ -167,6 +174,8 @@ pub fn check_program_with_summaries(mut program: BorrowProgram, read types: Type
     }
     var lowest = 0usize
     var steps = 0usize
+    // With METTLE_BORROW_TRACE set, each analyzed body is reported with its cost.
+    let trace = std.env.var_os(std.ffi.os_str_from_text("METTLE_BORROW_TRACE")).is_present()
     while lowest < count {
         if !queued[lowest] {
             lowest += 1usize
@@ -178,6 +187,7 @@ pub fn check_program_with_summaries(mut program: BorrowProgram, read types: Type
             limit_error(program, f, mut errors)
             return errors
         }
+        let started = std.time.now()
         var info = match take capture origins(program.functions[f], types, program, summaries) {
             success(found) => found,
             failure(limit) => {
@@ -185,6 +195,7 @@ pub fn check_program_with_summaries(mut program: BorrowProgram, read types: Type
                 return errors
             }
         }
+        if trace { trace_function(program, f, lowest, steps, started.elapsed().as_millis()) }
         for r in 0usize..info.reads.len() {
             let callee = info.reads.items[r]
             let _ = { let copied0 = f; dependents[callee].insert(copied0) }

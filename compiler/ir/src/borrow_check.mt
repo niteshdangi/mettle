@@ -1,6 +1,7 @@
 // Loan conflict checking for one function, ported from `check` in
 // bootstrap/analysis/loans.cpp. It runs over the facts `origins` computes.
 import alloc.vec.List
+import alloc.string.String
 import mettle_foundation.Span
 import mettle_types.TypeStore
 import mettle_types.store.records.{ AggregateKind, ParameterMode, TypeId }
@@ -500,7 +501,7 @@ pub fn check_loans(read function: BorrowFunction, read types: TypeStore, read fa
 
     for block in 0usize..count {
         if !reachable[block] { continue }
-        check_returned(function, facts, block, mut errors)
+        check_returned(function, types, facts, block, mut errors)
         var live = outputs[block].duplicate()
         var direct = direct_outputs[block].duplicate()
         var available = available_out[block].duplicate()
@@ -543,7 +544,22 @@ fn reserve_or_activate(read facts: OriginFacts, read instruction: BorrowInstruct
     }
 }
 
-fn check_returned(read function: BorrowFunction, read facts: OriginFacts, block: usize,
+// With METTLE_LOWERING_NOTES set, names the function and the storage a returned view reaches.
+fn note_escape(read function: BorrowFunction, read types: TypeStore, root: i64): Unit {
+    if std.env.var_os(std.ffi.os_str_from_text("METTLE_LOWERING_NOTES")).is_none() { return }
+    let name = String.from_utf8_lossy(function.name.as_slice())
+    let slot_name = if root >= 0i64 && (root as usize) < function.locals.len() {
+        String.from_utf8_lossy(function.locals[root as usize].name.as_slice())
+    } else { String.from_utf8_lossy(b"<external>".as_slice()) }
+    let result = if types.contains(function.result) { String.from_utf8_lossy(types.name(function.result).as_slice()) }
+        else { String.from_utf8_lossy(b"<unknown>".as_slice()) }
+    let a = name.as_text()
+    let b = slot_name.as_text()
+    let c = result.as_text()
+    std.io.eprint(f"mettle: note: {a} returns {c} holding a view of {b} (root {root})\n")
+}
+
+fn check_returned(read function: BorrowFunction, read types: TypeStore, read facts: OriginFacts, block: usize,
     mut errors: List<LoanError>): Unit {
     let returned = facts.loans.strong_ancestors(facts.returns[block])
     for position in 0usize..returned.len() {
@@ -559,7 +575,10 @@ fn check_returned(read function: BorrowFunction, read facts: OriginFacts, block:
                     if function.result_sources[result] == parameter { declared = true }
                 }
             }
-            if !declared { errors.push(LoanError(LoanViolation.EscapingResult, function.blocks[block].exit.span)) }
+            if !declared {
+                note_escape(function, types, root)
+                errors.push(LoanError(LoanViolation.EscapingResult, function.blocks[block].exit.span))
+            }
         }
     }
 }

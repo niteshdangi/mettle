@@ -97,6 +97,60 @@ pub fn owning_handle(ty: TypeId, read types: TypeStore): bool {
     owner_name(types.product(origin).name.as_slice())
 }
 
+// True only when no value of `ty` can hold a view or loan: scalars, and products, slices and
+// owning handles built only from such types. Pointers, parameters, erased and callable types
+// are never view-free.
+pub fn view_free(ty: TypeId, read types: TypeStore): bool {
+    var active = List<TypeId>()
+    view_free_in(ty, types, mut active)
+}
+
+fn view_free_in(ty: TypeId, read types: TypeStore, mut active: List<TypeId>): bool {
+    if !types.contains(ty) { return false }
+    for index in 0usize..active.len() {
+        if active[index].index == ty.index { return true }
+    }
+    if types.is_slice(ty) {
+        { let copied0 = ty; active.push(copied0) }
+        let free = view_free_in(types.slice(ty).element, types, mut active)
+        let _ = active.pop()
+        return free
+    }
+    if !types.is_product(ty) { return false }
+    { let copied0 = ty; active.push(copied0) }
+    var free = true
+    if owning_handle(ty, types) {
+        let arguments = read types.product(ty).generic_arguments
+        for index in 0usize..arguments.len() {
+            if free && !view_free_in(arguments[index], types, mut active) { free = false }
+        }
+    } else {
+        let aggregate = read types.product(ty)
+        for index in 0usize..aggregate.components.len() {
+            if free && !view_free_in(aggregate.components[index], types, mut active) { free = false }
+        }
+        for index in 0usize..aggregate.fields.len() {
+            if free && !view_free_in(aggregate.fields[index].ty, types, mut active) { free = false }
+        }
+        for index in 0usize..aggregate.generic_arguments.len() {
+            if free && !view_free_in(aggregate.generic_arguments[index], types, mut active) { free = false }
+        }
+    }
+    let _ = active.pop()
+    free
+}
+
+// True when `ty` holds views and every one of them is a static view, so a value of it can
+// return only static loans.
+pub fn only_static_views(ty: TypeId, read types: TypeStore): bool {
+    let entries = view_paths(ty, types)
+    if entries.is_empty() { return false }
+    for index in 0usize..entries.len() {
+        if !static_region(types, view_or_erased_region(types, entries[index].ty)) { return false }
+    }
+    true
+}
+
 fn is_kind(read types: TypeStore, ty: TypeId, kind: AggregateKind): bool {
     types.is_product(ty) && mettle_types.store.records.same_aggregate(types.product(ty).kind, kind)
 }

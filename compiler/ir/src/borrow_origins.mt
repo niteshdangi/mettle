@@ -11,7 +11,7 @@ import super.borrow_ir.{ BorrowConstant, BorrowExit, BorrowFunction, BorrowInstr
 import super.borrow_flow.{ Loan, LoanTable, Memory, Origins, PlaceSet, Target, ViewEffects, cyclic_blocks, overwrites,
     retain_within, reverse_postorder }
 import super.borrow_check.{ ACTIVE_LOAN_LIMIT, Escape, ExternalSource, OriginFacts, Point }
-import super.borrow_views.{ Path, TypePair, ViewOrigins, ViewPathEntry, call_types, compact_array,
+import super.borrow_views.{ Path, TypePair, view_free, only_static_views, ViewOrigins, ViewPathEntry, call_types, compact_array,
     contents_only_result_paths, destructor_uses, guard_authority, interior_storage, owning_handle, rebased, repack_path,
     return_path, static_input_contents, suppresses_cleanup, view_paths, view_region_is }
 import super.borrow_effects.{ FunctionEffects, PathEffects, same_places }
@@ -2056,6 +2056,10 @@ fn absent_return(mut state: State, read function: BorrowFunction, read types: Ty
 
 fn returned(mut state: State, read function: BorrowFunction, read types: TypeStore, read program: BorrowProgram,
     read summaries: List<FunctionEffects>, block: usize, value: BorrowValue, mut untracked: List<Path>): Unit {
+    // A result type that cannot hold a view returns no loans, whatever its value was built from.
+    // A result whose only views are static (such as a diagnostic's message) cannot return a
+    // local's loan either, and links no input to the result: the frontend checked its regions.
+    if view_free(function.result, types) || only_static_views(function.result, types) { return }
     let source = value_of(state, value)
     let all = source.flatten()
     let _ = state.returns[block].join(all)
