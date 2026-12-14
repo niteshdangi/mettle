@@ -136,7 +136,7 @@ fn build_signature(read source: SourceFile, read signature: frontend.Function, r
         var mode = ParameterMode.Value
         if index < receivers {
             // An implicit receiver is read unless declared otherwise; only a copy value is passed as is.
-            mode = if declared_with(source, declaration, b"take") { ParameterMode.Take } else if declared_with(source, declaration, b"mut") { ParameterMode.Mut } else if types.is_view(ty) || !types.is_copy(ty) { ParameterMode.Read } else { ParameterMode.Value }
+            mode = if declared_with(source, declaration, b"take") { ParameterMode.Take } else if declared_with(source, declaration, b"mut") { ParameterMode.Mut } else if types.is_view(ty) || fat_pair(types, ty) || !types.is_copy(ty) { ParameterMode.Read } else { ParameterMode.Value }
         } else if index - receivers < names.len() {
             name = names[index - receivers].as_slice().to_vec()
             mode = modes[index - receivers]
@@ -185,6 +185,21 @@ fn empty_function(read signature: Signature, read source: frontend.Function, spa
         List<TypeId>(), List<usize>(), source.exported)
 }
 
+// A byte view lowered to its pointer-and-length product.
+fn raw_byte_product(read types: mettle_types.TypeStore, ty: TypeId): bool {
+    if !types.is_product(ty) { return false }
+    types.product(ty).name.as_slice() == b"<read_bytes>".as_slice() || types.product(ty).name.as_slice() == b"<raw_bytes>".as_slice() ||
+        types.product(ty).name.as_slice() == b"<slice>".as_slice() || types.product(ty).name.as_slice() == b"<slice_u8>".as_slice()
+}
+
+// A view lowered to a `{ data: ptr, len }` product, such as `<text>` or `<slice>`.
+fn fat_pair(read types: mettle_types.TypeStore, ty: TypeId): bool {
+    if !types.is_product(ty) { return false }
+    let record = read types.product(ty)
+    if record.name.is_empty() || record.name[0usize] != b'<' || record.fields.len() != 2usize { return false }
+    types.is_pointer(record.fields[0usize].ty) && record.fields[1usize].ty.index == TypeId.usize().index
+}
+
 // The names after `from` in a function's result and effect, between its parameters and body.
 fn declared_origins(read file: SourceFile, read source: frontend.Function): List<List<u8>> {
     var names = List<List<u8>>()
@@ -222,7 +237,8 @@ fn declared_origins(read file: SourceFile, read source: frontend.Function): List
 
 // Which parameters a returned view may come from.
 fn result_sources(mut function: BorrowFunction, read file: SourceFile, read source: frontend.Function, read types: mettle_types.TypeStore): Unit {
-    if !types.contains_views(function.result, true) && !types.is_view(function.result) { return }
+    // Results with no view in their type may still be one in representation (a nullable pointer for an
+    // optional view, `<read_bytes>` or `<text>` for a byte view), so every result gets its sources.
     if let present(declared) = source.result_source {
         function.result_sources.push(declared + 0usize)
         return
@@ -249,12 +265,29 @@ fn result_sources(mut function: BorrowFunction, read file: SourceFile, read sour
             return
         }
     }
+    // With no declared source, a result that is not itself a view takes its regions from the views
+    // carried inside a borrowed input (an iterator's `next` result), not from that input's own borrow.
+    // A source spelled with a region name, such as `from r`, also names a region carried inside an input.
+    let carried_only = !view_like(types, function.result) || !origins.is_empty()
     for index in 0usize..function.parameters {
         let ty = function.locals[index].ty
         if reference(function.locals[index].mode) || types.is_view(ty) || types.contains_views(ty, true) {
             function.result_sources.push(index + 0usize)
+            if carried_only && reference(function.locals[index].mode) && types.contains_views(ty, true) {
+                function.result_contents.push(index + 0usize)
+            }
         }
     }
+}
+
+// A view, or a type that is one in its lowered form: a pointer or a byte or text view product.
+fn view_like(read types: mettle_types.TypeStore, ty: TypeId): bool {
+    if types.is_view(ty) || types.is_pointer(ty) { return true }
+    if !types.is_product(ty) { return false }
+    if (if let AggregateKind.Optional = types.product(ty).kind { true } else { false }) && types.product(ty).components.len() == 1usize {
+        return view_like(types, types.product(ty).components[0usize])
+    }
+    fat_pair(types, ty)
 }
 
 extend Lowering {
@@ -439,9 +472,10 @@ fn lower_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
         var place = try lower_place(mut state, source, facts, context, mut types, child(source.syntax, item, 0usize))
         // Memory behind a raw pointer is unchecked, as in the seed: reading the pointer is the
         // only tracked use, and what it points at lives outside any local's storage.
-        if let present(base) = state.place_type(types, place), types.is_pointer(base), !types.is_view(base) {
+        // A byte view's pointer form (`<read_bytes>`, `<raw_bytes>`) is the same raw pointer and length.
+        if let present(base) = state.place_type(types, place), (types.is_pointer(base) && !types.is_view(base)) || raw_byte_product(types, base) {
             let _ = state.emit(BorrowOp.Load, base, ValueAccess.Owned, List<BorrowValue>(), present(take place), item.span)
-            let pointee = types.pointer(base).payload
+            let pointee = if types.is_pointer(base) { types.pointer(base).payload } else { base }
             return Place.of_local(state.unchecked_local(context.literal_static, pointee, item.span))
         }
         // A pattern binding of a view's referent already holds the value: `*found` names it as is.
