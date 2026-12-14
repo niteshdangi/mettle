@@ -475,6 +475,11 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                     present(ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload)))
                 },
                 present(ValueType.Product(product) | ValueType.ReadProduct(product)) => {
+                    if let present(ValueType.Product(_)) = seq, let present((next, payload)) = iterator_witness(context, product, source.span) {
+                        // A product with its own Iterator.next loops through it, so no shape guess is needed.
+                        iterator = present(next)
+                        present(ValueType.from_data(context.types.store, payload))
+                    } else {
                     let header = read context.declarations[product.module_index].products[product.index]
                     let map_bucket = {
                         let pfields = read context.layouts[product.module_index][product.index].fields
@@ -523,6 +528,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                             present(ValueType.Product(pb))
                         } else { present(ValueType.Text(SliceBacking.Anonymous)) }
                     } else { throw unsupported(source.span) }
+                    }
                 },
                 none => none,
                 _ => { throw CheckError(CheckPhase.Type, item.span, "for requires a concrete range or array") }
@@ -1082,7 +1088,23 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
                     store_types_compatible(context.types.store, a, b)
                 } else { false }
             }
-        if ok { return present(ValueType.Concrete(Scalar.Bool)) }
+        if ok {
+            // Ordering two values of one product (not bytes or text, which compare natively) calls its PartialOrd method.
+            if !eq_only && !(l_bytes && r_bytes) && !(l_text && r_text), let present(product) = match left {
+                ValueType.Product(p) | ValueType.ReadProduct(p) => present(p),
+                ValueType.Store(tid) => store_product_id(context, tid),
+                _ => none
+            } {
+                let method = if spelling == b"<" { b"lt".to_vec() } else if spelling == b"<=" { b"le".to_vec() }
+                    else if spelling == b">" { b"gt".to_vec() } else { b"ge".to_vec() }
+                if let present(target) = ordering_witness(context, product, method, operator) {
+                    let result = present(ValueType.Concrete(Scalar.Bool))
+                    body.record(id, Fact(result, present(Binding.EnumComparison(target)), none))
+                    return result
+                }
+            }
+            return present(ValueType.Concrete(Scalar.Bool))
+        }
     }
     if let present(actual) = lhs, value_is_non_scalar(context, actual) { throw unsupported(operator) }
     if let present(actual) = rhs, value_is_non_scalar(context, actual) { throw unsupported(operator) }
@@ -1472,4 +1494,39 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
     CheckedDefinition.Body(BodyFacts(take body.captures, begin, take expressions, take body.mutable_arguments, take body.erasures, take body.addressed_locals, take body.addressed_parameters,
         take body.taken_places, take pending_arrays, take pending_slices),
         locals, take body.specializations)
+}
+
+// The Iterator.next witness of a product with no built-in loop shape (List, Map, Set and the text
+// and path iterators keep theirs). A product with no instance keeps the older shape rules.
+fn iterator_witness<region r>(read context: Context<region r>, product: mettle_types.ProductId, span: Span): (FunctionId, DataType)? {
+    let header = read context.declarations[product.module_index].products[product.index]
+    let origin = if let present(app) = header.application.as_view() { app.origin } else { product }
+    let shape = read context.declarations[origin.module_index].products[origin.index].name
+    let n = shape.as_slice()
+    if n == b"List" || n == b"Map" || n == b"Set" || n == b"Chars" || n == b"Split" || n == b"SplitAsciiWhitespace" ||
+        n == b"Lines" || n == b"Iter" || n == b"SplitPaths" { return none }
+    let present(core) = context.libraries.get(b"core".to_vec()) else { return none }
+    let present(iter) = declared_module(context.sources, *core, b"iter".to_vec()) else { return none }
+    let present(nominal) = context.declarations[iter.index].type_names.get(b"Iterator".to_vec()) else { return none }
+    let NominalType.Interface(contract) = *nominal else { return none }
+    let table = read context.declarations[contract.module_index].interfaces
+    let success(witness) = capture table.read_instance(contract.index, product, span) else { return none }
+    let present(next) = table.witness_method(witness, b"next".to_vec()) else { return none }
+    let method = read context.declarations[next.module_index].functions[next.index]
+    if method.parameters.len() != 1usize || !method.parameters[0usize].is(context.types.store.place(Pointee.Product(product), PointerAccess.Mut)) ||
+        method.error.is_present() || method.unsafe_call { return none }
+    let present(payload) = context.types.store.optional_payload_of(method.result) else { return none }
+    present((next, context.types.store.copy_value_type(payload)))
+}
+
+fn ordering_witness<region r>(read context: Context<region r>, product: mettle_types.ProductId, method: List<u8>, span: Span): FunctionId? {
+    let present(core_root) = context.libraries.get(b"core".to_vec()) else { return none }
+    let present(cmp) = declared_module(context.sources, *core_root, b"cmp".to_vec()) else { return none }
+    let present(nominal) = context.declarations[cmp.index].type_names.get(b"PartialOrd".to_vec()) else { return none }
+    let NominalType.Interface(contract) = *nominal else { return none }
+    let success(target) = capture context.declarations[contract.module_index].interfaces.select(contract.index,
+        interfaces.Target.Product(product), List<Pointee>(), method, span) else { return none }
+    let function = read context.declarations[target.module_index].functions[target.index]
+    if function.parameters.len() != 2usize || function.error.is_present() || function.unsafe_call { return none }
+    present(target)
 }

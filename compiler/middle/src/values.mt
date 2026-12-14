@@ -1464,6 +1464,18 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
     throw LoweringError.Unsupported(at)
 }
 
+// A read place parameter (an enumeration's, or a product's PartialOrd method) borrows the operand;
+// a value parameter takes it loaded.
+fn comparison_operand<region r>(mut builder: Builder<region r>, operand: Value, parameter: DataType, at: Span): Value throws LoweringError {
+    if builder.types.read_enumeration_place(parameter).is_none() && builder.types.place_of(parameter).is_none() {
+        return try builder.load(operand, at)
+    }
+    let value = try builder.read_value(operand, at)
+    if builder.types.place_of(value.value_type).is_present() { return value }
+    try builder.address(value, at)
+    try builder.pop_value(at)
+}
+
 pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>, id: NodeId): Unit throws LoweringError {
     let item = parsed.nodes[id.index as usize]
     let at = item.span
@@ -1474,10 +1486,8 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
     let op = try operator(source, item)
     if let present(Binding.EnumComparison(target)) = fact.binding {
         let parameters = read checked[target.module_index].functions[target.index].parameters
-        let l = if let present(_) = builder.types.read_enumeration_place(parameters[0usize]) { try builder.read_value(left, at) }
-            else { try builder.load(left, at) }
-        let r = if let present(_) = builder.types.read_enumeration_place(parameters[1usize]) { try builder.read_value(right, at) }
-            else { try builder.load(right, at) }
+        let l = try comparison_operand(mut builder, left, parameters[0usize], at)
+        let r = try comparison_operand(mut builder, right, parameters[1usize], at)
         builder.emit(Operation.Call(FunctionId(target.module_index, target.index), alloc.vec.from_array([l.slot, r.slot])), Scalar.Bool, at)
         try finish_byte_comparison(mut builder, left, right, at)
         return

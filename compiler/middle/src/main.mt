@@ -2509,7 +2509,15 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                     },
                     AsyncKind.Poll(coro_id, poll_enum, body_error, body_params, body_result) => {
                         if facts.bodies[function].expression_count() == 0usize {
-                            throw LoweringError.Inconsistent(source.syntax.nodes[body_index].span)
+                            // Unreached poll (never checked): keep a bodiless declaration, as for any unreached function.
+                            let declaration = signature.declaration.index as usize
+                            let decl_span = if declaration < source.syntax.nodes.len() { source.syntax.nodes[declaration].span } else { Span(0, 0, 0) }
+                            var parameters = with_capacity<DataType>(signature.parameters.len())
+                            for parameter in signature.parameters.as_slice() { parameters.push(parameter) }
+                            functions.push(Function(take parameters, signature.result, List<Block>(),
+                                decl_span, signature.inline_hint, signature.track_caller, signature.unsafe_call,
+                                none, signature.error, signature.result_source, List<mettle_ir.OwnedRoot>()))
+                            continue
                         }
                         let present(plan) = take coro_plans.remove(coro_id.index) else {
                             throw LoweringError.Inconsistent(source.syntax.nodes[body_index].span)
@@ -2598,7 +2606,12 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
             for field in product.fields.as_slice() {
                 fields.push(try field_data_type(mut store, field.field_type, span))
             }
-            let destructor = if let present(id) = product.destructor { present(FunctionId(id.module_index, id.index)) } else { none }
+            // A destructor whose body was never checked belongs to a product no reached code uses
+            // (reaching a product reaches its destructor), so it has nothing to run.
+            let destructor = if let present(id) = product.destructor, id.module_index < checked.len(),
+                id.index < checked[id.module_index].bodies.len(), checked[id.module_index].bodies[id.index].expression_count() != 0usize {
+                present(FunctionId(id.module_index, id.index))
+            } else { none }
             products.push(present(Product(take fields, span, false, product.region_field, product.copyable, destructor)))
         }
         var enumerations = with_capacity<Enumeration?>(facts.enumerations.len())
