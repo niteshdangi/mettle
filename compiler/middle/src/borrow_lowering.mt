@@ -270,6 +270,10 @@ fn result_sources(mut function: BorrowFunction, read file: SourceFile, read sour
     // A source spelled with a region name, such as `from r`, also names a region carried inside an input.
     let carried_only = !view_like(types, function.result) || !origins.is_empty()
     let erased = origins.is_empty() && erased_only(types, function.result)
+    // A result with no view, no erased payload and no type parameter, in type or in lowered form,
+    // carries nothing borrowed from its inputs, as in the seed's region pass.
+    if origins.is_empty() && !function.result.is_unknown() && !lowered_view(types, function.result, 0u32) &&
+        !types.contains_views(function.result, true) && !mentions_parameter(types, function.result, 0u32) { return }
     for index in 0usize..function.parameters {
         let ty = function.locals[index].ty
         if erased && !holds_payload(types, ty) { continue }
@@ -305,6 +309,17 @@ fn mentions_parameter(read types: mettle_types.TypeStore, ty: TypeId, depth: u32
     for argument in record.generic_arguments.as_slice() { if mentions_parameter(types, argument, depth + 1u32) { return true } }
     for component in record.components.as_slice() { if mentions_parameter(types, component, depth + 1u32) { return true } }
     for field in record.fields.as_slice() { if mentions_parameter(types, field.ty, depth + 1u32) { return true } }
+    false
+}
+
+// A view in lowered form here or inside an optional, outcome or tuple built around it.
+fn lowered_view(read types: mettle_types.TypeStore, ty: TypeId, depth: u32): bool {
+    if depth > 6u32 { return true }
+    if view_like(types, ty) { return true }
+    if !types.is_product(ty) { return false }
+    let record = read types.product(ty)
+    for component in record.components.as_slice() { if lowered_view(types, component, depth + 1u32) { return true } }
+    for argument in record.generic_arguments.as_slice() { if lowered_view(types, argument, depth + 1u32) { return true } }
     false
 }
 
