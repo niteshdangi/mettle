@@ -269,8 +269,10 @@ fn result_sources(mut function: BorrowFunction, read file: SourceFile, read sour
     // carried inside a borrowed input (an iterator's `next` result), not from that input's own borrow.
     // A source spelled with a region name, such as `from r`, also names a region carried inside an input.
     let carried_only = !view_like(types, function.result) || !origins.is_empty()
+    let erased = origins.is_empty() && erased_only(types, function.result)
     for index in 0usize..function.parameters {
         let ty = function.locals[index].ty
+        if erased && !holds_payload(types, ty) { continue }
         if reference(function.locals[index].mode) || types.is_view(ty) || types.contains_views(ty, true) {
             function.result_sources.push(index + 0usize)
             if carried_only && reference(function.locals[index].mode) && types.contains_views(ty, true) {
@@ -278,6 +280,32 @@ fn result_sources(mut function: BorrowFunction, read file: SourceFile, read sour
             }
         }
     }
+}
+
+// A result that holds no view, only erased payloads (an `Error` with a `Heap<any CoreError>`), can carry
+// nothing borrowed from an input but the erased payloads that input holds, as in the seed's region pass.
+fn erased_only(read types: mettle_types.TypeStore, ty: TypeId): bool {
+    !view_like(types, ty) && !types.contains_views(ty, false) && types.contains_views(ty, true) && !mentions_parameter(types, ty, 0u32)
+}
+
+// Whether a value of this type, or the referent of this view, may hold an erased payload or a view.
+fn holds_payload(read types: mettle_types.TypeStore, ty: TypeId): bool {
+    let inner = if types.is_view(ty) { types.view(ty).payload } else { ty }
+    types.contains_views(inner, true) || mentions_parameter(types, inner, 0u32)
+}
+
+fn mentions_parameter(read types: mettle_types.TypeStore, ty: TypeId, depth: u32): bool {
+    if depth > 8u32 { return true }
+    if types.is_parameter(ty) { return true }
+    if types.is_view(ty) { return mentions_parameter(types, types.view(ty).payload, depth + 1u32) }
+    if types.is_pointer(ty) { return mentions_parameter(types, types.pointer(ty).payload, depth + 1u32) }
+    if types.is_slice(ty) { return mentions_parameter(types, types.slice(ty).element, depth + 1u32) }
+    if !types.is_product(ty) { return false }
+    let record = read types.product(ty)
+    for argument in record.generic_arguments.as_slice() { if mentions_parameter(types, argument, depth + 1u32) { return true } }
+    for component in record.components.as_slice() { if mentions_parameter(types, component, depth + 1u32) { return true } }
+    for field in record.fields.as_slice() { if mentions_parameter(types, field.ty, depth + 1u32) { return true } }
+    false
 }
 
 // A view, or a type that is one in its lowered form: a pointer or a byte or text view product.
@@ -587,10 +615,16 @@ fn index_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
     let item = node(source, id)
     let exclusive = state.exclusive
     state.exclusive = false
-    // An element of an imported static array, whose name the facts leave untyped, lives in static storage.
+    // An element of a static array, whose name the facts type only as a constant array (no data type), lives in static storage.
     let base_node = node(source, child(source.syntax, item, 0usize))
+    // An element of a constant or static array (`TABLE[at]`) is read out of static storage, as the IR builder does.
+    if let present(Binding.ConstantArrayIndex(_)) = binding_of(facts, id), !exclusive, let present(found) = fact_type(mut types, facts, id) {
+        let _ = try expression(mut state, source, facts, context, mut types, child(source.syntax, item, 1usize))
+        let element = if types.is_view(found) { types.view(found).payload } else { found }
+        return Place.of_local(state.unchecked_local(context.literal_static, element, item.span))
+    }
     if base_node.kind.is(NodeKind.Name) && !exclusive && state.lookup(text(source, base_node.span)).is_none() &&
-        facts.expression(child(source.syntax, item, 0usize)).is_none(), let present(found) = fact_type(mut types, facts, id) {
+        fact_type(mut types, facts, child(source.syntax, item, 0usize)).is_none(), let present(found) = fact_type(mut types, facts, id) {
         let _ = try expression(mut state, source, facts, context, mut types, child(source.syntax, item, 1usize))
         let element = if types.is_view(found) { types.view(found).payload } else { found }
         return Place.of_local(state.unchecked_local(context.literal_static, element, item.span))
@@ -1366,11 +1400,17 @@ fn builtin_call(mut state: Lowering, read source: SourceFile, read facts: BodyFa
         }
         if !operands.is_empty() {
             var sources = List<BorrowValue>()
+            let erased = erased_only(types, result)
             for oi in 0usize..operands.len() {
                 let op_val = operands[oi]
-                if types.is_view(op_val.ty) || types.contains_views(op_val.ty, true) {
+                if erased {
+                    if holds_payload(types, op_val.ty) { sources.push(op_val) }
+                } else if types.is_view(op_val.ty) || types.contains_views(op_val.ty, true) {
                     sources.push(op_val)
                 }
+            }
+            if erased && sources.is_empty() {
+                return state.emit(BorrowOp.Constant, result, ValueAccess.Owned, List<BorrowValue>(), none, item.span)
             }
             if sources.is_empty() {
                 for oi in 0usize..operands.len() { { let copied0 = operands[oi]; sources.push(copied0) } }
@@ -1398,7 +1438,8 @@ fn dispatch_contract(mut state: Lowering, read types: mettle_types.TypeStore, re
         let parameter = read parameters[index]
         contract.locals.push(BorrowLocal(parameter.name.as_slice().to_vec(), parameter.ty, if let ParameterMode.Mut = parameter.mode { true } else { false }, span, parameter.mode, 0usize, index as u32, false, 0usize))
         if (types.is_view(result) || types.contains_views(result, true)) &&
-            (reference(parameter.mode) || types.is_view(parameter.ty) || types.contains_views(parameter.ty, true)) {
+            (reference(parameter.mode) || types.is_view(parameter.ty) || types.contains_views(parameter.ty, true)) &&
+            (!erased_only(types, result) || holds_payload(types, parameter.ty)) {
             contract.result_sources.push(index + 0usize)
         }
     }
@@ -1571,6 +1612,11 @@ fn used_names(read source: SourceFile, read facts: BodyFacts, read context: Cont
 fn closure(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, read context: Context, mut types: mettle_types.TypeStore, id: NodeId): BorrowValue throws Unsupported {
     let item = node(source, id)
     if arity(item) == 0usize { throw Unsupported(item.span, 1352u32) }
+    // A function literal the body's facts never typed was checked as a function of its own; here it
+    // is only a function value, which holds no loan of this body.
+    if facts.expression(id).is_none() && facts.expression(child(source.syntax, item, arity(item) - 1usize)).is_none() {
+        return state.emit(BorrowOp.Constant, TypeId.unknown(), ValueAccess.Owned, List<BorrowValue>(), none, item.span)
+    }
     let body_id = child(source.syntax, item, arity(item) - 1usize)
     var taking = false
     var parameter_list: NodeId? = none
