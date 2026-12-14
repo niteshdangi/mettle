@@ -236,10 +236,140 @@ fn rewind(mut available: Origins, mut counts: List<Definition>, read entry: Orig
     }
 }
 
+fn print_op(op: BorrowOp): Unit {
+    match op {
+        BorrowOp.Constant => std.io.eprint(f"Constant"),
+        BorrowOp.Declare => std.io.eprint(f"Declare"),
+        BorrowOp.Load => std.io.eprint(f"Load"),
+        BorrowOp.Store => std.io.eprint(f"Store"),
+        BorrowOp.Unary => std.io.eprint(f"Unary"),
+        BorrowOp.Binary => std.io.eprint(f"Binary"),
+        BorrowOp.Call => std.io.eprint(f"Call"),
+        BorrowOp.Phi => std.io.eprint(f"Phi"),
+        BorrowOp.Construct => std.io.eprint(f"Construct"),
+        BorrowOp.Project => std.io.eprint(f"Project"),
+        BorrowOp.Move => std.io.eprint(f"Move"),
+        BorrowOp.BorrowRead => std.io.eprint(f"BorrowRead"),
+        BorrowOp.BorrowMut => std.io.eprint(f"BorrowMut"),
+        BorrowOp.ReserveMut => std.io.eprint(f"ReserveMut"),
+        BorrowOp.Activate => std.io.eprint(f"Activate"),
+        BorrowOp.ViewRead => std.io.eprint(f"ViewRead"),
+        BorrowOp.ViewMut => std.io.eprint(f"ViewMut"),
+        BorrowOp.ScopeExit => std.io.eprint(f"ScopeExit"),
+        BorrowOp.CatchCall => std.io.eprint(f"CatchCall"),
+        BorrowOp.VariantConstruct => std.io.eprint(f"VariantConstruct"),
+        BorrowOp.VariantTest => std.io.eprint(f"VariantTest"),
+        BorrowOp.Panic => std.io.eprint(f"Panic"),
+        BorrowOp.FunctionAddress => std.io.eprint(f"FunctionAddress"),
+        BorrowOp.IndirectCall => std.io.eprint(f"IndirectCall"),
+        BorrowOp.ArrayBorrowRead => std.io.eprint(f"ArrayBorrowRead"),
+        BorrowOp.ArrayBorrowMut => std.io.eprint(f"ArrayBorrowMut"),
+        BorrowOp.ArrayRepeat => std.io.eprint(f"ArrayRepeat"),
+        BorrowOp.ArrayTake => std.io.eprint(f"ArrayTake"),
+        BorrowOp.CallableCoerce => std.io.eprint(f"CallableCoerce"),
+        BorrowOp.EraseView => std.io.eprint(f"EraseView"),
+        BorrowOp.OwnerUnsize => std.io.eprint(f"OwnerUnsize"),
+        BorrowOp.ErasedUpcast => std.io.eprint(f"ErasedUpcast"),
+        BorrowOp.WitnessMethod => std.io.eprint(f"WitnessMethod"),
+        BorrowOp.OpaqueRepack => std.io.eprint(f"OpaqueRepack"),
+        BorrowOp.UnsizeView => std.io.eprint(f"UnsizeView"),
+        BorrowOp.SliceLength => std.io.eprint(f"SliceLength"),
+        BorrowOp.SliceBorrowRead => std.io.eprint(f"SliceBorrowRead"),
+        BorrowOp.SliceBorrowMut => std.io.eprint(f"SliceBorrowMut"),
+        BorrowOp.Cast => std.io.eprint(f"Cast"),
+        BorrowOp.Machine => std.io.eprint(f"Machine"),
+        BorrowOp.StorageWrite => std.io.eprint(f"StorageWrite"),
+        BorrowOp.DropPlace => std.io.eprint(f"DropPlace"),
+        BorrowOp.Assembly => std.io.eprint(f"Assembly"),
+        BorrowOp.FeatureTest => std.io.eprint(f"FeatureTest"),
+        BorrowOp.TextLiteral => std.io.eprint(f"TextLiteral"),
+        BorrowOp.RawAddress => std.io.eprint(f"RawAddress")
+    }
+}
+
+fn type_text(read types: TypeStore, ty: TypeId): String {
+    if types.contains(ty) { String.from_utf8_lossy(types.name(ty).as_slice()) } else { String.from_utf8_lossy(b"?".as_slice()) }
+}
+
+fn print_place(read function: BorrowFunction, read place: Place): Unit {
+    let head = if place.root >= 0i64 && (place.root as usize) < function.locals.len() {
+        String.from_utf8_lossy(function.locals[place.root as usize].name.as_slice())
+    } else { String.from_utf8_lossy(b"ext".as_slice()) }
+    let h = head.as_text()
+    let r = place.root
+    std.io.eprint(f"{h}#{r}")
+    for index in 0usize..place.fields.len() {
+        let step = place.fields[index]
+        if step.is_dereference() { std.io.eprint(f".*") }
+        else if step.is_opaque() { std.io.eprint(f".[]") }
+        else { let i = step.index; std.io.eprint(f".{i}") }
+    }
+}
+
+// METTLE_BORROW_DUMP=<function name> prints that function's borrow IR before checking it.
+fn dump_function(read function: BorrowFunction, read types: TypeStore): Unit {
+    let present(wanted) = std.env.var_os(std.ffi.os_str_from_text("METTLE_BORROW_DUMP")) else { return }
+    // A comma-separated list of names dumps each of them.
+    let names = wanted.as_bytes()
+    let name_bytes = function.name.as_slice()
+    var matched = false
+    var start = 0usize
+    for at in 0usize..names.len() + 1usize {
+        if at == names.len() || names[at] == b',' {
+            if at - start == name_bytes.len() {
+                var same = true
+                for k in 0usize..name_bytes.len() { if names[start + k] != name_bytes[k] { same = false; break } }
+                if same { matched = true }
+            }
+            start = at + 1usize
+        }
+    }
+    if !matched { return }
+    let name = String.from_utf8_lossy(function.name.as_slice())
+    let n = name.as_text()
+    std.io.eprint(f"mettle: dump: function {n}\n")
+    for index in 0usize..function.locals.len() {
+        let local_name = String.from_utf8_lossy(function.locals[index].name.as_slice())
+        let l = local_name.as_text()
+        let t = type_text(types, function.locals[index].ty)
+        let tt = t.as_text()
+        std.io.eprint(f"mettle: dump:   local {index} {l}: {tt}\n")
+    }
+    for block in 0usize..function.blocks.len() {
+        std.io.eprint(f"mettle: dump: block {block}\n")
+        for at in 0usize..function.blocks[block].instructions.len() {
+            let instruction = read function.blocks[block].instructions[at]
+            let id = if let present(v) = instruction.result.id { v as i64 } else { -1i64 }
+            let rt = type_text(types, instruction.result.ty)
+            let rtt = rt.as_text()
+            let callee = if let present(c) = instruction.callee { c as i64 } else { -1i64 }
+            let num = instruction.number
+            let span = instruction.span.begin
+            std.io.eprint(f"mettle: dump:   v{id} = ")
+            print_op(instruction.op)
+            std.io.eprint(f" [")
+            if let present(place) = instruction.place.as_view() { print_place(function, place) }
+            std.io.eprint(f"]")
+            for k in 0usize..instruction.operands.len() {
+                let v = if let present(x) = instruction.operands[k].id { x as i64 } else { -1i64 }
+                std.io.eprint(f" v{v}")
+            }
+            std.io.eprint(f" : {rtt} callee {callee} n {num} @{span}\n")
+        }
+        let kind = function.blocks[block].exit.kind
+        let first = function.blocks[block].exit.first
+        let second = function.blocks[block].exit.second
+        let exit_value = if let present(v) = function.blocks[block].exit.value, let present(x) = v.id { x as i64 } else { -1i64 }
+        let jumps = kind.continues()
+        std.io.eprint(f"mettle: dump:   exit jumps {jumps} -> {first} / {second} value v{exit_value}\n")
+    }
+}
+
 pub fn check_loans(read function: BorrowFunction, read types: TypeStore, read facts: OriginFacts,
     mut errors: List<LoanError>): Unit {
     let count = function.blocks.len()
     if count == 0usize { return }
+    dump_function(function, types)
 
     // One report per escaping store, however many local loans back it.
     var reported = List<Span>()
@@ -546,7 +676,8 @@ fn reserve_or_activate(read facts: OriginFacts, read instruction: BorrowInstruct
 
 // With METTLE_LOWERING_NOTES set, names the function and the storage a returned view reaches.
 // With METTLE_LOWERING_NOTES set, names the function, the accessed place and the live loan's referents of a conflict.
-fn note_conflict(read function: BorrowFunction, read instruction: BorrowInstruction, read targets: List<Target>, accessed_here: bool): Unit {
+fn note_conflict(read function: BorrowFunction, read instruction: BorrowInstruction, read targets: List<Target>, accessed_here: bool,
+    reason: u8, writes: bool): Unit {
     if std.env.var_os(std.ffi.os_str_from_text("METTLE_LOWERING_NOTES")).is_none() { return }
     let name = String.from_utf8_lossy(function.name.as_slice())
     let a = name.as_text()
@@ -555,7 +686,7 @@ fn note_conflict(read function: BorrowFunction, read instruction: BorrowInstruct
         String.from_utf8_lossy(function.locals[place.root as usize].name.as_slice())
     } else { String.from_utf8_lossy(b"<none>".as_slice()) }
     let b = accessed.as_text()
-    std.io.eprint(f"mettle: note: conflict ({w}) in {a} at {instruction.span.begin} on {b}\n")
+    std.io.eprint(f"mettle: note: conflict ({w}) in {a} at {instruction.span.begin} on {b} (check {reason}, writes {writes})\n")
     for index in 0usize..targets.len() {
         let root = targets[index].place.root
         let held = if root >= 0i64 && (root as usize) < function.locals.len() {
@@ -689,6 +820,7 @@ fn check_instruction(read function: BorrowFunction, read types: TypeStore, read 
 
     var conflict = false
     var exclusive_conflict = false
+    var reason = 0u8
     for position in 0usize..current.len() {
         let id = current.items[position]
         let prior_conflict = conflict
@@ -705,13 +837,13 @@ fn check_instruction(read function: BorrowFunction, read types: TypeStore, read 
                 let through_id = interior_read && dynamic_payload(facts, Origins.single(id))
                 if conflicts_with(function, types, targets[access].place, loan.targets, loan.interior_root,
                     through_payload, through_id) || conflicts_with(function, types, targets[access].place,
-                    loan.frozen, loan.interior_root, through_payload, through_id) { conflict = true }
+                    loan.frozen, loan.interior_root, through_payload, through_id) { conflict = true; reason = 1u8 }
             }
         }
         for dead in 0usize..point.dead.len() {
             for referent in 0usize..loan.targets.len() {
                 if overlapping(function, types, point.dead[dead], loan.targets[referent].place) &&
-                    !shadowed(facts, current, id) { conflict = true }
+                    !shadowed(facts, current, id) { conflict = true; reason = 2u8 }
             }
         }
         for index in 0usize..point.drops.len() {
@@ -724,7 +856,7 @@ fn check_instruction(read function: BorrowFunction, read types: TypeStore, read 
                     if overlapping(function, types, destructor.targets[access].place, loan.targets[referent].place) &&
                         (destructor.exclusive || exclusive) &&
                         !(destructor.interior_root && dynamic_payload(facts, Origins.single(id)) &&
-                            destructor.targets[access].place.contains(loan.targets[referent].place)) { conflict = true }
+                            destructor.targets[access].place.contains(loan.targets[referent].place)) { conflict = true; reason = 3u8 }
                 }
             }
         }
@@ -734,12 +866,12 @@ fn check_instruction(read function: BorrowFunction, read types: TypeStore, read 
             if direct.contains(id) && id != moved {
                 let parents = facts.loans.ancestors(Origins.single(id))
                 if parents.contains(moved), let present(source) = facts.loans.find(moved),
-                    loans_overlap(loan, source) { conflict = true }
+                    loans_overlap(loan, source) { conflict = true; reason = 4u8 }
             }
         }
         if conflict && !prior_conflict {
             exclusive_conflict = loan.exclusive
-            note_conflict(function, instruction, loan.targets, (reads || writes) && !introduced)
+            note_conflict(function, instruction, loan.targets, (reads || writes) && !introduced, reason, writes)
         }
     }
     // A loan a destructor effect creates here outlives the storage that dies at

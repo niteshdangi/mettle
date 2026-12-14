@@ -514,7 +514,7 @@ fn lower_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
         }
         // A static item the facts leave unbound and untyped (a static cell passed by reference,
         // such as `stream_state(STDIN_STATE, ...)`) is static storage: a view of it is a static loan.
-        if binding_of(facts, id).is_none() && static_item_name(name.as_slice()) {
+        if static_binding(facts, id) && static_item_name(name.as_slice()) {
             let ty = fact_type(mut types, facts, id).or(TypeId.unknown())
             return Place.of_local(state.unchecked_local(context.literal_static + 1usize, ty, item.span))
         }
@@ -529,7 +529,17 @@ fn lower_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
         // A byte view's pointer form (`<read_bytes>`, `<raw_bytes>`) is the same raw pointer and length.
         if let present(base) = state.place_type(types, place), (types.is_pointer(base) && !types.is_view(base)) || raw_byte_product(types, base) {
             let _ = state.emit(BorrowOp.Load, base, ValueAccess.Owned, List<BorrowValue>(), present(take place), item.span)
-            let pointee = if types.is_pointer(base) { types.pointer(base).payload } else { base }
+            var pointee = if types.is_pointer(base) { types.pointer(base).payload } else { base }
+            // A generic callee's `*mut T` leaves the pointee as its own parameter or Unit; the facts know it.
+            let unit_index = type_id(DataType.from_scalar(mettle_types.Scalar.Unit)).index
+            if pointee.is_unknown() || pointee.index == unit_index || types.is_parameter(pointee) {
+                if let present(found) = fact_type(mut types, facts, id), !found.is_unknown(), found.index != unit_index {
+                    pointee = found
+                } else if let present(found) = fact_type(mut types, facts, child(source.syntax, item, 0usize)),
+                    types.is_pointer(found) && !types.is_view(found) {
+                    pointee = types.pointer(found).payload
+                }
+            }
             return Place.of_local(state.unchecked_local(context.literal_static + 1usize, pointee, item.span))
         }
         // A pattern binding of a view's referent already holds the value: `*found` names it as is.
@@ -595,7 +605,11 @@ fn lower_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
         let local_id = state.literal_local(context.literal_static, ty, item.span)
         return Place.of_local(local_id)
     }
+    // The temporary itself is what an exclusive borrow takes; its expression is evaluated as usual.
+    let exclusive = state.exclusive
+    state.exclusive = false
     let value = try expression(mut state, source, facts, context, mut types, id)
+    state.exclusive = exclusive
     let local_id = state.declare(b"<temporary>".to_vec(), value.ty, true, item.span)
     state.store(Place.of_local(local_id), value, item.span)
     Place.of_local(local_id)
@@ -1433,6 +1447,10 @@ fn builtin_call(mut state: Lowering, read source: SourceFile, read facts: BodyFa
         // A qualified path such as `Type.function` has no receiver.
         if !qualified_path(state, source, base) {
             let exclusive = !facts.mutable_argument(id).is_none() || !facts.mutable_argument(base).is_none()
+            if exclusive && std.env.var_os(std.ffi.os_str_from_text("METTLE_LOWERING_NOTES")).is_present() {
+                let by_call = !facts.mutable_argument(id).is_none()
+                std.io.eprint(f"mettle: note: exclusive receiver at {item.span.begin} (call {by_call})\n")
+            }
             state.exclusive = exclusive
             var place = try lower_place(mut state, source, facts, context, mut types, borrowed_operand(source, base))
             state.exclusive = false
@@ -1966,6 +1984,16 @@ fn consuming_sequence(read source: SourceFile, start: NodeId): bool {
         if arity(item) != 1usize { return false }
         if item.kind.is(NodeKind.Group) { id = child(source.syntax, item, 0usize); continue }
         return item.kind.is(NodeKind.Unary) && operator_text(source, item).as_slice() == b"take"
+    }
+}
+
+// A static item the facts leave unbound, or bind only as a static cell passed by reference
+// (`stream_state(STDIN_STATE, ...)`).
+fn static_binding(read facts: BodyFacts, id: NodeId): bool {
+    let present(binding) = binding_of(facts, id) else { return true }
+    match binding {
+        Binding.OptionalCellArgument(_, _) | Binding.ReadOptionalCell(_, _) | Binding.ReplaceOptionalCell(_, _) => true,
+        _ => false
     }
 }
 
@@ -2792,7 +2820,7 @@ fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
                 return state.emit(BorrowOp.Constant, ty, ValueAccess.Owned, List<BorrowValue>(), none, item.span)
             }
             // An untyped static item holds no loan of this body.
-            if binding_of(facts, id).is_none() && static_item_name(name.as_slice()) {
+            if static_binding(facts, id) && static_item_name(name.as_slice()) {
                 return state.emit(BorrowOp.Constant, TypeId.unknown(), ValueAccess.Owned, List<BorrowValue>(), none, item.span)
             }
             throw Unsupported(item.span, 2322u32)
