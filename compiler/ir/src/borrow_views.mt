@@ -151,6 +151,11 @@ pub fn only_static_views(ty: TypeId, read types: TypeStore): bool {
     true
 }
 
+// Whether one view path's type is a view (or erased value) bounded by the static region.
+pub fn static_view(read types: TypeStore, ty: TypeId): bool {
+    (types.is_view(ty) || types.is_erased(ty)) && static_region(types, view_or_erased_region(types, ty))
+}
+
 fn is_kind(read types: TypeStore, ty: TypeId, kind: AggregateKind): bool {
     types.is_product(ty) && mettle_types.store.records.same_aggregate(types.product(ty).kind, kind)
 }

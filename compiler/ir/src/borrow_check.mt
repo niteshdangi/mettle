@@ -557,6 +557,14 @@ fn note_escape(read function: BorrowFunction, read types: TypeStore, root: i64):
     let b = slot_name.as_text()
     let c = result.as_text()
     std.io.eprint(f"mettle: note: {a} returns {c} holding a view of {b} (root {root})\n")
+    let entries = super.borrow_views.view_paths(function.result, types)
+    for index in 0usize..entries.len() {
+        let spelled = if types.contains(entries[index].ty) { String.from_utf8_lossy(types.name(entries[index].ty).as_slice()) }
+            else { String.from_utf8_lossy(b"<unknown>".as_slice()) }
+        let d = spelled.as_text()
+        let fixed = super.borrow_views.static_view(types, entries[index].ty)
+        std.io.eprint(f"mettle: note:   view path {index}: {d} static {fixed}\n")
+    }
 }
 
 fn check_returned(read function: BorrowFunction, read types: TypeStore, read facts: OriginFacts, block: usize,

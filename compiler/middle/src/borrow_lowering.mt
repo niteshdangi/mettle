@@ -429,7 +429,8 @@ fn lower_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
     }
     // Byte text is a static array, as in the seed: a borrow of it is a borrow of static
     // storage and outlives the scope that spelled it.
-    if item.kind.is(NodeKind.Text), let present(ty) = fact_type(mut types, facts, id), !types.is_view(ty) {
+    if item.kind.is(NodeKind.Text), let present(spelled) = fact_type(mut types, facts, id) {
+        let ty = if types.is_view(spelled) { types.view(spelled).payload } else { spelled }
         let local_id = state.literal_local(context.literal_static, ty, item.span)
         return Place.of_local(local_id)
     }
@@ -577,7 +578,7 @@ fn variant_branch(mut state: Lowering, read place: Place, variant: usize, yes: u
 
 // Whether `name` is `present` or `none` matched against a nullable thin pointer (an optional pointer stored as the pointer).
 fn nullable_pointer_variant(read types: mettle_types.TypeStore, ty: TypeId, read name: List<u8>): bool {
-    if !types.is_thin_pointer(DataType.Store(ty)) { return false }
+    if !types.is_pointer(ty) { return false }
     name.as_slice() == b"present".as_slice() || name.as_slice() == b"none".as_slice()
 }
 
@@ -1202,9 +1203,15 @@ fn builtin_call(mut state: Lowering, read source: SourceFile, read facts: BodyFa
         if !qualified_path(state, source, base) {
             let exclusive = !facts.mutable_argument(id).is_none() || !facts.mutable_argument(base).is_none()
             state.exclusive = exclusive
-            let place = try lower_place(mut state, source, facts, context, mut types, borrowed_operand(source, base))
+            var place = try lower_place(mut state, source, facts, context, mut types, borrowed_operand(source, base))
             state.exclusive = false
-            let present(ty) = state.place_type(types, place) else { throw Unsupported(item.span, 1117u32) }
+            let present(found) = state.place_type(types, place) else { throw Unsupported(item.span, 1117u32) }
+            var ty = found
+            // A receiver that is itself a view is reborrowed: the result views what it refers to.
+            if types.is_view(ty) {
+                place.project(Projection.dereference())
+                ty = types.view(ty).payload
+            }
             let value = state.emit(if exclusive { BorrowOp.BorrowMut } else { BorrowOp.BorrowRead }, ty,
                 if exclusive { ValueAccess.Mut } else { ValueAccess.Read }, List<BorrowValue>(), present(place.duplicate()), item.span)
             { let copied0 = value; operands.push(copied0) }
