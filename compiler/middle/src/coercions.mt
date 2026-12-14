@@ -7,6 +7,7 @@ import mettle_types.{ CopyPayload, DataType, FieldType, Pointee, PointerAccess, 
 import mettle_frontend as frontend
 import super.{ Builder, LoweringError, Value, emit_zero_value, owns_value, store_builtin_scalar, unwrap_byte_list_chain }
 import super.patterns.{ field_data_type }
+import super.places.cell_like
 
 fn is_known_empty_optional<region r>(read builder: Builder<region r>, slot: usize): bool {
     let block = read builder.blocks[builder.current]
@@ -654,6 +655,11 @@ pub parent fn coerce_call_arg<region r>(mut builder: Builder<region r>, read che
                 let sft = sfields[fi].field_type.id()
                 if let present(fp) = builder.types.product_of(DataType.Store(sft)), fp.is(target_p) {
                     let cur_v = if value.root.is_present() { try builder.read_value(value, span, !builder.types.is_read_place(pty)) }
+                        else if is_pl && builder.types.is_read_place(value.value_type) && !builder.types.is_read_place(pty) && cell_like(checked, src_p) {
+                            let writable = builder.types.place(Pointee.Product(src_p), PointerAccess.Mut)
+                            builder.emit_value(Operation.Ext(ExtOp.make(3u8, writable, value.slot)), writable, span)
+                            try builder.pop_value(span)
+                        }
                         else if is_pl { value }
                         else {
                             try builder.address(value, span)

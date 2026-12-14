@@ -35,7 +35,8 @@ fn arm_has_nested_subpattern(read parsed: Parsed, read expressions: BodyFacts, p
 }
 
 fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, item: SyntaxNode,
-    input: Value, joined: usize?, read checked: List<CheckedModule>, temporary: usize?): Unit throws LoweringError {
+    given: Value, joined: usize?, read checked: List<CheckedModule>, temporary: usize?): Unit throws LoweringError {
+    let input = try builder.root_owned_outcome(given, owns_value(checked, builder.types, given.value_type), item.span)
     let (positive, negative) = if builder.types.byte_slice_pointer_of(input.value_type).is_present() {
         (builder.types.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous), none)
     } else if let present((payload, acc)) = builder.types.optional_cell_of(input.value_type), let PointerAccess.Mut = acc {

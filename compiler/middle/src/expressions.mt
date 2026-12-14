@@ -1486,8 +1486,10 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                         if value.root.is_none() && builder.types.stored_type(value.value_type).is_none() && value.value_type.is(builder.types.product_data(product)),
                             let present(res_ty) = value_type(mut builder.types, fact) {
                             let proj_ty = builder.types.stored_type(res_ty).or(res_ty)
-                            builder.emit_value(Operation.Project(product, member, value.slot), proj_ty, span)
-                            return
+                            if builder.types.array_of(proj_ty).is_none() {
+                                builder.emit_value(Operation.Project(product, member, value.slot), proj_ty, span)
+                                return
+                            }
                         }
                     }
                 }

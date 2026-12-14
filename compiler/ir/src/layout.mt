@@ -200,7 +200,7 @@ pub parent fn verify_value_storage(read program: Program, read layouts: List<Lis
     }
     if let present((owner, slot)) = layout_node(program, value),
         let present(layout) = layouts[owner][slot], layout.address_only {
-        if program.types.product_of(value).is_present(), layout.plain_storage { return }
+        if program.types.product_of(value).is_present() || program.types.enumeration_of(value).is_present(), layout.plain_storage { return }
         throw InvalidIr(Violation.Product, span)
     }
 }
@@ -320,7 +320,7 @@ pub parent fn verify_layouts(read program: Program): List<List<LayoutFacts?>> th
                                         if let present(layout) = layouts[child.module_index][child.index] {
                                             layout.plain_storage
                                         } else { false }
-                                    } else { program.types.array_of(field).is_present() }
+                                    } else { plain_field(program, layouts, field) }
                             }
                         }
                         layouts[module_index][index] = present(LayoutFacts(result.finish(), address_only, plain_storage))
@@ -347,12 +347,14 @@ pub parent fn verify_layouts(read program: Program): List<List<LayoutFacts?>> th
                         var result = ProductLayout.new()
                         let _ = try append_field_layout(program, layouts, mut result, DataType.from_scalar(Scalar.I32), item.span)
                         var address_only = false
+                        var plain_storage = true
                         for variant in item.variants.as_slice() {
                             for field in variant.types.as_slice() {
                                 address_only = (try append_field_layout(program, layouts, mut result, field, item.span)) || address_only
+                                plain_storage = plain_storage && (field.scalar().is_present() || plain_field(program, layouts, field))
                             }
                         }
-                        layouts[module_index][index] = present(LayoutFacts(result.finish(), address_only, false))
+                        layouts[module_index][index] = present(LayoutFacts(result.finish(), address_only, plain_storage))
                     } else {
                         if status[module_index][index] == 1u8 { throw InvalidIr(Violation.Enumeration, item.span) }
                         status[module_index][index] = 1u8
@@ -373,6 +375,19 @@ pub parent fn verify_layouts(read program: Program): List<List<LayoutFacts?>> th
         }
     }
     take layouts
+}
+
+// Arrays, and products or enumerations built only from scalars and such values, can live in SSA
+// values even when their layout is address-only.
+fn plain_field(read program: Program, read layouts: List<List<LayoutFacts?>>, field: DataType): bool {
+    if program.types.array_of(field).is_present() { return true }
+    if let present(child) = program.types.product_of(field) {
+        return if let present(layout) = layouts[child.module_index][child.index] { layout.plain_storage } else { false }
+    }
+    if program.types.enumeration_of(field).is_present(), let present((owner, slot)) = layout_node(program, field) {
+        return if let present(layout) = layouts[owner][slot] { layout.plain_storage } else { false }
+    }
+    false
 }
 
 pub parent fn valid_character(bits: u128): bool {

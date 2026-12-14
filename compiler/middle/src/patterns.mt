@@ -8,7 +8,8 @@ import mettle_types.{ CopyPayload, DataType, EnumId, FieldType, Pointee, Pointer
 import super.{ Builder, LocalValue, LoweringError, Value, Work, child, find_local_slot_in_subtree, owns_value, value_type }
 
 fn lower_let_else<region r>(mut builder: Builder<region r>, read parsed: Parsed, read expressions: BodyFacts,
-    read checked: List<CheckedModule>, id: NodeId, value: Value, at: Span, body_root: NodeId): Unit throws LoweringError {
+    read checked: List<CheckedModule>, id: NodeId, given: Value, at: Span, body_root: NodeId): Unit throws LoweringError {
+    let value = try builder.root_owned_outcome(given, owns_value(checked, builder.types, given.value_type), at)
     let item = parsed.nodes[id.index as usize]
     let pattern_id = child(parsed, item, 0usize)
     let else_node = parsed.nodes[parsed.children[(item.children.end - 1u32) as usize].index as usize]

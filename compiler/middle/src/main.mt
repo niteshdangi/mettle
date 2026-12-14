@@ -442,6 +442,15 @@ extend<region r> Builder<region r> {
         self.values.push(root)
     }
 
+    // An owned outcome must sit in an owned root before a switch can move its payload out.
+    mut fn root_owned_outcome(value: Value, owned: bool, span: Span): Value throws LoweringError {
+        if value.root.is_present() || !owned || self.types.outcome_of(value.value_type).is_none() { return value }
+        let ty = value.value_type
+        self.values.push(value)
+        try self.protect(ty, span)
+        try self.pop_value(span)
+    }
+
     mut fn take_value(value: Value, span: Span): Value throws LoweringError {
         if let present(root) = value.root {
             self.emit_value(Operation.MoveOwned(root), value.value_type, span)
@@ -1220,7 +1229,8 @@ fn emit_zero_value<region r>(mut builder: Builder<region r>, read checked: List<
 }
 
 fn lower_unwrap_outcome<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, at: Span): Unit throws LoweringError {
-    let input = try builder.pop_value(at)
+    let popped = try builder.pop_value(at)
+    let input = try builder.root_owned_outcome(popped, owns_value(checked, builder.types, popped.value_type), at)
     let present(outcome) = builder.types.outcome_of(input.value_type) else { throw LoweringError.Inconsistent(at) }
     let ok_ty = builder.types.effect_value_type(outcome.ok)
     let err_ty = builder.types.effect_value_type(outcome.err)
@@ -1358,8 +1368,17 @@ fn lower_to_vec<region r>(mut builder: Builder<region r>, read parsed: Parsed, r
     builder.values.push(list_root_val)
 }
 
+// A list index is a usize; an unsuffixed literal can reach here typed as another integer.
+internal fn usize_index<region r>(mut builder: Builder<region r>, idx: Value, span: Span): Value throws LoweringError {
+    let present(scalar) = idx.value_type.scalar() else { return idx }
+    if scalar.is(Scalar.Usize) || scalar.integer_width() == 0u32 { return idx }
+    builder.emit(Operation.Cast(scalar, Scalar.Usize, idx.slot), Scalar.Usize, span)
+    try builder.pop_value(span)
+}
+
 internal fn emit_collection_index<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>,
-    product: ProductId, base: Value, by_address: bool, idx: Value, elem_ty: DataType, span: Span): (Value, DataType) throws LoweringError {
+    product: ProductId, base: Value, by_address: bool, given_idx: Value, elem_ty: DataType, span: Span): (Value, DataType) throws LoweringError {
+    let idx = try usize_index(mut builder, given_idx, span)
     let prod = read checked[product.module_index].products[product.index]
     let ptr_dt = try field_data_type(mut builder.types, prod.fields[0usize].field_type, span)
     let is_deque = prod.fields.len() >= 4usize &&

@@ -6,7 +6,7 @@ import mettle_syntax.{ NodeId, NodeKind, Parsed }
 import mettle_types.{ CopyPayload, DataType, EffectPayload, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeId }
 import mettle_frontend as frontend
 import super.{ Builder, LocalEvent, LoweringError, Value, Work, address_value, child, emit_zero_value, owns_value, parameter_value, spill_store_value, store_builtin_scalar, unwrap_byte_list_chain, value_type, binary, operator }
-import super.places.{ list_element_pointer, lower_read_slice_element, storage_place }
+import super.places.{ cell_like, cell_payload_place, list_element_pointer, lower_read_slice_element, storage_place }
 import super.coercions.{ coerce_call_arg, coerce_value_to }
 import super.patterns.{ field_data_type, split_owned_product }
 import super.values.lower_value_eq
@@ -5051,6 +5051,15 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
             return
         }
         if flags == 4u8 {
+            let cell = if let present((found, _)) = builder.types.product_place(operand.value_type) { present(found) }
+                else if operand.root.is_present() { builder.types.product_of(operand.value_type) } else { none }
+            if let present(found) = cell, cell_like(checked, found) {
+                let place = if operand.root.is_present() { try builder.read_value(operand, span, true) } else { operand }
+                let result = value_type(mut builder.types, fact)
+                let payload = try cell_payload_place(mut builder, checked, place, result, span)
+                builder.values.push(if payload.slot == place.slot { operand } else { payload })
+                return
+            }
             builder.values.push(operand)
             return
         }

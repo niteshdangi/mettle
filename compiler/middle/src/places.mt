@@ -5,7 +5,7 @@ import mettle_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile }
 import mettle_frontend as frontend
 import mettle_ir.{ Arithmetic, Assembly, Bitwise, Comparison, ExtOp, Instruction, Operation, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed }
-import mettle_types.{ AssemblyRegister, DataType, FieldType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
+import mettle_types.{ AssemblyRegister, DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
 import super.{ Builder, LocalEvent, LoweringError, Value, Work, address_value, child, eval_simple_index, owns_value, parameter_value, value_type }
 import super.lower_list_index
 import super.patterns.{ field_data_type, split_owned_product }
@@ -92,7 +92,8 @@ pub parent fn list_element_pointer<region r>(mut builder: Builder<region r>, rea
     let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(item.span) }
     let present(Binding.ListIndex(list_id)) = fact.binding else { throw LoweringError.Inconsistent(item.span) }
     let list_place = try storage_place(mut builder, source, parsed, checked, expressions, signature, child(parsed, item, 0usize), false)
-    let idx_val = try eval_simple_index(mut builder, source, parsed, checked, expressions, signature, child(parsed, item, 1usize))
+    let idx_raw = try eval_simple_index(mut builder, source, parsed, checked, expressions, signature, child(parsed, item, 1usize))
+    let idx_val = try super.usize_index(mut builder, idx_raw, item.span)
     let ptr_dt = try field_data_type(mut builder.types, checked[list_id.module_index].products[list_id.index].fields[0usize].field_type, item.span)
     builder.emit_value(Operation.LoadField(list_id, 0usize, list_place.slot), ptr_dt, item.span)
     let ptr_val = try builder.pop_value(item.span)
@@ -173,9 +174,17 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
                 break try parameter_value(mut builder, expressions, signature, index, item.span)
             },
             present(Binding.Ext(15u8, 4u8, inner_id, _, _)) => {
-                break try storage_place(mut builder, source, parsed, checked, expressions, signature, inner_id, writable)
+                let inner = try storage_place(mut builder, source, parsed, checked, expressions, signature, inner_id, writable)
+                let result = value_type(mut builder.types, fact)
+                break try cell_payload_place(mut builder, checked, inner, result, item.span)
             },
             present(Binding.Ext(26u8 | 5u8, _, ptr_id, _, _)) => {
+                if let present(inner_fact) = expressions.expression(ptr_id), let present(Binding.Ext(15u8, 4u8, _, _, _)) = inner_fact.binding {
+                    let payload = try storage_place(mut builder, source, parsed, checked, expressions, signature, ptr_id, true)
+                    if builder.types.place_of(payload.value_type).is_present() && builder.types.pointer_of(payload.value_type).is_none() {
+                        break payload
+                    }
+                }
                 let ptr_place = try storage_place(mut builder, source, parsed, checked, expressions, signature, ptr_id, false)
                 let ptr_val = try builder.load(ptr_place, item.span)
                 if let present(pt) = builder.types.pointer_of(ptr_val.value_type) {
@@ -202,7 +211,8 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
                     builder.emit_value(Operation.Ext(ExtOp.make(3u8, target_place, list_place.slot)), target_place, item.span)
                     list_place = try builder.pop_value(item.span)
                 }
-                let idx_val = try eval_simple_index(mut builder, source, parsed, checked, expressions, signature, idx_id)
+                let idx_raw = try eval_simple_index(mut builder, source, parsed, checked, expressions, signature, idx_id)
+                let idx_val = try super.usize_index(mut builder, idx_raw, item.span)
                 let ptr_field = checked[list_id.module_index].products[list_id.index].fields[0usize].field_type
                 let ptr_dt = try field_data_type(mut builder.types, ptr_field, item.span)
                 builder.emit_value(Operation.LoadField(list_id, 0usize, list_place.slot), ptr_dt, item.span)
@@ -443,6 +453,36 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
         }
     }
     address
+}
+
+
+// The native lowering keeps `RefCell`, `RefMut` and `Ref` as the cell itself: `borrow_mut` and
+// `borrow` alias the cell, and `get_mut`/`get_ref` reach its payload (field 1). The cell lends its
+// payload mutably even through a read place, so the payload place is always writable.
+pub parent fn cell_like(read checked: List<CheckedModule>, product: ProductId): bool {
+    if product.module_index >= checked.len() || product.index >= checked[product.module_index].products.len() { return false }
+    let name = checked[product.module_index].products[product.index].name.as_slice()
+    (name == b"core.cell.RefCell" || name == b"RefCell" || name == b"RefMut" || name == b"Ref") &&
+        checked[product.module_index].products[product.index].fields.len() == 2usize
+}
+
+pub parent fn cell_payload_place<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, place: Value,
+    result: DataType?, at: Span): Value throws LoweringError {
+    let present((cell, _)) = builder.types.product_place(place.value_type) else { return place }
+    if !cell_like(checked, cell) { return place }
+    if let present(found) = result {
+        let inner = builder.types.stored_type(found).or(found)
+        if let present(guard) = builder.types.product_or_place(inner), cell_like(checked, guard) { return place }
+    }
+    let fdt = try field_data_type(mut builder.types, checked[cell.module_index].products[cell.index].fields[1usize].field_type, at)
+    let present(payload) = builder.types.as_place(fdt) else { return place }
+    let base = if builder.types.is_read_place(place.value_type) {
+        let writable = builder.types.place(Pointee.Product(cell), PointerAccess.Mut)
+        builder.emit_value(Operation.Ext(ExtOp.make(3u8, writable, place.slot)), writable, at)
+        try builder.pop_value(at)
+    } else { place }
+    builder.emit_value(Operation.ProjectStorage(cell, 1usize, base.slot), payload, at)
+    try builder.pop_value(at)
 }
 
 pub parent fn lower_read_slice_element<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, base: Value,
