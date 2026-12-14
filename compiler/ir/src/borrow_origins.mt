@@ -1216,6 +1216,11 @@ fn apply_returns(mut state: State, read types: TypeStore, read function: BorrowF
     for c in 0usize..contents_only.len() { contents_call.push(rebased(contents_only[c], pairs)) }
     let paths = view_paths(instruction.result.ty, types)
     let result = value_id(instruction.result)
+    // A callee whose declared result can hold only static views, and spells no region, names no
+    // result source (borrow_lowering `result_sources`); its result borrows no argument, even where a
+    // nested view's region was left unwritten (`Parsed` holding `Diag { read Text from static }`).
+    let static_only = callee.result_sources.is_empty() && callee.generic_result_sources.is_empty() &&
+        only_static_views(instruction.result.ty, types)
     for p in 0usize..state.created[result].len() {
         let id = state.created[result][p]
         state.loans.ensure(id)
@@ -1228,7 +1233,7 @@ fn apply_returns(mut state: State, read types: TypeStore, read function: BorrowF
             if absent { continue }
         }
         // A view bounded by the static region (a diagnostic's `read Text from static`) borrows no argument.
-        if super.borrow_views.static_view(types, paths[p].ty) { continue }
+        if static_only || super.borrow_views.static_view(types, paths[p].ty) { continue }
         let old_targets = state.loans.items[id].targets.len()
         let old_parents = state.loans.items[id].parents.len()
         var returned_sources = List<usize>()

@@ -304,9 +304,12 @@ fn result_sources(mut function: BorrowFunction, read file: SourceFile, read sour
     // input to the result; the callee side drops such returns too (borrow_origins `returned`).
     // A declared result type with no region parameters (`Parsed` holding `Diag { read Text from static }`
     // in a list) can hold only static views, though their regions are left unwritten in its fields.
-    if origins.is_empty() && !function.result.is_unknown() &&
-        (static_views_only(types, function.result) || (only_static_views(function.result, types) && !spells_region(file, source))) &&
-        !mentions_parameter(types, function.result, 0u32) && !erased_only(types, function.result) { return }
+    // The second kind also covers an outcome whose only views are the erased payloads of a region-free
+    // error (`io.Error`): those are static by declaration too. Callers then drop the whole result's
+    // returned paths (borrow_origins `apply_returns`), so it must keep any spelled region out.
+    if origins.is_empty() && !function.result.is_unknown() && !mentions_parameter(types, function.result, 0u32) &&
+        ((static_views_only(types, function.result) && !erased_only(types, function.result)) ||
+            (only_static_views(function.result, types) && !spells_region(file, source))) { return }
     // A result with no view, no erased payload and no type parameter, in type or in lowered form,
     // carries nothing borrowed from its inputs, as in the seed's region pass.
     if origins.is_empty() && !function.result.is_unknown() && !lowered_view(types, function.result, 0u32) &&
@@ -335,28 +338,50 @@ fn holds_payload(read types: mettle_types.TypeStore, ty: TypeId): bool {
     types.contains_views(inner, true) || mentions_parameter(types, inner, 0u32)
 }
 
+// Each type is looked at once: a deep but finite type (an outcome of a list of records holding
+// optional spans) is answered in full, and a recursive one ends where it repeats.
 fn mentions_parameter(read types: mettle_types.TypeStore, ty: TypeId, depth: u32): bool {
-    if depth > 8u32 { return true }
+    var seen = List<TypeId>()
+    mentions_parameter_in(types, ty, depth, mut seen)
+}
+
+fn seen_type(mut seen: List<TypeId>, ty: TypeId): bool {
+    for index in 0usize..seen.len() {
+        if seen[index].index == ty.index { return true }
+    }
+    { let copied0 = ty; seen.push(copied0) }
+    false
+}
+
+fn mentions_parameter_in(read types: mettle_types.TypeStore, ty: TypeId, depth: u32, mut seen: List<TypeId>): bool {
+    if depth > 64u32 { return true }
     if types.is_parameter(ty) { return true }
-    if types.is_view(ty) { return mentions_parameter(types, types.view(ty).payload, depth + 1u32) }
-    if types.is_pointer(ty) { return mentions_parameter(types, types.pointer(ty).payload, depth + 1u32) }
-    if types.is_slice(ty) { return mentions_parameter(types, types.slice(ty).element, depth + 1u32) }
+    if seen_type(mut seen, ty) { return false }
+    if types.is_view(ty) { return mentions_parameter_in(types, types.view(ty).payload, depth + 1u32, mut seen) }
+    if types.is_pointer(ty) { return mentions_parameter_in(types, types.pointer(ty).payload, depth + 1u32, mut seen) }
+    if types.is_slice(ty) { return mentions_parameter_in(types, types.slice(ty).element, depth + 1u32, mut seen) }
     if !types.is_product(ty) { return false }
     let record = read types.product(ty)
-    for argument in record.generic_arguments.as_slice() { if mentions_parameter(types, argument, depth + 1u32) { return true } }
-    for component in record.components.as_slice() { if mentions_parameter(types, component, depth + 1u32) { return true } }
-    for field in record.fields.as_slice() { if mentions_parameter(types, field.ty, depth + 1u32) { return true } }
+    for argument in record.generic_arguments.as_slice() { if mentions_parameter_in(types, argument, depth + 1u32, mut seen) { return true } }
+    for component in record.components.as_slice() { if mentions_parameter_in(types, component, depth + 1u32, mut seen) { return true } }
+    for field in record.fields.as_slice() { if mentions_parameter_in(types, field.ty, depth + 1u32, mut seen) { return true } }
     false
 }
 
 // A view in lowered form here or inside an optional, outcome or tuple built around it.
 fn lowered_view(read types: mettle_types.TypeStore, ty: TypeId, depth: u32): bool {
-    if depth > 6u32 { return true }
+    var seen = List<TypeId>()
+    lowered_view_in(types, ty, depth, mut seen)
+}
+
+fn lowered_view_in(read types: mettle_types.TypeStore, ty: TypeId, depth: u32, mut seen: List<TypeId>): bool {
+    if depth > 64u32 { return true }
     if view_like(types, ty) { return true }
     if !types.is_product(ty) { return false }
+    if seen_type(mut seen, ty) { return false }
     let record = read types.product(ty)
-    for component in record.components.as_slice() { if lowered_view(types, component, depth + 1u32) { return true } }
-    for argument in record.generic_arguments.as_slice() { if lowered_view(types, argument, depth + 1u32) { return true } }
+    for component in record.components.as_slice() { if lowered_view_in(types, component, depth + 1u32, mut seen) { return true } }
+    for argument in record.generic_arguments.as_slice() { if lowered_view_in(types, argument, depth + 1u32, mut seen) { return true } }
     false
 }
 
@@ -2040,13 +2065,23 @@ fn static_views_only(read types: mettle_types.TypeStore, ty: TypeId): bool {
 // As in the seed, a declared product or enum with no region or type parameters holds only
 // static erased values (`Heap<any CoreError>` in `io.Error`); its views must still say `static`.
 fn view_reach(read types: mettle_types.TypeStore, ty: TypeId, depth: u32, declared: bool): u32 {
+    var seen = List<TypeId>()
+    var seen_declared = List<TypeId>()
+    view_reach_in(types, ty, depth, declared, mut seen, mut seen_declared)
+}
+
+// A type already reached under the same `declared` answers 0 here: its views were counted where first
+// reached, and the overall answer is the largest found anywhere.
+fn view_reach_in(read types: mettle_types.TypeStore, ty: TypeId, depth: u32, declared: bool,
+    mut seen: List<TypeId>, mut seen_declared: List<TypeId>): u32 {
     if ty.is_unknown() || !types.contains(ty) { return 0u32 }
     if types.is_view(ty) { return if static_view(types, ty) { 1u32 } else { 2u32 } }
     if types.is_erased(ty) {
         return if static_view(types, ty) || (declared && types.erased(ty).bound.is_unspecified()) { 1u32 } else { 2u32 }
     }
-    if depth > 8u32 { return 2u32 }
-    if types.is_slice(ty) { return view_reach(types, types.slice(ty).element, depth + 1u32, declared) }
+    if depth > 64u32 { return 2u32 }
+    if declared { if seen_type(mut seen_declared, ty) { return 0u32 } } else if seen_type(mut seen, ty) { return 0u32 }
+    if types.is_slice(ty) { return view_reach_in(types, types.slice(ty).element, depth + 1u32, declared, mut seen, mut seen_declared) }
     if !types.is_product(ty) { return 0u32 }
     var reach = 0u32
     let aggregate = read types.product(ty)
@@ -2054,15 +2089,15 @@ fn view_reach(read types: mettle_types.TypeStore, ty: TypeId, depth: u32, declar
     let inner_declared = declared || (nominal && aggregate.region_arguments.is_empty() && aggregate.region_origin.is_unknown() &&
         aggregate.generic_arguments.is_empty())
     for index in 0usize..aggregate.fields.len() {
-        let inner = view_reach(types, aggregate.fields[index].ty, depth + 1u32, inner_declared)
+        let inner = view_reach_in(types, aggregate.fields[index].ty, depth + 1u32, inner_declared, mut seen, mut seen_declared)
         if inner > reach { reach = inner }
     }
     for index in 0usize..aggregate.components.len() {
-        let inner = view_reach(types, aggregate.components[index], depth + 1u32, declared)
+        let inner = view_reach_in(types, aggregate.components[index], depth + 1u32, declared, mut seen, mut seen_declared)
         if inner > reach { reach = inner }
     }
     for index in 0usize..aggregate.generic_arguments.len() {
-        let inner = view_reach(types, aggregate.generic_arguments[index], depth + 1u32, declared)
+        let inner = view_reach_in(types, aggregate.generic_arguments[index], depth + 1u32, declared, mut seen, mut seen_declared)
         if inner > reach { reach = inner }
     }
     reach
