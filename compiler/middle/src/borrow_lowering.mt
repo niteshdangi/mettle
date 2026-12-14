@@ -135,13 +135,15 @@ fn build_signature(read source: SourceFile, read signature: frontend.Function, r
         var name = b"self".to_vec()
         var mode = ParameterMode.Value
         if index < receivers {
-            mode = if declared_with(source, declaration, b"take") { ParameterMode.Take } else if declared_with(source, declaration, b"mut") { ParameterMode.Mut } else if types.is_view(ty) { ParameterMode.Read } else { ParameterMode.Value }
+            // An implicit receiver is read unless declared otherwise; only a copy value is passed as is.
+            mode = if declared_with(source, declaration, b"take") { ParameterMode.Take } else if declared_with(source, declaration, b"mut") { ParameterMode.Mut } else if types.is_view(ty) || !types.is_copy(ty) { ParameterMode.Read } else { ParameterMode.Value }
         } else if index - receivers < names.len() {
             name = names[index - receivers].as_slice().to_vec()
             mode = modes[index - receivers]
         }
         // A reference parameter's local holds the payload itself.
-        if reference(mode) && types.is_view(ty) { ty = types.view(ty).payload } else if reference(mode) { mode = ParameterMode.Value }
+        // An implicit receiver keeps its reference mode even when its type is spelled without a view.
+        if reference(mode) && types.is_view(ty) { ty = types.view(ty).payload } else if reference(mode) && index >= receivers { mode = ParameterMode.Value }
         parameters.push(Parameter(take name, ty, mode))
     }
     var result = canonical(types, ret_type)
@@ -183,12 +185,69 @@ fn empty_function(read signature: Signature, read source: frontend.Function, spa
         List<TypeId>(), List<usize>(), source.exported)
 }
 
+// The names after `from` in a function's result and effect, between its parameters and body.
+fn declared_origins(read file: SourceFile, read source: frontend.Function): List<List<u8>> {
+    var names = List<List<u8>>()
+    let declaration = node(file, source.declaration)
+    var start: u32? = none
+    for index in 0usize..arity(declaration) {
+        let part = node(file, child(file.syntax, declaration, index))
+        if part.kind.is(NodeKind.Parameters) { start = present(part.span.end) }
+    }
+    let present(begin) = start else { return names }
+    let end = if source.body.index != source.declaration.index { node(file, source.body).span.begin } else { declaration.span.end }
+    if end <= begin || end as usize > file.bytes.len() { return names }
+    let spelled = read file.bytes.as_slice()[begin as usize..end as usize]
+    var words = List<List<u8>>()
+    var at = 0usize
+    while at < spelled.len() {
+        let byte = spelled[at]
+        let letter = (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') || byte == b'_' || (byte >= b'0' && byte <= b'9')
+        if !letter { at += 1usize; continue }
+        let first = at
+        while at < spelled.len() {
+            let next = spelled[at]
+            if !((next >= b'a' && next <= b'z') || (next >= b'A' && next <= b'Z') || next == b'_' || (next >= b'0' && next <= b'9')) { break }
+            at += 1usize
+        }
+        words.push(spelled[first..at].to_vec())
+    }
+    for index in 0usize..words.len() {
+        if words[index].as_slice() == b"from".as_slice() && index + 1usize < words.len() {
+            names.push(words[index + 1usize].as_slice().to_vec())
+        }
+    }
+    names
+}
+
 // Which parameters a returned view may come from.
-fn result_sources(mut function: BorrowFunction, read source: frontend.Function, read types: mettle_types.TypeStore): Unit {
+fn result_sources(mut function: BorrowFunction, read file: SourceFile, read source: frontend.Function, read types: mettle_types.TypeStore): Unit {
     if !types.contains_views(function.result, true) && !types.is_view(function.result) { return }
     if let present(declared) = source.result_source {
         function.result_sources.push(declared + 0usize)
         return
+    }
+    // A result spelled `from self`, `from static` or `from <parameter>` names its sources.
+    let origins = declared_origins(file, source)
+    if !origins.is_empty() {
+        var named = List<usize>()
+        var resolved = true
+        for index in 0usize..origins.len() {
+            if origins[index].as_slice() == b"static".as_slice() { continue }
+            var found = false
+            for slot in 0usize..function.parameters {
+                if function.locals[slot].name.as_slice() == origins[index].as_slice() {
+                    { let copied0 = slot; named.push(copied0) }
+                    found = true
+                    break
+                }
+            }
+            if !found { resolved = false }
+        }
+        if resolved {
+            function.result_sources = take named
+            return
+        }
     }
     for index in 0usize..function.parameters {
         let ty = function.locals[index].ty
@@ -2516,7 +2575,7 @@ fn lower_body(read source: SourceFile, read facts: BodyFacts, read context: Cont
     for p in 0usize..function.locals.len() {
         function.locals[p].ty = canonical(mut types, DataType.Store(function.locals[p].ty))
     }
-    result_sources(mut function, signature, types)
+    result_sources(mut function, source, signature, types)
     var scopes = List<usize>()
     scopes.push(0usize)
     var names = List<Named>()
@@ -2645,7 +2704,7 @@ pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read c
                 present(body) => { functions.push(take body) },
                 none => {
                     var declared = empty_function(context.signatures[index], signature, span)
-                    result_sources(mut declared, signature, types)
+                    result_sources(mut declared, source, signature, types)
                     functions.push(take declared)
                 }
             }
