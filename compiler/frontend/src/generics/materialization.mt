@@ -1140,6 +1140,8 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
                 let idx = if let present(index) = contract { index } else {
                     let next_idx = declarations[0usize].callables.len()
                     declarations[0usize].callables.push(mettle_types.CallableSignature(take cb_params, result, none, none, false))
+                    // A contract first seen here gets its native type, as collect_callable_types gives the others.
+                    let _ = registry.store.define_native_callable(next_idx, read declarations[0usize].callables[next_idx])
                     next_idx
                 }
                 params.push(registry.store.callable_data(idx))

@@ -2587,6 +2587,10 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
     }
     let uninferred = try infer_results(sources, mut declarations, product_states, constant_items, mounts, libraries, applications, library_packages, mut registry)
     fill_erased_shapes(sources, mut declarations)
+    // Filling adds the parent shapes an upcast passes through; each needs its native type too.
+    for shape in 0usize..declarations[0usize].erased_shapes.len() {
+        let _ = registry.store.register_native_erased(shape)
+    }
     try check_opaque_results(registry.store, sources, declarations, mounts, libraries)
     var pending = vec_deque.new<DefinitionWork>()
     for owner in 0usize..sources.len() {
