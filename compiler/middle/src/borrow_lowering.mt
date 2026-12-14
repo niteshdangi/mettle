@@ -9,6 +9,7 @@ import mettle_frontend as frontend
 import mettle_ir.borrow_ir.{ BorrowBlock, BorrowExit, BorrowFunction, BorrowInstruction, BorrowLocal, BorrowOp,
     BorrowProgram, BorrowStatic, BorrowTerminator, BorrowValue, Destructor, Place, Projection, ValueAccess,
     WithinFlow, projected_type }
+import mettle_ir.borrow_views.static_view
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, ProductId }
 import mettle_types.store.records.{ AggregateKind, ParameterMode, TypeId }
@@ -270,6 +271,10 @@ fn result_sources(mut function: BorrowFunction, read file: SourceFile, read sour
     // A source spelled with a region name, such as `from r`, also names a region carried inside an input.
     let carried_only = !view_like(types, function.result) || !origins.is_empty()
     let erased = origins.is_empty() && erased_only(types, function.result)
+    // A result whose only views are static (a diagnostic's `read Text from static` message) links no
+    // input to the result; the callee side drops such returns too (borrow_origins `returned`).
+    if origins.is_empty() && !function.result.is_unknown() && static_views_only(types, function.result) &&
+        !mentions_parameter(types, function.result, 0u32) && !erased_only(types, function.result) { return }
     // A result with no view, no erased payload and no type parameter, in type or in lowered form,
     // carries nothing borrowed from its inputs, as in the seed's region pass.
     if origins.is_empty() && !function.result.is_unknown() && !lowered_view(types, function.result, 0u32) &&
@@ -507,6 +512,12 @@ fn lower_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
                 _ => {}
             }
         }
+        // A static item the facts leave unbound and untyped (a static cell passed by reference,
+        // such as `stream_state(STDIN_STATE, ...)`) is static storage: a view of it is a static loan.
+        if binding_of(facts, id).is_none() && static_item_name(name.as_slice()) {
+            let ty = fact_type(mut types, facts, id).or(TypeId.unknown())
+            return Place.of_local(state.unchecked_local(context.literal_static + 1usize, ty, item.span))
+        }
     }
     if item.kind.is(NodeKind.Group) && arity(item) == 1usize {
         return try lower_place(mut state, source, facts, context, mut types, child(source.syntax, item, 0usize))
@@ -519,7 +530,7 @@ fn lower_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
         if let present(base) = state.place_type(types, place), (types.is_pointer(base) && !types.is_view(base)) || raw_byte_product(types, base) {
             let _ = state.emit(BorrowOp.Load, base, ValueAccess.Owned, List<BorrowValue>(), present(take place), item.span)
             let pointee = if types.is_pointer(base) { types.pointer(base).payload } else { base }
-            return Place.of_local(state.unchecked_local(context.literal_static, pointee, item.span))
+            return Place.of_local(state.unchecked_local(context.literal_static + 1usize, pointee, item.span))
         }
         // A pattern binding of a view's referent already holds the value: `*found` names it as is.
         let derefs = if let present(base) = state.place_type(types, place) { types.is_view(base) || types.is_pointer(base) } else { true }
@@ -636,13 +647,13 @@ fn index_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
     if let present(Binding.ConstantArrayIndex(_)) = binding_of(facts, id), !exclusive, let present(found) = fact_type(mut types, facts, id) {
         let _ = try expression(mut state, source, facts, context, mut types, child(source.syntax, item, 1usize))
         let element = if types.is_view(found) { types.view(found).payload } else { found }
-        return Place.of_local(state.unchecked_local(context.literal_static, element, item.span))
+        return Place.of_local(state.unchecked_local(context.literal_static + 1usize, element, item.span))
     }
     if base_node.kind.is(NodeKind.Name) && !exclusive && state.lookup(text(source, base_node.span)).is_none() &&
         fact_type(mut types, facts, child(source.syntax, item, 0usize)).is_none(), let present(found) = fact_type(mut types, facts, id) {
         let _ = try expression(mut state, source, facts, context, mut types, child(source.syntax, item, 1usize))
         let element = if types.is_view(found) { types.view(found).payload } else { found }
-        return Place.of_local(state.unchecked_local(context.literal_static, element, item.span))
+        return Place.of_local(state.unchecked_local(context.literal_static + 1usize, element, item.span))
     }
     var place = try lower_place(mut state, source, facts, context, mut types, child(source.syntax, item, 0usize))
     let base = try through_views(state, types, mut place, item.span)
@@ -912,7 +923,10 @@ fn pattern_test(mut state: Lowering, read source: SourceFile, mut types: mettle_
 // Binds one name to a matched place: by value, or as a view of it.
 fn bind_name(mut state: Lowering, mut types: mettle_types.TypeStore, take name: List<u8>, take place: Place, mode: ParameterMode, span: Span): Unit throws Unsupported {
     let present(ty) = state.place_type(types, place) else { throw Unsupported(span, 690u32) }
-    let copies = types.is_copy(ty)
+    // A shared view is copied out as is (`present(name)` on a `(read OsStr from self)?`), so the
+    // name holds the view's own loans, not a loan of the place that stores it.
+    let shared_view = types.is_view(ty) && (if let ParameterMode.Read = types.view(ty).mode { true } else { false })
+    let copies = types.is_copy(ty) || shared_view
     let taking = if let ParameterMode.Take = mode { true } else { false }
     var held = ty
     var op = BorrowOp.Load
@@ -1210,13 +1224,28 @@ fn iterate(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, 
     var held: usize? = none
     var element = Place.of_local(0usize)
     var index_type = TypeId.unknown()
+    var owned_elements = false
     if sequence.kind.is(NodeKind.Range) {
         for bound in 0usize..arity(sequence) {
             let value = try expression(mut state, source, facts, context, mut types, child(source.syntax, sequence, bound))
             index_type = value.ty
         }
     } else {
-        var place = try lower_place(mut state, source, facts, context, mut types, borrowed_operand(source, sequence_id))
+        // `for x in take items` consumes the sequence: each element is moved out, owned, not a
+        // view of the sequence's storage.
+        var consumed: usize? = none
+        var place = Place.of_local(0usize)
+        if consuming_sequence(source, sequence_id) {
+            let taken = try expression(mut state, source, facts, context, mut types, sequence_id)
+            var taken_type = taken.ty
+            if taken_type.is_unknown(), let present(st) = fact_type(mut types, facts, sequence_id) { taken_type = st }
+            let slot = state.declare(b"<sequence>".to_vec(), taken_type, true, item.span)
+            state.store(Place.of_local(slot), taken, item.span)
+            consumed = present(slot)
+            place = Place.of_local(slot)
+        } else {
+            place = try lower_place(mut state, source, facts, context, mut types, borrowed_operand(source, sequence_id))
+        }
         let ty = try through_views(state, types, mut place, item.span)
         var element_type = element_of(types, ty)
         // A map's loop variable is its bucket (`entry.key`, `entry.value`), not its first type argument:
@@ -1257,14 +1286,21 @@ fn iterate(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, 
             element_type = types.slice_element_type(tracked)
         }
         if element_type.is_unknown() { throw Unsupported(item.span, 1015u32) }
-        let view = types.view_type(ty, ParameterMode.Read)
-        let handle = state.emit(BorrowOp.ViewRead, view, ValueAccess.Owned, List<BorrowValue>(), present(place.duplicate()), item.span)
-        let slot = state.declare(b"<sequence>".to_vec(), view, false, item.span)
-        state.store(Place.of_local(slot), handle, item.span)
-        held = present(slot)
-        element = Place.of_local(slot)
-        element.project(Projection.dereference())
-        element.project(Projection.opaque(element_type))
+        if let present(slot) = consumed {
+            held = present(slot)
+            owned_elements = true
+            element = Place.of_local(slot)
+            element.project(Projection.opaque(element_type))
+        } else {
+            let view = types.view_type(ty, ParameterMode.Read)
+            let handle = state.emit(BorrowOp.ViewRead, view, ValueAccess.Owned, List<BorrowValue>(), present(place.duplicate()), item.span)
+            let slot = state.declare(b"<sequence>".to_vec(), view, false, item.span)
+            state.store(Place.of_local(slot), handle, item.span)
+            held = present(slot)
+            element = Place.of_local(slot)
+            element.project(Projection.dereference())
+            element.project(Projection.opaque(element_type))
+        }
     }
     let header = state.block()
     let body = state.block()
@@ -1280,7 +1316,13 @@ fn iterate(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, 
     state.terminate(BorrowExit.Branch, present(more), body, done, item.span)
     state.enter(body)
     let _ = state.open_scope()
-    if held.is_present() {
+    if owned_elements {
+        let element_type = state.place_type(types, element).or(TypeId.unknown())
+        let value = state.emit(BorrowOp.Load, element_type, ValueAccess.Owned, List<BorrowValue>(), present(element.duplicate()), item.span)
+        let owned = state.declare(b"<element>".to_vec(), element_type, true, item.span)
+        state.store(Place.of_local(owned), value, item.span)
+        try pattern_bind(mut state, source, mut types, pattern, Place.of_local(owned), ParameterMode.Take)
+    } else if held.is_present() {
         try pattern_bind(mut state, source, mut types, pattern, element, ParameterMode.Read)
     } else {
         let binding = text(source, node(source, pattern).span)
@@ -1338,7 +1380,12 @@ fn aggregate(mut state: Lowering, read source: SourceFile, read facts: BodyFacts
     }
     // A tuple spelled only to be matched on, such as `match (self, other)`, has no fact of its
     // own: its type is the tuple of its parts.
-    let ty = if let present(found) = fact_type(mut types, facts, id) { found } else {
+    let ty = if let present(found) = fact_type(mut types, facts, id) { found } else if item.kind.is(NodeKind.Array) && !operands.is_empty() && !operands[0usize].ty.is_unknown() {
+        // An array literal of untyped parts (`[(1usize, a), (2usize, b)]` in a `for`) is an array of its first part's type.
+        var element = List<TypeId>()
+        { let copied0 = operands[0usize].ty; element.push(copied0) }
+        types.structural(AggregateKind.Array, take element, operands.len() as u32)
+    } else {
         if !item.kind.is(NodeKind.Tuple) { throw Unsupported(item.span, 1088u32) }
         var parts = List<TypeId>()
         for index in 0usize..operands.len() {
@@ -1426,6 +1473,9 @@ fn builtin_call(mut state: Lowering, read source: SourceFile, read facts: BodyFa
         }
         if !operands.is_empty() {
             var sources = List<BorrowValue>()
+            if static_views_only(types, result) && !mentions_parameter(types, result, 0u32) && !erased_only(types, result) {
+                return state.emit(BorrowOp.Constant, result, ValueAccess.Owned, List<BorrowValue>(), none, item.span)
+            }
             let erased = erased_only(types, result)
             for oi in 0usize..operands.len() {
                 let op_val = operands[oi]
@@ -1465,7 +1515,8 @@ fn dispatch_contract(mut state: Lowering, read types: mettle_types.TypeStore, re
         contract.locals.push(BorrowLocal(parameter.name.as_slice().to_vec(), parameter.ty, if let ParameterMode.Mut = parameter.mode { true } else { false }, span, parameter.mode, 0usize, index as u32, false, 0usize))
         if (types.is_view(result) || types.contains_views(result, true)) &&
             (reference(parameter.mode) || types.is_view(parameter.ty) || types.contains_views(parameter.ty, true)) &&
-            (!erased_only(types, result) || holds_payload(types, parameter.ty)) {
+            (!erased_only(types, result) || holds_payload(types, parameter.ty)) &&
+            !(static_views_only(types, result) && !mentions_parameter(types, result, 0u32) && !erased_only(types, result)) {
             contract.result_sources.push(index + 0usize)
         }
     }
@@ -1868,13 +1919,80 @@ fn drain(mut from: List<BorrowFunction>, mut into: List<BorrowFunction>): Unit {
 }
 
 // The operand under `read`, `mut` and parentheses.
+// Whether every view `ty` holds is spelled with the static region (a diagnostic's
+// `read Text from static` message, also on an outcome's error side): such a value carries no
+// loan of any input.
+fn static_views_only(read types: mettle_types.TypeStore, ty: TypeId): bool {
+    !lowered_view(types, ty, 0u32) && view_reach(types, ty, 0u32, false) == 1u32
+}
+
+// 0: holds no view; 1: holds only static views; 2: holds a view of some other region.
+// As in the seed, a declared product or enum with no region or type parameters holds only
+// static erased values (`Heap<any CoreError>` in `io.Error`); its views must still say `static`.
+fn view_reach(read types: mettle_types.TypeStore, ty: TypeId, depth: u32, declared: bool): u32 {
+    if ty.is_unknown() || !types.contains(ty) { return 0u32 }
+    if types.is_view(ty) { return if static_view(types, ty) { 1u32 } else { 2u32 } }
+    if types.is_erased(ty) {
+        return if static_view(types, ty) || (declared && types.erased(ty).bound.is_unspecified()) { 1u32 } else { 2u32 }
+    }
+    if depth > 8u32 { return 2u32 }
+    if types.is_slice(ty) { return view_reach(types, types.slice(ty).element, depth + 1u32, declared) }
+    if !types.is_product(ty) { return 0u32 }
+    var reach = 0u32
+    let aggregate = read types.product(ty)
+    let nominal = (if let AggregateKind.Product = aggregate.kind { true } else if let AggregateKind.Enumeration = aggregate.kind { true } else { false })
+    let inner_declared = declared || (nominal && aggregate.region_arguments.is_empty() && aggregate.region_origin.is_unknown() &&
+        aggregate.generic_arguments.is_empty())
+    for index in 0usize..aggregate.fields.len() {
+        let inner = view_reach(types, aggregate.fields[index].ty, depth + 1u32, inner_declared)
+        if inner > reach { reach = inner }
+    }
+    for index in 0usize..aggregate.components.len() {
+        let inner = view_reach(types, aggregate.components[index], depth + 1u32, declared)
+        if inner > reach { reach = inner }
+    }
+    for index in 0usize..aggregate.generic_arguments.len() {
+        let inner = view_reach(types, aggregate.generic_arguments[index], depth + 1u32, declared)
+        if inner > reach { reach = inner }
+    }
+    reach
+}
+
+// Whether a loop's sequence is spelled `take items` (through groups).
+fn consuming_sequence(read source: SourceFile, start: NodeId): bool {
+    var id = start
+    loop {
+        let item = node(source, id)
+        if arity(item) != 1usize { return false }
+        if item.kind.is(NodeKind.Group) { id = child(source.syntax, item, 0usize); continue }
+        return item.kind.is(NodeKind.Unary) && operator_text(source, item).as_slice() == b"take"
+    }
+}
+
+// Whether `name` is spelled as a static item (upper case, digits and underscores).
+fn static_item_name(read name: [u8]): bool {
+    if name.len() < 2usize || name[0usize] < b'A' || name[0usize] > b'Z' { return false }
+    for index in 0usize..name.len() {
+        let b = name[index]
+        if !((b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_') { return false }
+    }
+    true
+}
+
 fn borrowed_operand(read source: SourceFile, start: NodeId): NodeId {
     var id = start
     loop {
         let item = node(source, id)
         if arity(item) != 1usize { return id }
-        if item.kind.is(NodeKind.Group) {
+        if item.kind.is(NodeKind.Group) || item.kind.is(NodeKind.Unsafe) {
             id = child(source.syntax, item, 0usize)
+            continue
+        }
+        // `unsafe { read *p }` borrows what its one expression names.
+        if item.kind.is(NodeKind.Block) {
+            let only = child(source.syntax, item, 0usize)
+            if node(source, only).semicolon { return id }
+            id = only
             continue
         }
         if !item.kind.is(NodeKind.Unary) { return id }
@@ -2178,7 +2296,14 @@ fn call(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, rea
         { let copied0 = reserved; activated.push(copied0) }
         let _ = state.emit(BorrowOp.Activate, TypeId.unknown(), ValueAccess.Owned, take activated, none, item.span)
     }
-    let result = context.signatures[index].result
+    var result = context.signatures[index].result
+    // A generic result instantiated to a type holding no view (`to_vec` on `[u8]` gives `List<u8>`)
+    // carries nothing borrowed; its uninstantiated `List<T>` would link it to the receiver's storage.
+    if let present(found) = fact_type(mut types, facts, id), mentions_parameter(types, result, 0u32),
+        !found.is_unknown(), !mentions_parameter(types, found, 0u32), !lowered_view(types, found, 0u32),
+        !types.contains_views(found, true) {
+        result = found
+    }
     let value = state.emit(BorrowOp.Call, result, ValueAccess.Owned, take operands, none, item.span)
     if state.live {
         let at = state.last()
@@ -2384,9 +2509,14 @@ fn unary(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, re
         let place = try lower_place(mut state, source, facts, context, mut types, operand)
         state.exclusive = false
         // An argument such as `mut state` may carry no fact of its own: use the place's type.
-        let raw_ty = if let present(found) = fact_type(mut types, facts, id) { found }
+        var raw_ty = if let present(found) = fact_type(mut types, facts, id) { found }
             else if let present(found) = state.place_type(types, place) { found }
             else { throw Unsupported(item.span, 2048u32) }
+        // A generic body's facts may type `read *p` as Unit; the place knows its real type.
+        let unit_index = type_id(DataType.from_scalar(mettle_types.Scalar.Unit)).index
+        let spelled_payload = if types.is_view(raw_ty) { types.view(raw_ty).payload } else { raw_ty }
+        if spelled_payload.index == unit_index, let present(found) = state.place_type(types, place),
+            !found.is_unknown(), found.index != unit_index { raw_ty = found }
         let ty = if types.is_view(raw_ty) { raw_ty } else { types.view_type(raw_ty, if is_mut { ParameterMode.Mut } else { ParameterMode.Read }) }
         let op = if is_mut { BorrowOp.ViewMut } else { BorrowOp.ViewRead }
         return state.emit(op, ty, ValueAccess.Owned, List<BorrowValue>(), present(take place), item.span)
@@ -2661,6 +2791,10 @@ fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
             if let present(ty) = fact_type(mut types, facts, id) {
                 return state.emit(BorrowOp.Constant, ty, ValueAccess.Owned, List<BorrowValue>(), none, item.span)
             }
+            // An untyped static item holds no loan of this body.
+            if binding_of(facts, id).is_none() && static_item_name(name.as_slice()) {
+                return state.emit(BorrowOp.Constant, TypeId.unknown(), ValueAccess.Owned, List<BorrowValue>(), none, item.span)
+            }
             throw Unsupported(item.span, 2322u32)
         },
         NodeKind.Field => {
@@ -2892,6 +3026,10 @@ pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read c
     }
     // Byte text literals: immutable static storage with no views of its own.
     borrow_statics.push(BorrowStatic(b"<literal>".to_vec(), type_id(DataType.from_scalar(mettle_types.Scalar.U8)), false,
+        Span(0u32, 0u32, 0u32), none))
+    // Memory behind raw pointers: a static root of its own, so a callee's loan of pointee memory
+    // is never taken for a loan of a byte literal the caller spells.
+    borrow_statics.push(BorrowStatic(b"<pointee>".to_vec(), type_id(DataType.from_scalar(mettle_types.Scalar.U8)), true,
         Span(0u32, 0u32, 0u32), none))
     out_offsets = take context.offsets
     BorrowProgram(take functions, take borrow_statics, take destructors, none)

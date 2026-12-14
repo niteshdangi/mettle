@@ -2276,7 +2276,15 @@ pub fn check_initialization_with_queries(read sources: List<SourceModule>, mut c
         if first_error.is_present() && !keep_going { break }
     }
     if !checked.is_empty() { checked[0usize].types = take store }
-    if let present(error) = first_error { throw error }
+    if let present(error) = first_error {
+        // Keep going into the borrow pass too, so its rejections show in the same run.
+        if keep_going {
+            if let failure(borrow) = take capture report_borrows_with_queries(sources, mut checked, reused_fns, spec_keys_by_fn, prev_summaries, false) {
+                report_lowering_error(sources, borrow)
+            }
+        }
+        throw error
+    }
     try report_borrows_with_queries(sources, mut checked, reused_fns, spec_keys_by_fn, prev_summaries, record_summaries)
 }
 
@@ -2337,6 +2345,13 @@ fn report_borrows_with_queries(read sources: List<SourceModule>, mut checked: Li
     }
     if !errors.is_empty() {
         checked[0usize].types = take store
+        // With METTLE_LOWERING_NOTES set, list every rejection, not only the first, so one run
+        // shows all of them; the first is still the error thrown.
+        if std.env.var_os(std.ffi.os_str_from_text("METTLE_LOWERING_NOTES")).is_present() {
+            for index in 1usize..errors.len() {
+                report_lowering_error(sources, LoweringError.Borrow(errors[index].span, errors[index].violation))
+            }
+        }
         throw LoweringError.Borrow(errors[0usize].span, errors[0usize].violation)
     }
     if !gaps.is_empty() {

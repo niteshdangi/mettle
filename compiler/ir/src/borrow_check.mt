@@ -545,6 +545,28 @@ fn reserve_or_activate(read facts: OriginFacts, read instruction: BorrowInstruct
 }
 
 // With METTLE_LOWERING_NOTES set, names the function and the storage a returned view reaches.
+// With METTLE_LOWERING_NOTES set, names the function, the accessed place and the live loan's referents of a conflict.
+fn note_conflict(read function: BorrowFunction, read instruction: BorrowInstruction, read targets: List<Target>, accessed_here: bool): Unit {
+    if std.env.var_os(std.ffi.os_str_from_text("METTLE_LOWERING_NOTES")).is_none() { return }
+    let name = String.from_utf8_lossy(function.name.as_slice())
+    let a = name.as_text()
+    let w = accessed_here
+    let accessed = if let present(place) = instruction.place.as_view(), place.root >= 0i64, (place.root as usize) < function.locals.len() {
+        String.from_utf8_lossy(function.locals[place.root as usize].name.as_slice())
+    } else { String.from_utf8_lossy(b"<none>".as_slice()) }
+    let b = accessed.as_text()
+    std.io.eprint(f"mettle: note: conflict ({w}) in {a} at {instruction.span.begin} on {b}\n")
+    for index in 0usize..targets.len() {
+        let root = targets[index].place.root
+        let held = if root >= 0i64 && (root as usize) < function.locals.len() {
+            String.from_utf8_lossy(function.locals[root as usize].name.as_slice())
+        } else { String.from_utf8_lossy(b"<external>".as_slice()) }
+        let c = held.as_text()
+        let depth = targets[index].place.fields.len()
+        std.io.eprint(f"mettle: note:   live loan of {c} (root {root}, {depth} projections)\n")
+    }
+}
+
 fn note_escape(read function: BorrowFunction, read types: TypeStore, root: i64): Unit {
     if std.env.var_os(std.ffi.os_str_from_text("METTLE_LOWERING_NOTES")).is_none() { return }
     let name = String.from_utf8_lossy(function.name.as_slice())
@@ -715,7 +737,10 @@ fn check_instruction(read function: BorrowFunction, read types: TypeStore, read 
                     loans_overlap(loan, source) { conflict = true }
             }
         }
-        if conflict && !prior_conflict { exclusive_conflict = loan.exclusive }
+        if conflict && !prior_conflict {
+            exclusive_conflict = loan.exclusive
+            note_conflict(function, instruction, loan.targets, (reads || writes) && !introduced)
+        }
     }
     // A loan a destructor effect creates here outlives the storage that dies at
     // this same point.
