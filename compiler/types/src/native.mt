@@ -1095,7 +1095,7 @@ extend TypeStore {
         if let DataType.Store(ty) = value, let present(found) = self.native.mut_bytes_of.get(ty.index) { present(*found) } else { none }
     }
 
-    mut fn slice_element_type(element: SliceElement): TypeId {
+    pub mut fn slice_element_type(element: SliceElement): TypeId {
         match element {
             SliceElement.Byte => TypeId.u8(),
             SliceElement.Scalar(sc) => scalar_id(sc),

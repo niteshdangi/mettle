@@ -587,6 +587,14 @@ fn index_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
     let item = node(source, id)
     let exclusive = state.exclusive
     state.exclusive = false
+    // An element of an imported static array, whose name the facts leave untyped, lives in static storage.
+    let base_node = node(source, child(source.syntax, item, 0usize))
+    if base_node.kind.is(NodeKind.Name) && !exclusive && state.lookup(text(source, base_node.span)).is_none() &&
+        facts.expression(child(source.syntax, item, 0usize)).is_none(), let present(found) = fact_type(mut types, facts, id) {
+        let _ = try expression(mut state, source, facts, context, mut types, child(source.syntax, item, 1usize))
+        let element = if types.is_view(found) { types.view(found).payload } else { found }
+        return Place.of_local(state.unchecked_local(context.literal_static, element, item.span))
+    }
     var place = try lower_place(mut state, source, facts, context, mut types, child(source.syntax, item, 0usize))
     let base = try through_views(state, types, mut place, item.span)
     let index_id = child(source.syntax, item, 1usize)
@@ -1178,6 +1186,15 @@ fn iterate(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, 
             if element_type.is_unknown(), let present(pt) = fact_type(mut types, facts, pattern) {
                 element_type = pt
             }
+            // The sequence's own fact names its element even where the lowered place has no type.
+            if element_type.is_unknown(), let present(st) = fact_type(mut types, facts, sequence_id) {
+                let seen = if types.is_view(st) { types.view(st).payload } else { st }
+                element_type = element_of(types, seen)
+            }
+        }
+        // A tracked slice lowered to a `{ data, len }` pair keeps its element in the store's slice table.
+        if element_type.is_unknown(), let present((tracked, _)) = types.tracked_slice_of(DataType.Store(ty)) {
+            element_type = types.slice_element_type(tracked)
         }
         if element_type.is_unknown() { throw Unsupported(item.span, 1015u32) }
         let view = types.view_type(ty, ParameterMode.Read)
@@ -1626,6 +1643,17 @@ fn closure(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, 
             for part in 0usize..arity(parameter) {
                 if typed.is_none() { typed = fact_type(mut types, facts, child(source.syntax, parameter, part)) }
             }
+            // Otherwise the closure's own callable type lists it.
+            if typed.is_none(), let present(callable) = fact_type(mut types, facts, id), types.is_callable_entry(callable),
+                index < types.callable(callable).parameters.len() {
+                let declared = types.callable(callable).parameters[index].ty
+                if !declared.is_unknown() { typed = present(canonical(types, DataType.Store(declared))) }
+            }
+            if typed.is_none() && std.env.var_os(std.ffi.os_str_from_text("METTLE_LOWERING_NOTES")).is_present() {
+                let has_fact = facts.expression(parameter_id).is_present()
+                let closure_typed = fact_type(mut types, facts, id).is_present()
+                std.io.eprint(f"mettle: note: closure parameter untyped: fact {has_fact} closure typed {closure_typed}\n")
+            }
             let present(found) = typed else { throw Unsupported(parameter.span, 1420u32) }
             var ty = found
             let spelled = operator_text(source, parameter)
@@ -1768,6 +1796,11 @@ fn borrowed_operand(read source: SourceFile, start: NodeId): NodeId {
 fn argument(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, read context: Context,
     mut types: mettle_types.TypeStore, id: NodeId, expected: TypeId, mode: ParameterMode, reserved: bool): BorrowValue throws Unsupported {
     let span = node(source, id).span
+    // A call that returns a view in its lowered form (`<slice_u8>`, `<text>`) passes that view on as is:
+    // borrowing the temporary holding it would tie the callee's result to this frame.
+    if reference(mode) && node(source, id).kind.is(NodeKind.Call), let present(found) = fact_type(mut types, facts, id), fat_pair(types, found) {
+        return try expression(mut state, source, facts, context, mut types, id)
+    }
     if reference(mode) {
         state.exclusive = if let ParameterMode.Mut = mode { true } else { false }
         var place = try lower_place(mut state, source, facts, context, mut types, borrowed_operand(source, id))
