@@ -733,9 +733,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                             success((contract, _)) => erased_method_in(context, shape, contract, m_sp),
                             failure(_) => erased_method(context, shape, m_sp)
                         }
-                        if argc >= 1usize, let present(found) = resolved_erased {
-                            let owner = found.0
-                            let slot = found.1
+                        if argc >= 1usize, let present((owner, slot, _)) = resolved_erased {
                             let method = read context.declarations[0usize].erased_shapes[owner].methods[slot]
                             if method.unavailable.is_empty() && argc - 1usize == method.parameters.len() {
                                 let recv_id = child(parsed, arguments, 0u32)

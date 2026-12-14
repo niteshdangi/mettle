@@ -1711,7 +1711,14 @@ pub parent fn lower_if_guard<region r>(mut builder: Builder<region r>, read sour
             builder.close(Terminator.BranchOptionalCell(prod, value.slot, take taken, take missed))
             builder.enter(matched, 1usize)
             let data = try builder.pop_value(at)
-            if let present(index) = binding_index { try builder.bind(expressions, index, data, at) }
+            // Bind the payload's sub-pattern too, as lower_if_optional does; otherwise names in
+            // `let present((a, b, _)) = owned` are never bound.
+            if let present(sub) = sub_opt {
+                try lower_tuple_pattern(mut builder, source, parsed, expressions, checked, sub, data, present(alternative), mark, present(id))
+            } else if let present(index) = binding_index { try builder.bind(expressions, index, data, at) }
+            else if pat_node.children.end - pat_node.children.begin >= 2u32 {
+                try lower_nested_pattern(mut builder, source, parsed, expressions, checked, child(parsed, pat_node, 1usize), data, present(alternative), mark, present(id))
+            }
         } else if let present(access) = builder.types.byte_slice_pointer_of(value.value_type) {
             let ptr_ty = mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
             let ptr_dt = builder.types.thin_pointer(ptr_ty)
