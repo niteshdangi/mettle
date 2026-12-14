@@ -1227,6 +1227,8 @@ fn apply_returns(mut state: State, read types: TypeStore, read function: BorrowF
             }
             if absent { continue }
         }
+        // A view bounded by the static region (a diagnostic's `read Text from static`) borrows no argument.
+        if super.borrow_views.static_view(types, paths[p].ty) { continue }
         let old_targets = state.loans.items[id].targets.len()
         let old_parents = state.loans.items[id].parents.len()
         var returned_sources = List<usize>()

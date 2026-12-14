@@ -643,6 +643,11 @@ fn element_of(read types: mettle_types.TypeStore, ty: TypeId): TypeId {
 // Follows views from a matched place to the value it denotes.
 fn through_views(read state: Lowering, read types: mettle_types.TypeStore, mut place: Place, span: Span): TypeId throws Unsupported {
     var present_type = state.place_type(types, place)
+    // An optional cell's view stands for the optional itself: `present` binds the view as is.
+    if place.fields.is_empty() && place.root >= 0i64, (place.root as usize) < state.function.locals.len(),
+        state.function.locals[place.root as usize].name.as_slice() == b"<cell>", let present(ty) = present_type {
+        return ty
+    }
     loop {
         let present(ty) = present_type else { throw Unsupported(span, 445u32) }
         if !types.is_view(ty) { return ty }
@@ -767,7 +772,8 @@ fn variant_branch(mut state: Lowering, read place: Place, variant: usize, yes: u
 
 // Whether `name` is `present` or `none` matched against a nullable thin pointer (an optional pointer stored as the pointer).
 fn nullable_pointer_variant(read types: mettle_types.TypeStore, ty: TypeId, read name: List<u8>): bool {
-    if !types.is_pointer(ty) { return false }
+    // A view is never optional itself, so `present`/`none` against one is an optional cell's view.
+    if !types.is_pointer(ty) && !types.is_view(ty) { return false }
     name.as_slice() == b"present".as_slice() || name.as_slice() == b"none".as_slice()
 }
 
@@ -940,7 +946,11 @@ fn bind_name(mut state: Lowering, mut types: mettle_types.TypeStore, take name: 
     // A shared view is copied out as is (`present(name)` on a `(read OsStr from self)?`), so the
     // name holds the view's own loans, not a loan of the place that stores it.
     let shared_view = types.is_view(ty) && (if let ParameterMode.Read = types.view(ty).mode { true } else { false })
-    let copies = types.is_copy(ty) || shared_view
+    // An unsized payload stored in place (an optional view `(read OsStr from self)?` keeps the
+    // OsStr view as its payload) is that view itself, copied out like any shared view.
+    let stored_view = !types.is_sized(ty, List<TypeId>().as_slice()) && !place.fields.is_empty() &&
+        !place.fields[place.fields.len() - 1usize].is_dereference()
+    let copies = types.is_copy(ty) || shared_view || stored_view
     let taking = if let ParameterMode.Take = mode { true } else { false }
     var held = ty
     var op = BorrowOp.Load
@@ -1059,7 +1069,27 @@ fn matching(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
     let taking = if let ParameterMode.Take = mode { true } else { false }
     let subject_id = child(source.syntax, item, 0usize)
     var subject = Place.of_local(0usize)
-    if taking {
+    // A match on an optional cell (`match unsafe { read *cell.get() }`) reads the cell's payload
+    // through a view of the cell: `present(state)` binds that view, which borrows the cell itself.
+    if !taking, let present(Binding.ReadOptionalCell(storage, payload)) = binding_of(facts, subject_id) {
+        let payload_ty = type_id(types.product_data(payload))
+        let view_ty = types.view_type(payload_ty, ParameterMode.Read)
+        var cell = Place.of_local(0usize)
+        match storage {
+            frontend.CellSource.Parameter(index) => {
+                if index >= state.function.parameters { throw Unsupported(item.span, 568u32) }
+                cell = Place.of_local(index)
+                if let present(found) = state.place_type(types, cell), types.is_view(found) { cell.project(Projection.dereference()) }
+            },
+            frontend.CellSource.Static(_) => {
+                cell = Place.of_local(state.unchecked_local(context.literal_static + 1usize, payload_ty, item.span))
+            }
+        }
+        let value = state.emit(BorrowOp.ViewRead, view_ty, ValueAccess.Owned, List<BorrowValue>(), present(take cell), item.span)
+        let held = state.declare(b"<cell>".to_vec(), view_ty, true, item.span)
+        state.store(Place.of_local(held), value, item.span)
+        subject = Place.of_local(held)
+    } else if taking {
         let value = try expression(mut state, source, facts, context, mut types, subject_id)
         let held = state.declare(b"<subject>".to_vec(), value.ty, true, item.span)
         state.store(Place.of_local(held), value, item.span)
@@ -1160,7 +1190,10 @@ fn attempt(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, 
     state.enter(failed)
     var thrown = Place.of_local(held)
     thrown.project(Projection.field(2u32))
-    let present(error_type) = state.place_type(types, thrown) else { throw Unsupported(item.span, 911u32) }
+    let present(error_type) = state.place_type(types, thrown) else {
+        note_type(b"try on outcome".as_slice(), types, outcome.ty)
+        throw Unsupported(item.span, 911u32)
+    }
     let error = state.emit(BorrowOp.Move, error_type, ValueAccess.Owned, List<BorrowValue>(), present(take thrown), item.span)
     leave(mut state, types, error, true, item.span)
     state.enter(passed)
@@ -1446,9 +1479,11 @@ fn builtin_call(mut state: Lowering, read source: SourceFile, read facts: BodyFa
         let base = child(source.syntax, callee, 0usize)
         // A qualified path such as `Type.function` has no receiver.
         if !qualified_path(state, source, base) {
-            let exclusive = !facts.mutable_argument(id).is_none() || !facts.mutable_argument(base).is_none()
+            // An entry on the call itself says how an outer consumer uses this call's
+            // result (a temporary receiver), not how this call takes its own receiver.
+            let by_call = if let present(frontend.MutArgument.Temporary(_)) = facts.mutable_argument(id) { false } else { !facts.mutable_argument(id).is_none() }
+            let exclusive = by_call || !facts.mutable_argument(base).is_none()
             if exclusive && std.env.var_os(std.ffi.os_str_from_text("METTLE_LOWERING_NOTES")).is_present() {
-                let by_call = !facts.mutable_argument(id).is_none()
                 std.io.eprint(f"mettle: note: exclusive receiver at {item.span.begin} (call {by_call})\n")
             }
             state.exclusive = exclusive
@@ -1624,7 +1659,7 @@ fn mutating_receiver(read facts: BodyFacts, read context: Context, id: NodeId): 
 fn used_names(read source: SourceFile, read facts: BodyFacts, read context: Context, id: NodeId, writing: bool,
     mut shadowed: List<List<u8>>, mut names: List<List<u8>>, mut written: List<bool>): Unit {
     let item = node(source, id)
-    let writes = writing || facts.mutable_argument(id).is_present()
+    let writes = writing || (facts.mutable_argument(id).is_present() && !(if let present(frontend.MutArgument.Temporary(_)) = facts.mutable_argument(id) { true } else { false }))
     if item.kind.is(NodeKind.Name) {
         let name = text(source, item.span)
         if is_shadowed(shadowed, name.as_slice()) { return }
