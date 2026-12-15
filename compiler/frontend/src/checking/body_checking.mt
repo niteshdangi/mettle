@@ -1003,7 +1003,13 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
     let rhs_expected = if equality { lhs } else { none }
     let rhs = try expression(context, mut body, child(parsed, item, 1), reachable && lhs.is_present() && !skips,
         false, false, rhs_expected, projecting: equality)
-    if (equality || spelling == b"<" || spelling == b"<=" || spelling == b">" || spelling == b">=") &&
+    let slice_comparison = match (lhs, rhs) {
+        (present(l), _) if l.is_bytes() || l.is_text() => true,
+        (_, present(r)) if r.is_bytes() || r.is_text() => true,
+        (present(ValueType.TrackedSlice(_, _)), _) | (_, present(ValueType.TrackedSlice(_, _))) => true,
+        _ => false
+    }
+    if !slice_comparison && (equality || spelling == b"<" || spelling == b"<=" || spelling == b">" || spelling == b">=") &&
         (view_operand(parsed, bytes, child(parsed, item, 0)) || view_operand(parsed, bytes, child(parsed, item, 1))) {
         throw CheckError(CheckPhase.Type, item.span, "view comparisons require explicitly comparing the referenced values")
     }
@@ -1321,6 +1327,15 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
         let _ = body.addressed_locals.insert(slot + 0usize)
         body.bind_local(cursor_name.as_slice().to_vec(), Local(present(ValueType.VaList), Binding.Local(slot), true))
     }
+    if !required_constant, let present(cap_entry) = context.declarations[context.owner.module_index].closure_fn_captures.get(context.owner.index) {
+        let cap_list = read cap_entry.1
+        for ci in 0usize..cap_list.len() {
+            let slot = body.local_count
+            body.local_count += 1usize
+            body.bind_local(cap_list[ci].name.as_slice().to_vec(),
+                Local(present(ValueType.from_data(context.types.store, cap_list[ci].ty)), Binding.Local(slot), cap_list[ci].writable))
+        }
+    }
     let result = match take capture expression(context, mut body, root, true, expected.is_byte_view(), false, present(expected)) {
         success(result) => result,
         failure(error) => {
@@ -1328,7 +1343,10 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
                 present(request) => { return CheckedDefinition.Product(take request) },
                 none => {}
             }
-            if let present(request) = body.closure_demand { return CheckedDefinition.Closure(request) }
+            match take core.mem.replace(mut body.closure_demand, none) {
+                present(request) => { return CheckedDefinition.Closure(take request) },
+                none => {}
+            }
             export_body_detail(context, mut body, error, mut detail)
             throw error
         }

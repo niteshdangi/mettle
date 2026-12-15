@@ -689,7 +689,9 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
             if let present(ValueType.Store(tid)) = pv,
                 let present(pt) = context.types.store.thin_pointer_parts(tid),
                 let Pointee.Product(p) = pt.pointee {
-                let res = present(ValueType.Product(p))
+                let res = if let present(ValueType.MutReceiverResult(exp_p)) = expected_value, exp_p.is(p) {
+                    expected_value
+                } else { present(ValueType.Product(p)) }
                 let bind = present(Binding.Ext(26u8, 1u8, ptr_id, NodeId(0u32), NodeId(0u32)))
                 body.record(inner_id, Fact(res, bind, none))
                 body.record(id, Fact(res, bind, none))
@@ -699,7 +701,14 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
                 if !is_mut {
                     throw CheckError(CheckPhase.Ownership, item.span, "mut view requires a mutable place")
                 }
-                let res = present(store_value_type(context, pointee))
+                let res = if let present(ValueType.MutReceiverResult(exp_p)) = expected_value,
+                    let present(p) = store_product_id(context, pointee), exp_p.is(p) {
+                    expected_value
+                } else if let present(ValueType.Store(etid)) = expected_value,
+                    context.types.store.is_view(etid),
+                    context.types.store.view(etid).payload.same(pointee) {
+                    expected_value
+                } else { present(store_value_type(context, pointee)) }
                 let bind = present(Binding.Ext(26u8, 1u8, ptr_id, NodeId(0u32), NodeId(0u32)))
                 body.record(inner_id, Fact(res, bind, none))
                 body.record(id, Fact(res, bind, none))
@@ -1826,7 +1835,8 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
             }
             if !matches { continue }
             let present(target) = context.declarations[owner].closure_bodies.get((context.owner.index, id.index)) else {
-                body.closure_demand = present(super.super.ClosureDemand(id, root, DataType.from_scalar(scalar), present(index)))
+                body.closure_demand = present(super.super.ClosureDemand(id, root, DataType.from_scalar(scalar), present(index),
+                    List<super.super.ClosureCaptureSpec>(), List<List<u8>>(), List<DataType>(), false, false))
                 throw unsupported(item.span)
             }
             return finish_expression(mut body, id, present(ValueType.Callable(index)), present(Binding.FunctionAddress(*target)), false)

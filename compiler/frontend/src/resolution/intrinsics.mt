@@ -903,6 +903,10 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 }
                 present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Mut, pt))))
             },
+            present(ValueType.Optional(cp)) => {
+                let ptr_tid = context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.from_optional(cp)))
+                present(ValueType.Store(ptr_tid))
+            },
             present(ValueType.Store(tid)) => {
                 let inner_tid = if context.types.store.is_view(tid) {
                     let v = read context.types.store.view(tid)
@@ -1101,6 +1105,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                     ValueType.Integer(_) => present(Pointee.Scalar(body.integers.known(actual).or(Scalar.I32))),
                     ValueType.Product(p) | ValueType.ReadProduct(p) => present(Pointee.Product(p)),
                     ValueType.Enumeration(e) => present(Pointee.Enumeration(e)),
+                    ValueType.Optional(cp) => present(Pointee.from_optional(cp)),
                     ValueType.Array(arr) => present(Pointee.Scalar(arr.element)),
                     ValueType.TrackedSlice(SliceElement.Scalar(s), _) => present(Pointee.Scalar(s)),
                     ValueType.TrackedSlice(SliceElement.Product(p), _) => present(Pointee.Product(p)),

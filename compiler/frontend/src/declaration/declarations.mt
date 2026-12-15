@@ -181,13 +181,14 @@ internal fn collect(mut store: mettle_types.TypeStore, read sources: List<Source
             }
         }
         if let present(mem) = declared_module(sources, *core, b"mem".to_vec()), mem.index == index {
-            let name = b"MaybeUninit".to_vec()
-            if !type_names.contains_key(name) {
-                let id = NominalType.Product(ProductId(index, products.len()))
-                let _ = type_names.insert(name.as_slice().to_vec(), id)
-                let params = alloc.vec.from_array([ProductParameter(b"T".to_vec(), none, none, false)])
-                products.push(ProductHeader(root_id, take name, root_node, Map<List<u8>, usize>(),
-                    take params, none, none, false, false, ModuleVisibility.Public, none, none, 0u8))
+            for builtin_name in [b"MaybeUninit".to_vec(), b"ManuallyDrop".to_vec()] {
+                if !type_names.contains_key(builtin_name) {
+                    let id = NominalType.Product(ProductId(index, products.len()))
+                    let _ = type_names.insert(builtin_name.as_slice().to_vec(), id)
+                    let params = alloc.vec.from_array([ProductParameter(b"T".to_vec(), none, none, false)])
+                    products.push(ProductHeader(root_id, builtin_name.as_slice().to_vec(), root_node, Map<List<u8>, usize>(),
+                        take params, none, none, false, false, ModuleVisibility.Public, none, none, 0u8))
+                }
             }
         }
     }
@@ -430,7 +431,8 @@ internal fn collect(mut store: mettle_types.TypeStore, read sources: List<Source
         Map<(u8, usize, List<u8>), usize>(),
         Map<usize, FunctionDeclaration>(), Map<usize, (interfaces.InterfaceId, usize)>(),
         Map<usize, (FunctionId, EnumId, DataType)>(), Map<usize, AsyncKind>(),
-        Map<usize, Map<List<u8>, TypeIdentity>>(), take foreign_statics, Map<usize, List<u8>>(), Map<u32, TypeId>(), Map<u32, usize>(), List<mettle_types.ErasedShape>(), List<(usize, usize)>())
+        Map<usize, Map<List<u8>, TypeIdentity>>(), take foreign_statics, Map<usize, List<u8>>(), Map<u32, TypeId>(), Map<u32, usize>(), List<mettle_types.ErasedShape>(), List<(usize, usize)>(),
+        Map<(usize, u32), (ProductId, FunctionId)>(), Map<usize, FunctionId>(), Map<usize, (ProductId, List<super.super.ClosureCaptureSpec>)>(), Map<usize, ProductId>())
 }
 
 internal fn resolve_defaults(mut store: mettle_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,

@@ -4,7 +4,8 @@ import alloc.vec_deque.Deque;
 import core.iter.Iterator;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
-import mettle_types.{ DataType, EnumId, InlineHint, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeId };
+import mettle_types.{ DataType, EnumId, FieldType, InlineHint, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeId };
+import mettle_types.store.records.AggregateKind;
 import mettle_types.TypeIdentity;
 import mettle_types.TypeStore;
 import super.super.declaration.declaration_syntax.scalar_array_annotation;
@@ -13,8 +14,8 @@ import super.super.types.type_resolution.{ TypeBindings, TypeWork, copy_payload_
 import super.super.types.layouts.{ LayoutWork, finish_product_layouts, product_application_fields };
 import super.super.interface_solving.interfaces;
 import super.super.{ ActiveItem, BinaryProductDemand, CheckError, CheckPhase, Declarations, DefaultArguments, DefinitionWork, Enumeration, Function,
-    FunctionDeclaration, FunctionId, GenericArgument, InherentOwner, ModuleVisibility, NominalType, ProductApplications, ProductHeader,
-    ProductState, SourceModule, ValueType, child, has_byte_tail, name, node, primitive_scalar, source_file,
+    FunctionDeclaration, FunctionId, GenericArgument, InherentOwner, ModuleVisibility, NominalType, ProductApplications, ProductField, ProductHeader,
+    ProductParameter, ProductState, SourceModule, ValueType, child, has_byte_tail, name, node, primitive_scalar, source_file,
     unsupported };
 import super.super.types.nominal_types.{ annotation_nominal, canonical_format_message, signature_type };
 import super.super.types.type_registry.{ TypeRegistry, pointer_identity, register_tuple_product };
@@ -76,6 +77,51 @@ internal fn materialize_ref_cell(read sources: List<SourceModule>, mut declarati
     try finish_product_layouts(sources, mut declarations, mounts, libraries, mut registry.store, mut layouts, mut enum_entered, mut work)
     let key = payload.identity_key()
     let _ = declarations[owner].ref_cells.insert(take key, id)
+}
+
+fn data_type_is_copy_env(read store: mettle_types.TypeStore, read declarations: List<Declarations>, dt: DataType): bool {
+    if dt.scalar().is_present() { return true }
+    if store.pointer_of(dt).is_present() || store.byte_slice_pointer_of(dt).is_present() || store.is_callable(dt.id()) { return true }
+    if let present(p) = store.product_of(dt) {
+        return declarations[p.module_index].products[p.index].copyable
+    }
+    if let present(e) = store.enumeration_of(dt) {
+        return declarations[e.module_index].enumerations[e.index].copyable
+    }
+    if let present(cp) = store.optional_payload_of(dt) {
+        return match cp {
+            mettle_types.CopyPayload.Product(p) => declarations[p.module_index].products[p.index].copyable,
+            mettle_types.CopyPayload.Enumeration(e) => declarations[e.module_index].enumerations[e.index].copyable,
+            _ => true
+        }
+    }
+    if store.array_of(dt).is_present() { return true }
+    if store.is_text_data(dt) || store.tracked_slice_of(dt).is_present() || store.is_read_place(dt) { return true }
+    false
+}
+
+internal fn materialize_closure_env(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry,
+    owner: usize, expr_node: NodeId, read capture_types: [DataType], span: Span): (ProductId, bool) throws CheckError {
+    let parsed = read source_file(sources, owner).syntax
+    var fields = with_capacity<ProductField>(capture_types.len())
+    var copyable = true
+    for dt in capture_types {
+        if !data_type_is_copy_env(registry.store, declarations, dt) { copyable = false }
+        fields.push(ProductField(List<u8>(), FieldType.Store(dt.id()), 0u64, false, expr_node))
+    }
+    let id = ProductId(owner, declarations[owner].products.len())
+    register_tuple_product(sources, declarations, libraries, mut registry, id, fields.as_slice())
+    let header = ProductHeader(expr_node, b"__closure_env".to_vec(), node(parsed, expr_node),
+        Map<List<u8>, usize>(), List<ProductParameter>(), none, none, copyable, false,
+        ModuleVisibility.Private, none, none, 0u8)
+    declarations[owner].products.push(take header)
+    layouts[owner].push(ProductState(take fields, none, false, copyable, true, none))
+    var work = alloc.vec.from_array([LayoutWork.StartProduct(id, span)])
+    var enum_entered = List<List<bool>>()
+    try finish_product_layouts(sources, mut declarations, mounts, libraries, mut registry.store, mut layouts, mut enum_entered, mut work)
+    (id, copyable)
 }
 
 fn meets_copy_bounds(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
@@ -816,11 +862,33 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
                 registry.store.optional_data(mettle_types.CopyPayload.Scalar(s))
             }
         } else if let present((p, _)) = registry.store.product_place(res) { registry.store.optional_data(mettle_types.CopyPayload.ReadProduct(p)) } else if let present((e, place_access)) = registry.store.enumeration_place(res), let PointerAccess.Read = place_access { if declarations[e.module_index].enumerations[e.index].copyable { registry.store.optional_data(mettle_types.CopyPayload.Enumeration(e)) }
-                else { registry.store.optional_data(mettle_types.CopyPayload.ReadEnumeration(e)) } } else if registry.store.is_text_data(res) { registry.store.optional_data(mettle_types.CopyPayload.Text) } else {
-            if let present(tid) = declarations[owner].typed_annotations.get(ann.span.begin) {
+                else { registry.store.optional_data(mettle_types.CopyPayload.ReadEnumeration(e)) } } else if registry.store.is_text_data(res) { registry.store.optional_data(mettle_types.CopyPayload.Text) } else if registry.store.is_outcome(res.id()) || registry.store.is_tuple(res.id()) || registry.store.is_optional(res.id()) || registry.store.outcome_of(res).is_present() {
+            registry.store.optional_data(mettle_types.CopyPayload.Store(res.id()))
+        } else {
+            if let present(tid) = declarations[owner].typed_annotations.get(ann.span.begin),
+                registry.store.is_optional(*tid) {
                 return DataType.Store(*tid)
             }
             registry.store.byte_slice_pointer(PointerAccess.Read)
+        }
+    }
+    if ann.kind.is(NodeKind.TypeOutcome) {
+        let arguments = node(parsed, child(parsed, ann, 1u32))
+        if arguments.children.end - arguments.children.begin == 2u32 {
+            let ok_s = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
+            let err_s = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
+            let ok = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
+                mut applications, owner, product, substitutions, ok_s, b"", false)
+            let err = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
+                mut applications, owner, product, substitutions, err_s, b"", false)
+            if let present(ok_p) = registry.store.effect_payload(ok),
+                let present(err_p) = registry.store.effect_payload(err) {
+                return registry.store.outcome_data(OutcomeType(ok_p, err_p))
+            }
+            var comps = List<TypeId>()
+            comps.push(ok.id())
+            comps.push(err.id())
+            return DataType.Store(registry.store.structural(AggregateKind.Outcome, take comps))
         }
     }
     if ann.kind.is(NodeKind.TypeSources) && ann.children.end - ann.children.begin == 2u32 {
@@ -872,6 +940,16 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
             try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications)
             let p_id = registry.store.identity_named(pointee)
             return try identity_to_data(mut registry.store, p_id, declarations, layouts, access, ann.span)
+        }
+        if ann.kind.is(NodeKind.TypeTuple) {
+            var comps = List<TypeId>()
+            for pos in ann.children.begin..ann.children.end {
+                let comp = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
+                    mut applications, owner, product, substitutions, node(parsed, parsed.children[pos as usize]), b"", false)
+                comps.push(comp.id())
+            }
+            let size = comps.len() as u32
+            return DataType.Store(registry.store.structural(AggregateKind.Tuple, take comps, size))
         }
     }
     if ann.kind.is(NodeKind.TypeName) && read access == b"read",
@@ -1343,6 +1421,35 @@ internal fn materialize_unary_enum_default(read sources: List<SourceModule>, mut
     }
     let _ = intern_enum_application(sources, declarations, libraries, mut registry, mut applications, origin, take args, span, 0usize)
     try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications)
+}
+
+internal fn materialize_multi_generic_enum(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, mut applications: ProductApplications,
+    scope: usize, origin: EnumId, take args: List<TypeIdentity>, span: Span): Unit throws CheckError {
+    var full = take args
+    let param_count = declarations[origin.module_index].enumerations[origin.index].parameters.len()
+    if full.len() < param_count {
+        var env = Map<List<u8>, TypeIdentity>()
+        for i in 0usize..full.len() {
+            let given = full[i]
+            let _ = env.insert(declarations[origin.module_index].enumerations[origin.index].parameters[i].name.as_slice().to_vec(), given)
+        }
+        for i in full.len()..param_count {
+            let present(def_ty) = declarations[origin.module_index].enumerations[origin.index].parameters[i].default_type else {
+                throw unsupported(span)
+            }
+            let resolved = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry, mut applications,
+                env, TypeWork.Target(origin.module_index, def_ty, TypeBindings.Outer, 0usize, false))
+            let id_val = registry.store.identity_named(resolved)
+            let id_copy = id_val
+            let _ = env.insert(declarations[origin.module_index].enumerations[origin.index].parameters[i].name.as_slice().to_vec(), id_val)
+            full.push(id_copy)
+        }
+    }
+    let id = intern_enum_application(sources, declarations, libraries, mut registry, mut applications, origin, take full, span, 0usize)
+    try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications)
+    let _ = declarations[scope].enum_applications.insert(span.begin, id)
 }
 
 internal fn materialize_tuple_expr(read sources: List<SourceModule>, mut declarations: List<Declarations>,

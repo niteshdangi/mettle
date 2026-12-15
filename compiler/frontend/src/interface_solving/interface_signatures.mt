@@ -225,7 +225,8 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
             return store.byte_slice_pointer(PointerAccess.Read)
         }
         if inner.kind.is(NodeKind.TypeOutcome) || inner.kind.is(NodeKind.TypeTuple) || inner.kind.is(NodeKind.TypeOptional) {
-            if let present(tid) = declarations[owner].typed_annotations.get(node_syntax.span.begin) {
+            if let present(tid) = declarations[owner].typed_annotations.get(node_syntax.span.begin),
+                store.is_optional(*tid) {
                 return DataType.Store(*tid)
             }
         }

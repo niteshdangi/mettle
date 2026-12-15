@@ -175,6 +175,14 @@ pub parent fn schedule_ptr_intrinsic<region r>(mut builder: Builder<region r>, r
                 builder.work.push(Work.Evaluate(parsed.children[position as usize]))
             }
         }
+        var target_a = a
+        while parsed.nodes[target_a.index as usize].kind.is(NodeKind.Group) {
+            target_a = child(parsed, parsed.nodes[target_a.index as usize], 0usize)
+        }
+        let ak = parsed.nodes[target_a.index as usize].kind
+        if !(ak.is(NodeKind.Name) || ak.is(NodeKind.Field) || ak.is(NodeKind.Index) || ak.is(NodeKind.Unary)) {
+            builder.work.push(Work.Evaluate(a))
+        }
         return true
     }
     builder.work.push(Work.PtrIntrinsic(id))
@@ -4843,8 +4851,13 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
         if item.kind.is(NodeKind.Assign) {
             let spelling = try operator(source, item)
             if spelling != b"=" {
-                builder.emit_value(Operation.Ext(ExtOp.make(5u8, raw_val.value_type, ptr_op.slot)), raw_val.value_type, span)
-                let current = try builder.pop_value(span)
+                let current = if builder.types.scalar_place(ptr_op.value_type).is_present() {
+                    builder.emit_value(Operation.LoadStorage(ptr_op.slot), raw_val.value_type, span)
+                    try builder.pop_value(span)
+                } else {
+                    builder.emit_value(Operation.Ext(ExtOp.make(5u8, raw_val.value_type, ptr_op.slot)), raw_val.value_type, span)
+                    try builder.pop_value(span)
+                }
                 let operation = try binary(builder.types, read spelling[0usize..spelling.len() - 1usize], current, raw_val, span)
                 builder.emit(take operation, try current.scalar(span), span)
                 raw_val = try builder.pop_value(span)
@@ -6456,9 +6469,19 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
         return
     }
     if k == 55u8 {
+        var target_a = a
+        while parsed.nodes[target_a.index as usize].kind.is(NodeKind.Group) {
+            target_a = child(parsed, parsed.nodes[target_a.index as usize], 0usize)
+        }
+        let ak = parsed.nodes[target_a.index as usize].kind
+        let a_is_place = ak.is(NodeKind.Name) || ak.is(NodeKind.Field) || ak.is(NodeKind.Index) || ak.is(NodeKind.Unary)
         if flags == 0u8 {
             let order = try builder.pop_value(span)
-            let addr = try storage_place(mut builder, source, parsed, checked, expressions, signature, a, false)
+            let addr = if a_is_place {
+                try storage_place(mut builder, source, parsed, checked, expressions, signature, a, false)
+            } else {
+                try builder.pop_value(span)
+            }
             let present(sc) = fact.scalar else { throw LoweringError.Inconsistent(span) }
             builder.emit(Operation.AtomicLoad(addr.slot, order.slot), sc, span)
             return
@@ -6466,7 +6489,11 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
         if flags >= 1u8 && flags <= 4u8 {
             let order = try builder.pop_value(span)
             let val = try builder.pop_value(span)
-            let addr = try storage_place(mut builder, source, parsed, checked, expressions, signature, a, false)
+            let addr = if a_is_place {
+                try storage_place(mut builder, source, parsed, checked, expressions, signature, a, false)
+            } else {
+                try builder.pop_value(span)
+            }
             let sc = try val.scalar(span)
             let res_sc = if flags == 1u8 { Scalar.Unit } else { sc }
             builder.emit(Operation.Ext(ExtOp.make(55u8, DataType.from_scalar(sc), addr.slot, val.slot, order.slot, flags)), res_sc, span)
@@ -6477,7 +6504,11 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
             let success_order = try builder.pop_value(span)
             let desired = try builder.pop_value(span)
             let expected = try builder.pop_value(span)
-            let addr = try storage_place(mut builder, source, parsed, checked, expressions, signature, a, false)
+            let addr = if a_is_place {
+                try storage_place(mut builder, source, parsed, checked, expressions, signature, a, false)
+            } else {
+                try builder.pop_value(span)
+            }
             let present(outcome) = fact.outcome else { throw LoweringError.Inconsistent(span) }
             let out_ty = builder.types.outcome_data(outcome)
             builder.emit_value(Operation.AtomicCompareExchange(addr.slot, expected.slot, desired.slot, success_order.slot, failure_order.slot),

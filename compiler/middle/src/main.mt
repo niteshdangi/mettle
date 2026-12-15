@@ -1547,7 +1547,8 @@ fn unwrap_byte_list_chain(read checked: List<CheckedModule>, read types: mettle_
 
 fn lower_function(read sources: List<SourceModule>, owner: usize, read expressions: BodyFacts, read signature: frontend.Function,
     read checked: List<CheckedModule>, mut store: mettle_types.TypeStore, read arrays: Map<usize, usize>,
-    take async_setup: (CoroutinePlan, ProductId, EnumId, DataType?, List<DataType>, DataType)? = none): Function throws LoweringError {
+    take async_setup: (CoroutinePlan, ProductId, EnumId, DataType?, List<DataType>, DataType)? = none,
+    closure_env: ProductId? = none): Function throws LoweringError {
     let source = source_file(sources, owner)
     let parsed = read source.syntax
     let span = parsed.nodes[signature.body.index as usize].span
@@ -1575,6 +1576,46 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
             var root = 0usize
             for index in 0usize..signature.parameters.len() {
                 let ty = signature.parameters[index]
+                if index == 0usize, let present(env_id) = closure_env {
+                    let env_fields = read checked[env_id.module_index].products[env_id.index].fields
+                    if owns_value(checked, builder.types, ty) {
+                        let env_root = root
+                        root += 1usize
+                        if !env_fields.is_empty() {
+                            let parts = try patterns.split_owned_product(mut builder, checked, env_id, env_root, span)
+                            for fi in 0usize..parts.len() {
+                                let part = parts[fi]
+                                let stored = if expressions.local_is_addressed(fi) && part.root.is_none() &&
+                                    builder.types.stored_type(part.value_type).is_none() && builder.types.as_place(part.value_type).is_present() {
+                                    try builder.address(part, span)
+                                    try builder.pop_value(span)
+                                } else { part }
+                                try builder.bind_maybe_split(expressions, checked, fi, stored, span)
+                            }
+                        }
+                    } else if !env_fields.is_empty() {
+                        builder.emit_value(Operation.Parameter(0usize), ty, span)
+                        let env_val = try builder.pop_value(span)
+                        let env_place = if builder.types.as_place(ty).is_present() {
+                            env_val
+                        } else {
+                            try builder.address(env_val, span)
+                            try builder.pop_value(span)
+                        }
+                        for fi in 0usize..env_fields.len() {
+                            let fty = try patterns.field_data_type(mut builder.types, env_fields[fi].field_type, span)
+                            builder.emit_value(Operation.LoadField(env_id, fi, env_place.slot), fty, span)
+                            let fv = try builder.pop_value(span)
+                            let stored = if expressions.local_is_addressed(fi) &&
+                                builder.types.stored_type(fv.value_type).is_none() && builder.types.as_place(fv.value_type).is_present() {
+                                try builder.address(fv, span)
+                                try builder.pop_value(span)
+                            } else { fv }
+                            try builder.bind_maybe_split(expressions, checked, fi, stored, span)
+                        }
+                    }
+                    continue
+                }
                 if owns_value(checked, builder.types, ty) {
                     let value = Value(0usize, ty, present(root))
                     root += 1usize
@@ -2284,8 +2325,9 @@ pub fn check_initialization_with_queries(read sources: List<SourceModule>, mut c
             let body = read facts.bodies[function]
             if body.expression_count() == 0usize { continue }
             let signature = read facts.functions[function]
+            let closure_env = if let present(eid) = facts.closure_envs.get(function) { present(*eid) } else { none }
             if signature.result_source.is_none(), let present(id) = store.mut_product_place(signature.result) {
-                match take capture lower_function(sources, index, body, signature, checked, mut store, arrays) {
+                match take capture lower_function(sources, index, body, signature, checked, mut store, arrays, none, closure_env) {
                     success(lowered) => {
                         if let failure(error) = capture mettle_ir.verify_result_initialization(lowered, checked[id.module_index].products[id.index].fields.len()) {
                             report_lowering_error(sources, LoweringError.Invalid(error))
@@ -2300,7 +2342,7 @@ pub fn check_initialization_with_queries(read sources: List<SourceModule>, mut c
                     }
                 }
             } else if body.has_place_takes() {
-                if let failure(error) = take capture lower_function(sources, index, body, signature, checked, mut store, arrays) {
+                if let failure(error) = take capture lower_function(sources, index, body, signature, checked, mut store, arrays, none, closure_env) {
                     report_lowering_error(sources, error)
                     if first_error.is_none() { first_error = present(error) }
                     if !keep_going { break }
@@ -2575,7 +2617,8 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                 continue
             }
             // Keep going after a failed function so one run reports every one.
-            match take capture lower_function(sources, index, facts.bodies[function], signature, checked, mut store, arrays) {
+            let closure_env = if let present(eid) = facts.closure_envs.get(function) { present(*eid) } else { none }
+            match take capture lower_function(sources, index, facts.bodies[function], signature, checked, mut store, arrays, none, closure_env) {
                 success(lowered) => functions.push(take lowered),
                 failure(error) => {
                     report_lowering_error(sources, error)

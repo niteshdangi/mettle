@@ -870,6 +870,42 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
             let acc = if mutable { mettle_types.PointerAccess.Mut } else { mettle_types.PointerAccess.Read }
             return GenericType.Store(context.types.store.find_pointer_generic_param(acc, slot).or_panic())
         }
+        if !signature.constant && callee.kind.is(NodeKind.Field),
+            let success(m_sp) = take capture name(bytes, parsed, node(parsed, child(parsed, callee, 1u32))),
+            m_sp.as_slice() == b"cast" {
+            let args = node(parsed, child(parsed, item, 1u32))
+            let types = node(parsed, child(parsed, application, 1u32))
+            if args.children.begin == args.children.end && types.children.end - types.children.begin == 1u32 {
+                let recv = try check_generic_value(context, signature, parameters, mut moved,
+                    child(parsed, callee, 0u32), false, false)
+                if gt_is_never(recv) { return recv }
+                let ptr_acc: PointerAccess? = match recv {
+                    GenericType.Store(rtid) => {
+                        if let present((acc, _)) = context.types.store.pointer_generic_param_of(rtid) {
+                            present(acc)
+                        } else if let present((_, mode)) = context.types.store.pointee_of(rtid),
+                            context.types.store.is_pointer(rtid) {
+                            present(if let mettle_types.store.records.ParameterMode.Mut = mode { PointerAccess.Mut } else { PointerAccess.Read })
+                        } else { none }
+                    },
+                    _ => none
+                }
+                if let present(acc) = ptr_acc {
+                    let annotation = try generic_type_argument(parsed, child(parsed, types, 0u32))
+                    if let present(slot) = try generic_parameter(bytes, parsed, annotation, signature.names) {
+                        return GenericType.Store(context.types.store.find_pointer_generic_param(acc, slot).or_panic())
+                    }
+                    if let present(sc) = primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]) {
+                        return GenericType.Store(context.types.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(sc))).id())
+                    }
+                    if let success(present(NominalType.Product(p))) = capture annotation_nominal(context.sources, context.declarations,
+                        context.package_mounts[context.sources[context.owner.module_index].package_index], context.libraries,
+                        context.owner.module_index, annotation) {
+                        return GenericType.Store(context.types.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Product(p))).id())
+                    }
+                }
+            }
+        }
     }
     if !signature.constant, let present(root) = take try ref_cell_new_root(context, application),
         moved.find_local(root.as_slice()).is_none(), !parameters.contains_key(root),
@@ -884,6 +920,49 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
         let GenericType.Store(atid) = actual else { throw unsupported(node(parsed, operand).span) }
         let present(slot) = context.types.store.generic_param_slot(atid) else { throw unsupported(node(parsed, operand).span) }
         return GenericType.RefCell(slot)
+    }
+    if !signature.constant && application.kind.is(NodeKind.Field),
+        (try name(bytes, parsed, node(parsed, child(parsed, application, 1u32)))).as_slice() == b"new",
+        let present(core_root) = context.libraries.get(b"core".to_vec()) {
+        let owner = node(parsed, child(parsed, application, 0u32))
+        var wrapper_origin: ProductId? = none
+        if let present(cell_mod) = declared_module(context.sources, *core_root, b"cell".to_vec()) {
+            if let present(root) = take try intrinsic_root(context, owner, b"Cell", b"cell"),
+                moved.find_local(root.as_slice()).is_none(), !parameters.contains_key(root),
+                unshadowed_core_module(context, context.owner.module_index, root),
+                let present(found) = context.declarations[cell_mod.index].type_names.get(b"Cell".to_vec()),
+                let NominalType.Product(origin) = *found { wrapper_origin = present(origin) }
+            else if let present(root) = take try intrinsic_root(context, owner, b"UnsafeCell", b"cell"),
+                moved.find_local(root.as_slice()).is_none(), !parameters.contains_key(root),
+                unshadowed_core_module(context, context.owner.module_index, root),
+                let present(found) = context.declarations[cell_mod.index].type_names.get(b"UnsafeCell".to_vec()),
+                let NominalType.Product(origin) = *found { wrapper_origin = present(origin) }
+        }
+        if wrapper_origin.is_none(), let present(mem_mod) = declared_module(context.sources, *core_root, b"mem".to_vec()) {
+            if let present(root) = take try intrinsic_root(context, owner, b"MaybeUninit", b"mem"),
+                moved.find_local(root.as_slice()).is_none(), !parameters.contains_key(root),
+                unshadowed_core_module(context, context.owner.module_index, root),
+                let present(found) = context.declarations[mem_mod.index].type_names.get(b"MaybeUninit".to_vec()),
+                let NominalType.Product(origin) = *found { wrapper_origin = present(origin) }
+            else if let present(root) = take try intrinsic_root(context, owner, b"ManuallyDrop", b"mem"),
+                moved.find_local(root.as_slice()).is_none(), !parameters.contains_key(root),
+                unshadowed_core_module(context, context.owner.module_index, root),
+                let present(found) = context.declarations[mem_mod.index].type_names.get(b"ManuallyDrop".to_vec()),
+                let NominalType.Product(origin) = *found { wrapper_origin = present(origin) }
+        }
+        if let present(origin) = wrapper_origin {
+            let args = node(parsed, child(parsed, item, 1u32))
+            if args.children.end - args.children.begin != 1u32 {
+                throw CheckError(CheckPhase.Type, args.span, "function argument count does not match its parameters")
+            }
+            let operand = child(parsed, args, 0u32)
+            let actual = try check_generic_value(context, signature, parameters, mut moved, operand, false, true)
+            if gt_is_never(actual) { return actual }
+            if let GenericType.Store(atid) = actual, let present(slot) = context.types.store.generic_param_slot(atid) {
+                return GenericType.DependentProduct(origin, slot)
+            }
+            return GenericType.Store(context.types.store.product_data(origin).id())
+        }
     }
     if let present(root) = take try intrinsic_root(context, application, b"abort", b"intrinsics"),
         moved.find_local(root.as_slice()).is_none(), !parameters.contains_key(root),
@@ -935,6 +1014,38 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
                         let _ = try check_generic_value(context, signature, parameters, mut moved,
                             child(parsed, arguments, 0u32), false, false)
                         return GenericType.Store(scalar_to_store(Scalar.Usize))
+                    }
+                    if c0.as_slice() == b"core" && c1.as_slice() == b"ptr" &&
+                        (member_sp.as_slice() == b"from_mut" || member_sp.as_slice() == b"from_ref") &&
+                        arguments.children.end - arguments.children.begin == 1u32 {
+                        let is_mut = member_sp.as_slice() == b"from_mut"
+                        let acc = if is_mut { mettle_types.PointerAccess.Mut } else { mettle_types.PointerAccess.Read }
+                        let av = try check_generic_value(context, signature, parameters, mut moved,
+                            child(parsed, arguments, 0u32), false, false)
+                        if gt_is_never(av) { return av }
+                        match av {
+                            GenericType.FixedArray(arr) => {
+                                return GenericType.Store(context.types.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(arr.element))).id())
+                            },
+                            GenericType.Store(atid) => {
+                                let slot_opt = if let present(s) = context.types.store.generic_param_slot(atid) { present(s) }
+                                    else if let present(s) = context.types.store.read_generic_param_slot(atid) { present(s) }
+                                    else { context.types.store.mut_generic_param_slot(atid) }
+                                if let present(slot) = slot_opt {
+                                    return GenericType.Store(context.types.store.find_pointer_generic_param(acc, slot).or_panic())
+                                }
+                                if let present(sc) = gt_scalar(av) {
+                                    return GenericType.Store(context.types.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(sc))).id())
+                                }
+                                if let present(p) = gt_product(context.types.store, av) {
+                                    return GenericType.Store(context.types.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Product(p))).id())
+                                }
+                                if let present(arr) = context.types.store.array_of(DataType.Store(atid)) {
+                                    return GenericType.Store(context.types.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(arr.element))).id())
+                                }
+                            },
+                            _ => {}
+                        }
                     }
                 }
                 if let success(scope) = capture module_path_target(context, components.as_slice(), application.span) {
@@ -1551,6 +1662,20 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
             if let present(product_ref) = context.declarations[scope].product_applications.get(application.span.begin) {
                 return GenericType.Store(context.types.store.product_data(*product_ref).id())
             }
+            let type_args = node(parsed, child(parsed, application, 1u32))
+            var uses_generic = false
+            for tpos in type_args.children.begin..type_args.children.end {
+                let raw_t = node(parsed, parsed.children[tpos as usize])
+                if raw_t.kind.is(NodeKind.TypeRegionArgument) { continue }
+                let targ = try generic_type_argument(parsed, parsed.children[tpos as usize])
+                if (try generic_parameter(bytes, parsed, targ, signature.names)).is_present() {
+                    uses_generic = true
+                    break
+                }
+            }
+            if uses_generic {
+                return GenericType.Store(context.types.store.product_data(origin).id())
+            }
             moved.product_demand = present(ProductDemand.GenericApplyProduct(scope, child(parsed, item, 0u32), application.span))
             throw unsupported(application.span)
         }
@@ -2137,8 +2262,11 @@ fn generic_optional_method<region r>(read context: Context<region r>, mut moved:
 
 fn concrete_generic_type_data(read store: mettle_types.TypeStore, value: DataType): GenericType? {
     if store.erased_of(value).is_present() || store.callable_of(value).is_present() || store.optional_cell_of(value).is_present() ||
-        store.is_raw_byte_pointer(value) || store.exclusive_byte_descriptor_of(value).is_present() {
+        store.is_raw_byte_pointer(value) {
         return none
+    }
+    if let present((eb, _)) = store.exclusive_byte_descriptor_of(value) {
+        return present(GenericType.Store(store.product_data(eb).id()))
     }
     if store.mutable_bytes_of(value).is_present() {
         return present(GenericType.Store(store.byte_slice_pointer(PointerAccess.Mut).id()))
@@ -2264,7 +2392,7 @@ fn check_generic_binding<region r>(read context: Context<region r>, read signatu
     if writable {
         if !pattern.kind.is(NodeKind.Name) { throw unsupported(pattern.span) }
         let writable_ok = match actual {
-            GenericType.ConstArray(_, _, _) | GenericType.FixedArray(_) => true,
+            GenericType.ConstArray(_, _, _) | GenericType.FixedArray(_) | GenericType.DirectCallback(_, _) => true,
             GenericType.Store(tid) => {
                 context.types.store.generic_param_slot(tid).is_present() ||
                     store_scalar(tid).is_present() || context.types.store.product_of(DataType.Store(tid)).is_present() ||
@@ -2289,7 +2417,7 @@ fn check_generic_binding<region r>(read context: Context<region r>, read signatu
     }
     let bindable = match actual {
         GenericType.Store(tid) => !context.types.store.is_symbolic_generic_type(tid) || context.types.store.generic_param_slot(tid).is_present(),
-        GenericType.RefCell(_) | GenericType.ConstArray(_, _, _) | GenericType.FixedArray(_) | GenericType.BorrowedProduct(_, _) | GenericType.BorrowedText(_) | GenericType.BorrowedBytes(_) | GenericType.Outcome(_, _) | GenericType.CapturedOutcome(_, _) => true,
+        GenericType.RefCell(_) | GenericType.ConstArray(_, _, _) | GenericType.FixedArray(_) | GenericType.DirectCallback(_, _) | GenericType.BorrowedProduct(_, _) | GenericType.BorrowedText(_) | GenericType.BorrowedBytes(_) | GenericType.Outcome(_, _) | GenericType.CapturedOutcome(_, _) => true,
         _ => false
     }
     if !bindable { throw unsupported(node(parsed, initial).span) }
@@ -2655,7 +2783,32 @@ fn check_generic_binary<region r>(read context: Context<region r>, read signatur
     let rhs = child(parsed, item, 1u32)
     let left = try check_generic_value(context, signature, parameters, mut moved, lhs, false, false, expected)
     if gt_is_never(left) { return left }
-    let present(scalar) = gt_scalar(left) else { throw unsupported(op) }
+    let scalar_opt = gt_scalar(left)
+    let present(scalar) = scalar_opt else {
+        if comparison {
+            let right = try check_generic_value(context, signature, parameters, mut moved, rhs, false, false, none)
+            if gt_is_never(right) { return right }
+            if let GenericType.Store(ltid) = left, let GenericType.Store(rtid) = right {
+                let l_slot = if let present(s) = context.types.store.generic_param_slot(ltid) { present(s) }
+                    else if let present(s) = context.types.store.read_generic_param_slot(ltid) { present(s) }
+                    else { context.types.store.mut_generic_param_slot(ltid) }
+                let r_slot = if let present(s) = context.types.store.generic_param_slot(rtid) { present(s) }
+                    else if let present(s) = context.types.store.read_generic_param_slot(rtid) { present(s) }
+                    else { context.types.store.mut_generic_param_slot(rtid) }
+                if let present(ls) = l_slot, let present(rs) = r_slot, ls == rs {
+                    return GenericType.Store(mettle_types.store.records.TypeId.bool())
+                }
+                if ltid.index == rtid.index {
+                    return GenericType.Store(mettle_types.store.records.TypeId.bool())
+                }
+                if let present(lp) = gt_product(context.types.store, left), let present(rp) = gt_product(context.types.store, right),
+                    lp.is(rp) {
+                    return GenericType.Store(mettle_types.store.records.TypeId.bool())
+                }
+            }
+        }
+        throw unsupported(op)
+    }
     if scalar.integer_width() == 0u32 {
         throw CheckError(CheckPhase.Type, op, "arithmetic operands must be integers of the same type")
     }
@@ -2831,14 +2984,30 @@ internal fn check_generic_value<region r>(read context: Context<region r>, read 
             GenericType.Store(context.types.store.find_text_data(SliceBacking.Static).or_panic().id())
         },
         NodeKind.Array => {
-            for position in item.children.begin..item.children.end {
+            let count = (item.children.end - item.children.begin) as usize
+            if count == 0usize {
+                return GenericType.Store(context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic().id())
+            }
+            let first_node = parsed.children[item.children.begin as usize]
+            let first = try check_generic_value(context, signature, parameters, mut moved, first_node,
+                false, false, expected)
+            if gt_is_never(first) { return first }
+            let elem_scalar = gt_scalar(first)
+            for position in (item.children.begin + 1u32)..item.children.end {
                 let value = parsed.children[position as usize]
                 let resolved = try check_generic_value(context, signature, parameters, mut moved, value,
-                    false, false, present(Scalar.U8))
+                    false, false, elem_scalar)
                 if gt_is_never(resolved) { return resolved }
-                try require_generic_type(context.types.store, resolved, GenericType.Store(mettle_types.store.records.TypeId.u8()), node(parsed, value).span)
+                try require_generic_type(context.types.store, resolved, first, node(parsed, value).span)
             }
-            GenericType.Store(context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic().id())
+            if let present(sc) = elem_scalar {
+                GenericType.FixedArray(mettle_types.ScalarArray(sc, count))
+            } else if let present(p) = gt_product(context.types.store, first),
+                let present(dt) = context.types.store.find_tracked_slice(SliceElement.Product(p), SliceBacking.Anonymous) {
+                GenericType.Store(dt.id())
+            } else {
+                first
+            }
         },
         NodeKind.Repeat => {
             let operand = child(parsed, item, 0u32)
@@ -3049,6 +3218,18 @@ fn check_generic_unary<region r>(read context: Context<region r>, read signature
         if (if let GenericType.ReadRefCell(_, _) | GenericType.BorrowedBytes(_) | GenericType.BorrowedText(_) | GenericType.BorrowedProduct(_, _) = actual { true } else { false }) ||
             gt_is_bytes(context.types.store, actual) || gt_is_text(context.types.store, actual) || gt_is_never(actual) {
             return actual
+        }
+        if let GenericType.Store(atid) = actual {
+            if context.types.store.read_generic_param_slot(atid).is_present() { return actual }
+            if let present(gslot) = context.types.store.generic_param_slot(atid) {
+                if let present(rtid) = context.types.store.find_read_generic_param(gslot) {
+                    return GenericType.Store(rtid)
+                }
+            } else if let present(gslot) = context.types.store.mut_generic_param_slot(atid) {
+                if let present(rtid) = context.types.store.find_read_generic_param(gslot) {
+                    return GenericType.Store(rtid)
+                }
+            }
         }
         if let present(product) = {
             if let present(p) = gt_product(context.types.store, actual) { present(p) }

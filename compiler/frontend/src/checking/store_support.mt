@@ -295,6 +295,15 @@ internal fn store_deref_info<region r>(read context: Context<region r>, tid: Typ
         let v = read store.view(tid)
         return present((v.payload, false, mode_is_mut(v.mode)))
     }
+    if let present((s, acc)) = store.scalar_place(DataType.Store(tid)) {
+        return present((DataType.from_scalar(s).id(), false, if let PointerAccess.Mut = acc { true } else { false }))
+    }
+    if let present((p, acc)) = store.product_place(DataType.Store(tid)) {
+        return present((store.product_data(p).id(), false, if let PointerAccess.Mut = acc { true } else { false }))
+    }
+    if let present((e, acc)) = store.enumeration_place(DataType.Store(tid)) {
+        return present((store.enumeration_data(e).id(), false, if let PointerAccess.Mut = acc { true } else { false }))
+    }
     none
 }
 

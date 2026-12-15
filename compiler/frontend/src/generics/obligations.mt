@@ -624,11 +624,20 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
             context.types.store.mutable_bytes_of(inputs[position]).is_present()
         if is_mut_bytes {
             let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, false)
-            let GenericType.ByteView(root, true) = actual else { throw unsupported(span) }
-            if moved.slots[root] || !mutable_roots.insert(root) {
-                throw CheckError(CheckPhase.Ownership, span, "mutable slice conflicts with an earlier use")
+            if let GenericType.ByteView(root, true) = actual {
+                if moved.slots[root] || !mutable_roots.insert(root) {
+                    throw CheckError(CheckPhase.Ownership, span, "mutable slice conflicts with an earlier use")
+                }
+                continue
             }
-            continue
+            if let GenericType.FixedArray(arr) = actual, arr.element.is(Scalar.U8) { continue }
+            if let GenericType.Store(atid) = actual,
+                (context.types.store.mutable_bytes_of(DataType.Store(atid)).is_present() ||
+                 (if let present(PointerAccess.Mut) = context.types.store.byte_slice_pointer_of(DataType.Store(atid)) { true } else { false }) ||
+                 (if let present(arr) = context.types.store.array_of(DataType.Store(atid)) { arr.element.is(Scalar.U8) } else { false })) {
+                continue
+            }
+            throw unsupported(span)
         }
         let (required, scalar) = if let present((_, _)) = context.types.store.product_place(inputs[position]) { (GenericType.Store(inputs[position].id()), none) }
             else if let present(scalar) = inputs[position].scalar() { (GenericType.Store(inputs[position].id()), present(scalar)) }

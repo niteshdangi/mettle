@@ -3,7 +3,7 @@ import alloc.hash_map.{ Map, Set }
 import mettle_foundation.Span
 import mettle_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile }
 import mettle_frontend as frontend
-import mettle_ir.{ Arithmetic, Assembly, Bitwise, Comparison, ExtOp, Instruction, Operation, Terminator }
+import mettle_ir.{ Arithmetic, Assembly, Bitwise, Comparison, ExtOp, FunctionId, Instruction, Operation, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed }
 import mettle_types.{ AssemblyRegister, DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
 import super.{ Builder, LocalEvent, LoweringError, Value, Work, address_value, child, eval_simple_index, owns_value, parameter_value, value_type }
@@ -791,6 +791,58 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
         Work.BytePointer(id) => {
             let span = parsed.nodes[id.index as usize].span
             let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(span) }
+            if let present(Binding.OptionalClone(operand, clone_fn)) = fact.binding {
+                let present(opt_ty) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(span) }
+                let present(payload) = builder.types.optional_payload_of(opt_ty) else { throw LoweringError.Inconsistent(span) }
+                let mettle_types.CopyPayload.Product(prod) = payload else { throw LoweringError.Inconsistent(span) }
+                var target = operand
+                while parsed.nodes[target.index as usize].kind.is(NodeKind.Group) {
+                    target = child(parsed, parsed.nodes[target.index as usize], 0usize)
+                }
+                let rn = parsed.nodes[target.index as usize]
+                let joined = builder.continuation(present(opt_ty), span)
+                let missed = builder.continuation(none, span)
+                let matched = builder.continuation(none, span, false, alloc.vec.from_array([builder.types.place(Pointee.Product(prod), PointerAccess.Read)]))
+                let cell = if rn.kind.is(NodeKind.Field),
+                    let present(rf) = expressions.expression(target),
+                    let present(Binding.Project(_, member) | Binding.ProjectPlace(_, member) | Binding.LoadField(_, member)) = rf.binding {
+                    let base_place = try storage_place(mut builder, source, parsed, checked, expressions, signature, child(parsed, rn, 0usize))
+                    let present(st_base) = builder.types.stored_type(base_place.value_type) else { throw LoweringError.Inconsistent(span) }
+                    let present(owner_prod) = builder.types.product_of(st_base) else { throw LoweringError.Inconsistent(span) }
+                    builder.emit_value(Operation.ProjectOptionalField(prod, owner_prod, member, base_place.slot), builder.types.optional_cell(prod, PointerAccess.Mut), span)
+                    try builder.pop_value(span)
+                } else {
+                    let raw_in = try builder.pop_value(span)
+                    if let present((_, PointerAccess.Mut)) = builder.types.optional_cell_of(raw_in.value_type) {
+                        raw_in
+                    } else if raw_in.root.is_present() {
+                        try builder.borrow_owned_optional(raw_in, span)
+                        try builder.pop_value(span)
+                    } else {
+                        let tmp = builder.new_root(raw_in.value_type)
+                        let present(tmp_root) = tmp.root else { throw LoweringError.Inconsistent(span) }
+                        builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(tmp_root, raw_in.slot), span))
+                        try builder.borrow_owned_optional(tmp, span)
+                        try builder.pop_value(span)
+                    }
+                }
+                let taken = builder.edge(matched)
+                let skipped = builder.edge(missed)
+                builder.close(Terminator.BranchOptionalCell(prod, cell.slot, take taken, take skipped))
+                builder.enter(matched, 1usize)
+                let view = try builder.pop_value(span)
+                builder.emit_value(Operation.Call(FunctionId(clone_fn.module_index, clone_fn.index), alloc.vec.from_array([view.slot])), builder.types.product_data(prod), span)
+                let cloned = try builder.pop_value(span)
+                builder.emit_value(Operation.ConstructOptional(payload, present(cloned.slot)), opt_ty, span)
+                let yes = builder.edge(joined)
+                builder.close(Terminator.Jump(take yes))
+                builder.enter(missed)
+                builder.emit_value(Operation.ConstructOptional(payload, none), opt_ty, span)
+                let no = builder.edge(joined)
+                builder.close(Terminator.Jump(take no))
+                builder.enter(joined)
+                return
+            }
             if let present(Binding.OptionalCheck(_, want_present)) = fact.binding {
                 let raw_in = try builder.pop_value(span)
                 let joined = builder.continuation(present(DataType.from_scalar(Scalar.Bool)), span)

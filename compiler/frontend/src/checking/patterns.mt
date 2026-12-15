@@ -1923,10 +1923,30 @@ fn collect_tuple_arm_bindings<region r>(read context: Context<region r>, id: Nod
         }
         return
     }
-    let first = if pattern.kind.is(NodeKind.PatternVariant) { 1u32 }
-        else if pattern.kind.is(NodeKind.PatternTuple) { 0u32 }
-        else { return }
-    var index = pattern.children.begin + first
+    if pattern.kind.is(NodeKind.PatternVariant) {
+        var delimiter = pattern.tokens.end
+        for ti in pattern.tokens.begin..pattern.tokens.end {
+            let token = parsed.tokens[ti as usize]
+            if token.kind.is(Kind.Symbol) {
+                let tok = read bytes[token.span.begin as usize..token.span.end as usize]
+                if tok == b"(" || tok == b"{" {
+                    delimiter = ti
+                    break
+                }
+            }
+        }
+        var index = pattern.children.begin
+        while index < pattern.children.end {
+            let part = node(parsed, parsed.children[index as usize])
+            if part.tokens.begin >= delimiter {
+                try collect_tuple_arm_bindings(context, parsed.children[index as usize], mut bound)
+            }
+            index += 1u32
+        }
+        return
+    }
+    if !pattern.kind.is(NodeKind.PatternTuple) { return }
+    var index = pattern.children.begin
     while index < pattern.children.end {
         try collect_tuple_arm_bindings(context, parsed.children[index as usize], mut bound)
         index += 1u32

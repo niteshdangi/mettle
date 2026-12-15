@@ -1014,7 +1014,7 @@ fn bind_name(mut state: Lowering, mut types: mettle_types.TypeStore, take name: 
         !place.fields[place.fields.len() - 1usize].is_dereference()
     let copies = types.is_copy(ty) || shared_view || stored_view
     let taking = if let ParameterMode.Take = mode { true } else { false }
-    var held = ty
+    var held = if stored_view && !shared_view { types.view_type(ty, ParameterMode.Read) } else { ty }
     var op = BorrowOp.Load
     if !copies {
         if taking { op = BorrowOp.Move }
@@ -2305,7 +2305,7 @@ fn call(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, rea
             let value = try expression(mut state, source, facts, context, mut types, operand)
             return try unwrap_or(mut state, source, facts, context, mut types, value, fallback, item.span)
         },
-        Binding.OptionalCheck(operand, _) | Binding.OutcomeCheck(operand, _) => {
+        Binding.OptionalCheck(operand, _) | Binding.OptionalClone(operand, _) | Binding.OutcomeCheck(operand, _) => {
             let _ = try lower_place(mut state, source, facts, context, mut types, operand)
             return try literal(mut state, facts, mut types, id, item.span)
         },
@@ -2360,15 +2360,20 @@ fn call(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, rea
         return state.emit(BorrowOp.Construct, ty, ValueAccess.Owned, take operands, none, item.span)
     }
     let direct = match binding {
-        Binding.Function(_) | Binding.ValueReceiverCall(_) | Binding.CaptureCall(_, _, _) | Binding.ThrowingCall(_, _, _) => true,
+        Binding.Function(_) | Binding.ValueReceiverCall(_) | Binding.ClosureEnvCall(_) | Binding.CaptureCall(_, _, _) | Binding.ThrowingCall(_, _, _) => true,
         _ => false
     }
     if !direct { return try builtin_call(mut state, source, facts, context, mut types, id, callee_id, arguments) }
     var is_value_receiver = false
+    var is_closure_env_call = false
     let target = match binding {
         Binding.Function(found) => found,
         Binding.ValueReceiverCall(found) => {
             is_value_receiver = true
+            found
+        },
+        Binding.ClosureEnvCall(found) => {
+            is_closure_env_call = true
             found
         },
         Binding.CaptureCall(found, _, vr) => {
@@ -2384,23 +2389,31 @@ fn call(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, rea
     if target.module_index >= context.offsets.len() { throw Unsupported(item.span, 1767u32) }
     let index = context.offsets[target.module_index] + target.index
     if index >= context.signatures.len() { throw Unsupported(item.span, 1769u32) }
-    let actual_callee = if node(source, callee_id).kind.is(NodeKind.GenericApply) && arity(node(source, callee_id)) > 0usize {
-        child(source.syntax, node(source, callee_id), 0usize)
-    } else { callee_id }
-    let callee_node = node(source, actual_callee)
-    let base_is_value = callee_node.kind.is(NodeKind.Field) && arity(callee_node) == 2usize && {
-        let base_id = child(source.syntax, callee_node, 0usize)
-        let base_node = node(source, base_id)
-        facts.expression(base_id).is_present() ||
-            (base_node.kind.is(NodeKind.Name) && state.lookup(text(source, base_node.span)).is_present())
-    }
-    let method = callee_node.kind.is(NodeKind.Field) && (is_value_receiver || (context.signatures[index].has_receiver && base_is_value))
-    if method {
-        if !callee_node.kind.is(NodeKind.Field) || arity(callee_node) != 2usize { throw Unsupported(item.span, 1782u32) }
-        var with_receiver = List<NodeId>()
-        with_receiver.push(child(source.syntax, callee_node, 0usize))
-        for position in 0usize..arguments.len() { { let copied0 = arguments[position]; with_receiver.push(copied0) } }
-        arguments = take with_receiver
+    var method = false
+    if is_closure_env_call {
+        var with_env = List<NodeId>()
+        with_env.push(callee_id)
+        for position in 0usize..arguments.len() { { let copied0 = arguments[position]; with_env.push(copied0) } }
+        arguments = take with_env
+    } else {
+        let actual_callee = if node(source, callee_id).kind.is(NodeKind.GenericApply) && arity(node(source, callee_id)) > 0usize {
+            child(source.syntax, node(source, callee_id), 0usize)
+        } else { callee_id }
+        let callee_node = node(source, actual_callee)
+        let base_is_value = callee_node.kind.is(NodeKind.Field) && arity(callee_node) == 2usize && {
+            let base_id = child(source.syntax, callee_node, 0usize)
+            let base_node = node(source, base_id)
+            facts.expression(base_id).is_present() ||
+                (base_node.kind.is(NodeKind.Name) && state.lookup(text(source, base_node.span)).is_present())
+        }
+        method = callee_node.kind.is(NodeKind.Field) && (is_value_receiver || (context.signatures[index].has_receiver && base_is_value))
+        if method {
+            if !callee_node.kind.is(NodeKind.Field) || arity(callee_node) != 2usize { throw Unsupported(item.span, 1782u32) }
+            var with_receiver = List<NodeId>()
+            with_receiver.push(child(source.syntax, callee_node, 0usize))
+            for position in 0usize..arguments.len() { { let copied0 = arguments[position]; with_receiver.push(copied0) } }
+            arguments = take with_receiver
+        }
     }
     // Evaluate arguments in written source order, then place each into its parameter slot.
     let expects = context.signatures[index].parameters.len()
@@ -2807,7 +2820,13 @@ fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
             leave(mut state, types, value, true, item.span)
             return BorrowValue(none, TypeId.unknown(), ValueAccess.Owned)
         },
-        NodeKind.Closure => { return try closure(mut state, source, facts, context, mut types, id) },
+        NodeKind.Closure => {
+            if let present(fact) = facts.expression(id), let present(Binding.ClosureConstruct(_)) = fact.binding {
+                let ty = fact_type(mut types, facts, id).or(TypeId.unknown())
+                return state.emit(BorrowOp.Construct, ty, ValueAccess.Owned, List<BorrowValue>(), none, item.span)
+            }
+            return try closure(mut state, source, facts, context, mut types, id)
+        },
         NodeKind.Coalesce => {
             if arity(item) != 2usize { throw Unsupported(item.span, 2170u32) }
             let value = try expression(mut state, source, facts, context, mut types, child(source.syntax, item, 0usize))

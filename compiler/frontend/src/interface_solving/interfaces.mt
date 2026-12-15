@@ -1321,6 +1321,70 @@ extend Table {
         result
     }
 
+    pub fn enum_instance_method(target: EnumId, read method: List<u8>, span: Span): FunctionId? throws CheckError {
+        let self_key = Pointee.Enumeration(target).identity_key()
+        var result: FunctionId? = none
+        for definition in self.declarations.as_slice() {
+            if definition.unsafe_interface { continue }
+            let instance = if definition.abstract_methods.contains_key(method) {
+                var match_index: usize? = none
+                var self_match: usize? = none
+                var ordinary_count = 0usize
+                for entry in definition.ordinary {
+                    if entry.key.0 != 2u8 || entry.key.1 != target.module_index || entry.key.2 != target.index { continue }
+                    ordinary_count += 1usize
+                    match_index = present(entry.value)
+                    if entry.key.3.is_empty() || (entry.key.3.len() == 1usize && entry.key.3[0usize] == self_key) {
+                        self_match = present(entry.value)
+                    }
+                }
+                if ordinary_count > 1usize {
+                    match_index = if self_match.is_present() { self_match } else {
+                        throw CheckError(CheckPhase.Type, span, "receiver method is ambiguous across interfaces")
+                    }
+                }
+                if match_index.is_none() {
+                    var fallback_count = 0usize
+                    var self_fallback: usize? = none
+                    for entry in definition.fallbacks {
+                        if entry.key.0 != 2u8 || entry.key.1 != target.module_index || entry.key.2 != target.index || definition.ordinary.contains_key(entry.key) { continue }
+                        fallback_count += 1usize
+                        match_index = present(entry.value)
+                        if entry.key.3.is_empty() || (entry.key.3.len() == 1usize && entry.key.3[0usize] == self_key) {
+                            self_fallback = present(entry.value)
+                        }
+                    }
+                    if fallback_count > 1usize {
+                        match_index = if self_fallback.is_present() { self_fallback } else {
+                            throw CheckError(CheckPhase.Type, span, "receiver method is ambiguous across interfaces")
+                        }
+                    }
+                }
+                match_index
+            } else {
+                if !definition.parameters.is_empty() && !definition.parameters[0usize].self_default { continue }
+                let present(contract) = definition.methods.get(method) else { continue }
+                if !contract.has_receiver { continue }
+                var args = List<Pointee>()
+                if !definition.parameters.is_empty() {
+                    match capture definition.complete_arguments(Target.Enumeration(target), mut args, span) {
+                        success(_) => {},
+                        failure(_) => { continue }
+                    }
+                }
+                let lookup_key = if args.is_empty() { Target.Enumeration(target).key(List<Pointee>().as_slice()) } else { Target.Enumeration(target).key(args.as_slice()) }
+                if let present(index) = definition.ordinary.get(lookup_key) { present(*index) }
+                else if let present(index) = definition.fallbacks.get(lookup_key) { present(*index) }
+                else { none }
+            }
+            let present(instance) = instance else { continue }
+            let present(selected) = self.witness_method(instance, method) else { continue }
+            if result.is_present() { throw CheckError(CheckPhase.Type, span, "receiver method is ambiguous across interfaces") }
+            result = present(selected)
+        }
+        result
+    }
+
     pub fn has_interfaces(): bool { !self.declarations.is_empty() }
 
     pub fn visibility(index: usize): ModuleVisibility { self.declarations[index].visibility }

@@ -1,4 +1,4 @@
-import alloc.vec.{ List }
+import alloc.vec.{ List, with_capacity }
 import mettle_foundation.{ Diagnostics, Span }
 import mettle_frontend.{ Binding, BodyFacts, CheckedModule, MutArgument, SourceFile, SourceModule, source_file }
 import mettle_ir.{ ExtOp, FunctionId, Operation, StaticId, Terminator }
@@ -110,6 +110,46 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
     let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(span) }
     if let present(Binding.DirectCallbackArgument) = fact.binding {
         builder.emit(Operation.Unit, Scalar.Unit, span)
+        return
+    }
+    if let present(Binding.ClosureConstruct(env_id)) = fact.binding {
+        let env_fields = read checked[env_id.module_index].products[env_id.index].fields
+        var field_slots = with_capacity<usize>(env_fields.len())
+        var fi = 0usize
+        for entry in expressions.captures.as_slice() {
+            if entry.closure.index != id.index { continue }
+            let source_slot = if entry.parameter { signature.local_count + entry.source } else { entry.source }
+            let fty = if fi < env_fields.len() {
+                try field_data_type(mut builder.types, env_fields[fi].field_type, span)
+            } else { DataType.from_scalar(Scalar.Unit) }
+            let value = if entry.owned {
+                let consumed = try builder.consume_local(source_slot, span)
+                try builder.take_value(consumed, span)
+            } else if builder.types.as_place(fty).is_present() {
+                let raw = if entry.parameter {
+                    try parameter_value(mut builder, expressions, signature, entry.source, span)
+                } else {
+                    let pos = try builder.local_position(source_slot, span)
+                    builder.locals[pos].value
+                }
+                if builder.types.as_place(raw.value_type).is_present() { raw }
+                else {
+                    try builder.address(raw, span)
+                    try builder.pop_value(span)
+                }
+            } else if entry.parameter {
+                let input = try parameter_value(mut builder, expressions, signature, entry.source, span)
+                try builder.load(input, span)
+            } else {
+                let pos = try builder.local_position(source_slot, span)
+                try builder.load(builder.locals[pos].value, span)
+            }
+            field_slots.push(value.slot)
+            fi += 1usize
+        }
+        let pty = builder.types.product_data(env_id)
+        builder.emit_value(Operation.Construct(env_id, take field_slots), pty, span)
+        if owns_value(checked, builder.types, pty) { try builder.protect(pty, span) }
         return
     }
     if let present(Binding.NumericCast(operand)) = fact.binding {
@@ -244,6 +284,28 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
     }
     if let present(operand) = byte_pointer_operand {
         builder.work.push(Work.BytePointer(id))
+        builder.work.push(Work.Evaluate(operand))
+        return
+    }
+    if let present(Binding.OptionalClone(operand, _)) = fact.binding {
+        builder.work.push(Work.BytePointer(id))
+        var target = operand
+        while parsed.nodes[target.index as usize].kind.is(NodeKind.Group) {
+            target = child(parsed, parsed.nodes[target.index as usize], 0usize)
+        }
+        let rn = parsed.nodes[target.index as usize]
+        if rn.kind.is(NodeKind.Field),
+            let present(rf) = expressions.expression(target),
+            let present(Binding.Project(_, _) | Binding.ProjectPlace(_, _) | Binding.LoadField(_, _)) = rf.binding {
+            return
+        }
+        if rn.kind.is(NodeKind.Name),
+            let present(of) = expressions.expression(target),
+            let present(Binding.TakeOwned(o_param, o_idx)) = of.binding {
+            let slot_id = if o_param { signature.local_count + o_idx } else { o_idx }
+            builder.work.push(Work.CopyOptional(slot_id, rn.span, false))
+            return
+        }
         builder.work.push(Work.Evaluate(operand))
         return
     }
@@ -1079,6 +1141,27 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                         }
                     }
                 }
+            }
+            if let present(Binding.ClosureEnvCall(_)) = fact.binding {
+                let supplied_args = (arguments.children.end - arguments.children.begin) as usize
+                builder.work.push(Work.Call(id, supplied_args + 1usize))
+                var position = arguments.children.end
+                while position > arguments.children.begin {
+                    position -= 1u32
+                    let arg_id = parsed.children[position as usize]
+                    if let present(borrowed) = expressions.mutable_argument(arg_id) {
+                        builder.work.push(Work.Borrow(borrowed, parsed.nodes[arg_id.index as usize].span, false))
+                    } else {
+                        builder.work.push(Work.Evaluate(arg_id))
+                    }
+                }
+                let callee_id = child(parsed, item, 0usize)
+                if let present(borrowed) = expressions.mutable_argument(callee_id) {
+                    builder.work.push(Work.Borrow(borrowed, parsed.nodes[callee_id.index as usize].span, true))
+                } else {
+                    builder.work.push(Work.Evaluate(callee_id))
+                }
+                return
             }
             let receiver_node = if callee.kind.is(NodeKind.Field) { present(child(parsed, callee, 0usize)) } else { none }
             let method_receiver = if let present(base) = receiver_node { expressions.mutable_argument(base) } else { none }

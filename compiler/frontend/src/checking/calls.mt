@@ -17,6 +17,7 @@ import super.receiver_calls.{ ReceiverCall, check_receiver_call, check_sort_call
 import super.store_support.{ copy_payload_to_store_id, generic_arg_erased, generic_arg_is_slice, generic_arg_is_text, generic_arg_optional_payload, generic_arg_pointee, generic_arg_product, generic_arg_scalar, generic_arg_slice_element, identity_to_generic_arg, identity_to_value_type, mode_is_mut, mode_is_read, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_text, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_scalar, value_type_to_store_id }
 import super.super.interface_solving.interfaces
 import super.super.resolution.name_lookup.same_type_identity
+import super.super.resolution.intrinsics.intrinsic_root
 import super.loans.{ LoanMode, PlaceRoot, PlacePath }
 
 fn ref_cell_constructor<region r>(read context: Context<region r>, mut body: Body, callee: SyntaxNode,
@@ -74,6 +75,94 @@ fn ref_cell_constructor<region r>(read context: Context<region r>, mut body: Bod
     true
 }
 
+fn builtin_wrapper_origin<region r>(read context: Context<region r>, read body: Body, callee: SyntaxNode): ProductId? throws CheckError {
+    let parsed = read context.source.syntax
+    if !callee.kind.is(NodeKind.Field) { return none }
+    let bytes = context.source.bytes.as_slice()
+    if (try name(bytes, parsed, node(parsed, child(parsed, callee, 1u32)))).as_slice() != b"new" { return none }
+    let owner = node(parsed, child(parsed, callee, 0u32))
+    let present(core_root) = context.libraries.get(b"core".to_vec()) else { return none }
+    if let present(cell_mod) = declared_module(context.sources, *core_root, b"cell".to_vec()) {
+        if let present(root) = take try intrinsic_root(context, owner, b"Cell", b"cell"),
+            unshadowed_core(context, body, root),
+            let present(found) = context.declarations[cell_mod.index].type_names.get(b"Cell".to_vec()),
+            let NominalType.Product(origin) = *found { return present(origin) }
+        if let present(root) = take try intrinsic_root(context, owner, b"UnsafeCell", b"cell"),
+            unshadowed_core(context, body, root),
+            let present(found) = context.declarations[cell_mod.index].type_names.get(b"UnsafeCell".to_vec()),
+            let NominalType.Product(origin) = *found { return present(origin) }
+    }
+    if let present(mem_mod) = declared_module(context.sources, *core_root, b"mem".to_vec()) {
+        if let present(root) = take try intrinsic_root(context, owner, b"MaybeUninit", b"mem"),
+            unshadowed_core(context, body, root),
+            let present(found) = context.declarations[mem_mod.index].type_names.get(b"MaybeUninit".to_vec()),
+            let NominalType.Product(origin) = *found { return present(origin) }
+        if let present(root) = take try intrinsic_root(context, owner, b"ManuallyDrop", b"mem"),
+            unshadowed_core(context, body, root),
+            let present(found) = context.declarations[mem_mod.index].type_names.get(b"ManuallyDrop".to_vec()),
+            let NominalType.Product(origin) = *found { return present(origin) }
+    }
+    if owner.kind.is(NodeKind.Name),
+        let present(NominalType.Product(origin)) = try visible_nominal(context, context.owner.module_index, try name(bytes, parsed, owner), owner.span) {
+        let oname = context.declarations[origin.module_index].products[origin.index].name.as_slice()
+        if let present(cell_mod) = declared_module(context.sources, *core_root, b"cell".to_vec()),
+            origin.module_index == cell_mod.index && (oname == b"Cell" || oname == b"UnsafeCell") {
+            return present(origin)
+        }
+        if let present(mem_mod) = declared_module(context.sources, *core_root, b"mem".to_vec()),
+            origin.module_index == mem_mod.index && (oname == b"MaybeUninit" || oname == b"ManuallyDrop") {
+            return present(origin)
+        }
+    }
+    none
+}
+
+fn builtin_cell_constructor<region r>(read context: Context<region r>, mut body: Body, callee: SyntaxNode,
+    arguments: SyntaxNode, id: NodeId, reachable: bool, expected: ValueType?): bool throws CheckError {
+    let parsed = read context.source.syntax
+    let present(origin) = try builtin_wrapper_origin(context, body, callee) else { return false }
+    if arguments.children.end - arguments.children.begin != 1u32 {
+        throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+    }
+    let argument = child(parsed, arguments, 0u32)
+    let span = node(parsed, argument).span
+    let expected_prod = match expected {
+        present(ValueType.Product(p)) => present(p),
+        present(ValueType.Store(tid)) => store_product_id(context, tid),
+        _ => none
+    }
+    let matched_expected = if let present(p) = expected_prod,
+        let present(app) = context.declarations[p.module_index].products[p.index].application.as_view(),
+        app.origin.is(origin), !context.layouts[p.module_index][p.index].fields.is_empty() {
+        present(p)
+    } else { none }
+    let expected_payload = if let present(p) = matched_expected {
+        let fields = read context.layouts[p.module_index][p.index].fields
+        present(try value_field_type(context.types.store, fields[0usize].field_type, span))
+    } else { none }
+    let actual = try consuming_operand(context, mut body, argument, reachable, expected_payload)
+    let present(value) = actual else {
+        body.record(id, Fact(none, none, none))
+        return true
+    }
+    if let present(ty) = expected_payload { try require_value_type(context, mut body, actual, ty, span) }
+    if let ValueType.Integer(_) = value {
+        let scalar = body.integers.known(value).or(Scalar.I32)
+        try require_type(context.types.store, mut body, actual, ValueType.Concrete(scalar), span)
+    }
+    let prod = if let present(p) = matched_expected { p } else {
+        let present(tid) = value_type_to_store_id(context.types.store, body.integers, value) else { throw unsupported(span) }
+        let ga = GenericArgument.Store(tid)
+        let present(found) = dependent_product_instance(context.declarations, origin, ga) else {
+            body.product_demand = present(ProductDemand.UnaryDefault(origin, ga, span))
+            throw unsupported(span)
+        }
+        found
+    }
+    body.record(id, Fact(present(ValueType.Product(prod)), present(Binding.Construct(prod)), none))
+    true
+}
+
 internal fn call_expression<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
     id: NodeId, reachable: bool, byte_view: bool, expected_value: ValueType?, capturing: bool,
     projecting: bool, scoped_argument: bool): ValueType? throws CheckError {
@@ -83,6 +172,10 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
     let arguments = node(parsed, child(parsed, item, 1))
     let callee_id = child(parsed, item, 0u32)
     if !body.required_constant && try ref_cell_constructor(context, mut body, callee, arguments, id, reachable, expected_value) {
+        if capturing { throw unsupported(item.span) }
+        return checked_fact(body, id).or_panic().scalar
+    }
+    if !body.required_constant && try builtin_cell_constructor(context, mut body, callee, arguments, id, reachable, expected_value) {
         if capturing { throw unsupported(item.span) }
         return checked_fact(body, id).or_panic().scalar
     }
@@ -142,6 +235,29 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
         }
         return finish_expression(mut body, id, result, present(Binding.ClosureCall(closure)), byte_view)
     }
+    if !body.required_constant && callee.kind.is(NodeKind.Name),
+        let present(found) = context.resolve(body, try name(bytes, parsed, callee)),
+        let present(env_id) = match found.scalar {
+            present(ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.MutReceiverResult(p)) => present(p),
+            present(ValueType.Store(tid)) => super.store_support.store_product_id(context, tid),
+            _ => none
+        },
+        let present(invoke_fn) = context.declarations[env_id.module_index].closure_product_fns.get(env_id.index) {
+        let invoke_fn = *invoke_fn
+        let sig = read context.declarations[invoke_fn.module_index].functions[invoke_fn.index]
+        let supplied = (arguments.children.end - arguments.children.begin) as usize
+        if supplied + 1usize != sig.parameters.len() {
+            throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+        }
+        var completes = try call_argument(context, mut body, callee_id, reachable, sig.parameters[0usize])
+        for pos in 0usize..supplied {
+            let arg = child(parsed, arguments, pos as u32)
+            completes = (try call_argument(context, mut body, arg, reachable && completes, sig.parameters[pos + 1usize])) && completes
+        }
+        let value = if !completes || sig.result.is_scalar(Scalar.Never) { none }
+            else { present(ValueType.from_result(context.types.store, sig.result)) }
+        return finish_expression(mut body, id, value, present(Binding.ClosureEnvCall(invoke_fn)), byte_view)
+    }
     let indirect = if body.required_constant { false }
         else if callee.kind.is(NodeKind.Name), let present(found) = context.resolve(body, try name(bytes, parsed, callee)) {
             match found.scalar {
@@ -152,6 +268,26 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
         } else { callee.kind.is(NodeKind.Group) }
     if indirect {
         let target = try expression(context, mut body, callee_id, reachable)
+        if let present(env_id) = match target {
+            present(ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.MutReceiverResult(p)) => present(p),
+            present(ValueType.Store(tid)) => super.store_support.store_product_id(context, tid),
+            _ => none
+        }, let present(invoke_fn) = context.declarations[env_id.module_index].closure_product_fns.get(env_id.index) {
+            let invoke_fn = *invoke_fn
+            let sig = read context.declarations[invoke_fn.module_index].functions[invoke_fn.index]
+            let supplied = (arguments.children.end - arguments.children.begin) as usize
+            if supplied + 1usize != sig.parameters.len() {
+                throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+            }
+            var completes = true
+            for pos in 0usize..supplied {
+                let arg = child(parsed, arguments, pos as u32)
+                completes = (try call_argument(context, mut body, arg, reachable && completes, sig.parameters[pos + 1usize])) && completes
+            }
+            let value = if !completes || sig.result.is_scalar(Scalar.Never) { none }
+                else { present(ValueType.from_result(context.types.store, sig.result)) }
+            return finish_expression(mut body, id, value, present(Binding.ClosureEnvCall(invoke_fn)), byte_view)
+        }
         if let present(ValueType.Store(tid)) = target {
             let (inner_tid, _, _) = store_unwrap_view(context, tid)
             let store = read context.types.store
@@ -1362,22 +1498,30 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 backing = common
                 continue
             }
-            if let present((target, _, PointerAccess.Read)) = context.types.store.field_region_product_of(field.field_type) {
+            let region_product_field = if let present((target, _, access)) = context.types.store.field_region_product_of(field.field_type) {
+                present((target, access))
+            } else if let present((target, access)) = context.types.store.product_place(fdt) {
+                present((target, access))
+            } else { none }
+            if let present((target, access)) = region_product_field {
                 completes = (try call_argument(context, mut body, argument, reachable && completes,
-                    context.types.store.place(Pointee.Product(target), PointerAccess.Read))) && completes
-                if let present(source) = body.mutable_arguments.get(argument.index), let super.super.MutArgument.Temporary(_) = *source {
+                    context.types.store.place(Pointee.Product(target), access))) && completes
+                if let PointerAccess.Read = access,
+                    let present(source) = body.mutable_arguments.get(argument.index), let super.super.MutArgument.Temporary(_) = *source {
                     throw CheckError(CheckPhase.Region, span, "a stored read view requires a stable backing place")
                 }
-                var operand = ungroup(parsed, argument)
-                let item = node(parsed, operand)
-                if item.kind.is(NodeKind.Unary) { operand = ungroup(parsed, child(parsed, item, 0u32)) }
-                let origin = if let present(fact) = checked_fact(body, operand),
-                    let present(Binding.Parameter(index)) = fact.binding,
-                    context.types.store.is_receiver_borrow(context.declarations[context.owner.module_index].functions[context.owner.index].parameters[index]) {
-                    SliceBacking.Parameter(index)
-                } else { SliceBacking.Anonymous }
-                let present(common) = backing.common(origin) else { throw unsupported(span) }
-                backing = common
+                if state.region_field.is_present() {
+                    var operand = ungroup(parsed, argument)
+                    let item = node(parsed, operand)
+                    if item.kind.is(NodeKind.Unary) { operand = ungroup(parsed, child(parsed, item, 0u32)) }
+                    let origin = if let present(fact) = checked_fact(body, operand),
+                        let present(Binding.Parameter(index)) = fact.binding,
+                        context.types.store.is_receiver_borrow(context.declarations[context.owner.module_index].functions[context.owner.index].parameters[index]) {
+                        SliceBacking.Parameter(index)
+                    } else { SliceBacking.Anonymous }
+                    let present(common) = backing.common(origin) else { throw unsupported(span) }
+                    backing = common
+                }
                 continue
             }
             if let present(nested) = context.types.store.product_of(fdt),
@@ -1754,7 +1898,7 @@ fn infer_from_result_annotation<region r>(read context: Context<region r>, mut b
 
 fn should_delegate_to_specialize<region r>(read context: Context<region r>, read signature: GenericSignature,
     expected_value: ValueType?, declaration: FunctionDeclaration): bool {
-    if !signature.const_parameters.is_empty() { return true }
+    if !signature.const_parameters.is_empty() || !signature.regions.is_empty() { return true }
     // A multi-argument product result (`Map<K, V>`, `List<T, A>`) is kept as Unit in the signature;
     // only specialize_typed_call resolves or materializes the applied product result.
     if let GenericType.Store(tid) = signature.result, tid.same(mettle_types.store.records.TypeId.unit()) {
@@ -2509,7 +2653,8 @@ fn generic_application_call<region r>(read context: Context<region r>, mut body:
         } else if !path.kind.is(NodeKind.Name) { ok = false }
         if ok, let success(sp) = take capture name(bytes, parsed, id_node),
             let success(present(NominalType.Product(origin))) = capture visible_nominal(context, m_idx, sp, path.span),
-            !context.declarations[origin.module_index].products[origin.index].parameters.is_empty() {
+            !context.declarations[origin.module_index].products[origin.index].parameters.is_empty() ||
+                !context.declarations[origin.module_index].products[origin.index].regions.is_empty() {
             present(origin)
         } else { none }
     }
@@ -2523,7 +2668,9 @@ fn generic_application_call<region r>(read context: Context<region r>, mut body:
         let expected_matching = if let present(ep) = exp_prod,
             let present(app) = context.declarations[ep.module_index].products[ep.index].application.as_view(),
             app.origin.is(origin) { present(ep) } else { none }
-        let product = if let present(ep) = expected_matching { ep } else {
+        let product = if context.declarations[origin.module_index].products[origin.index].parameters.is_empty() {
+            origin
+        } else if let present(ep) = expected_matching { ep } else {
             let present(product_ref) = context.declarations[context.owner.module_index].product_applications.get(callee.span.begin) else {
                 body.product_demand = present(ProductDemand.GenericApplyProduct(scope, child(parsed, item, 0u32), callee.span))
                 throw unsupported(callee.span)

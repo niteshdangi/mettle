@@ -4,11 +4,11 @@ import core.text.Text
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, EffectPayload, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
-import super.super.{ Binding, CheckError, CheckPhase, CheckedPlace, ConstantType, Context, Body, Fact, FunctionId, GenericArgument, InherentOwner, IntegerMethod, MutArgument, NominalType, ProductDemand, ValueType, append_usize_decimal, bound_instance_method, check_pointer_method, checked_fact, checked_place, child, constant_target, consuming_operand, copy_payload_from_pointee, declared_module, default_witness_method, dependent_product_instance, encode_hash_type, enumeration, expression, field_value_base, finish_expression, has_generic_extension_member, inherent_instance_target, inherent_method_declaration, loan_place, module_target, name, node, operator_span, place_argument, pointer_method, raw_witness_call, record_read_wrappers, ref_cell_payload, require_call_safety, require_type, scalar_witness_method, source_file, specialize_consuming_method, specialize_read_call, specialize_typed_call, take_owned_place, tuple_key_from_values, ungroup, unsupported }
+import super.super.{ Binding, CheckError, CheckPhase, CheckedPlace, ConstantType, Context, Body, Fact, FunctionId, GenericArgument, InherentOwner, IntegerMethod, MutArgument, NominalType, ProductDemand, ValueType, append_usize_decimal, bound_instance_method, check_pointer_method, checked_fact, checked_place, child, constant_target, consuming_operand, copy_payload_from_pointee, declared_module, default_witness_method, dependent_product_instance, encode_hash_type, enum_witness_method, enumeration, expression, field_value_base, finish_expression, has_generic_extension_member, inherent_instance_target, inherent_method_declaration, loan_place, module_target, name, node, operator_span, place_argument, pointer_method, raw_witness_call, record_read_wrappers, ref_cell_payload, require_call_safety, require_type, scalar_witness_method, source_file, specialize_consuming_method, specialize_read_call, specialize_typed_call, take_owned_place, tuple_key_from_values, ungroup, unsupported }
 import super.super.resolution.intrinsics.{ pointer_pointee, require_pointer_value_type }
 import super.patterns.{ coerce_placeholder_value, enum_owner }
 import super.loans.LoanMode
-import super.places.indexed_loan_base
+import super.places.{ indexed_loan_base, safe_view_operand }
 import super.erasure.{ erased_call, erased_local, store_erased_shape }
 import super.store_support.{ copy_payload_to_store_id, identity_to_generic_arg, identity_to_value_type, is_mutable_slice_value, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 import super.super.interface_solving.interfaces
@@ -420,10 +420,15 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             return try check_nominal_receiver(context, mut body, id, callee, arguments, member,
                 base, receiver_node, receiver_id, operand, placed, input, product, sized,
                 explicit, reachable, capturing, byte_view)
-        } else if enum_input.is_present(), let present(place) = placed.as_view(),
-            let present(target) = try default_witness_method(context, place, member) {
-            try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared, false)
-            record_read_wrappers(mut body, parsed, base, receiver_id, input)
+        } else if let present(enumeration) = enum_input,
+            let present(target) = try enum_witness_method(context, enumeration, placed, member) {
+            let base_idx = base.index
+            if let present(place) = placed.as_view() {
+                try loan_place(mut body, place, NodeId(base_idx), operand, receiver_node.span, reachable, LoanMode.Shared, false)
+            } else {
+                let _ = body.mutable_arguments.insert(base_idx + 0u32, MutArgument.Temporary(receiver_id))
+            }
+            record_read_wrappers(mut body, parsed, NodeId(base_idx), receiver_id, input)
             value_receiver = true
             instance = present(target)
         } else if let present(enumeration) = enum_input,
@@ -611,6 +616,24 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                 body.record(id, Fact(result, check_bind, none))
                 return present(ReceiverCall.Checked(result))
             }
+            if spelling == b"clone" {
+                if !value_is_owned(context, input) {
+                    body.record(id, Fact(input, present(Binding.Ext(3u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+                    return present(ReceiverCall.Checked(input))
+                }
+                if let mettle_types.CopyPayload.Product(pp) = payload {
+                    if let present(d) = context.declarations[pp.module_index].inherent_methods.get((0u8, pp.index, b"clone".to_vec())),
+                        let present(fi) = context.declarations[d.module_index].definition_ids[d.index] {
+                        let clone_fn = FunctionId(d.module_index, fi)
+                        body.record(id, Fact(input, present(Binding.OptionalClone(receiver_id, clone_fn)), none))
+                        return present(ReceiverCall.Checked(input))
+                    } else if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
+                        context.libraries, pp, b"clone".to_vec(), false) {
+                        body.product_demand = present(ProductDemand.GenericMethod(pp, b"clone".to_vec(), receiver_span))
+                        throw unsupported(receiver_span)
+                    }
+                }
+            }
             if spelling == b"or_panic" {
                 let result = present(ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload)))
                 body.record(id, Fact(result, present(Binding.OptionalUnwrap(receiver_id)), none))
@@ -701,6 +724,26 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                     let result = present(ValueType.Concrete(Scalar.Bool))
                     body.record(id, Fact(result, present(Binding.OptionalCheck(receiver_id, spelling == b"is_present")), none))
                     return present(ReceiverCall.Checked(result))
+                }
+                if spelling == b"clone" {
+                    if !value_is_owned(context, present(ValueType.Store(inner_tid))) {
+                        let res = present(ValueType.Store(inner_tid))
+                        body.record(id, Fact(res, present(Binding.Ext(3u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+                        return present(ReceiverCall.Checked(res))
+                    }
+                    if let present(pp) = store_product_id(context, pay_tid) {
+                        if let present(d) = context.declarations[pp.module_index].inherent_methods.get((0u8, pp.index, b"clone".to_vec())),
+                            let present(fi) = context.declarations[d.module_index].definition_ids[d.index] {
+                            let clone_fn = FunctionId(d.module_index, fi)
+                            let res = present(ValueType.Store(inner_tid))
+                            body.record(id, Fact(res, present(Binding.OptionalClone(receiver_id, clone_fn)), none))
+                            return present(ReceiverCall.Checked(res))
+                        } else if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
+                            context.libraries, pp, b"clone".to_vec(), false) {
+                            body.product_demand = present(ProductDemand.GenericMethod(pp, b"clone".to_vec(), receiver_span))
+                            throw unsupported(receiver_span)
+                        }
+                    }
                 }
                 if spelling == b"or_panic" {
                     let result = present(pay_val)
@@ -1306,24 +1349,24 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         let w0 = try context.declarations[context.owner.module_index].interfaces.safe_instance_method(
             product, mname.as_slice().to_vec(), member.span, !returned_view)
         if w0.is_present() { w0 }
-        else if product.module_index != context.owner.module_index {
-            let w1 = try context.declarations[product.module_index].interfaces.safe_instance_method(
-                product, mname.as_slice().to_vec(), member.span, !returned_view)
-            if w1.is_present() { w1 }
-            else if (spelling == b"cmp" || spelling == b"partial_cmp" || spelling == b"eq" || spelling == b"ne" ||
-                spelling == b"lt" || spelling == b"le" || spelling == b"gt" || spelling == b"ge"),
-                let present(core_root) = context.libraries.get(b"core".to_vec()),
-                let present(cmp_mod) = declared_module(context.sources, *core_root, b"cmp".to_vec()) {
-                try context.declarations[cmp_mod.index].interfaces.safe_instance_method(
-                    product, mname.as_slice().to_vec(), member.span, !returned_view)
-            } else { none }
-        } else if (spelling == b"cmp" || spelling == b"partial_cmp" || spelling == b"eq" || spelling == b"ne" ||
-            spelling == b"lt" || spelling == b"le" || spelling == b"gt" || spelling == b"ge"),
-            let present(core_root) = context.libraries.get(b"core".to_vec()),
-            let present(cmp_mod) = declared_module(context.sources, *core_root, b"cmp".to_vec()) {
-            try context.declarations[cmp_mod.index].interfaces.safe_instance_method(
-                product, mname.as_slice().to_vec(), member.span, !returned_view)
-        } else { none }
+        else if product.module_index != context.owner.module_index,
+            let present(w1) = try context.declarations[product.module_index].interfaces.safe_instance_method(
+                product, mname.as_slice().to_vec(), member.span, !returned_view) {
+            present(w1)
+        } else {
+            var found_w: interfaces.InstanceMethod? = none
+            for mod_i in 0usize..context.declarations.len() {
+                if mod_i == context.owner.module_index || mod_i == product.module_index { continue }
+                if let present(wm) = try context.declarations[mod_i].interfaces.safe_instance_method(
+                    product, mname.as_slice().to_vec(), member.span, !returned_view) {
+                    if found_w.is_present() {
+                        throw CheckError(CheckPhase.Type, member.span, "receiver method is ambiguous across interfaces")
+                    }
+                    found_w = present(wm)
+                }
+            }
+            found_w
+        }
     } else { none }
     if let present(interfaces.InstanceMethod.Generic(declaration, definition, instance_index)) = witness {
         if explicit.is_present() { throw unsupported(receiver_node.span) }
@@ -1405,12 +1448,18 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                     let err_name = if is_mut { b"BorrowMutError".to_vec() } else { b"BorrowError".to_vec() }
                     if let present(found_err) = context.declarations[cell_mod.index].type_names.get(err_name),
                         let NominalType.Product(err_prod) = *found_err {
+                        if let present(place) = placed.as_view() {
+                            try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared)
+                        }
                         let outcome = OutcomeType(EffectPayload.Value(mettle_types.CopyPayload.Product(guard_prod)), EffectPayload.Value(mettle_types.CopyPayload.Product(err_prod)))
                         let res = present(ValueType.Outcome(outcome))
                         body.record(id, Fact(res, present(Binding.Ext(36u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
                         return ReceiverCall.Checked(res)
                     }
                 } else {
+                    if let present(place) = placed.as_view() {
+                        try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared)
+                    }
                     let res = present(ValueType.Product(guard_prod))
                     body.record(id, Fact(res, present(Binding.Ext(15u8, 4u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
                     return ReceiverCall.Checked(res)
@@ -1495,12 +1544,18 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                             let err_name = if is_mut { b"BorrowMutError".to_vec() } else { b"BorrowError".to_vec() }
                             if let present(found_err) = context.declarations[cell_mod.index].type_names.get(err_name),
                                 let NominalType.Product(err_prod) = *found_err {
+                                if let present(place) = placed.as_view() {
+                                    try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared)
+                                }
                                 let outcome = OutcomeType(EffectPayload.Value(mettle_types.CopyPayload.Product(guard_prod)), EffectPayload.Value(mettle_types.CopyPayload.Product(err_prod)))
                                 let res = present(ValueType.Outcome(outcome))
                                 body.record(id, Fact(res, present(Binding.Ext(36u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
                                 return ReceiverCall.Checked(res)
                             }
                         } else {
+                            if let present(place) = placed.as_view() {
+                                try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared)
+                            }
                             let res = present(ValueType.Product(guard_prod))
                             body.record(id, Fact(res, present(Binding.Ext(15u8, 4u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
                             return ReceiverCall.Checked(res)
@@ -1509,11 +1564,19 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 }
             }
             if (origin_name == b"RefMut" || origin_name == b"Ref") && (spelling == b"get_mut" || spelling == b"get_ref") {
+                let is_mut = spelling == b"get_mut"
+                if let present(place) = placed.as_view() {
+                    if is_mut && !place.target.writable {
+                        throw CheckError(CheckPhase.Ownership, receiver_node.span, "mut view requires a mutable place")
+                    }
+                    try loan_place(mut body, place, base, operand, receiver_node.span, reachable,
+                        if is_mut { LoanMode.Exclusive } else { LoanMode.Shared })
+                }
                 let inner_res = if let present(pt) = context.types.store.identity_pointee(arg0) {
                     match pt {
                         Pointee.Product(p) =>
-                            present(if spelling == b"get_mut" { ValueType.Product(p) } else { ValueType.ReadProduct(p) }),
-                        Pointee.Scalar(s) => present(ValueType.Concrete(s)),
+                            present(if is_mut { ValueType.Product(p) } else { ValueType.ReadProduct(p) }),
+                        Pointee.Scalar(s) => present(ValueType.ScalarView(s, is_mut)),
                         Pointee.Enumeration(e) => present(ValueType.Enumeration(e)),
                         Pointee.Store(tid) => present(store_value_type(context, tid)),
                         _ => none
@@ -1729,6 +1792,10 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         if let present(key) = tuple_key_from_values(context.types.store, [comp, comp]),
             let present(tuple_id) = context.tuples.get(key) {
             let res = present(ValueType.Product(*tuple_id))
+            let raw_ptr_recv = if let ValueType.ByteSlicePointer(_) = actual { true } else { false }
+            if !raw_ptr_recv || (try safe_view_operand(context, body, receiver_id)) {
+                let _ = body.safe_view_nodes.insert(id.index + 0u32)
+            }
             body.record(id, Fact(res, present(Binding.Ext(33u8, split_flags, receiver_id, mid_id, NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }

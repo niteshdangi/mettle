@@ -836,6 +836,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
         if tuple {
             if let present(value) = scalar {
                 if let ValueType.ReadProduct(_) = value { throw unsupported(pattern.span) }
+                let prev_locals = body.local_count
                 match value {
                     ValueType.Product(product) => {
                         try bind_copy_tuple_pattern(context, mut body, pattern_id, product)
@@ -867,6 +868,11 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                     },
                     _ => {
                         throw CheckError(CheckPhase.Type, pattern.span, "tuple pattern requires a tuple value")
+                    }
+                }
+                if try safe_view_operand(context, body, initializer) {
+                    for slot in prev_locals..body.local_count {
+                        let _ = body.safe_view_locals.insert(slot + 0usize)
                     }
                 }
                 binding = present(Binding.TuplePattern)
@@ -1115,7 +1121,8 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                 present(ValueType.TrackedSlice(_, _)) => Binding.ArrayIndex(true),
                 present(ValueType.Store(tid)) => {
                     if let present((_, _, writable)) = store_index_info(context, tid) {
-                        if !writable {
+                        if !writable && !(node(parsed, ungroup(parsed, base)).kind.is(NodeKind.Field) &&
+                            place.path.root.parameter && place.target.writable && !place.read_only) {
                             throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read slice")
                         }
                         if store_is_bytes(context, tid) { Binding.MutableSliceIndex } else { Binding.ArrayIndex(true) }

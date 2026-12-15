@@ -172,11 +172,20 @@ internal fn safe_view_operand<region r>(read context: Context<region r>, read bo
     if body.safe_view_nodes.contains(unwrapped.index) { return true }
     if projected_scalar_view(context, body, unwrapped).is_present() { return true }
     if let present(fact) = checked_fact(body, unwrapped) {
-        if let present(Binding.Project(owner, field) | Binding.ProjectPlace(owner, field) | Binding.LoadField(owner, field)) = fact.binding,
-            stored_view_field(context, owner, field) {
-            return true
+        if let present(Binding.Project(owner, field) | Binding.ProjectPlace(owner, field) | Binding.LoadField(owner, field)) = fact.binding {
+            if stored_view_field(context, owner, field) { return true }
+            if context.declarations[owner.module_index].products[owner.index].tuple_fields.is_present() {
+                let target = node(parsed, unwrapped)
+                if target.kind.is(NodeKind.Field) && target.children.end > target.children.begin &&
+                    (try safe_view_operand(context, body, child(parsed, target, 0u32))) {
+                    return true
+                }
+            }
         }
         if let present(ValueType.ScalarView(_, _) | ValueType.ReadProduct(_) | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _)) = fact.scalar {
+            return true
+        }
+        if let present(ValueType.Store(tid)) = fact.scalar, context.types.store.is_view(tid) {
             return true
         }
     }

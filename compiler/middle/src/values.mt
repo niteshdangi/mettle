@@ -1909,7 +1909,7 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
     var temp_forget_roots = List<usize>()
     var index = count
     let call_target_opt = match fact.binding {
-        present(Binding.Function(t) | Binding.ValueReceiverCall(t) | Binding.ThrowingCall(t, _, _) | Binding.CaptureCall(t, _, _)) => present(t),
+        present(Binding.Function(t) | Binding.ValueReceiverCall(t) | Binding.ClosureEnvCall(t) | Binding.ThrowingCall(t, _, _) | Binding.CaptureCall(t, _, _)) => present(t),
         _ => none
     }
     var param_map = with_capacity<usize>(count)
@@ -2080,6 +2080,12 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
         } else if let present(writable) = need_place {
             did_borrow = true
             raw = try builder.read_value(value, item.span, writable)
+            if let present(pty) = pty_opt, !raw.value_type.is(pty),
+                builder.types.pointer_of(raw.value_type).is_present(),
+                builder.types.stored_type(pty).is_present() {
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, raw.slot)), pty, item.span)
+                raw = try builder.pop_value(item.span)
+            }
         } else {
             moved = true
             let dst_pos = if any_named { target_idx } else { position }
@@ -2096,7 +2102,7 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
     }
     let first_default = builder.owned.len()
     match fact.binding {
-        present(Binding.Function(target)) | present(Binding.ValueReceiverCall(target)) | present(Binding.ThrowingCall(target, _, _)) | present(Binding.CaptureCall(target, _, _)) => {
+        present(Binding.Function(target)) | present(Binding.ValueReceiverCall(target)) | present(Binding.ClosureEnvCall(target)) | present(Binding.ThrowingCall(target, _, _)) | present(Binding.CaptureCall(target, _, _)) => {
             let callee = read checked[target.module_index].functions[target.index]
             if !any_named && callee.c_symbol.is_none() && callee.parameters.len() == 1usize && arguments.len() == 2usize {
                 let _ = arguments.pop()
@@ -2335,7 +2341,7 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
                 }
             }
         },
-        present(Binding.Function(target) | Binding.ValueReceiverCall(target)) => {
+        present(Binding.Function(target) | Binding.ValueReceiverCall(target) | Binding.ClosureEnvCall(target)) => {
             let id = FunctionId(target.module_index, target.index)
             let callee_res = checked[target.module_index].functions[target.index].result
             let fact_res = value_type(mut builder.types, fact)

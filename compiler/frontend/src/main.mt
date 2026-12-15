@@ -56,7 +56,7 @@ import generics.obligations.{ dependent_enum_instance, dependent_enum_type, depe
     resolve_generic_obligations };
 import types.layout_queries.{ field_layout, object_layout };
 import generics.specialization.{ bound_instance_method, checked_type_identity, default_witness_method, generic_call_argument,
-    intern_specialization, named_type_identity, scalar_witness_method, specialize_call, specialize_read_call, specialize_typed_call,
+    enum_witness_method, intern_specialization, named_type_identity, scalar_witness_method, specialize_call, specialize_read_call, specialize_typed_call,
     substitute, type_query_annotation };
 import checking.places.{ cell_payload, cell_result_match, checked_fact, checked_place, constructor_field, consuming_operand, field_value_base,
     loan_place, optional_cell_deref, optional_cell_match, owned_product_field_place, place_is_borrowed, product_field,
@@ -69,7 +69,7 @@ pub import checking.body_checking.{ literal_condition, loop_label };
 import declaration.declarations.{ check_foreign_symbols, collect, resolve_defaults };
 import generics.materialization.{ append_usize_decimal, encode_hash_type, has_generic_extension_member, materialize_binary_product,
     materialize_generic_apply_product, materialize_generic_member, materialize_ref_cell, materialize_tuple, materialize_tuple_expr,
-    materialize_multi_generic, materialize_unary_default, materialize_unary_enum_default };
+    materialize_multi_generic, materialize_multi_generic_enum, materialize_unary_default, materialize_unary_enum_default };
 
 pub copy enum CheckPhase { CapturedFormat, Feature, Lex, Name, Type, Signature, Attribute, Macro, Constant, Parse, Limit, Unsafe, Ownership, Effects, Region, Assembly, Alignment }
 
@@ -524,9 +524,25 @@ enum ProductDemand {
     RegionalWitness(interfaces.InterfaceId, ProductId, Span),
     DefaultProduct(usize, ProductId, Span), GenericApplyProduct(usize, NodeId, Span), UnaryDefault(ProductId, GenericArgument, Span),
     MultiGeneric(usize, ProductId, List<TypeIdentity>, Span),
+    MultiGenericEnum(usize, EnumId, List<TypeIdentity>, Span),
     UnaryEnumDefault(EnumId, GenericArgument, Span)
 }
-copy type ClosureDemand { expression: NodeId; body: NodeId; result: DataType; contract: usize? }
+type ClosureCaptureSpec {
+    name: List<u8>
+    ty: DataType
+    writable: bool
+}
+type ClosureDemand {
+    expression: NodeId
+    body: NodeId
+    result: DataType
+    contract: usize?
+    captures: List<ClosureCaptureSpec>
+    param_names: List<List<u8>>
+    param_types: List<DataType>
+    env_closure: bool
+    taking: bool
+}
 
 pub copy type ClosureCapture {
     pub closure: NodeId
@@ -569,8 +585,9 @@ pub copy enum Binding {
     ByteArrayArgument(bool, ProductId?), ByteSliceReborrow(usize, bool, ProductId?),
     FunctionAddress(FunctionId), IndirectCall(IndirectEffect), LoadField(ProductId, usize), RawWitnessCall(FunctionId, NodeId, usize),
     DirectCallbackArgument, DirectCallbackParameter(FunctionId),
+    ClosureConstruct(ProductId), ClosureEnvCall(FunctionId),
     CaptureCall(FunctionId, OutcomeType, bool), UnwrapOutcome, Await(FunctionId, ProductId),
-    TaggedPattern(bool, usize?), TuplePattern, OptionalPattern(usize?), OptionalCheck(NodeId, bool), OptionalUnwrap(NodeId), OptionalOr(NodeId, NodeId), OutcomeCheck(NodeId, bool), OutcomeUnwrap(NodeId), EnumCast(EnumId), LetElse, TakeLocal(usize),
+    TaggedPattern(bool, usize?), TuplePattern, OptionalPattern(usize?), OptionalCheck(NodeId, bool), OptionalUnwrap(NodeId), OptionalOr(NodeId, NodeId), OptionalClone(NodeId, FunctionId), OutcomeCheck(NodeId, bool), OutcomeUnwrap(NodeId), EnumCast(EnumId), LetElse, TakeLocal(usize),
     TakeOwned(bool, usize), TakeProductField(bool, usize, usize, bool),
     Ext(u8, u8, NodeId, NodeId, NodeId), ListIndex(ProductId), ToVec(FunctionId, NodeId), ClonedToVec(FunctionId, FunctionId, NodeId),
     HashWrite(FunctionId, NodeId, NodeId), MapIndex(FunctionId, NodeId, NodeId),
@@ -800,6 +817,7 @@ pub type CheckedModule {
     pub erased_shapes: List<mettle_types.ErasedShape>
     pub types: mettle_types.TypeStore
     pub constant_helpers: Map<usize, FunctionId>
+    pub closure_envs: Map<usize, ProductId>
 }
 
 pub type SourceFile {
@@ -871,16 +889,18 @@ copy enum NominalType { Product(ProductId), Enumeration(EnumId), Interface(inter
 
 extend NominalType {
     fn is(other: NominalType): bool {
-        match (self, other) {
-            (NominalType.Product(left), NominalType.Product(right)) => left.is(right),
-            (NominalType.Enumeration(left), NominalType.Enumeration(right)) =>
-                left.module_index == right.module_index && left.index == right.index,
-            (NominalType.Interface(left), NominalType.Interface(right)) =>
-                left.module_index == right.module_index && left.index == right.index,
-            (NominalType.Alias(left), NominalType.Alias(right)) =>
-                left.module_index == right.module_index && left.index == right.index,
-            (NominalType.Text, NominalType.Text) => true,
-            _ => false
+        match self {
+            NominalType.Product(left) => if let NominalType.Product(right) = other { left.is(right) } else { false },
+            NominalType.Enumeration(left) => if let NominalType.Enumeration(right) = other {
+                left.module_index == right.module_index && left.index == right.index
+            } else { false },
+            NominalType.Interface(left) => if let NominalType.Interface(right) = other {
+                left.module_index == right.module_index && left.index == right.index
+            } else { false },
+            NominalType.Alias(left) => if let NominalType.Alias(right) = other {
+                left.module_index == right.module_index && left.index == right.index
+            } else { false },
+            NominalType.Text => if let NominalType.Text = other { true } else { false }
         }
     }
 
@@ -1024,6 +1044,10 @@ type Declarations {
     // Module 0 only: the erased shapes, and the interface (module, index) behind each.
     erased_shapes: List<mettle_types.ErasedShape>
     erased_interfaces: List<(usize, usize)>
+    closure_envs: Map<(usize, u32), (ProductId, FunctionId)>
+    closure_product_fns: Map<usize, FunctionId>
+    closure_fn_captures: Map<usize, (ProductId, List<ClosureCaptureSpec>)>
+    closure_fn_envs: Map<usize, ProductId>
 }
 
 copy enum ValueType {
@@ -2629,6 +2653,11 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                         link_all(sources, declarations, libraries, mut registry)
                         if !declarations[scope].product_applications.contains_key(span.begin) { throw unsupported(span) }
                     },
+                    present(ProductDemand.MultiGenericEnum(scope, origin, args, span)) => {
+                        try materialize_multi_generic_enum(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut registry, mut applications, scope, origin, take args, span)
+                        link_all(sources, declarations, libraries, mut registry)
+                    },
                     present(ProductDemand.UnaryEnumDefault(origin, argument, span)) => {
                         try materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, origin, argument, span)
@@ -2723,6 +2752,9 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                                                 mut registry, mut applications, origin, present(argument), span, owner),
                                         ProductDemand.MultiGeneric(scope, origin, args, span) =>
                                             capture materialize_multi_generic(sources, mut declarations, mut product_states, mounts, libraries,
+                                                mut registry, mut applications, scope, origin, take args, span),
+                                        ProductDemand.MultiGenericEnum(scope, origin, args, span) =>
+                                            capture materialize_multi_generic_enum(sources, mut declarations, mut product_states, mounts, libraries,
                                                 mut registry, mut applications, scope, origin, take args, span),
                                         ProductDemand.UnaryEnumDefault(origin, argument, span) =>
                                             capture materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
@@ -3165,6 +3197,9 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                     ProductDemand.MultiGeneric(scope, origin, args, span) =>
                         capture materialize_multi_generic(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, scope, origin, take args, span),
+                    ProductDemand.MultiGenericEnum(scope, origin, args, span) =>
+                        capture materialize_multi_generic_enum(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut registry, mut applications, scope, origin, take args, span),
                     ProductDemand.UnaryEnumDefault(origin, argument, span) =>
                         capture materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, origin, argument, span)
@@ -3192,7 +3227,29 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                 declarations[owner].parameter_owners.push(parameter_owner)
                 var names = Map<List<u8>, usize>()
                 var inputs = List<DataType>()
-                if let present(contract) = request.contract {
+                var env_product: ProductId? = none
+                if request.env_closure {
+                    let env_span = node(source_file(sources, owner).syntax, request.expression).span
+                    var cap_types = with_capacity<DataType>(request.captures.len())
+                    for ci in 0usize..request.captures.len() { cap_types.push(request.captures[ci].ty) }
+                    let (env_id, copyable) = try generics.materialization.materialize_closure_env(
+                        sources, mut declarations, mut product_states, mounts, libraries, mut registry,
+                        owner, request.expression, cap_types.as_slice(), env_span)
+                    env_product = present(env_id)
+                    let env_param = if request.taking || copyable {
+                        registry.store.product_data(env_id)
+                    } else {
+                        registry.store.place(Pointee.Product(env_id), PointerAccess.Mut)
+                    }
+                    inputs.push(env_param)
+                    for pi in 0usize..request.param_types.len() {
+                        if pi < request.param_names.len() {
+                            let _ = names.insert(request.param_names[pi].as_slice().to_vec(), pi + 1usize)
+                        }
+                        let pt = request.param_types[pi]
+                        inputs.push(pt)
+                    }
+                } else if let present(contract) = request.contract {
                     let src = source_file(sources, owner)
                     let syntax = read src.syntax
                     let closure = node(syntax, request.expression)
@@ -3222,9 +3279,19 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                     let _ = declarations[owner].member_substitutions.insert(index + 0usize, take copy_subs)
                 }
                 let key = (id.index, request.expression.index)
-                let _ = declarations[owner].closure_bodies.insert(key, FunctionId(owner, index))
+                let invoke_id = FunctionId(owner, index)
+                if let present(env_id) = env_product {
+                    let env_mod = env_id.module_index
+                    let env_idx = env_id.index
+                    let _ = declarations[owner].closure_envs.insert(key, (ProductId(env_mod, env_idx), FunctionId(owner, index)))
+                    let _ = declarations[owner].closure_product_fns.insert(env_idx + 0usize, FunctionId(owner, index))
+                    let _ = declarations[owner].closure_fn_captures.insert(index + 0usize, (ProductId(env_mod, env_idx), take request.captures))
+                    let _ = declarations[owner].closure_fn_envs.insert(index + 0usize, ProductId(env_mod, env_idx))
+                } else {
+                    let _ = declarations[owner].closure_bodies.insert(key, FunctionId(owner, index))
+                }
                 let _ = enqueued.insert((owner, index))
-                pending.push_back(DefinitionWork(FunctionId(owner, index), List<GenericArgument>()))
+                pending.push_back(DefinitionWork(invoke_id, List<GenericArgument>()))
                 pending.push_front(DefinitionWork(id, take arguments))
                 continue
             }
@@ -3303,6 +3370,7 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                     let ref_fn = match expr.binding {
                         present(Binding.Function(t) | Binding.EnumComparison(t)) => present(t),
                         present(Binding.ValueReceiverCall(t)) => present(t),
+                        present(Binding.ClosureEnvCall(t)) => present(t),
                         present(Binding.ThrowingCall(t, _, _)) => present(t),
                         present(Binding.CaptureCall(t, _, _)) => present(t),
                         present(Binding.FunctionAddress(t)) => present(t),
@@ -3666,7 +3734,7 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
         } else { mettle_types.TypeStore.new() }
         result.push(CheckedModule(take arrays, take storage, take scope.callables, take functions, take products, take scope.enumerations,
             take scope_bodies, take scope_states, take scope.async_functions, if result.is_empty() { entry } else { none }, take scope.erased_shapes, take store,
-            Map<usize, FunctionId>()))
+            Map<usize, FunctionId>(), take scope.closure_fn_envs))
     }
     if !deferred_helpers.is_empty() && !result.is_empty() {
         for (cidx, owner, dt, init_node, locals) in deferred_helpers.as_slice() {
