@@ -864,7 +864,8 @@ fn is_llvm_ptr_slot(read program: Program, read function: Function, read block: 
                     return is_llvm_ptr_type(program, ext.decode_type())
                 } else { return false }
             },
-            Operation.Parameter(p) => { return p < function.parameters.len() && is_llvm_ptr_type(program, function.parameters[p]) },
+            Operation.Parameter(p) => { return p < function.parameters.len() && (is_llvm_ptr_type(program, function.parameters[p]) ||
+                program.types.array_of(function.parameters[p]).is_present()) },
             Operation.LocalStorage(_, _) | Operation.ConstructStorage(_, _) | Operation.BorrowOwned(_, _) | Operation.BorrowOptionalField(_, _, _) | Operation.ProjectStorage(_, _, _) | Operation.ProjectOptionalField(_, _, _, _) | Operation.FinishResult | Operation.IndexArray(_, _, _, _) | Operation.StaticAddress(_) | Operation.NullPointer(_) | Operation.PointerAdd(_, _, _) | Operation.PointerCast(_, _) | Operation.ErasedData(_, _) | Operation.FunctionAddress(_, _) | Operation.ConstructArray(_, _) | Operation.IntegerBigEndianBytes(_, _) | Operation.RepeatArray(_, _) => { return true },
             Operation.AtomicLoad(addr, _) => {
                 return program.types.read_atomic_of(slot_data_type(program, function, block, addr)).is_present()
@@ -1422,6 +1423,8 @@ fn append_native_parameters(mut out: String, read program: Program, read functio
         if foreign { append_c_parameter(mut out, program, parameter) }
         else { append_data_type(mut out, program, parameter) }
         append_format(mut out, f" %p{index}")
+        // Array values are addresses inside a body; the by-value argument is spilled at entry.
+        if !foreign && program.types.array_of(parameter).is_present() { out.push_str(".val") }
     }
     if function.track_caller {
         if !first { out.push_str(", ") }
@@ -1814,6 +1817,15 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
         let block = read function.blocks[block_id]
         if block_id == 0usize {
             append_format(mut out, f"b{block_id}:\n")
+            for parameter_index in 0usize..function.parameters.len() {
+                let parameter = function.parameters[parameter_index]
+                if program.types.array_of(parameter).is_none() { continue }
+                append_format(mut out, f"  %p{parameter_index} = alloca ")
+                append_data_type(mut out, program, parameter)
+                out.push_str("\n  store ")
+                append_data_type(mut out, program, parameter)
+                append_format(mut out, f" %p{parameter_index}.val, ptr %p{parameter_index}\n")
+            }
             if owned { append_root_addresses(mut out, id, function) }
             for (index, position, count, element) in array_storage.as_slice() {
                 append_format(mut out, f"  %array.{index}.{position} = alloca ")

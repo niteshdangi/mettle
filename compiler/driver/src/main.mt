@@ -266,7 +266,8 @@ fn check_phase_name(phase: CheckPhase): read Text from static {
         CheckPhase.Constant => "constant", CheckPhase.Parse => "parse", CheckPhase.Limit => "limit",
         CheckPhase.Unsafe => "unsafe",
         CheckPhase.Ownership => "ownership",
-        CheckPhase.Assembly => "assembly"
+        CheckPhase.Assembly => "assembly",
+        CheckPhase.Alignment => "alignment"
     }
 }
 

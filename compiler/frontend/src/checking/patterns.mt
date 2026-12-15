@@ -1836,6 +1836,36 @@ internal fn check_subpattern<region r>(read context: Context<region r>, mut body
     throw unsupported(pattern.span)
 }
 
+// The names one tuple-subject arm binds, in source order (an or-pattern by its first alternative);
+// binding one name twice is rejected at the second binding.
+fn collect_tuple_arm_bindings<region r>(read context: Context<region r>, id: NodeId, mut bound: Set<List<u8>>): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let pattern = node(parsed, id)
+    if pattern.kind.is(NodeKind.Name) {
+        let spelling = try name(bytes, parsed, pattern)
+        if (try super.super.constant_target(context, context.owner.module_index, spelling, pattern.span)).is_present() { return }
+        if !bound.insert(spelling.as_slice().to_vec()) {
+            throw CheckError(CheckPhase.Name, pattern.span, "duplicate pattern binding")
+        }
+        return
+    }
+    if pattern.kind.is(NodeKind.PatternOr) {
+        if pattern.children.end > pattern.children.begin {
+            try collect_tuple_arm_bindings(context, child(parsed, pattern, 0u32), mut bound)
+        }
+        return
+    }
+    let first = if pattern.kind.is(NodeKind.PatternVariant) { 1u32 }
+        else if pattern.kind.is(NodeKind.PatternTuple) { 0u32 }
+        else { return }
+    var index = pattern.children.begin + first
+    while index < pattern.children.end {
+        try collect_tuple_arm_bindings(context, parsed.children[index as usize], mut bound)
+        index += 1u32
+    }
+}
+
 internal fn check_match<region r>(read context: Context<region r>, mut body: Body, id: NodeId, item: SyntaxNode,
     reachable: bool, byte_view: bool, expected: ValueType?): ValueType? throws CheckError {
     let parsed = read context.source.syntax
@@ -1881,7 +1911,18 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                 let sub_id = if pat.kind.is(NodeKind.PatternOr) { child(parsed, pat, ai) } else { pat_id }
                 let sub = node(parsed, sub_id)
                 let bind = ai == 0u32
+                if sub.kind.is(NodeKind.Name) {
+                    let sp = try name(bytes, parsed, sub)
+                    if let present(cidx) = try super.super.constant_target(context, context.owner.module_index, sp, sub.span) {
+                        match context.constants[cidx].ty {
+                            super.super.ConstantType.Scalar(sc) if sc.integer_width() != 0u32 || sc.is(Scalar.Bool) => {},
+                            _ => { throw CheckError(CheckPhase.Type, sub.span, "constant pattern supports only integer and bool constants") }
+                        }
+                    }
+                }
                 if sub.kind.is(NodeKind.PatternTuple) {
+                    var arm_bound = Set<List<u8>>()
+                    try collect_tuple_arm_bindings(context, sub_id, mut arm_bound)
                     let n = (sub.children.end - sub.children.begin) as usize
                     if n != elem_types.len() {
                         throw CheckError(CheckPhase.Type, sub.span, "tuple pattern arity does not match subject")

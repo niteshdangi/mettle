@@ -176,7 +176,9 @@ pub parent fn append_owned_wrapper(mut out: String, read program: Program, id: F
         if let present(parameter) = descriptor.parameter {
             out.push_str("  store ")
             append_data_type(mut out, program, descriptor.value_type)
-            append_format(mut out, f" %p{parameter}, ptr %root{root}\n  store i1 true, ptr %live{root}\n")
+            append_format(mut out, f" %p{parameter}")
+            if program.types.array_of(descriptor.value_type).is_present() { out.push_str(".val") }
+            append_format(mut out, f", ptr %root{root}\n  store i1 true, ptr %live{root}\n")
         } else { append_format(mut out, f"  store i1 false, ptr %live{root}\n") }
     }
     let never = is_never_type(function.result) && function.error.is_none()

@@ -98,6 +98,53 @@ internal fn projected_scalar_view<region r>(read context: Context<region r>, rea
 
 // Whether dereferencing this operand goes through a declared borrow, which
 // shares the pointer representation but needs no unsafe block.
+// The product a field place names, and whether any field on its path sits below its own alignment
+// (a packed product's field), which cannot back an ordinary view.
+fn aligned_place_product<region r>(read context: Context<region r>, read body: Body, id: NodeId): (ProductId?, bool) throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let item = node(parsed, super.super.ungroup(parsed, id))
+    if item.kind.is(NodeKind.Name) {
+        let present(local) = context.resolve(body, try name(bytes, parsed, item)) else { return (none, false) }
+        let product = match local.scalar {
+            present(ValueType.Product(p) | ValueType.ReadProduct(p)) => present(p),
+            present(ValueType.Store(tid)) => store_product_id(context, tid),
+            _ => none
+        }
+        return (product, false)
+    }
+    if !item.kind.is(NodeKind.Field) || item.children.end - item.children.begin != 2u32 { return (none, false) }
+    let (base, unaligned) = try aligned_place_product(context, body, child(parsed, item, 0u32))
+    let present(product) = base else { return (none, unaligned) }
+    let member = node(parsed, child(parsed, item, 1u32))
+    if !member.kind.is(NodeKind.Name) { return (none, unaligned) }
+    let spelling = try name(bytes, parsed, member)
+    let fields = read context.layouts[product.module_index][product.index].fields
+    for index in 0usize..fields.len() {
+        if fields[index].name.as_slice() != spelling.as_slice() { continue }
+        let field_type = DataType.Store(fields[index].field_type.id())
+        let next = context.types.store.product_of(field_type)
+        let alignment = if let present(scalar) = field_type.scalar() { scalar.hosted_layout().alignment }
+            else if let present(target) = next, let present(layout) = context.layouts[target.module_index][target.index].layout { layout.alignment }
+            else { 1u64 }
+        let misplaced = alignment > 1u64 && fields[index].offset % alignment != 0u64
+        return (next, unaligned || misplaced)
+    }
+    (none, unaligned)
+}
+
+// An ordinary `read` or `mut` view needs aligned storage; a packed field must use an explicit unaligned operation.
+internal fn require_aligned_view<region r>(read context: Context<region r>, read body: Body, id: NodeId): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    let item = node(parsed, super.super.ungroup(parsed, id))
+    if !item.kind.is(NodeKind.Field) { return }
+    let (_, unaligned) = try aligned_place_product(context, body, id)
+    if unaligned {
+        throw CheckError(CheckPhase.Alignment, item.span,
+            "unaligned storage cannot form an ordinary view; use an explicit unaligned operation")
+    }
+}
+
 internal fn safe_view_operand<region r>(read context: Context<region r>, read body: Body, id: NodeId): bool throws CheckError {
     if projected_scalar_view(context, body, id).is_present() { return true }
     let parsed = read context.source.syntax

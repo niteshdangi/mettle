@@ -71,7 +71,7 @@ import generics.materialization.{ append_usize_decimal, encode_hash_type, has_ge
     materialize_generic_apply_product, materialize_generic_member, materialize_ref_cell, materialize_tuple, materialize_tuple_expr,
     materialize_multi_generic, materialize_unary_default, materialize_unary_enum_default };
 
-pub copy enum CheckPhase { CapturedFormat, Feature, Lex, Name, Type, Signature, Attribute, Macro, Constant, Parse, Limit, Unsafe, Ownership, Effects, Region, Assembly }
+pub copy enum CheckPhase { CapturedFormat, Feature, Lex, Name, Type, Signature, Attribute, Macro, Constant, Parse, Limit, Unsafe, Ownership, Effects, Region, Assembly, Alignment }
 
 pub copy type CheckError {
     pub phase: CheckPhase

@@ -69,7 +69,10 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                 throw CheckError(CheckPhase.Unsafe, item.span, "operation requires an unsafe block or unsafe function")
             }
             if body.required_constant { throw unsupported(item.span) }
-            let spec = try assembly.describe(context.source, item)
+            let owner_declaration = context.declarations[context.owner.module_index].functions[context.owner.index].declaration
+            let features = super.super.declaration.source_items.function_target_features(
+                context.source.bytes.as_slice(), context.source.syntax, node(context.source.syntax, owner_declaration))
+            let spec = try assembly.describe_checked(context.source, item, features)
             var destinations = Set<usize>()
             for out_idx in 0usize..spec.outputs.len() {
                 let output_id = spec.outputs[out_idx].0
@@ -425,6 +428,24 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
         let op = try operator_span(parsed, item)
         let writable = read bytes[op.begin as usize..op.end as usize] == b"var"
         let has_else = count >= 3u32 && node(parsed, child(parsed, item, count - 1u32)).kind.is(NodeKind.LetElse)
+        // An extern "C" function keeps the C calling convention, so it cannot initialize a native callable.
+        if !has_else && count == 3u32 && pattern.kind.is(NodeKind.Name) {
+            let annotation = node(parsed, child(parsed, item, 1u32))
+            let initializer = node(parsed, child(parsed, item, 2u32))
+            let begin = annotation.span.begin as usize
+            let native = (annotation.span.end as usize) < begin + 6usize ||
+                read bytes[begin..begin + 6usize] != b"extern"
+            if annotation.kind.is(NodeKind.TypeCallable) && initializer.kind.is(NodeKind.Name) && native {
+                let identifier = try name(bytes, parsed, initializer)
+                let module_index = context.owner.module_index
+                if context.declarations[module_index].names.contains_key(identifier),
+                    let success(declaration) = capture function_target(context, module_index, identifier, initializer.span),
+                    let present(index) = context.declarations[declaration.module_index].definition_ids[declaration.index],
+                    context.declarations[declaration.module_index].functions[index].c_symbol.is_present() {
+                    throw CheckError(CheckPhase.Type, item.span, "expected fn, found extern \"C\" fn")
+                }
+            }
+        }
         if !has_else && count == 2u32 && pattern.kind.is(NodeKind.Name) {
             let second = node(parsed, child(parsed, item, 1u32))
             if second.kind.is(NodeKind.TypeName) || second.kind.is(NodeKind.TypeApply) ||

@@ -722,7 +722,29 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                         !states[id.module_index][id.index].read_eligible {
                         states[id.module_index][id.index].region_field = none
                     }
-                    if !declarations[id.module_index].products[id.index].regions.is_empty() {
+                    // A product whose regions only mark empty fields (scalars plus zero-sized markers such as
+                    // Phantom<read u8 from r>) holds no view, so it stays a plain value.
+                    var marker_only = states[id.module_index][id.index].region_field.is_none() &&
+                        states[id.module_index][id.index].value_eligible
+                    if marker_only, !declarations[id.module_index].products[id.index].regions.is_empty() {
+                        var marked = false
+                        for field in states[id.module_index][id.index].fields.as_slice() {
+                            let field_dt = DataType.Store(field.field_type.id())
+                            if field_dt.scalar().is_present() { continue }
+                            if let present(target) = store.product_of(field_dt),
+                                states[target.module_index][target.index].fields.is_empty(),
+                                states[target.module_index][target.index].value_eligible,
+                                let present(marker_layout) = states[target.module_index][target.index].layout,
+                                marker_layout.size == 0u64 {
+                                marked = true
+                                continue
+                            }
+                            marker_only = false
+                            break
+                        }
+                        marker_only = marker_only && marked
+                    }
+                    if !declarations[id.module_index].products[id.index].regions.is_empty() && !marker_only {
                         states[id.module_index][id.index].value_eligible = false
                         if states[id.module_index][id.index].region_field.is_none() {
                             states[id.module_index][id.index].read_eligible = false

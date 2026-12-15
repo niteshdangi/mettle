@@ -2592,6 +2592,14 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
     capturing: bool, scoped_argument: bool, span: Span, callee_span: Span): (ValueType?, Binding) throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
+    for position in arguments.children.begin..arguments.children.end {
+        let argument = parsed.children[position as usize]
+        let slot = first + (position - arguments.children.begin) as usize
+        if (try declared_mode(context, target, slot, b"read")) == present(true) ||
+            (try declared_mode(context, target, slot, b"mut")) == present(true) {
+            try super.places.require_aligned_view(context, body, argument)
+        }
+    }
     let signature = read context.declarations[target.module_index].functions[target.index]
     let mutable_result = if signature.result_source.is_present(), let present(_) = context.types.store.mut_product_place(signature.result) {
         if let present(initializer) = body.receiver_loan_initializer, initializer.index == id.index {

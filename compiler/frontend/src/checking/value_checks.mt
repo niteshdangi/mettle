@@ -438,6 +438,7 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
     reachable: bool, expected_value: ValueType?): ValueType? throws CheckError {
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
+    try super.places.require_aligned_view(context, body, child(parsed, item, 0u32))
     let input = ungroup(parsed, child(parsed, item, 0u32))
     let dereference = node(parsed, input)
     if dereference.kind.is(NodeKind.Unary) {
@@ -605,6 +606,7 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
     let operand = child(parsed, item, 0u32)
+    try super.places.require_aligned_view(context, body, operand)
     let inner_id = ungroup(parsed, operand)
     let inner_node = node(parsed, inner_id)
     if let present(ValueType.Store(tid)) = expected_value,
