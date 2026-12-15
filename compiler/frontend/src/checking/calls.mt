@@ -2575,7 +2575,13 @@ fn move_taken_copies<region r>(read context: Context<region r>, mut body: Body, 
         if !node(parsed, actual).kind.is(NodeKind.Name) { continue }
         let present(fact) = checked_fact(body, actual) else { continue }
         let present(Binding.Local(slot)) = fact.binding else { continue }
-        let present(ValueType.Concrete(_)) = fact.scalar else { continue }
+        if let present(ValueType.ReadProduct(product)) = fact.scalar,
+            !context.declarations[product.module_index].products[product.index].copyable,
+            let present(binding) = super.patterns.enclosing_arm_binding(context, actual) {
+            let bytes = context.source.bytes.as_slice()
+            throw super.patterns.borrowed_payload_move(mut body, binding, read bytes[binding.span.begin as usize..binding.span.end as usize])
+        }
+        let present(ValueType.Concrete(_) | ValueType.Integer(_)) = fact.scalar else { continue }
         body.record(actual, Fact(fact.scalar, present(Binding.TakeLocal(slot)), none))
         let _ = body.taken_places.insert((false, slot))
     }
@@ -2672,6 +2678,7 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
         if node(parsed, argument).kind.is(NodeKind.NamedArgument) {
             seen_named = true
             let nnode = node(parsed, child(parsed, node(parsed, argument), 0u32))
+            let arg_span = node(parsed, child(parsed, node(parsed, argument), 1u32)).span
             let present(slot) = target_params.get(try name(bytes, parsed, nnode)) else {
                 if let present(product) = ctor_product {
                     let base_id = if let present(app) = context.declarations[product.module_index].products[product.index].application.as_view() {

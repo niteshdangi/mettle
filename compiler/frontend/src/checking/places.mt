@@ -539,7 +539,7 @@ internal fn owned_product_field_place<region r>(read context: Context<region r>,
         if store.is_copy(tid) || !store.is_product(tid) { return none }
         if store.product(tid).has_destructor {
             if value_is_owned(context, place.target.scalar) {
-                throw CheckError(CheckPhase.Ownership, item.span, "cannot move a field out of a type with a destructor")
+                throw CheckError(CheckPhase.Ownership, item.span, "cannot partially move a value with a user destructor")
             }
             return none
         }
@@ -550,12 +550,33 @@ internal fn owned_product_field_place<region r>(read context: Context<region r>,
     if header.copyable { return none }
     if header.destructor.is_present() {
         if value_is_owned(context, place.target.scalar) {
-            throw CheckError(CheckPhase.Ownership, item.span, "cannot move a field out of a type with a destructor")
+            throw CheckError(CheckPhase.Ownership, item.span, "cannot partially move a value with a user destructor")
         }
         return none
     }
     let split_on_binding = header.members.kind.is(NodeKind.TypeTuple) || context.layouts[product.module_index][product.index].region_field.is_present()
     present((place.path.fields[0usize], split_on_binding))
+}
+
+// Whether the checked function declares this parameter `take`; none for a receiver or an unknown slot.
+fn parameter_taken<region r>(read context: Context<region r>, slot: usize): bool? {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let signature = read context.declarations[context.owner.module_index].functions[context.owner.index]
+    let function = node(parsed, signature.declaration)
+    for pos in function.children.begin..function.children.end {
+        let list = node(parsed, parsed.children[pos as usize])
+        if !list.kind.is(NodeKind.Parameters) { continue }
+        let list_len = (list.children.end - list.children.begin) as usize
+        if signature.parameters.len() != list_len { return none }
+        if slot >= list_len { return none }
+        let parameter = node(parsed, parsed.children[(list.children.begin + slot as u32) as usize])
+        if !parameter.kind.is(NodeKind.Parameter) { return none }
+        let present(operation) = parameter.operation else { return present(false) }
+        let word = parsed.tokens[operation as usize].span
+        return present(read bytes[word.begin as usize..word.end as usize] == b"take")
+    }
+    none
 }
 
 internal fn take_owned_place<region r>(read context: Context<region r>, mut body: Body,
@@ -605,6 +626,10 @@ internal fn take_owned_place<region r>(read context: Context<region r>, mut body
         if key.parameter {
             let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[key.index]
             if body.default_argument || context.types.store.stored_type(parameter).is_present() {
+                throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of a viewed place")
+            }
+            // Only a `take` parameter owns its argument; any other mode views the caller's value.
+            if !body.checking_closure && parameter_taken(context, key.index) == present(false) {
                 throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of a viewed place")
             }
         }

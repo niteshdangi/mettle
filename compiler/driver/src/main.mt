@@ -333,7 +333,8 @@ fn write_module_error(mut out: List<u8>, read loaded: PackageSources, index: usi
         var description = from_text("")
         diagnostic_names.describe_name(source_file(loaded.sources, file), error, mut description)
         if !description.is_empty() {
-            return try write_check_error(mut out, path.source.as_path(), original, error, origins, description.as_text())
+            let shown = CheckError(error.phase, diagnostic_names.owner_position(source_file(loaded.sources, file), error), error.message)
+            return try write_check_error(mut out, path.source.as_path(), original, shown, origins, description.as_text())
         }
     }
     try write_check_error(mut out, path.source.as_path(), original, error, origins, detail)

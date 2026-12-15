@@ -8,6 +8,69 @@ import super.super.types.type_resolution.tuple_key_from_values
 import super.loans.LoanMode
 import super.store_support.{ require_value_type, store_enum_id, store_enum_variant, store_index_info, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_types_compatible, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 
+// The binding in a match arm's pattern spelled like this name, if any.
+internal fn arm_pattern_binding(read bytes: [u8], read parsed: Parsed, arm: SyntaxNode, read wanted: [u8]): SyntaxNode? {
+    if arm.children.end == arm.children.begin { return none }
+    var pending = List<NodeId>()
+    pending.push(child(parsed, arm, 0u32))
+    while let present(id) = pending.pop() {
+        let item = node(parsed, id)
+        if item.kind.is(NodeKind.Name) {
+            if read bytes[item.span.begin as usize..item.span.end as usize] == wanted { return present(item) }
+            continue
+        }
+        for position in item.children.begin..item.children.end {
+            let next = parsed.children[position as usize]
+            pending.push(next)
+        }
+    }
+    none
+}
+
+// A payload bound by a match without `take` is a view; moving it out is diagnosed at its binding.
+internal fn borrowed_payload_move(mut body: Body, binding: SyntaxNode, read spelling: [u8]): CheckError {
+    body.detail = alloc.string.from_text("pattern binding '")
+    body.detail.push_str(alloc.string.String.from_utf8_lossy(spelling).as_text())
+    body.detail.push_str("' moves a non-copyable payload out of a viewed scrutinee")
+    CheckError(CheckPhase.Ownership, binding.span, "pattern binding moves a non-copyable payload out of a viewed scrutinee")
+}
+
+// The pattern binding of the innermost enclosing match arm that this name refers to.
+internal fn enclosing_arm_binding<region r>(read context: Context<region r>, id: NodeId): SyntaxNode? {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let value = node(parsed, id)
+    if !value.kind.is(NodeKind.Name) { return none }
+    let spelling = read bytes[value.span.begin as usize..value.span.end as usize]
+    var cursor = id.index as usize
+    var index = cursor + 1usize
+    while index < parsed.nodes.len() {
+        let item = parsed.nodes[index]
+        var parent = false
+        for position in item.children.begin..item.children.end {
+            if parsed.children[position as usize].index as usize == cursor { parent = true; break }
+        }
+        if parent {
+            if item.kind.is(NodeKind.Arm) {
+                if let present(binding) = arm_pattern_binding(bytes, parsed, item, spelling) { return present(binding) }
+            }
+            if item.kind.is(NodeKind.Function) || item.kind.is(NodeKind.Closure) { return none }
+            cursor = index
+        }
+        index += 1usize
+    }
+    none
+}
+
+// Whether a branch value names a payload bound by this arm's pattern.
+fn escaping_arm_binding<region r>(read context: Context<region r>, arm: SyntaxNode, branch: NodeId): SyntaxNode? {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let value = node(parsed, ungroup(parsed, branch))
+    if !value.kind.is(NodeKind.Name) { return none }
+    arm_pattern_binding(bytes, parsed, arm, read bytes[value.span.begin as usize..value.span.end as usize])
+}
+
 internal fn enum_owner<region r>(read context: Context<region r>, read body: Body, owner: SyntaxNode,
     expected: EnumId? = none): EnumId? throws CheckError {
     let parsed = read context.source.syntax
@@ -980,6 +1043,10 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
                 } else { false }
             if escaping_read && (read_payload || if let present(_) = context.types.store.read_product_place(positive) { true } else { false }) {
                 if let present(wanted) = expected, value_is_owned(context, present(wanted)) {
+                    if let present(binding) = escaping_arm_binding(context, arm, branch) {
+                        let bytes = context.source.bytes.as_slice()
+                        throw borrowed_payload_move(mut body, binding, read bytes[binding.span.begin as usize..binding.span.end as usize])
+                    }
                     throw CheckError(CheckPhase.Ownership, node(parsed, branch).span, "a readonly match payload cannot escape its arm")
                 }
                 if has_source {
@@ -2423,6 +2490,10 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             let value = try match_branch(context, mut body, branch, reachable, byte_view, arm_expected)
             if read_payload, let present(ValueType.ReadProduct(_)) = value,
                 let present(wanted) = expected, value_is_owned(context, present(wanted)) {
+                if let present(binding) = escaping_arm_binding(context, arm, branch) {
+                    let bytes = context.source.bytes.as_slice()
+                    throw borrowed_payload_move(mut body, binding, read bytes[binding.span.begin as usize..binding.span.end as usize])
+                }
                 throw CheckError(CheckPhase.Ownership, node(parsed, branch).span,
                     "a readonly match payload cannot escape its arm")
             }

@@ -389,7 +389,7 @@ fn bind_scalar_alias<region r>(read context: Context<region r>, mut body: Body, 
             _ => { return false }
         }
         if exclusive && !entry.writable {
-            throw CheckError(CheckPhase.Ownership, root.span, "mut view requires a mutable place")
+            throw CheckError(CheckPhase.Ownership, place.span, "mut view requires a mutable place")
         }
         if transfer {
             if exclusive { let _ = body.taken_places.insert((false, lender)) }
@@ -1169,6 +1169,10 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
         let actual = try expression(context, mut body, rhs, reachable, false, false,
             if simple { found.scalar } else { none })
         if place.read_only {
+            if simple && !place.path.root.parameter && place.path.fields.is_empty() && !found.writable &&
+                !body.delayed_locals.contains(place.path.root.index) {
+                throw CheckError(CheckPhase.Type, item.span, "cannot assign immutable binding more than once")
+            }
             throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter")
         }
         if let present(expected) = found.scalar {

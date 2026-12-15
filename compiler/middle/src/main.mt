@@ -2177,7 +2177,13 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
             let converted = try coerce_value_to(mut builder, checked, val, signature.result, span)
             builder.values.push(converted)
         }
-        try builder.finish_result(constructed, span)
+        // A constructor finishes `self` after its last statement.
+        var finish_at = span
+        let body_item = parsed.nodes[signature.body.index as usize]
+        if constructed.is_present() && body_item.kind.is(NodeKind.Block) && body_item.children.end > body_item.children.begin {
+            finish_at = parsed.nodes[parsed.children[(body_item.children.end - 1u32) as usize].index as usize].span
+        }
+        try builder.finish_result(constructed, finish_at)
         if !builder.values.is_empty() { throw LoweringError.Inconsistent(span) }
     }
     if builder.locals.len() != parameter_locals { throw LoweringError.Inconsistent(span) }
