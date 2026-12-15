@@ -1064,13 +1064,15 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
             for ob in generic_obligations(signature.bounds[type_slot]) {
                 if (capture inherited_read_contract(context.declarations, ob.contract, method_name, method.span)).is_success() {
                     if matched_bound.is_present() {
-                        throw CheckError(CheckPhase.Type, method.span, "ambiguous interface method; use explicit disambiguation")
+                        throw CheckError(CheckPhase.Type, Span(application.span.source, application.span.begin, method.span.end),
+                            "ambiguous interface method; use explicit disambiguation")
                     }
                     matched_bound = present(ob.contract)
                 }
             }
             if matched_bound.is_none() {
-                throw CheckError(CheckPhase.Type, method.span, "unresolved method for this receiver type")
+                throw CheckError(CheckPhase.Type, Span(application.span.source, application.span.begin, method.span.end),
+                    "unresolved method for this receiver type")
             }
             matched_bound
         } else { none }
@@ -2326,6 +2328,20 @@ fn check_generic_field<region r>(read context: Context<region r>, read signature
                     if let present(cidx) = try inherent_constant_lookup(context, owner, msp, item.span) {
                         if let ConstantType.Scalar(sc) = context.constants[cidx].ty {
                             return GenericType.Store(scalar_to_store(sc))
+                        }
+                        var generic_owner = false
+                        let actuals = node(parsed, child(parsed, base, 1u32))
+                        for pos in actuals.children.begin..actuals.children.end {
+                            let actual = node(parsed, parsed.children[pos as usize])
+                            let first = actual.tokens.begin
+                            if first < actual.tokens.end,
+                                let present(word) = parsed.tokens[first as usize].identifier(bytes),
+                                parameters.contains_key(word) {
+                                generic_owner = true
+                            }
+                        }
+                        if generic_owner {
+                            throw CheckError(CheckPhase.Feature, item.span, "generic nominal associated constant requires a concrete owner type")
                         }
                     }
                 }

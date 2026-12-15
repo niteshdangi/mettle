@@ -1796,6 +1796,9 @@ internal fn scalar_expression<region r>(read context: super.super.Context<region
         success(value) => take value,
         failure(error) => {
             if let CheckPhase.Constant = error.phase {
+                if error.message == "integer overflow in required constant" {
+                    throw CheckError(CheckPhase.Type, error.span, "required integer constant overflows")
+                }
                 throw CheckError(CheckPhase.Type, error.span, error.message)
             }
             throw error

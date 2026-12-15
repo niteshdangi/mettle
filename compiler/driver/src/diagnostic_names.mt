@@ -24,11 +24,27 @@ pub parent fn describe_name(read source: SourceFile, error: CheckError, mut out:
     var path = from_text("")
     var next_word = true
     var skip = loop_name
+    // An alias target error spans the whole alias declaration: name the target after its '='.
+    var alias_head = false
+    if message == "unresolved type alias target" {
+        for token in source.syntax.tokens.as_slice() {
+            if token.span.begin < error.span.begin { continue }
+            if token.span.begin >= error.span.end { break }
+            if token.kind.is(Kind.Space) || token.kind.is(Kind.Comment) || token.kind.is(Kind.Newline) { continue }
+            let raw = read bytes[token.span.begin as usize..token.span.end as usize]
+            alias_head = raw == b"alias" || raw == b"pub" || raw == b"internal"
+            break
+        }
+    }
     for token in source.syntax.tokens.as_slice() {
         if token.span.begin < error.span.begin { continue }
         if token.span.begin >= error.span.end { break }
         if token.kind.is(Kind.Space) || token.kind.is(Kind.Comment) || token.kind.is(Kind.Newline) { continue }
         let raw = read bytes[token.span.begin as usize..token.span.end as usize]
+        if alias_head {
+            if raw == b"=" { alias_head = false }
+            continue
+        }
         if skip {
             if raw == b"label" { skip = false }
             continue
@@ -47,6 +63,19 @@ pub parent fn describe_name(read source: SourceFile, error: CheckError, mut out:
         }
         path.push_str(String.from_utf8_lossy(word.as_slice()).as_text())
         next_word = false
+    }
+    if unknown_field {
+        // The span covers the whole field access; the field is its last token.
+        path = from_text("")
+        for token in source.syntax.tokens.as_slice() {
+            if token.span.begin < error.span.begin { continue }
+            if token.span.begin >= error.span.end { break }
+            if token.kind.is(Kind.Space) || token.kind.is(Kind.Comment) || token.kind.is(Kind.Newline) { continue }
+            path = from_text("")
+            if let present(word) = token.identifier(bytes) {
+                path.push_str(String.from_utf8_lossy(word.as_slice()).as_text())
+            }
+        }
     }
     if path.is_empty() { return }
     if importing { out.push_str("unresolved, inaccessible, ambiguous or cyclic import") }

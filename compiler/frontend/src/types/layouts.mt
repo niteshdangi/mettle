@@ -484,6 +484,9 @@ internal fn layout_products(read sources: List<SourceModule>, mut declarations: 
         let package_mounts = read mounts[sources[module_index].package_index]
         let parsed = read source_file(sources, module_index).syntax
         var products = List<ProductState>()
+        // Starts are merged by declaration position so a recursion is reported at the field that closes it.
+        var product_starts = List<(ProductId, Span)>()
+        var enum_starts = List<(EnumId, Span)>()
         for index in 0usize..declarations[module_index].products.len() {
             let fields = if declarations[module_index].products[index].application.is_present() {
                 product_application_fields(mut declarations[module_index].products[index])
@@ -496,7 +499,7 @@ internal fn layout_products(read sources: List<SourceModule>, mut declarations: 
             }
             let header = read declarations[module_index].products[index]
             if header.parameters.is_empty() {
-                work.push(LayoutWork.StartProduct(ProductId(module_index, index), node(parsed, header.declaration).span))
+                product_starts.push((ProductId(module_index, index), node(parsed, header.declaration).span))
             }
             var regional = header.regions.len() == 1usize && !header.c_layout && !fields.is_empty()
             var exclusive = false
@@ -538,11 +541,26 @@ internal fn layout_products(read sources: List<SourceModule>, mut declarations: 
                 try check_enum_template(sources, declarations, mounts[sources[module_index].package_index],
                     libraries, module_index, item, parameter)
             } else if item.parameters.is_empty() && item.has_payloads {
-                work.push(LayoutWork.StartEnum(EnumId(module_index, index), node(parsed, item.declaration).span))
+                enum_starts.push((EnumId(module_index, index), node(parsed, item.declaration).span))
             }
             entered.push(false)
         }
         enum_entered.push(take entered)
+        var next_product = 0usize
+        var next_enum = 0usize
+        while next_product < product_starts.len() || next_enum < enum_starts.len() {
+            let product_first = next_enum == enum_starts.len() || (next_product < product_starts.len() &&
+                product_starts[next_product].1.begin <= enum_starts[next_enum].1.begin)
+            if product_first {
+                let (id, span) = product_starts[next_product]
+                work.push(LayoutWork.StartProduct(id, span))
+                next_product += 1usize
+            } else {
+                let (id, span) = enum_starts[next_enum]
+                work.push(LayoutWork.StartEnum(id, span))
+                next_enum += 1usize
+            }
+        }
     }
     work.reverse()
     try finish_product_layouts(sources, mut declarations, mounts, libraries, mut store, mut states, mut enum_entered, mut work)
@@ -572,6 +590,23 @@ internal fn product_application_fields(mut header: ProductHeader): List<ProductF
     fields
 }
 
+// The innermost field or variant declaration around a recursive use: a cycle through a tuple
+// component or an enum payload is reported at the member that stores it.
+fn recursion_span(read sources: List<SourceModule>, span: Span): Span {
+    let parsed = read source_file(sources, span.source as usize).syntax
+    var best = span
+    var found = false
+    for item in parsed.nodes.as_slice() {
+        if !item.kind.is(NodeKind.FieldDeclaration) && !item.kind.is(NodeKind.VariantDeclaration) { continue }
+        if item.span.begin > span.begin || span.end > item.span.end { continue }
+        if !found || item.span.end - item.span.begin < best.end - best.begin {
+            best = item.span
+            found = true
+        }
+    }
+    best
+}
+
 internal fn finish_product_layouts(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     mut store: TypeStore,
@@ -581,7 +616,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
             LayoutWork.StartProduct(id, span) => {
                 let state = read states[id.module_index][id.index]
                 if state.layout.is_present() || has_byte_tail(store, state) { continue }
-                if state.entered { throw CheckError(CheckPhase.Type, span, "recursive by-value product has no finite layout") }
+                if state.entered { throw CheckError(CheckPhase.Type, recursion_span(sources, span), "recursive by-value product has no finite layout") }
                 states[id.module_index][id.index].entered = true
                 work.push(LayoutWork.Product(LayoutFrame(id, 0usize, ProductLayout.new())))
             },
@@ -589,7 +624,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                 let item = read declarations[id.module_index].enumerations[id.index]
                 if item.payload_layout.is_present() { continue }
                 if enum_entered[id.module_index][id.index] {
-                    throw CheckError(CheckPhase.Type, span, "recursive by-value product has no finite layout")
+                    throw CheckError(CheckPhase.Type, recursion_span(sources, span), "recursive by-value product has no finite layout")
                 }
                 enum_entered[id.module_index][id.index] = true
                 work.push(LayoutWork.FinishEnum(id))

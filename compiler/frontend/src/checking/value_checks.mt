@@ -289,8 +289,12 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                     }
                 }
             }
-            if annotation.kind.is(NodeKind.TypeApply) || annotation.kind.is(NodeKind.TypeTuple) ||
-                annotation.kind.is(NodeKind.TypeOptional) || annotation.kind.is(NodeKind.TypeArray) {
+            var shape = annotation
+            while shape.kind.is(NodeKind.TypeGroup) && shape.children.end - shape.children.begin == 1u32 {
+                shape = node(parsed, child(parsed, shape, 0u32))
+            }
+            if shape.kind.is(NodeKind.TypeApply) || shape.kind.is(NodeKind.TypeTuple) ||
+                shape.kind.is(NodeKind.TypeOptional) || shape.kind.is(NodeKind.TypeArray) {
                 throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion")
             }
             let source = try expression(context, mut body, operand, reachable)
@@ -1196,7 +1200,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                                 let member_node = node(parsed, child(parsed, item, 1u32))
                                 let member_bytes = read bytes[member_node.span.begin as usize..member_node.span.end as usize]
                                 let present((_, field_tid, _)) = store_field_info(context, ptid, member_bytes) else {
-                                    throw CheckError(CheckPhase.Name, member_node.span, "unknown field")
+                                    throw CheckError(CheckPhase.Name, Span(item.span.source, item.span.begin, member_node.span.end), "unknown field")
                                 }
                                 let result = present(store_value_type(context, field_tid))
                                 body.record(id, Fact(result, none, none))
@@ -1216,7 +1220,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                     let member_node = node(parsed, child(parsed, item, 1u32))
                     let member_bytes = read bytes[member_node.span.begin as usize..member_node.span.end as usize]
                     let present((_, field_tid, _)) = store_field_info(context, tid, member_bytes) else {
-                        throw CheckError(CheckPhase.Name, member_node.span, "unknown field")
+                        throw CheckError(CheckPhase.Name, Span(item.span.source, item.span.begin, member_node.span.end), "unknown field")
                     }
                     let result = present(store_value_type(context, field_tid))
                     body.record(id, Fact(result, none, none))
@@ -1229,7 +1233,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                     ValueType.ReadProduct(product) => (product, true),
                     ValueType.ReadByteProduct(product) => (product, false),
                     ValueType.VaList => {
-                        throw CheckError(CheckPhase.Name, node(parsed, child(parsed, item, 1u32)).span, "unknown field")
+                        throw CheckError(CheckPhase.Name, Span(item.span.source, item.span.begin, node(parsed, child(parsed, item, 1u32)).span.end), "unknown field")
                     },
                     _ => throw unsupported(item.span)
                 }

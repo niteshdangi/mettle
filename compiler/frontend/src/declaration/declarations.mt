@@ -97,7 +97,7 @@ internal fn collect(mut store: mettle_types.TypeStore, read sources: List<Source
             let identifier = node(parsed, child(parsed, item, offset))
             let id = AliasId(index, aliases.len())
             if type_names.insert(try name(bytes, parsed, identifier), NominalType.Alias(id)).is_present() {
-                throw CheckError(CheckPhase.Name, identifier.span, "duplicate type")
+                throw CheckError(CheckPhase.Name, item.span, "duplicate type")
             }
             aliases.push(TypeAlias(declaration.id, child(parsed, item, offset + 1u32), visibility, AliasState.Unseen))
             continue

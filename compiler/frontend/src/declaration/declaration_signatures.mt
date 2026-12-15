@@ -94,6 +94,32 @@ fn check_overlapping_constructors(read sources: List<SourceModule>, read declara
         let parsed = read source.syntax
         let bytes = source.bytes.as_slice()
         let module_mounts = read mounts[sources[module_index].package_index]
+        // Constructors declared in a product's own body: every argument is positional on any instance.
+        for index in 0usize..declarations[module_index].products.len() {
+            let header = read declarations[module_index].products[index]
+            if header.application.is_present() || !header.members.kind.is(NodeKind.Members) { continue }
+            let key = (module_index, index)
+            for pos in header.members.children.begin..header.members.children.end {
+                let mnode = node(parsed, parsed.children[pos as usize])
+                if !mnode.kind.is(NodeKind.Constructor) { continue }
+                let (lo, hi) = constructor_arity(parsed, mnode)
+                if let present(existing) = seen.get(key) {
+                    for (elo, ehi, _) in existing.as_slice() {
+                        if lo <= ehi && elo <= hi {
+                            throw CheckError(CheckPhase.Type, mnode.span, "overlapping constructor argument shapes")
+                        }
+                    }
+                }
+                if seen.contains_key(key) {
+                    let present(existing) = seen.get_mut(key) else { continue }
+                    existing.push((lo, hi, List<List<u8>?>()))
+                } else {
+                    var list = List<(usize, usize, List<List<u8>?>)>()
+                    list.push((lo, hi, List<List<u8>?>()))
+                    let _ = seen.insert(key, take list)
+                }
+            }
+        }
         for extension in declarations[module_index].generic_extensions.as_slice() {
             let item = node(parsed, extension.id)
             if !item.kind.is(NodeKind.Extension) { continue }
@@ -243,9 +269,111 @@ fn check_overlapping_constructors(read sources: List<SourceModule>, read declara
     }
 }
 
+fn compact_bound_text(read bytes: [u8], span: Span): List<u8> {
+    var text = List<u8>()
+    for index in span.begin as usize..span.end as usize {
+        let byte = bytes[index]
+        if byte != 32u8 && byte != 9u8 && byte != 10u8 && byte != 13u8 { text.push(byte) }
+    }
+    text
+}
+
+fn method_part(read parsed: Parsed, item: mettle_syntax.SyntaxNode, kind: NodeKind): mettle_syntax.SyntaxNode? {
+    for position in item.children.begin..item.children.end {
+        let part = node(parsed, parsed.children[position as usize])
+        if part.kind.is(kind) { return present(part) }
+    }
+    none
+}
+
+fn parameter_bound_texts(read bytes: [u8], read parsed: Parsed, parameter: mettle_syntax.SyntaxNode): List<List<u8>> {
+    var texts = List<List<u8>>()
+    let present(bounds) = method_part(parsed, parameter, NodeKind.Bounds) else { return texts }
+    for position in bounds.children.begin..bounds.children.end {
+        let part = node(parsed, parsed.children[position as usize])
+        texts.push(compact_bound_text(bytes, part.span))
+    }
+    texts
+}
+
+fn same_bound_text(read left: [u8], read right: [u8]): bool {
+    if left == right { return true }
+    return bound_suffix(left, right) || bound_suffix(right, left)
+}
+
+fn bound_suffix(read long: [u8], read short: [u8]): bool {
+    if long.len() <= short.len() { return false }
+    let start = long.len() - short.len()
+    if long[start - 1usize] != b'.' { return false }
+    for index in 0usize..short.len() {
+        if long[start + index] != short[index] { return false }
+    }
+    true
+}
+
+fn check_implementation_method_bounds(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>): Unit throws CheckError {
+    for owner in 0usize..sources.len() {
+        let source = source_file(sources, owner)
+        let parsed = read source.syntax
+        let bytes = source.bytes.as_slice()
+        let scope = read mounts[sources[owner].package_index]
+        for extension in declarations[owner].nominal_implementations.as_slice() {
+            let item = node(parsed, extension.id)
+            if item.kind.is(NodeKind.NegativeExtension) { continue }
+            let offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
+            let total = item.children.end - item.children.begin
+            if total < offset + 3u32 { continue }
+            let contract = node(parsed, child(parsed, item, offset + 1u32))
+            if !contract.kind.is(NodeKind.TypeName) { continue }
+            let success(present(NominalType.Interface(found))) = capture annotation_nominal(sources, declarations,
+                scope, libraries, owner, contract) else { continue }
+            let defined = source_file(sources, found.module_index)
+            let defined_bytes = defined.bytes.as_slice()
+            let table = read declarations[found.module_index].interfaces
+            let members = node(parsed, child(parsed, item, total - 1u32))
+            for position in members.children.begin..members.children.end {
+                let member = node(parsed, parsed.children[position as usize])
+                if !member.kind.is(NodeKind.Function) { continue }
+                let success(shape) = capture interfaces.method_shape(bytes, parsed, member) else { continue }
+                if shape.constraints.is_present() { continue }
+                let present(generics) = method_part(parsed, member, NodeKind.GenericParameters) else { continue }
+                for method in table.method_declarations(found.index) {
+                    let declared = node(defined.syntax, method)
+                    let success(expected) = capture interfaces.method_shape(defined_bytes, defined.syntax, declared) else { continue }
+                    if expected.name != shape.name { continue }
+                    if expected.constraints.is_present() { break }
+                    let present(declared_generics) = method_part(defined.syntax, declared, NodeKind.GenericParameters) else { break }
+                    let count = generics.children.end - generics.children.begin
+                    if count != declared_generics.children.end - declared_generics.children.begin { break }
+                    for index in 0u32..count {
+                        let parameter = node(parsed, child(parsed, generics, index))
+                        let declared_parameter = node(defined.syntax, child(defined.syntax, declared_generics, index))
+                        if !parameter.kind.is(NodeKind.GenericParameter) || parameter.operation.is_present() ||
+                            declared_parameter.operation.is_present() { continue }
+                        let written = parameter_bound_texts(bytes, parsed, parameter)
+                        let allowed = parameter_bound_texts(defined_bytes, defined.syntax, declared_parameter)
+                        for bound in written.as_slice() {
+                            var matched = false
+                            for candidate in allowed.as_slice() {
+                                if same_bound_text(bound.as_slice(), candidate.as_slice()) { matched = true; break }
+                            }
+                            if !matched {
+                                throw CheckError(CheckPhase.Type, member.span, "implementation method strengthens its interface bounds")
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+}
+
 internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut constants: List<Constant>, mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>): Unit throws CheckError {
+    try check_implementation_method_bounds(sources, declarations, mounts, libraries)
     try resolve_interface_contracts(store, sources, mut declarations, layouts, mounts, libraries)
     try resolve_superinterfaces(sources, mut declarations, mounts, libraries)
     try check_safe_typed_contracts(store, sources, declarations, layouts, mounts, libraries)

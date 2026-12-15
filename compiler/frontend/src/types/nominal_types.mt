@@ -190,7 +190,18 @@ internal fn product_pointee(read sources: List<SourceModule>, read declarations:
         return match declarations[id.module_index].aliases[id.index].state {
             AliasState.Resolved(pointee) => pointee,
             AliasState.ResolvedBorrow(_, _) => {
-                throw CheckError(CheckPhase.Type, annotation.span, "stored view field requires a declared region source")
+                // Reported at the field that stores the alias's view.
+                var span = annotation.span
+                var found = false
+                for item in parsed.nodes.as_slice() {
+                    if !item.kind.is(NodeKind.FieldDeclaration) || item.span.begin > annotation.span.begin ||
+                        annotation.span.end > item.span.end { continue }
+                    if !found || item.span.end - item.span.begin < span.end - span.begin {
+                        span = item.span
+                        found = true
+                    }
+                }
+                throw CheckError(CheckPhase.Type, span, "nested stored view field requires a declared region source")
             },
             _ => { panic("type alias was not resolved") }
         }

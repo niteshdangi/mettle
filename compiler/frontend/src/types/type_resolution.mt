@@ -286,6 +286,27 @@ internal fn intern_tuple(read sources: List<SourceModule>, read declarations: Li
     product
 }
 
+// Errors in an alias target are reported at the alias declaration (the innermost alias being
+// resolved); the span keeps the offending name as its tail for the diagnostic text.
+fn alias_declaration_span(read sources: List<SourceModule>, read declarations: List<Declarations>, read work: List<TypeWork>,
+    fallback: Span): Span {
+    var index = work.len()
+    while index > 0usize {
+        index -= 1usize
+        let found: AliasId? = match work[index] {
+            TypeWork.LeaveAlias(id) => present(id),
+            TypeWork.LeaveAliasBorrow(id, _) => present(id),
+            _ => none
+        }
+        if let present(id) = found {
+            let declaration = node(source_file(sources, id.module_index).syntax, declarations[id.module_index].aliases[id.index].declaration).span
+            if declaration.source != fallback.source || declaration.begin > fallback.begin { return fallback }
+            return Span(declaration.source, declaration.begin, fallback.end)
+        }
+    }
+    fallback
+}
+
 internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry,
     mut applications: ProductApplications, read outer: Map<List<u8>, TypeIdentity>, first: TypeWork): Pointee throws CheckError {
@@ -352,7 +373,8 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                 } else if alias_rhs && annotation.kind.is(NodeKind.TypeSources) && annotation.children.end - annotation.children.begin == 2u32 {
                     let origin = node(parsed, child(parsed, annotation, 1u32))
                     if read source.bytes[origin.span.begin as usize..origin.span.end as usize] != b"static" {
-                        throw CheckError(CheckPhase.Name, origin.span, "unknown region or view source")
+                        throw CheckError(CheckPhase.Name, alias_declaration_span(sources, declarations, work, origin.span),
+                            "unknown region or view source")
                     }
                     work.push(TypeWork.Target(scope, node(parsed, child(parsed, annotation, 0u32)), bindings, depth, true))
                 } else if annotation.kind.is(NodeKind.TypeTuple) {
@@ -428,7 +450,10 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                     if !base.kind.is(NodeKind.TypeName) { throw unsupported(base.span) }
                     let present(target) = try annotation_nominal(sources, declarations, package_mounts,
                         libraries, scope, base) else {
-                        if alias_rhs { throw CheckError(CheckPhase.Name, base.span, "unresolved type alias target") }
+                        if alias_rhs {
+                            throw CheckError(CheckPhase.Name, alias_declaration_span(sources, declarations, work, base.span),
+                                "unresolved type alias target")
+                        }
                         throw unsupported(base.span)
                     }
                     let (origin, is_enum, param_count) = match target {
@@ -491,7 +516,10 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                     }
                     let present(target) = try annotation_nominal(sources, declarations, package_mounts,
                         libraries, scope, annotation) else {
-                        if alias_rhs { throw CheckError(CheckPhase.Name, annotation.span, "unresolved type alias target") }
+                        if alias_rhs {
+                            throw CheckError(CheckPhase.Name, alias_declaration_span(sources, declarations, work, annotation.span),
+                                "unresolved type alias target")
+                        }
                         throw unsupported(annotation.span)
                     }
                     if let NominalType.Alias(id) = target {

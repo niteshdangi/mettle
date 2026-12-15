@@ -872,7 +872,12 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             throw CheckError(CheckPhase.Region, list.span, "excess explicit region arguments")
         }
         if type_arg_nodes.len() > generic.names.len() {
-            throw CheckError(CheckPhase.Type, list.span, "excess explicit generic arguments")
+            // Reported at the call, which starts at its callee.
+            let call = node(parsed, id).span
+            let span = if call.source == list.span.source && call.begin <= list.span.begin {
+                Span(call.source, call.begin, list.span.end)
+            } else { list.span }
+            throw CheckError(CheckPhase.Type, span, "excess explicit generic arguments")
         }
     }
     var inferred = with_capacity<GenericArgument?>(generic.names.len())
@@ -895,7 +900,8 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             let annotation = try generic_type_argument(parsed, type_arg_nodes[index])
             if generic.bounds[index].callback.is_present() { throw unsupported(annotation.span) }
             let actual = try generic_call_argument(context, annotation)
-            try require_concrete_bounds(context, generic.bounds[index], actual, annotation.span)
+            // An explicit argument's bound failure is reported at the call.
+            try require_concrete_bounds(context, generic.bounds[index], actual, node(parsed, id).span)
             inferred.push(present(actual))
         } else { inferred.push(none) }
     }

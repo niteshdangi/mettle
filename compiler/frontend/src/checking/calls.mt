@@ -978,6 +978,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
         var module_index = scope
         var identifier_node = callee
         if callee.kind.is(NodeKind.Field) {
+            try require_callable_type_member(context, body, scope, callee)
             module_index = try module_target(context, body, node(parsed, child(parsed, callee, 0)), callee.span)
             identifier_node = node(parsed, child(parsed, callee, 1))
         } else if !callee.kind.is(NodeKind.Name) {
@@ -2213,6 +2214,40 @@ fn layout_operand_type<region r>(read context: Context<region r>, annotation: Sy
         return none
     }
     none
+}
+
+// `Type.member(...)` naming a type rather than a module: a body-less interface method and a
+// destructor cannot be called through the type name.
+fn require_callable_type_member<region r>(read context: Context<region r>, read body: Body, scope: usize,
+    callee: SyntaxNode): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let base = node(parsed, child(parsed, callee, 0u32))
+    let member = node(parsed, child(parsed, callee, 1u32))
+    if !base.kind.is(NodeKind.Name) || !member.kind.is(NodeKind.Name) { return }
+    let base_name = try name(bytes, parsed, base)
+    if context.resolve(body, base_name).is_present() || declared_module(context.sources, scope, base_name).is_present() { return }
+    let present(nominal) = context.declarations[scope].type_names.get(base_name) else { return }
+    let member_name = try name(bytes, parsed, member)
+    match *nominal {
+        NominalType.Interface(contract) => {
+            let defined = source_file(context.sources, contract.module_index)
+            let table = read context.declarations[contract.module_index].interfaces
+            for method in table.method_declarations(contract.index) {
+                let shape = try interfaces.method_shape(defined.bytes.as_slice(), defined.syntax, node(defined.syntax, method))
+                if shape.name == member_name && shape.body.is_none() {
+                    throw CheckError(CheckPhase.Type, callee.span,
+                        "an interface method without a body cannot be called through the interface name; call it as a method or as 'T.(Interface).method'")
+                }
+            }
+        },
+        NominalType.Product(product) => {
+            if member_name.as_slice() == b"drop" && context.declarations[product.module_index].products[product.index].destructor.is_present() {
+                throw CheckError(CheckPhase.Ownership, callee.span, "cannot invoke a destructor directly")
+            }
+        },
+        _ => {}
+    }
 }
 
 fn resolve_scope_module<region r>(read context: Context<region r>, read body: Body, base: SyntaxNode, span: Span,
