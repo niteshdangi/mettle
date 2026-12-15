@@ -16,10 +16,12 @@ fn build_starts(read bytes: [u8]): List<usize> {
             } else {
                 i += 1
             }
-            starts.push(i)
+            let pos = i
+            starts.push(pos)
         } else if bytes[i] == b'\n' {
             i += 1
-            starts.push(i)
+            let pos = i
+            starts.push(pos)
         } else {
             i += 1
         }

@@ -1077,13 +1077,12 @@ fn const_array_count_guarded<region r>(read context: Context<region r>, module_i
         }
         let c = context.constants[index]
         let report_span = if visiting.is_empty() { item.span } else { use_span }
-        let key = (c.module_index, index)
-        if !visiting.insert(key) {
+        if !visiting.insert((c.module_index, index)) {
             throw CheckError(CheckPhase.Constant, report_span, "cycle in constant evaluation")
         }
         let cs = source_file(context.sources, c.module_index)
         let outcome = capture const_array_count_guarded(context, c.module_index, node(cs.syntax, c.initializer), mut visiting, report_span)
-        let _ = visiting.remove(key)
+        let _ = visiting.remove((c.module_index, index))
         return match outcome {
             success(n) => n,
             failure(err) => {
@@ -1159,12 +1158,11 @@ fn const_array_count_guarded<region r>(read context: Context<region r>, module_i
                             for fi in 0usize..pfields.len() {
                                 if pfields[fi].name.as_slice() == member_sp.as_slice() && fi < (args.children.end - args.children.begin) as usize {
                                     let report_span = if visiting.is_empty() { item.span } else { use_span }
-                                    let key = (c.module_index, ic)
-                                    if !visiting.insert(key) {
+                                    if !visiting.insert((c.module_index, ic)) {
                                         throw CheckError(CheckPhase.Constant, report_span, "cycle in constant evaluation")
                                     }
                                     let outcome = capture const_array_count_guarded(context, c.module_index, node(cparsed, child(cparsed, args, fi as u32)), mut visiting, report_span)
-                                    let _ = visiting.remove(key)
+                                    let _ = visiting.remove((c.module_index, ic))
                                     return match outcome {
                                         success(n) => n,
                                         failure(err) => { throw err }
@@ -1220,13 +1218,12 @@ fn const_array_count_guarded<region r>(read context: Context<region r>, module_i
                 throw CheckError(CheckPhase.Constant, item.span, "required integer expression needs a scalar associated constant")
             }
             let report_span = if visiting.is_empty() { item.span } else { use_span }
-            let key = (c.module_index, index)
-            if !visiting.insert(key) {
+            if !visiting.insert((c.module_index, index)) {
                 throw CheckError(CheckPhase.Constant, report_span, "cycle in constant evaluation")
             }
             let cs = source_file(context.sources, c.module_index)
             let outcome = capture const_array_count_guarded(context, c.module_index, node(cs.syntax, c.initializer), mut visiting, report_span)
-            let _ = visiting.remove(key)
+            let _ = visiting.remove((c.module_index, index))
             return match outcome {
                 success(n) => n,
                 failure(err) => { throw err }

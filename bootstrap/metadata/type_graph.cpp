@@ -635,7 +635,8 @@ public:
     memory.release();
   }
   template <class T> std::span<T> allocate(std::size_t count) {
-    static_assert(std::is_nothrow_default_constructible_v<T>);
+    static_assert(std::is_nothrow_default_constructible_v<T> ||
+                  std::is_trivially_destructible_v<T>);
     if (!count)
       return {};
     std::pmr::polymorphic_allocator<T> allocator(&memory);

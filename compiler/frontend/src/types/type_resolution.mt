@@ -176,8 +176,8 @@ fn pointee_to_tuple_id(mut store: mettle_types.TypeStore, value: Pointee, span: 
 internal fn copy_payload_copyable(read declarations: List<Declarations>, read applications: ProductApplications,
     read store: mettle_types.TypeStore, payload: mettle_types.CopyPayload): bool {
     match payload {
-        mettle_types.CopyPayload.Scalar(_) | mettle_types.CopyPayload.Text | mettle_types.CopyPayload.ReadProduct(_) |
-            mettle_types.CopyPayload.ReadEnumeration(_) | mettle_types.CopyPayload.Callable(_) | mettle_types.CopyPayload.Erased(_) => true,
+        mettle_types.CopyPayload.Scalar(_) | mettle_types.CopyPayload.Text | mettle_types.CopyPayload.ReadProduct(_) => true,
+        mettle_types.CopyPayload.ReadEnumeration(_) | mettle_types.CopyPayload.Callable(_) | mettle_types.CopyPayload.Erased(_) => true,
         mettle_types.CopyPayload.Product(id) => {
             let base = declarations[id.module_index].products.len()
             if id.index < base { declarations[id.module_index].products[id.index].copyable }
@@ -197,7 +197,8 @@ internal fn copy_payload_copyable(read declarations: List<Declarations>, read ap
 internal fn effect_payload_copyable(read declarations: List<Declarations>, read applications: ProductApplications,
     read store: mettle_types.TypeStore, payload: EffectPayload): bool {
     match payload {
-        EffectPayload.Value(cp) | EffectPayload.Optional(cp) => copy_payload_copyable(declarations, applications, store, cp)
+        EffectPayload.Value(cp) | EffectPayload.Optional(cp) => copy_payload_copyable(declarations, applications, store, cp),
+        EffectPayload.ByteSlicePointer(_) | EffectPayload.BorrowedBytes => true
     }
 }
 
@@ -239,8 +240,8 @@ internal fn store_type_copyable(read declarations: List<Declarations>, read appl
         let record = read store.product(tid)
         if !record.copy_requested { return false }
         let check_components = match record.kind {
-            AggregateKind.Optional | AggregateKind.Outcome | AggregateKind.Tuple | AggregateKind.Array |
-                AggregateKind.Range | AggregateKind.Uninit | AggregateKind.ManualDrop | AggregateKind.Pin => true,
+            AggregateKind.Optional | AggregateKind.Outcome | AggregateKind.Tuple | AggregateKind.Array => true,
+            AggregateKind.Range | AggregateKind.Uninit | AggregateKind.ManualDrop | AggregateKind.Pin => true,
             _ => false
         }
         if check_components {
@@ -256,8 +257,8 @@ internal fn store_type_copyable(read declarations: List<Declarations>, read appl
 internal fn copy_payload_copyable_resolved(read declarations: List<Declarations>, read store: mettle_types.TypeStore,
     payload: mettle_types.CopyPayload): bool {
     match payload {
-        mettle_types.CopyPayload.Scalar(_) | mettle_types.CopyPayload.Text | mettle_types.CopyPayload.ReadProduct(_) |
-            mettle_types.CopyPayload.ReadEnumeration(_) | mettle_types.CopyPayload.Callable(_) | mettle_types.CopyPayload.Erased(_) => true,
+        mettle_types.CopyPayload.Scalar(_) | mettle_types.CopyPayload.Text | mettle_types.CopyPayload.ReadProduct(_) => true,
+        mettle_types.CopyPayload.ReadEnumeration(_) | mettle_types.CopyPayload.Callable(_) | mettle_types.CopyPayload.Erased(_) => true,
         mettle_types.CopyPayload.Product(id) => declarations[id.module_index].products[id.index].copyable,
         mettle_types.CopyPayload.Enumeration(id) => declarations[id.module_index].enumerations[id.index].copyable,
         mettle_types.CopyPayload.Store(tid) => store_type_copyable_resolved(declarations, store, tid)
@@ -267,7 +268,8 @@ internal fn copy_payload_copyable_resolved(read declarations: List<Declarations>
 internal fn effect_payload_copyable_resolved(read declarations: List<Declarations>, read store: mettle_types.TypeStore,
     payload: EffectPayload): bool {
     match payload {
-        EffectPayload.Value(cp) | EffectPayload.Optional(cp) => copy_payload_copyable_resolved(declarations, store, cp)
+        EffectPayload.Value(cp) | EffectPayload.Optional(cp) => copy_payload_copyable_resolved(declarations, store, cp),
+        EffectPayload.ByteSlicePointer(_) | EffectPayload.BorrowedBytes => true
     }
 }
 
@@ -300,8 +302,8 @@ internal fn store_type_copyable_resolved(read declarations: List<Declarations>, 
         let record = read store.product(tid)
         if !record.copy_requested { return false }
         let check_components = match record.kind {
-            AggregateKind.Optional | AggregateKind.Outcome | AggregateKind.Tuple | AggregateKind.Array |
-                AggregateKind.Range | AggregateKind.Uninit | AggregateKind.ManualDrop | AggregateKind.Pin => true,
+            AggregateKind.Optional | AggregateKind.Outcome | AggregateKind.Tuple | AggregateKind.Array => true,
+            AggregateKind.Range | AggregateKind.Uninit | AggregateKind.ManualDrop | AggregateKind.Pin => true,
             _ => false
         }
         if check_components {

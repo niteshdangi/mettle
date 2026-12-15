@@ -303,7 +303,10 @@ fn normalized_node_tokens(read bytes: [u8], read parsed: Parsed, item: mettle_sy
         if tok.kind.is(Kind.Space) || tok.kind.is(Kind.Comment) || tok.kind.is(Kind.Newline) { continue }
         if !first { out.push(32u8) }
         first = false
-        for bi in tok.span.begin as usize..tok.span.end as usize { out.push(bytes[bi]) }
+        for bi in tok.span.begin as usize..tok.span.end as usize {
+            let byte = bytes[bi]
+            out.push(byte)
+        }
     }
     out
 }
@@ -365,7 +368,8 @@ fn collect_type_param_slots(read bytes: [u8], read parsed: Parsed, generics_opt:
             let ident = node(parsed, child(parsed, param, 0u32))
             if ident.kind.is(NodeKind.Name) {
                 let key = bytes[ident.span.begin as usize..ident.span.end as usize].to_vec()
-                let _ = slots.insert(take key, slot)
+                let s = slot
+                let _ = slots.insert(take key, s)
             }
         }
         slot += 1usize
@@ -449,8 +453,9 @@ fn resolve_bound_node(read sources: List<SourceModule>, read declarations: List<
             }
             return ResolvedBound.Other
         }
-        if let present(ident) = take single_type_identifier(bytes, parsed, head) {
-            return ResolvedBound.Builtin(take ident, env.module_index, take args)
+        match take single_type_identifier(bytes, parsed, head) {
+            present(ident) => { return ResolvedBound.Builtin(take ident, env.module_index, take args) },
+            none => {}
         }
     }
     ResolvedBound.Other
@@ -515,13 +520,13 @@ fn same_resolved_type(read sources: List<SourceModule>, read declarations: List<
     if let present(li) = lident.as_view(), let present(ri) = rident.as_view() {
         if li.as_slice() == b"Self" && ri.as_slice() == b"Self" { return true }
     }
-    if let present(li) = lident.as_view(), li.as_slice() == b"Self", let present((sm, sid)) = left_env.self_type {
-        let next_env = env_for_module(left_env, sm, true)
-        return same_resolved_type(sources, declarations, mounts, libraries, next_env, sid, right_env, b_id, depth + 1usize)
+    if let present(li) = lident.as_view(), li.as_slice() == b"Self", let present(st) = left_env.self_type {
+        let next_env = env_for_module(left_env, st.0, true)
+        return same_resolved_type(sources, declarations, mounts, libraries, next_env, st.1, right_env, b_id, depth + 1usize)
     }
-    if let present(ri) = rident.as_view(), ri.as_slice() == b"Self", let present((sm, sid)) = right_env.self_type {
-        let next_env = env_for_module(right_env, sm, true)
-        return same_resolved_type(sources, declarations, mounts, libraries, left_env, a_id, next_env, sid, depth + 1usize)
+    if let present(ri) = rident.as_view(), ri.as_slice() == b"Self", let present(st) = right_env.self_type {
+        let next_env = env_for_module(right_env, st.0, true)
+        return same_resolved_type(sources, declarations, mounts, libraries, left_env, a_id, next_env, st.1, depth + 1usize)
     }
     let l_mparam = if let present(li) = lident.as_view() { left_env.method_params.get(li) } else { none }
     let r_mparam = if let present(ri) = rident.as_view() { right_env.method_params.get(ri) } else { none }
@@ -572,7 +577,9 @@ fn same_resolved_type(read sources: List<SourceModule>, read declarations: List<
     match (a.operation, b.operation) {
         (none, none) => {},
         (present(oa), present(ob)) => {
-            if read lbytes[oa.begin as usize..oa.end as usize] != read rbytes[ob.begin as usize..ob.end as usize] {
+            let sa = lparsed.tokens[oa as usize].span
+            let sb = rparsed.tokens[ob as usize].span
+            if read lbytes[sa.begin as usize..sa.end as usize] != read rbytes[sb.begin as usize..sb.end as usize] {
                 return false
             }
         },
@@ -669,14 +676,17 @@ fn collect_method_obligations(read bytes: [u8], read parsed: Parsed, item: mettl
             if !constraint.kind.is(NodeKind.Constraint) || constraint.children.end - constraint.children.begin != 2u32 { continue }
             let subject_id = child(parsed, constraint, 0u32)
             let rhs_id = child(parsed, constraint, 1u32)
-            if let present(op) = constraint.operation, read bytes[op.begin as usize..op.end as usize] == b"=" {
-                equalities.push((subject_id, rhs_id))
-            } else {
-                let rhs = node(parsed, rhs_id)
-                if rhs.kind.is(NodeKind.Bounds) {
-                    for bp in rhs.children.begin..rhs.children.end {
-                        bounds.push((subject_id, parsed.children[bp as usize]))
-                    }
+            if let present(op) = constraint.operation {
+                let op_span = parsed.tokens[op as usize].span
+                if read bytes[op_span.begin as usize..op_span.end as usize] == b"=" {
+                    equalities.push((subject_id, rhs_id))
+                    continue
+                }
+            }
+            let rhs = node(parsed, rhs_id)
+            if rhs.kind.is(NodeKind.Bounds) {
+                for bp in rhs.children.begin..rhs.children.end {
+                    bounds.push((subject_id, parsed.children[bp as usize]))
                 }
             }
         }

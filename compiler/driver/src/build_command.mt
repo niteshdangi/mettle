@@ -306,8 +306,9 @@ fn resolve_toolchain(read clang: path.Path, artifact: BuildArtifact, debug_asser
                     }
                 }
                 if chosen.is_none() {
-                    if let success(ar) = take capture resolve_tool(path.path_from_text("ar")) {
-                        chosen = present(take ar)
+                    match take capture resolve_tool(path.path_from_text("ar")) {
+                        success(ar) => { chosen = present(take ar) },
+                        failure(_) => {}
                     }
                 }
                 resolved_archiver = take chosen
@@ -472,23 +473,23 @@ fn build_cache_key(read loaded: PackageSources, read output: path.Path, artifact
     key.add("modules".as_bytes())
     add_usize(mut key, loaded.sources.len())
     for index in 0usize..loaded.sources.len() {
-        let module = read loaded.sources[index]
+        let mod_item = read loaded.sources[index]
         key.add("module".as_bytes())
         add_usize(mut key, index)
-        add_usize(mut key, module.package_index)
-        add_usize(mut key, module.file)
-        if let present(parent) = module.parent {
+        add_usize(mut key, mod_item.package_index)
+        add_usize(mut key, mod_item.file)
+        if let present(parent) = mod_item.parent {
             key.add([1u8])
             add_usize(mut key, parent)
         } else {
             key.add([0u8])
         }
-        add_module_links(mut key, read module.modules)
+        add_module_links(mut key, read mod_item.modules)
         if index < loaded.paths.len() {
             let source = loaded.paths[index].source.as_os_str().as_bytes()
             key.add("source".as_bytes())
             key.add(source)
-            if module.file == index && module.content.is_present() {
+            if mod_item.file == index && mod_item.content.is_present() {
                 add_source_content(mut key, loaded, index)
             }
         }

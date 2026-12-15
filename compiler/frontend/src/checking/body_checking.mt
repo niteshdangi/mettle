@@ -1275,13 +1275,13 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
     match value {
         ValueType.Concrete(scalar) => if scalar.is(Scalar.Unit) { none } else { present(value) },
         ValueType.Integer(_) => present(ValueType.Concrete(body.integers.known(value).or(Scalar.I32))),
-        ValueType.Product(_) | ValueType.Enumeration(_) | ValueType.Optional(_) | ValueType.Outcome(_) |
-        ValueType.Array(_) | ValueType.Store(_) | ValueType.Text(_) | ValueType.MutableBytes(_) |
-        ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.RegionProduct(_, _) |
-        ValueType.ExclusiveByteDescriptor(_, _) | ValueType.Callable(_) | ValueType.DoublePointer(_, _) |
-        ValueType.ByteSlicePointer(_) | ValueType.Erased(_) | ValueType.AtomicOrdering |
-        ValueType.AtomicPlace(_) | ValueType.ReadProduct(_) | ValueType.MutReceiverResult(_) |
-        ValueType.ReadByteProduct(_) | ValueType.RawBytePointer(_, _) | ValueType.ScalarView(_, _) => present(value),
+        ValueType.Product(_) | ValueType.Enumeration(_) | ValueType.Optional(_) | ValueType.Outcome(_) => present(value),
+        ValueType.Array(_) | ValueType.Store(_) | ValueType.Text(_) | ValueType.MutableBytes(_) => present(value),
+        ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.RegionProduct(_, _) => present(value),
+        ValueType.ExclusiveByteDescriptor(_, _) | ValueType.Callable(_) | ValueType.DoublePointer(_, _) => present(value),
+        ValueType.ByteSlicePointer(_) | ValueType.Erased(_) | ValueType.AtomicOrdering | ValueType.AtomicPlace(_) => present(value),
+        ValueType.ReadProduct(_) | ValueType.MutReceiverResult(_) | ValueType.ReadByteProduct(_) => present(value),
+        ValueType.RawBytePointer(_, _) | ValueType.ScalarView(_, _) => present(value),
         _ => none
     }
 }

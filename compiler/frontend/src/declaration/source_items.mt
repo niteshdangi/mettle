@@ -133,7 +133,9 @@ fn same_storage_type(read bytes: [u8], read parsed: Parsed, read aliases: Map<Li
     match (a.operation, b.operation) {
         (none, none) => {},
         (present(oa), present(ob)) => {
-            if read bytes[oa.begin as usize..oa.end as usize] != read bytes[ob.begin as usize..ob.end as usize] {
+            let sa = parsed.tokens[oa as usize].span
+            let sb = parsed.tokens[ob as usize].span
+            if read bytes[sa.begin as usize..sa.end as usize] != read bytes[sb.begin as usize..sb.end as usize] {
                 return false
             }
         },
@@ -317,8 +319,9 @@ fn check_member_target_features(read bytes: [u8], read parsed: Parsed, read item
             let child_node = node(parsed, parsed.children[part as usize])
             if child_node.kind.is(NodeKind.Bounds) {
                 for bp in child_node.children.begin..child_node.children.end {
-                    if let present(super_name) = take bound_head_name(bytes, parsed, node(parsed, parsed.children[bp as usize])) {
-                        supers.push(take super_name)
+                    match take bound_head_name(bytes, parsed, node(parsed, parsed.children[bp as usize])) {
+                        present(super_name) => supers.push(take super_name),
+                        none => {}
                     }
                 }
                 continue
@@ -347,14 +350,16 @@ fn check_member_target_features(read bytes: [u8], read parsed: Parsed, read item
                 let bounds = node(parsed, parsed.children[part as usize])
                 if !bounds.kind.is(NodeKind.Bounds) { continue }
                 for bp in bounds.children.begin..bounds.children.end {
-                    if let present(iname) = take bound_head_name(bytes, parsed, node(parsed, parsed.children[bp as usize])) {
-                        implemented.push(take iname)
+                    match take bound_head_name(bytes, parsed, node(parsed, parsed.children[bp as usize])) {
+                        present(iname) => implemented.push(take iname),
+                        none => {}
                     }
                 }
             }
         } else if let present(contract) = extension_contract_node(parsed, item, active_item.offset) {
-            if let present(iname) = take bound_head_name(bytes, parsed, contract) {
-                implemented.push(take iname)
+            match take bound_head_name(bytes, parsed, contract) {
+                present(iname) => implemented.push(take iname),
+                none => {}
             }
         }
         for part in item.children.begin..item.children.end {

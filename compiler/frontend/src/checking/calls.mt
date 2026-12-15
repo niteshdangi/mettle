@@ -2865,9 +2865,9 @@ internal fn declared_mode<region r>(read context: Context<region r>, target: Fun
                 if mword == b"take" { is_take = true }
                 else if mword == b"mut" { is_mut = true }
             }
-            if is_take { return present(wanted == b"take") }
-            if is_mut { return present(wanted == b"mut") }
-            return present(wanted == b"read")
+            if is_take { return present(read b"take"[..] == wanted) }
+            if is_mut { return present(read b"mut"[..] == wanted) }
+            return present(read b"read"[..] == wanted)
         }
         let target_formal = slot - receiver_offset
         if target_formal >= formal_len { return none }
@@ -2885,7 +2885,7 @@ internal fn declared_mode<region r>(read context: Context<region r>, target: Fun
                     read bytes[first_child.span.begin as usize..first_child.span.end as usize] == b"receiver"
             }
             let present(operation) = parameter.operation else {
-                return present(if explicit_receiver { wanted == b"take" } else { false })
+                return present(if explicit_receiver { read b"take"[..] == wanted } else { false })
             }
             let word = parsed.tokens[operation as usize].span
             return present(read bytes[word.begin as usize..word.end as usize] == wanted)

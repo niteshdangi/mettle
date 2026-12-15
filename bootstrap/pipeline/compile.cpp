@@ -251,7 +251,7 @@ public:
     std::optional<FunctionQueries::State> nextQueries;
     bool retainedInstanceQueries = false;
     const std::map<std::size_t, ir::Function> *reusedBodies = nullptr;
-    const auto native = imported;
+    auto native = imported;
     std::vector<std::optional<SourceId>> nativeSources;
     std::exception_ptr nativeFailure;
     std::jthread nativeOwners;
@@ -561,10 +561,25 @@ public:
       if (auto owner = packageOwners.find(source); owner != packageOwners.end())
         program.staticPackages[i] = owner->second;
     }
-    lowering::opaqueAdapters(program, *types, checked->interfaceDatabase(),
-                             diagnostics);
-    lowering::erasedAdapters(program, *types, checked->interfaceDatabase());
+    lowering::opaqueAdapters(program, *types, *database, diagnostics);
+    lowering::erasedAdapters(program, *types, *database);
     program.functionPackages.resize(program.functions.size());
+    program.libraryBodies.resize(program.functions.size());
+    const auto trusted = program.libraryBodies;
+    auto analyzed = trusted;
+    // Published queries have passed body analysis under these same
+    // dependencies.
+    if (reusedBodies)
+      for (const auto &[index, function] : *reusedBodies) {
+        (void)function;
+        if (checked->imported(index))
+          analyzed[index] = true;
+      }
+    checked.reset();
+    native.reset();
+    imported.reset();
+    if (library)
+      library->declarations.reset();
     std::map<std::pair<const ir::Function *, Type>, Type> declared;
     std::map<std::tuple<const ir::Function *, Type,
                         std::vector<std::pair<Type, Type>>>,
@@ -593,7 +608,7 @@ public:
       std::vector<interfaces::Obligation> assumptions;
       for (auto [subject, interface] : function.interfaceBounds)
         assumptions.push_back({subject, interface});
-      interfaces::Solver declarations(*types, checked->interfaceDatabase(),
+      interfaces::Solver declarations(*types, *database,
                                       diagnostics, std::move(assumptions), {},
                                       true);
       std::vector<TypeBinding> substitutions(bindings.begin(), bindings.end());
@@ -611,8 +626,6 @@ public:
     };
     // Bodies imported unchanged from the checked library were verified and
     // analysed when the library was built.
-    program.libraryBodies.resize(program.functions.size());
-    const auto trusted = program.libraryBodies;
     for (std::size_t i = 0; i < program.functions.size(); ++i) {
       if (trusted[i])
         continue;
@@ -661,15 +674,8 @@ public:
         !ir::verify(program, diagnostics, normalize, declarationProof, &trusted,
                     nextQueries ? &nextQueries->typeVerification : nullptr))
       return std::nullopt;
-    auto analyzed = trusted;
-    // Published queries have passed body analysis under these same
-    // dependencies.
-    if (reusedBodies)
-      for (const auto &[index, function] : *reusedBodies) {
-        (void)function;
-        if (checked->imported(index))
-          analyzed[index] = true;
-      }
+    declared.clear();
+    boundDeclared.clear();
     analysis::initialization(program, diagnostics, nullptr, &analyzed);
     if (!diagnostics.empty())
       return std::nullopt;

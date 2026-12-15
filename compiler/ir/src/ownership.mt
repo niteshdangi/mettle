@@ -41,12 +41,12 @@ fn extend_unique_aliases(mut dst: List<OwnedAlias>, read src: List<OwnedAlias>):
 }
 
 fn clone_set(read source: Set<usize>): Set<usize> {
-    var copy = Set<usize>()
+    var cloned = Set<usize>()
     for item in source.iter() {
         let value = *item
-        let _ = copy.insert(value)
+        let _ = cloned.insert(value)
     }
-    copy
+    cloned
 }
 
 fn consume_owned_value(mut values: Set<usize>, mut consumed: Set<usize>, operand: usize, span: Span): Unit throws InvalidIr {
@@ -236,16 +236,18 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
         var generations = List<usize>()
         generations.resize(function.owned.len(), 0usize)
         var aliases = List<List<OwnedAlias>>()
-        for p in 0usize..block.parameters.len() {
+        for _ in 0usize..block.parameters.len() {
             aliases.push(List<OwnedAlias>())
-            if is_owned(program, block.parameters[p]) {
-                let param_slot = p
-                let _ = values.insert(param_slot)
-            }
         }
         for incoming_idx in 0usize..alias_inputs[index].len() {
             let (parameter, loan) = alias_inputs[index][incoming_idx]
             let _ = push_unique_alias(mut aliases[parameter], loan)
+        }
+        for p in 0usize..block.parameters.len() {
+            if is_owned(program, block.parameters[p]) && aliases[p].is_empty() {
+                let param_slot = p
+                let _ = values.insert(param_slot)
+            }
         }
         for instruction in block.instructions.as_slice() {
             let span = instruction.span

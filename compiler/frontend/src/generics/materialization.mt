@@ -110,15 +110,11 @@ fn meets_copy_bounds(read store: mettle_types.TypeStore, read sources: List<Sour
             copy_payload_copyable_resolved(declarations, store, cp)
         } else if let present(pt) = store.identity_pointee(*argument) {
             match pt {
-                Pointee.Scalar(_) | Pointee.Text | Pointee.Array(_) => true,
+                Pointee.Scalar(_) | Pointee.Array(_) => true,
                 Pointee.Product(p) => declarations[p.module_index].products[p.index].copyable,
                 Pointee.Enumeration(e) => declarations[e.module_index].enumerations[e.index].copyable,
                 Pointee.Optional(cp) => copy_payload_copyable_resolved(declarations, store, cp),
-                Pointee.Store(tid) => store_type_copyable_resolved(declarations, store, tid),
-                _ => {
-                    let tid = (*argument).id()
-                    !tid.is_unknown() && store_type_copyable_resolved(declarations, store, tid)
-                }
+                Pointee.Store(tid) => store_type_copyable_resolved(declarations, store, tid)
             }
         } else {
             let tid = (*argument).id()

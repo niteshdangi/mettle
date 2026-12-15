@@ -780,7 +780,7 @@ loans(const ir::Program &program, Diagnostics &diagnostics,
           scheduled[f] = true;
         }
     std::map<std::size_t, std::optional<ir::Function>> expanded, bodies;
-    std::map<std::size_t, OriginInfo> infos;
+    std::vector<bool> toCheck(program.functions.size(), false);
     std::size_t steps = 0;
     auto drainWorklist = [&]() {
       while (!pending.empty()) {
@@ -821,7 +821,7 @@ loans(const ir::Program &program, Diagnostics &diagnostics,
           }
         }
         if (!isTrusted(f))
-          infos.insert_or_assign(f, std::move(info));
+          toCheck[f] = true;
       }
     };
     drainWorklist();
@@ -855,43 +855,15 @@ loans(const ir::Program &program, Diagnostics &diagnostics,
           ++result.reusedFunctions;
         }
     }
-    std::vector<std::size_t> checkList;
-    checkList.reserve(infos.size());
-    for (const auto &[f, info] : infos)
-      checkList.push_back(f);
-    const unsigned hw = std::thread::hardware_concurrency();
-    const unsigned workers =
-        checkList.size() >= 16 && hw > 1
-            ? std::min<unsigned>(hw, static_cast<unsigned>(checkList.size()))
-            : 1u;
-    if (workers <= 1) {
-      for (auto f : checkList)
-        check(expanded[f] ? *expanded[f] : program.functions[f], program,
-              infos.at(f), diagnostics);
-    } else {
-      std::vector<Diagnostics> perFn(checkList.size());
-      std::atomic<std::size_t> next{0};
-      std::vector<std::thread> threads;
-      threads.reserve(workers);
-      for (unsigned w = 0; w < workers; ++w)
-        threads.emplace_back([&]() {
-          while (true) {
-            std::size_t slot = next.fetch_add(1, std::memory_order_relaxed);
-            if (slot >= checkList.size())
-              break;
-            auto f = checkList[slot];
-            auto itExp = expanded.find(f);
-            const auto &fn = (itExp != expanded.end() && itExp->second)
-                                 ? *itExp->second
-                                 : program.functions[f];
-            check(fn, program, infos.at(f), perFn[slot]);
-          }
-        });
-      for (auto &t : threads)
-        t.join();
-      for (auto &d : perFn)
-        for (auto &item : d.items)
-          diagnostics.items.push_back(std::move(item));
+    for (std::size_t f = 0; f < toCheck.size(); ++f) {
+      if (!toCheck[f])
+        continue;
+      auto itExp = expanded.find(f);
+      const auto &fn = (itExp != expanded.end() && itExp->second)
+                           ? *itExp->second
+                           : program.functions[f];
+      auto info = origins(fn, program, summaries);
+      check(fn, program, info, diagnostics);
     }
     if (diagnostics.empty()) {
       result.analyzed.assign(program.functions.size(), true);

@@ -2257,8 +2257,8 @@ fn verify_ext_pointer_offset_atomic_field_store_and_fat_ptr_rules(): Unit {
         let prog = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take func]), List<Product?>(), List<Enumeration?>())]),
             none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)
         match take capture verify(take prog) {
-            success(_) => assert(flag <= 3u8, "ExtOp(4) must reject flags > 3"),
-            failure(_) => assert(flag > 3u8, "ExtOp(4) must accept flags 0..=3")
+            success(_) => assert(flag <= 1u8, "ExtOp(4) must reject flags > 1"),
+            failure(_) => assert(flag > 1u8, "ExtOp(4) must accept flags 0..=1")
         }
     }
     // F41: Reject 128-bit atomic load.

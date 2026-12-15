@@ -869,7 +869,7 @@ fn supported_atomic_scalar(sc: Scalar): bool {
 }
 
 fn is_va_list_slot(read program: Program, read block: Block, read values: List<DataType>, slot: usize): bool {
-    slot < values.len() && (is_pointer_like(program, values[slot]) || is_local_storage_slot(block, slot))
+    slot < values.len() && (is_pointer_like(program, values[slot]) || is_local_storage_slot(block, slot) || is_borrow_owned_slot(block, slot))
 }
 
 fn is_va_arg_type(read program: Program, ty: DataType): bool {
@@ -1022,7 +1022,7 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         return result
     }
     if k == 4u8 {
-        if ext.flags > 3u8 || ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        if ext.flags > 1u8 || ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
         if !is_pointer_like(program, values[ext.a]) { throw InvalidIr(Violation.Operand, span) }
         let present(sc) = values[ext.b].scalar() else { throw InvalidIr(Violation.Operand, span) }
         if sc.integer_width() == 0u32 { throw InvalidIr(Violation.Operand, span) }
@@ -1096,7 +1096,7 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         }
         let fat_result = is_fat_ptr_like(program, result) ||
             program.types.is_slice(result.id()) ||
-            (program.types.is_view(result.id()) && program.types.is_slice(program.types.view(result.id()).target))
+            (program.types.is_view(result.id()) && program.types.is_slice(program.types.view(result.id()).payload))
         if !fat_result { throw InvalidIr(Violation.Operand, span) }
         return result
     }

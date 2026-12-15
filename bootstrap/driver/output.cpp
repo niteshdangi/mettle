@@ -646,7 +646,8 @@ static int emitOne(const Options &options, const Source &source,
                    const Diagnostics &diagnostics,
                    const std::vector<PackageObject> &packageObjects,
                    packages::Store *store,
-                   BackendOutput *sharedBackend = nullptr) {
+                   BackendOutput *sharedBackend = nullptr,
+                   const std::function<void()> &releaseProgram = {}) {
   std::error_code fileError;
   auto inputPath = std::filesystem::weakly_canonical(source.path, fileError);
   if (!fileError && inputPath == std::filesystem::weakly_canonical(
@@ -1037,6 +1038,9 @@ static int emitOne(const Options &options, const Source &source,
           }
           return 0;
         });
+      const auto linkLibraries = program.program().libraries;
+      if (!sharedBackend && nativeObjects.empty() && releaseProgram)
+        releaseProgram();
       auto rootError = rootEmission.valid() ? rootEmission.get()
                                             : llvm::toString(emitRoot());
       packageArtifacts.insert(packageArtifacts.end(),
@@ -1068,6 +1072,8 @@ static int emitOne(const Options &options, const Source &source,
                   << backend.diagnostics;
         return 1;
       }
+      if (!sharedBackend)
+        backend.module.reset();
       if (sharedBackend && !rootUnits) {
         std::error_code error;
         std::filesystem::copy_file(
@@ -1174,7 +1180,7 @@ static int emitOne(const Options &options, const Source &source,
         arguments.push_back(linked);
         if (!options.sysroot.empty())
           arguments.push_back("--sysroot=" + options.sysroot);
-        for (const auto &library : program.program().libraries)
+        for (const auto &library : linkLibraries)
           arguments.push_back("-l" + library);
         for (const auto &library : options.extraLibraries)
           arguments.push_back("-l" + library);
@@ -1298,7 +1304,7 @@ static int emitOne(const Options &options, const Source &source,
 int emit(const Options &options, const Source &source,
          const ir::VerifiedProgram &program, const Diagnostics &diagnostics,
          const std::vector<PackageObject> &packageObjects,
-         packages::Store *store) {
+         packages::Store *store, std::function<void()> releaseProgram) {
   if (outputOverwritesSource(options, source, diagnostics)) {
     std::cerr << "mettle: error[io]: output would overwrite the source\n";
     return 1;
@@ -1309,7 +1315,7 @@ int emit(const Options &options, const Source &source,
       (options.emit == "executable" || options.emit == "shared");
   if (options.emits.size() <= 1 && !debugBundle)
     return emitOne(options, source, program, diagnostics, packageObjects,
-                   store);
+                   store, nullptr, releaseProgram);
   namespace fs = std::filesystem;
   TemporaryDirectory work;
   if (auto error = work.create(options.output + ".mettle-outputs"))

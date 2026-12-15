@@ -1489,6 +1489,10 @@ int build(const Options &requested,
                            *prepared, diagnostics, options.profile == "release")
                      : pipeline::compile(*prepared, diagnostics)
                : std::nullopt;
+  if (nativeObjects.empty()) {
+    prepared.reset();
+    tree.reset();
+  }
   if (!program) {
     if (failurePhases)
       for (const auto &diagnostic : diagnostics.items)
@@ -1628,7 +1632,7 @@ int build(const Options &requested,
                         std::make_move_iterator(nativeObjects.begin()),
                         std::make_move_iterator(nativeObjects.end()));
   int status = emit(options, source, *program, diagnostics, packageObjects,
-                    store ? &*store : nullptr);
+                    store ? &*store : nullptr, [&]() { program.reset(); });
   if (status == 0 && cacheKey && store) {
     std::vector<packages::Store::Artifact> artifacts{
         {*cacheKey, options.output, options.emit == "executable"}};

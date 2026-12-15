@@ -30,5 +30,6 @@ bool outputOverwritesSource(const Options &options, const Source &source,
 int emit(const Options &options, const Source &source,
          const ir::VerifiedProgram &program, const Diagnostics &diagnostics,
          const std::vector<PackageObject> &packageObjects = {},
-         packages::Store *store = nullptr);
+         packages::Store *store = nullptr,
+         std::function<void()> releaseProgram = {});
 } // namespace mettle::driver
