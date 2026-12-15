@@ -1,6 +1,6 @@
 import alloc.hash_map.Map
 import alloc.vec.{ List, with_capacity }
-import mettle_syntax.{ Kind, NodeKind, Parsed, Token, parse, tokenize }
+import mettle_syntax.{ Kind, NodeKind, Token, parse, tokenize }
 
 pub copy enum SymbolKind {
     Function, Type, Union, Enumeration, Interface, Alias, Static, Constant, Module,
@@ -83,6 +83,15 @@ pub parent type ModuleDecl {
     pub parent: usize?
     pub is_external: bool
     pub is_pub: bool
+}
+
+pub parent copy type NamedArgSite {
+    pub label_begin: usize
+    pub label_end: usize
+    pub callee_begin: usize
+    pub callee_end: usize
+    pub callee_name_begin: usize
+    pub callee_name_end: usize
 }
 
 fn empty_meta(is_pub: bool): SymbolMeta {
@@ -1384,50 +1393,84 @@ extend SymbolIndex {
                 edits.push(site)
             }
         }
-        if parameter {
-            if let present(owner) = item.parent {
-                try self.argument_labels(bytes, read parsed, owner, current, mut edits)
-            }
-        }
         edits
     }
 
-    // The labels naming a parameter at the calls of its function, `f(name: value)`.
-    fn argument_labels(read bytes: [u8], read parsed: Parsed, owner: usize, read name: [u8],
-        mut edits: List<Occurrence>): Unit throws LocalRenameError {
-        let function = self.symbols[owner].name.as_slice()
-        for arg_node in parsed.nodes.as_slice() {
-            if !arg_node.kind.is(NodeKind.NamedArgument) { continue }
-            let begin = arg_node.span.begin as usize
-            let end = begin + name.len()
-            if end > bytes.len() || read bytes[begin..end] != name { continue }
-            if end < bytes.len() && identifier_byte(bytes[end]) { continue }
-            var found = false
-            var call_begin = 0usize
-            var call_end = 0usize
-            var callee_begin = 0usize
-            var callee_end = 0usize
-            for call in parsed.nodes.as_slice() {
-                if !call.kind.is(NodeKind.Call) { continue }
-                if (call.span.begin as usize) > begin || (call.span.end as usize) < arg_node.span.end as usize { continue }
-                if call.children.begin >= call.children.end { continue }
-                if found && (call.span.end as usize) - (call.span.begin as usize) >= call_end - call_begin { continue }
-                let callee = read parsed.nodes[parsed.children[call.children.begin as usize].index as usize]
-                found = true
-                call_begin = call.span.begin as usize
-                call_end = call.span.end as usize
-                callee_begin = callee.span.begin as usize
-                callee_end = callee.span.end as usize
+    pub parent fn has_named_label(read bytes: [u8], read name: [u8]): bool {
+        let n = self.tokens.len()
+        var i = 0usize
+        while i < n {
+            let tok = self.tokens[i]
+            let begin = tok.span.begin as usize
+            let end = tok.span.end as usize
+            if end <= bytes.len() && (read bytes[begin..end]) == name {
+                var j = i + 1
+                while j < n && (self.tokens[j].kind as u32) == (Kind.Newline as u32) { j += 1 }
+                if j < n {
+                    let nb = self.tokens[j].span.begin as usize
+                    let ne = self.tokens[j].span.end as usize
+                    if ne <= bytes.len() && (read bytes[nb..ne]) == ":".as_bytes() { return true }
+                }
             }
-            if !found || callee_end > bytes.len() { continue }
-            var stop = callee_begin
-            while stop < callee_end && bytes[stop] != b'<' { stop += 1 }
-            var start = stop
-            while start > callee_begin && identifier_byte(bytes[start - 1]) { start -= 1 }
-            if read bytes[start..stop] != function { continue }
-            if !self.top_level(owner) { throw LocalRenameError.Unsupported }
-            if start != callee_begin && bytes[start - 1] == b'.' { throw LocalRenameError.Unsupported }
-            edits.push(Occurrence(begin, end, SymbolRole.Label, none))
+            i += 1
+        }
+        false
+    }
+}
+
+fn callee_identifier_span(read bytes: [u8], callee_begin: usize, callee_end: usize): (usize, usize) {
+    var end = callee_end
+    while end > callee_begin && " \t\r\n".as_bytes().contains(bytes[end - 1]) { end -= 1 }
+    if end > callee_begin && bytes[end - 1] == b'>' {
+        var depth = 0usize
+        var i = end
+        var matched = false
+        while i > callee_begin {
+            i -= 1
+            if bytes[i] == b'>' {
+                depth += 1
+            } else if bytes[i] == b'<' {
+                depth -= 1
+                if depth == 0 {
+                    end = i
+                    matched = true
+                    break
+                }
+            }
+        }
+        if !matched { return (callee_end, callee_end) }
+        while end > callee_begin && " \t\r\n".as_bytes().contains(bytes[end - 1]) { end -= 1 }
+    }
+    var start = end
+    while start > callee_begin && identifier_byte(bytes[start - 1]) { start -= 1 }
+    (start, end)
+}
+
+pub parent fn named_argument_sites(read bytes: [u8], read name: [u8]): List<NamedArgSite> throws LocalRenameError {
+    let parsed = parse(bytes, 0u32)
+    if parsed.diagnostics.error_count != 0 { throw LocalRenameError.Unsupported }
+    var sites = List<NamedArgSite>()
+    for call in parsed.nodes.as_slice() {
+        if !call.kind.is(NodeKind.Call) { continue }
+        if call.children.end - call.children.begin < 2 { continue }
+        let callee = read parsed.nodes[parsed.children[call.children.begin as usize].index as usize]
+        let args = read parsed.nodes[parsed.children[(call.children.begin + 1u32) as usize].index as usize]
+        if !args.kind.is(NodeKind.Arguments) { continue }
+        let callee_begin = callee.span.begin as usize
+        let callee_end = callee.span.end as usize
+        if callee_end > bytes.len() { continue }
+        let (name_begin, name_end) = callee_identifier_span(bytes, callee_begin, callee_end)
+        var c = args.children.begin as usize
+        while c < args.children.end as usize {
+            let arg = read parsed.nodes[parsed.children[c].index as usize]
+            c += 1
+            if !arg.kind.is(NodeKind.NamedArgument) { continue }
+            let label_begin = arg.span.begin as usize
+            let label_end = label_begin + name.len()
+            if label_end > bytes.len() || read bytes[label_begin..label_end] != name { continue }
+            if label_end < bytes.len() && identifier_byte(bytes[label_end]) { continue }
+            sites.push(NamedArgSite(label_begin, label_end, callee_begin, callee_end, name_begin, name_end))
         }
     }
+    sites
 }

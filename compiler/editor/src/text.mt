@@ -5,12 +5,30 @@ pub copy type Position { pub line: usize; pub character: usize }
 pub copy type TextRange { pub start: Position; pub end: Position }
 pub type LineIndex { bytes: List<u8>; starts: List<usize> }
 
-pub fn line_index(take bytes: List<u8>): LineIndex {
+fn build_starts(read bytes: [u8]): List<usize> {
     var starts = List<usize>()
     starts.push(0usize)
-    for i in 0usize..bytes.len() {
-        if bytes[i] == b'\n' { starts.push(i + 1) }
+    var i = 0usize
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            starts.push(i)
+        } else if bytes[i] == b'\n' {
+            i += 1
+            starts.push(i)
+        } else {
+            i += 1
+        }
     }
+    starts
+}
+
+pub fn line_index(take bytes: List<u8>): LineIndex {
+    let starts = build_starts(bytes.as_slice())
     LineIndex(take bytes, take starts)
 }
 
@@ -27,7 +45,9 @@ extend LineIndex {
     pub fn contents(): read [u8] from self { self.bytes.as_slice() }
 
     fn line_end(line: usize): usize {
-        var end = if line + 1 < self.starts.len() { self.starts[line + 1] - 1 } else { self.bytes.len() }
+        if line + 1 >= self.starts.len() { return self.bytes.len() }
+        var end = self.starts[line + 1]
+        if end > self.starts[line] && self.bytes[end - 1] == b'\n' { end -= 1 }
         if end > self.starts[line] && self.bytes[end - 1] == b'\r' { end -= 1 }
         end
     }
@@ -56,8 +76,9 @@ extend LineIndex {
     }
 
     pub fn position(offset: usize): Position {
-        let end = min(offset, self.bytes.len())
-        let line = self.line_at(end)
+        let clamped = min(offset, self.bytes.len())
+        let line = self.line_at(clamped)
+        let end = min(clamped, self.line_end(line))
         var at = self.starts[line]
         var units = 0usize
         while at < end {
@@ -69,8 +90,9 @@ extend LineIndex {
     }
 
     pub fn line_column(offset: usize): (usize, usize) {
-        let end = min(offset, self.bytes.len())
-        let line = self.line_at(end)
+        let clamped = min(offset, self.bytes.len())
+        let line = self.line_at(clamped)
+        let end = min(clamped, self.line_end(line))
         var column = 1usize
         for at in self.starts[line]..end {
             if (self.bytes[at] & 0xc0u8) != 0x80u8 { column += 1 }
@@ -88,18 +110,7 @@ extend LineIndex {
             next.extend_from_slice(read self.bytes.as_slice()[0usize..begin])
             next.extend_from_slice(replacement)
             next.extend_from_slice(read self.bytes.as_slice()[end..old_len])
-            let start_line = self.line_at(begin)
-            var next_starts = with_capacity<usize>(self.starts.len() + 1usize)
-            for idx in 0usize..(start_line + 1usize) { let s = self.starts[idx]; next_starts.push(s) }
-            for i in 0usize..replacement.len() {
-                if replacement[i] == b'\n' { next_starts.push(begin + i + 1usize) }
-            }
-            var suffix = start_line + 1usize
-            while suffix < self.starts.len() && self.starts[suffix] <= end { suffix += 1usize }
-            while suffix < self.starts.len() {
-                next_starts.push(self.starts[suffix] - end + begin + replacement.len())
-                suffix += 1usize
-            }
+            let next_starts = build_starts(next.as_slice())
             self.bytes = take next
             self.starts = take next_starts
             return
