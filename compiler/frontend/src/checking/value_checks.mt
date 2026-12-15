@@ -23,6 +23,27 @@ fn resolve_local_binding(read body: Body, read spelling: List<u8>): super.super.
     none
 }
 
+fn repeat_copy_payload_is_copy<region r>(read context: Context<region r>, payload: mettle_types.CopyPayload): bool {
+    match payload {
+        mettle_types.CopyPayload.Scalar(_) | mettle_types.CopyPayload.Callable(_) | mettle_types.CopyPayload.Text => true,
+        mettle_types.CopyPayload.Product(p) => context.declarations[p.module_index].products[p.index].copyable,
+        mettle_types.CopyPayload.Enumeration(e) => context.declarations[e.module_index].enumerations[e.index].copyable,
+        mettle_types.CopyPayload.Store(tid) => context.types.store.is_copy(tid),
+        mettle_types.CopyPayload.ReadProduct(_) | mettle_types.CopyPayload.ReadEnumeration(_) | mettle_types.CopyPayload.Erased(_) => false
+    }
+}
+
+fn repeat_element_is_copy<region r>(read context: Context<region r>, ty: ValueType): bool {
+    match ty {
+        ValueType.Product(p) => context.declarations[p.module_index].products[p.index].copyable,
+        ValueType.Enumeration(e) => context.declarations[e.module_index].enumerations[e.index].copyable,
+        ValueType.Optional(cp) => repeat_copy_payload_is_copy(context, cp),
+        ValueType.Store(tid) => context.types.store.is_copy(tid),
+        ValueType.Text(_) => true,
+        _ => false
+    }
+}
+
 fn deferred_constant_type<region r>(read context: Context<region r>, constant: Constant, span: Span): ValueType throws CheckError {
     let ann_id = match constant.ty {
         ConstantType.Deferred(id) => id,
@@ -117,7 +138,8 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
         NodeKind.Array | NodeKind.Repeat => {
             let repeat = item.kind.is(NodeKind.Repeat)
             let count = if repeat {
-                match capture const_array_count(context, context.owner.module_index, node(parsed, child(parsed, item, 1u32))) {
+                let count_id = child(parsed, item, 1u32)
+                let resolved = match capture const_array_count(context, context.owner.module_index, node(parsed, count_id)) {
                     success(count) => count,
                     failure(error) => {
                         // A repetition count wider than 64 bits is the seed's array length limit.
@@ -127,6 +149,8 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                         throw error
                     }
                 }
+                body.record(count_id, Fact(present(ValueType.Concrete(Scalar.Usize)), none, present(resolved as u128)))
+                resolved
             } else { (item.children.end - item.children.begin) as usize }
             var element = match expected_value {
                 present(ValueType.Array(array)) => present(ValueType.Concrete(array.element)),
@@ -163,17 +187,8 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                     throw CheckError(CheckPhase.Type, item.span, "cannot infer element type of empty array")
                 }
                 if value_is_non_scalar(context, ty) {
-                    if repeat {
-                        if let ValueType.Product(p) = ty,
-                            !context.declarations[p.module_index].products[p.index].copyable {
-                            throw CheckError(CheckPhase.Ownership, item.span, "array repetition requires Copy element type")
-                        }
-                        if let ValueType.MutableBytes(_) | ValueType.RegionProduct(_, _) | ValueType.ReadProduct(_) = ty {
-                            throw CheckError(CheckPhase.Ownership, item.span, "array repetition requires Copy element type")
-                        }
-                        if let ValueType.Store(tid) = ty, !context.types.store.is_copy(tid) {
-                            throw CheckError(CheckPhase.Ownership, item.span, "array repetition requires Copy element type")
-                        }
+                    if repeat && !repeat_element_is_copy(context, ty) {
+                        throw CheckError(CheckPhase.Ownership, item.span, "array repetition requires Copy element type")
                     }
                     match ty {
                         ValueType.Product(p) | ValueType.ReadProduct(p) => present(ValueType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous)),

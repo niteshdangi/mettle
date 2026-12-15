@@ -3,7 +3,7 @@ import alloc.string.String
 import alloc.vec.{ List, with_capacity }
 import mettle_foundation.Span
 import mettle_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode }
-import super.super.{ ActiveItem, CheckError, CheckPhase, LibraryRoot, ModuleDeclaration, ModuleLink, ModuleVisibility, SourceFile, SourceModule, TestFunction, child, declared_module, library_root, name, node, root_node, source_file, tracking_requires_native, unsupported }
+import super.super.{ ActiveItem, CheckError, CheckPhase, LibraryRoot, ModuleDeclaration, ModuleLink, ModuleVisibility, SourceFile, SourceModule, TestFunction, child, declared_module, integer, library_root, name, node, root_node, source_file, tracking_requires_native, unsupported }
 import super.cfg
 
 // The symbol an item's @export_name or @link_name gives, after its leading attributes.
@@ -38,21 +38,144 @@ fn name_position(read parsed: Parsed, item: SyntaxNode, start: u32): u32? {
     none
 }
 
+fn member_cfg_active(read bytes: [u8], read parsed: Parsed, member: SyntaxNode,
+    read features: List<String>, debug_assertions: bool): bool throws CheckError {
+    let count = member.children.end - member.children.begin
+    var offset = 0u32
+    var active = true
+    while offset < count {
+        let attribute = node(parsed, child(parsed, member, offset))
+        if !attribute.kind.is(NodeKind.Attribute) { break }
+        let identifier = node(parsed, child(parsed, attribute, 0u32))
+        if read bytes[identifier.span.begin as usize..identifier.span.end as usize] == b"cfg" {
+            let included = try cfg_attribute(bytes, parsed, attribute, features, debug_assertions)
+            active = active && included
+        }
+        offset += 1u32
+    }
+    active
+}
+
+fn collect_local_aliases(read bytes: [u8], read parsed: Parsed, read items: List<ActiveItem>): Map<List<u8>, NodeId> {
+    var aliases = Map<List<u8>, NodeId>()
+    for active_item in items.as_slice() {
+        let item = node(parsed, active_item.id)
+        if !item.kind.is(NodeKind.Alias) { continue }
+        let count = item.children.end - item.children.begin
+        if let present(at) = name_position(parsed, item, active_item.offset), at + 2u32 == count {
+            let identifier = node(parsed, child(parsed, item, at)).span
+            let alias_name = bytes[identifier.begin as usize..identifier.end as usize].to_vec()
+            let _ = aliases.insert(take alias_name, child(parsed, item, at + 1u32))
+        }
+    }
+    aliases
+}
+
+fn non_trivia_tokens_equal(read bytes: [u8], read parsed: Parsed, left: SyntaxNode, right: SyntaxNode): bool {
+    var li = left.tokens.begin
+    var ri = right.tokens.begin
+    loop {
+        while li < left.tokens.end {
+            let tk = parsed.tokens[li as usize].kind
+            if !tk.is(Kind.Space) && !tk.is(Kind.Comment) && !tk.is(Kind.Newline) { break }
+            li += 1u32
+        }
+        while ri < right.tokens.end {
+            let tk = parsed.tokens[ri as usize].kind
+            if !tk.is(Kind.Space) && !tk.is(Kind.Comment) && !tk.is(Kind.Newline) { break }
+            ri += 1u32
+        }
+        if li >= left.tokens.end || ri >= right.tokens.end {
+            return li >= left.tokens.end && ri >= right.tokens.end
+        }
+        let ls = parsed.tokens[li as usize].span
+        let rs = parsed.tokens[ri as usize].span
+        if read bytes[ls.begin as usize..ls.end as usize] != read bytes[rs.begin as usize..rs.end as usize] {
+            return false
+        }
+        li += 1u32
+        ri += 1u32
+    }
+}
+
+fn unwrap_storage_type(read bytes: [u8], read parsed: Parsed, read aliases: Map<List<u8>, NodeId>, id: NodeId): NodeId {
+    var current_id = id
+    var steps = 0usize
+    while steps < 32usize {
+        steps += 1usize
+        let current = node(parsed, current_id)
+        let count = current.children.end - current.children.begin
+        if (current.kind.is(NodeKind.TypeGroup) || current.kind.is(NodeKind.Group)) && count == 1u32 {
+            current_id = child(parsed, current, 0u32)
+            continue
+        }
+        if current.kind.is(NodeKind.TypeName) && count == 1u32 {
+            let seg = node(parsed, child(parsed, current, 0u32))
+            if seg.kind.is(NodeKind.Name) {
+                let key = bytes[seg.span.begin as usize..seg.span.end as usize].to_vec()
+                if let present(target) = aliases.get(key) {
+                    current_id = *target
+                    continue
+                }
+            }
+        }
+        break
+    }
+    current_id
+}
+
+fn same_storage_type(read bytes: [u8], read parsed: Parsed, read aliases: Map<List<u8>, NodeId>,
+    left_id: NodeId, right_id: NodeId, depth: usize): bool {
+    if depth > 32usize { return false }
+    let a = node(parsed, unwrap_storage_type(bytes, parsed, aliases, left_id))
+    let b = node(parsed, unwrap_storage_type(bytes, parsed, aliases, right_id))
+    if !a.kind.is(b.kind) { return false }
+    match (a.operation, b.operation) {
+        (none, none) => {},
+        (present(oa), present(ob)) => {
+            if read bytes[oa.begin as usize..oa.end as usize] != read bytes[ob.begin as usize..ob.end as usize] {
+                return false
+            }
+        },
+        _ => { return false }
+    }
+    let ca = a.children.end - a.children.begin
+    let cb = b.children.end - b.children.begin
+    if ca != cb { return false }
+    if ca == 0u32 {
+        if a.kind.is(NodeKind.Integer) {
+            if let success((_, va)) = capture integer(read bytes[a.span.begin as usize..a.span.end as usize], a.span),
+                let success((_, vb)) = capture integer(read bytes[b.span.begin as usize..b.span.end as usize], b.span) {
+                return va == vb
+            }
+        }
+        return non_trivia_tokens_equal(bytes, parsed, a, b)
+    }
+    for index in 0u32..ca {
+        if !same_storage_type(bytes, parsed, aliases, child(parsed, a, index), child(parsed, b, index), depth + 1usize) {
+            return false
+        }
+    }
+    true
+}
+
 // The seed's external symbol checks between static storage and functions
 // (semantics/machine_declarations.cpp), made before attributes this port cannot lower are rejected:
-// (symbol, keyword span, definition, annotation span) per static with an external name.
-fn check_external_symbols(read bytes: [u8], read parsed: Parsed, root: SyntaxNode): Unit throws CheckError {
+// (symbol, keyword span, definition, type annotation node) per static with an external name.
+fn check_external_symbols(read bytes: [u8], read parsed: Parsed, read items: List<ActiveItem>,
+    read features: List<String>, debug_assertions: bool): Unit throws CheckError {
+    let aliases = collect_local_aliases(bytes, parsed, items)
     var functions = List<List<u8>>()
-    var statics = List<(List<u8>, Span, bool, Span)>()
-    for index in root.children.begin..root.children.end {
-        let item = node(parsed, parsed.children[index as usize])
+    var statics = List<(List<u8>, Span, bool, NodeId)>()
+    for active_item in items.as_slice() {
+        let item = node(parsed, active_item.id)
         let (attributes, symbol) = attribute_symbol(bytes, parsed, item)
         if item.kind.is(NodeKind.Function) {
             if let present(text) = symbol { functions.push(text.as_slice().to_vec()) }
         } else if item.kind.is(NodeKind.Static) {
             if let present(text) = symbol, let present(at) = name_position(parsed, item, attributes),
                 at + 1u32 < item.children.end - item.children.begin {
-                statics.push((text.as_slice().to_vec(), item_keyword_span(parsed, item, attributes), true, node(parsed, child(parsed, item, at + 1u32)).span))
+                statics.push((text.as_slice().to_vec(), item_keyword_span(parsed, item, attributes), true, child(parsed, item, at + 1u32)))
             }
         } else if item.kind.is(NodeKind.Foreign) {
             for part in item.children.begin..item.children.end {
@@ -60,6 +183,7 @@ fn check_external_symbols(read bytes: [u8], read parsed: Parsed, root: SyntaxNod
                 if !members.kind.is(NodeKind.Members) { continue }
                 for position in members.children.begin..members.children.end {
                     let member = node(parsed, parsed.children[position as usize])
+                    if !try member_cfg_active(bytes, parsed, member, features, debug_assertions) { continue }
                     let (lead, linked) = attribute_symbol(bytes, parsed, member)
                     let present(at) = name_position(parsed, member, lead) else { continue }
                     let identifier = node(parsed, child(parsed, member, at)).span
@@ -68,7 +192,7 @@ fn check_external_symbols(read bytes: [u8], read parsed: Parsed, root: SyntaxNod
                     if member.kind.is(NodeKind.Function) {
                         functions.push(take external)
                     } else if member.kind.is(NodeKind.Static) && at + 1u32 < member.children.end - member.children.begin {
-                        statics.push((take external, item_keyword_span(parsed, member, lead), false, node(parsed, child(parsed, member, at + 1u32)).span))
+                        statics.push((take external, item_keyword_span(parsed, member, lead), false, child(parsed, member, at + 1u32)))
                     }
                 }
             }
@@ -82,9 +206,7 @@ fn check_external_symbols(read bytes: [u8], read parsed: Parsed, root: SyntaxNod
         }
         for earlier in 0usize..current {
             if statics[earlier].0.as_slice() != statics[current].0.as_slice() { continue }
-            let a = statics[earlier].3
-            let b = statics[current].3
-            let same_type = read bytes[a.begin as usize..a.end as usize] == read bytes[b.begin as usize..b.end as usize]
+            let same_type = same_storage_type(bytes, parsed, aliases, statics[earlier].3, statics[current].3, 0usize)
             if !same_type || (statics[earlier].2 && statics[current].2) {
                 throw CheckError(CheckPhase.Signature, statics[current].1, "conflicting external symbol")
             }
@@ -100,33 +222,140 @@ fn leading_attributes(read parsed: Parsed, item: SyntaxNode): u32 {
     count
 }
 
-// The seed's target-feature checks on type members (semantics/target.cpp and
-// interface_implementations.cpp): a destructor runs by implicit dispatch, which cannot establish
-// non-baseline features, and an interface method's implementation cannot require more than it.
-fn check_member_target_features(read bytes: [u8], read parsed: Parsed, root: SyntaxNode): Unit throws CheckError {
-    var interface_methods = List<List<u8>>()
-    for index in root.children.begin..root.children.end {
-        let item = node(parsed, parsed.children[index as usize])
-        if !item.kind.is(NodeKind.Interface) { continue }
-        for part in item.children.begin..item.children.end {
-            let members = node(parsed, parsed.children[part as usize])
-            if !members.kind.is(NodeKind.Members) { continue }
-            for position in members.children.begin..members.children.end {
-                let member = node(parsed, parsed.children[position as usize])
-                if !member.kind.is(NodeKind.Function) { continue }
-                if let present(at) = name_position(parsed, member, leading_attributes(parsed, member)) {
-                    let identifier = node(parsed, child(parsed, member, at)).span
-                    interface_methods.push(bytes[identifier.begin as usize..identifier.end as usize].to_vec())
+fn bound_head_name(read bytes: [u8], read parsed: Parsed, bound: SyntaxNode): List<u8>? {
+    var head = bound
+    if head.kind.is(NodeKind.TypeApply) && head.children.end > head.children.begin {
+        head = node(parsed, child(parsed, head, 0u32))
+    }
+    if !head.kind.is(NodeKind.TypeName) || head.children.end - head.children.begin != 1u32 {
+        return none
+    }
+    let seg = node(parsed, child(parsed, head, 0u32))
+    if !seg.kind.is(NodeKind.Name) { return none }
+    present(bytes[seg.span.begin as usize..seg.span.end as usize].to_vec())
+}
+
+fn extension_contract_node(read parsed: Parsed, item: SyntaxNode, offset: u32): SyntaxNode? {
+    let total = item.children.end - item.children.begin
+    var pos = offset
+    while pos < total {
+        let part = node(parsed, child(parsed, item, pos))
+        if part.kind.is(NodeKind.Modifier) || part.kind.is(NodeKind.GenericParameters) {
+            pos += 1u32
+            continue
+        }
+        break
+    }
+    if pos + 2u32 >= total { return none }
+    let contract = node(parsed, child(parsed, item, pos + 1u32))
+    if contract.kind.is(NodeKind.Constraints) || contract.kind.is(NodeKind.Members) {
+        return none
+    }
+    present(contract)
+}
+
+fn feature_in_list(read features: List<List<u8>>, read needle: [u8]): bool {
+    for feature in features.as_slice() {
+        if feature.as_slice() == needle { return true }
+    }
+    false
+}
+
+fn method_exceeds_interface_features(read supers: Map<List<u8>, List<List<u8>>>,
+    read methods: Map<List<u8>, Map<List<u8>, List<List<u8>>>>,
+    read root_ifaces: List<List<u8>>, read method_name: [u8],
+    read impl_features: List<List<u8>>): bool {
+    var pending = List<List<u8>>()
+    var visited = Set<List<u8>>()
+    for iface in root_ifaces.as_slice() {
+        let key = iface.as_slice().to_vec()
+        if visited.insert(key.as_slice().to_vec()) {
+            pending.push(take key)
+        }
+    }
+    while !pending.is_empty() {
+        let current = pending.pop().or_panic()
+        if let present(iface_methods) = methods.get(current) {
+            let mkey = method_name.to_vec()
+            if let present(declared_features) = iface_methods.get(mkey) {
+                for feature in impl_features.as_slice() {
+                    if !baseline_target_feature(feature.as_slice()) &&
+                        !feature_in_list(declared_features, feature.as_slice()) {
+                        return true
+                    }
+                }
+            }
+        }
+        if let present(parents) = supers.get(current) {
+            for parent in parents.as_slice() {
+                let pkey = parent.as_slice().to_vec()
+                if visited.insert(pkey.as_slice().to_vec()) {
+                    pending.push(take pkey)
                 }
             }
         }
     }
-    for index in root.children.begin..root.children.end {
-        let item = node(parsed, parsed.children[index as usize])
-        if !item.kind.is(NodeKind.Product) { continue }
-        var has_bounds = false
+    false
+}
+
+// The seed's target-feature checks on type members (semantics/target.cpp and
+// interface_implementations.cpp): a destructor runs by implicit dispatch, which cannot establish
+// non-baseline features, and an interface method's implementation cannot require more than it.
+fn check_member_target_features(read bytes: [u8], read parsed: Parsed, read items: List<ActiveItem>,
+    read features: List<String>, debug_assertions: bool): Unit throws CheckError {
+    var interface_supers = Map<List<u8>, List<List<u8>>>()
+    var interface_methods = Map<List<u8>, Map<List<u8>, List<List<u8>>>>()
+    for active_item in items.as_slice() {
+        let item = node(parsed, active_item.id)
+        if !item.kind.is(NodeKind.Interface) { continue }
+        let present(name_pos) = name_position(parsed, item, active_item.offset) else { continue }
+        let iface_span = node(parsed, child(parsed, item, name_pos)).span
+        let iface_name = bytes[iface_span.begin as usize..iface_span.end as usize].to_vec()
+        var supers = List<List<u8>>()
+        var methods = Map<List<u8>, List<List<u8>>>()
         for part in item.children.begin..item.children.end {
-            if node(parsed, parsed.children[part as usize]).kind.is(NodeKind.Bounds) { has_bounds = true }
+            let child_node = node(parsed, parsed.children[part as usize])
+            if child_node.kind.is(NodeKind.Bounds) {
+                for bp in child_node.children.begin..child_node.children.end {
+                    if let present(super_name) = take bound_head_name(bytes, parsed, node(parsed, parsed.children[bp as usize])) {
+                        supers.push(take super_name)
+                    }
+                }
+                continue
+            }
+            if !child_node.kind.is(NodeKind.Members) { continue }
+            for position in child_node.children.begin..child_node.children.end {
+                let member = node(parsed, parsed.children[position as usize])
+                if !member.kind.is(NodeKind.Function) { continue }
+                if !try member_cfg_active(bytes, parsed, member, features, debug_assertions) { continue }
+                if let present(at) = name_position(parsed, member, leading_attributes(parsed, member)) {
+                    let identifier = node(parsed, child(parsed, member, at)).span
+                    let mname = bytes[identifier.begin as usize..identifier.end as usize].to_vec()
+                    let _ = methods.insert(take mname, function_target_features(bytes, parsed, member))
+                }
+            }
+        }
+        let _ = interface_supers.insert(iface_name.as_slice().to_vec(), take supers)
+        let _ = interface_methods.insert(take iface_name, take methods)
+    }
+    for active_item in items.as_slice() {
+        let item = node(parsed, active_item.id)
+        if !item.kind.is(NodeKind.Product) && !item.kind.is(NodeKind.Extension) { continue }
+        var implemented = List<List<u8>>()
+        if item.kind.is(NodeKind.Product) {
+            for part in item.children.begin..item.children.end {
+                let bounds = node(parsed, parsed.children[part as usize])
+                if !bounds.kind.is(NodeKind.Bounds) { continue }
+                for bp in bounds.children.begin..bounds.children.end {
+                    if let present(iname) = take bound_head_name(bytes, parsed, node(parsed, parsed.children[bp as usize])) {
+                        implemented.push(take iname)
+                    }
+                }
+            }
+        } else if let present(contract) = extension_contract_node(parsed, item, active_item.offset) {
+            if let present(iname) = take bound_head_name(bytes, parsed, contract) {
+                implemented.push(take iname)
+            }
         }
         for part in item.children.begin..item.children.end {
             let members = node(parsed, parsed.children[part as usize])
@@ -134,8 +363,10 @@ fn check_member_target_features(read bytes: [u8], read parsed: Parsed, root: Syn
             for position in members.children.begin..members.children.end {
                 let member = node(parsed, parsed.children[position as usize])
                 if !member.kind.is(NodeKind.Destructor) && !member.kind.is(NodeKind.Function) { continue }
+                if !try member_cfg_active(bytes, parsed, member, features, debug_assertions) { continue }
+                let member_features = function_target_features(bytes, parsed, member)
                 var extended = false
-                for feature in function_target_features(bytes, parsed, member).as_slice() {
+                for feature in member_features.as_slice() {
                     if !baseline_target_feature(feature.as_slice()) { extended = true }
                 }
                 if !extended { continue }
@@ -144,24 +375,77 @@ fn check_member_target_features(read bytes: [u8], read parsed: Parsed, root: Syn
                 if member.kind.is(NodeKind.Destructor) {
                     throw CheckError(CheckPhase.Feature, span, "implicit destructor dispatch cannot establish non-baseline target features")
                 }
-                if !has_bounds { continue }
+                if implemented.is_empty() { continue }
                 let present(at) = name_position(parsed, member, attributes) else { continue }
                 let identifier = node(parsed, child(parsed, member, at)).span
-                for method in interface_methods.as_slice() {
-                    if method.as_slice() == read bytes[identifier.begin as usize..identifier.end as usize] {
-                        throw CheckError(CheckPhase.Type, span, "implementation method contract does not match interface")
-                    }
+                let method_name = read bytes[identifier.begin as usize..identifier.end as usize]
+                if method_exceeds_interface_features(interface_supers, interface_methods, implemented, method_name, member_features) {
+                    throw CheckError(CheckPhase.Type, span, "implementation method contract does not match interface")
                 }
             }
         }
     }
 }
 
+fn type_uses_destructor(read bytes: [u8], read parsed: Parsed, read aliases: Map<List<u8>, NodeId>,
+    read destructor_products: Set<List<u8>>, id: NodeId, depth: usize): bool {
+    if depth > 32usize { return false }
+    let current = node(parsed, unwrap_storage_type(bytes, parsed, aliases, id))
+    let count = current.children.end - current.children.begin
+    if current.kind.is(NodeKind.TypeName) && count == 1u32 {
+        let seg = node(parsed, child(parsed, current, 0u32))
+        if seg.kind.is(NodeKind.Name) {
+            return destructor_products.contains(bytes[seg.span.begin as usize..seg.span.end as usize].to_vec())
+        }
+    }
+    if current.kind.is(NodeKind.TypeArray) && count >= 1u32 {
+        return type_uses_destructor(bytes, parsed, aliases, destructor_products, child(parsed, current, 0u32), depth + 1usize)
+    }
+    if current.kind.is(NodeKind.TypeTuple) {
+        for index in 0u32..count {
+            if type_uses_destructor(bytes, parsed, aliases, destructor_products, child(parsed, current, index), depth + 1usize) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 // The seed's union declaration check (semantics/machine_declarations.cpp), for field types of
 // this file that declare a destructor.
-fn check_union_fields(read bytes: [u8], read parsed: Parsed, root: SyntaxNode): Unit throws CheckError {
-    for index in root.children.begin..root.children.end {
-        let item = node(parsed, parsed.children[index as usize])
+fn check_union_fields(read bytes: [u8], read parsed: Parsed, read items: List<ActiveItem>,
+    read features: List<String>, debug_assertions: bool): Unit throws CheckError {
+    let aliases = collect_local_aliases(bytes, parsed, items)
+    var destructor_products = Set<List<u8>>()
+    for active_item in items.as_slice() {
+        let item = node(parsed, active_item.id)
+        if !item.kind.is(NodeKind.Product) { continue }
+        let present(name_pos) = name_position(parsed, item, active_item.offset) else { continue }
+        var has_destructor = false
+        for part in item.children.begin..item.children.end {
+            let sub = node(parsed, parsed.children[part as usize])
+            if sub.kind.is(NodeKind.Destructor) && try member_cfg_active(bytes, parsed, sub, features, debug_assertions) {
+                has_destructor = true
+                break
+            }
+            if !sub.kind.is(NodeKind.Members) { continue }
+            for pos in sub.children.begin..sub.children.end {
+                let member = node(parsed, parsed.children[pos as usize])
+                if member.kind.is(NodeKind.Destructor) && try member_cfg_active(bytes, parsed, member, features, debug_assertions) {
+                    has_destructor = true
+                    break
+                }
+            }
+            if has_destructor { break }
+        }
+        if has_destructor {
+            let span = node(parsed, child(parsed, item, name_pos)).span
+            let _ = destructor_products.insert(bytes[span.begin as usize..span.end as usize].to_vec())
+        }
+    }
+    if destructor_products.is_empty() { return }
+    for active_item in items.as_slice() {
+        let item = node(parsed, active_item.id)
         if !item.kind.is(NodeKind.Union) { continue }
         for part in item.children.begin..item.children.end {
             let members = node(parsed, parsed.children[part as usize])
@@ -169,8 +453,9 @@ fn check_union_fields(read bytes: [u8], read parsed: Parsed, root: SyntaxNode): 
             for position in members.children.begin..members.children.end {
                 let field = node(parsed, parsed.children[position as usize])
                 if !field.kind.is(NodeKind.FieldDeclaration) || field.children.end == field.children.begin { continue }
-                let annotation = node(parsed, parsed.children[(field.children.end - 1u32) as usize]).span
-                if super.declaration_syntax.declares_destructor(bytes, parsed, annotation) {
+                if !try member_cfg_active(bytes, parsed, field, features, debug_assertions) { continue }
+                let annotation = parsed.children[(field.children.end - 1u32) as usize]
+                if type_uses_destructor(bytes, parsed, aliases, destructor_products, annotation, 0usize) {
                     throw CheckError(CheckPhase.Type, item_keyword_span(parsed, item, leading_attributes(parsed, item)),
                         "union fields requiring destruction must use ManuallyDrop storage")
                 }
@@ -182,9 +467,6 @@ fn check_union_fields(read bytes: [u8], read parsed: Parsed, root: SyntaxNode): 
 pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<String>,
     debug_assertions: bool = true, body: NodeId? = none): List<ActiveItem> throws CheckError {
     let root = if let present(id) = body { node(parsed, id) } else { try root_node(parsed) }
-    try check_external_symbols(bytes, parsed, root)
-    try check_member_target_features(bytes, parsed, root)
-    try check_union_fields(bytes, parsed, root)
     var items = List<ActiveItem>()
     for index in root.children.begin..root.children.end {
         let id = parsed.children[index as usize]
@@ -192,97 +474,91 @@ pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<S
         let count = item.children.end - item.children.begin
         var offset = 0u32
         var active = true
-        var unsupported_attribute: Span? = none
-        var tracking: Span? = none
         while offset < count {
             let attribute = node(parsed, child(parsed, item, offset))
             if !attribute.kind.is(NodeKind.Attribute) { break }
-            let identifier = node(parsed, child(parsed, attribute, 0))
+            let identifier = node(parsed, child(parsed, attribute, 0u32))
             let spelling = read bytes[identifier.span.begin as usize..identifier.span.end as usize]
+            if spelling == b"cfg" {
+                let included = try cfg_attribute(bytes, parsed, attribute, features, debug_assertions)
+                active = active && included
+            }
+            offset += 1u32
+        }
+        if active {
+            items.push(ActiveItem(id, offset, false))
+        } else if item.kind.is(NodeKind.ModuleDeclaration) && count > 0u32 {
+            // Inactive inline modules still have to contain well-formed cfg
+            // predicates. Do not load files or expand their disabled items.
+            let nested = child(parsed, item, count - 1u32)
+            if node(parsed, nested).kind.is(NodeKind.ModuleBody) {
+                try validate_nested_cfg(bytes, parsed, nested, features, debug_assertions)
+            }
+        }
+    }
+    try check_external_symbols(bytes, parsed, items, features, debug_assertions)
+    try check_member_target_features(bytes, parsed, items, features, debug_assertions)
+    try check_union_fields(bytes, parsed, items, features, debug_assertions)
+    for active_item in items.as_slice() {
+        let item = node(parsed, active_item.id)
+        let offset = active_item.offset
+        var unsupported_attribute: Span? = none
+        var tracking: Span? = none
+        for attr_index in 0u32..offset {
+            let attribute = node(parsed, child(parsed, item, attr_index))
+            let identifier = node(parsed, child(parsed, attribute, 0u32))
+            let spelling = read bytes[identifier.span.begin as usize..identifier.span.end as usize]
+            if spelling == b"cfg" { continue }
             if !known_attribute(spelling) { throw CheckError(CheckPhase.Attribute, attribute.span, "unknown attribute") }
             if spelling == b"fast_math" && (item.kind.is(NodeKind.Function) || item.kind.is(NodeKind.ModuleDeclaration)) {
                 try fast_math_attribute(bytes, parsed, attribute)
-                offset += 1u32
                 continue
             }
-            if spelling == b"derive" {
-                offset += 1u32
-                continue
-            }
+            if spelling == b"derive" { continue }
             if spelling == b"track_caller" {
                 if tracking.is_none() { tracking = present(attribute.span) }
-                offset += 1u32
                 continue
             }
             if item.kind.is(NodeKind.Function) && spelling == b"target_feature" {
                 try target_feature_attribute(bytes, parsed, attribute)
-                offset += 1u32
                 continue
             }
             if item.kind.is(NodeKind.Function) &&
                 (spelling == b"test" || spelling == b"bench" || spelling == b"ignore" || spelling == b"should_panic" ||
                  spelling == b"inline" || spelling == b"naked" || spelling == b"cold" || spelling == b"link_section" ||
                  spelling == b"used") {
-                offset += 1u32
                 continue
             }
             if item.kind.is(NodeKind.MacroInvocation) &&
                 mettle_syntax.assembly.candidate(bytes, parsed, item).is_present() &&
                 (spelling == b"link_section" || spelling == b"used" || spelling == b"doc" || spelling == b"allow" ||
                  spelling == b"warn" || spelling == b"deny" || spelling == b"forbid" || spelling == b"expect") {
-                offset += 1u32
                 continue
             }
             if (item.kind.is(NodeKind.Product) || item.kind.is(NodeKind.Enumeration)) &&
                 (spelling == b"layout" || spelling == b"align" || spelling == b"packed" || spelling == b"nonexhaustive") {
-                offset += 1u32
                 continue
             }
             if spelling == b"doc" || spelling == b"allow" || spelling == b"warn" || spelling == b"deny" ||
                 spelling == b"forbid" || spelling == b"expect" || spelling == b"deprecated" || spelling == b"must_use" {
-                offset += 1u32
                 continue
             }
             if item.kind.is(NodeKind.Foreign) && (spelling == b"export_name" || spelling == b"link_name" || spelling == b"naked") {
-                offset += 1u32
                 continue
             }
             if item.kind.is(NodeKind.Extension) && spelling == b"fallback" {
-                offset += 1u32
                 continue
             }
-            if spelling != b"cfg" {
-                if unsupported_attribute.is_none() { unsupported_attribute = present(attribute.span) }
-                offset += 1u32
-                continue
-            }
-            let included = try cfg_attribute(bytes, parsed, attribute, features, debug_assertions)
-            active = active && included
-            offset += 1u32
+            if unsupported_attribute.is_none() { unsupported_attribute = present(attribute.span) }
         }
-        if active {
-            if let present(span) = unsupported_attribute { throw unsupported(span) }
-            if item.kind.is(NodeKind.Product) && offset > 0u32 {
-                try check_packed_pinned_product(bytes, parsed, item, offset)
-            }
-            if let present(span) = tracking {
-                if item.kind.is(NodeKind.Foreign) { throw tracking_requires_native(span) }
-                if !item.kind.is(NodeKind.Function) {
-                    throw CheckError(CheckPhase.Feature, span, "attribute 'track_caller' requires its implementation")
-                }
-            }
-            items.push(ActiveItem(id, offset, false))
-        } else if item.kind.is(NodeKind.ModuleDeclaration) && count > 0u32 {
-            let last_id = child(parsed, item, count - 1u32)
-            if node(parsed, last_id).kind.is(NodeKind.ModuleBody) {
-                let _ = try active_items(bytes, parsed, features, debug_assertions, present(last_id))
-            }
-        } else if item.kind.is(NodeKind.ModuleDeclaration) {
-            // Inactive inline modules still have to contain well-formed cfg
-            // predicates. Do not load files or expand their disabled items.
-            let nested = child(parsed, item, count - 1u32)
-            if node(parsed, nested).kind.is(NodeKind.ModuleBody) {
-                try validate_nested_cfg(bytes, parsed, nested, features, debug_assertions)
+        if let present(span) = unsupported_attribute { throw unsupported(span) }
+        if item.kind.is(NodeKind.Product) && offset > 0u32 {
+            try check_packed_pinned_product(bytes, parsed, item, offset)
+        }
+        if let present(span) = tracking {
+            if item.kind.is(NodeKind.Foreign) { throw tracking_requires_native(span) }
+            if !item.kind.is(NodeKind.Function) {
+                throw CheckError(CheckPhase.Feature, span, "attribute 'track_caller' requires its implementation")
             }
         }
     }
