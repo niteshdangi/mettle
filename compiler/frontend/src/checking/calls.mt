@@ -1543,6 +1543,9 @@ internal fn infer_from_expected_result<region r>(read context: Context<region r>
                         }
                     }
                 }
+            } else if tid.same(mettle_types.store.records.TypeId.unit()) {
+                // A multi-argument product result (`SortedMap<K, V, A>`) is kept as Unit in the signature.
+                try infer_from_result_annotation(context, mut body, declaration, signature, expected, mut hints)
             }
         },
         GenericType.Outcome(slot, _) => {
@@ -1623,67 +1626,84 @@ internal fn infer_from_expected_result<region r>(read context: Context<region r>
                 }
             }
         },
-        _ => {
-            let decl_src = source_file(context.sources, declaration.module_index)
-            let decl_parsed = read decl_src.syntax
-            let decl_bytes = decl_src.bytes.as_slice()
-            let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
-            let res_node = node(decl_parsed, header.result)
-            let exp_prod = match expected {
-                ValueType.Product(exp) => present(exp),
-                ValueType.Store(tid) => store_product_id(context, tid),
-                _ => none
+        _ => { try infer_from_result_annotation(context, mut body, declaration, signature, expected, mut hints) }
+    }
+}
+
+// Infers generic arguments from the declared result annotation (`Map<K, V>`, `T?`, `*T`) against the
+// expected value, for results the signature could not keep as a dependent type.
+fn infer_from_result_annotation<region r>(read context: Context<region r>, mut body: Body,
+    declaration: FunctionDeclaration, read signature: GenericSignature, expected: ValueType,
+    mut hints: List<GenericArgument?>): Unit throws CheckError {
+    let decl_src = source_file(context.sources, declaration.module_index)
+    let decl_parsed = read decl_src.syntax
+    let decl_bytes = decl_src.bytes.as_slice()
+    let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
+    let res_node = node(decl_parsed, header.result)
+    let exp_prod = match expected {
+        ValueType.Product(exp) => present(exp),
+        ValueType.Store(tid) => store_product_id(context, tid),
+        _ => none
+    }
+    if res_node.kind.is(NodeKind.TypeApply), let present(exp) = exp_prod,
+        let present(app) = context.declarations[exp.module_index].products[exp.index].application.as_view(),
+        let present(NominalType.Product(origin)) = try super.super.types.nominal_types.annotation_nominal(
+            context.sources, context.declarations,
+            read context.package_mounts[context.sources[declaration.module_index].package_index], context.libraries,
+            declaration.module_index, node(decl_parsed, child(decl_parsed, res_node, 0u32))),
+        app.origin.is(origin) {
+        let res_args = node(decl_parsed, child(decl_parsed, res_node, 1u32))
+        var ai = 0usize
+        for pos in res_args.children.begin..res_args.children.end {
+            let raw = node(decl_parsed, decl_parsed.children[pos as usize])
+            if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+            if ai >= app.arguments.len() { break }
+            if let success(arg_ann) = capture generic_type_argument(decl_parsed, decl_parsed.children[pos as usize]),
+                let present(slot) = try generic_parameter(decl_bytes, decl_parsed, arg_ann, signature.names),
+                hints[slot].is_none(),
+                let present(ga) = identity_to_generic_arg(context, app.arguments[ai]) {
+                hints[slot] = present(ga)
             }
-            if res_node.kind.is(NodeKind.TypeApply), let present(exp) = exp_prod,
-                let present(app) = context.declarations[exp.module_index].products[exp.index].application.as_view(),
-                let present(NominalType.Product(origin)) = try super.super.types.nominal_types.annotation_nominal(
-                    context.sources, context.declarations,
-                    read context.package_mounts[context.sources[declaration.module_index].package_index], context.libraries,
-                    declaration.module_index, node(decl_parsed, child(decl_parsed, res_node, 0u32))),
-                app.origin.is(origin) {
-                let res_args = node(decl_parsed, child(decl_parsed, res_node, 1u32))
-                var ai = 0usize
-                for pos in res_args.children.begin..res_args.children.end {
-                    let raw = node(decl_parsed, decl_parsed.children[pos as usize])
-                    if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
-                    if ai >= app.arguments.len() { break }
-                    if let success(arg_ann) = capture generic_type_argument(decl_parsed, decl_parsed.children[pos as usize]),
-                        let present(slot) = try generic_parameter(decl_bytes, decl_parsed, arg_ann, signature.names),
-                        hints[slot].is_none(),
-                        let present(ga) = identity_to_generic_arg(context, app.arguments[ai]) {
-                        hints[slot] = present(ga)
-                    }
-                    ai += 1usize
-                }
-            } else if res_node.kind.is(NodeKind.TypeOptional) {
-                let inner = node(decl_parsed, child(decl_parsed, res_node, 0u32))
-                if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, inner, signature.names),
-                    hints[slot].is_none() {
-                    if let ValueType.Optional(cp) = expected,
-                        let present(ga) = generic_arg_from_value(context, mut body, ValueType.from_data(context.types.store, context.types.store.copy_value_type(cp))) {
-                        hints[slot] = present(ga)
-                    } else if let ValueType.Store(tid) = expected,
-                        let present(pay_tid) = context.types.store.optional_payload(tid) {
-                        hints[slot] = present(store_generic_arg(context, pay_tid))
-                    }
-                }
-            } else if res_node.kind.is(NodeKind.TypePointer) {
-                let inner = node(decl_parsed, child(decl_parsed, res_node, 0u32))
-                if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, inner, signature.names),
-                    hints[slot].is_none() {
-                    if let ValueType.Store(tid) = expected,
-                        let present((pt_tid, _)) = context.types.store.pointee_of(tid) {
-                        hints[slot] = present(store_generic_arg(context, pt_tid))
-                    }
-                }
+            ai += 1usize
+        }
+    } else if res_node.kind.is(NodeKind.TypeOptional) {
+        let inner = node(decl_parsed, child(decl_parsed, res_node, 0u32))
+        if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, inner, signature.names),
+            hints[slot].is_none() {
+            if let ValueType.Optional(cp) = expected,
+                let present(ga) = generic_arg_from_value(context, mut body, ValueType.from_data(context.types.store, context.types.store.copy_value_type(cp))) {
+                hints[slot] = present(ga)
+            } else if let ValueType.Store(tid) = expected,
+                let present(pay_tid) = context.types.store.optional_payload(tid) {
+                hints[slot] = present(store_generic_arg(context, pay_tid))
+            }
+        }
+    } else if res_node.kind.is(NodeKind.TypePointer) {
+        let inner = node(decl_parsed, child(decl_parsed, res_node, 0u32))
+        if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, inner, signature.names),
+            hints[slot].is_none() {
+            if let ValueType.Store(tid) = expected,
+                let present((pt_tid, _)) = context.types.store.pointee_of(tid) {
+                hints[slot] = present(store_generic_arg(context, pt_tid))
             }
         }
     }
 }
 
 fn should_delegate_to_specialize<region r>(read context: Context<region r>, read signature: GenericSignature,
-    expected_value: ValueType?): bool {
+    expected_value: ValueType?, declaration: FunctionDeclaration): bool {
     if !signature.const_parameters.is_empty() { return true }
+    // A multi-argument product result (`Map<K, V>`) is kept as Unit in the signature; without an
+    // expected instance only specialize_typed_call can find or materialize the applied product.
+    if let GenericType.Store(tid) = signature.result, tid.same(mettle_types.store.records.TypeId.unit()),
+        !(if let present(ValueType.Product(exp)) = expected_value {
+            context.declarations[exp.module_index].products[exp.index].application.is_present()
+        } else { false }) {
+        let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
+        if node(source_file(context.sources, declaration.module_index).syntax, header.result).kind.is(NodeKind.TypeApply) {
+            return true
+        }
+    }
     for param in signature.parameters.as_slice() {
         match param {
             GenericType.RefCellParameter(_, _) | GenericType.DirectCallback(_, _) => { return true },
@@ -1707,7 +1727,7 @@ fn should_delegate_to_specialize<region r>(read context: Context<region r>, read
 fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
     declaration: FunctionDeclaration, read signature: GenericSignature, arguments: SyntaxNode,
     reachable: bool, capturing: bool, projecting: bool, expected_value: ValueType?): ValueType? throws CheckError {
-    if should_delegate_to_specialize(context, signature, expected_value) {
+    if should_delegate_to_specialize(context, signature, expected_value, declaration) {
         return try specialize_typed_call(context, mut body, id, declaration, signature, none,
             arguments, reachable, capturing, projecting, expected_value)
     }

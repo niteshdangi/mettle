@@ -1207,8 +1207,10 @@ extend Table {
         var result: InstanceMethod? = none
         for definition_index in 0usize..self.declarations.len() {
             let definition = read self.declarations[definition_index]
+            // Abstract-read interfaces (`PartialEq`, `PartialOrd`) keep their methods, defaults included,
+            // in `abstract_methods`; their instances witness them like typed ones.
             if (!definition.parameters.is_empty() && !definition.parameters[0usize].self_default) ||
-                !definition.typed_methods.contains_key(method) { continue }
+                !definition.typed_methods.contains_key(method) && !definition.abstract_methods.contains_key(method) { continue }
             var args = List<Pointee>()
             if !definition.parameters.is_empty() {
                 match capture definition.complete_arguments(mut_target, mut args, span) {

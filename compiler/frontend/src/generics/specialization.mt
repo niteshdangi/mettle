@@ -1524,6 +1524,16 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                 let present(p2) = context.types.store.product_of(DataType.Store(missing_wanted[1usize].id())) {
                 body.product_demand = present(ProductDemand.Binary(BinaryProductDemand(origin, p1, p2, arguments.span)))
                 throw unsupported(arguments.span)
+            } else if missing_wanted.len() >= 2usize && missing_wanted.len() <= origin_params.len() && {
+                var defaults = true
+                for pi in missing_wanted.len()..origin_params.len() {
+                    if origin_params[pi].default_type.is_none() { defaults = false; break }
+                }
+                defaults
+            } {
+                // `Map<K, V>` with defaulted trailing parameters: materialize the instance, then retry.
+                body.product_demand = present(ProductDemand.MultiGeneric(context.owner.module_index, origin, take missing_wanted, arguments.span))
+                throw unsupported(arguments.span)
             }
             let dt = if let present(ValueType.Product(exp)) = expected_value,
                 context.declarations[exp.module_index].products[exp.index].application.is_present() {
