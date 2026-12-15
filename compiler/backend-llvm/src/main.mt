@@ -773,7 +773,9 @@ fn value_at(read program: Program, read block: Block, block_id: usize, base: usi
                     slot = ext.a
                 }
                 else if ext.kind == 23u8 { return Value.Address(FunctionId(ext.mod_idx, ext.type_idx)) }
-                else if ext.kind == 6u8 || ext.kind == 7u8 || ext.kind == 17u8 || ext.kind == 19u8 || ext.kind == 24u8 || (ext.kind == 5u8 && is_unit_type(ext.decode_type())) { return Value.Unit }
+                else if ext.kind == 6u8 || ext.kind == 7u8 || ext.kind == 17u8 || ext.kind == 19u8 || ext.kind == 24u8 ||
+                    ext.kind == 50u8 || ext.kind == 52u8 || ext.kind == 53u8 || ext.kind == 54u8 ||
+                    (ext.kind == 55u8 && ext.flags == 1u8) || (ext.kind == 5u8 && is_unit_type(ext.decode_type())) { return Value.Unit }
                 else { return Value.Register(base + instruction) }
             },
             Operation.Integer(_, number) => { return Value.Integer(number) },
@@ -2020,10 +2022,11 @@ fn append_assembly(mut out: String, read program: Program, read block: Block, bl
     out.push('\n')
 }
 
-pub fn atomic_scalar_bits(sc: Scalar): u32 {
-    if sc.is(Scalar.Bool) { return 8u32 }
-    if sc.is(Scalar.Usize) || sc.is(Scalar.Isize) { return 64u32 }
-    sc.integer_width()
+pub fn atomic_scalar_bits(sc: Scalar): u32? {
+    if sc.is(Scalar.Bool) { return present(8u32) }
+    if sc.is(Scalar.Usize) || sc.is(Scalar.Isize) { return present(64u32) }
+    let w = sc.integer_width()
+    if w == 8u32 || w == 16u32 || w == 32u32 || w == 64u32 { present(w) } else { none }
 }
 
 fn scalar_atomic_bit(bits: u32): u8 {
@@ -2482,19 +2485,22 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
                     match read blk.instructions[ii].operation {
                         Operation.AtomicLoad(addr, _) => {
                             if let present((sc, _)) = program.types.scalar_place(slot_data_type(program, func, blk, addr)) {
-                                scalar_atomic_loads |= scalar_atomic_bit(atomic_scalar_bits(sc))
+                                let present(bits) = atomic_scalar_bits(sc) else { throw EmitError.InvalidIr(blk.instructions[ii].span) }
+                                scalar_atomic_loads |= scalar_atomic_bit(bits)
                             }
                         },
                         Operation.AtomicCompareExchange(addr, _, _, _, _) => {
                             if let present((sc, _)) = program.types.scalar_place(slot_data_type(program, func, blk, addr)) {
-                                scalar_atomic_cmpxchg |= scalar_atomic_bit(atomic_scalar_bits(sc))
+                                let present(bits) = atomic_scalar_bits(sc) else { throw EmitError.InvalidIr(blk.instructions[ii].span) }
+                                scalar_atomic_cmpxchg |= scalar_atomic_bit(bits)
                             }
                         },
                         Operation.Ext(ext) => {
                             if ext.kind == 54u8 {
                                 atomic_fence = true
                             } else if ext.kind == 55u8 {
-                                let bit = scalar_atomic_bit(atomic_scalar_bits(ext.scalar))
+                                let present(bits) = atomic_scalar_bits(ext.scalar) else { throw EmitError.InvalidIr(blk.instructions[ii].span) }
+                                let bit = scalar_atomic_bit(bits)
                                 if ext.flags == 1u8 { scalar_atomic_stores |= bit }
                                 else if ext.flags == 2u8 { scalar_atomic_adds |= bit }
                                 else if ext.flags == 3u8 { scalar_atomic_subs |= bit }

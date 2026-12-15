@@ -168,19 +168,11 @@ pub parent fn lower_aggregate_work<region r>(mut builder: Builder<region r>, tas
                             elem_v = try builder.pop_value(item.span)
                         }
                     }
-                    var repeat_count = 0usize
-                    if item.children.end - item.children.begin >= 2u32 {
-                        let cnt_id = child(parsed, item, 1usize)
-                        let cnt_node = parsed.nodes[cnt_id.index as usize]
-                        if let present(cf) = expressions.expression(cnt_id), let present(bits) = cf.integer {
-                            repeat_count = bits as usize
-                        } else if cnt_node.kind.is(NodeKind.Integer) {
-                            let sp = read source.bytes.as_slice()[cnt_node.span.begin as usize..cnt_node.span.end as usize]
-                            for b in sp {
-                                if b >= b'0' && b <= b'9' { repeat_count = repeat_count * 10usize + (b - b'0') as usize }
-                            }
-                        }
-                    }
+                    if item.children.end - item.children.begin < 2u32 { throw LoweringError.Inconsistent(item.span) }
+                    let cnt_id = child(parsed, item, 1usize)
+                    let present(cf) = expressions.expression(cnt_id) else { throw LoweringError.Inconsistent(item.span) }
+                    let present(bits) = cf.integer else { throw LoweringError.Inconsistent(item.span) }
+                    let repeat_count = bits as usize
                     var elements = with_capacity<usize>(repeat_count)
                     let elem_slot = elem_v.slot
                     for _ in 0usize..repeat_count { let s = elem_slot; elements.push(s) }

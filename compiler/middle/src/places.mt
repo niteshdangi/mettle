@@ -1,7 +1,7 @@
 import alloc.vec.{ List, with_capacity }
 import alloc.hash_map.{ Map, Set }
 import mettle_foundation.Span
-import mettle_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile }
+import mettle_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile, SourceModule, source_file }
 import mettle_frontend as frontend
 import mettle_ir.{ Arithmetic, Assembly, Bitwise, Comparison, ExtOp, FunctionId, Instruction, Operation, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed }
@@ -465,23 +465,56 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
 }
 
 
+// Collects compiler-synthesized core.cell.{RefCell, Ref, RefMut} products by module
+// identity and synthetic Module declaration so user structs with the same name never match.
+pub parent fn collect_cell_products(read sources: List<SourceModule>, read checked: List<CheckedModule>): Set<(usize, usize)> {
+    var out = Set<(usize, usize)>()
+    for m in 0usize..sources.len() {
+        if sources[m].parent.is_present() { continue }
+        let present(cell_link) = sources[m].modules.get(b"cell".to_vec()) else { continue }
+        let core_parsed = read source_file(sources, m).syntax
+        if m < checked.len() {
+            for p in 0usize..checked[m].products.len() {
+                let prod = read checked[m].products[p]
+                let decl_idx = prod.declaration.index as usize
+                if prod.fields.len() == 2usize && prod.name.as_slice() == b"core.cell.RefCell" &&
+                    decl_idx < core_parsed.nodes.len() && core_parsed.nodes[decl_idx].kind.is(NodeKind.Module) {
+                    let _ = out.insert((m, p))
+                }
+            }
+        }
+        let cm = (*cell_link).index
+        if cm < sources.len() && cm < checked.len() {
+            let cell_parsed = read source_file(sources, cm).syntax
+            for p in 0usize..checked[cm].products.len() {
+                let prod = read checked[cm].products[p]
+                let name = prod.name.as_slice()
+                let decl_idx = prod.declaration.index as usize
+                if prod.fields.len() == 2usize &&
+                    (name == b"RefCell" || name == b"RefMut" || name == b"Ref") &&
+                    decl_idx < cell_parsed.nodes.len() && cell_parsed.nodes[decl_idx].kind.is(NodeKind.Module) {
+                    let _ = out.insert((cm, p))
+                }
+            }
+        }
+    }
+    take out
+}
+
 // The native lowering keeps `RefCell`, `RefMut` and `Ref` as the cell itself: `borrow_mut` and
 // `borrow` alias the cell, and `get_mut`/`get_ref` reach its payload (field 1). The cell lends its
 // payload mutably even through a read place, so the payload place is always writable.
-pub parent fn cell_like(read checked: List<CheckedModule>, product: ProductId): bool {
-    if product.module_index >= checked.len() || product.index >= checked[product.module_index].products.len() { return false }
-    let name = checked[product.module_index].products[product.index].name.as_slice()
-    (name == b"core.cell.RefCell" || name == b"RefCell" || name == b"RefMut" || name == b"Ref") &&
-        checked[product.module_index].products[product.index].fields.len() == 2usize
+pub parent fn cell_like<region r>(read builder: Builder<region r>, product: ProductId): bool {
+    builder.cell_products.contains((product.module_index, product.index))
 }
 
 pub parent fn cell_payload_place<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, place: Value,
     result: DataType?, at: Span): Value throws LoweringError {
     let present((cell, _)) = builder.types.product_place(place.value_type) else { return place }
-    if !cell_like(checked, cell) { return place }
+    if !cell_like(builder, cell) { return place }
     if let present(found) = result {
         let inner = builder.types.stored_type(found).or(found)
-        if let present(guard) = builder.types.product_or_place(inner), cell_like(checked, guard) { return place }
+        if let present(guard) = builder.types.product_or_place(inner), cell_like(builder, guard) { return place }
     }
     let fdt = try field_data_type(mut builder.types, checked[cell.module_index].products[cell.index].fields[1usize].field_type, at)
     let present(payload) = builder.types.as_place(fdt) else { return place }

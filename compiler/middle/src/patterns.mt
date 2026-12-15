@@ -1119,6 +1119,7 @@ pub parent fn parse_scalar_pattern_bits(read raw: [u8], sc: Scalar): u128? {
             present((c - b'A' + 10u8) as u128)
         } else { none }
         if let present(d) = digit {
+            if acc > (0xffffffffffffffffffffffffffffffffu128 - d) / base { return none }
             acc = acc * base + d
             has_digit = true
             idx += 1usize

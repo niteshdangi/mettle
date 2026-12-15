@@ -639,15 +639,23 @@ fn lower_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
             }
         }
         // Numeric tuple field projection (e.g. pair.0, pair.1).
-        if !member.is_empty() {
+        let field_count = types.product(owner).fields.len()
+        if !member.is_empty() && field_count > 0usize {
+            let max_idx = field_count - 1usize
             var parsed_idx = 0usize
             var all_digits = true
             for pos in 0usize..member.len() {
                 let b = member[pos]
-                if b >= b'0' && b <= b'9' { parsed_idx = parsed_idx * 10usize + (b - b'0') as usize }
-                else { all_digits = false; break }
+                if b >= b'0' && b <= b'9' {
+                    let digit = (b - b'0') as usize
+                    if parsed_idx > max_idx / 10usize || (parsed_idx == max_idx / 10usize && digit > max_idx % 10usize) {
+                        all_digits = false
+                        break
+                    }
+                    parsed_idx = parsed_idx * 10usize + digit
+                } else { all_digits = false; break }
             }
-            if all_digits && parsed_idx < types.product(owner).fields.len(),
+            if all_digits && parsed_idx < field_count,
                 !types.product(owner).fields[parsed_idx].ty.is_unknown() {
                 place.project(Projection.field(parsed_idx as u32))
                 return place
