@@ -223,7 +223,9 @@ internal fn safe_view_operand<region r>(read context: Context<region r>, read bo
 internal fn product_field<region r>(read context: Context<region r>, product: ProductId, field: SyntaxNode): (usize, ValueType) throws CheckError {
     let index = try product_field_index(context, product, field)
     let member = context.layouts[product.module_index][product.index].fields[index].field_type
-    (index, try value_field_type(context.types.store, member, field.span))
+    let kind = context.declarations[product.module_index].products[product.index].members.kind
+    let is_tuple = kind.is(NodeKind.Tuple) || kind.is(NodeKind.TypeTuple)
+    (index, try value_field_type(context.types.store, member, field.span, is_tuple))
 }
 
 internal fn constructor_field<region r>(read context: Context<region r>, read body: Body,
@@ -654,25 +656,9 @@ internal fn owned_product_field_place<region r>(read context: Context<region r>,
     present((place.path.fields[0usize], split_on_binding))
 }
 
-// Whether the checked function declares this parameter `take`; none for a receiver or an unknown slot.
+// Whether the checked function declares this parameter `take`; none only if the slot cannot be resolved.
 fn parameter_taken<region r>(read context: Context<region r>, slot: usize): bool? {
-    let parsed = read context.source.syntax
-    let bytes = context.source.bytes.as_slice()
-    let signature = read context.declarations[context.owner.module_index].functions[context.owner.index]
-    let function = node(parsed, signature.declaration)
-    for pos in function.children.begin..function.children.end {
-        let list = node(parsed, parsed.children[pos as usize])
-        if !list.kind.is(NodeKind.Parameters) { continue }
-        let list_len = (list.children.end - list.children.begin) as usize
-        if signature.parameters.len() != list_len { return none }
-        if slot >= list_len { return none }
-        let parameter = node(parsed, parsed.children[(list.children.begin + slot as u32) as usize])
-        if !parameter.kind.is(NodeKind.Parameter) { return none }
-        let present(operation) = parameter.operation else { return present(false) }
-        let word = parsed.tokens[operation as usize].span
-        return present(read bytes[word.begin as usize..word.end as usize] == b"take")
-    }
-    none
+    super.calls.declared_mode(context, context.owner, slot, b"take")
 }
 
 internal fn take_owned_place<region r>(read context: Context<region r>, mut body: Body,
@@ -724,8 +710,8 @@ internal fn take_owned_place<region r>(read context: Context<region r>, mut body
             if body.default_argument || context.types.store.stored_type(parameter).is_present() {
                 throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of a viewed place")
             }
-            // Only a `take` parameter owns its argument; any other mode views the caller's value.
-            if !body.checking_closure && parameter_taken(context, key.index) == present(false) {
+            // Only a `take` parameter owns its argument; any other mode (or unresolved slot) views the caller's value.
+            if !body.checking_closure && parameter_taken(context, key.index) != present(true) {
                 throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of a viewed place")
             }
         }

@@ -244,6 +244,7 @@ internal fn store_value_type<region r>(read context: Context<region r>, tid: Typ
     if let present(payload) = store.optional_payload_of(dt) { return ValueType.Optional(payload) }
     if let present(outcome) = store.outcome_of(dt) { return ValueType.Outcome(outcome) }
     if store.is_ordering(dt) { return ValueType.AtomicOrdering }
+    if store.is_va_list(dt) { return ValueType.VaList }
     if let present(sc) = store.read_atomic_of(DataType.Store(tid)) { return ValueType.AtomicPlace(sc) }
     if let present(acc) = store.byte_slice_pointer_of(DataType.Store(tid)) { return ValueType.ByteSlicePointer(acc) }
     if let present(id) = store.read_byte_product_of(DataType.Store(tid)) { return ValueType.ReadByteProduct(id) }
@@ -333,7 +334,9 @@ fn parse_tuple_field_index(read member: [u8]): usize? {
     var value = 0usize
     for b in member {
         if b < b'0' || b > b'9' { return none }
-        value = value * 10usize + (b - b'0') as usize
+        let present(shifted) = value.checked_mul(10usize) else { return none }
+        let present(next) = shifted.checked_add((b - b'0') as usize) else { return none }
+        value = next
     }
     present(value)
 }
@@ -397,6 +400,93 @@ internal fn store_enum_variant<region r>(read context: Context<region r>, tid: T
     none
 }
 
+fn store_erased_compatible(read store: TypeStore, actual: TypeId, expected: TypeId): bool {
+    let ae = read store.erased(actual)
+    let ee = read store.erased(expected)
+    if ae.declaration != ee.declaration { return false }
+    if ae.arguments.len() != ee.arguments.len() { return false }
+    for i in 0usize..ae.arguments.len() {
+        if !store_types_storage_compatible(store, ae.arguments[i], ee.arguments[i]) { return false }
+    }
+    if ae.associated.len() != ee.associated.len() { return false }
+    for i in 0usize..ae.associated.len() {
+        let ab = ae.associated[i]
+        var matched = false
+        for j in 0usize..ee.associated.len() {
+            let eb = ee.associated[j]
+            if eb.parameter.same(ab.parameter) {
+                matched = store_types_storage_compatible(store, ab.argument, eb.argument)
+                break
+            }
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+internal fn store_types_storage_compatible(read store: TypeStore, actual: TypeId, expected: TypeId): bool {
+    if actual.same(expected) { return true }
+    if actual.is_unknown() || expected.is_unknown() { return false }
+    if store.is_view(actual) && store.is_view(expected) {
+        let av = read store.view(actual)
+        let ev = read store.view(expected)
+        if mode_is_mut(av.mode) != mode_is_mut(ev.mode) { return false }
+        return store_types_storage_compatible(store, av.payload, ev.payload)
+    }
+    if store.is_pointer(actual) && store.is_pointer(expected) {
+        let ap = read store.pointer(actual)
+        let ep = read store.pointer(expected)
+        if mode_is_mut(ap.mode) != mode_is_mut(ep.mode) { return false }
+        return store_types_storage_compatible(store, ap.payload, ep.payload)
+    }
+    if let present(a_pay) = store.optional_payload(actual),
+        let present(e_pay) = store.optional_payload(expected) {
+        return store_types_storage_compatible(store, a_pay, e_pay)
+    }
+    if let present((a_ok, a_err)) = store.outcome_parts(actual),
+        let present((e_ok, e_err)) = store.outcome_parts(expected) {
+        return store_types_storage_compatible(store, a_ok, e_ok) &&
+            store_types_storage_compatible(store, a_err, e_err)
+    }
+    if store.is_tuple(actual) && store.is_tuple(expected) {
+        let ar = read store.product(actual)
+        let er = read store.product(expected)
+        if ar.components.len() != er.components.len() { return false }
+        for i in 0usize..ar.components.len() {
+            if !store_types_storage_compatible(store, ar.components[i], er.components[i]) { return false }
+        }
+        return true
+    }
+    if let present((a_el, a_len)) = store.array_parts(actual),
+        let present((e_el, e_len)) = store.array_parts(expected) {
+        return a_len == e_len && store_types_storage_compatible(store, a_el, e_el)
+    }
+    if let present(a_el) = store.slice_element(actual),
+        let present(e_el) = store.slice_element(expected) {
+        return store_types_storage_compatible(store, a_el, e_el)
+    }
+    if store.is_callable(actual) && store.is_callable(expected) {
+        let ac = read store.callable(actual)
+        let ec = read store.callable(expected)
+        if ac.parameters.len() != ec.parameters.len() || ac.variadic != ec.variadic { return false }
+        if ac.unsafe_call != ec.unsafe_call { return false }
+        if !store_types_storage_compatible(store, ac.result, ec.result) { return false }
+        if !ac.error.is_unknown() || !ec.error.is_unknown() {
+            if ac.error.is_unknown() || ec.error.is_unknown() { return false }
+            if !store_types_storage_compatible(store, ac.error, ec.error) { return false }
+        }
+        for i in 0usize..ac.parameters.len() {
+            if ac.parameters[i].mode.ordinal() != ec.parameters[i].mode.ordinal() { return false }
+            if !store_types_storage_compatible(store, ac.parameters[i].ty, ec.parameters[i].ty) { return false }
+        }
+        return true
+    }
+    if store.is_erased(actual) && store.is_erased(expected) {
+        return store_erased_compatible(store, actual, expected)
+    }
+    false
+}
+
 internal fn store_types_compatible(read store: TypeStore, actual: TypeId, expected: TypeId): bool {
     if actual.same(expected) { return true }
     if actual.same(TypeId.never()) { return true }
@@ -405,7 +495,15 @@ internal fn store_types_compatible(read store: TypeStore, actual: TypeId, expect
         let ev = read store.view(expected)
         if store.is_view(actual) {
             let av = read store.view(actual)
-            if mode_is_mut(ev.mode) && !mode_is_mut(av.mode) { return false }
+            if mode_is_mut(ev.mode) {
+                if !mode_is_mut(av.mode) { return false }
+                if store_types_storage_compatible(store, av.payload, ev.payload) { return true }
+                if let present((a_el, _)) = store.array_parts(av.payload),
+                    let present(e_el) = store.slice_element(ev.payload) {
+                    return store_types_storage_compatible(store, a_el, e_el)
+                }
+                return false
+            }
             return store_types_compatible(store, av.payload, ev.payload)
         }
         if !mode_is_mut(ev.mode) {
@@ -417,9 +515,7 @@ internal fn store_types_compatible(read store: TypeStore, actual: TypeId, expect
         let ap = read store.pointer(actual)
         let ep = read store.pointer(expected)
         if mode_is_mut(ep.mode) && !mode_is_mut(ap.mode) { return false }
-        if (ep.payload.same(TypeId.usize()) && store.is_pointer(ap.payload)) ||
-            (ap.payload.same(TypeId.usize()) && store.is_pointer(ep.payload)) { return true }
-        return store_types_compatible(store, ap.payload, ep.payload)
+        return store_types_storage_compatible(store, ap.payload, ep.payload)
     }
     if let present(e_pay) = store.optional_payload(expected) {
         if let present(a_pay) = store.optional_payload(actual) {
@@ -442,15 +538,15 @@ internal fn store_types_compatible(read store: TypeStore, actual: TypeId, expect
     }
     if let present((a_el, a_len)) = store.array_parts(actual) {
         if let present((e_el, e_len)) = store.array_parts(expected) {
-            return a_len == e_len && store_types_compatible(store, a_el, e_el)
+            return a_len == e_len && store_types_storage_compatible(store, a_el, e_el)
         }
         if let present(e_el) = store.slice_element(expected) {
-            return store_types_compatible(store, a_el, e_el)
+            return store_types_storage_compatible(store, a_el, e_el)
         }
     }
     if let present(a_el) = store.slice_element(actual),
         let present(e_el) = store.slice_element(expected) {
-        return store_types_compatible(store, a_el, e_el)
+        return store_types_storage_compatible(store, a_el, e_el)
     }
     if store.is_callable(actual) && store.is_callable(expected) {
         let ac = read store.callable(actual)
@@ -469,7 +565,7 @@ internal fn store_types_compatible(read store: TypeStore, actual: TypeId, expect
         return true
     }
     if store.is_erased(actual) && store.is_erased(expected) {
-        return store.erased(actual).declaration == store.erased(expected).declaration
+        return store_erased_compatible(store, actual, expected)
     }
     false
 }
@@ -577,14 +673,17 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
             if !store.is_pointer(tid) { return false }
             let vp = read store.pointer(tid)
             let acc_mut = if let PointerAccess.Mut = acc { true } else { false }
-            if acc_mut != mode_is_mut(vp.mode) { return false }
-            if vp.payload.same(TypeId.usize()) { return true }
-            if !store.is_pointer(vp.payload) { return false }
-            let inner_v = ValueType.Store(context.types.store.thin_pointer(inner_ptr).id())
             if store_is_expected {
-                store_unify(context, mut body, inner_v, ValueType.Store(vp.payload))
+                if mode_is_mut(vp.mode) && !acc_mut { return false }
             } else {
-                store_unify(context, mut body, ValueType.Store(vp.payload), inner_v)
+                if acc_mut && !mode_is_mut(vp.mode) { return false }
+            }
+            if !store.is_pointer(vp.payload) { return false }
+            let inner_tid = context.types.store.thin_pointer(inner_ptr).id()
+            if store_is_expected {
+                store_types_storage_compatible(store, inner_tid, vp.payload)
+            } else {
+                store_types_storage_compatible(store, vp.payload, inner_tid)
             }
         },
         ValueType.ByteSlicePointer(acc) => {
@@ -632,7 +731,7 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
             true
         },
         ValueType.ScalarView(sc, mutable) => {
-            if let present((pointee, _, is_mut)) = store_deref_info(context, tid),
+            if let present((pointee, is_ptr, is_mut)) = store_deref_info(context, tid), !is_ptr,
                 let present(pt_sc) = store_scalar(pointee), pt_sc.is(sc) {
                 return if store_is_expected { !is_mut || mutable } else { !mutable || is_mut }
             }
@@ -667,12 +766,16 @@ internal fn store_unify<region r>(read context: Context<region r>, mut body: Bod
             return store_unify(context, mut body, ValueType.from_data(context.types.store, context.types.store.copy_value_type(a_cp)), ValueType.Store(e))
         }
     }
-    if let ValueType.TrackedSlice(a_se, _) = actual, let ValueType.TrackedSlice(e_se, _) = expected {
-        if let SliceElement.Store(a) = a_se {
-            return store_unify(context, mut body, ValueType.Store(a), ValueType.from_data(context.types.store, context.types.store.slice_element_value_type(e_se)))
+    if let ValueType.TrackedSlice(a_se, a_backing) = actual, let ValueType.TrackedSlice(e_se, e_backing) = expected {
+        if !a_backing.is(e_backing) { return false }
+        let a_norm = context.types.store.normalize_slice_element(a_se)
+        let e_norm = context.types.store.normalize_slice_element(e_se)
+        if a_norm.is(e_norm) { return true }
+        if let SliceElement.Store(a) = a_norm {
+            return store_unify(context, mut body, ValueType.Store(a), ValueType.from_data(context.types.store, context.types.store.slice_element_value_type(e_norm)))
         }
-        if let SliceElement.Store(e) = e_se {
-            return store_unify(context, mut body, ValueType.from_data(context.types.store, context.types.store.slice_element_value_type(a_se)), ValueType.Store(e))
+        if let SliceElement.Store(e) = e_norm {
+            return store_unify(context, mut body, ValueType.from_data(context.types.store, context.types.store.slice_element_value_type(a_norm)), ValueType.Store(e))
         }
     }
     false

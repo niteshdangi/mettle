@@ -7,7 +7,7 @@ import mettle_types.TypeStore
 import super.super.{ CheckError, CheckPhase, Declarations, Enumeration, NominalType, ProductApplication, ProductField, ProductHeader, ProductState, SourceModule, annotation_nominal, child, check_template_field, field_layout, has_byte_tail, name, node, nominal_bound, product_field_type, product_member, product_pointee, source_file, sourced_borrow, thin_pointee, unsupported }
 import super.nominal_types.ensure_field_type
 import super.super.interface_solving.interfaces
-import super.type_resolution.{ effect_payload_read_eligible, effect_payload_value_eligible }
+import super.type_resolution.{ effect_payload_read_eligible, effect_payload_value_eligible, store_type_copyable_resolved }
 
 fn product_fields(mut store: TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
@@ -795,6 +795,8 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                 let span = node(parsed, declaration).span
                 let dependency: ProductId? = if let present(target) = store.product_of(ft_dt) {
                     present(target)
+                } else if let present((target, _)) = store.region_product_of(ft_dt) {
+                    present(target)
                 } else if let present(mettle_types.CopyPayload.Product(target)) = store.optional_payload_of(ft_dt) {
                     present(target)
                 } else if let present((target, _)) = store.field_erased_mut_write_of(field_type) {
@@ -919,20 +921,17 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                 } else if store.is_byte_tail_field(field_type) || store.is_mutable_region_bytes_field(field_type) ||
                     store.field_region_product_of(field_type).is_present() || store.field_erased_mut_write_of(field_type).is_present() ||
                     store.field_slice_of(field_type).is_present() && !store.is_static_bytes_data(ft_dt) ||
-                    store.text_backing_of(ft_dt).is_present() && !(if let present(SliceBacking.Static | SliceBacking.Anonymous) = store.text_backing_of(ft_dt) { true } else { false }) {
+                    (!declarations[id.module_index].products[id.index].members.kind.is(NodeKind.Tuple) &&
+                    store.text_backing_of(ft_dt).is_present() && !(if let present(SliceBacking.Static | SliceBacking.Anonymous) = store.text_backing_of(ft_dt) { true } else { false })) {
                     false
                 } else {
                     true
                 }
-                if store.product_of(ft_dt).is_none() && store.enumeration_of(ft_dt).is_none() &&
-                    store.optional_payload_of(ft_dt).is_none() && store.outcome_of(ft_dt).is_none() &&
-                    ft_dt.scalar().is_none() && store.byte_slice_pointer_of(ft_dt).is_none() &&
-                    store.array_of(ft_dt).is_none() && store.callable_of(ft_dt).is_none() &&
-                    !store.is_static_bytes_data(ft_dt) && !store.text_backing_of(ft_dt).is_present() &&
-                    !store.field_slice_of(field_type).is_present() && !store.field_region_product_of(field_type).is_present() &&
+                if !store.field_slice_of(field_type).is_present() && !store.field_region_product_of(field_type).is_present() &&
                     !store.field_erased_mut_write_of(field_type).is_present() && !store.field_erased_pointer_of(field_type).is_present() &&
                     !store.is_byte_tail_field(field_type) && !store.is_mutable_region_bytes_field(field_type) &&
-                    declarations[id.module_index].products[id.index].copyable && !store.is_copy(ft_tid) {
+                    declarations[id.module_index].products[id.index].copyable &&
+                    !store_type_copyable_resolved(declarations, store, ft_tid) {
                     let decl_span = node(source_file(sources, id.module_index).syntax,
                         declarations[id.module_index].products[id.index].declaration).span
                     throw CheckError(CheckPhase.Type, decl_span, "Copy product field is not Copy")

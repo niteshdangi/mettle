@@ -240,8 +240,22 @@ extend SliceElement {
         }
     }
 
+    pub fn normalize_store(): SliceElement {
+        if let SliceElement.Store(id) = self, let present(sc) = DataType.Store(id).scalar() {
+            return if sc.is(Scalar.U8) { SliceElement.Byte } else { SliceElement.Scalar(sc) }
+        }
+        self
+    }
+
+    pub fn canonical(): SliceElement {
+        match self.normalize_store() {
+            SliceElement.Scalar(Scalar.U8) => SliceElement.Byte,
+            other => other
+        }
+    }
+
     pub fn identity_key(): (usize, usize, usize) {
-        match self {
+        match self.normalize_store() {
             SliceElement.Byte => (0usize, 0usize, 0usize),
             SliceElement.Scalar(s) => (1usize, s as usize, 0usize),
             SliceElement.Product(p) => (2usize, p.module_index, p.index),
@@ -256,10 +270,8 @@ extend SliceElement {
     }
 
     pub fn is(other: SliceElement): bool {
-        match (self, other) {
+        match (self.canonical(), other.canonical()) {
             (SliceElement.Byte, SliceElement.Byte) => true,
-            (SliceElement.Byte, SliceElement.Scalar(s)) | (SliceElement.Scalar(s), SliceElement.Byte) => s.is(Scalar.U8),
-            (SliceElement.Byte, SliceElement.Store(id)) | (SliceElement.Store(id), SliceElement.Byte) => id.same(TypeId.u8()),
             (SliceElement.Scalar(a), SliceElement.Scalar(b)) => a.is(b),
             (SliceElement.Product(a), SliceElement.Product(b)) => a.is(b),
             (SliceElement.Enumeration(a), SliceElement.Enumeration(b)) => a.is(b),

@@ -402,11 +402,15 @@ internal fn call_argument_value<region r>(read context: Context<region r>, mut b
         present(ValueType.Store(tid)) => context.types.store.optional_payload_of(DataType.Store(tid)),
         _ => none
     }
-    let matching_read = if let present(cp1) = actual_opt, let present(cp2) = expected_opt {
-        (if let mettle_types.CopyPayload.Product(p1) = cp1, let mettle_types.CopyPayload.ReadProduct(p2) = cp2 { p1.is(p2) } else { false }) ||
-        (if let mettle_types.CopyPayload.Enumeration(e1) = cp1, let mettle_types.CopyPayload.ReadEnumeration(e2) = cp2 { e1.is(e2) } else { false }) ||
+    let matching_read = if let present(cp2) = expected_opt {
+        (if let present(cp1) = actual_opt {
+            (if let mettle_types.CopyPayload.Product(p1) = cp1, let mettle_types.CopyPayload.ReadProduct(p2) = cp2 { p1.is(p2) } else { false }) ||
+            (if let mettle_types.CopyPayload.Enumeration(e1) = cp1, let mettle_types.CopyPayload.ReadEnumeration(e2) = cp2 { e1.is(e2) } else { false })
+        } else { false }) ||
         coerce_placeholder_value(context, mut body, argument, actual, ValueType.Optional(cp2))
-    } else { false }
+    } else {
+        coerce_placeholder_value(context, mut body, argument, actual, expected)
+    }
     if let present(value) = actual, !matching_read && !store_unify(context, mut body, value, expected) {
         if let present(payload) = expected_opt, store_unify(context, mut body, value, ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload))) {
             throw unsupported(span)

@@ -10,7 +10,7 @@ import mettle_types.TypeIdentity;
 import mettle_types.TypeStore;
 import super.super.declaration.declaration_syntax.scalar_array_annotation;
 import super.super.interface_solving.interface_conformance.register_generic_implementations_for;
-import super.super.types.type_resolution.{ TypeBindings, TypeWork, copy_payload_from_pointee, intern_tuple, resolve_concrete_type, tuple_component_to_type_id };
+import super.super.types.type_resolution.{ TypeBindings, TypeWork, copy_payload_copyable_resolved, copy_payload_from_pointee, intern_tuple, resolve_concrete_type, store_type_copyable_resolved, tuple_component_to_type_id };
 import super.super.types.layouts.{ LayoutWork, finish_product_layouts, product_application_fields };
 import super.super.interface_solving.interfaces;
 import super.super.{ ActiveItem, BinaryProductDemand, CheckError, CheckPhase, Declarations, DefaultArguments, DefinitionWork, Enumeration, Function,
@@ -38,18 +38,7 @@ internal fn materialize_binary_product(read sources: List<SourceModule>, mut dec
     let key = binary_product_key(origin, first, second)
     let arguments = alloc.vec.from_array([registry.store.identity_named(first), registry.store.identity_named(second)])
     let id = intern_product_application(sources, declarations, libraries, mut registry, mut applications, origin, take arguments, request.span, 0usize)
-    let present((product, depth)) = applications.fields.pop() else { throw unsupported(request.span) }
-    try resolve_application_fields(sources, mut declarations, mounts, libraries, mut registry, mut applications, product, depth)
-    if !applications.fields.is_empty() { throw unsupported(request.span) }
-    let present(header) = applications.pending[owner].pop() else { throw unsupported(request.span) }
-    var header = take header
-    let fields = product_application_fields(mut header)
-    declarations[owner].products.push(take header)
-    layouts[owner].push(ProductState(take fields, none, false, false, true, none))
-    var work = alloc.vec.from_array([LayoutWork.StartProduct(id, request.span)])
-    var enum_entered = List<List<bool>>()
-    try finish_product_layouts(sources, mut declarations, mounts, libraries, mut registry.store, mut layouts, mut enum_entered, mut work)
-    register_product_destructor(registry.store, source_file(sources, owner).syntax, mut declarations, layouts, id)
+    try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications)
     let bin_id = id
     let _ = declarations[owner].binary_product_instances.insert(take key, bin_id)
     let store_key: (usize, u32, u32)? = if let present(app) = declarations[owner].products[id.index].application.as_view(), app.arguments.len() == 2usize,
@@ -80,24 +69,7 @@ internal fn materialize_ref_cell(read sources: List<SourceModule>, mut declarati
 }
 
 fn data_type_is_copy_env(read store: mettle_types.TypeStore, read declarations: List<Declarations>, dt: DataType): bool {
-    if dt.scalar().is_present() { return true }
-    if store.pointer_of(dt).is_present() || store.byte_slice_pointer_of(dt).is_present() || store.is_callable(dt.id()) { return true }
-    if let present(p) = store.product_of(dt) {
-        return declarations[p.module_index].products[p.index].copyable
-    }
-    if let present(e) = store.enumeration_of(dt) {
-        return declarations[e.module_index].enumerations[e.index].copyable
-    }
-    if let present(cp) = store.optional_payload_of(dt) {
-        return match cp {
-            mettle_types.CopyPayload.Product(p) => declarations[p.module_index].products[p.index].copyable,
-            mettle_types.CopyPayload.Enumeration(e) => declarations[e.module_index].enumerations[e.index].copyable,
-            _ => true
-        }
-    }
-    if store.array_of(dt).is_present() { return true }
-    if store.is_text_data(dt) || store.tracked_slice_of(dt).is_present() || store.is_read_place(dt) { return true }
-    false
+    store_type_copyable_resolved(declarations, store, dt.id())
 }
 
 internal fn materialize_closure_env(read sources: List<SourceModule>, mut declarations: List<Declarations>,
@@ -135,18 +107,23 @@ fn meets_copy_bounds(read store: mettle_types.TypeStore, read sources: List<Sour
         let identifier = node(parsed, child(parsed, parameter, 0u32))
         let present(argument) = substitutions.get(bytes[identifier.span.begin as usize..identifier.span.end as usize].to_vec()) else { continue }
         let copyable = if let present(cp) = store.identity_optional_payload(*argument) {
-            match cp {
-                mettle_types.CopyPayload.Product(p) => declarations[p.module_index].products[p.index].copyable,
-                mettle_types.CopyPayload.Enumeration(e) => declarations[e.module_index].enumerations[e.index].copyable,
-                _ => true
-            }
+            copy_payload_copyable_resolved(declarations, store, cp)
         } else if let present(pt) = store.identity_pointee(*argument) {
             match pt {
+                Pointee.Scalar(_) | Pointee.Text | Pointee.Array(_) => true,
                 Pointee.Product(p) => declarations[p.module_index].products[p.index].copyable,
                 Pointee.Enumeration(e) => declarations[e.module_index].enumerations[e.index].copyable,
-                _ => true
+                Pointee.Optional(cp) => copy_payload_copyable_resolved(declarations, store, cp),
+                Pointee.Store(tid) => store_type_copyable_resolved(declarations, store, tid),
+                _ => {
+                    let tid = (*argument).id()
+                    !tid.is_unknown() && store_type_copyable_resolved(declarations, store, tid)
+                }
             }
-        } else { true }
+        } else {
+            let tid = (*argument).id()
+            !tid.is_unknown() && store_type_copyable_resolved(declarations, store, tid)
+        }
         if copyable { continue }
         for at in (parameter.children.begin + 1u32)..parameter.children.end {
             let bounds = node(parsed, parsed.children[at as usize])
@@ -782,20 +759,26 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
 fn identity_to_data(mut store: mettle_types.TypeStore, identity: TypeIdentity, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read access: [u8], span: Span): DataType throws CheckError {
     if identity.is_unknown() {
-        return store.byte_slice_pointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
+        throw unsupported(span)
     }
     if store.identity_is_text(identity) {
-        return if read access == b"mut" { store.byte_slice_pointer(PointerAccess.Mut) } else { store.text_data(SliceBacking.Anonymous) }
+        return if read access == b"mut" { store.mutable_bytes(SliceBacking.Anonymous) } else { store.text_data(SliceBacking.Anonymous) }
     }
     if let present(shape) = store.identity_erased_shape(identity) {
         return store.erased_data(shape)
     }
     if let present(pt) = store.identity_slice_element(identity) {
-        return if read access != b"mut", let present(se) = SliceElement.from_pointee(pt) {
-            store.backing_view(SliceBacking.Anonymous, se)
-        } else {
-            store.byte_slice_pointer(if read access == b"mut" { PointerAccess.Mut } else { PointerAccess.Read })
+        let slice_tid = identity.id()
+        if read access == b"mut" {
+            if let Pointee.Scalar(Scalar.U8) = pt {
+                return store.mutable_bytes(SliceBacking.Anonymous)
+            }
+            return DataType.Store(store.view_type(slice_tid, mettle_types.store.records.ParameterMode.Mut))
         }
+        if let present(se) = SliceElement.from_pointee(pt) {
+            return store.backing_view(SliceBacking.Anonymous, se)
+        }
+        return DataType.Store(store.view_type(slice_tid, mettle_types.store.records.ParameterMode.Read))
     }
     if let present(cp) = store.identity_optional_payload(identity) {
         return store.optional_data(cp)
@@ -869,7 +852,10 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
                 registry.store.is_optional(*tid) {
                 return DataType.Store(*tid)
             }
-            registry.store.byte_slice_pointer(PointerAccess.Read)
+            if res.id().is_unknown() { throw unsupported(ann.span) }
+            var comps = List<TypeId>()
+            comps.push(res.id())
+            DataType.Store(registry.store.structural(AggregateKind.Optional, take comps))
         }
     }
     if ann.kind.is(NodeKind.TypeOutcome) {
@@ -912,23 +898,40 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
         let elem = node(parsed, child(parsed, ann, 0u32))
         let resolved_elem = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
             mut applications, owner, product, substitutions, elem, b"", false)
-        if read access == b"mut" { return registry.store.byte_slice_pointer(PointerAccess.Mut) }
+        if read access == b"mut" {
+            if let present(Scalar.U8) = resolved_elem.scalar() {
+                return registry.store.mutable_bytes(SliceBacking.Anonymous)
+            }
+            let slice_tid = registry.store.slice_type(resolved_elem.id())
+            return DataType.Store(registry.store.view_type(slice_tid, mettle_types.store.records.ParameterMode.Mut))
+        }
         if let present(se) = registry.store.slice_element_from_data(resolved_elem) {
             return registry.store.backing_view(SliceBacking.Anonymous, se)
         }
-        return registry.store.byte_slice_pointer(PointerAccess.Read)
+        let slice_tid = registry.store.slice_type(resolved_elem.id())
+        return DataType.Store(registry.store.view_type(slice_tid, mettle_types.store.records.ParameterMode.Read))
     }
     if ann.kind.is(NodeKind.TypePointer) {
         let acc = try thin_pointer_access(bytes, parsed, ann)
+        let mode = if let PointerAccess.Mut = acc { mettle_types.store.records.ParameterMode.Mut } else { mettle_types.store.records.ParameterMode.Read }
         let pt = node(parsed, child(parsed, ann, 0u32))
-        if pt.kind.is(NodeKind.TypeSlice) { return registry.store.byte_slice_pointer(acc) }
+        if pt.kind.is(NodeKind.TypeSlice) && pt.children.end - pt.children.begin == 1u32 {
+            let elem = node(parsed, child(parsed, pt, 0u32))
+            let resolved_elem = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
+                mut applications, owner, product, substitutions, elem, b"", false)
+            if let present(Scalar.U8) = resolved_elem.scalar() {
+                return registry.store.byte_slice_pointer(acc)
+            }
+            let slice_tid = registry.store.slice_type(resolved_elem.id())
+            return DataType.Store(registry.store.pointer_type(slice_tid, mode))
+        }
         let res = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
             mut applications, owner, product, substitutions, pt, b"", false)
-        return if let present(_) = registry.store.pointer_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.Usize))) } else if let present(s) = res.scalar() { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(s))) } else if let present(p) = registry.store.product_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Product(p))) } else if let present(e) = registry.store.enumeration_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Enumeration(e))) } else if let present(shape) = registry.store.erased_of(res) { registry.store.erased_data(shape) } else if let present(payload) = registry.store.optional_payload_of(res) { DataType.Store(registry.store.thin_pointer_type(mettle_types.ThinPointer(acc, Pointee.from_optional(payload)))) } else if registry.store.is_text_data(res) || registry.store.tracked_slice_of(res).is_present() || registry.store.mutable_bytes_of(res).is_present() || registry.store.region_product_of(res).is_present() || registry.store.exclusive_byte_descriptor_of(res).is_present() {
+        return if let present(_) = registry.store.pointer_of(res) { DataType.Store(registry.store.pointer_type(res.id(), mode)) } else if let present(s) = res.scalar() { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(s))) } else if let present(p) = registry.store.product_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Product(p))) } else if let present(e) = registry.store.enumeration_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Enumeration(e))) } else if let present(shape) = registry.store.erased_of(res) { registry.store.erased_data(shape) } else if let present(payload) = registry.store.optional_payload_of(res) { DataType.Store(registry.store.thin_pointer_type(mettle_types.ThinPointer(acc, Pointee.from_optional(payload)))) } else if registry.store.is_text_data(res) || registry.store.tracked_slice_of(res).is_present() || registry.store.mutable_bytes_of(res).is_present() || registry.store.region_product_of(res).is_present() || registry.store.exclusive_byte_descriptor_of(res).is_present() {
             if let present(tid) = declarations[owner].typed_annotations.get(pt.span.begin) {
                 return registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Store(*tid)))
             }
-            registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8)))
+            DataType.Store(registry.store.pointer_type(res.id(), mode))
         } else {
             let tid = res.id()
             DataType.Store(registry.store.thin_pointer_type(mettle_types.ThinPointer(acc, Pointee.Store(tid))))
@@ -1460,7 +1463,7 @@ internal fn materialize_tuple_expr(read sources: List<SourceModule>, mut declara
     let tuple = node(parsed, tuple_id)
     var ids = with_capacity<TypeId>(components.len())
     for c in components { ids.push(try tuple_component_to_type_id(mut registry.store, c, span)) }
-    let id = try intern_tuple(sources, declarations, libraries, mut registry, mut applications, parsed, owner, tuple, ids.as_slice())
+    let id = try intern_tuple(sources, declarations, libraries, mut registry, mut applications, parsed, owner, tuple, ids.as_slice(), present(tuple_id))
     if !applications.pending[owner].is_empty() {
         var header = applications.pending[owner].pop().or_panic()
         let copyable = header.copyable
@@ -1482,13 +1485,15 @@ internal fn materialize_tuple(read sources: List<SourceModule>, mut declarations
     let tuple = node(parsed, annotation)
     var ids = with_capacity<TypeId>(components.len())
     for c in components { ids.push(try tuple_component_to_type_id(mut registry.store, c, tuple.span)) }
-    let id = try intern_tuple(sources, declarations, libraries, mut registry, mut applications, parsed, owner, tuple, ids.as_slice())
-    var header = applications.pending[owner].pop().or_panic()
-    let copyable = header.copyable
-    let fields = core.mem.replace(mut header.tuple_fields, none).or_panic()
-    declarations[owner].products.push(take header)
-    layouts[owner].push(ProductState(take fields, none, false, copyable, true, none))
-    var work = alloc.vec.from_array([LayoutWork.StartProduct(id, tuple.span)])
-    var enum_entered = List<List<bool>>()
-    try finish_product_layouts(sources, mut declarations, mounts, libraries, mut registry.store, mut layouts, mut enum_entered, mut work)
+    let id = try intern_tuple(sources, declarations, libraries, mut registry, mut applications, parsed, owner, tuple, ids.as_slice(), present(annotation))
+    if !applications.pending[owner].is_empty() {
+        var header = applications.pending[owner].pop().or_panic()
+        let copyable = header.copyable
+        let fields = core.mem.replace(mut header.tuple_fields, none).or_panic()
+        declarations[owner].products.push(take header)
+        layouts[owner].push(ProductState(take fields, none, false, copyable, true, none))
+        var work = alloc.vec.from_array([LayoutWork.StartProduct(id, tuple.span)])
+        var enum_entered = List<List<bool>>()
+        try finish_product_layouts(sources, mut declarations, mounts, libraries, mut registry.store, mut layouts, mut enum_entered, mut work)
+    }
 }

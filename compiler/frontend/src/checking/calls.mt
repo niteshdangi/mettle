@@ -2832,26 +2832,65 @@ fn names_place(read parsed: Parsed, id: NodeId): bool {
     node(parsed, cursor).kind.is(NodeKind.Name) || node(parsed, cursor).kind.is(NodeKind.Field)
 }
 
-// Whether a parameter of a function in this module is declared with a mode.
-fn declared_mode<region r>(read context: Context<region r>, target: FunctionId, slot: usize,
-    read wanted: [u8]): bool? throws CheckError {
-    if target.module_index != context.owner.module_index { return none }
-    let parsed = read context.source.syntax
-    let bytes = context.source.bytes.as_slice()
-    let signature = read context.declarations[target.module_index].functions[target.index]
+// Whether a parameter of a function (in this module or an imported module) is declared with a mode.
+internal fn declared_mode<region r>(read context: Context<region r>, target: FunctionId, slot: usize,
+    read wanted: [u8]): bool? {
+    if target.module_index >= context.sources.len() || target.module_index >= context.declarations.len() { return none }
+    let target_source = source_file(context.sources, target.module_index)
+    let parsed = read target_source.syntax
+    let bytes = target_source.bytes.as_slice()
+    let scope = read context.declarations[target.module_index]
+    if target.index >= scope.functions.len() { return none }
+    let signature = read scope.functions[target.index]
+    if (signature.declaration.index as usize) >= parsed.nodes.len() { return none }
     let function = node(parsed, signature.declaration)
     for pos in function.children.begin..function.children.end {
         let list = node(parsed, parsed.children[pos as usize])
         if !list.kind.is(NodeKind.Parameters) { continue }
-        let list_len = (list.children.end - list.children.begin) as usize
-        let receiver_offset = if signature.parameters.len() > list_len { signature.parameters.len() - list_len } else { 0usize }
-        if slot < receiver_offset { return none }
-        let at = list.children.begin + ((slot - receiver_offset) as u32)
-        if at >= list.children.end { return none }
-        let parameter = node(parsed, parsed.children[at as usize])
-        let present(operation) = parameter.operation else { return present(false) }
-        let word = parsed.tokens[operation as usize].span
-        return present(read bytes[word.begin as usize..word.end as usize] == wanted)
+        var formal_len = 0usize
+        for at in list.children.begin..list.children.end {
+            if node(parsed, parsed.children[at as usize]).kind.is(NodeKind.Parameter) {
+                formal_len = formal_len + 1usize
+            }
+        }
+        if signature.parameters.len() < formal_len || signature.parameters.len() > formal_len + 1usize { return none }
+        let receiver_offset = signature.parameters.len() - formal_len
+        if slot < receiver_offset {
+            var is_mut = false
+            var is_take = false
+            for mpos in function.children.begin..function.children.end {
+                let child_node = node(parsed, parsed.children[mpos as usize])
+                if !child_node.kind.is(NodeKind.Modifier) { continue }
+                let mword = read bytes[child_node.span.begin as usize..child_node.span.end as usize]
+                if mword == b"take" { is_take = true }
+                else if mword == b"mut" { is_mut = true }
+            }
+            if is_take { return present(wanted == b"take") }
+            if is_mut { return present(wanted == b"mut") }
+            return present(wanted == b"read")
+        }
+        let target_formal = slot - receiver_offset
+        if target_formal >= formal_len { return none }
+        var seen = 0usize
+        for at in list.children.begin..list.children.end {
+            let parameter = node(parsed, parsed.children[at as usize])
+            if !parameter.kind.is(NodeKind.Parameter) { continue }
+            if seen != target_formal {
+                seen = seen + 1usize
+                continue
+            }
+            let explicit_receiver = parameter.children.end > parameter.children.begin && {
+                let first_child = node(parsed, child(parsed, parameter, 0u32))
+                first_child.kind.is(NodeKind.Modifier) &&
+                    read bytes[first_child.span.begin as usize..first_child.span.end as usize] == b"receiver"
+            }
+            let present(operation) = parameter.operation else {
+                return present(if explicit_receiver { wanted == b"take" } else { false })
+            }
+            let word = parsed.tokens[operation as usize].span
+            return present(read bytes[word.begin as usize..word.end as usize] == wanted)
+        }
+        return none
     }
     none
 }
@@ -2877,7 +2916,7 @@ fn move_taken_copies<region r>(read context: Context<region r>, mut body: Body, 
     read inputs: List<(usize, NodeId, DataType)>): Unit throws CheckError {
     let parsed = read context.source.syntax
     for input in inputs.as_slice() {
-        if (try declared_mode(context, target, input.0 + 0usize, b"take")) != present(true) { continue }
+        if declared_mode(context, target, input.0 + 0usize, b"take") != present(true) { continue }
         let actual = ungroup(parsed, input.1)
         if !node(parsed, actual).kind.is(NodeKind.Name) { continue }
         let present(fact) = checked_fact(body, actual) else { continue }
@@ -2908,8 +2947,8 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
     for position in arguments.children.begin..arguments.children.end {
         let argument = parsed.children[position as usize]
         let slot = first + (position - arguments.children.begin) as usize
-        if (try declared_mode(context, target, slot, b"read")) == present(true) ||
-            (try declared_mode(context, target, slot, b"mut")) == present(true) {
+        if declared_mode(context, target, slot, b"read") == present(true) ||
+            declared_mode(context, target, slot, b"mut") == present(true) {
             try super.places.require_aligned_view(context, body, argument)
         }
     }
@@ -3197,7 +3236,7 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
             !context.types.store.is_receiver_borrow(signature.result) && context.types.store.region_backing_of(signature.result).is_none()
         // Only `take` consumes; other arguments borrow a value that needs no drop.
         let borrowed = if let present(product) = context.types.store.product_of(parameter) {
-            (try declared_mode(context, target, param_index + 0usize, b"take")) == present(false) &&
+            declared_mode(context, target, param_index + 0usize, b"take") == present(false) &&
                 context.declarations[product.module_index].products[product.index].destructor_function.is_none()
         } else { false }
         completes = (try call_argument(context, mut body, argument, reachable && completes, parameter, scoped_bytes, borrowed)) && completes

@@ -28,6 +28,8 @@ pub type NativeNominals {
     pub product_of: Map<u32, ProductId>
     pub enumeration_of: Map<u32, EnumId>
     pub ordering: TypeId
+    pub va_list: TypeId
+    pub unresolved_none: TypeId
     pub atomic_reads: Map<usize, TypeId>
     pub read_atomic_of: Map<u32, Scalar>
     pub byte_slice_read: TypeId
@@ -94,7 +96,7 @@ pub type NativeNominals {
 extend NativeNominals {
     pub static fn new(): NativeNominals {
         NativeNominals(Map<(usize, usize), TypeId>(), Map<(usize, usize), TypeId>(), Map<u32, ProductId>(), Map<u32, EnumId>(),
-            TypeId.unknown(), Map<usize, TypeId>(), Map<u32, Scalar>(), TypeId.unknown(), TypeId.unknown(),
+            TypeId.unknown(), TypeId.unknown(), TypeId.unknown(), Map<usize, TypeId>(), Map<u32, Scalar>(), TypeId.unknown(), TypeId.unknown(),
             Map<usize, TypeId>(), Map<u32, usize>(), Map<usize, TypeId>(), Map<u32, usize>(),
             Map<(usize, usize), TypeId>(), Map<u32, ProductId>(),
             Map<(usize, usize, u8), TypeId>(), Map<u32, (ProductId, PointerAccess)>(),
@@ -393,6 +395,12 @@ extend TypeStore {
         if self.native.ordering.is_unknown() {
             self.native.ordering = self.structural(AggregateKind.Ordering, List<TypeId>())
         }
+        if self.native.va_list.is_unknown() {
+            self.native.va_list = self.structural(AggregateKind.VarArgs, List<TypeId>())
+        }
+        if self.native.unresolved_none.is_unknown() {
+            self.native.unresolved_none = self.declare_product(b"<unresolved_none>".to_vec(), true)
+        }
         if self.native.atomic_reads.is_empty() {
             for index in 1u32..19u32 {
                 if let present(sc) = id_scalar(TypeId(index)), sc.has_scalar_storage() {
@@ -647,7 +655,7 @@ extend TypeStore {
             let _ = self.view_type(payload, ParameterMode.Mut)
             let rp = self.pointer_type(payload, ParameterMode.Read)
             let mp = self.pointer_type(payload, ParameterMode.Mut)
-            if payload.index < 19u32 {
+            if !self.is_pointer(payload) {
                 let _ = self.pointer_type(rp, ParameterMode.Read)
                 let _ = self.pointer_type(rp, ParameterMode.Mut)
                 let _ = self.pointer_type(mp, ParameterMode.Read)
@@ -818,6 +826,15 @@ extend TypeStore {
         if let DataType.Store(ty) = value { !self.native.ordering.is_unknown() && ty.same(self.native.ordering) } else { false }
     }
 
+    pub fn va_list_data(): DataType {
+        if self.native.va_list.is_unknown() { panic("va_list type was not interned") }
+        DataType.Store(self.native.va_list)
+    }
+
+    pub fn is_va_list(value: DataType): bool {
+        if let DataType.Store(ty) = value { !self.native.va_list.is_unknown() && ty.same(self.native.va_list) } else { false }
+    }
+
     pub fn read_atomic_pointer(scalar: Scalar): DataType {
         let present(found) = self.native.atomic_reads.get(scalar as usize) else { panic("atomic read pointer was not interned") }
         DataType.Store(*found)
@@ -863,8 +880,21 @@ extend TypeStore {
         DataType.Store(*found)
     }
 
+    pub fn find_read_byte_product(id: ProductId): DataType? {
+        if let present(found) = self.native.read_byte_products.get((id.module_index, id.index)) { present(DataType.Store(*found)) } else { none }
+    }
+
     pub fn read_byte_product_of(value: DataType): ProductId? {
         if let DataType.Store(ty) = value, let present(found) = self.native.read_byte_product_of.get(ty.index) { present(*found) } else { none }
+    }
+
+    pub fn unresolved_none_id(): TypeId {
+        if self.native.unresolved_none.is_unknown() { panic("unresolved none sentinel was not interned") }
+        self.native.unresolved_none
+    }
+
+    pub fn is_unresolved_none(ty: TypeId): bool {
+        !self.native.unresolved_none.is_unknown() && ty.same(self.native.unresolved_none)
     }
 
     pub fn optional_cell(id: ProductId, access: PointerAccess): DataType {
@@ -1038,9 +1068,9 @@ extend TypeStore {
         }
     }
 
-    mut fn fat_pair_product(read tag_name: [u8]): TypeId {
+    mut fn fat_pair_product(read tag_name: [u8], copy_requested: bool = true): TypeId {
         let ptr_u8 = self.pointer_type(TypeId.u8(), ParameterMode.Read)
-        let tid = self.declare_product(tag_name.to_vec(), true)
+        let tid = self.declare_product(tag_name.to_vec(), copy_requested)
         var fields = List<TypeField>()
         { let p = ptr_u8; fields.push(TypeField.named(b"data", p)) }
         fields.push(TypeField.named(b"len", TypeId.usize()))
@@ -1113,15 +1143,25 @@ extend TypeStore {
         }
     }
 
+    pub fn normalize_slice_element(element: SliceElement): SliceElement {
+        if let SliceElement.Store(tid) = element {
+            if let present(found) = self.slice_element_from_data(DataType.Store(tid)) {
+                return found
+            }
+        }
+        element.normalize_store()
+    }
+
     pub mut fn tracked_slice(element: SliceElement, backing: SliceBacking): DataType {
+        let normalized = self.normalize_slice_element(element)
         let reg = self.backing_region(backing)
-        let key = (element.identity_key(), reg.index)
+        let key = (normalized.identity_key(), reg.index)
         if let present(found) = self.native.tracked_slices.get(key) { return DataType.Store(*found) }
-        let is_u8_scalar = if let SliceElement.Scalar(Scalar.U8) = element { true } else { false }
+        let is_u8_scalar = if let SliceElement.Scalar(Scalar.U8) = normalized { true } else { false }
         let tid = if is_u8_scalar {
             self.fat_pair_product(b"<slice_u8>")
         } else {
-            let elem_tid = self.slice_element_type(element)
+            let elem_tid = self.slice_element_type(normalized)
             if !elem_tid.is_unknown() {
                 let slice = self.slice_type(elem_tid)
                 let view = self.view_type(slice, ParameterMode.Read, reg)
@@ -1133,13 +1173,14 @@ extend TypeStore {
         }
         let tkey = tid.index
         { let k = key; let v = tid; let _ = self.native.tracked_slices.insert(k, v) }
-        { let k = tkey; let v = (element, backing); let _ = self.native.tracked_slice_of.insert(k, v) }
+        { let k = tkey; let v = (normalized, backing); let _ = self.native.tracked_slice_of.insert(k, v) }
         DataType.Store(tid)
     }
 
     pub fn find_tracked_slice(element: SliceElement, backing: SliceBacking): DataType? {
+        let normalized = self.normalize_slice_element(element)
         let present(reg) = self.find_backing_region(backing) else { return none }
-        let key = (element.identity_key(), reg.index)
+        let key = (normalized.identity_key(), reg.index)
         if let present(found) = self.native.tracked_slices.get(key) { present(DataType.Store(*found)) } else { none }
     }
 
@@ -1174,7 +1215,7 @@ extend TypeStore {
         let reg = self.backing_region(backing)
         let key = (id.module_index, id.index, reg.index)
         if let present(found) = self.native.exclusive_byte_descriptors.get(key) { return DataType.Store(*found) }
-        let tid = self.fat_pair_product(b"<exclusive_bytes>")
+        let tid = self.fat_pair_product(b"<exclusive_bytes>", false)
         let tkey = tid.index
         { let k = key; let v = tid; let _ = self.native.exclusive_byte_descriptors.insert(k, v) }
         { let k = tkey; let v = (id, backing); let _ = self.native.exclusive_byte_descriptor_of.insert(k, v) }
@@ -1901,6 +1942,10 @@ extend TypeStore {
             out.push((920usize, 0usize, 0usize))
             return true
         }
+        if !self.native.va_list.is_unknown() && ty.same(self.native.va_list) {
+            out.push((921usize, 0usize, 0usize))
+            return true
+        }
         if self.is_view(ty) {
             let v = self.view(ty)
             let present(backing) = self.canonical_region_backing(v.lifetime) else { return false }
@@ -2019,6 +2064,10 @@ extend TypeStore {
         if !other.native.ordering.is_unknown() && ty.same(other.native.ordering) {
             if self.native.ordering.is_unknown() { return none }
             return present(self.native.ordering)
+        }
+        if !other.native.va_list.is_unknown() && ty.same(other.native.va_list) {
+            if self.native.va_list.is_unknown() { return none }
+            return present(self.native.va_list)
         }
         if other.is_view(ty) {
             let v = other.view(ty)

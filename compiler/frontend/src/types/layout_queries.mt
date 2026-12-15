@@ -14,6 +14,7 @@ import super.super.declaration.declaration_syntax.generic_parameter;
 import super.super.generics.generic_bodies.generic_type_argument;
 import super.super.resolution.intrinsics.unshadowed_core;
 import super.super.generics.obligations.require_product_argument_bounds;
+import super.type_resolution.copy_payload_copyable_resolved;
 
 fn store_object_layout(read store: TypeStore, ty: TypeId, span: Span): ObjectLayout throws CheckError {
     let present(sl) = mettle_types.store.layout.object_layout(store, ty) else {
@@ -23,12 +24,7 @@ fn store_object_layout(read store: TypeStore, ty: TypeId, span: Span): ObjectLay
 }
 
 fn optional_payload_copyable(read declarations: List<Declarations>, read store: TypeStore, payload: mettle_types.CopyPayload): bool {
-    match payload {
-        mettle_types.CopyPayload.Product(id) => declarations[id.module_index].products[id.index].copyable,
-        mettle_types.CopyPayload.Enumeration(id) => declarations[id.module_index].enumerations[id.index].copyable,
-        mettle_types.CopyPayload.Store(id) => store.is_copy(id),
-        _ => true
-    }
+    copy_payload_copyable_resolved(declarations, store, payload)
 }
 
 fn generic_layout_value<region r>(read context: Context<region r>, mut instances: GenericLayouts, scope: usize,
@@ -557,6 +553,7 @@ internal fn field_layout(read layouts: List<List<ProductState>>, read declaratio
     let id = field_type.id()
     let dt = DataType.Store(id)
     if let present(scalar) = dt.scalar() { return scalar.hosted_layout() }
+    if store.is_unresolved_none(id) { return ObjectLayout(16u64, 8u64) }
     if let present(array) = store.array_of(dt) {
         let present(layout) = array.hosted_layout() else {
             throw CheckError(CheckPhase.Type, span, "array size exceeds target address space")
@@ -564,6 +561,13 @@ internal fn field_layout(read layouts: List<List<ProductState>>, read declaratio
         return layout
     }
     if store.callable_of(dt).is_present() { return ObjectLayout(8u64, 8u64) }
+    if let present((target, access)) = store.product_place(dt) {
+        return match access {
+            PointerAccess.Mut => ObjectLayout(8u64, 8u64),
+            PointerAccess.Read => if has_byte_tail(store, layouts[target.module_index][target.index]) { ObjectLayout(16u64, 8u64) }
+                else { ObjectLayout(8u64, 8u64) }
+        }
+    }
     if let present((target, _, access)) = store.field_region_product_of(field_type) {
         return match access {
             PointerAccess.Mut => ObjectLayout(8u64, 8u64),
@@ -571,10 +575,19 @@ internal fn field_layout(read layouts: List<List<ProductState>>, read declaratio
                 else { ObjectLayout(8u64, 8u64) }
         }
     }
-    if store.text_backing_of(dt).is_present() || store.field_slice_of(field_type).is_present() ||
+    if store.text_backing_of(dt).is_present() || store.tracked_slice_of(dt).is_present() ||
+        store.mutable_bytes_of(dt).is_present() || store.read_byte_product_of(dt).is_present() ||
+        store.exclusive_byte_descriptor_of(dt).is_present() ||
+        store.field_slice_of(field_type).is_present() ||
         store.is_mutable_region_bytes_field(field_type) || store.byte_slice_pointer_of(dt).is_present() ||
         store.field_erased_pointer_of(field_type).is_present() {
         return ObjectLayout(16u64, 8u64)
+    }
+    if let present((target, _)) = store.region_product_of(dt) {
+        let present(layout) = layouts[target.module_index][target.index].layout else {
+            throw CheckError(CheckPhase.Type, span, "unsized product has no static layout")
+        }
+        return layout
     }
     if let present(target) = store.enumeration_of(dt) {
         let item = read declarations[target.module_index].enumerations[target.index]

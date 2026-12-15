@@ -723,6 +723,11 @@ extend BodyFacts {
                     ValueType.Text(SliceBacking.Anonymous) => present(store.text_data(SliceBacking.Anonymous)),
                     ValueType.Text(SliceBacking.Parameter(p)) => present(store.text_data(SliceBacking.Parameter(p))),
                     ValueType.Text(SliceBacking.Temporary(_)) => present(store.text_data(SliceBacking.Anonymous)),
+                    ValueType.DoublePointer(access, inner) => {
+                        let inner_id = store.thin_pointer(inner).id()
+                        let mode = if let PointerAccess.Mut = access { mettle_types.store.records.ParameterMode.Mut } else { mettle_types.store.records.ParameterMode.Read }
+                        present(DataType.Store(store.pointer_type(inner_id, mode)))
+                    },
                     _ => none
                 }
                 if let present(resolved) = dt {
@@ -1097,7 +1102,7 @@ extend ValueType {
         else if let present(backing) = store.text_backing_of(value) {
             if let SliceBacking.Temporary(_) = backing { ValueType.Text(SliceBacking.Anonymous) } else { ValueType.Text(backing) }
         } else if let present(backing) = store.mutable_bytes_of(value) { ValueType.MutableBytes(backing) }
-        else if let present((scalar, _)) = store.scalar_place(value) { ValueType.Concrete(scalar) } else if let present((array, _)) = store.array_place(value) { ValueType.Array(array) } else if let present((id, _)) = store.product_place(value) { ValueType.Product(id) } else if let present((id, _)) = store.enumeration_place(value) { ValueType.Enumeration(id) } else if let present((pointee, access)) = store.place_of(value), let present(tid) = store.find_thin_pointer(mettle_types.ThinPointer(access, pointee)) { ValueType.Store(tid) } else if let present(id) = store.product_of(value) { ValueType.Product(id) } else if let present(id) = store.enumeration_of(value) { ValueType.Enumeration(id) } else if let present(array) = store.array_of(value) { ValueType.Array(array) } else if let present(payload) = store.optional_payload_of(value) { ValueType.Optional(payload) } else if let present(outcome) = store.outcome_of(value) { ValueType.Outcome(outcome) } else if store.is_ordering(value) { ValueType.AtomicOrdering } else if let present(sc) = store.read_atomic_of(value) { ValueType.AtomicPlace(sc) } else if let present(acc) = store.byte_slice_pointer_of(value) { ValueType.ByteSlicePointer(acc) } else if let present(id) = store.read_byte_product_of(value) { ValueType.ReadByteProduct(id) } else if let present(id) = store.raw_byte_pointer_product(value) { ValueType.RawBytePointer(present(id), none) } else if store.is_raw_byte_pointer(value) { ValueType.RawBytePointer(none, none) } else if let present(id) = store.callable_of(value) { ValueType.Callable(id) } else if let present(shape) = store.erased_of(value) { ValueType.Erased(shape) } else if store.optional_cell_of(value).is_present() { panic("owned optional cell is an internal storage operand") } else { ValueType.from_value(value) }
+        else if let present((scalar, _)) = store.scalar_place(value) { ValueType.Concrete(scalar) } else if let present((array, _)) = store.array_place(value) { ValueType.Array(array) } else if let present((id, _)) = store.product_place(value) { ValueType.Product(id) } else if let present((id, _)) = store.enumeration_place(value) { ValueType.Enumeration(id) } else if let present((pointee, access)) = store.place_of(value), let present(tid) = store.find_thin_pointer(mettle_types.ThinPointer(access, pointee)) { ValueType.Store(tid) } else if let present(id) = store.product_of(value) { ValueType.Product(id) } else if let present(id) = store.enumeration_of(value) { ValueType.Enumeration(id) } else if let present(array) = store.array_of(value) { ValueType.Array(array) } else if let present(payload) = store.optional_payload_of(value) { ValueType.Optional(payload) } else if let present(outcome) = store.outcome_of(value) { ValueType.Outcome(outcome) } else if store.is_ordering(value) { ValueType.AtomicOrdering } else if store.is_va_list(value) { ValueType.VaList } else if let present(sc) = store.read_atomic_of(value) { ValueType.AtomicPlace(sc) } else if let present(acc) = store.byte_slice_pointer_of(value) { ValueType.ByteSlicePointer(acc) } else if let present(id) = store.read_byte_product_of(value) { ValueType.ReadByteProduct(id) } else if let present(id) = store.raw_byte_pointer_product(value) { ValueType.RawBytePointer(present(id), none) } else if store.is_raw_byte_pointer(value) { ValueType.RawBytePointer(none, none) } else if let present(id) = store.callable_of(value) { ValueType.Callable(id) } else if let present(shape) = store.erased_of(value) { ValueType.Erased(shape) } else if store.optional_cell_of(value).is_present() { panic("owned optional cell is an internal storage operand") } else { ValueType.from_value(value) }
     }
 
     // A value type for any data type that is not a store place or thin pointer.
@@ -1532,6 +1537,9 @@ fn node(read parsed: Parsed, id: NodeId): SyntaxNode {
 }
 
 fn child(read parsed: Parsed, parent: SyntaxNode, index: u32): NodeId {
+    if index >= parent.children.end - parent.children.begin {
+        panic("syntax child index out of range")
+    }
     parsed.children[(parent.children.begin + index) as usize]
 }
 
@@ -1797,22 +1805,22 @@ fn require_type(read store: mettle_types.TypeStore, mut body: Body, value: Value
             let ap = read store.pointer(atid)
             let e_mut = if let mettle_types.store.records.ParameterMode.Mut = ep.mode { true } else { false }
             let a_mut = if let mettle_types.store.records.ParameterMode.Mut = ap.mode { true } else { false }
-            if (!e_mut || a_mut) && (ap.payload.same(ep.payload) ||
-                (ep.payload.same(TypeId.usize()) && store.is_pointer(ap.payload)) ||
-                (ap.payload.same(TypeId.usize()) && store.is_pointer(ep.payload))) { return }
+            if (!e_mut || a_mut) && checking.store_support.store_types_storage_compatible(store, ap.payload, ep.payload) { return }
         }
-        if let ValueType.DoublePointer(aa, _) = actual {
+        if let ValueType.DoublePointer(aa, inner_ptr) = actual {
             let ep = read store.pointer(etid)
             let e_mut = if let mettle_types.store.records.ParameterMode.Mut = ep.mode { true } else { false }
             let a_mut = if let PointerAccess.Mut = aa { true } else { false }
-            if a_mut == e_mut { return }
+            let inner_tid = store.thin_pointer(inner_ptr).id()
+            if (!e_mut || a_mut) && checking.store_support.store_types_storage_compatible(store, inner_tid, ep.payload) { return }
         }
     }
-    if let ValueType.DoublePointer(ea, _) = expected, let ValueType.Store(atid) = actual, store.is_pointer(atid) {
+    if let ValueType.DoublePointer(ea, inner_ptr) = expected, let ValueType.Store(atid) = actual, store.is_pointer(atid) {
         let ap = read store.pointer(atid)
         let e_mut = if let PointerAccess.Mut = ea { true } else { false }
         let a_mut = if let mettle_types.store.records.ParameterMode.Mut = ap.mode { true } else { false }
-        if a_mut == e_mut { return }
+        let inner_tid = store.thin_pointer(inner_ptr).id()
+        if (!e_mut || a_mut) && checking.store_support.store_types_storage_compatible(store, ap.payload, inner_tid) { return }
     }
     if let ValueType.Product(_) = actual {
         record_type_mismatch(mut body, expected, actual, span)
@@ -1856,7 +1864,8 @@ fn require_type(read store: mettle_types.TypeStore, mut body: Body, value: Value
     throw CheckError(CheckPhase.Type, span, "value does not match the expected type")
 }
 
-fn value_field_type(read store: mettle_types.TypeStore, field: FieldType, span: Span): ValueType throws CheckError {
+fn value_field_type(read store: mettle_types.TypeStore, field: FieldType, span: Span,
+    preserve_backing: bool = false): ValueType throws CheckError {
     if store.is_byte_tail_field(field) {
         return ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)
     }
@@ -1887,16 +1896,28 @@ fn value_field_type(read store: mettle_types.TypeStore, field: FieldType, span: 
     }
     let id = field.id()
     let dt = DataType.Store(id)
+    if store.is_unresolved_none(id) { return ValueType.Store(id) }
     if let present(scalar) = dt.scalar() { return ValueType.Concrete(scalar) }
     if let present(array) = store.array_of(dt) { return ValueType.Array(array) }
     if let present(pid) = store.product_of(dt) { return ValueType.Product(pid) }
+    if let present(pid) = store.read_product_place(dt) { return ValueType.ReadProduct(pid) }
+    if let present(pid) = store.read_byte_product_of(dt) { return ValueType.ReadByteProduct(pid) }
+    if let present((pid, backing)) = store.region_product_of(dt) { return ValueType.RegionProduct(pid, backing) }
+    if let present((pid, backing)) = store.exclusive_byte_descriptor_of(dt) { return ValueType.ExclusiveByteDescriptor(pid, backing) }
     if let present(eid) = store.enumeration_of(dt) { return ValueType.Enumeration(eid) }
-    if store.is_text_data(dt) {
-        return match store.text_backing_of(dt) {
-            present(SliceBacking.Static) => ValueType.Text(SliceBacking.Static),
-            present(SliceBacking.Anonymous) | present(SliceBacking.Parameter(0usize)) => ValueType.Text(SliceBacking.Anonymous),
+    if let present(backing) = store.text_backing_of(dt) {
+        if preserve_backing { return ValueType.Text(backing) }
+        return match backing {
+            SliceBacking.Static => ValueType.Text(SliceBacking.Static),
+            SliceBacking.Anonymous | SliceBacking.Parameter(0usize) => ValueType.Text(SliceBacking.Anonymous),
             _ => throw unsupported(span)
         }
+    }
+    if let present((element, backing)) = store.tracked_slice_of(dt) {
+        return ValueType.TrackedSlice(element, backing)
+    }
+    if let present(backing) = store.mutable_bytes_of(dt) {
+        return ValueType.MutableBytes(backing)
     }
     if let present(payload) = store.optional_payload_of(dt) { return ValueType.Optional(payload) }
     if let present(outcome) = store.outcome_of(dt) { return ValueType.Outcome(outcome) }
@@ -2153,6 +2174,21 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
                 present(ValueType.ByteArray(_)) => present(registry.store.tracked_slice(SliceElement.Byte, SliceBacking.Static)),
                 present(ValueType.RegionProduct(pid, backing)) => present(registry.store.region_product(pid, backing)),
                 present(ValueType.ExclusiveByteDescriptor(pid, backing)) => present(registry.store.exclusive_byte_descriptor(pid, backing)),
+                present(ValueType.Callable(cid)) => present(registry.store.callable_data(cid)),
+                present(ValueType.DoublePointer(access, inner)) => {
+                    let inner_id = registry.store.thin_pointer(inner).id()
+                    let mode = if let PointerAccess.Mut = access { mettle_types.store.records.ParameterMode.Mut } else { mettle_types.store.records.ParameterMode.Read }
+                    present(DataType.Store(registry.store.pointer_type(inner_id, mode)))
+                },
+                present(ValueType.ByteSlicePointer(access)) => present(registry.store.byte_slice_pointer(access)),
+                present(ValueType.Erased(shape)) => present(registry.store.erased_data(shape)),
+                present(ValueType.AtomicOrdering) => present(registry.store.ordering_data()),
+                present(ValueType.AtomicPlace(sc)) => present(registry.store.read_atomic_pointer(sc)),
+                present(ValueType.ReadProduct(pid)) => present(registry.store.place(Pointee.Product(pid), PointerAccess.Read)),
+                present(ValueType.MutReceiverResult(pid)) => present(registry.store.place(Pointee.Product(pid), PointerAccess.Mut)),
+                present(ValueType.ReadByteProduct(pid)) => present(registry.store.read_byte_product(pid)),
+                present(ValueType.RawBytePointer(pid, _)) => present(registry.store.raw_byte_pointer(pid)),
+                present(ValueType.ScalarView(sc, m)) => present(registry.store.place(Pointee.Scalar(sc), if m { PointerAccess.Mut } else { PointerAccess.Read })),
                 present(ValueType.Store(tid)) => present(if let present(sc) = checking.store_support.store_scalar(tid) { DataType.from_scalar(sc) } else { DataType.Store(tid) }),
                 _ => none
             }
@@ -2817,10 +2853,10 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                         (initializer.kind.is(NodeKind.Boolean) || initializer.kind.is(NodeKind.Integer) ||
                          initializer.kind.is(NodeKind.Floating) || initializer.kind.is(NodeKind.Character) ||
                          initializer.kind.is(NodeKind.Byte) || initializer.kind.is(NodeKind.Text))
-                    if (constant.is_static &&
-                        (if let CheckPhase.Feature = error.phase { error.message == "unsupported expression in native required constant" } else { false })) ||
-                        (if let CheckPhase.Constant = error.phase { error.message == "non-const function cannot be called in a constant expression" } else { false }) ||
-                        mistyped_literal {
+                    if constant.is_static &&
+                        ((if let CheckPhase.Feature = error.phase { error.message == "unsupported expression in native required constant" } else { false }) ||
+                         (if let CheckPhase.Constant = error.phase { error.message == "non-const function cannot be called in a constant expression" } else { false }) ||
+                         mistyped_literal) {
                         detail = alloc.string.from_text("")
                         throw CheckError(CheckPhase.Constant, error.span, "static initializer requires a validated constant expression")
                     }
