@@ -27,7 +27,21 @@ fn signed_number(scalar: Scalar, bits: u128): i128 {
 }
 
 fn overflow(span: Span): CheckError {
-    CheckError(CheckPhase.Constant, span, "integer overflow in required constant")
+    CheckError(CheckPhase.Constant, span, "required integer constant overflows")
+}
+
+// Inside a const fn body the seed reports overflow as a constant-expression failure.
+fn evaluated_binary(read spelling: [u8], left_type: Scalar, right_type: Scalar,
+    left: u128, right: u128, span: Span, depth: usize): u128 throws CheckError {
+    match capture binary(spelling, left_type, right_type, left, right, span) {
+        success(bits) => bits,
+        failure(error) => {
+            if depth > 0usize && error.message == "required integer constant overflows" {
+                throw CheckError(CheckPhase.Constant, error.span, "integer overflow in constant expression")
+            }
+            throw error
+        }
+    }
 }
 
 fn checked_signed_bits(scalar: Scalar, result: i128?, span: Span): u128 throws CheckError {
@@ -1231,7 +1245,7 @@ fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>
                 let present(f) = bodies[ci].expression(right_id), let present(s) = f.scalar { s }
                 else if r_open && !l_open { ls }
                 else { rs }
-            let res_bits = try binary(operator, l_scalar, r_scalar, lbits, rbits, item.span)
+            let res_bits = try evaluated_binary(operator, l_scalar, r_scalar, lbits, rbits, item.span, depth)
             let is_cmp = operator == b"==" || operator == b"!=" || operator == b"<" ||
                 operator == b"<=" || operator == b">" || operator == b">=" ||
                 operator == b"&&" || operator == b"||"
@@ -1295,7 +1309,7 @@ fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>
                 let eff_ls = if l_open && !r_open { rs } else { ls }
                 let eff_rs = if r_open && !l_open { eff_ls } else { rs }
                 let op = read operator[0usize..operator.len() - 1usize]
-                let updated = try binary(op, eff_ls, eff_rs, lbits, rbits, item.span)
+                let updated = try evaluated_binary(op, eff_ls, eff_rs, lbits, rbits, item.span, depth)
                 env[slot].1 = if l_open && r_open { EvalValue.OpenInt(updated) } else { EvalValue.Bits(eff_ls, updated) }
             }
             EvalValue.Unit

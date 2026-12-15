@@ -118,6 +118,12 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                 } else { completes = false }
             }
             for const_id in spec.constants.as_slice() {
+                // A runtime local is not a required constant, as the seed's constant evaluator reports.
+                let const_inner = node(parsed, ungroup(parsed, const_id))
+                if const_inner.kind.is(NodeKind.Name), let success(local_name) = take capture name(bytes, parsed, const_inner),
+                    context.resolve(body, local_name).is_present() {
+                    throw CheckError(CheckPhase.Type, const_inner.span, "unsupported operation in required constant integer/scalar expression")
+                }
                 let outer_const = body.required_constant
                 body.required_constant = true
                 let value = try expression(context, mut body, const_id, reachable && completes)
@@ -959,7 +965,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                 if node(parsed, ptr_id).kind.is(NodeKind.Name),
                     let present(borrowed) = context.resolve(body, try name(bytes, parsed, node(parsed, ptr_id))),
                     let Binding.MutableAlias(source) = borrowed.binding, let present(ty) = borrowed.scalar {
-                    if !borrowed.writable { throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read view") }
+                    if !borrowed.writable { throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter") }
                     let empty = [0usize; 0]
                     let actual = try expression(context, mut body, rhs, reachable, false, false, present(ty))
                     try require_value_type(context, mut body, actual, ty, node(parsed, rhs).span)
@@ -974,7 +980,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                         let success(sp) = take capture name(bytes, parsed, unwrapped),
                         let present(resolved) = context.resolve(body, sp),
                         let present(ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_)) = resolved.scalar {
-                        throw CheckError(CheckPhase.Ownership, u_op, "cannot write through a read view")
+                        throw CheckError(CheckPhase.Ownership, u_op, "cannot write through a read parameter")
                     }
                 }
                 let pv = try expression(context, mut body, ptr_id, reachable, false, false, none, false, false, true)
@@ -985,7 +991,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                     let present(Binding.Function(fn_id) | Binding.ValueReceiverCall(fn_id)) = fact.binding {
                     let result = context.declarations[fn_id.module_index].functions[fn_id.index].result
                     if let present((_, access)) = context.types.store.scalar_place(result), let PointerAccess.Read = access {
-                        throw CheckError(CheckPhase.Ownership, u_op, "cannot write through a read view")
+                        throw CheckError(CheckPhase.Ownership, u_op, "cannot write through a read parameter")
                     }
                     if let present(scalar) = context.types.store.mut_scalar_place(result) {
                         body.record(call_id, Fact(present(ValueType.ScalarView(scalar, true)), fact.binding, none))
@@ -1015,11 +1021,11 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                         },
                         ValueType.MutReceiverResult(p) => present(ValueType.Product(p)),
                         ValueType.MutableBytes(_) => present(ValueType.Concrete(Scalar.U8)),
-                        ValueType.ReadProduct(_) => throw CheckError(CheckPhase.Type, node(parsed, ptr_id).span, "cannot write through a read view"),
+                        ValueType.ReadProduct(_) => throw CheckError(CheckPhase.Type, node(parsed, ptr_id).span, "cannot write through a read parameter"),
                         ValueType.Store(tid) => {
                             if let present((pointee, _, is_mut)) = store_deref_info(context, tid) {
                                 if !is_mut {
-                                    throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read view")
+                                    throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter")
                                 }
                                 present(store_value_type(context, pointee))
                             } else { present(ValueType.Store(tid)) }

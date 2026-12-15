@@ -1747,7 +1747,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                     let actual = try expression(context, mut body, argument, reachable && completes, false, false, hint_vt)
                     if actual.is_present() && signature.bounds[slot].static_bound.is_present() &&
                         (try borrows_local(context, body, argument)) {
-                        throw CheckError(CheckPhase.Region, span, "viewed source does not outlive the required region")
+                        throw CheckError(CheckPhase.Region, node(parsed, id).span, "viewed source does not outlive the required region")
                     }
                     if let present(value) = actual {
                         if let ValueType.Closure(closure) = value, signature.bounds[slot].static_bound.is_present(),
@@ -2266,6 +2266,31 @@ fn resolve_scope_module<region r>(read context: Context<region r>, read body: Bo
     scope
 }
 
+// Whether the method `method` declared in the body of product `origin` has its own generic
+// parameters; none when the body declares no such method.
+fn declared_method_generics<region r>(read context: Context<region r>, origin: ProductId, read method: [u8]): bool? {
+    let members = context.declarations[origin.module_index].products[origin.index].members
+    if !members.kind.is(NodeKind.Members) { return none }
+    let source = source_file(context.sources, origin.module_index)
+    let syntax = read source.syntax
+    let text = source.bytes.as_slice()
+    for position in members.children.begin..members.children.end {
+        let member = node(syntax, syntax.children[position as usize])
+        if !member.kind.is(NodeKind.Function) { continue }
+        var matched = false
+        var generic = false
+        for part in member.children.begin..member.children.end {
+            let piece = node(syntax, syntax.children[part as usize])
+            if !matched && piece.kind.is(NodeKind.Name) {
+                if read text[piece.span.begin as usize..piece.span.end as usize] != method { break }
+                matched = true
+            } else if matched && piece.kind.is(NodeKind.GenericParameters) { generic = true }
+        }
+        if matched { return present(generic) }
+    }
+    none
+}
+
 fn generic_application_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId, item: SyntaxNode,
     callee: SyntaxNode, path: SyntaxNode, arguments: SyntaxNode, reachable: bool, 
     capturing: bool, projecting: bool, expected_value: ValueType?): ValueType? throws CheckError {
@@ -2337,6 +2362,22 @@ fn generic_application_call<region r>(read context: Context<region r>, mut body:
     }
     let types = node(parsed, child(parsed, callee, 1u32))
     let ref_scope = if let present(scope) = definition_scope { scope } else { context.owner.module_index }
+    // Type arguments on a static method that declares no generic parameters of its own: the
+    // owner's parameters are not the method's (the seed's explicit argument count check).
+    if path.kind.is(NodeKind.Field) && node(parsed, child(parsed, path, 0u32)).kind.is(NodeKind.Name) {
+        var type_arguments = 0u32
+        for position in types.children.begin..types.children.end {
+            if !node(parsed, parsed.children[position as usize]).kind.is(NodeKind.TypeRegionArgument) { type_arguments += 1u32 }
+        }
+        let base = node(parsed, child(parsed, path, 0u32))
+        if type_arguments != 0u32, let success(owner_name) = take capture name(bytes, parsed, base),
+            context.resolve(body, owner_name).is_none(),
+            let success(present(NominalType.Product(origin))) = take capture visible_nominal(context, ref_scope, owner_name, path.span),
+            let success(method_name) = take capture name(bytes, parsed, node(parsed, child(parsed, path, 1u32))),
+            let present(false) = declared_method_generics(context, origin, method_name.as_slice()) {
+            throw CheckError(CheckPhase.Type, item.span, "excess explicit generic arguments")
+        }
+    }
     let generic_product_origin = {
         var m_idx = ref_scope
         var id_node = path

@@ -888,7 +888,16 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             }
             if let present(parameter) = generic.const_parameters.get(index) {
                 let value_id = try super.generic_bodies.constant_argument(parsed, type_arg_nodes[index])
-                let bits = try super.super.declaration.constants.scalar_expression(context, value_id, parameter.scalar)
+                let bits = match capture super.super.declaration.constants.scalar_expression(context, value_id, parameter.scalar) {
+                    success(bits) => bits,
+                    failure(error) => {
+                        // An explicit const argument of another scalar type is reported at the call.
+                        if let CheckPhase.Type = error.phase, error.message == "scalar type does not match the expected type" {
+                            throw CheckError(CheckPhase.Type, node(parsed, id).span, "const argument does not match its declared type")
+                        }
+                        throw error
+                    }
+                }
                 inferred.push(present(GenericArgument.Constant(parameter.scalar, bits)))
                 continue
             }

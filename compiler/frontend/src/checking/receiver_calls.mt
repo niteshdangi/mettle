@@ -2402,7 +2402,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             return ReceiverCall.Checked(res)
         }
         if (ptr_sp == b"read" || ptr_sp == b"read_volatile") && arguments.children.begin == arguments.children.end {
-            try require_call_safety(true, body.unsafe_context, callee.span)
+            try require_call_safety(true, body.unsafe_context, item.span)
             let res = present(ValueType.Store(context.types.store.thin_pointer_id(inner_pt)))
             let read_flag: u8 = if ptr_sp == b"read_volatile" { 1u8 } else { 0u8 }
             body.record(id, Fact(res, present(Binding.Ext(5u8, read_flag, receiver_id, NodeId(0u32), NodeId(0u32))), none))

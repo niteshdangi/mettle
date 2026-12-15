@@ -503,7 +503,8 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
         } else { none }
         let dv = try expression(context, mut body, d_id, reachable && sv.is_present(), false, false, none, false, false, true)
         if let present(da) = dv {
-            let dst_elem = try pointer_pointee(context.types.store, da, true, node(parsed, d_id).span)
+            // The seed reports a read-only destination at the whole call.
+            let dst_elem = try pointer_pointee(context.types.store, da, true, node(parsed, id).span)
             if let present(se) = src_elem {
                 try require_type(context.types.store, mut body, present(se), dst_elem, node(parsed, d_id).span)
             }
@@ -866,6 +867,10 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                     from_mut_indexed = true
                 }
             } else if !rn.kind.is(NodeKind.Unary) && !rn.kind.is(NodeKind.Call) {
+                // Naming the operand comes first: a mutable static outside unsafe is an unsafe error.
+                if rn.kind.is(NodeKind.Name) {
+                    let _ = try expression(context, mut body, inner, reachable, false, false, none, false, false, true)
+                }
                 throw CheckError(CheckPhase.Ownership, inner_span, "from_mut requires a mutable place")
             }
         }

@@ -81,6 +81,34 @@ internal fn function_keyword_span(read bytes: [u8], read parsed: Parsed, functio
 
 // @naked on a foreign-ABI definition, checked as the seed's target.cpp does. The native backend
 // cannot emit naked bodies yet, so a valid one is still reported as unsupported.
+// Whether `annotation` names a type of this file that declares a destructor.
+internal fn declares_destructor(read bytes: [u8], read parsed: Parsed, annotation: Span): bool {
+    let present(root_id) = parsed.root else { return false }
+    let root = node(parsed, root_id)
+    let spelling = read bytes[annotation.begin as usize..annotation.end as usize]
+    for index in root.children.begin..root.children.end {
+        let item = node(parsed, parsed.children[index as usize])
+        if !item.kind.is(NodeKind.Product) { continue }
+        var named = false
+        var destructor = false
+        for position in item.children.begin..item.children.end {
+            let part = node(parsed, parsed.children[position as usize])
+            if !named && part.kind.is(NodeKind.Name) {
+                if read bytes[part.span.begin as usize..part.span.end as usize] != spelling { break }
+                named = true
+            }
+            if part.kind.is(NodeKind.Destructor) { destructor = true }
+            if part.kind.is(NodeKind.Members) {
+                for member in part.children.begin..part.children.end {
+                    if node(parsed, parsed.children[member as usize]).kind.is(NodeKind.Destructor) { destructor = true }
+                }
+            }
+        }
+        if named && destructor { return true }
+    }
+    false
+}
+
 fn check_naked(read bytes: [u8], read parsed: Parsed, attribute: SyntaxNode, abi: SyntaxNode, function: SyntaxNode,
     unsafe_item: bool): Unit throws CheckError {
     let abi_text = read bytes[abi.span.begin as usize..abi.span.end as usize]
@@ -104,6 +132,15 @@ fn check_naked(read bytes: [u8], read parsed: Parsed, attribute: SyntaxNode, abi
         }
         if parameter.children.end - parameter.children.begin > 2u32 {
             throw CheckError(CheckPhase.Attribute, parameter.span, "naked entries cannot have defaults or parameter patterns")
+        }
+        let owning = if let present(operation) = parameter.operation {
+            let mode = parsed.tokens[operation as usize].span
+            read bytes[mode.begin as usize..mode.end as usize] == b"take"
+        } else { true }
+        if owning && parameter.children.end - parameter.children.begin == 2u32 &&
+            declares_destructor(bytes, parsed, node(parsed, child(parsed, parameter, 1u32)).span) {
+            throw CheckError(CheckPhase.Attribute, node(parsed, child(parsed, parameter, 0u32)).span,
+                "naked physical entries cannot own values requiring cleanup")
         }
     }
     var body = node(parsed, child(parsed, function, count - 1u32))
@@ -217,8 +254,56 @@ internal fn enum_discriminant(read bytes: [u8], read parsed: Parsed, expression:
     magnitude
 }
 
+// The seed's layout checks that reject an enum declaration (semantics/machine_declarations.cpp):
+// a second integer tag, and a transparent enum without exactly one variant of one payload.
+fn check_enum_layout(read bytes: [u8], read parsed: Parsed, item: SyntaxNode, end: u32): Unit throws CheckError {
+    var transparent = false
+    var tagged = false
+    for index in 0u32..end {
+        let attribute = node(parsed, child(parsed, item, index))
+        if attribute.children.end - attribute.children.begin != 2u32 { continue }
+        let identifier = node(parsed, child(parsed, attribute, 0u32))
+        if read bytes[identifier.span.begin as usize..identifier.span.end as usize] != b"layout" { continue }
+        let arguments = node(parsed, child(parsed, attribute, 1u32))
+        if !arguments.kind.is(NodeKind.TokenTree) { continue }
+        for token_index in arguments.tokens.begin + 1u32..arguments.tokens.end - 1u32 {
+            let token = parsed.tokens[token_index as usize]
+            let word = read bytes[token.span.begin as usize..token.span.end as usize]
+            if word == b"transparent" { transparent = true }
+            else if integer_type(word).is_present() {
+                if tagged {
+                    throw CheckError(CheckPhase.Attribute, token.span, "an enum cannot have multiple integer representations")
+                }
+                tagged = true
+            }
+        }
+    }
+    if !transparent { return }
+    var variants = 0u32
+    var payload = 0u32
+    for position in item.children.begin..item.children.end {
+        let variant = node(parsed, parsed.children[position as usize])
+        if !variant.kind.is(NodeKind.VariantDeclaration) { continue }
+        variants += 1u32
+        payload = 0u32
+        for part_position in variant.children.begin..variant.children.end {
+            let part = node(parsed, parsed.children[part_position as usize])
+            if part.kind.is(NodeKind.Attribute) || part.kind.is(NodeKind.Name) || part.kind.is(NodeKind.DefaultValue) { continue }
+            payload += 1u32
+        }
+    }
+    let span = super.source_items.item_keyword_span(parsed, item, end)
+    if variants != 1u32 {
+        throw CheckError(CheckPhase.Attribute, span, "transparent enum representation requires exactly one variant")
+    }
+    if payload != 1u32 {
+        throw CheckError(CheckPhase.Attribute, span, "object layout cannot be established for this representation")
+    }
+}
+
 internal fn enumeration(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem, has_parent: bool): Enumeration throws CheckError {
     let item = node(parsed, declaration.id)
+    try check_enum_layout(bytes, parsed, item, declaration.offset)
     let explicit = try layout_representation(bytes, parsed, item, declaration.offset)
     let tag = if let present(span) = explicit {
         let present(tag) = integer_type(read bytes[span.begin as usize..span.end as usize]) else { throw unsupported(span) }
@@ -405,6 +490,10 @@ internal fn signature_header(mut store: mettle_types.TypeStore, read bytes: [u8]
         else { interfaces.Receiver.Read }
     let explicit = if inherent {
         if let present((annotation, access)) = try explicit_receiver(bytes, parsed, list, static_method || mutable_method || taking_method) {
+            // A primitive annotation can never be Self, wrapped or not.
+            if let success(_) = capture scalar_type(bytes, node(parsed, annotation)) {
+                throw CheckError(CheckPhase.Signature, function_keyword_span(bytes, parsed, item), "explicit receiver must wrap Self")
+            }
             receiver_access = access
             present(annotation)
         } else { none }
@@ -794,6 +883,10 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
         let unsafe_call = modifier.kind.is(NodeKind.Modifier) &&
             read bytes[modifier.span.begin as usize..modifier.span.end as usize] == b"unsafe"
         if unsafe_call { start += 1u32 }
+        if member.children.end - member.children.begin == start + 4u32 &&
+            node(parsed, child(parsed, member, start + 3u32)).kind.is(NodeKind.TypeEffect) {
+            throw CheckError(CheckPhase.Signature, function_keyword_span(bytes, parsed, member), "foreign ABI cannot carry a native typed failure")
+        }
         if member.children.end - member.children.begin != start + 3u32 { throw unsupported(member.span) }
         let formals = node(parsed, child(parsed, member, start + 1u32))
         let variadic = formals.children.end != formals.children.begin &&
@@ -858,7 +951,9 @@ pub fn explicit_receiver(read bytes: [u8], read parsed: Parsed, parameters: Synt
         read bytes[marker.span.begin as usize..marker.span.end as usize] != b"receiver" { return none }
     if implicit_modifier { throw unsupported(parameter.span) }
     let binding = node(parsed, child(parsed, parameter, 1u32)).span
-    if read bytes[binding.begin as usize..binding.end as usize] != b"self" { throw unsupported(parameter.span) }
+    if read bytes[binding.begin as usize..binding.end as usize] != b"self" {
+        throw CheckError(CheckPhase.Signature, receiver_pattern_end(parsed, parameter), "explicit receiver must be first and bind self")
+    }
     let annotation = child(parsed, parameter, 2u32)
     let present(operation) = parameter.operation else { return present((annotation, interfaces.Receiver.Take)) }
     let access = parsed.tokens[operation as usize].span
@@ -868,6 +963,16 @@ pub fn explicit_receiver(read bytes: [u8], read parsed: Parsed, parameters: Synt
         else if spelling == b"take" { interfaces.Receiver.Take }
         else { throw unsupported(parameter.span) }
     present((annotation, mode))
+}
+
+// The seed's parser reports a misplaced explicit receiver at the token after its pattern.
+fn receiver_pattern_end(read parsed: Parsed, parameter: SyntaxNode): Span {
+    let binding = node(parsed, child(parsed, parameter, 1u32))
+    for index in binding.tokens.end..parameter.tokens.end {
+        let token = parsed.tokens[index as usize]
+        if !token.kind.is(Kind.Space) && !token.kind.is(Kind.Comment) && !token.kind.is(Kind.Newline) { return token.span }
+    }
+    parameter.span
 }
 
 internal fn signature_syntax(read bytes: [u8], read parsed: Parsed, item: SyntaxNode,
@@ -887,6 +992,12 @@ internal fn signature_syntax(read bytes: [u8], read parsed: Parsed, item: Syntax
         let id = parsed.children[index as usize]
         let parameter = node(parsed, id)
         let count = parameter.children.end - parameter.children.begin
+        if count == 3u32 {
+            let marker = node(parsed, child(parsed, parameter, 0u32))
+            if marker.kind.is(NodeKind.Modifier) && read bytes[marker.span.begin as usize..marker.span.end as usize] == b"receiver" {
+                throw CheckError(CheckPhase.Signature, receiver_pattern_end(parsed, parameter), "explicit receiver must be first and bind self")
+            }
+        }
         let annotation = parameter_annotation(parsed, parameter)
         if !parameter.kind.is(NodeKind.Parameter) || (count != annotation + 1u32 &&
             (count != annotation + 2u32 || !node(parsed, child(parsed, parameter, annotation + 1u32)).kind.is(NodeKind.DefaultValue))) {

@@ -117,7 +117,16 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
         NodeKind.Array | NodeKind.Repeat => {
             let repeat = item.kind.is(NodeKind.Repeat)
             let count = if repeat {
-                try const_array_count(context, context.owner.module_index, node(parsed, child(parsed, item, 1u32)))
+                match capture const_array_count(context, context.owner.module_index, node(parsed, child(parsed, item, 1u32))) {
+                    success(count) => count,
+                    failure(error) => {
+                        // A repetition count wider than 64 bits is the seed's array length limit.
+                        if let CheckPhase.Type = error.phase, error.message == "array size exceeds target address space" {
+                            throw CheckError(CheckPhase.Limit, item.span, "array length limit exceeded")
+                        }
+                        throw error
+                    }
+                }
             } else { (item.children.end - item.children.begin) as usize }
             var element = match expected_value {
                 present(ValueType.Array(array)) => present(ValueType.Concrete(array.element)),
@@ -1229,7 +1238,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                     ValueType.ReadProduct(product) => (product, true),
                     ValueType.ReadByteProduct(product) => (product, false),
                     ValueType.VaList => {
-                        throw CheckError(CheckPhase.Name, node(parsed, child(parsed, item, 1u32)).span, "unknown field")
+                        throw CheckError(CheckPhase.Name, item.span, "unknown field")
                     },
                     _ => throw unsupported(item.span)
                 }

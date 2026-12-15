@@ -382,6 +382,11 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
         let upper = try expression(context, mut body, child(parsed, source, 1), reachable && lower.is_present())
         if let present(first) = lower, let present(last) = upper {
             if value_is_non_scalar(context, first) { throw unsupported(source.span) }
+            // Two known, different bound types: the seed expects the upper bound's type.
+            if let present(low) = value_scalar(context, mut body, first), let present(high) = value_scalar(context, mut body, last),
+                low.integer_width() != 0u32 && high.integer_width() != 0u32 && !low.is(high) {
+                try require_value_type(context, mut body, lower, last, source.span)
+            }
             try require_value_type(context, mut body, upper, first, source.span)
             if let present(scalar) = value_scalar(context, mut body, last), scalar.integer_width() == 0u32 {
                 throw CheckError(CheckPhase.Type, source.span, "range bounds must be integers")
@@ -1141,14 +1146,23 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
         let arithmetic = !shift && !bitwise
         if let present(left) = lhs, let present(scalar) = value_scalar(context, mut body, left),
             scalar.integer_width() == 0u32 && !(arithmetic && scalar.is_float()) {
+            try reject_non_integer_operand(body, scalar, bitwise, item.span)
             throw CheckError(CheckPhase.Type, operator, message)
         }
         if let present(right) = rhs, let present(scalar) = value_scalar(context, mut body, right),
             scalar.integer_width() == 0u32 && !(arithmetic && scalar.is_float()) {
+            try reject_non_integer_operand(body, scalar, bitwise, item.span)
             throw CheckError(CheckPhase.Type, operator, message)
         }
         if let present(left) = lhs, let present(right) = rhs {
             if !shift && !store_unify(context, mut body, left, right) && !store_unify(context, mut body, right, left) {
+                // Two known scalars of different types: the seed unifies the left operand with
+                // the right one and reports the whole operation.
+                if let present(want) = value_scalar(context, mut body, right), let present(got) = value_scalar(context, mut body, left),
+                    !want.is(got) {
+                    super.super.record_type_mismatch(mut body, ValueType.Concrete(want), ValueType.Concrete(got), item.span)
+                    throw CheckError(CheckPhase.Type, item.span, message)
+                }
                 throw CheckError(CheckPhase.Type, operator, message)
             }
             return lhs
@@ -1156,6 +1170,17 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
         none
     } else {
         throw unsupported(operator)
+    }
+}
+
+// The seed's diagnostics for an operand that is not an integer: a float under a bitwise operator
+// and a character in required-constant arithmetic are reported at the whole operation.
+fn reject_non_integer_operand(read body: Body, scalar: Scalar, bitwise: bool, span: Span): Unit throws CheckError {
+    if bitwise && scalar.is_float() {
+        throw CheckError(CheckPhase.Type, span, "operation requires a resolved bool or integer type")
+    }
+    if body.required_constant && scalar.is(Scalar.Char) {
+        throw CheckError(CheckPhase.Type, span, "constant arithmetic requires integer operands")
     }
 }
 
@@ -1258,7 +1283,10 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
     }
     let span = node(parsed, root).span
     if let present(ValueType.VaList) = result {
-        throw CheckError(CheckPhase.Ownership, span, "a variadic cursor cannot escape its invocation")
+        // The seed reports an escaping cursor at its function, from the `fn` keyword.
+        let function = node(parsed, context.declarations[context.owner.module_index].functions[context.owner.index].declaration)
+        throw CheckError(CheckPhase.Ownership, super.super.declaration.declaration_syntax.function_keyword_span(context.source.bytes.as_slice(), parsed, function),
+            "a variadic cursor cannot escape its invocation")
     }
     if required_constant || match expected {
         ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous) => false,
